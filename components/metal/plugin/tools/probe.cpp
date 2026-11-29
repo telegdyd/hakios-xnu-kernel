@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <cstring>
 #include <functional>
+#include <map>
 #include <mutex>
 #include <random>
 #include <vector>
@@ -6260,8 +6261,126 @@ static void drawSuite(Gpu& gpu, std::shared_ptr<CommandQueue>& queue, uint64_t c
     }
 }
 
+// --case gmem_fetch_map (GMEM-ARTIFACT-DIAG.md): where a framebuffer fetch in a tile really reads. An 828x1792 BGRA8
+// target (the window server's screen) holds each pixel's own index (B the low byte, G the next, R the top); one
+// full-screen tri_fb draw (the target's (g, b, r, 1)) in sysmem, in GMEM, and in GMEM without the CCU flush. Each pixel's output names the
+// pixel its fetch read: the lines give the runs of rows read right and wrong, and for a wrong run the most common
+// (dx, dy) to the pixel read, as a GMEM byte offset (dy rows of the bin's pitch) -- a wrap, a shift or garbage.
+static int gmemFetchMapCase(Gpu& gpu, uint64_t chip) {
+    if (chip != kChipA730.id) {
+        std::printf("probe: gmem_fetch_map is for the A730\n");
+        return 2;
+    }
+    std::string why;
+    auto queue = CommandQueue::make(gpu, &why);
+    const uint32_t W = 828, H = 1792;
+    TextureDesc d;
+    d.format = PixelFormat::kBGRA8Unorm;
+    d.width = W;
+    d.height = H;
+    d.usage = kTextureUsageRead | kTextureUsageRenderTarget;
+    auto t = queue ? Texture::make(gpu, d, &why) : nullptr;
+    if (t == nullptr) {
+        report(false, "gmem_fetch_map: a queue and an 828x1792 BGRA8 target: " + why);
+        return 1;
+    }
+    const uint64_t pitch = t->bytesPerRow();
+    const Program fb{kernels::a730_tri_flat_vs_air, kernels::a730_tri_fb_fs_air, Linkage{}, "tri_fb"};
+    auto fill = [&]() {
+        auto* p = static_cast<uint8_t*>(t->contents());
+        for (uint32_t y = 0; y < H; y++)
+            for (uint32_t x = 0; x < W; x++) {
+                const uint32_t i = y * W + x;
+                const uint8_t px[4] = {uint8_t(i), uint8_t(i >> 8), uint8_t(i >> 16), 0xff};
+                memcpy(p + y * pitch + x * 4ull, px, 4);
+            }
+    };
+    // the index the fetch at (x, y) read: (g, b, r) out, so B' = r, G' = b, R' = g of the pixel read
+    auto readAt = [&](const std::vector<uint8_t>& out, uint32_t x, uint32_t y) -> int64_t {
+        const uint8_t* q = out.data() + y * pitch + x * 4ull;
+        if (q[3] != 0xff) return -1;
+        const uint32_t i = uint32_t(q[1]) | uint32_t(q[2]) << 8 | uint32_t(q[0]) << 16;
+        return i < W * H ? int64_t(i) : -1;
+    };
+    // (GMEM without the CCU flush is not judged: it shows what the flush fixes, the first tile's last rows garbage)
+    struct Setting { const char* name; bool gmem; bool flush; };
+    const Setting settings[] = {{"sysmem", false, true}, {"gmem", true, true}, {"gmem WITHOUT the CCU flush after the loads", true, false}};
+    for (const Setting& s : settings) {
+        fill();
+        auto c = queue->commandBuffer();
+        c->setGmem(s.gmem);
+        render::Options o;
+        o.gmemFetchCcuFlush = s.flush;
+        RenderPass rp;
+        rp.color0 = t.get();
+        Draw dr;
+        dr.vertexStart = 0;
+        dr.vertexCount = 6;
+        dr.viewport = Viewport{0, 0, float(W), float(H), 0, 1};
+        if (!c->draw(fb, rp, dr, Bindings{}, Bindings{}, o)) {
+            report(false, std::string("gmem_fetch_map ") + s.name + ": the draw is refused");
+            continue;
+        }
+        c->commit();
+        c->waitUntilCompleted();
+        if (c->status() != CommandBuffer::kCompleted) {
+            report(false, std::string("gmem_fetch_map ") + s.name + ": did not complete");
+            continue;
+        }
+        const std::vector<uint8_t> out = textureBo(*t);
+        const uint32_t tiles = c->counts().tiles;
+        uint64_t wrong = 0, garbage = 0;
+        std::string runs;
+        // runs of rows: a row is right when every pixel read itself; a wrong row's mode delta is kept
+        int64_t runStart = -1;
+        int runKind = -1;   // 0 right, 1 wrong
+        long long runDx = 0, runDy = 0;
+        auto closeRun = [&](uint32_t end) {
+            if (runStart < 0) return;
+            char b[160];
+            if (runKind == 0) std::snprintf(b, sizeof b, " [%lld-%u right]", (long long)runStart, end - 1);
+            else std::snprintf(b, sizeof b, " [%lld-%u WRONG d=(%lld,%lld) %+lld B]", (long long)runStart, end - 1, runDx, runDy,
+                               (runDy * 832 + runDx) * 4);
+            runs += b;
+        };
+        for (uint32_t y = 0; y < H; y++) {
+            uint32_t bad = 0, junk = 0;
+            std::map<std::pair<long long, long long>, uint32_t> deltas;
+            for (uint32_t x = 0; x < W; x++) {
+                const int64_t i = readAt(out, x, y);
+                if (i == int64_t(y * W + x)) continue;
+                bad++;
+                if (i < 0) { junk++; continue; }
+                deltas[{(long long)(i % W) - x, (long long)(i / W) - y}]++;
+            }
+            wrong += bad;
+            garbage += junk;
+            int kind = bad == 0 ? 0 : 1;
+            long long dx = 0, dy = 0;
+            uint32_t best = 0;
+            for (auto& [k, n] : deltas) if (n > best) best = n, dx = k.first, dy = k.second;
+            if (kind == 1 && best * 2 < bad) dx = dy = 99999;   // no one delta: garbage
+            if (kind != runKind || (kind == 1 && (dx != runDx || dy != runDy))) {
+                closeRun(y);
+                runStart = y, runKind = kind, runDx = dx, runDy = dy;
+            }
+        }
+        closeRun(H);
+        if (runs.size() > 3500) runs = runs.substr(0, 3500) + " ...";
+        std::printf("probe: gmem_fetch_map %s: %u tiles, %llu pixels wrong (%llu not a pattern value); rows:%s\n", s.name, tiles,
+                    (unsigned long long)wrong, (unsigned long long)garbage, runs.c_str());
+        for (const CommandBuffer::PassTime& pt : c->passTimes())
+            std::printf("probe: (  pass %ux%u, %u draws, %u tiles, %.0f us)\n", pt.width, pt.height, pt.draws, pt.tiles, pt.us);
+        if (!s.gmem) report(wrong == 0, "gmem_fetch_map: the sysmem fetch reads every pixel itself (the decoding is right)");
+        else if (s.flush) report(wrong == 0 && tiles > 1, "gmem_fetch_map: in " + std::to_string(tiles) + " tiles every fetch reads its own pixel");
+    }
+    std::printf("probe: %d failures\n", failures);
+    return failures;
+}
+
 static int singleCase(Gpu& gpu, uint64_t chip, const std::string& name, const compute::Options& options, bool noEarly) {
     if (name == "img_store") return imageStoreCase(gpu, chip, name, options);
+    if (name == "gmem_fetch_map") return gmemFetchMapCase(gpu, chip);
     if (name == "tri_flat") return drawCase(gpu, chip, name);
     if (name == "draws") {
         // the broad suite's section 9 on its own, through the chip's fixtures (--sections to choose its subsections)

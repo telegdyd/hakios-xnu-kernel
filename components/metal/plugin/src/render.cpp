@@ -2771,6 +2771,19 @@ void encodeGmem(pm4::Stream& stream, const RenderPass& pass, const GmemPlan& pla
             // read at the same GMEM addresses (probe "GMEM: framebuffer fetch": 9221 pixels of 24 tiles from the tile
             // before): dropped once a tile, the loads waited for first
             if (fetch) {
+                // On the A7XX the tile's loads and clears reach GMEM through the colour CCU, and the texture unit reads
+                // GMEM behind it: until PC_CCU_FLUSH_COLOR_TS has completed, a fetch reads what GMEM held before. The
+                // first tile showed it (probe gmem_fetch_map: the last 96 of 608 rows garbage; RB_DONE_TS, CACHE_FLUSH_TS,
+                // CP_WAIT_FOR_ME and an earlier CACHE_INVALIDATE changed nothing), the later ones having had their CCU
+                // flushed by the tile before's store blits: Control Center's dark box behind the rotation-lock glyph and
+                // the music card's striped edge. Each fetching tile with a load or a clear waits for it, the timestamp a
+                // value of its own a tile in the slot the tail's blit flush overwrites at the end.
+                const bool blitted = (o.gmemLoad && load != 0) || (clearWords != nullptr && clear != 0);
+                if (g7 && blitted && o.gmemFetchCcuFlush) {
+                    const uint32_t v = 0x100u + ty * plan.cols + tx;
+                    eventTimestamp(stream, PC_CCU_FLUSH_COLOR_TS, table + kTableBlitFlushAt, v, false);
+                    waitForWord(stream, table + kTableBlitFlushAt, v);
+                }
                 stream.waitForIdle();
                 event(stream, CACHE_INVALIDATE);
             }

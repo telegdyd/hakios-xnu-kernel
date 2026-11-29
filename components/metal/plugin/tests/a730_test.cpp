@@ -1145,6 +1145,57 @@ TEST(a730_gmem_pass_loads_and_stores_every_tile_in_place) {
     }
 }
 
+// A fetching tile on the A730 reads GMEM through the texture unit, behind the colour CCU its load went through: every
+// tile flushes the CCU after its load blit and waits for the flush before the invalidate and the draws (the phone's
+// probe gmem_fetch_map: without it the first tile's last 96 of 608 rows read garbage -- Control Center's dark box).
+// gmemFetchCcuFlush off takes the wait away, as the probe's reproduction does.
+TEST(a730_fetching_tiles_flush_the_ccu_after_their_loads) {
+    Rig r;
+    auto t = a730Target(r, 828, 1792);
+    if (!t) return;
+    RenderPass a;
+    a.color0 = t.get();
+    render::GmemPlan p;
+    CHECK(render::gmemPlan(a, &p, nullptr, ~0u, kChipA730.id));
+    size_t flushes[2] = {};
+    for (const bool reproduce : {false, true}) {
+        pm4::Stream s(kChipA730.id);
+        render::Options o;
+        o.gmemFetchCcuFlush = !reproduce;
+        render::encodeGmem(s, a, p, {{0x100000, 4}}, 0x200000, o, 1, 1, true);
+        // per tile, from its CP_SET_MARKER RM6_BIN_RENDER_START: the load BLIT, then CCU_CLEAN_COLOR with a value and a
+        // CP_WAIT_REG_MEM on it, then CACHE_INVALIDATE7, then the draws' IB
+        enum Step { kStart, kLoaded, kFlushed, kWaited, kInvalidated, kDrawn };
+        std::vector<Step> tiles;
+        const auto& w = s.words();
+        for (size_t i = 0; i < w.size();) {
+            const auto h = pm4::decode(w[i]);
+            if (h.kind == pm4::Header::kCommand) {
+                const uint32_t w0 = h.count ? w[i + 1] : 0;
+                if (h.opcode == a6xx::CP_SET_MARKER && (w0 & 0xf) == a6xx::RM6_BIN_RENDER_START) tiles.push_back(kStart);
+                else if (!tiles.empty() && h.opcode == gen7::CP_EVENT_WRITE7) {
+                    Step& st = tiles.back();
+                    const uint32_t e = w0 & 0xff;
+                    if (e == a6xx::BLIT && st == kStart) st = kLoaded;
+                    else if (e == gen7::CCU_CLEAN_COLOR && (w0 & gen7::CP_EVENT_WRITE7_0_WRITE_ENABLED) && st == kLoaded) st = kFlushed;
+                    else if (e == gen7::CACHE_INVALIDATE7 && (st == kWaited || (reproduce && st == kLoaded))) st = kInvalidated;
+                } else if (!tiles.empty() && h.opcode == a6xx::CP_WAIT_REG_MEM && tiles.back() == kFlushed) tiles.back() = kWaited;
+                else if (!tiles.empty() && h.opcode == a6xx::CP_INDIRECT_BUFFER && tiles.back() == kInvalidated) tiles.back() = kDrawn;
+            }
+            i += h.count + 1;
+        }
+        CHECK_EQ(tiles.size(), size_t(p.tiles()));
+        for (size_t k = 0; k < tiles.size(); k++) CHECK_EQ(int(tiles[k]), int(kDrawn));
+        for (size_t i = 0; i < w.size();) {
+            const auto h = pm4::decode(w[i]);
+            if (h.kind == pm4::Header::kCommand && h.opcode == gen7::CP_EVENT_WRITE7 && (w[i + 1] & 0xff) == gen7::CCU_CLEAN_COLOR) flushes[reproduce]++;
+            i += h.count + 1;
+        }
+    }
+    // (one flush a tile more than the reproduction, whose tiles go from the load straight to the invalidate)
+    CHECK_EQ(flushes[0] - flushes[1], size_t(p.tiles()));
+}
+
 // the stream's A7XX tile words as freedreno's FD730 writes them, and the sysmem state back after the tiles
 TEST(a730_gmem_pass_writes_the_a7xx_tile_registers) {
     Rig r;
