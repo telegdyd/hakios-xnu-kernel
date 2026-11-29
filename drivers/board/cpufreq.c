@@ -109,7 +109,8 @@ domain_of(uint32_t phys_id)
 	return hakios_board_cpu_group_of((phys_id >> 8) & 0xff);
 }
 
-static void
+/* (the group's top clock in kHz, 0 when the hardware is not in charge of it) */
+static uint32_t
 raise_domain(uint32_t domain, uint32_t cores)
 {
 	uint32_t top = 0, top_khz = 0, was;
@@ -120,7 +121,7 @@ raise_domain(uint32_t domain, uint32_t cores)
 	base = domain_map(domain);
 	if (base == 0) {
 		tell("cpufreq: group %u (%u of our cores): the hardware is not in charge of its clock: left alone\n", domain, cores);
-		return;
+		return 0;
 	}
 	top = table_top(base, &top_khz, counts);
 	was = rd(base + layout->perf_state);
@@ -133,6 +134,48 @@ raise_domain(uint32_t domain, uint32_t cores)
 		turbo |= counts[i] == '0' + CPUFREQ_HW_TURBO;
 	}
 	tell("cpufreq: group %u: the rows' core counts %s%s\n", domain, counts, turbo ? " (1: a row Linux leaves out as turbo)" : "");
+	return top_khz;
+}
+
+/*
+ * The fastest core for the scheduler (osfmk/kern/sched_prim.c, sched_prime_core_wanted(): the window server's render
+ * threads there first): the cores of the one group whose top clock is above every other's -- an SM8450's X2, 2995 MHz
+ * beside the A710s' 2496. None when two groups share the highest, or when that group is every core.
+ */
+extern uint64_t sched_prime_cpu_map;
+
+static void
+mark_prime(const uint32_t *top_khz)
+{
+	const ml_topology_info_t *topology = ml_get_topology_info();
+	uint32_t best = 0, ties = 0, groups = 0;
+	uint64_t map = 0;
+
+	for (uint32_t d = 0; d < CPUFREQ_GROUPS; d++) {
+		if (top_khz[d] == 0) {
+			continue;
+		}
+		groups++;
+		if (top_khz[d] > top_khz[best] || top_khz[best] == 0) {
+			best = d;
+			ties = 0;
+		} else if (top_khz[d] == top_khz[best] && d != best) {
+			ties++;
+		}
+	}
+	if (groups < 2 || ties != 0) {
+		return;
+	}
+	for (unsigned int i = 0; i < topology->num_cpus && i < 64; i++) {
+		if (domain_of(topology->cpus[i].phys_id) == (int)best) {
+			map |= 1ULL << topology->cpus[i].cpu_id;
+		}
+	}
+	if (map != 0 && (unsigned)__builtin_popcountll(map) < topology->num_cpus) {
+		sched_prime_cpu_map = map;
+		tell("cpufreq: the fastest core%s for the window server's render threads: %#llx (group %u, %u MHz)\n",
+		    __builtin_popcountll(map) > 1 ? "s" : "", map, best, top_khz[best] / 1000);
+	}
 }
 
 /*
@@ -802,11 +845,14 @@ hakios_cpufreq_init(void)
 	/* (whichever core this thread happens to be on, and stays on or not: it only goes to the log) */
 	here = (uint32_t)(__builtin_arm_rsr64("MPIDR_EL1") >> 8) & 0xff;
 	before = loop_speed();
+	uint32_t top_khz[CPUFREQ_GROUPS] = { 0 };
+
 	for (uint32_t domain = 0; domain < CPUFREQ_GROUPS; domain++) {
 		if (cores[domain] != 0) {
-			raise_domain(domain, cores[domain]);
+			top_khz[domain] = raise_domain(domain, cores[domain]);
 		}
 	}
+	mark_prime(top_khz);
 	tell("cpufreq: on core %u a loop ran at %u, now at %u\n", here, before, loop_speed());
 	hakios_membench();                      /* (after the cores' clocks: bsd/dev/board/bench.c) */
 	l3_raise();
