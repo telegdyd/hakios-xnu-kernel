@@ -90,6 +90,24 @@ hakios_display_flip_data(uint64_t *mdss, uint64_t *intf, uint64_t *splash_size)
 }
 
 /*
+ * For fb_flip's third buffer: memory below 4 GB, outside the kernel's, that the board says nothing else uses (board
+ * display { flip-memory, flip-memory-size }). False when it names none.
+ */
+bool
+hakios_display_flip_memory(uint64_t *base, uint64_t *size)
+{
+	const struct hakios_board *board = hakios_board();
+
+	if (board == NULL || !(board->features & HAKIOS_HAS_DISPLAY_FLIP) || board->display.flip_memory == 0 ||
+	    board->display.flip_memory_size == 0) {
+		return false;
+	}
+	*base = board->display.flip_memory;
+	*size = board->display.flip_memory_size;
+	return true;
+}
+
+/*
  * The cores' idle states for arch/arm64/kernel/psci_smp.c (feature cpu-idle): a core's power-down parameter and least
  * residency on the small and the other cores; the cluster's l3 and llcc states, parameter and least residency each (0:
  * not there); the processors switched off while the display is off; the SoC's cores. False without the feature.

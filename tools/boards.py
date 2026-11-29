@@ -190,7 +190,7 @@ BOARD_SCHEMA = {
     'camera': {'pmic_pins': ([int], True), 'pmic_reset': (int, True), 'sensors': ([CAMERA_SENSOR], True), 'test_sensor': (str, False),
                'darwin_sensor': (str, False), 'darwin_front': (str, False)},
     'screen': {'statusbar_leading_shift': (int, True)},
-    'display': {'splash_size': (int, True)},
+    'display': {'splash_size': (int, True), 'flip_memory': (int, False), 'flip_memory_size': (int, False)},
     'wifi': {'radio_model': (int, True), 'early_pool_mb': (int, False), 'dsp_memory': (int, False),
              'board_data': (str, False), 'regdb': (str, False),
              'dsp_memory_size': (int, False), 'pins': ([int], False), 'supplies': ([str], False)},
@@ -1169,7 +1169,9 @@ def table_text(socs, boards):
             out.append(f'\t\t.display = {{ .intf = {shown.get("intf1", 0):#010x}, .mdss = {shown.get("mdss", 0):#010x}, '
                        f'.vbif = {shown.get("vbif", 0):#010x}, '
                        f'.splash_size = {board.get("display", {}).get("splash_size", 0):#x}, '
-                       f'.splash_base = {board.get("loader", {}).get("fb_base", 0):#010x}ULL }},')
+                       f'.splash_base = {board.get("loader", {}).get("fb_base", 0):#010x}ULL, '
+                       f'.flip_memory = {board.get("display", {}).get("flip_memory", 0):#010x}, '
+                       f'.flip_memory_size = {board.get("display", {}).get("flip_memory_size", 0):#x} }},')
         kind = {'dcs': 'HAKIOS_BACKLIGHT_DCS', 'soft': 'HAKIOS_BACKLIGHT_SOFT'}.get(light.get('type'), 'HAKIOS_BACKLIGHT_NONE')
         if dcs:
             out += [

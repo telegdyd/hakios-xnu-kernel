@@ -398,6 +398,7 @@ enum { kRefusedNoPanel, kRefusedBlack, kRefusedOffPanel, kRefusedNotGPUDrawn, kR
  * interface's counters, tear check and auto-refresh. Reads only.
  */
 extern "C" bool hakios_display_flip_data(uint64_t * mdss, uint64_t * intf, uint64_t * splash_size);
+extern "C" bool hakios_display_flip_memory(uint64_t * base, uint64_t * size);
 __attribute__((weak)) extern "C" void hakios_backlight_display(bool on);
 extern "C" void psci_smp_display(bool on);  /* arch/arm64/kernel/psci_smp.c */
 __attribute__((weak)) extern "C" bool hakios_display_hold(void);
@@ -721,9 +722,9 @@ SYSCTL_UINT(_kern_hakios, OID_AUTO, fb_flip, CTLFLAG_RW | CTLFLAG_LOCKED, &gFlip
 #define FLIP_TIMED              16                      /* the first so many flips are timed to when they are taken */
 #define FLIP_BUFFERS            3
 /*
- * Boot-arg fb_flip_buffers=2: fb_flip's two buffers only, as before. By default a third, of ordinary memory below 4 GB in
- * one physical piece (the display's stream is not translated: the controller reads physical addresses), is taken as
- * well. With two, the buffer the controller left is written again only once the last flip is taken, and the presenter
+ * Boot-arg fb_flip_buffers=2: fb_flip's two buffers only, as before. By default a third is taken as well, in memory below
+ * 4 GB the board names (display { flip-memory }: the display's stream is not translated, the controller reads physical
+ * addresses, and the kernel's own memory is all above 4 GB). With two, the buffer the controller left is written again only once the last flip is taken, and the presenter
  * waited for that before the GPU's copy, on about 40% of the frames 3-5 ms each (UI-PERF-PLAN.md Task 20). With three
  * there is always one that is neither read nor about to be: the copy goes there at once, and the presenter waits for
  * the last flip, if still pending, only after the GPU is done with the copy, right before the next flip.
@@ -2564,24 +2565,28 @@ IOMobileFramebuffer::flipSetUp(void)
 	fFlipBuffers = 2;
 	fFlipBefore = -1;
 	if (gFlipBuffers >= 3) {
-		/* the third: one physical piece below 4 GB (SSPP_SRC0_ADDR is 32 bits), write-combined as the two */
-		IOBufferMemoryDescriptor * third = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
-		    kIODirectionInOut | kIOMemoryPhysicallyContiguous | kIOMapWriteCombineCache, size, 0xfffff000ULL);
-		uint64_t phys = third != NULL ? third->getPhysicalSegment(0, NULL, kIOMemoryMapperNone) : 0;
+		/*
+		 * The third: the kernel's memory is all above 4 GB and SSPP_SRC0_ADDR is 32 bits, so memory of the firmware's
+		 * below 4 GB that the board names (negroni: the top of UEFI's reserved "Kernel" region, under the display's).
+		 */
+		uint64_t phys = 0, room = 0;
 
-		if (third == NULL || phys == 0 || (phys & 63) != 0 || phys + size > (1ULL << 32)) {
-			IOLog("MiniIOMobileFramebuffer: fb_flip: no memory for a third buffer (%llu bytes in one piece below 4 GB, at "
-			    "%#llx): two\n", size, phys);
-			OSSafeReleaseNULL(third);
+		if (!hakios_display_flip_memory(&phys, &room) || (phys & 0xfff) != 0 || room < size || phys + room > (1ULL << 32) ||
+		    (phys < fPanelPhys + gSplashSize && phys + room > fPanelPhys)) {
+			IOLog("MiniIOMobileFramebuffer: fb_flip: the board names no memory for a third buffer of %llu bytes (%#llx, "
+			    "%llu bytes): two\n", size, phys, room);
 		} else {
-			fFlipBase[2] = (uint8_t *) third->getBytesNoCopy();
-			bzero(fFlipBase[2], (size_t) size);
-			/* (nothing of it left in the processors' caches by its other, cached mapping: the GPU writes it from now on) */
-			flush_dcache64((addr64_t) phys, (unsigned) size, TRUE);
-			fFlipMemory[2] = third;
-			fFlipMap[2] = NULL;
 			fFlipPhys[2] = phys;
-			fFlipBuffers = 3;
+			fFlipMemory[2] = IOMemoryDescriptor::withAddressRange(phys, size, kIODirectionInOut | kIOMemoryMapperNone, NULL);
+			fFlipMap[2] = fFlipMemory[2] != NULL ? fFlipMemory[2]->createMappingInTask(kernel_task, 0,
+			    kIOMapAnywhere | kIOMapWriteCombineCache) : NULL;
+			if (fFlipMap[2] == NULL) {
+				IOLog("MiniIOMobileFramebuffer: fb_flip: the third buffer at %#llx cannot be mapped: two\n", phys);
+				OSSafeReleaseNULL(fFlipMemory[2]);
+			} else {
+				fFlipBase[2] = (uint8_t *) fFlipMap[2]->getVirtualAddress();
+				fFlipBuffers = 3;
+			}
 		}
 	}
 	gFlipState = 1;

@@ -148,6 +148,8 @@ struct hakios_board {
 		uint32_t vbif;                  /* the display VBIF (mdss_mdp's "vbif_phys" reg): display-power */
 		uint32_t splash_size;           /* board: the firmware's display memory from the panel's on (cont_splash_region) */
 		uint64_t splash_base;           /* board: loader { fb-base } (where cont_splash_region starts) */
+		uint32_t flip_memory;           /* board: memory of the firmware's below 4 GB nobody else uses, for a third */
+		uint32_t flip_memory_size;      /* fb_flip buffer (0: none) */
 	} display;
 
 	/* the panel's light (board: backlight { }; soc: display { }) */
@@ -526,6 +528,7 @@ bool hakios_board_has(uint64_t feature);
 
 /* display-flip's data (MDSS, the panel's interface, the firmware's display memory); false without the feature */
 bool hakios_display_flip_data(uint64_t *mdss, uint64_t *intf, uint64_t *splash_size);
+bool hakios_display_flip_memory(uint64_t *base, uint64_t *size);
 
 /*
  * The groups of cores with a clock of their own (soc: cpufreq { } domain_cores): how many there are, and
