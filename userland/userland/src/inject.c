@@ -1754,6 +1754,7 @@ static mach_port_t ws_main;            /* the process's main thread: its outer f
  */
 #define WS_TURN_MS 16
 #define WS_TURN_SLOTS 2048
+#define WS_TURN_FILE "/private/var/tmp/hakios-sbturn"   /* (waitstack=sb on a running phone: hakios_init) */
 static bool ws_turn_on;                         /* waitstack=sb */
 static uintptr_t ws_main_lo, ws_main_hi;        /* the main thread's stack */
 static _Atomic uint64_t ws_turn_woke;           /* mach time the main run loop woke; 0 while it waits */
@@ -2588,8 +2589,21 @@ hakios_init(void)
 		char arguments[1024] = "";
 		size_t size = sizeof(arguments) - 1;
 
-		/* WAITSTACK_SB=1 adds these processes to the diagnostic image's inject.conf. */
-		if (sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) == 0 && strstr(arguments, "waitstack=sb") != NULL) {
+		/*
+		 * WAITSTACK_SB=1 adds these processes to the diagnostic image's inject.conf. On a running phone, without a boot:
+		 * the file WS_TURN_FILE holding "waitstack=sb" (or "waitstack=sbfull"), this library added to the process in
+		 * kern.exec_inject and the process started again; its lines then go to WS_TURN_FILE-NAME-PID.txt, not the console.
+		 */
+		bool from_file = false;
+		if (sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) != 0 || strstr(arguments, "waitstack=sb") == NULL) {
+			int fd = open(WS_TURN_FILE, O_RDONLY | O_CLOEXEC);
+			ssize_t got = fd >= 0 ? read(fd, arguments, sizeof(arguments) - 1) : -1;
+
+			arguments[got > 0 ? got : 0] = 0;
+			if (fd >= 0) close(fd);
+			from_file = strstr(arguments, "waitstack=sb") != NULL;
+		}
+		if (strstr(arguments, "waitstack=sb") != NULL) {
 			const pthread_t me = pthread_self();   /* (the constructor runs on the main thread) */
 
 			ws_main_hi = (uintptr_t)pthread_get_stackaddr_np(me);
@@ -2601,7 +2615,9 @@ hakios_init(void)
 			CFRunLoopObserverRef end = CFRunLoopObserverCreate(NULL, kCFRunLoopBeforeWaiting | kCFRunLoopExit,
 			    true, LONG_MAX, ws_turn_observer, NULL);
 			if (begin != NULL && end != NULL) {
-				int fd = open("/dev/console", O_WRONLY | O_NOCTTY | O_CLOEXEC);
+				char path[128] = "/dev/console";
+				if (from_file) snprintf(path, sizeof(path), "%s-%s-%d.txt", WS_TURN_FILE, name, getpid());
+				int fd = open(path, O_WRONLY | O_NOCTTY | O_CLOEXEC | (from_file ? O_CREAT | O_APPEND : 0), 0644);
 				if (fd >= 0) ws_turn_fd = fd;
 				CFRunLoopAddObserver(CFRunLoopGetMain(), begin, kCFRunLoopCommonModes);
 				CFRunLoopAddObserver(CFRunLoopGetMain(), end, kCFRunLoopCommonModes);
