@@ -8,6 +8,7 @@
  *          uibench state                                what the screen is now (SpringBoard's answer)
  *          uibench do ACTION...                         one action (as in a step), then the state
  *          uibench catrace BACKBOARDD_PID SECONDS        QuartzCore frame and transaction markers (Darwin 27.2)
+ *          uibench schedtrace BACKBOARDD_PID SECONDS     the render thread's frames: running, runnable, blocked
  *
  * A step is a line "NAME | BEFORE | ACTION | AFTER" ('#' starts a comment):
  *   BEFORE, AFTER    conditions, all of which must hold: locked=0|1, cc=0|1, switcher=0|1, front=ID|- (the
@@ -117,6 +118,264 @@ ca_trace_ctl(int op, int value, void *data, size_t *size)
 	u_int count = (op == KERN_KDENABLE || op == KERN_KDSETBUF) ? 4 : 3;
 
 	return sysctl(mib, count, data, size, NULL, 0);
+}
+
+/* (more of libproc: a process's thread IDs -- kdebug's thread IDs -- and one thread's state by its ID) */
+#define PROC_PIDLISTTHREADIDS   28
+#define PROC_PIDTHREADID64INFO  15
+struct proc_threadinfo {
+	uint64_t pth_user_time, pth_system_time;
+	int32_t pth_cpu_usage, pth_policy, pth_run_state, pth_flags, pth_sleep_time, pth_curpri, pth_priority, pth_maxpriority;
+	char pth_name[64];
+};
+
+/*
+ * uibench schedtrace BACKBOARDD_PID SECONDS: where the window server's render thread is in each frame it draws. From
+ * kdebug, for every core (no process filter): the context switches, the wake-ups and QuartzCore's render markers, kept
+ * only where they touch the render thread (the thread that emits the render markers). Each frame, from one render
+ * start to the next, is split into the time the thread ran, the time it was runnable without a core (after a wake-up,
+ * after being preempted) and the time it was blocked; and who had its core or the other cores meanwhile. Lines:
+ *   sched: thread TID NAME pri CUR/BASE/MAX policy P              the window server's threads at the start
+ *   sched: frame AT_US wall W run R ready-wake A ready-preempt B blocked K (ms) switches N cpus MASK
+ *   sched: summary ...                                            the frames by wall time, and the sums
+ *   sched: who TID PROCESS THREAD ms M                            who held a core while the render thread waited
+ */
+#define SCHED_WHO       256
+
+static const char *sched_only;         /* (a test: "render" -- the render markers, backboardd's alone; "switch") */
+
+static int
+sched_trace(const char *pid_arg, const char *seconds_arg)
+{
+	enum { RENDER = 0x31ca000c, CSW = 0x01400000, HANDOFF = 0x01400008, RUNNABLE = 0x01400018,
+	    KDBG_VALCHECK = 0x200000, BUFFER_EVENTS = 262144, READ_EVENTS = 16384, CPUS = 8,
+	    PREEMPTED = 0x01 | 0x02 | 0x04 | 0x10 };
+	static struct ca_trace_event events[READ_EVENTS];
+	static uint64_t ids[1024];
+	static struct { uint64_t tid, abs; } who[SCHED_WHO];
+	unsigned filter[] = { KDBG_VALCHECK, RENDER, CSW, HANDOFF, RUNNABLE };
+	int info[5];
+	char name[64], *end;
+	long pid = strtol(pid_arg, &end, 10);
+
+	if (*end != '\0' || pid <= 0 || pid > INT_MAX || !proc_name((int)pid, name, sizeof(name)) ||
+	    strcmp(name, "backboardd") != 0) {
+		fprintf(stderr, "uibench schedtrace: expected a live backboardd PID\n");
+		return 2;
+	}
+	long seconds = strtol(seconds_arg, &end, 10);
+	if (*end != '\0' || seconds <= 0 || seconds > 240) {
+		fprintf(stderr, "uibench schedtrace: expected a duration of 1–240 seconds\n");
+		return 2;
+	}
+	/* the window server's threads as they are: the render thread's priority and policy above all */
+	uint64_t render = 0;
+	int n = proc_pidinfo((int)pid, PROC_PIDLISTTHREADIDS, 0, ids, sizeof(ids)) / (int)sizeof(ids[0]);
+	for (int i = 0; i < n; i++) {
+		struct proc_threadinfo t;
+
+		if (proc_pidinfo((int)pid, PROC_PIDTHREADID64INFO, ids[i], &t, sizeof(t)) == (int)sizeof(t)) {
+			printf("sched: thread %llu %s pri %d/%d/%d policy %d\n", (unsigned long long)ids[i],
+			    t.pth_name[0] ? t.pth_name : "-", t.pth_curpri, t.pth_priority, t.pth_maxpriority, t.pth_policy);
+			if (strcmp(t.pth_name, "com.apple.coreanimation.display.primary") == 0) {
+				render = ids[i];
+			}
+		}
+	}
+	size_t size = sizeof(info);
+	if (ca_trace_ctl(KERN_KDGETBUF, 0, info, &size) != 0) {
+		perror("uibench schedtrace: kdebug status");
+		return 1;
+	}
+	if (!info[1]) {
+		char owner[64];
+
+		/* (a trace whose owner was killed -- a run cut off by its time limit -- holds kdebug until removed) */
+		if (info[4] > 0 && proc_name(info[4], owner, sizeof(owner)) > 0) {
+			fprintf(stderr, "uibench schedtrace: kdebug is recording for %s (PID %d)\n", owner, info[4]);
+			return 1;
+		}
+		printf("sched: kdebug held by PID %d, no longer running: removed\n", info[4]);
+		ca_trace_ctl(KERN_KDREMOVE, 0, NULL, NULL);
+	}
+	if (ca_trace_ctl(KERN_KDSETBUF, BUFFER_EVENTS, NULL, NULL) != 0) {
+		perror("uibench schedtrace: kdebug buffer");
+		return 1;
+	}
+	int result = 1;
+	if (sched_only != NULL && strcmp(sched_only, "render") == 0) {
+		filter[2] = filter[3] = filter[4] = RENDER;
+	} else if (sched_only != NULL && strcmp(sched_only, "switch") == 0) {
+		filter[1] = CSW;
+	}
+	size = sizeof(filter);
+	if (ca_trace_ctl(KERN_KDSETUP, 0, NULL, NULL) != 0 || ca_trace_ctl(KERN_KDSETREG, 0, filter, &size) != 0) {
+		perror("uibench schedtrace: configure kdebug");
+		goto done;
+	}
+	if (sched_only != NULL && strcmp(sched_only, "render") == 0) {
+		unsigned pid_filter[] = { 0, (unsigned)pid, 1, 0, 0 };
+
+		size = sizeof(pid_filter);
+		if (ca_trace_ctl(KERN_KDPIDTR, 0, pid_filter, &size) != 0) {
+			perror("uibench schedtrace: process filter");
+			goto done;
+		}
+	}
+	if (ca_trace_ctl(KERN_KDENABLE, 1, NULL, NULL) != 0) {
+		perror("uibench schedtrace: enable kdebug");
+		goto done;
+	}
+	setvbuf(stdout, NULL, _IOFBF, 64 * 1024);
+	printf("sched: recording; render thread %llu\n", (unsigned long long)render);
+	fflush(stdout);
+
+	/* the render thread: 0 running (since `since`), 1 runnable after a wake-up, 2 runnable after a preemption, 3 blocked */
+	int state = 3;
+	bool woke_running = false;
+	uint64_t since = 0, frame_at = 0, lost = 0;
+	uint64_t cur[CPUS] = { 0 };                     /* who is on each core, by the last switch seen there */
+	double part[4] = { 0 }, sum[4] = { 0 }, wall_sum = 0;
+	unsigned switches = 0, cpus = 0, frames = 0, hist[6] = { 0 };
+	const double bounds[5] = { 8.3, 12, 16.7, 25, 33 };
+
+#define SCHED_ACCOUNT(at) do { \
+		if (since != 0 && (at) > since) part[state] += abs_to_ms((at) - since); \
+		if (state != 0 && since != 0 && (at) > since) { \
+			/* (the cores' holders meanwhile: each core's time while the render thread had none) */ \
+			for (int c = 0; c < CPUS; c++) { \
+				unsigned k; \
+				if (cur[c] == 0 || cur[c] == render || state == 3) continue; \
+				for (k = 0; k < SCHED_WHO && who[k].tid != 0 && who[k].tid != cur[c]; k++) {} \
+				if (k < SCHED_WHO) { who[k].tid = cur[c]; who[k].abs += (at) - since; } \
+			} \
+		} \
+		since = (at); \
+	} while (0)
+
+	const double until = now_ms() + seconds * 1000;
+	do {
+		sleep_ms(20);
+		size = sizeof(events);
+		if (ca_trace_ctl(KERN_KDREADTR, 0, events, &size) != 0) {
+			perror("uibench schedtrace: read kdebug");
+			goto done;
+		}
+		for (size_t i = 0; i < size; i++) {
+			const struct ca_trace_event *e = &events[i];
+			const uint32_t id = e->debugid & ~3u;
+			const int cpu = (int)(e->cpu & 0xff);
+			const uint64_t at = e->timestamp, self = e->args[4];
+
+			if (e->debugid == 0x07020008) {
+				lost++;
+				continue;
+			}
+			if (id == RENDER && (e->debugid & 3) != 2) {
+				if (render == 0) {
+					render = self;
+				}
+				if (self != render) {
+					continue;
+				}
+				SCHED_ACCOUNT(at);
+				if (frame_at != 0) {
+					const double wall = abs_to_ms(at - frame_at);
+					unsigned b;
+
+					printf("sched: frame %.0f wall %.2f run %.2f ready-wake %.2f ready-preempt %.2f blocked %.2f "
+					    "switches %u cpus %#x\n", abs_to_ms(frame_at) * 1000, wall, part[0], part[1], part[2], part[3],
+					    switches, cpus);
+					/* (a frame of the window server's next to an idle stretch is no frame of a gesture) */
+					if (wall < 50) {
+						for (b = 0; b < 5 && wall > bounds[b]; b++) {}
+						hist[b]++;
+						frames++;
+						wall_sum += wall;
+						for (int k = 0; k < 4; k++) sum[k] += part[k];
+					}
+				}
+				memset(part, 0, sizeof(part));
+				switches = 0;
+				cpus = state == 0 && cpu < 32 ? 1u << cpu : 0;
+				frame_at = at;
+			} else if (id == CSW || id == HANDOFF) {
+				const uint64_t next = e->args[1];
+
+				if (cpu < CPUS) {
+					cur[cpu] = next;
+				}
+				if (render == 0) {
+					continue;
+				}
+				if (self == render) {
+					SCHED_ACCOUNT(at);
+					state = woke_running || (e->args[0] & PREEMPTED) != 0 ? 2 : 3;
+					woke_running = false;
+					switches++;
+				}
+				if (next == render) {
+					SCHED_ACCOUNT(at);
+					state = 0;
+					if (cpu < 32) cpus |= 1u << cpu;
+				}
+			} else if (id == RUNNABLE && render != 0 && e->args[0] == render) {
+				if (state == 3) {
+					SCHED_ACCOUNT(at);
+					state = 1;
+				} else if (state == 0) {
+					woke_running = true;
+				}
+			}
+		}
+		if (fflush(stdout) == EOF) goto done;
+	} while (now_ms() < until);
+
+	printf("sched: summary %u frames under 50 ms, %.2f ms each: run %.2f ready-wake %.2f ready-preempt %.2f blocked %.2f; "
+	    "wall up to 8.3 ms %u, 12 %u, 16.7 %u, 25 %u, 33 %u, more %u; %llu losses\n", frames,
+	    frames ? wall_sum / frames : 0, frames ? sum[0] / frames : 0, frames ? sum[1] / frames : 0,
+	    frames ? sum[2] / frames : 0, frames ? sum[3] / frames : 0, hist[0], hist[1], hist[2], hist[3], hist[4], hist[5],
+	    (unsigned long long)lost);
+	/* who held the cores while the render thread was runnable: by name, the most first */
+	for (int shown = 0; shown < 16; shown++) {
+		int best = -1;
+
+		for (int k = 0; k < SCHED_WHO && who[k].tid != 0; k++) {
+			if (who[k].abs != 0 && (best < 0 || who[k].abs > who[best].abs)) best = k;
+		}
+		if (best < 0) break;
+		char proc[64] = "?", thread[64] = "-";
+		static int pids[4096];
+		int count = proc_listallpids(pids, sizeof(pids)) ;
+		for (int p = 0; p < count && strcmp(proc, "?") == 0; p++) {
+			int m = proc_pidinfo(pids[p], PROC_PIDLISTTHREADIDS, 0, ids, sizeof(ids)) / (int)sizeof(ids[0]);
+			for (int i = 0; i < m; i++) {
+				if (ids[i] == who[best].tid) {
+					struct proc_threadinfo t;
+
+					proc_name(pids[p], proc, sizeof(proc));
+					if (proc_pidinfo(pids[p], PROC_PIDTHREADID64INFO, ids[i], &t, sizeof(t)) == (int)sizeof(t)) {
+						snprintf(thread, sizeof(thread), "%s pri %d", t.pth_name[0] ? t.pth_name : "-", t.pth_curpri);
+					}
+					break;
+				}
+			}
+		}
+		if (strcmp(proc, "?") == 0 && who[best].tid < 1000) snprintf(proc, sizeof(proc), "kernel?");
+		printf("sched: who %llu %s %s ms %.1f\n", (unsigned long long)who[best].tid, proc, thread,
+		    abs_to_ms(who[best].abs));
+		who[best].abs = 0;
+	}
+	puts("sched: complete");
+	result = 0;
+done:
+	fflush(stdout);
+	if (ca_trace_ctl(KERN_KDREMOVE, 0, NULL, NULL) != 0) {
+		perror("uibench schedtrace: remove kdebug");
+		result = 1;
+	}
+	return result;
+#undef SCHED_ACCOUNT
 }
 
 static int
@@ -1273,6 +1532,10 @@ main(int argc, char **argv)
 	mach_timebase_info(&timebase);
 	if (argc == 4 && strcmp(argv[1], "catrace") == 0) {
 		return ca_trace(argv[2], argv[3]);
+	}
+	if ((argc == 4 || argc == 5) && strcmp(argv[1], "schedtrace") == 0) {
+		sched_only = argc == 5 ? argv[4] : NULL;
+		return sched_trace(argv[2], argv[3]);
 	}
 	setvbuf(stdout, NULL, _IOLBF, 0);
 	pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
