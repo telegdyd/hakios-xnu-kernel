@@ -72,6 +72,12 @@ extern int proc_name(int pid, void *buffer, uint32_t size);
 #define WALLPAPER_MIN_MS 70
 #define WALLPAPER_MAX_MS 130
 #define WALLPAPER_TICKS  4
+#define MOTION_MISS_MS   9.5
+#define DECEL_MIN_MS     12.0
+#define DECEL_SLOW_MS    20.0
+#define DECEL_MIN_SLOW   3
+#define DECEL_FADE_MAX   40
+#define DECEL_KEEP_MIN   10
 
 static int device = -1;
 static mach_timebase_info_data_t timebase;
@@ -1276,13 +1282,82 @@ wallpaper_start(const uint64_t *times, size_t count, uint64_t released)
 	return i > 0 && ticks >= WALLPAPER_TICKS && times[i] >= released ? i + 1 : count;
 }
 
+/* UIKit's scroll-deceleration tail (optionally followed by a short 120 Hz scrollbar fade-out run) after input ends. */
+static size_t
+decel_tail_start(const uint64_t *times, size_t count, uint64_t released)
+{
+	size_t i, tail = count, slow = 0;
+	double max_gap = 0.0;
+	bool used_fade_skip = false;
+
+	if (count < 2) {
+		return count;
+	}
+	i = count - 1;
+	while (i > 0 && times[i - 1] >= released) {
+		double gap = abs_to_ms(times[i] - times[i - 1]);
+
+		if (gap > DECEL_MIN_MS) {
+			slow++;
+			if (gap > max_gap) {
+				max_gap = gap;
+			}
+			tail = i;
+			i--;
+		} else {
+			size_t j = i, fast_len;
+
+			while (j > 0 && times[j - 1] >= released && abs_to_ms(times[j] - times[j - 1]) <= DECEL_MIN_MS) {
+				j--;
+			}
+			fast_len = i - j;
+			if (fast_len == 1 && j > 0 && times[j - 1] >= released &&
+			    abs_to_ms(times[j] - times[j - 1]) > DECEL_MIN_MS) {
+				i = j;
+				continue;
+			} else if (!used_fade_skip && fast_len <= DECEL_FADE_MAX) {
+				size_t k = j, cslow = 0, cfast = 0;
+
+				while (k > 0 && times[k - 1] >= released) {
+					if (abs_to_ms(times[k] - times[k - 1]) > DECEL_MIN_MS) {
+						cslow++;
+						cfast = 0;
+						k--;
+					} else if (cfast == 0 && k > 1 && times[k - 2] >= released &&
+					    abs_to_ms(times[k - 1] - times[k - 2]) > DECEL_MIN_MS) {
+						cfast = 1;
+						k--;
+					} else {
+						break;
+					}
+				}
+				if (cslow >= DECEL_MIN_SLOW) {
+					used_fade_skip = true;
+					i = j;
+					continue;
+				}
+				break;
+			} else {
+				break;
+			}
+		}
+	}
+	if (tail < count && tail >= DECEL_KEEP_MIN &&
+	    ((slow >= DECEL_MIN_SLOW && max_gap >= DECEL_SLOW_MS) ||
+	     (slow >= 2 && !used_fade_skip && max_gap >= 25.0))) {
+		return tail;
+	}
+	return count;
+}
+
 static uint64_t
 motion_summary(uint64_t *times, size_t capacity, uint64_t started, uint64_t released, uint64_t ended, bool home,
-    char *text, size_t size)
+    bool decel, char *text, size_t size)
 {
 	size_t bytes = capacity * sizeof(*times);
-	size_t first = 0, count, within = 0, frames;
-	double active_ms;
+	size_t first = 0, count, within = 0, missed = 0, frames, motion_frames, decel_frames, motion_intervals;
+	double active_ms, lead_ms, decel_ms, motion_span_ms, motion_fps;
+	char decel_str[64] = "";
 	bool wallpaper;
 
 	if (sysctlbyname(FRAME_HISTORY, times, &bytes, NULL, 0) != 0 || bytes % sizeof(*times) != 0 ||
@@ -1305,17 +1380,35 @@ motion_summary(uint64_t *times, size_t capacity, uint64_t started, uint64_t rele
 	count -= first;
 	frames = home ? wallpaper_start(times, count, released) : count;
 	wallpaper = frames < count;
+	motion_frames = decel ? decel_tail_start(times, frames, released) : frames;
 	const uint64_t active_end = times[frames - 1];
 	active_ms = abs_to_ms(active_end - started);
+	lead_ms = times[0] > started ? abs_to_ms(times[0] - started) : 0.0;
+	decel_frames = frames - motion_frames;
+	decel_ms = decel_frames > 0 ? abs_to_ms(times[frames - 1] - times[motion_frames - 1]) : 0.0;
+	motion_span_ms = motion_frames >= 2 ? abs_to_ms(times[motion_frames - 1] - times[0]) : 0.0;
 	for (size_t i = 0; i + 1 < frames; i++) {
+		double gap_ms;
+
 		times[i] = times[i + 1] - times[i];
-		within += abs_to_ms(times[i]) < 18;
+		gap_ms = abs_to_ms(times[i]);
+		within += gap_ms < 18;
+		if (i + 1 < motion_frames) {
+			missed += gap_ms > MOTION_MISS_MS;
+		}
 	}
 	frames--;  /* both ends of each measured interval are inside the motion window */
+	motion_intervals = motion_frames > 1 ? motion_frames - 1 : 0;
+	motion_fps = (motion_intervals > 0 && motion_span_ms > 0) ? (double)motion_intervals * 1000.0 / motion_span_ms : 0.0;
+	if (decel_frames > 0) {
+		snprintf(decel_str, sizeof(decel_str), ", decel %zu frames %.0f ms", decel_frames, decel_ms);
+	}
 	qsort(times, frames, sizeof(*times), compare_intervals);
-	snprintf(text, size, "frames %zu, %zu%% within 18 ms, longest %u ms, 95%% under %u ms, active %.0f ms%s",
+	snprintf(text, size,
+	    "frames %zu, %zu%% within 18 ms, longest %u ms, 95%% under %u ms, active %.0f ms, lead %.0f ms, motion %.1f fps (%zu missed)%s%s",
 	    frames, within * 100 / frames, (unsigned)abs_to_ms(times[frames - 1]),
-	    (unsigned)abs_to_ms(times[(95 * frames - 1) / 100]) + 1, active_ms, wallpaper ? " (wallpaper tail excluded)" : "");
+	    (unsigned)abs_to_ms(times[(95 * frames - 1) / 100]) + 1, active_ms, lead_ms, motion_fps, missed,
+	    decel_str, wallpaper ? " (wallpaper tail excluded)" : "");
 	return active_end;
 }
 
@@ -1347,7 +1440,7 @@ run(const char *path)
 	}
 	began = now_ms();
 	while (fgets(line, sizeof(line), f) != NULL) {
-		char *hash = strchr(line, '#'), *field[4] = { NULL }, *w[12], why[256] = "", is[256] = "", frames[192], fsum[160],
+		char *hash = strchr(line, '#'), *field[4] = { NULL }, *w[12], why[256] = "", is[256] = "", frames[192], fsum[320],
 		    cpu[192] = "", actcopy[256];
 		struct condition pre[CONDITIONS], post[CONDITIONS];
 		int fields = 0, npre, npost, nw = 0, page_before;
@@ -1498,8 +1591,10 @@ run(const char *path)
 		if (history != NULL) {
 			bool home = ok && !was_still && input_action && changed[0] != 0 && s.locked == 0 && s.cc == 0 &&
 			    s.switcher == 0 && strcmp(s.front, "-") == 0;
+			bool decel = ok && !home && input_action && nw > 0 && strcmp(w[0], "swipe") == 0 && changed[0] == 0;
 
-			uint64_t active_end = motion_summary(history, history_capacity, started, released, ended, home, fsum, sizeof(fsum));
+			uint64_t active_end = motion_summary(history, history_capacity, started, released, ended, home, decel,
+			    fsum, sizeof(fsum));
 			if (timeline_on && input_action && active_end != 0) {
 				printf("tl: B %.0f %.0f %s\n", start * 1000, abs_to_ms(active_end) * 1000, field[0]);
 			}
