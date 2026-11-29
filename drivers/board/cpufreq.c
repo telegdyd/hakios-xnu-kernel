@@ -143,6 +143,8 @@ raise_domain(uint32_t domain, uint32_t cores)
  * epss-l3), which the boot loader leaves at row 0. Raising it changed nothing measured: the chase 7.28 ns against 7.21
  * after, SpringBoard's turn after a tap on an icon 188-193 ms against 190-230 (logs/182753-run.log in hakios-sm7325;
  * a first look, 8.11 against 6.83, did not come again). So it is left where the boot loader put it.
+ * On the SM8450 (soc cpufreq { l3 }) the boot loader leaves the vote at row 13 of 0-14, 1555 of 307-1651 MHz
+ * (run-20261129-194305); l3=1 there hung the boot before USB came up. Use l3_probe=1 only.
  */
 #define L3_EPSS                 0x18590000
 #define L3_CHASE_BYTES          (2u << 20)
