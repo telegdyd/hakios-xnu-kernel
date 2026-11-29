@@ -714,11 +714,21 @@ sysctl_fb_video_test SYSCTL_HANDLER_ARGS
 }
 SYSCTL_PROC(_kern_hakios, OID_AUTO, fb_video_test, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, sysctl_fb_video_test,
     "I", "fb_video: a test's two-plane surface shown as a video under every frame (root; 0 off)");
-SYSCTL_UINT(_kern_hakios, OID_AUTO, fb_flip, CTLFLAG_RW | CTLFLAG_LOCKED, &gFlip, 0, "fb_flip: frames shown by flipping between two buffers");
+SYSCTL_UINT(_kern_hakios, OID_AUTO, fb_flip, CTLFLAG_RW | CTLFLAG_LOCKED, &gFlip, 0, "fb_flip: frames shown by flipping between buffers");
 #define FLIP_SPLASH_KEEP        0x4000                  /* the end of the firmware's display memory: its DSI command buffer */
 #define FLIP_CTL                0                       /* CTL0, which drives the panel's interface (kern.hakios.fb_dpu) */
 #define FLIP_TAKEN_MS           100
 #define FLIP_TIMED              16                      /* the first so many flips are timed to when they are taken */
+#define FLIP_BUFFERS            3
+/*
+ * Boot-arg fb_flip_buffers=2: fb_flip's two buffers only, as before. By default a third, of ordinary memory below 4 GB in
+ * one physical piece (the display's stream is not translated: the controller reads physical addresses), is taken as
+ * well. With two, the buffer the controller left is written again only once the last flip is taken, and the presenter
+ * waited for that before the GPU's copy, on about 40% of the frames 3-5 ms each (UI-PERF-PLAN.md Task 20). With three
+ * there is always one that is neither read nor about to be: the copy goes there at once, and the presenter waits for
+ * the last flip, if still pending, only after the GPU is done with the copy, right before the next flip.
+ */
+static TUNABLE(uint32_t, gFlipBuffers, "fb_flip_buffers", FLIP_BUFFERS);
 static uint32_t gFlipState;
 static const uint8_t * volatile gScreenBase;   /* the fb_flip buffer the controller reads (NULL: the panel's own memory) */
 static volatile uint32_t gScreenRowBytes;
@@ -934,14 +944,15 @@ public:
 	/* fb_flip */
 	bool            fFlipTried, fFlipPending;
 	int             fFlipShown;             /* the buffer the controller reads (-1: the panel's own memory) */
-	unsigned        fFlipPipeCount;
+	int             fFlipBefore;            /* while a flip is pending: the buffer it leaves, still read until then */
+	unsigned        fFlipPipeCount, fFlipBuffers;
 	uint32_t        fFlipPipe[2], fFlipHomeStride[2], fFlipFlush, fFlipRowBytes, fFlipWrittenLine, fFlipCount;
-	uint64_t        fFlipPhys[2], fFlipWritten;
-	IOMemoryDescriptor * fFlipMemory[2];
-	IOMemoryMap *   fFlipMap[2];
-	uint8_t *       fFlipBase[2];
-	uint32_t        fStatFlips, fStatFlipsHome, fStatFlipNotFull, fStatFlipWaited;
-	uint64_t        fStatFlipWait;
+	uint64_t        fFlipPhys[FLIP_BUFFERS], fFlipWritten;
+	IOMemoryDescriptor * fFlipMemory[FLIP_BUFFERS];
+	IOMemoryMap *   fFlipMap[FLIP_BUFFERS];
+	uint8_t *       fFlipBase[FLIP_BUFFERS];
+	uint32_t        fStatFlips, fStatFlipsHome, fStatFlipNotFull, fStatFlipWaited, fStatFlipWaitedAfter;
+	uint64_t        fStatFlipWait, fStatFlipWaitAfter;
 	/* fb_video */
 	struct VideoFrame {
 		bool            valid;
@@ -951,7 +962,7 @@ public:
 		uint32_t        lumaPitch, chromaPitch;
 		uint32_t        chromaOffset;           /* from the buffer's start */
 	}               fVideoNext;             /* the frame of the next flip's, put into the target's video buffer */
-	uint64_t        fVideoRegionPhys, fVideoRegionSize, fVideoPhys[2], fVideoBufferSize;
+	uint64_t        fVideoRegionPhys, fVideoRegionSize, fVideoPhys[FLIP_BUFFERS], fVideoBufferSize;
 	bool            fVideoOn, fVideoFull;   /* the controller shows a video now, and its range ('420f' vs '420v') */
 	unsigned        fVideoLMs;              /* the mixers CTL0 drives (the boot loader's: 2) */
 	uint32_t        fVideoUIStage;          /* the frame's stage in them (the boot loader's VIG0's) */
@@ -1041,7 +1052,7 @@ public:
 	void checkOnGPU(void);
 	void panelForProcessor(void);
 	bool flipSetUp(void);
-	bool flipTaken(uint32_t milliseconds);
+	bool flipTaken(uint32_t milliseconds, bool after = false);
 	void flipTo(int buffer);
 	void flipOff(const char * why);
 	void flipHome(void);
@@ -2550,10 +2561,34 @@ IOMobileFramebuffer::flipSetUp(void)
 		}
 		fFlipBase[i] = (uint8_t *) fFlipMap[i]->getVirtualAddress();
 	}
+	fFlipBuffers = 2;
+	fFlipBefore = -1;
+	if (gFlipBuffers >= 3) {
+		/* the third: one physical piece below 4 GB (SSPP_SRC0_ADDR is 32 bits), write-combined as the two */
+		IOBufferMemoryDescriptor * third = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
+		    kIODirectionInOut | kIOMemoryPhysicallyContiguous | kIOMapWriteCombineCache, size, 0xfffff000ULL);
+		uint64_t phys = third != NULL ? third->getPhysicalSegment(0, NULL, kIOMemoryMapperNone) : 0;
+
+		if (third == NULL || phys == 0 || (phys & 63) != 0 || phys + size > (1ULL << 32)) {
+			IOLog("MiniIOMobileFramebuffer: fb_flip: no memory for a third buffer (%llu bytes in one piece below 4 GB, at "
+			    "%#llx): two\n", size, phys);
+			OSSafeReleaseNULL(third);
+		} else {
+			fFlipBase[2] = (uint8_t *) third->getBytesNoCopy();
+			bzero(fFlipBase[2], (size_t) size);
+			/* (nothing of it left in the processors' caches by its other, cached mapping: the GPU writes it from now on) */
+			flush_dcache64((addr64_t) phys, (unsigned) size, TRUE);
+			fFlipMemory[2] = third;
+			fFlipMap[2] = NULL;
+			fFlipPhys[2] = phys;
+			fFlipBuffers = 3;
+		}
+	}
 	gFlipState = 1;
 	gFlipFramebuffer = this;
-	IOLog("MiniIOMobileFramebuffer: fb_flip: frames into %#llx and %#llx (rows of %u bytes) in turn; %u pipes, CTL%u flush "
-	    "bits %#x\n", fFlipPhys[0], fFlipPhys[1], fFlipRowBytes, fFlipPipeCount, FLIP_CTL, fFlipFlush);
+	IOLog("MiniIOMobileFramebuffer: fb_flip: frames into %#llx, %#llx and %#llx (%u buffers; rows of %u bytes) in turn; %u "
+	    "pipes, CTL%u flush bits %#x\n", fFlipPhys[0], fFlipPhys[1], fFlipBuffers == 3 ? fFlipPhys[2] : 0, fFlipBuffers,
+	    fFlipRowBytes, fFlipPipeCount, FLIP_CTL, fFlipFlush);
 	return true;
 }
 
@@ -2583,9 +2618,11 @@ IOMobileFramebuffer::videoSetUp(void)
 	}
 	fVideoRegionPhys = start;
 	fVideoRegionSize = end - start;
-	fVideoBufferSize = (fVideoRegionSize / 2) & ~0xfffULL;
-	fVideoPhys[0] = start;
-	fVideoPhys[1] = start + fVideoBufferSize;
+	/* (a part for each of fb_flip's buffers: with three, a 1080p video's planes still fit one) */
+	fVideoBufferSize = (fVideoRegionSize / (fFlipBuffers == 3 ? 3 : 2)) & ~0xfffULL;
+	for (unsigned i = 0; i < FLIP_BUFFERS; i++) {
+		fVideoPhys[i] = start + i * fVideoBufferSize;
+	}
 	fVideoLMs = 0;
 	for (unsigned m = 0; m < 5; m++) {
 		uint32_t layer = mdssRead(ctl + CTL_LAYER0 + 4 * m);
@@ -2619,8 +2656,8 @@ IOMobileFramebuffer::videoSetUp(void)
 	}
 	gVideoState = 1;
 	IOLog("MiniIOMobileFramebuffer: fb_video: videos by VIG2/VIG3 under the frame (stage %u of %u mixers, op %#x, blend "
-	    "%#x/%#x), from video memory %#llx and %#llx (%llu bytes each); scaler version %#x\n", stage, fVideoLMs,
-	    fVideoHomeLMOp[0], fVideoHomeBlend[0][0], fVideoHomeBlend[0][1], fVideoPhys[0], fVideoPhys[1], fVideoBufferSize,
+	    "%#x/%#x), from video memory %#llx on (%u parts of %llu bytes); scaler version %#x\n", stage, fVideoLMs,
+	    fVideoHomeLMOp[0], fVideoHomeBlend[0][0], fVideoHomeBlend[0][1], fVideoPhys[0], fFlipBuffers, fVideoBufferSize,
 	    mdssRead(kDPUPipes[2].offset + VIG_SCALER + QSEED3_HW_VERSION));
 	return true;
 }
@@ -2851,7 +2888,7 @@ IOMobileFramebuffer::videoProgram(int buffer)
 
 /* Whether the last flush has been taken, waiting so long at most. */
 bool
-IOMobileFramebuffer::flipTaken(uint32_t milliseconds)
+IOMobileFramebuffer::flipTaken(uint32_t milliseconds, bool after)
 {
 	uint32_t ctl = kDPUCTLs[FLIP_CTL];
 	uint64_t began = mach_absolute_time(), until;
@@ -2869,7 +2906,10 @@ IOMobileFramebuffer::flipTaken(uint32_t milliseconds)
 		waited = true;
 		IODelay(20);
 	}
-	if (waited) {
+	if (waited && after) {
+		fStatFlipWaitedAfter++;
+		fStatFlipWaitAfter += mach_absolute_time() - began;
+	} else if (waited) {
 		fStatFlipWaited++;
 		fStatFlipWait += mach_absolute_time() - began;
 	}
@@ -2895,6 +2935,7 @@ IOMobileFramebuffer::flipTo(int buffer)
 	mdssWrite(ctl + CTL_FLUSH, fFlipFlush | videoFlush);
 	fFlipWritten = mach_absolute_time();
 	fFlipWrittenLine = flipLine();
+	fFlipBefore = fFlipShown;
 	fFlipShown = buffer;
 	gScreenRowBytes = stride;
 	gScreenBase = buffer >= 0 ? fFlipBase[buffer] : NULL;
@@ -2954,7 +2995,7 @@ IOMobileFramebuffer::flipHome(void)
 		loader_log_line("fb_flip: at the end the display's hardware is off\n");
 		return;
 	}
-	if (fFlipShown < 0 || fFlipShown > 1 || fBase == NULL) {
+	if (fFlipShown < 0 || fFlipShown >= (int) fFlipBuffers || fBase == NULL) {
 		if (fVideoOn) {
 			fVideoNext.valid = false;
 			mdssWrite(ctl + CTL_FLUSH, videoProgram(-1));
@@ -3107,7 +3148,12 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 	bool onGPU = false;
 
 	if (mdss && gGPUPresent && gFlip && fPanelPhys != 0 && (fFlipTried ? gFlipState == 1 : flipSetUp())) {
-		if (fFlipPending && !flipTaken(FLIP_TAKEN_MS)) {
+		if (fFlipBuffers == 3) {
+			/* one neither read now nor left by a flip still pending: no wait here (the flip's own comes after the copy) */
+			for (int b = 0; b < 3 && target < 0; b++) {
+				target = b != fFlipShown && !(fFlipPending && b == fFlipBefore) ? b : -1;
+			}
+		} else if (fFlipPending && !flipTaken(FLIP_TAKEN_MS)) {
 			flipOff("a flush not taken in 100 ms");
 		} else {
 			target = fFlipShown == 0 ? 1 : 0;
@@ -3317,13 +3363,19 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 	 * processors drew there; after the swap is handed on, so the next frame is drawn meanwhile.
 	 */
 	if (mdss && onGPU && fFlipTried && target != fFlipShown) {
-		if (MiniIOSurfacePresentDone(gLastPresent, FLIP_TAKEN_MS)) {
-			flipTo(target);
-		} else {
+		if (!MiniIOSurfacePresentDone(gLastPresent, FLIP_TAKEN_MS)) {
 			flipOff("the GPU not done with a frame in 100 ms");
+		} else if (fFlipPending && !flipTaken(FLIP_TAKEN_MS, true)) {
+			flipOff("a flush not taken in 100 ms");     /* (three buffers: the last flip's wait, after the copy) */
+		} else {
+			flipTo(target);
 		}
 	} else if (mdss && !onGPU && fFlipTried && fFlipShown >= 0) {
-		flipTo(-1);
+		if (fFlipPending && !flipTaken(FLIP_TAKEN_MS, true)) {
+			flipOff("a flush not taken in 100 ms");
+		} else {
+			flipTo(-1);
+		}
 	}
 	drawn = mach_absolute_time();
 	if (recorded != NULL) {
@@ -3385,11 +3437,12 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 			bzero(fStatRefused, sizeof(fStatRefused));
 			if (fFlipTried && (gFlipState == 1 || fStatFlips != 0)) {
 				IOLog("MiniIOMobileFramebuffer: fb_flip: %u flips (%u back to the panel's memory), %u frames not covering the "
-				    "panel; %u waited for the last flush to be taken, %llu us each; shown now %d\n", fStatFlips,
-				    fStatFlipsHome, fStatFlipNotFull, fStatFlipWaited,
-				    fStatFlipWaited ? micros(fStatFlipWait) / fStatFlipWaited : 0, fFlipShown);
-				fStatFlips = fStatFlipsHome = fStatFlipNotFull = fStatFlipWaited = 0;
-				fStatFlipWait = 0;
+				    "panel; %u waited for the last flush to be taken, %llu us each; %u after the copy, %llu us each (%u "
+				    "buffers); shown now %d\n", fStatFlips, fStatFlipsHome, fStatFlipNotFull, fStatFlipWaited,
+				    fStatFlipWaited ? micros(fStatFlipWait) / fStatFlipWaited : 0, fStatFlipWaitedAfter,
+				    fStatFlipWaitedAfter ? micros(fStatFlipWaitAfter) / fStatFlipWaitedAfter : 0, fFlipBuffers, fFlipShown);
+				fStatFlips = fStatFlipsHome = fStatFlipNotFull = fStatFlipWaited = fStatFlipWaitedAfter = 0;
+				fStatFlipWait = fStatFlipWaitAfter = 0;
 			}
 			/* fb_video: frames with a video on the controller, and whether the panel's interface ran short meanwhile */
 			if (mdss && gVideoState == 1 && (fStatVideoFrames != 0 || fVideoOn)) {

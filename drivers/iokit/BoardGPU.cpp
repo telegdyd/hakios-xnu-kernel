@@ -493,7 +493,7 @@ static TUNABLE(uint32_t, gGPUPresentMode, "fb_gpu", 1);
 #define PRESENT_SLOTS           16             /* submissions of ours the GPU may be at, at most */
 #define PRESENT_SLOT_WORDS      512             /* commands of one; its last 4 words: the GPU's clock at its start and end */
 #define PRESENT_MAPS            12              /* surfaces kept in the GPU's address space (fb_video: a decoder's pool of frames too) */
-#define PRESENT_TARGETS         3               /* memories frames are put into: the panel's, fb_flip's two */
+#define PRESENT_TARGETS         4               /* memories frames are put into: the panel's, fb_flip's (up to three) */
 #define PRESENT_IDLE_MS         1000            /* ... one not shown for so long is let go */
 #define PRESENT_WAIT_MS         200             /* for a slot or a mapping the GPU is still at */
 
