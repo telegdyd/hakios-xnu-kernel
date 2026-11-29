@@ -541,6 +541,16 @@ CommandBuffer::~CommandBuffer() {
         queue_.giveBuffer(std::move(profileStamps_));
         queue_.giveBuffer(std::move(drawStamps_));
     }
+    // (the pass record and the draw streams are the processor's memory alone, which the GPU never reads: given back
+    // whether the buffer finished or not, so long as the queue is still there to take them)
+    if (owner_ != nullptr) {
+        retirePass();
+        if (sparePass_ != nullptr) {
+            CommandQueue::SpareRecord r{std::move(sparePass_), drawBody_.release(), drawBodySys_.release()};
+            std::lock_guard<std::mutex> g(queue_.poolLock_);
+            if (queue_.spareRecords_.size() < kSpareStreams) queue_.spareRecords_.push_back(std::move(r));
+        }
+    }
 }
 
 void CommandBuffer::finish(Status s, bool recycle) {
@@ -691,6 +701,16 @@ CommandQueue::~CommandQueue() {
 
 std::shared_ptr<CommandBuffer> CommandQueue::commandBuffer() {
     std::shared_ptr<CommandBuffer> cb(new CommandBuffer(shared_from_this()));
+    {
+        std::lock_guard<std::mutex> g(poolLock_);
+        if (!spareRecords_.empty()) {
+            SpareRecord& r = spareRecords_.back();
+            cb->sparePass_ = std::move(r.pass);   // (its streams set to this buffer's chip as a pass opens: draw)
+            cb->drawBody_.adopt(std::move(r.body));
+            cb->drawBodySys_.adopt(std::move(r.bodySys));
+            spareRecords_.pop_back();
+        }
+    }
     std::lock_guard<std::mutex> g(lock_);
     if (!spareStreams_.empty()) {
         cb->stream_.adopt(std::move(spareStreams_.back()));

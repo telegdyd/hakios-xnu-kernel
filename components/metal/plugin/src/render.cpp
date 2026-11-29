@@ -3018,20 +3018,13 @@ void encodeBytes(pm4::Stream& stream, uint64_t from, uint64_t to, uint64_t lengt
 
 }  // namespace render
 
-// a pass's words onto the command buffer's stream, packet by packet, behind a NOP that marks where an encoder began
-// (for whoever reads the stream back)
+// a pass's words onto the command buffer's stream behind a NOP that marks where an encoder began (for whoever reads
+// the stream back). Copied as they are: FROM is whole packets made by Stream, each header already what registers() or
+// packet() would write again -- taken apart and written again packet by packet, a draw's 588 words were 6% of the
+// window server's render thread on the A730, which keeps every draw's state (no deduplication there).
 void appendStream(pm4::Stream& to, const pm4::Stream& from) {
-    const std::vector<uint32_t>& w = from.words();
     to.packet(pm4::kNop, nullptr, 0);
-    for (size_t i = 0; i < w.size();) {
-        pm4::Header h = pm4::decode(w[i]);
-        if (h.kind == pm4::Header::kRegisters) {
-            to.registers(h.reg, &w[i + 1], h.count);
-        } else {
-            to.packet(h.opcode, h.count ? &w[i + 1] : nullptr, h.count);
-        }
-        i += 1 + h.count;
-    }
+    to.append(from);
 }
 
 // appendStream for the draws of one pass, leaving out every register write that puts the value the register already

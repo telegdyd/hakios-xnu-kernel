@@ -475,6 +475,13 @@ private:
     std::mutex poolLock_;
     std::unordered_map<uint64_t, std::vector<std::shared_ptr<Buffer>>> freeBuffers_;   // by size: giveSlabs', giveBuffer's
     uint64_t freeBytes_ = 0;
+    // (under poolLock_) a destroyed command buffer's pass record and draw streams, processor memory alone, for the next
+    // one: freed with each buffer, their large blocks went back to the system by madvise, 1% of the render thread
+    struct SpareRecord {
+        std::unique_ptr<CommandBuffer::OpenPass> pass;
+        std::vector<uint32_t> body, bodySys;
+    };
+    std::vector<SpareRecord> spareRecords_;
     struct Resident { std::vector<uint32_t> words; std::shared_ptr<Buffer> buffer; };
     std::unordered_multimap<const uint32_t*, Resident> resident_;   // (under lock_) programBuffer's
     uint64_t residentBytes_ = 0;

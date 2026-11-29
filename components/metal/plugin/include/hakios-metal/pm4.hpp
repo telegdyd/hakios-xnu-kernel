@@ -85,6 +85,11 @@ public:
     void indirect(uint64_t address, uint32_t words);
     // any type-7 packet: OPCODE with WORDS after its header (the compute dispatch's packets, compute.cpp)
     void packet(uint32_t opcode, const uint32_t* words, uint32_t count);
+    // another stream's packets, word for word, after this one's (whole packets: what Stream writes)
+    void append(const Stream& other) {
+        ready();
+        words_.insert(words_.end(), other.words_.begin(), other.words_.end());
+    }
 
     const std::vector<uint32_t>& words() const { return words_; }
     size_t size() const { return words_.size(); }
