@@ -203,9 +203,10 @@ l3_raise(void)
 		used += snprintf(line + used, sizeof(line) - (size_t)used, " %u:%u", row, khz / 1000);
 	}
 	if (probe) {
-		tell("l3: frequency table (row:MHz)%s\n", line);
+		tell("l3: frequency table (row:MHz)%s; the vote at +%#x reads %u\n", line, vote, *(volatile uint32_t *)(base + vote));
 		used = 0;
-		for (uint32_t off = 0; off < 0x400 && used < (int)sizeof(line) - 24; off += 4) {
+		/* (only the SM7325's block is read word by word: an SM8450's is its RIMPS firmware's too, and a boot with the dump and the raise hung before USB) */
+		for (uint32_t off = 0; hakios_board()->cpufreq.l3 == 0 && off < 0x400 && used < (int)sizeof(line) - 24; off += 4) {
 			uint32_t w;
 
 			if (off >= 0x100 && off < 0x300) {
