@@ -47,6 +47,9 @@
 #include <mach/mach_time.h>
 #include <mach/vm_param.h>
 extern "C" void flush_dcache64(addr64_t addr, unsigned count, int phys);
+/* osfmk/arm/pmap/pmap.c: whether programs have touched a page (VM_MEM_REFERENCED, VM_MEM_MODIFIED), and that cleared */
+extern "C" boolean_t pmap_clear_refmod_unwired(ppnum_t pn);
+extern "C" unsigned int pmap_get_refmod(ppnum_t pn);
 #include <sys/systm.h>
 #include <sys/sysctl.h>
 
@@ -267,6 +270,22 @@ gpuRefusalSaid(void)
 #define GPU_ASK_AGAIN_US        200             /* while waiting for the core: how long between two looks at how far it is */
 #define GPU_PUSH_AGAIN_MS       16              /* a surface is pushed out of the cache again for a submission this long after the last (4 ms was 8 MB a submission, 2.4 GB/s on the home screen; 100 ms left a writer that does not say so stale for a tenth of a second, black or old blocks that flicker: one frame) */
 
+/*
+ * boot-arg gpu_push_track (default 1): a surface of our own memory is pushed out of the cache before a submission only
+ * where a program has read or written its pages since the last push (all of it the first time). Neither its seed nor
+ * the time since the last push (GPU_PUSH_AGAIN_MS) counts: a lock without a touch leaves nothing in the cache, and a
+ * touch without a lock is seen all the same. The pmap says which pages were touched: each push takes the access flag
+ * and write access from the programs' mappings of the pages it pushes (pmap_clear_refmod_unwired), so a program that
+ * reads or writes one afterwards faults once and the page is marked (arm_fast_fault). The window server's ~10 MB screen
+ * surfaces, which only the GPU draws, came round every ~25 ms at 120 Hz and were pushed out on every use: 5-11 MB and
+ * 160-340 us a submission. A read counts as a touch too: a program's cached lines of a page the GPU then draws again
+ * would be the old picture. 0: the rule before, by seed, mapping and age.
+ */
+static TUNABLE(uint32_t, gGPUPushTrack, "gpu_push_track", 1);
+#define GPU_PAGE_TOUCHED        0x03            /* pmap_get_refmod(): VM_MEM_MODIFIED | VM_MEM_REFERENCED */
+#define GPU_PUSH_MAKERS         8               /* makers of surfaces the 5-second line names (the rest: "others") */
+enum { GPU_PUSH_SEED, GPU_PUSH_FIRST, GPU_PUSH_TOUCHED, GPU_PUSH_SEEN, GPU_PUSH_AGE, GPU_PUSH_REASONS };
+
 static IOLock * gGPULock;                       /* around everything that is the GPU's (hakios_gpu_...) */
 static bool gGPUReported;
 /* gpu_irq_wait=0: keep polling even with gpu_irq=1 (default 1: sleep on completion interrupts). */
@@ -293,7 +312,36 @@ static struct {
 	uint32_t made, given_again;             /* buffers of their own made for programs, and of those kept ones given again */
 	uint64_t making;                        /* ... and the time it took to make the others */
 	uint32_t shownWaits;                    /* submissions that waited for the display's copy of a surface they draw into */
+	/*
+	 * Of `flushed`, surfaces' bytes by why they were pushed out and by their makers (GPU_PUSH_MAKERS of them; the rest
+	 * together as "others"), and the surfaces' bytes that gpu_push_track found nobody had touched and left alone.
+	 */
+	struct {
+		char name[17];
+		uint64_t by[GPU_PUSH_REASONS];
+	} makers[GPU_PUSH_MAKERS + 1];
+	uint64_t untouched;
+	uint32_t rearmed, refused;              /* pages given back to the pmap's watch; surfaces it would not watch (wired) */
+	uint64_t rearming;                      /* ... and the time that took */
 } gGPUStat;
+
+/* With the lock held: BYTES of a surface of MAKER's pushed out of the cache, for REASON (gGPUStat.makers). */
+static void
+gpuPushCounted(const char * maker, unsigned reason, uint64_t bytes)
+{
+	unsigned i;
+
+	maker = maker[0] != '\0' ? maker : "?";
+	for (i = 0; i < GPU_PUSH_MAKERS && gGPUStat.makers[i].name[0] != '\0'; i++) {
+		if (strncmp(gGPUStat.makers[i].name, maker, sizeof(gGPUStat.makers[i].name)) == 0) {
+			break;
+		}
+	}
+	if (i < GPU_PUSH_MAKERS && gGPUStat.makers[i].name[0] == '\0') {
+		strlcpy(gGPUStat.makers[i].name, maker, sizeof(gGPUStat.makers[i].name));
+	}
+	gGPUStat.makers[i].by[reason] += bytes;         /* (i == GPU_PUSH_MAKERS: the others) */
+}
 
 /* Wait for the 3D core to be done with submission `fence`; with the lock held, which is let go of while waiting. */
 static bool
@@ -405,6 +453,17 @@ MiniIOSurfaceDrawn(MiniIOSurface * surface, uint64_t milliseconds)
 		IOLockUnlock(gGPULock);
 	}
 	return done;
+}
+
+void
+MiniIOSurfaceForProcessors(MiniIOSurface * surface)
+{
+	uint32_t drawn = surface->drawn;
+
+	if (drawn != 0 && drawn != surface->readDrawn && surface->kpixels != NULL && surface->info.allocSize != 0) {
+		flush_dcache64((addr64_t) (uintptr_t) surface->kpixels, surface->info.allocSize, FALSE);
+		surface->readDrawn = drawn;
+	}
 }
 
 
@@ -1498,6 +1557,12 @@ struct gpu_buffer {
 	uint64_t                        flushSize;      /* what of it is pushed out of the cache, when not all (0: all) */
 	IOMemoryMap *                   map;            /* a kHakiosHost buffer's pages in the kernel (for the cache pushes) */
 	uint32_t                        flushed;        /* the submission (fFlushes) that last looked at it for the cache: once a submission */
+	/*
+	 * gpu_push_track: a surface of our own memory's physical pages (of PAGE_SIZE, from `kernel` on), which the pmap
+	 * watches for the programs' reads and writes (submit); NULL: not watched, the rule before (by seed, `seen` and age)
+	 */
+	ppnum_t *                       pages;
+	uint32_t                        pageCount;
 };
 
 /*
@@ -1577,6 +1642,7 @@ class HakiosGPUUserClient : public IOUserClient
 	IOReturn clientSurfaceBuffer(MiniIOSurface * s, struct hakios_surface * request, uint64_t began);
 	IOReturn gemInfo(struct msm_gem_info * request);
 	IOReturn submit(struct msm_gem_submit * request);
+	bool pushTouched(struct gpu_buffer * b, uint64_t began);
 	IOReturn show(const struct hakios_show * request);
 
 public:
@@ -1638,6 +1704,11 @@ HakiosGPUUserClient::freeBuffer(struct gpu_buffer * slot)
 	slot->surface = NULL;
 	slot->map = NULL;
 	slot->client = false;
+	slot->pages = NULL;
+	if (b->pages != NULL) {
+		IODelete(b->pages, ppnum_t, b->pageCount);
+		b->pages = NULL;
+	}
 	fBufferCount--;
 	fBufferBytes -= b->size;
 
@@ -1894,6 +1965,8 @@ HakiosGPUUserClient::newBuffer(IOMemoryDescriptor * memory, uint64_t from, uint6
 	b->surface = NULL;
 	b->map = NULL;
 	b->client = false;
+	b->pages = NULL;
+	b->pageCount = 0;
 	fBufferCount++;
 	fBufferBytes += size;
 	return b;
@@ -2168,6 +2241,21 @@ HakiosGPUUserClient::surfaceBuffer(struct hakios_surface * request)
 		return kIOReturnSuccess;
 	}
 
+	/* gpu_push_track: the pixels' physical pages, for the pmap's word on who has touched them (the memory is wired) */
+	uint32_t pageCount = (uint32_t) (size / PAGE_SIZE);
+	ppnum_t * pages = gGPUPushTrack ? IONew(ppnum_t, pageCount) : NULL;
+
+	for (uint32_t i = 0; pages != NULL && i < pageCount; i++) {
+		IOByteCount got = 0;
+		addr64_t phys = s->memory->getPhysicalSegment(PAGE_SIZE + (uint64_t) i * PAGE_SIZE, &got, kIOMemoryMapperNone);
+
+		if (phys == 0 || (phys & PAGE_MASK) != 0) {
+			IODelete(pages, ppnum_t, pageCount);
+			pages = NULL;
+			break;
+		}
+		pages[i] = (ppnum_t) (phys >> PAGE_SHIFT);
+	}
 	IOLockLock(gGPULock);
 	for (uint32_t i = 0; i < GPU_BUFFERS; i++) {
 		if (fBuffers[i].memory != NULL && fBuffers[i].surface == s) {
@@ -2184,7 +2272,13 @@ HakiosGPUUserClient::surfaceBuffer(struct hakios_surface * request)
 		b->kernel = s->kbase + PAGE_SIZE;
 		b->flushSize = size;
 		b->surface = s;
+		b->pages = pages;
+		b->pageCount = pageCount;
+		pages = NULL;
 		gGPUStat.surfaces++;
+	}
+	if (pages != NULL) {
+		IODelete(pages, ppnum_t, pageCount);
 	}
 	gGPUStat.taking += mach_absolute_time() - began;
 	IOLockUnlock(gGPULock);
@@ -2433,6 +2527,67 @@ HakiosGPUUserClient::gemInfo(struct msm_gem_info * request)
 	return ret;
 }
 
+/*
+ * gpu_push_track, with the lock held: the pages of surface buffer B that programs have read or written since its last
+ * push, out of the cache now (all of them the first time: the kernel cleared the memory through its own mapping, which
+ * the pmap does not watch). Each is given back to the pmap's watch before it is pushed, so that a touch from then on
+ * marks it again. A page the pmap will not watch (a program has its mapping wired) ends the watch of B: all of B is
+ * pushed out, and from then on by the rule before. True: B has been dealt with.
+ */
+bool
+HakiosGPUUserClient::pushTouched(struct gpu_buffer * b, uint64_t began)
+{
+	MiniIOSurface * s = b->surface;
+	uint64_t pushed = 0, start = mach_absolute_time();
+	bool all = b->pushed == 0;
+	uint32_t rearmed = 0;
+
+	for (uint32_t p = 0; p < b->pageCount;) {
+		uint32_t q = p;
+
+		while (q < b->pageCount && (all || (pmap_get_refmod(b->pages[q]) & GPU_PAGE_TOUCHED) != 0)) {
+			if (!pmap_clear_refmod_unwired(b->pages[q])) {
+				static uint32_t said;
+
+				if (said++ < 4) {
+					IOLog("HakiosGPU: surface %u (%s's, %ux%u): page %u of %u is not the pmap's to watch (wired in a "
+					    "program): pushed out of the cache by seed, mapping and age from now on\n", s->sid, s->maker,
+					    s->info.width, s->info.height, q, b->pageCount);
+				}
+				IODelete(b->pages, ppnum_t, b->pageCount);
+				b->pages = NULL;
+				b->pageCount = 0;
+				gGPUStat.refused++;
+				hakios_gpu_to_memory(b->kernel, b->flushSize ? b->flushSize : b->size);
+				gGPUStat.flushed += b->flushSize ? b->flushSize : b->size;
+				gpuPushCounted(s->maker, GPU_PUSH_FIRST, b->flushSize ? b->flushSize : b->size);
+				b->seed = s->shared()->seed;
+				b->pushed = began;
+				return true;
+			}
+			q++;
+		}
+		if (q == p) {
+			p++;
+			continue;
+		}
+		hakios_gpu_to_memory(b->kernel + (uint64_t) p * PAGE_SIZE, (uint64_t) (q - p) * PAGE_SIZE);
+		pushed += (uint64_t) (q - p) * PAGE_SIZE;
+		rearmed += q - p;
+		p = q;
+	}
+	gGPUStat.flushed += pushed;
+	gGPUStat.untouched += (uint64_t) b->pageCount * PAGE_SIZE - pushed;
+	gGPUStat.rearmed += rearmed;
+	gGPUStat.rearming += mach_absolute_time() - start;
+	if (pushed != 0) {
+		gpuPushCounted(s->maker, all ? GPU_PUSH_FIRST : GPU_PUSH_TOUCHED, pushed);
+	}
+	b->seed = s->shared()->seed;
+	b->pushed = began;
+	return true;
+}
+
 IOReturn
 HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 {
@@ -2503,6 +2658,11 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 	 * application drawing a picture that is on the screen meanwhile). A surface this program
 	 * has mapped, every time. The buffers made here need none of that, unless they are
 	 * ordinary memory (gpu_cached=1).
+	 *
+	 * With gpu_push_track (the default), a surface of our own memory goes by none of that: the
+	 * pmap says which of its pages a program has read or written since the last push, and only
+	 * those go out (pushTouched()). Nobody can write one without the pmap seeing it, locked or
+	 * not; the kernel's own reads are the kernel's to deal with (MiniIOSurfaceForProcessors()).
 	 */
 	began = mach_absolute_time();
 	nanoseconds_to_absolutetime(GPU_PUSH_AGAIN_MS * NSEC_PER_MSEC, &again);
@@ -2523,6 +2683,7 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 		if (b->surface != NULL) {
 			MiniIOSurface * s = b->surface;
 			uint32_t seed = s->shared()->seed;
+			unsigned reason;
 
 			/* a snapshot of its maker's memory (MiniIOSurface.h): taken again only when the maker has written the
 			 * surface under a lock since, and then out of the cache; never merely because time has passed, which
@@ -2535,11 +2696,19 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 				s->snapshotSeed = seed;
 				b->seed = seed;
 				b->pushed = began;
+				reason = GPU_PUSH_SEED;
+			} else if (b->pages != NULL && b->kernel != NULL && pushTouched(b, began)) {
+				continue;               /* (gpu_push_track: what programs touched, and nothing else, is out) */
 			} else if (seed == b->seed && !b->seen && began - b->pushed < again) {
 				continue;
 			} else {
+				reason = seed != b->seed ? (b->pushed == 0 ? GPU_PUSH_FIRST : GPU_PUSH_SEED) :
+				    b->seen ? GPU_PUSH_SEEN : GPU_PUSH_AGE;
 				b->seed = seed;
 				b->pushed = began;
+			}
+			if (b->kernel != NULL) {
+				gpuPushCounted(s->maker, reason, b->flushSize ? b->flushSize : b->size);
 			}
 		} else if (b->client) {
 			/* the client's own pages are ordinary memory: out of the cache every time, by their physical addresses */
@@ -2694,6 +2863,28 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 		    gGPUStat.waits, gGPUStat.waits ? waiting / NSEC_PER_USEC / gGPUStat.waits : 0, gGPUStat.over,
 		    gGPUStat.surfaces, gGPUStat.surfaces ? taking / NSEC_PER_USEC / gGPUStat.surfaces : 0, fBufferCount,
 		    fBufferBytes >> 20, gGPUStat.shownWaits);
+		{
+			/* surfaces out of the cache, by maker and why (UI-PERF-PLAN.md task 17) */
+			char line[640];
+			size_t n = 0;
+			uint64_t rearming;
+
+			absolutetime_to_nanoseconds(gGPUStat.rearming, &rearming);
+			for (unsigned i = 0; i <= GPU_PUSH_MAKERS && n < sizeof(line); i++) {
+				const uint64_t * by = gGPUStat.makers[i].by;
+
+				if (by[0] + by[1] + by[2] + by[3] + by[4] == 0) {
+					continue;
+				}
+				n += (size_t) snprintf(line + n, sizeof(line) - n, "%s%s %llu/%llu/%llu/%llu/%llu", n ? ", " : "",
+				    i < GPU_PUSH_MAKERS ? gGPUStat.makers[i].name : "others", by[GPU_PUSH_SEED] >> 10,
+				    by[GPU_PUSH_FIRST] >> 10, by[GPU_PUSH_TOUCHED] >> 10, by[GPU_PUSH_SEEN] >> 10, by[GPU_PUSH_AGE] >> 10);
+			}
+			IOLog("HakiosGPU: surfaces out of the cache, KB by maker (seed/first/touched/mapped/age): %s; gpu_push_track=%u: "
+			    "%llu KB a submission nobody had touched left alone, %u pages watched again in %llu us, %u surfaces the pmap "
+			    "would not watch\n", n ? line : "none", gGPUPushTrack, (gGPUStat.untouched >> 10) / gGPUStat.submissions,
+			    gGPUStat.rearmed, rearming / NSEC_PER_USEC, gGPUStat.refused);
+		}
 		if (gGPUFairMs != 0) {
 			uint64_t waited;
 

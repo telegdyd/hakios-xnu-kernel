@@ -1457,6 +1457,7 @@ IOMobileFramebuffer::record(MiniIOSurface * s)
 	    (uint64_t) ((header->width - 1) * REC_STEP + 2) * 4)) {
 		return;
 	}
+	MiniIOSurfaceForProcessors(s);
 	for (uint32_t y = 0; y < header->height; y++) {
 		const uint32_t * from = (const uint32_t *) (s->pixels() + (size_t) (y * REC_STEP + 1) * s->info.bytesPerRow);
 
@@ -1914,6 +1915,7 @@ IOMobileFramebuffer::drawYUV(MiniIOSurface * s, const int32_t * src, const int32
 	    chroma->height == 0) {
 		return false;
 	}
+	MiniIOSurfaceForProcessors(s);
 	if (sw <= 0 || sh <= 0) {
 		sx = sy = 0;
 		sw = (int32_t) luma->width;
@@ -1998,6 +2000,7 @@ IOMobileFramebuffer::drawLayer(MiniIOSurface * s, const int32_t * src, const int
 	bool filter = gFilter != 0;
 	RowJob job;
 
+	MiniIOSurfaceForProcessors(s);          /* (what the GPU drew since the processors last read it) */
 	if (sw <= 0 || sh <= 0) {
 		sx = sy = 0;
 		sw = (int32_t) s->info.width;
@@ -3247,6 +3250,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 				size_t n = 0;
 				const uint8_t * px = s->pixels();
 
+				MiniIOSurfaceForProcessors(s);
 				profiled++;
 				for (uint32_t y = 0; px != NULL && y < s->info.height && n + 16 < sizeof(line); y += s->info.height >= 24 ? s->info.height / 24 : 1) {
 					const uint32_t * row = (const uint32_t *) (px + (size_t) y * s->info.bytesPerRow);

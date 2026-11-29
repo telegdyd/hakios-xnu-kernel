@@ -140,6 +140,8 @@ public:
 	IOBufferMemoryDescriptor *      snapshot;
 	uint32_t                        snapshotSeed;
 	uint32_t                        drawn;          /* the GPU's last submission that names the pixels (0: none; BoardGPU.cpp) */
+	uint32_t                        readDrawn;      /* ... as it was when the processors last read them from memory (MiniIOSurfaceForProcessors) */
+	char                            maker[17];      /* the program that made the surface (BoardGPU.cpp's account of cache pushes) */
 	/*
 	 * The display's driver is copying the pixels to the panel (MiniIOMobileFramebuffer show()): a submission that has the
 	 * GPU draw into them waits until it is done (BoardGPU.cpp submit). The window server draws its next frame into the
@@ -220,6 +222,13 @@ extern "C" void MiniIOSurfaceVolatile(uint32_t * idle, uint64_t * idleBytes, uin
 void            MiniIOSurfaceClearKept(void);
 /* Wait, for so many milliseconds at most, until the GPU is done with a surface's pixels (BoardGPU.cpp). */
 bool            MiniIOSurfaceDrawn(MiniIOSurface * surface, uint64_t milliseconds);
+/*
+ * Before the kernel reads a surface's pixels on the processors (the display's processor path, its recording): what this
+ * processor's cache holds of them, out, if the GPU has drawn into them since the kernel last did so. BoardGPU.cpp pushes a
+ * surface out of the cache before a submission only when a program has touched its pages since the last push, and it does
+ * not see the kernel's own reads, so lines the kernel read before the GPU drew again would still be the old picture.
+ */
+void            MiniIOSurfaceForProcessors(MiniIOSurface * surface);
 /*
  * fb_gpu (BoardGPU.cpp): layers of a frame onto memory frames are shown from (the panel's, or one of fb_flip's buffers) by
  * the GPU's 2D engine, scaled bilinear, in its ring after what was drawn into the surfaces: a rectangle SW x SH at SX, SY

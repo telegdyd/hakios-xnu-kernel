@@ -401,7 +401,63 @@ diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
  }
  
  #if CONFIG_COREDUMP
-@@ -12243,7 +12255,8 @@ pmap_cs_lockdown_pages(vm_address_t kva, vm_size_t size, bool ppl_writable)
+@@ -7630,6 +7642,43 @@ pmap_is_modified(
+ 	return phys_attribute_test(pn, PP_ATTR_MODIFIED);
+ }
+ 
++/*
++ * HakiOS: the referenced and modified bits of a page that the kernel keeps mapped and wired (memory it shares with
++ * programs: an IOSurface's pixels, iokit/Kernel/MiniIOSurface.cpp), cleared for what programs do with it. Their mappings
++ * of it lose their access flag and write access, so their next read or write faults and sets the bits again
++ * (arm_fast_fault): pmap_get_refmod() then says whether any program has touched the page since. The kernel's own
++ * mapping is left as it is, and what the kernel does through it is not seen. (pmap_clear_refmod() does nothing for such
++ * a page: it clears the bits only when every mapping could be changed.) FALSE: the page is not one the pmap tracks, or a
++ * program's mapping of it is wired too; the bits are left as they were then. The page's PV lock is held from the first
++ * mapping changed until the bits are cleared, so a fault cannot set them in between and be lost.
++ */
++boolean_t
++pmap_clear_refmod_unwired(
++	ppnum_t pn)
++{
++#if XNU_MONITOR
++	(void)pn;
++	return FALSE;
++#else
++	pmap_paddr_t pa = ptoa(pn);
++	boolean_t cleared;
++	unsigned int pai;
++
++	if (!pa_valid(pa)) {
++		return FALSE;
++	}
++	pai = pa_index(pa);
++	pvh_lock(pai);
++	cleared = arm_force_fast_fault_with_flush_range(pn, VM_PROT_NONE,
++	    PMAP_OPTIONS_FF_LOCKED | PMAP_OPTIONS_FF_KERNEL_WIRED_KEPT, NULL);
++	if (cleared) {
++		ppattr_pa_clear_bits(pa, PP_ATTR_REFERENCED | PP_ATTR_MODIFIED);
++	}
++	pvh_unlock(pai);
++	return cleared;
++#endif
++}
++
+ 
+ /*
+  *	Set the reference bit on the specified physical page.
+@@ -8128,7 +8177,10 @@ arm_force_fast_fault_with_flush_range(
+ 		    ((options & PMAP_OPTIONS_FF_WIRED) == 0);
+ 
+ 		if (wiredskip) {
+-			result = FALSE;
++			/* HakiOS: pmap_clear_refmod_unwired() leaves the kernel's own wired mapping as it is, and goes on */
++			if (pmap != kernel_pmap || (options & PMAP_OPTIONS_FF_KERNEL_WIRED_KEPT) == 0) {
++				result = FALSE;
++			}
+ 			goto fff_skip_pve_pass1;
+ 		}
+ 
+@@ -12243,7 +12295,8 @@ pmap_cs_lockdown_pages(vm_address_t kva, vm_size_t size, bool ppl_writable)
  #if XNU_MONITOR
  	pmap_ppl_lockdown_pages(kva, size, PVH_FLAG_LOCKDOWN_CS, ppl_writable);
  #else
@@ -411,7 +467,7 @@ diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
  #endif
  }
  
-@@ -12253,7 +12266,8 @@ pmap_cs_unlockdown_pages(vm_address_t kva, vm_size_t size, bool ppl_writable)
+@@ -12253,7 +12306,8 @@ pmap_cs_unlockdown_pages(vm_address_t kva, vm_size_t size, bool ppl_writable)
  #if XNU_MONITOR
  	pmap_ppl_unlockdown_pages(kva, size, PVH_FLAG_LOCKDOWN_CS, ppl_writable);
  #else
@@ -439,6 +495,21 @@ diff --git a/osfmk/arm/pmap/pmap.h b/osfmk/arm/pmap/pmap.h
  #endif /* defined(ARM_LARGE_MEMORY) */
  
  typedef uint64_t tt_entry_t; /* translation table entry type */
+@@ -887,6 +893,14 @@ extern void CleanPoC_DcacheRegion_Force_nopreempt(vm_offset_t va, size_t length)
+ extern kern_return_t pmap_test_text_corruption(pmap_paddr_t);
+ #endif /* DEVELOPMENT || DEBUG */
+ 
++/*
++ * HakiOS: pmap_clear_refmod_unwired() (pmap.c) and its option: arm_force_fast_fault_with_flush_range() skips a wired
++ * mapping of the kernel's without counting it as left unchanged. (In the encoding space PMAP_OPTIONS_RESERVED_MASK keeps
++ * for the pmap.)
++ */
++#define PMAP_OPTIONS_FF_KERNEL_WIRED_KEPT       0x01000000
++extern boolean_t pmap_clear_refmod_unwired(ppnum_t pn);
++
+ #endif /* #ifndef ASSEMBLER */
+ 
+ #if __ARM_KERNEL_PROTECT__
 diff --git a/osfmk/arm/rtclock.c b/osfmk/arm/rtclock.c
 --- a/osfmk/arm/rtclock.c
 +++ b/osfmk/arm/rtclock.c
