@@ -6747,6 +6747,29 @@ hm_fps_note(BOOL present, double gpu, double latency, hakios_metal_cb *cb)
 				 hm_fps.waits, hm_fps.waited * 1e3, hm_fps.drawCalls, hm_fps.drawCalls ? hm_fps.drawCpu * 1e6 / hm_fps.drawCalls : 0.0,
 				 hm_fps.drawCalls ? hm_fps.coreCpu * 1e6 / hm_fps.drawCalls : 0.0);
 		}
+		{
+			/* the core's draw by section (drawprof.hpp), and what one clock read costs, for the sums' error */
+			static double readNs = -1;
+			if (readNs < 0) {
+				const double t0 = hm_now();
+				volatile uint64_t sink = 0;
+				for (int i = 0; i < 1000; i++) sink += mach_absolute_time();
+				readNs = (hm_now() - t0) * 1e6;   /* (1000 reads: microseconds over 1000 = ns each) */
+			}
+			double us[12];
+			const char *names[12];
+			const unsigned timed = hakios_metal_draw_profile(1, us, names, 12);
+			if (timed != 0) {
+				NSMutableString *line = [NSMutableString string];
+				double sum = 0;
+				for (unsigned i = 0; i < 12; i++) {
+					[line appendFormat:@"%s%s %.1f", i ? ", " : "", names[i], us[i]];
+					sum += us[i];
+				}
+				hm_print("fps: ... core draw by section over %u draws, us each: %s; %.1f in all (a clock read %.0f ns, ~17 a draw)\n", timed,
+					 [line UTF8String], sum, readNs);
+			}
+		}
 		if (hm_sampling()) hm_sample_report();
 		if (hm_timeline_on() && hm_fps.sampledBytes[0] + hm_fps.sampledBytes[1] + hm_fps.sampledBytes[2] + hm_fps.sampledBytes[3] + hm_fps.sampledBytes[4] +
 		    hm_fps.sampledBytes[5] > 0) {
@@ -9471,6 +9494,16 @@ hm_trace_draw(const void *which, const char *program, const struct hakios_metal_
 {
 	const double began = hm_fps_on() ? hm_now() : 0;
 	uint64_t tpidr = 0;
+	static dispatch_once_t memoOnce;
+	dispatch_once(&memoOnce, ^{
+		/* the draw-state memo (render.cpp's StateMemo) is on; metal_state_memo=0 turns it off, to compare */
+		char args[1024] = {0};
+		size_t size = sizeof(args) - 1;
+		if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && strstr(args, "metal_state_memo=0") != NULL) {
+			hakios_metal_set_state_memo(0);
+			HM_ONCE("draw-state memo: off (metal_state_memo=0)\n");
+		}
+	});
 
 	if (began != 0) __asm__ volatile("mrs %0, TPIDR_EL0" : "=r"(tpidr));   /* (the processor number: set_thread_registers, cswitch.s) */
 	if (began != 0 && hm_sampling()) {

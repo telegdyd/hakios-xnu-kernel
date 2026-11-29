@@ -129,22 +129,23 @@ bool CommandBuffer::piece(uint64_t bytes, Piece* out, std::string* why) {
 uint64_t CommandBuffer::programAddress(const Kernel& k, std::string* why) {
     const uint32_t n = std::max<uint32_t>(k.numWords, 1);
     auto same = [&](const Uploaded& u) {
-        if (u.words.size() != k.numWords) return false;
+        if (u.words->size() != k.numWords) return false;
         for (uint32_t i = 0; i < k.numWords; i += 64) {
-            if (u.words[i] != k.words[i]) return false;
+            if ((*u.words)[i] != k.words[i]) return false;
         }
-        return k.numWords == 0 || u.words.back() == k.words[k.numWords - 1];
+        return k.numWords == 0 || u.words->back() == k.words[k.numWords - 1];
     };
     const auto [first, last] = uploaded_.equal_range(k.words);
     for (auto it = first; it != last; ++it) {
         if (same(it->second)) return it->second.gpuAddress;
     }
     (void)n;
-    std::shared_ptr<Buffer> b = queue_.programBuffer(k, why);
+    std::shared_ptr<const std::vector<uint32_t>> words;
+    std::shared_ptr<Buffer> b = queue_.programBuffer(k, why, &words);
     if (b == nullptr) return 0;
     use(*b, false);
     keep(b);
-    uploaded_.emplace(k.words, Uploaded{std::vector<uint32_t>(k.words, k.words + k.numWords), b->gpuAddress()});
+    uploaded_.emplace(k.words, Uploaded{std::move(words), b->gpuAddress()});
     return b->gpuAddress();
 }
 
@@ -195,13 +196,16 @@ void CommandQueue::giveSlabs(std::vector<std::shared_ptr<Buffer>>* slabs) {
     slabs->clear();
 }
 
-std::shared_ptr<Buffer> CommandQueue::programBuffer(const Kernel& k, std::string* why) {
+std::shared_ptr<Buffer> CommandQueue::programBuffer(const Kernel& k, std::string* why, std::shared_ptr<const std::vector<uint32_t>>* words) {
     std::lock_guard<std::mutex> g(lock_);
     const auto [first, last] = resident_.equal_range(k.words);
     for (auto it = first; it != last;) {
         const Resident& r = it->second;
-        if (r.words.size() == k.numWords && std::memcmp(r.words.data(), k.words, 4ull * k.numWords) == 0) return r.buffer;
-        residentBytes_ -= 4ull * r.words.size();
+        if (r.words->size() == k.numWords && std::memcmp(r.words->data(), k.words, 4ull * k.numWords) == 0) {
+            if (words != nullptr) *words = r.words;
+            return r.buffer;
+        }
+        residentBytes_ -= 4ull * r.words->size();
         it = resident_.erase(it);   // (the pointer's words have changed: a freed program's)
     }
     // (past 64 MB of programs, the ones kept are let go: a command buffer in flight keeps its own)
@@ -212,7 +216,9 @@ std::shared_ptr<Buffer> CommandQueue::programBuffer(const Kernel& k, std::string
     std::shared_ptr<Buffer> b = newZeroedBuffer(gpu_, 4ull * std::max<uint32_t>(k.numWords, 1), why);
     if (b == nullptr || b->contents() == nullptr) return nullptr;
     memcpy(b->contents(), k.words, 4ull * k.numWords);
-    resident_.emplace(k.words, Resident{std::vector<uint32_t>(k.words, k.words + k.numWords), b});
+    auto kept = std::make_shared<const std::vector<uint32_t>>(k.words, k.words + k.numWords);
+    if (words != nullptr) *words = kept;
+    resident_.emplace(k.words, Resident{std::move(kept), b});
     residentBytes_ += 4ull * k.numWords;
     return b;
 }

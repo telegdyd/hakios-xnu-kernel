@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "hakios-metal/command.hpp"
+#include "hakios-metal/drawprof.hpp"
 #include "hakios-metal/compiler.hpp"
 #include "hakios-metal/fake_gpu.hpp"
 #include "hakios-metal/hakios_metal.h"
@@ -1463,6 +1464,7 @@ int drawCommon(hakios_metal_cb* cb, hakios_metal_program* p, const struct hakios
                hakios_metal_sampler* const* fsSamplers, unsigned fsSamplerCount) {
     // an indirect draw's words in place of the counts (hakios_metal_cb_set_indirect): taken first, so that this draw
     // alone has them whether it is drawn or refused
+    drawprof::Clock clock;
     std::shared_ptr<Buffer> indirect = std::move(cb->indirect);
     cb->indirect = nullptr;
     // the two [[buffer(n)]] tables by Metal's index (setVertexBuffer / setFragmentBuffer); render::encode reads what each
@@ -1567,10 +1569,12 @@ int drawCommon(hakios_metal_cb* cb, hakios_metal_program* p, const struct hakios
             d.visibilityReset = pass->visibility_reset != 0;
         }
     }
+    clock.mark(drawprof::kApiBindings);
     if (!cb->cb->draw(p->program->program, rp, d, vsb, fsb)) {
         failed(cb->cb->error().empty() ? cb->cb->lastSkipped() : cb->cb->error());
         return -1;
     }
+    if (clock.last != 0) clock.last = drawprof::now();
     // the bound buffers live until the GPU has read them, whatever the caller frees meanwhile
     for (unsigned i = 0; i < vsCount; i++) if (vsBuffers != nullptr && vsBuffers[i] != nullptr) cb->cb->keep(vsBuffers[i]->buffer);
     for (unsigned i = 0; i < fsCount; i++) if (fsBuffers != nullptr && fsBuffers[i] != nullptr) cb->cb->keep(fsBuffers[i]->buffer);
@@ -1585,9 +1589,33 @@ int drawCommon(hakios_metal_cb* cb, hakios_metal_program* p, const struct hakios
         if (t != nullptr) cb->cb->keepAlive(t);
     }
     if (indirect != nullptr) cb->cb->keep(indirect);   // the CP reads the draw's words out of it as it runs
+    clock.mark(drawprof::kApiAfter);
     return 0;
 }
 }  // namespace
+
+void hakios_metal_set_state_memo(int on) { render::setStateMemo(on != 0); }
+
+unsigned hakios_metal_draw_profile(int on, double* us, const char** names, unsigned count) {
+    static const char* const kNames[drawprof::kCount] = {"api bindings", "api keeps", "nulls", "programs+table piece", "join/gmem", "pass begin",
+                                                         "checks", "table words", "stream words", "dual", "append", "uses"};
+    const uint64_t draws = drawprof::draws;
+#if defined(__APPLE__)
+    mach_timebase_info_data_t tb;
+    mach_timebase_info(&tb);
+    const double nsPerTick = double(tb.numer) / tb.denom;
+#else
+    const double nsPerTick = 1.0;
+#endif
+    for (unsigned i = 0; i < count && i < drawprof::kCount; i++) {
+        if (us != nullptr) us[i] = draws != 0 ? double(drawprof::ticks[i]) * nsPerTick / 1e3 / double(draws) : 0.0;
+        if (names != nullptr) names[i] = kNames[i];
+    }
+    for (auto& t : drawprof::ticks) t = 0;
+    drawprof::draws = 0;
+    drawprof::on = on != 0;
+    return unsigned(draws);
+}
 
 void hakios_metal_cb_set_vertex_textures(hakios_metal_cb* cb, hakios_metal_texture* const* textures, unsigned textureCount,
                                          hakios_metal_sampler* const* samplers, unsigned samplerCount) {

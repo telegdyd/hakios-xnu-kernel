@@ -1,0 +1,53 @@
+#pragma once
+// A draw's processor time by section (UI-PERF-PLAN.md task 19): which part of the C interface's draw, CommandBuffer::draw
+// and render::encodeDraw the time goes to. Off until the plug-in turns it on (metal_fps); read and emptied by
+// hakios_metal_draw_profile.
+#include <chrono>
+#include <cstdint>
+#if defined(__APPLE__)
+#include <mach/mach_time.h>
+#endif
+
+namespace hakios::metal::drawprof {
+
+enum Section : uint32_t {
+    kApiBindings,    // drawCommon: the two stages' tables, samplers, argument buffers
+    kApiAfter,       // drawCommon: what the draw keeps alive after CommandBuffer::draw
+    kNulls,          // CommandBuffer::draw: freshen, the null texture, private memory
+    kPrograms,       // the two programs' addresses and the draw's table piece
+    kJoin,           // whether the draw joins the open pass, GMEM's decision, closing the last pass
+    kBegin,          // a new pass's head (encodeBegin) and its bookkeeping
+    kCheck,          // encodeDraw up to the link: the checks, ranges, fetch, textures, UBOs, IBOs
+    kTable,          // encodeDraw: the table's words
+    kEmit,           // encodeDraw: the stream's words
+    kDual,           // the same draw again for sysmem (a pass recorded both ways)
+    kAppend,         // the body onto the pass's stream
+    kUses,           // the buffers and textures the draw uses
+    kCount
+};
+
+inline bool on = false;
+inline uint64_t ticks[kCount] = {};
+inline uint64_t draws = 0;
+inline bool inDual = false;   // (encodeDraw's second recording of a draw, counted as kDual by its caller)
+
+inline uint64_t now() {
+#if defined(__APPLE__)
+    return mach_absolute_time();
+#else
+    return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+#endif
+}
+
+// a section from here to the next mark, or to the end of the scope
+struct Clock {
+    uint64_t last = on ? now() : 0;
+    void mark(Section s) {
+        if (last == 0) return;
+        const uint64_t t = now();
+        ticks[s] += t - last;
+        last = t;
+    }
+};
+
+}  // namespace hakios::metal::drawprof

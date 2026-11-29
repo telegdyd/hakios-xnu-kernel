@@ -545,6 +545,12 @@ void hakios_metal_cb_gmem_counts(hakios_metal_cb *cb, unsigned *passes, unsigned
 /* pass I's colour attachments as a mask, and those its draws wrote or read (a GMEM pass's; 0 for a sysmem one): -1 past the passes */
 int hakios_metal_cb_pass_attachments(hakios_metal_cb *cb, unsigned i, unsigned *attached, unsigned *touched);
 int hakios_metal_cb_pass_tiles(hakios_metal_cb *cb, unsigned i);
+/* the draws' processor time by section since the last call, in microseconds a draw, into US (COUNT of them, at most
+ * 12: drawprof.hpp's order) and their names into NAMES; the timing on while ON. Returns the draws timed, then starts
+ * from nothing again. */
+unsigned hakios_metal_draw_profile(int on, double *us, const char **names, unsigned count);
+/* the draw-state memo on (1, the default) or off (0): render::setStateMemo */
+void hakios_metal_set_state_memo(int on);
 /* why CB's last pass refused for GMEM was refused ("" when none was); valid while CB lives */
 const char *hakios_metal_cb_gmem_refusal(hakios_metal_cb *cb);
 /* why profiled pass I (hakios_metal_cb_pass_time's) of draws was drawn in sysmem, "" for a GMEM pass or past the passes;

@@ -6,12 +6,15 @@
 //
 // SPDX-License-Identifier: MIT
 #include "hakios-metal/render.hpp"
+#include "hakios-metal/drawprof.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <initializer_list>
+#include <memory>
 #include <tuple>
+#include <type_traits>
 
 #include "hakios-metal/a6xx.hpp"
 #include "hakios-metal/gen7.hpp"
@@ -1305,6 +1308,27 @@ void passTail(pm4::Stream& stream, uint64_t table, const Options& o, bool depth 
 }  // namespace
 
 namespace {
+// What a draw's state costs the processor (UI-PERF-PLAN.md task 19): of some 35 us a draw on the phone, 8 went to making
+// the stream's words, and most of them come out the same for every draw of a pipeline. The words of the steps that the
+// two stages and which attachments the pass has decide alone (12 to 14: the VPC link, the FS's inputs and outputs, ~100
+// words) are kept by the Program (ProgramMemo, render.hpp) and copied in, with the stages' link, made once;
+// the steps the pass decides (4 to 8: depth, the colour targets, MSAA, RB_RENDER_CNTL, LRZ) are kept for the last pass
+// seen. The words are the same words, so what the GPU is given does not change (a730_test: a730_state_memo_writes_the_same_words).
+bool gStateMemo = true;
+
+// steps 4-8's inputs, word by word, and the words they made, for the last pass seen
+struct PassMemo {
+    std::vector<uint32_t> key, words;
+};
+thread_local PassMemo tPass;
+}  // namespace
+
+void setStateMemo(bool on) {
+    gStateMemo = on;
+    tPass.key.clear();
+}
+
+namespace {
 // A draw, either WHOLE (its own pass: the batch start, the pass begin, the clears, the draw, the tail) or inside a pass
 // encodeBegin opened (the draw's state and the draw alone: TABLE is then the draw's own, holding only its descriptors;
 // the pass's table, which the batch start pointed the border colours at and the tail writes, is the pass's)
@@ -1313,6 +1337,8 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
                 const Options& o, bool whole, const GmemPlan* gmem = nullptr, bool afterFetch = false) {
     // The A730's draws: the state freedreno writes for FD730, in sysmem or in a tile (encodeGmem's A7XX branch, from
     // freedreno's FD730 GMEM stream: device-info/2026-11-28-a730-gmem)
+    drawprof::Clock clock;
+    if (drawprof::inDual) clock.last = 0;
     const bool g7 = stream.gen7();
     const Stage& vs = program.vs;
     // A [[color(n)]] the pass has no attachment n for is written nowhere: Metal leaves that pipeline slot's format Invalid
@@ -1595,15 +1621,46 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
     }
     // --- the link: ir3_link_shaders over the two stages' tables (src/link.cpp), recomputed here so that a hand-built
     // Program needs none and the one linkProgram stored cannot disagree with the registers
+    // (the pipeline's memo: the link made once, and steps 12-14's words once their inputs are known; the variant is what
+    // they read beyond the two stages -- which colour slots are drawn, the depth attachment, the chip, the step flags)
+    ProgramMemo::Entry* memo = nullptr;
+    bool memoHit = false;   // (its words written by an earlier draw: read from here on without the lock)
+    uint32_t variant = 0;
+    if (gStateMemo && program.memo != nullptr) {
+        for (uint32_t i = 0; i < kMaxColorOutputs; i++) variant |= attachmentOf(pass, i).texture != nullptr ? 1u << i : 0u;
+        variant |= (pass.depth != nullptr ? 1u : 0u) << 8 | (g7 ? 1u : 0u) << 9 | (o.vpc ? 1u : 0u) << 10 | (o.fsInputs ? 1u : 0u) << 11 |
+                   (o.fsOutputs ? 1u : 0u) << 12;
+        std::lock_guard<std::mutex> g(program.memo->lock);
+        for (auto& e : program.memo->entries) {
+            if (e->variant == variant) {
+                memo = e.get();
+                memoHit = e->hasWords;
+                break;
+            }
+        }
+    }
     Linkage link{};
-    if (!render::link(vs, fs, &link, why)) {
-        return false;
+    if (memo != nullptr) {
+        link = memo->link;   // (written once, before the entry was listed)
+    } else {
+        if (!render::link(vs, fs, &link, why)) {
+            return false;
+        }
+        if (gStateMemo && program.memo != nullptr) {
+            std::lock_guard<std::mutex> g(program.memo->lock);
+            // (a bound, not an eviction policy: a program draws into a few kinds of pass)
+            if (program.memo->entries.size() < 64) {
+                program.memo->entries.push_back(std::make_unique<ProgramMemo::Entry>(ProgramMemo::Entry{variant, link, {}, false}));
+                memo = program.memo->entries.back().get();
+            }
+        }
     }
     if (link.cnt == 0 || link.cnt > kMaxStageOutputs || link.positionLoc == kLocNone || link.maxLoc == 0) {
         return refuse(why, "the link of " + std::string(stageName(vs)) + " and " + stageName(fs) + " has no position entry");
     }
 
     // --- nothing is refused from here on: the table, then the stream ---
+    clock.mark(drawprof::kCheck);
     if (whole) {
         tableStart(tableCpu);
     }
@@ -1642,6 +1699,7 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
     }
     const a6xx_threadsize fsThreads = fs.k.doubleThreadsize ? THREAD128 : THREAD64;
     const uint32_t* ij = fs.ijRegid;
+    clock.mark(drawprof::kTable);
 
     if (whole) {
         passStart(stream, W, H, table, o, true);
@@ -1689,104 +1747,141 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
         event(stream, CACHE_INVALIDATE);
         stream.waitForIdle();
     }
-    // 4. no depth attachment (tu6_emit_zs :415-433; fd6 emit_zs(NULL), fd6_gmem.cc:231-247): RB_DEPTH_BUFFER_INFO
-    // DEPTH6_NONE with its pitches and bases 0, GRAS_SU_DEPTH_BUFFER_INFO 0, RB_STENCIL_INFO 0
-    // With one (tu6_emit_zs :437-475; fd6 emit_zs, fd6_gmem.cc:180-229): DEPTH6_32, the texture's pitch and layer size,
-    // its base, BASE_GMEM 0 in sysmem, the same format in GRAS_SU_DEPTH_BUFFER_INFO, the flag buffer 0 (no UBWC), no
-    // stencil. A6XX's RB_DEPTH_BUFFER_INFO has no tile field: the RB reads and writes depth TILE6_3, the only layout the
-    // hardware has for it (fd6_layout.c:157-164), which is how texture.cpp lays a Depth32Float texture out.
-    if (o.zsNone && pass.depth == nullptr) {
-        regs(stream, REG_A6XX_RB_DEPTH_BUFFER_INFO, {A6XX_RB_DEPTH_BUFFER_INFO_DEPTH_FORMAT(DEPTH6_NONE), 0, 0, 0, 0, 0});
-        reg(stream, REG_A6XX_GRAS_SU_DEPTH_BUFFER_INFO, A6XX_GRAS_SU_DEPTH_BUFFER_INFO_DEPTH_FORMAT(DEPTH6_NONE));
-        reg(stream, REG_A6XX_RB_STENCIL_INFO, 0);
-    }
+    // (steps 4-8 as the last pass's memo has them, when everything they read is the same: the step flags, the chip,
+    // tiles or not, the depth and stencil attachments -- where they are and how they are laid out -- and each colour
+    // target's words, the sRGB mask and the sample count)
+    uint32_t passKey[16 + 10 * kMaxColorOutputs];
+    uint32_t passKeyCount = 0;
+    auto keyAdd = [&](uint64_t v) {
+        passKey[passKeyCount++] = uint32_t(v);
+        passKey[passKeyCount++] = uint32_t(v >> 32);
+    };
+    keyAdd(uint64_t(o.zsNone) | uint64_t(o.mrt) << 1 | uint64_t(o.msaaOff) << 2 | uint64_t(o.renderCntl) << 3 | uint64_t(o.renderCntlZero) << 4 |
+           uint64_t(o.lrzOff) << 5 | uint64_t(g7) << 6 | uint64_t(gmem != nullptr) << 7 | uint64_t(numRt) << 8 | uint64_t(samples) << 16 |
+           uint64_t(srgbMask) << 32);
+    keyAdd(uint64_t(uintptr_t(pass.depth)));
+    keyAdd(uint64_t(uintptr_t(pass.stencil)));
     if (pass.depth != nullptr) {
         const Texture& d = *pass.depth;
-        // (a depth array's layer: that many tiled planes on, sliceBytes apart)
-        const uint64_t depthAt = d.levelAddress(pass.depthLevel) + uint64_t(pass.depthSlice) * d.sliceBytes();
-        const a6xx_depth_format depthFormat = d.format() == PixelFormat::kDepth16Unorm ? DEPTH6_16 : DEPTH6_32;
-        // (A7XX: RB_DEPTH_BUFFER_INFO names the tile mode itself, TILEMODE bits 5-6, as tu6_emit_zs and fd6 emit_zs write
-        // it for their A7XX: TILE6_3, the layout the texture has anyway; LOSSLESSCOMPEN 0, no UBWC depth here)
-        regs(stream, REG_A6XX_RB_DEPTH_BUFFER_INFO,
-             {A6XX_RB_DEPTH_BUFFER_INFO_DEPTH_FORMAT(depthFormat) | (g7 ? gen7::A7XX_RB_DEPTH_BUFFER_INFO_TILEMODE(TILE6_3) : 0u), A6XX_RB_DEPTH_BUFFER_PITCH(uint32_t(d.level(pass.depthLevel).pitch)),
-              A6XX_RB_DEPTH_BUFFER_ARRAY_PITCH(uint32_t(d.depthPlaneBytes())), uint32_t(depthAt), uint32_t(depthAt >> 32), 0});
-        reg(stream, REG_A6XX_GRAS_SU_DEPTH_BUFFER_INFO, A6XX_GRAS_SU_DEPTH_BUFFER_INFO_DEPTH_FORMAT(depthFormat));
-        regs(stream, REG_A6XX_RB_DEPTH_FLAG_BUFFER_BASE, {0, 0, 0});
-        if (pass.stencil != nullptr) {
-            // the S8 plane as a separate stencil buffer (tu6_emit_zs's D32_SFLOAT_S8_UINT branch): SEPARATE_STENCIL, its
-            // pitch and layer, its base, BASE_GMEM 0; A6XX's RB_STENCIL_INFO has no tile field -- stencil is TILE6_3, as laid out
-            const uint64_t sb = d.gpuAddress() + d.stencilOffset();
-            // (A7XX: its TILEMODE, bits 2-3, TILE6_3 as well)
-            regs(stream, REG_A6XX_RB_STENCIL_INFO, {A6XX_RB_STENCIL_INFO_SEPARATE_STENCIL | (g7 ? gen7::A7XX_RB_STENCIL_INFO_TILEMODE(TILE6_3) : 0u), uint32_t(d.stencilPitch() >> 6), uint32_t(d.stencilPlaneBytes() >> 6),
-                                                    uint32_t(sb), uint32_t(sb >> 32), 0});
-        } else {
+        keyAdd(d.gpuAddress());
+        keyAdd(uint64_t(pass.depthLevel) | uint64_t(pass.depthSlice) << 16 | uint64_t(d.format()) << 32);
+        keyAdd(d.level(pass.depthLevel).pitch);
+        keyAdd(uint64_t(d.depthPlaneBytes()) ^ uint64_t(d.sliceBytes()) << 32);
+    }
+    for (uint32_t i = 0; i < numRt; i++) {
+        const MrtWords& m = mrts[i];
+        for (uint32_t w : {m.bufInfo, m.pitch, m.arrayPitch, m.baseLo, m.baseHi, m.baseGmem, m.spFsMrtReg, m.flagLo, m.flagHi, m.flagPitch}) {
+            passKey[passKeyCount++] = w;
+        }
+    }
+    const bool passKeyed = gStateMemo;
+    const bool passHit = passKeyed && tPass.key.size() == passKeyCount && std::memcmp(tPass.key.data(), passKey, 4ull * passKeyCount) == 0;
+    const size_t passFrom = stream.words().size();
+    if (passHit) stream.appendWords(tPass.words.data(), tPass.words.size());
+    if (!passHit) {
+        // 4. no depth attachment (tu6_emit_zs :415-433; fd6 emit_zs(NULL), fd6_gmem.cc:231-247): RB_DEPTH_BUFFER_INFO
+        // DEPTH6_NONE with its pitches and bases 0, GRAS_SU_DEPTH_BUFFER_INFO 0, RB_STENCIL_INFO 0
+        // With one (tu6_emit_zs :437-475; fd6 emit_zs, fd6_gmem.cc:180-229): DEPTH6_32, the texture's pitch and layer size,
+        // its base, BASE_GMEM 0 in sysmem, the same format in GRAS_SU_DEPTH_BUFFER_INFO, the flag buffer 0 (no UBWC), no
+        // stencil. A6XX's RB_DEPTH_BUFFER_INFO has no tile field: the RB reads and writes depth TILE6_3, the only layout the
+        // hardware has for it (fd6_layout.c:157-164), which is how texture.cpp lays a Depth32Float texture out.
+        if (o.zsNone && pass.depth == nullptr) {
+            regs(stream, REG_A6XX_RB_DEPTH_BUFFER_INFO, {A6XX_RB_DEPTH_BUFFER_INFO_DEPTH_FORMAT(DEPTH6_NONE), 0, 0, 0, 0, 0});
+            reg(stream, REG_A6XX_GRAS_SU_DEPTH_BUFFER_INFO, A6XX_GRAS_SU_DEPTH_BUFFER_INFO_DEPTH_FORMAT(DEPTH6_NONE));
             reg(stream, REG_A6XX_RB_STENCIL_INFO, 0);
         }
-    }
-    // 5. the colour target (tu6_emit_mrt, tu_cmd_buffer.cc:482-576; r3d_dst, tu_clear_blit.cc:1380-1408; fd6 emit_mrt,
-    // fd6_gmem.cc:60-147): RB_MRT[0]'s six registers as one pkt4 (BUF_INFO, PITCH, ARRAY_PITCH, BASE lo/hi, BASE_GMEM;
-    // a seventh would land in RB_MRT_CONTROL[1]), SP_FS_MRT_REG[0], the flag buffer's three words 0 (no UBWC; inert
-    // while RB_RENDER_CNTL.FLAG_MRTS is clear), GRAS_LRZ_MRT_BUF_INFO_0 the format, dither off, the sRGB bit in both
-    // copies, GRAS_MAX_LAYER_INDEX 0
-    // ...and RB_MRT[i] / SP_FS_MRT_REG[i] / the flag buffer for each further target the FS writes, the sRGB bit of each
-    // in both copies (SRGB_MRTn is bit n in both registers)
-    if (o.mrt) {
-        for (uint32_t i = 0; i < numRt; i++) {
-            const MrtWords& m = mrts[i];
-            // (A7XX: a target with a flag buffer says so in its own BUF_INFO, LOSSLESSCOMPEN, bit 11; RB_RENDER_CNTL has
-            // no FLAG_MRTS there -- a6xx.xml's A7XX- variants of both)
-            const uint32_t bufInfo = m.bufInfo | (g7 && m.flagPitch != 0 ? 0x800u : 0u);
-            regs(stream, regRbMrt(REG_A6XX_RB_MRT_BUF_INFO, i), {bufInfo, m.pitch, m.arrayPitch, m.baseLo, m.baseHi, m.baseGmem});
-            reg(stream, regSpFsMrtReg(i), m.spFsMrtReg);
-            regs(stream, regRbMrtFlagBuffer(REG_A6XX_RB_MRT_FLAG_BUFFER_ADDR, i), {m.flagLo, m.flagHi, m.flagPitch});
+        if (pass.depth != nullptr) {
+            const Texture& d = *pass.depth;
+            // (a depth array's layer: that many tiled planes on, sliceBytes apart)
+            const uint64_t depthAt = d.levelAddress(pass.depthLevel) + uint64_t(pass.depthSlice) * d.sliceBytes();
+            const a6xx_depth_format depthFormat = d.format() == PixelFormat::kDepth16Unorm ? DEPTH6_16 : DEPTH6_32;
+            // (A7XX: RB_DEPTH_BUFFER_INFO names the tile mode itself, TILEMODE bits 5-6, as tu6_emit_zs and fd6 emit_zs write
+            // it for their A7XX: TILE6_3, the layout the texture has anyway; LOSSLESSCOMPEN 0, no UBWC depth here)
+            regs(stream, REG_A6XX_RB_DEPTH_BUFFER_INFO,
+                 {A6XX_RB_DEPTH_BUFFER_INFO_DEPTH_FORMAT(depthFormat) | (g7 ? gen7::A7XX_RB_DEPTH_BUFFER_INFO_TILEMODE(TILE6_3) : 0u), A6XX_RB_DEPTH_BUFFER_PITCH(uint32_t(d.level(pass.depthLevel).pitch)),
+                  A6XX_RB_DEPTH_BUFFER_ARRAY_PITCH(uint32_t(d.depthPlaneBytes())), uint32_t(depthAt), uint32_t(depthAt >> 32), 0});
+            reg(stream, REG_A6XX_GRAS_SU_DEPTH_BUFFER_INFO, A6XX_GRAS_SU_DEPTH_BUFFER_INFO_DEPTH_FORMAT(depthFormat));
+            regs(stream, REG_A6XX_RB_DEPTH_FLAG_BUFFER_BASE, {0, 0, 0});
+            if (pass.stencil != nullptr) {
+                // the S8 plane as a separate stencil buffer (tu6_emit_zs's D32_SFLOAT_S8_UINT branch): SEPARATE_STENCIL, its
+                // pitch and layer, its base, BASE_GMEM 0; A6XX's RB_STENCIL_INFO has no tile field -- stencil is TILE6_3, as laid out
+                const uint64_t sb = d.gpuAddress() + d.stencilOffset();
+                // (A7XX: its TILEMODE, bits 2-3, TILE6_3 as well)
+                regs(stream, REG_A6XX_RB_STENCIL_INFO, {A6XX_RB_STENCIL_INFO_SEPARATE_STENCIL | (g7 ? gen7::A7XX_RB_STENCIL_INFO_TILEMODE(TILE6_3) : 0u), uint32_t(d.stencilPitch() >> 6), uint32_t(d.stencilPlaneBytes() >> 6),
+                                                        uint32_t(sb), uint32_t(sb >> 32), 0});
+            } else {
+                reg(stream, REG_A6XX_RB_STENCIL_INFO, 0);
+            }
         }
-        reg(stream, REG_A6XX_GRAS_LRZ_MRT_BUF_INFO_0, A6XX_GRAS_LRZ_MRT_BUF_INFO_0_COLOR_FORMAT(mrtFormatOf(mrts[0].bufInfo)));
-        reg(stream, REG_A6XX_RB_DITHER_CNTL, 0);
-        reg(stream, REG_A6XX_RB_SRGB_CNTL, srgbMask);
-        reg(stream, REG_A6XX_SP_SRGB_CNTL, srgbMask);
-        reg(stream, REG_A6XX_GRAS_MAX_LAYER_INDEX, 0);
-    }
-    // 6. one sample (tu6_emit_msaa, tu_cmd_buffer.cc:892-910; fd6 emit_msaa, fd6_gmem.cc:1037-1061): RAS_MSAA_CNTL 0 and
-    // DEST_MSAA_CNTL MSAA_DISABLE in the three blocks, the sample-location configs 0 (fd6_context.cc:300-306),
-    // RB_BLIT_GMEM_MSAA_CNTL 0 (fd6's)
-    // ...or a multisample pass's count in all three blocks without MSAA_DISABLE, as tu6_emit_msaa writes it: the GRAS
-    // covers samples, the RB writes each covered one, the FS still runs once a pixel (no sample shading). The sample
-    // configs stay 0, the standard locations (tu6_emit_sample_locations without custom ones).
-    if (o.msaaOff) {
-        const a3xx_msaa_samples m = samples == 4 ? MSAA_FOUR : samples == 2 ? MSAA_TWO : MSAA_ONE;
-        regs(stream, REG_A6XX_SP_TP_RAS_MSAA_CNTL, {A6XX_SP_TP_RAS_MSAA_CNTL_SAMPLES(m),
-                                                    m == MSAA_ONE ? A6XX_SP_TP_DEST_MSAA_CNTL_MSAA_DISABLE : A6XX_SP_TP_DEST_MSAA_CNTL_SAMPLES(m)});
-        reg(stream, REG_A6XX_SP_TP_SAMPLE_CONFIG, 0);
-        regs(stream, REG_A6XX_GRAS_RAS_MSAA_CNTL, {A6XX_GRAS_RAS_MSAA_CNTL_SAMPLES(m),
-                                                   m == MSAA_ONE ? A6XX_GRAS_DEST_MSAA_CNTL_MSAA_DISABLE : A6XX_GRAS_DEST_MSAA_CNTL_SAMPLES(m), 0});   // ..., GRAS_SAMPLE_CONFIG
-        regs(stream, REG_A6XX_RB_RAS_MSAA_CNTL, {A6XX_RB_RAS_MSAA_CNTL_SAMPLES(m),
-                                                 m == MSAA_ONE ? A6XX_RB_DEST_MSAA_CNTL_MSAA_DISABLE : A6XX_RB_DEST_MSAA_CNTL_SAMPLES(m), 0});       // ..., RB_SAMPLE_CONFIG
-        reg(stream, REG_A6XX_RB_BLIT_GMEM_MSAA_CNTL, 0);
-    }
-    // 7. RB_RENDER_CNTL: CCUSINGLECACHELINESIZE 2 in both pipelines (tu_cmd_buffer.cc:633-693; fd6_gmem.cc:531-552), 0 in
-    // r3d_dst (tu_clear_blit.cc:1408) -- renderCntlZero for the bisect. A plain type-4: has_cp_reg_write is false here.
-    if (o.renderCntl && g7 && gmem == nullptr) {
-        // A7XX: RB_RENDER_CNTL without the CCU line size or the flag mask, and GRAS_SU_RENDER_CNTL beside it, both 0 in a
-        // sysmem pass (freedreno's FD730 stream). A draw for tiles leaves them to encodeGmem: replayed in the binning
-        // pass it would take BINNING away (freedreno's draws do not write them; update_render_cntl does, per pass)
-        reg(stream, REG_A6XX_RB_RENDER_CNTL, 0);
-        gen7::raw(stream, 0x8116, 0);   // GRAS_SU_RENDER_CNTL
-    }
-    if (o.renderCntl && !g7) {
-        uint32_t flagMrts = 0;
-        for (uint32_t i = 0; i < numRt; i++) flagMrts |= mrts[i].flagPitch != 0 ? 1u << i : 0u;
-        reg(stream, REG_A6XX_RB_RENDER_CNTL, o.renderCntlZero ? 0u : rbRenderCntlSysmem() | A6XX_RB_RENDER_CNTL_FLAG_MRTS(flagMrts));
-    }
-    // 8. LRZ off (tu_lrz.cc:936-944 via a zero state; r3d :1622-1623; fd6 build_lrz with no zsbuf, fd6_emit.cc:262-270)
-    // and fd6's zeroed LRZ buffer registers (emit_lrz, fd6_gmem.cc:250-260): BASE (2), PITCH, FAST_CLEAR_BUFFER_BASE (2)
-    if (o.lrzOff) {
-        reg(stream, REG_A6XX_GRAS_LRZ_CNTL, 0);
-        reg(stream, REG_A6XX_RB_LRZ_CNTL, 0);
-        regs(stream, REG_A6XX_GRAS_LRZ_BUFFER_BASE, {0, 0, 0, 0, 0});
-        if (g7) {
-            gen7::raw(stream, 0x810b, 0);   // GRAS_LRZ_CNTL2
-            gen7::raw(stream, 0x8113, 0);   // GRAS_LRZ_DEPTH_BUFFER_INFO: DEPTH6_NONE
+        // 5. the colour target (tu6_emit_mrt, tu_cmd_buffer.cc:482-576; r3d_dst, tu_clear_blit.cc:1380-1408; fd6 emit_mrt,
+        // fd6_gmem.cc:60-147): RB_MRT[0]'s six registers as one pkt4 (BUF_INFO, PITCH, ARRAY_PITCH, BASE lo/hi, BASE_GMEM;
+        // a seventh would land in RB_MRT_CONTROL[1]), SP_FS_MRT_REG[0], the flag buffer's three words 0 (no UBWC; inert
+        // while RB_RENDER_CNTL.FLAG_MRTS is clear), GRAS_LRZ_MRT_BUF_INFO_0 the format, dither off, the sRGB bit in both
+        // copies, GRAS_MAX_LAYER_INDEX 0
+        // ...and RB_MRT[i] / SP_FS_MRT_REG[i] / the flag buffer for each further target the FS writes, the sRGB bit of each
+        // in both copies (SRGB_MRTn is bit n in both registers)
+        if (o.mrt) {
+            for (uint32_t i = 0; i < numRt; i++) {
+                const MrtWords& m = mrts[i];
+                // (A7XX: a target with a flag buffer says so in its own BUF_INFO, LOSSLESSCOMPEN, bit 11; RB_RENDER_CNTL has
+                // no FLAG_MRTS there -- a6xx.xml's A7XX- variants of both)
+                const uint32_t bufInfo = m.bufInfo | (g7 && m.flagPitch != 0 ? 0x800u : 0u);
+                regs(stream, regRbMrt(REG_A6XX_RB_MRT_BUF_INFO, i), {bufInfo, m.pitch, m.arrayPitch, m.baseLo, m.baseHi, m.baseGmem});
+                reg(stream, regSpFsMrtReg(i), m.spFsMrtReg);
+                regs(stream, regRbMrtFlagBuffer(REG_A6XX_RB_MRT_FLAG_BUFFER_ADDR, i), {m.flagLo, m.flagHi, m.flagPitch});
+            }
+            reg(stream, REG_A6XX_GRAS_LRZ_MRT_BUF_INFO_0, A6XX_GRAS_LRZ_MRT_BUF_INFO_0_COLOR_FORMAT(mrtFormatOf(mrts[0].bufInfo)));
+            reg(stream, REG_A6XX_RB_DITHER_CNTL, 0);
+            reg(stream, REG_A6XX_RB_SRGB_CNTL, srgbMask);
+            reg(stream, REG_A6XX_SP_SRGB_CNTL, srgbMask);
+            reg(stream, REG_A6XX_GRAS_MAX_LAYER_INDEX, 0);
         }
+        // 6. one sample (tu6_emit_msaa, tu_cmd_buffer.cc:892-910; fd6 emit_msaa, fd6_gmem.cc:1037-1061): RAS_MSAA_CNTL 0 and
+        // DEST_MSAA_CNTL MSAA_DISABLE in the three blocks, the sample-location configs 0 (fd6_context.cc:300-306),
+        // RB_BLIT_GMEM_MSAA_CNTL 0 (fd6's)
+        // ...or a multisample pass's count in all three blocks without MSAA_DISABLE, as tu6_emit_msaa writes it: the GRAS
+        // covers samples, the RB writes each covered one, the FS still runs once a pixel (no sample shading). The sample
+        // configs stay 0, the standard locations (tu6_emit_sample_locations without custom ones).
+        if (o.msaaOff) {
+            const a3xx_msaa_samples m = samples == 4 ? MSAA_FOUR : samples == 2 ? MSAA_TWO : MSAA_ONE;
+            regs(stream, REG_A6XX_SP_TP_RAS_MSAA_CNTL, {A6XX_SP_TP_RAS_MSAA_CNTL_SAMPLES(m),
+                                                        m == MSAA_ONE ? A6XX_SP_TP_DEST_MSAA_CNTL_MSAA_DISABLE : A6XX_SP_TP_DEST_MSAA_CNTL_SAMPLES(m)});
+            reg(stream, REG_A6XX_SP_TP_SAMPLE_CONFIG, 0);
+            regs(stream, REG_A6XX_GRAS_RAS_MSAA_CNTL, {A6XX_GRAS_RAS_MSAA_CNTL_SAMPLES(m),
+                                                       m == MSAA_ONE ? A6XX_GRAS_DEST_MSAA_CNTL_MSAA_DISABLE : A6XX_GRAS_DEST_MSAA_CNTL_SAMPLES(m), 0});   // ..., GRAS_SAMPLE_CONFIG
+            regs(stream, REG_A6XX_RB_RAS_MSAA_CNTL, {A6XX_RB_RAS_MSAA_CNTL_SAMPLES(m),
+                                                     m == MSAA_ONE ? A6XX_RB_DEST_MSAA_CNTL_MSAA_DISABLE : A6XX_RB_DEST_MSAA_CNTL_SAMPLES(m), 0});       // ..., RB_SAMPLE_CONFIG
+            reg(stream, REG_A6XX_RB_BLIT_GMEM_MSAA_CNTL, 0);
+        }
+        // 7. RB_RENDER_CNTL: CCUSINGLECACHELINESIZE 2 in both pipelines (tu_cmd_buffer.cc:633-693; fd6_gmem.cc:531-552), 0 in
+        // r3d_dst (tu_clear_blit.cc:1408) -- renderCntlZero for the bisect. A plain type-4: has_cp_reg_write is false here.
+        if (o.renderCntl && g7 && gmem == nullptr) {
+            // A7XX: RB_RENDER_CNTL without the CCU line size or the flag mask, and GRAS_SU_RENDER_CNTL beside it, both 0 in a
+            // sysmem pass (freedreno's FD730 stream). A draw for tiles leaves them to encodeGmem: replayed in the binning
+            // pass it would take BINNING away (freedreno's draws do not write them; update_render_cntl does, per pass)
+            reg(stream, REG_A6XX_RB_RENDER_CNTL, 0);
+            gen7::raw(stream, 0x8116, 0);   // GRAS_SU_RENDER_CNTL
+        }
+        if (o.renderCntl && !g7) {
+            uint32_t flagMrts = 0;
+            for (uint32_t i = 0; i < numRt; i++) flagMrts |= mrts[i].flagPitch != 0 ? 1u << i : 0u;
+            reg(stream, REG_A6XX_RB_RENDER_CNTL, o.renderCntlZero ? 0u : rbRenderCntlSysmem() | A6XX_RB_RENDER_CNTL_FLAG_MRTS(flagMrts));
+        }
+        // 8. LRZ off (tu_lrz.cc:936-944 via a zero state; r3d :1622-1623; fd6 build_lrz with no zsbuf, fd6_emit.cc:262-270)
+        // and fd6's zeroed LRZ buffer registers (emit_lrz, fd6_gmem.cc:250-260): BASE (2), PITCH, FAST_CLEAR_BUFFER_BASE (2)
+        if (o.lrzOff) {
+            reg(stream, REG_A6XX_GRAS_LRZ_CNTL, 0);
+            reg(stream, REG_A6XX_RB_LRZ_CNTL, 0);
+            regs(stream, REG_A6XX_GRAS_LRZ_BUFFER_BASE, {0, 0, 0, 0, 0});
+            if (g7) {
+                gen7::raw(stream, 0x810b, 0);   // GRAS_LRZ_CNTL2
+                gen7::raw(stream, 0x8113, 0);   // GRAS_LRZ_DEPTH_BUFFER_INFO: DEPTH6_NONE
+            }
+        }
+    }
+    if (passKeyed && !passHit) {
+        tPass.key.assign(passKey, passKey + passKeyCount);
+        tPass.words.assign(stream.words().begin() + ptrdiff_t(passFrom), stream.words().end());
     }
     // 9. program config (tu6_emit_program_config, tu_pipeline.cc:1272-1300; fd6 setup_config_stateobj, fd6_program.cc:
     // 400-458): HLSQ_INVALIDATE_CMD for the five graphics stages and the 3D IBOs, then SP_xS_CONFIG / HLSQ_xS_CNTL per
@@ -1972,6 +2067,10 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
         regs(stream, REG_A6XX_VFD_INDEX_OFFSET, {draw.indexBuffer != nullptr ? uint32_t(draw.baseVertex) : draw.vertexStart, draw.baseInstance});
         reg(stream, REG_A6XX_PC_RESTART_INDEX, draw.indexBuffer != nullptr && draw.indexType == 0 ? 0xffffu : 0xffffffffu);
     }
+    // (steps 12-14 as the pipeline's memo has them, once a draw of it has written them)
+    const size_t memoFrom = stream.words().size();
+
+    if (memoHit) stream.appendWords(memo->words.data(), memo->words.size());
     // 12. the VPC link (tu6_emit_vpc, tu_pipeline.cc:890-1070; fd6 emit_vpc, fd6_program.cc:558-908) from render::link's
     // result: SP_VS_OUT_REG two entries a register, SP_VS_VPC_DST_REG four locations a register, VPC_VS_PACK (stride,
     // position location, no point size), the clip and layer registers with every location 0xff and both _V2 copies,
@@ -1980,7 +2079,7 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
     // varyings and a stale PS_REPL from the window server's RECTLIST blit would corrupt the first varying draw),
     // PC_PS_CNTL 0, and stream-out off as tu6_setup_streamout writes it (tu_pipeline.cc:496-512; type-4 here, not
     // CP_CONTEXT_REG_BUNCH)
-    if (o.vpc) {
+    if (!memoHit && o.vpc) {
         for (uint32_t i = 0; i < (link.cnt + 1) / 2; i++) {
             const Linkage::Var& a = link.var[2 * i];
             const bool hasB = 2 * i + 1 < link.cnt;
@@ -2021,7 +2120,7 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
     // sample registers 0; VPC_VAR_DISABLE[0..3] = ~varmask; VPC_CNTL_0 with NUMNONPOSVAR = total_in
     const bool needSize = validReg(fs.faceRegid) || fs.fragcoordCompmask != 0;
     const uint32_t ijbits = ijBits(ij, needSize, false);
-    if (o.fsInputs) {
+    if (!memoHit && o.fsInputs) {
         {
             // with the prefetch commands after it in the same pkt4 (fd6 emit_fs_inputs, fd6_program.cc:947-971; A6XX keeps the
             // slots in the command, no SP_FS_BINDLESS_PREFETCH_CMD)
@@ -2075,7 +2174,7 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
     // both CNTL1 copies, SP_FS_OUTPUT_REG[0] the colour register, RENDER_COMPONENTS 0xf for the one target in both
     // copies, RB_FS_OUTPUT_CNTL0 0 (nothing but colour is written)
     // (with MRT n and SP_FS_OUTPUT_REG[0 .. n-1] for an FS that writes n targets: the registers run on from CNTL1)
-    if (o.fsOutputs) {
+    if (!memoHit && o.fsOutputs) {
         // (the components of a slot drawn as unwritten -- no attachment for it in this pass -- taken out of the link's)
         uint32_t components = link.mrtComponents;
         for (uint32_t i = 0; i < kMaxColorOutputs; i++) {
@@ -2094,6 +2193,13 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
             // SP_PS_ALIASED_COMPONENTS_CONTROL and SP_PS_ALIASED_COMPONENTS (fd6_program.cc, A7XX): no output aliased
             const uint32_t none[2] = {0, 0};
             stream.registers(0xaa02, none, 2);
+        }
+    }
+    if (memo != nullptr && !memoHit) {
+        std::lock_guard<std::mutex> g(program.memo->lock);
+        if (!memo->hasWords) {
+            memo->words.assign(stream.words().begin() + ptrdiff_t(memoFrom), stream.words().end());
+            memo->hasWords = true;
         }
     }
     // 15. the rasterizer (tu6_emit_rast, tu_pipeline.cc:3120-3218; fd6_rasterizer.cc:22-140): GRAS_CL_CNTL with Metal's
@@ -2286,6 +2392,7 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
     if (whole) {
         passTail(stream, table, o, pass.depth != nullptr);
     }
+    clock.mark(drawprof::kEmit);
     return true;
 }
 }  // namespace
@@ -3086,6 +3193,7 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
     if (status_ > kEnqueued) {
         return fail("draw after commit");
     }
+    drawprof::Clock clock;
     // A compressed texture whose rows this processor changed since the GPU last copied them in (Texture::staging): the
     // copy first, by the 2D engine into the UBWC layout, in a pass of its own before this draw's
     if (!freshen(vsBindings, options) || !freshen(fsBindings, options)) return false;
@@ -3135,6 +3243,7 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
         to->privateMemory = pm;
         use(*scratch, true);
     }
+    clock.mark(drawprof::kNulls);
     // the two programs' words, once per command buffer, and the draw's table, in pieces (command.hpp: Piece): a piece is
     // 256-byte aligned, so SP_xS_OBJ_START is 128-byte aligned as the ST6_SHADER preload wants it (tu_shader.cc:1313-1316)
     const uint64_t vsProgram = programAddress(program.vs.k, &why);
@@ -3149,6 +3258,7 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
     if (!piece(render::kTableBytes, &table, &why)) {
         return fail(std::string("no memory for the draw's table: ") + why);
     }
+    clock.mark(drawprof::kPrograms);
     // A draw into the open pass's attachments joins it: no batch start, no pass begin and no tail of its own, which a
     // pass per draw spent on every draw (the CCU flush and the cache flush waited for, each time). It joins when the
     // attachments are the same textures, it asks for no Clear (a Clear begins a pass), and the options are the same.
@@ -3254,6 +3364,7 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
             if ((attached & ~likely) != 0 && render::gmemPlan(pass, &narrow, &unused, likely, stream_.chipId())) plan = narrow;
         }
     }
+    clock.mark(drawprof::kJoin);
     Piece passTable;
     // (every stream of a pass is the command buffer's chip: a stream left at the default chip encodes the A6XX path, and
     // on the A730 that pass hung the GPU before its first packet of A7XX state; metal-a730-draw/phone-tri.txt)
@@ -3311,11 +3422,13 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
     const bool afterFetch = joins && open_->lastFetched;
     // (a binned pass's draws are skipped by the tiles they miss: USE_VISIBILITY, which an override of 1 ignores)
     if (gmem && (options.gmemBinning || gmemBinning_) && queue_.binningOk() && options.gmemBinningStage < 3) encodeOptions.visCullUse = true;
+    clock.mark(drawprof::kBegin);
     if (!render::encodeInPass(body, program, pass, d, *vsb, *fsb, vsProgram, fsProgram, table.gpuAddress(), table.contents(), &why, encodeOptions,
                               gmem ? &plan : nullptr, afterFetch)) {
         gmemClears_ = 0;
         return refuseWork(why);
     }
+    if (clock.last != 0) clock.last = drawprof::now();
     if (dual) {
         // the same draw for sysmem: its table the same words but for a fetch's descriptor, which reads memory there
         Piece sysTable = table;
@@ -3328,12 +3441,16 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
         sysOptions.fbReadBarrier = options.fbReadBarrier;
         sysOptions.fbReadOrderAll = false;
         sysOptions.fbReadBarrierLight = options.fbReadBarrierLight;
-        if (!render::encodeInPass(bodySys, program, pass, d, *vsb, *fsb, vsProgram, fsProgram, sysTable.gpuAddress(), sysTable.contents(), &why,
-                                  sysOptions, nullptr, joins && open_->lastFetched)) {
+        drawprof::inDual = true;
+        const bool encoded = render::encodeInPass(bodySys, program, pass, d, *vsb, *fsb, vsProgram, fsProgram, sysTable.gpuAddress(), sysTable.contents(), &why,
+                                                  sysOptions, nullptr, joins && open_->lastFetched);
+        drawprof::inDual = false;
+        if (!encoded) {
             gmemClears_ = 0;
             return refuseWork(why);
         }
     }
+    clock.mark(drawprof::kDual);
     if (!joins) {
         {
             const Texture* first = pass.color0 != nullptr ? pass.color0 : pass.depth;
@@ -3378,6 +3495,7 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
         useAttachments(pass);
         counts_.passes++;
     }
+    clock.mark(drawprof::kBegin);
     if (open_->gmem) {
         uint32_t a[4];
         if (render::drawArea(pass, d, a)) {
@@ -3431,6 +3549,7 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
         if (open_->dual) appendStream(open_->sysStream, bodySys);
     }
     if (timed) drawStamp(uint32_t(2 * (timedDraws_ - 1) + 1));
+    clock.mark(drawprof::kAppend);
     counts_.draws++;
     if ((profile_ || tuning_) && !profiled_.empty()) profiled_.back().draws++;
     // a stage with device buffers may write them (ldib's table is stib's): its whole table is used for writing
@@ -3459,6 +3578,8 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
             }
         }
     }
+    clock.mark(drawprof::kUses);
+    if (clock.last != 0) drawprof::draws++;
     return true;
 }
 

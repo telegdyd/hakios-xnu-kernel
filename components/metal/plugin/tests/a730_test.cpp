@@ -1287,3 +1287,56 @@ TEST(a730_binned_gmem_pass_bins_its_draws_then_tells_each_tile_its_streams) {
     CHECK_EQ(a730CoordsWrong(*t), 0u);
     CHECK_EQ(cb->counts().binnedPasses, 1u);
 }
+
+// The draw-state memo (render.cpp: steps 4-8 for the last pass, 12-14 and the link by pipeline) writes the words the
+// steps would have written: two pipelines in turn, into two targets, with and without textures and blending, the same
+// stream with the memo on (each case twice, so that the second is served from it) as with it off.
+TEST(a730_state_memo_writes_the_same_words) {
+    Rig r;
+    std::string why;
+    TextureDesc td;
+    td.width = 64;
+    td.height = 64;
+    td.format = PixelFormat::kRGBA8Unorm;
+    td.usage = kTextureUsageRenderTarget | kTextureUsageRead;
+    auto a = Texture::make(r.gpu, td, &why), b = Texture::make(r.gpu, td, &why);
+    td.width = td.height = 4;
+    td.usage = kTextureUsageRead;
+    auto tex = Texture::make(r.gpu, td, &why);
+    CHECK(a != nullptr && b != nullptr && tex != nullptr);
+    if (!a || !b || !tex) return;
+    Sampler smp;
+    CHECK(makeSampler(SamplerDesc{}, &smp, &why));
+    const Program flat{kernels::a730_tri_flat_vs_air, kernels::a730_tri_flat_fs_air, Linkage{}, "flat"};
+    Program textured{kernels::a730_tri_color_vs_air, kernels::a730_tri_tex_fs_air, Linkage{}, "tex"};
+    textured.blend = ColorBlend{true, 0, 0, 1, 5, 1, 5, 0xf};
+    auto table = r.buffer(render::kTableBytes);
+    Bindings fsb;
+    fsb.textures = {tex.get()};
+    fsb.samplers = {&smp};
+    auto record = [&](bool memo) {
+        render::setStateMemo(memo);
+        pm4::Stream s(kChipA730.id);
+        for (int round = 0; round < 2; round++) {
+            for (const Texture* target : {a.get(), b.get()}) {
+                RenderPass pass;
+                pass.color0 = target;
+                for (int k = 0; k < 2; k++) {
+                    Draw d;
+                    d.vertexCount = 6;
+                    d.viewport = Viewport{0, 0, 64, 64, 0, 1};
+                    d.scissor = Scissor{uint32_t(8 * k), 0, 16, 16};
+                    const Program& p = k == 0 ? flat : textured;
+                    CHECK(render::encodeInPass(s, p, pass, d, Bindings{}, k == 0 ? Bindings{} : fsb, 0x100000, 0x200000, table->gpuAddress(),
+                                               static_cast<uint8_t*>(table->contents()), &why, render::Options{}));
+                }
+            }
+        }
+        return s.words();
+    };
+    const std::vector<uint32_t> off = record(false), on = record(true);
+    render::setStateMemo(true);
+    CHECK(!off.empty());
+    CHECK_EQ(off.size(), on.size());
+    CHECK(off == on);
+}

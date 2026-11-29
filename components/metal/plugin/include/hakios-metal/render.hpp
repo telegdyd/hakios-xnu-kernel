@@ -34,6 +34,8 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -231,6 +233,20 @@ struct ColorBlend {
     uint32_t writeMask = 0xf;
 };
 
+// What render::encodeDraw keeps of a program's draws (UI-PERF-PLAN.md task 19): the stages' link and the words of the
+// steps the stages and the pass's attachments decide alone, by those attachments. A program's stages are made once
+// (linkProgram) and not changed after; a Program and its copies share this, as they share the stages.
+struct ProgramMemo {
+    struct Entry {
+        uint32_t variant;   // which colour attachments the pass has, its depth, the chip, the step flags
+        Linkage link;
+        std::vector<uint32_t> words;
+        bool hasWords;
+    };
+    std::mutex lock;   // (a deferred command buffer records on its worker while the window server records another)
+    std::vector<std::unique_ptr<Entry>> entries;   // (an entry stays where it is: its words, once written, are read without the lock)
+};
+
 struct Program {
     Stage vs;
     Stage fs;
@@ -248,6 +264,8 @@ struct Program {
     // found in the NIR: a stage that only reads them may be replayed tile by tile (gmemDrawOk). A program not made by
     // linkProgram says all: unknown is taken as writing.
     uint8_t ssboWrites = 3;
+    // (a stage changed after the program has been drawn must be given a fresh one: std::make_shared<ProgramMemo>())
+    std::shared_ptr<ProgramMemo> memo = std::make_shared<ProgramMemo>();
 };
 
 namespace render {
@@ -629,6 +647,9 @@ enum : uint32_t {
     kTraceWords = 16,
 };
 void setA730Trace(uint64_t address);
+// The draw-state memo (render.cpp: steps 4-8 for the last pass, 12-14 and the link by pipeline): on unless turned off
+// (boot-arg metal_state_memo=0 in the plug-in); turning it either way forgets what this thread kept.
+void setStateMemo(bool on);
 
 // A pass with no draw: the batch start, the pass begin, the Clear's fill, the tail. What -[MTLRenderCommandEncoder
 // endEncoding] needs for an encoder that recorded nothing; any load action but kClear is refused (nothing to write).

@@ -91,6 +91,12 @@ public:
         words_.insert(words_.end(), other.words_.begin(), other.words_.end());
     }
 
+    // whole packets this or another stream wrote before, word for word (a memo of them: render.cpp's StateMemo)
+    void appendWords(const uint32_t* w, size_t n) {
+        ready();
+        words_.insert(words_.end(), w, w + n);
+    }
+
     const std::vector<uint32_t>& words() const { return words_; }
     size_t size() const { return words_.size(); }
     size_t capacity() const { return words_.capacity(); }

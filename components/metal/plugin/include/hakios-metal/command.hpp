@@ -356,7 +356,7 @@ private:
     // once a draw, was 7-10 us of a draw's 50 on the phone, and CoreAnimation's uber shader is 31 000 words. (The copy
     // compared is a CPU one: reading the piece back is uncached memory.)
     struct Uploaded {
-        std::vector<uint32_t> words;
+        std::shared_ptr<const std::vector<uint32_t>> words;   // (the queue's copy, CommandQueue::programBuffer's: not one more each buffer)
         uint64_t gpuAddress;
     };
     // the GPU address of K's words in this buffer, uploading them when they are not there; 0 with *WHY when out of memory
@@ -427,7 +427,7 @@ public:
     // for the next: copying them into each command buffer was most of a draw's first cost (CoreAnimation's uber shader is
     // 124 KB, into write-combined memory). Found by the words' pointer and taken only when every word is the same -- a
     // freed program's pointer may come back with other words, and then its entry goes. nullptr with *why.
-    std::shared_ptr<Buffer> programBuffer(const Kernel& k, std::string* why);
+    std::shared_ptr<Buffer> programBuffer(const Kernel& k, std::string* why, std::shared_ptr<const std::vector<uint32_t>>* words = nullptr);
     // A slab for draw tables (CommandBuffer::piece): one a completed command buffer gave back, zeroed as a new one comes,
     // or a new one. The kernel's making of a 256 KB buffer, once every 32 draws, was most of a draw's CPU time on the
     // phone (40 us a draw on a fast core, where the same encoding on the host takes 5).
@@ -482,7 +482,7 @@ private:
         std::vector<uint32_t> body, bodySys;
     };
     std::vector<SpareRecord> spareRecords_;
-    struct Resident { std::vector<uint32_t> words; std::shared_ptr<Buffer> buffer; };
+    struct Resident { std::shared_ptr<const std::vector<uint32_t>> words; std::shared_ptr<Buffer> buffer; };
     std::unordered_multimap<const uint32_t*, Resident> resident_;   // (under lock_) programBuffer's
     uint64_t residentBytes_ = 0;
     std::atomic<bool> vscOverflowed_{false};
