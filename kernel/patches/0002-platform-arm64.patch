@@ -1102,48 +1102,30 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  	while (1) {
  		;
  	}
-@@ -1140,6 +1146,65 @@ ml_read_chip_revision(unsigned int *rev __unused)
+@@ -1140,6 +1146,47 @@ ml_read_chip_revision(unsigned int *rev __unused)
  #endif
  }
  
 +/*
-+ * The slower cores (an L2 access penalty, or the loader's "small-core"): each is made the SMT
-+ * sibling ("secondary") of a faster core of its own, and the scheduler then treats it as XNU
-+ * treats the second thread of a hyperthreaded core: a thread is put on it only when no faster
-+ * core is idle or running something of lower priority; it looks for work only when none of
-+ * them is idle; and what runs on it goes back to the run queue at every rescheduling, to be
-+ * put on a faster core that has come free meanwhile. (XNU itself pairs such a core with the
-+ * boot processor, which allows one of them; the phone has three: with cpus=8, cores 3, 2 and
-+ * 1 go with 4, 5 and 6, so that 7, the boot core and the fastest, where real-time threads go
-+ * first, stays alone: the scheduler idles a secondary while its primary runs a real-time
-+ * thread.)
++ * The slower cores (an L2 access penalty, or the loader's "small-core"; none with boot-arg
++ * small_cores=0): each is marked in sched_slow_cpu_map as it registers, and the scheduler keeps the
++ * threads of the user interface on the others while they have room (kern/sched_prim.c,
++ * sched_fast_core_wanted()).
 + */
++#include <kern/sched.h>
 +static uint32_t small_cores_apart = 2;          /* boot-arg small_cores, read in ml_parse_cpu_topology() (before tunables are) */
-+static int ml_slow_core_partner[MAX_CPUS];      /* by cpu_id: the faster core it is paired with, -1 if none */
 +
-+extern void loader_log_line(const char *line);
-+
-+/*
-+ * hakios/xnu-12377: the slow-core ("secondary") pairing is a big.LITTLE optimization that used
-+ * struct processor's processor_primary field and processor_set_primary(), both removed by
-+ * xnu-12377's scheduler refactor.  It is irrelevant on the homogeneous cores this port boots on
-+ * (QEMU virt; ml_choose_slow_core_partners() would find no pairs anyway), so both are no-ops here.
-+ * Reintroducing it means adapting to 12377's new scheduler topology (see docs/ARM64E.md M4).
-+ */
 +static void
-+ml_choose_slow_core_partners(void)
++ml_mark_slow_processor(int cpu_id)
 +{
-+	for (int i = 0; i < MAX_CPUS; i++) {
-+		ml_slow_core_partner[i] = -1;
++	const ml_topology_info_t *topology = ml_get_topology_info();
++
++	for (unsigned i = 0; i < topology->num_cpus; i++) {
++		if ((int)topology->cpus[i].cpu_id == cpu_id && topology->cpus[i].l2_access_penalty != 0 &&
++		    cpu_id >= 0 && cpu_id < MAX_CPUS) {
++			os_atomic_or(&sched_slow_cpu_map, 1ULL << cpu_id, relaxed);
++		}
 +	}
-+}
-+
-+static void
-+ml_pair_slow_processors(int cpu_id)
-+{
-+	(void)cpu_id;
-+	(void)small_cores_apart;
-+	(void)loader_log_line;
 +}
 +
 +/* How long processor cpu_id has been idle since it started, in mach_absolute_time() units (board/bench.c's cpuload). */
@@ -1168,7 +1150,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  void
  ml_parse_cpu_topology(void)
  {
-@@ -1153,6 +1218,7 @@ ml_parse_cpu_topology(void)
+@@ -1153,6 +1200,7 @@ ml_parse_cpu_topology(void)
  	int64_t cluster_max_cpu_phys_id[MAX_CPU_CLUSTER_PHY_ID + 1];
  	const boolean_t cpus_boot_arg_present = PE_parse_boot_argn("cpus", &cpu_boot_arg, sizeof(cpu_boot_arg));
  	const boolean_t cpumask_boot_arg_present = PE_parse_boot_argn("cpumask", &cpumask_boot_arg, sizeof(cpumask_boot_arg));
@@ -1176,7 +1158,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  
  	// The cpus=N and cpumask=N boot args cannot be used simultaneously. Flag this
  	// so that we trigger a panic later in the boot process, once serial is enabled.
-@@ -1218,6 +1284,11 @@ ml_parse_cpu_topology(void)
+@@ -1218,6 +1266,11 @@ ml_parse_cpu_topology(void)
  
  		cpu->phys_id = (uint32_t)ml_readprop(child, "reg", ML_READPROP_MANDATORY);
  
@@ -1188,15 +1170,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  		cpu->l2_cache_size = (uint32_t)ml_readprop(child, "l2-cache-size", 0);
  		cpu->l2_cache_id = (uint32_t)ml_readprop(child, "l2-cache-id", 0);
  		cpu->l3_cache_size = (uint32_t)ml_readprop(child, "l3-cache-size", 0);
-@@ -1334,6 +1405,7 @@ ml_parse_cpu_topology(void)
- 	cluster_offsets[0] = 0;
- #endif
- 	assert(topology_info.boot_cpu != NULL);
-+	ml_choose_slow_core_partners();
- 	ml_read_chip_revision(&topology_info.chip_revision);
- 	ml_cluster_power_override(&topology_info.cluster_power_down);
- 
-@@ -1414,7 +1486,7 @@ ml_get_boot_cluster_type(void)
+@@ -1414,7 +1467,7 @@ ml_get_boot_cluster_type(void)
  int
  ml_get_cpu_number(uint32_t phys_id)
  {
@@ -1205,20 +1179,16 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  
  	for (unsigned i = 0; i < topology_info.num_cpus; i++) {
  		if (topology_info.cpus[i].phys_id == phys_id) {
-@@ -1705,6 +1777,12 @@ ml_processor_register(ml_processor_info_t *in_processor_info,
+@@ -1705,6 +1758,8 @@ ml_processor_register(ml_processor_info_t *in_processor_info,
  
  	processor_t processor = PERCPU_GET_WITH_BASE(other_percpu_base(this_cpu_datap->cpu_number), processor);
  	*processor_out = processor;
-+	/*
-+	 * Cores with a non-zero L2 access penalty (or the loader's "small-core") are de-prioritized by
-+	 * the scheduler, each paired with a faster core of its own rather than all with the boot
-+	 * processor (ml_choose_slow_core_partners()).  A no-op on homogeneous cores (QEMU virt).
-+	 */
-+	ml_pair_slow_processors(this_cpu_datap->cpu_number);
++	/* (a slower core: the user interface's threads kept off it while the others have room) */
++	ml_mark_slow_processor(this_cpu_datap->cpu_number);
  	if (!is_boot_cpu) {
  		smr_cpu_init(*processor_out);
  	}
-@@ -2708,11 +2786,19 @@ _enable_virtual_timer(void)
+@@ -2708,11 +2763,19 @@ _enable_virtual_timer(void)
  	uint64_t cntvctl = CNTV_CTL_EL0_ENABLE; /* One wants to use 32 bits, but "mrs" prefers it this way */
  
  	__builtin_arm_wsr64(KERNEL_CNTV_CTL_EL0, cntvctl);
@@ -1238,7 +1208,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  }
  
  void
-@@ -3394,6 +3480,17 @@ ml_unsafe_kernel_text_init(void)
+@@ -3394,6 +3457,17 @@ ml_unsafe_kernel_text_init(void)
  	    size == sizeof(int)) {
  		_unsafe_kernel_text_initialized = true;
  		_unsafe_kernel_text = (0 == *(const int *)value);

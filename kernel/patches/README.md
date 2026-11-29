@@ -26,8 +26,7 @@ a comment beside it in the code. This page is the map.
   `osfmk/arm64/a64emu.c` in the overlay).
 - Standard ARMv8.3 PAC, where a CPU has it: keys handed over by the loader and switched by the kernel.
 - Secondary cores started through PSCI. The slower cores are known from the device tree (`small-core`,
-  `l2-access-penalty`); pairing them with faster ones for the scheduler is prepared but does nothing on
-  this release, whose scheduler lost the fields it used (`ml_pair_slow_processors`).
+  `l2-access-penalty`) and marked for the scheduler as they register (`sched_slow_cpu_map`, 0004).
 - Interrupts through a GICv3 (`pe_fiq.c`), a performance-counter unit with no counters (`kpc.c`).
 - Memory: bootstrap tables for up to 8 GB, DMA memory outside the kernel's window mapped non-cacheable,
   no `DC ZVA` on mappings the Qualcomm hypervisor treats as device memory.
@@ -43,8 +42,11 @@ a comment beside it in the code. This page is the map.
 
 ## 0004-mach: scheduling, IPC, panics
 
-- Slower cores as "secondaries" (`sched_slow_secondaries`): a thread moves to a faster core as soon as
-  one goes idle. Inactive while the pairing in 0002 does nothing.
+- The user interface's threads on the faster cores (`sched_fast_core_pri`, boot-arg `fast_core_pri`, 46:
+  user-interactive QoS up to the top user priority; 0: off): put on a faster core while one is idle or
+  runs something below that band, before an idle slower one, and called back to one as it comes free
+  (`sched_SMT_balance`, Clutch's `thread_avoid_processor`). The SMT-era "secondaries" code
+  (`sched_slow_secondaries`) is compiled only with `CONFIG_SCHED_SMT`, which arm64 does not have.
 - Work-interval calls of Darwin's CoreAudio answered instead of refused (50 log lines a second otherwise).
 - IPC: boot-arg `ipc_legacy=1` for an older user space; the sandbox message-filter query answers
   "nothing to check" (Darwin 26's libxpc drops every client otherwise).

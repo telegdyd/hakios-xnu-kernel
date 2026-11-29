@@ -349,7 +349,7 @@ diff --git a/osfmk/kern/processor.c b/osfmk/kern/processor.c
 diff --git a/osfmk/kern/sched.h b/osfmk/kern/sched.h
 --- a/osfmk/kern/sched.h
 +++ b/osfmk/kern/sched.h
-@@ -461,4 +461,12 @@ extern int sched_rt_n_backup_processors;
+@@ -461,4 +461,24 @@ extern int sched_rt_n_backup_processors;
  extern bool system_is_SMT;
  #endif /* CONFIG_SCHED_SMT */
  
@@ -361,19 +361,123 @@ diff --git a/osfmk/kern/sched.h b/osfmk/kern/sched.h
 + */
 +extern bool sched_slow_secondaries;
 +
++/*
++ * Slower cores in the same processor set as faster ones (the Cortex-A510s beside the A710s and the X2
++ * of a Snapdragon 8 Gen 1), marked as they register (osfmk/arm64/machine_routines.c); 0 on
++ * homogeneous cores. The threads of the user interface (user priorities from sched_fast_core_pri,
++ * 46: user-interactive QoS, up) are put on a faster core while one is idle or runs something below
++ * that band, before an idle slower one, and are moved back to a faster core as one comes free: the
++ * window server's render thread did a frame's work in 5.8 ms on the fast cores and 14 ms when it
++ * landed on a slow one (the phone, 29 November). Boot-arg fast_core_pri=0: no preference.
++ */
++extern uint64_t sched_slow_cpu_map;    /* (a cpumap_t: kern/processor.h) */
++extern int sched_fast_core_pri;
++
  #endif  /* _KERN_SCHED_H_ */
+diff --git a/osfmk/kern/sched_clutch.c b/osfmk/kern/sched_clutch.c
+--- a/osfmk/kern/sched_clutch.c
++++ b/osfmk/kern/sched_clutch.c
+@@ -3219,8 +3219,8 @@ const struct sched_dispatch_table sched_clutch_dispatch = {
+ 	.processor_runq_count                           = sched_clutch_runq_count,
+ 	.processor_bound_count                          = sched_clutch_processor_bound_count,
+ 	.multiple_psets_enabled                         = TRUE,
+-	.avoid_processor_enabled                        = FALSE,
+-	.thread_avoid_processor                         = NULL,
++	.avoid_processor_enabled                        = TRUE,         /* hakios: off the slower cores (kern/sched.h) */
++	.thread_avoid_processor                         = sched_fast_core_avoid_processor,
+ 	.update_thread_bucket                           = sched_clutch_update_thread_bucket,
+ 	.cpu_init_completed                             = NULL,
+ 	.thread_eligible_for_pset                       = NULL,
 diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
 --- a/osfmk/kern/sched_prim.c
 +++ b/osfmk/kern/sched_prim.c
-@@ -2109,6 +2109,7 @@ sched_vm_group_maintenance(void)
+@@ -2109,6 +2109,85 @@ sched_vm_group_maintenance(void)
  #define SCHED_AVOID_CPU0 0
  #endif
  
 +bool sched_slow_secondaries = false;
++uint64_t sched_slow_cpu_map = 0;
++TUNABLE(int, sched_fast_core_pri, "fast_core_pri", BASEPRI_BACKGROUND);  /* 46: user-interactive QoS; 0: off */
++
++/* A thread of the user interface, which a faster core is wanted for (kern/sched.h) */
++static inline bool
++sched_fast_core_wanted(thread_t thread)
++{
++	return sched_slow_cpu_map != 0 && sched_fast_core_pri > 0 && thread->sched_pri >= sched_fast_core_pri &&
++	       thread->sched_pri <= MAXPRI_USER && thread->bound_processor == PROCESSOR_NULL;
++}
++
++/* The faster cores of pset that can take threads */
++static inline cpumap_t
++sched_fast_cpus(processor_set_t pset)
++{
++	return pset->recommended_bitmask & pset->cpu_bitmask & ~sched_slow_cpu_map;
++}
++
++/*
++ * A faster core of pset for thread (sched_fast_core_wanted()): an idle one (hint first, for its cache),
++ * else the one running the lowest priority below the user interface's band (preempted). NULL when every
++ * faster core is busy with the user interface or more: then an idle slower core is no worse. Pset locked.
++ */
++static processor_t
++sched_fast_core_choose(processor_set_t pset, processor_t hint, thread_t thread)
++{
++	cpumap_t fast = sched_fast_cpus(pset);
++	cpumap_t idle = fast & pset->cpu_state_map[PROCESSOR_IDLE];
++
++	if (idle != 0) {
++		if (hint != PROCESSOR_NULL && bit_test(idle, hint->cpu_id)) {
++			return hint;
++		}
++		return processor_array[lsb_first(idle)];
++	}
++
++	cpumap_t active = fast & (pset->cpu_state_map[PROCESSOR_RUNNING] | pset->cpu_state_map[PROCESSOR_DISPATCHING]) &
++	    ~pset->pending_AST_URGENT_cpu_mask;
++	if (SCHED(priority_is_urgent)(thread->sched_pri) == FALSE) {
++		active &= ~os_atomic_load(&pset->pending_AST_PREEMPT_cpu_mask, relaxed);
++	}
++	processor_t lowest = PROCESSOR_NULL;
++	for (int cpuid = lsb_first(active); cpuid >= 0; cpuid = lsb_next(active, cpuid)) {
++		processor_t processor = processor_array[cpuid];
++
++		if (processor->current_pri < sched_fast_core_pri && processor->current_pri < thread->sched_pri &&
++		    (lowest == PROCESSOR_NULL || processor->current_pri < lowest->current_pri)) {
++			lowest = processor;
++		}
++	}
++	return lowest;
++}
++
++/*
++ * SCHED(thread_avoid_processor): the running thread of the user interface leaves a slower core when a faster
++ * one is idle or runs something below the band. Current processor, pset locked.
++ */
++bool
++sched_fast_core_avoid_processor(processor_t processor, thread_t thread, __unused ast_t reason)
++{
++	if (!bit_test(sched_slow_cpu_map, processor->cpu_id) || !sched_fast_core_wanted(thread)) {
++		return false;
++	}
++	processor_set_t pset = processor->processor_set;
++	cpumap_t fast = sched_fast_cpus(pset);
++
++	if ((fast & pset->cpu_state_map[PROCESSOR_IDLE]) != 0) {
++		return true;
++	}
++	cpumap_t active = fast & pset->cpu_state_map[PROCESSOR_RUNNING] & ~pset->pending_AST_URGENT_cpu_mask &
++	    ~os_atomic_load(&pset->pending_AST_PREEMPT_cpu_mask, relaxed);
++	for (int cpuid = lsb_first(active); cpuid >= 0; cpuid = lsb_next(active, cpuid)) {
++		if (processor_array[cpuid]->current_pri < sched_fast_core_pri) {
++			return true;
++		}
++	}
++	return false;
++}
  int sched_avoid_cpu0 = SCHED_AVOID_CPU0;
  int sched_backup_cpu_timeout_count = 5; /* The maximum number of 10us delays to wait before using a backup cpu */
  int sched_rt_n_backup_processors = SCHED_DEFAULT_BACKUP_PROCESSORS;
-@@ -2150,6 +2151,7 @@ bool
+@@ -2150,6 +2229,7 @@ bool
  sched_SMT_balance(processor_t cprocessor, processor_set_t cpset)
  {
  	processor_t ast_processor = NULL;
@@ -381,7 +485,7 @@ diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
  
  #if (DEVELOPMENT || DEBUG)
  	if (__improbable(sched_smt_balance == 0)) {
-@@ -2158,7 +2160,39 @@ sched_SMT_balance(processor_t cprocessor, processor_set_t cpset)
+@@ -2158,7 +2238,39 @@ sched_SMT_balance(processor_t cprocessor, processor_set_t cpset)
  #endif
  
  	assert(cprocessor == current_processor());
@@ -422,7 +526,7 @@ diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
  		goto smt_balance_exit;
  	}
  
-@@ -2173,7 +2207,6 @@ sched_SMT_balance(processor_t cprocessor, processor_set_t cpset)
+@@ -2173,7 +2285,6 @@ sched_SMT_balance(processor_t cprocessor, processor_set_t cpset)
  
  	processor_t sprocessor;
  
@@ -430,7 +534,48 @@ diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
  	uint64_t running_secondary_map = (cpset->cpu_state_map[PROCESSOR_RUNNING] &
  	    ~cpset->primary_map);
  	for (int cpuid = lsb_first(running_secondary_map); cpuid >= 0; cpuid = lsb_next(running_secondary_map, cpuid)) {
-@@ -2578,6 +2611,10 @@ thread_select(thread_t          thread,
+@@ -2199,11 +2310,38 @@ smt_balance_exit:
+ 	return false;
+ }
+ #else /* CONFIG_SCHED_SMT */
+-/* Invoked with pset locked, returns with pset unlocked */
++/*
++ * Invoked with pset locked, returns with pset unlocked. A faster core going idle: the thread of the user
++ * interface of highest priority that runs on a slower core is made to reschedule, and comes here
++ * (sched_fast_core_avoid_processor()).
++ */
+ bool
+-sched_SMT_balance(__unused processor_t cprocessor, __unused processor_set_t cpset)
++sched_SMT_balance(processor_t cprocessor, processor_set_t cpset)
+ {
++	processor_t ast_processor = PROCESSOR_NULL;
++	sched_ipi_type_t ipi_type = SCHED_IPI_NONE;
++
++	if (sched_slow_cpu_map != 0 && sched_fast_core_pri > 0 && !bit_test(sched_slow_cpu_map, cprocessor->cpu_id)) {
++		cpumap_t slow = sched_slow_cpu_map & cpset->cpu_bitmask & cpset->cpu_state_map[PROCESSOR_RUNNING] &
++		    ~cpset->pending_AST_URGENT_cpu_mask & ~os_atomic_load(&cpset->pending_AST_PREEMPT_cpu_mask, relaxed);
++		integer_t highest = sched_fast_core_pri - 1;
++
++		for (int cpuid = lsb_first(slow); cpuid >= 0; cpuid = lsb_next(slow, cpuid)) {
++			processor_t sprocessor = processor_array[cpuid];
++
++			if (sprocessor->current_pri > highest && sprocessor->current_pri <= MAXPRI_USER) {
++				highest = sprocessor->current_pri;
++				ast_processor = sprocessor;
++			}
++		}
++		if (ast_processor != PROCESSOR_NULL) {
++			ipi_type = sched_ipi_action(ast_processor, NULL, SCHED_IPI_EVENT_REBALANCE);
++		}
++	}
+ 	pset_unlock(cpset);
++	if (ast_processor != PROCESSOR_NULL && ipi_type != SCHED_IPI_NONE) {
++		sched_ipi_perform(ast_processor, ipi_type);
++	}
+ 	return false;
+ }
+ #endif /* CONFIG_SCHED_SMT */
+@@ -2578,6 +2716,10 @@ thread_select(thread_t          thread,
  
  #if CONFIG_SCHED_SMT
  		bool needs_smt_rebalance = !is_yielding && thread->sched_pri < BASEPRI_RTQUEUES && processor->processor_primary != processor;
@@ -441,7 +586,7 @@ diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
  #endif /* CONFIG_SCHED_SMT */
  
  		bool affinity_mismatch   = thread->affinity_set != AFFINITY_SET_NULL && thread->affinity_set->aset_pset != pset;
-@@ -2727,7 +2764,7 @@ pick_new_rt_thread:
+@@ -2727,7 +2869,7 @@ pick_new_rt_thread:
  				clear_pending_AST_bits(pset, processor, select_outcome);
  
  #if CONFIG_SCHED_SMT
@@ -450,7 +595,7 @@ diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
  					processor_t sprocessor = processor->processor_secondary;
  					if ((sprocessor->state == PROCESSOR_RUNNING) || (sprocessor->state == PROCESSOR_DISPATCHING)) {
  						ipi_type = sched_ipi_action(sprocessor, NULL, SCHED_IPI_EVENT_SMT_REBAL);
-@@ -2800,7 +2837,8 @@ send_followup_ipi_before_idle:
+@@ -2800,7 +2942,8 @@ send_followup_ipi_before_idle:
  			}
  
  #if CONFIG_SCHED_SMT
@@ -460,6 +605,34 @@ diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
  				/* secondary can only run realtime thread */
  				if (select_outcome == IDLE_NONE) {
  					select_outcome = IDLE_SMT_PAIR_REALTIME;
+@@ -5109,6 +5252,16 @@ choose_processor(
+ 
+ 	assert3u(thread->sched_pri, <=, MAXPRI);
+ 
++	/* (hakios: a thread of the user interface on a faster core while one has room: kern/sched.h) */
++	if (sched_fast_core_wanted(thread)) {
++		processor_t fast = sched_fast_core_choose(pset,
++		    processor != PROCESSOR_NULL && processor->processor_set == pset ? processor : PROCESSOR_NULL, thread);
++		if (fast != PROCESSOR_NULL) {
++			pset->last_chosen = fast->cpu_id;
++			return fast;
++		}
++	}
++
+ 	/*
+ 	 * At this point, we may have a processor hint, and we may have
+ 	 * an initial starting pset. If the hint is not in the pset, or
+diff --git a/osfmk/kern/sched_prim.h b/osfmk/kern/sched_prim.h
+--- a/osfmk/kern/sched_prim.h
++++ b/osfmk/kern/sched_prim.h
+@@ -324,6 +324,7 @@ extern processor_t      choose_processor(
+ 	sched_options_t               *options);
+ #endif /* !CONFIG_SCHED_SMT */
+ 
++extern bool sched_fast_core_avoid_processor(processor_t processor, thread_t thread, ast_t reason);
+ extern bool sched_SMT_balance(
+ 	processor_t processor,
+ 	processor_set_t pset);
 diff --git a/osfmk/kern/startup.c b/osfmk/kern/startup.c
 --- a/osfmk/kern/startup.c
 +++ b/osfmk/kern/startup.c
