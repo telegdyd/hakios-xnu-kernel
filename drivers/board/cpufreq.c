@@ -180,11 +180,18 @@ l3_raise(void)
 	if (enabled == 0 && probe == 0) {
 		return;
 	}
-	if (hakios_board()->cpufreq.epss != L3_EPSS + 0x1000) {
-		tell("l3: not this SoC's layout (the cores' EPSS at %#x): left alone\n", hakios_board()->cpufreq.epss);
+	/* the board's block (soc: cpufreq { l3, l3-vote }), or the SM7325's where it sits before the cores' groups */
+	uint32_t l3_base = hakios_board()->cpufreq.l3, vote = hakios_board()->cpufreq.l3_vote;
+
+	if (l3_base == 0 && hakios_board()->cpufreq.epss == L3_EPSS + 0x1000) {
+		l3_base = L3_EPSS;
+		vote = l3->perf_state;
+	}
+	if (l3_base == 0 || vote == 0 || vote >= 0x1000) {
+		tell("l3: the board names no L3 clock block (soc cpufreq { l3 }): left alone\n");
 		return;
 	}
-	base = ml_io_map(L3_EPSS, 0x1000);
+	base = ml_io_map(l3_base, 0x1000);
 	for (uint32_t row = 0; row < CPUFREQ_HW_ROWS; row++) {
 		uint32_t khz = cpufreq_hw_khz(*(volatile uint32_t *)(base + cpufreq_hw_row(l3, row)));
 
@@ -228,11 +235,11 @@ l3_raise(void)
 			tell("l3: a load through 2 MB: %llu/100 ns\n", l3_chase_ns(buffer));
 		}
 	}
-	was = *(volatile uint32_t *)(base + l3->perf_state);
+	was = *(volatile uint32_t *)(base + vote);
 	if (enabled != 0) {
-		*(volatile uint32_t *)(base + l3->perf_state) = top;
+		*(volatile uint32_t *)(base + vote) = top;
 		delay_for_interval(20, NSEC_PER_MSEC);
-		tell("l3: row %u -> %u of its frequency table, %u MHz\n", was, top, top_khz / 1000);
+		tell("l3: row %u -> %u of its frequency table (at %#x + %#x), %u MHz\n", was, top, l3_base, vote, top_khz / 1000);
 	}
 	if (buffer != 0) {
 		if (enabled != 0) {

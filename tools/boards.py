@@ -120,7 +120,7 @@ SOC_SCHEMA = {
     'scmi_perf': {'shmem': (int, True), 'mailbox': (int, True), 'doorbell': (int, True)},
     'virtio': {'mmio': (int, True), 'transports': (int, True)},
     'cpufreq': {'block': (CPUFREQ_BLOCKS, False), 'epss': (int, True), 'epss_domain_size': (int, True),
-                'domains': ([int], False), 'domain_cores': ([int], True)},
+                'domains': ([int], False), 'domain_cores': ([int], True), 'l3': (int, False), 'l3_vote': (int, False)},
     # the cores' idle states (PSCI CPU_SUSPEND parameters of the device tree's idle-states): a core's power-down and its
     # least residency in us (small cores, others); the cluster's l3-off and llcc-off, each parameter and least residency
     'cpu_idle': {'core': (int, True), 'core_residency_us': ([int], True), 'l3': ([int], False), 'llcc': ([int], False)},
@@ -1199,6 +1199,8 @@ def table_text(socs, boards):
                 out.append('\t\t\t.domains = { ' + ', '.join(f'{a:#010x}' for a in cpufreq['domains']) + ' },')
             if cpufreq.get('block', 'epss') != 'epss':
                 out.append(f'\t\t\t.block = HAKIOS_CPUFREQ_{cpufreq["block"].upper()},')
+            if cpufreq.get('l3'):
+                out.append(f'\t\t\t.l3 = {cpufreq["l3"]:#010x}, .l3_vote = {cpufreq.get("l3_vote", 0x320):#x},')
             out.append('\t\t},')
         spmi = soc.get('spmi')
         if spmi:

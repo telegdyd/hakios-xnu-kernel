@@ -488,6 +488,8 @@ struct hakios_board {
 		uint32_t domains[HAKIOS_CPU_GROUPS];    /* each group's block, where they are not one step apart; 0: by the step */
 		uint8_t domain_cores[HAKIOS_CPU_GROUPS]; /* how many cores each group has, in the cores' order; 0: no more */
 		uint8_t block;                          /* the registers' layout: HAKIOS_CPUFREQ_* (board/cpufreq_hw.h) */
+		uint32_t l3, l3_vote;                   /* the L3 cache's clock block (its table at +0x100) and the register its
+		                                         * row is asked at; 0: not named */
 	} cpufreq;
 
 	/* an emulator's virtio devices on its MMIO transports (soc: virtio { }) */
