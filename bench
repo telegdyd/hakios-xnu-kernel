@@ -90,7 +90,8 @@ boot = found[name].get('boot', {})
 print(name)
 print('product=' + boot.get('fastboot_product', ''))
 print('cpus=' + str(boot.get('cpus', '')))
-print('bootargs=' + ' '.join(boot.get('bootargs', [])))
+# (only the words the loader reads: the kernel has the board's others built in, boards.LOADER_ARGS)
+print('bootargs=' + ' '.join(a for a in boot.get('bootargs', []) if a.split('=', 1)[0] in boards.LOADER_ARGS))
 PY
 }
 INFO=$(board_info) || exit 1

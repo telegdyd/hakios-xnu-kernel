@@ -61,6 +61,71 @@ hakios_board(void)
 	return found;
 }
 
+/*
+ * The board's own boot arguments (board.dts boot { bootargs }, one line in the table): what PE_parse_boot_argn falls
+ * back on (pexpert/gen/bootargs.c) for an argument the loader's command line does not name. So what the board runs with
+ * is on without a word, and a command line carries a run's own words and the offs (gpu=0, which is named and so wins).
+ * Arguments are read long before the device tree is there; until it is, there is no board to ask, and the answer is not
+ * kept (hakios_board() keeps its first, so it is not asked before /chosen can be read).
+ */
+const char *
+hakios_board_bootargs(void)
+{
+	const struct hakios_board *board;
+	DTEntry chosen;
+
+	if (!looked && SecureDTLookupEntry(NULL, "/chosen", &chosen) != kSuccess) {
+		return NULL;
+	}
+	board = hakios_board();
+	return board != NULL ? board->bootargs : NULL;
+}
+
+/* is the argument NAME (LENGTH bytes, no '=') a word of LINE, as NAME or NAME=VALUE? */
+static bool
+line_names(const char *line, const char *name, size_t length)
+{
+	for (const char *w = line; *w != '\0';) {
+		while (*w == ' ' || *w == '\t') {
+			w++;
+		}
+		if (strncmp(w, name, length) == 0 && (w[length] == '=' || w[length] == ' ' || w[length] == '\t' || w[length] == '\0')) {
+			return true;
+		}
+		while (*w != '\0' && *w != ' ' && *w != '\t') {
+			w++;
+		}
+	}
+	return false;
+}
+
+void
+hakios_board_bootargs_complete(char *line, size_t size)
+{
+	const char *args = hakios_board_bootargs();
+
+	for (const char *w = args; w != NULL && *w != '\0';) {
+		size_t word, name;
+		size_t used = strlen(line);
+
+		while (*w == ' ') {
+			w++;
+		}
+		for (word = 0; w[word] != '\0' && w[word] != ' '; word++) {
+		}
+		for (name = 0; name < word && w[name] != '='; name++) {
+		}
+		if (word != 0 && !line_names(line, w, name) && used + 1 + word < size) {
+			if (used != 0) {
+				line[used++] = ' ';
+			}
+			memcpy(line + used, w, word);
+			line[used + word] = '\0';
+		}
+		w += word;
+	}
+}
+
 bool
 hakios_board_has(uint64_t feature)
 {

@@ -1211,9 +1211,11 @@ diff --git a/bsd/kern/kern_sig.c b/bsd/kern/kern_sig.c
 diff --git a/bsd/kern/kern_sysctl.c b/bsd/kern/kern_sysctl.c
 --- a/bsd/kern/kern_sysctl.c
 +++ b/bsd/kern/kern_sysctl.c
-@@ -2361,6 +2361,21 @@ sysctl_sysctl_bootargs
- 	char buf[BOOT_LINE_LENGTH];
- 
+@@ -2361,6 +2361,27 @@ sysctl_sysctl_bootargs
+-	char buf[BOOT_LINE_LENGTH];
++	char buf[2 * BOOT_LINE_LENGTH];         /* (the line, and the board's own arguments it does not name: below) */
++	extern void hakios_board_bootargs_complete(char *line, size_t size);
+
  	strlcpy(buf, PE_boot_args(), BOOT_LINE_LENGTH);
 +	/*
 +	 * hakios: the root is a RAM disk (rd=mdN), and Darwin 26's launchd takes "rd=md0" in the boot-args
@@ -1230,7 +1232,13 @@ diff --git a/bsd/kern/kern_sysctl.c b/bsd/kern/kern_sysctl.c
 +			w++;
 +		}
 +	}
- 	error = sysctl_io_string(req, buf, BOOT_LINE_LENGTH, 0, NULL);
++	/*
++	 * hakios: and the board's own arguments the line does not name (drivers/board/board.c), which the kernel takes as
++	 * if given: user space reads this line for them too (the Metal plug-in's metal_gmem=1, a runner's checks).
++	 */
++	hakios_board_bootargs_complete(buf, sizeof(buf));
+-	error = sysctl_io_string(req, buf, BOOT_LINE_LENGTH, 0, NULL);
++	error = sysctl_io_string(req, buf, sizeof(buf), 0, NULL);
  	return error;
  }
 diff --git a/bsd/kern/lockdown_mode.c b/bsd/kern/lockdown_mode.c

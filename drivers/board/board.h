@@ -133,6 +133,7 @@ struct hakios_board {
 	const char *description;
 	const char *soc;
 	uint64_t features;                      /* HAKIOS_HAS_* */
+	const char *bootargs;                   /* board: boot { bootargs }, one line: what the board runs with (NULL: none) */
 
 	/* the clocks the display block's registers need (soc: clocks { }) */
 	struct {
@@ -527,6 +528,14 @@ const struct hakios_board *hakios_board(void);
 
 /* Has this board the feature (one HAKIOS_HAS_*)? Never, on a board that is not known. */
 bool hakios_board_has(uint64_t feature);
+
+/* The board's own boot arguments (boot { bootargs }): PE_parse_boot_argn's fallback for an argument the command line
+ * does not name (pexpert/gen/bootargs.c); NULL before the device tree is there or on a board not known. */
+const char *hakios_board_bootargs(void);
+
+/* LINE (the command line, of SIZE bytes) with the board's arguments it does not name added at its end, for the sysctl
+ * kern.bootargs: what the kernel takes as given is what user space reads. */
+void hakios_board_bootargs_complete(char *line, size_t size);
 
 /* display-flip's data (MDSS, the panel's interface, the firmware's display memory); false without the feature */
 bool hakios_display_flip_data(uint64_t *mdss, uint64_t *intf, uint64_t *splash_size);

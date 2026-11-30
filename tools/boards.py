@@ -1153,6 +1153,11 @@ def table_text(socs, boards):
             f'\t\t.soc = {c_string(board["soc"])},',
             f'\t\t.features = {features},',
         ]
+        # boot { bootargs }: what the board runs with, the kernel's own fallback for an argument the loader's command
+        # line does not name (drivers/board/board.c: hakios_board_bootargs)
+        bootargs = board.get('boot', {}).get('bootargs', [])
+        if bootargs:
+            out.append(f'\t\t.bootargs = {c_string(" ".join(bootargs))},')
         if clocks:
             out += [
                 '\t\t.clocks = {',
@@ -1581,10 +1586,19 @@ def board_to_boot(boards, name=None):
     return name, bootable[name]
 
 
+# The arguments the loader reads itself (arch/arm64/boot/src/run.c, unit.c) before the kernel runs: of a board's boot
+# { bootargs }, only these go on a command line. The kernel has the rest built in (the board table's .bootargs, which
+# PE_parse_boot_argn falls back on, and kern.bootargs shows): a command line holds 608 bytes with the loader's own words,
+# and a board's whole list on it left a run few to add before the kernel cut the line.
+LOADER_ARGS = ('bootcpu', 'cpus', 'cpumask', 'torch', 'ufs', 'ufs_native', 'loader_return_after', 'serial', 'rd', 'identity')
+
+
 def boot_arguments(board, more=()):
-    """The board's boot arguments of a plain run with `more` (NAME or NAME=VALUE each) added: one that
-    names an argument the board has takes its place, the others follow in the order given."""
-    arguments = {argument.split('=', 1)[0]: argument for argument in board['boot']['bootargs']}
+    """The command line of a plain run of the board with `more` (NAME or NAME=VALUE each) added: of the board's own
+    arguments only those the loader reads (LOADER_ARGS; the kernel has the others built in), then `more`, one that names
+    an argument there taking its place, the others following in the order given."""
+    arguments = {argument.split('=', 1)[0]: argument for argument in board['boot']['bootargs']
+                 if argument.split('=', 1)[0] in LOADER_ARGS}
     for argument in more:
         if not re.fullmatch(r'[A-Za-z0-9_-]+(=\S*)?', argument):
             raise SystemExit(f'"{argument}" is not NAME or NAME=VALUE')

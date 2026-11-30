@@ -530,6 +530,15 @@ class Check(Sandbox):
         path.write_text(listed + '/ {\n\trtc {\n\t\tperipheral = <0x061>;\n\t\tname = "the PMK8350\'s RTC";\n\t};\n};\n')
         self.assertIn('.rtc = { .peripheral = 0x061, .name = "the PMK8350\'s RTC" },', boards.table_text(*boards.load()))
 
+    def test_the_boards_own_arguments_are_in_the_kernels_table(self):
+        # boot { bootargs }: the kernel's fallback for an argument the command line does not name (board.c)
+        self.assertNotIn('.bootargs =', boards.table_text(*boards.load()))
+        path = self.dir / 'devices/phone/board.dts'
+        path.write_text(path.read_text() + '/ {\n\tboot {\n\t\tfastboot-product = "phone";\n\t\tcpus = <8>;\n'
+                        '\t\tbootargs = "gpu=1", "ufs=2", "metal_gmem=1";\n\t};\n};\n')
+        self.assertEqual(self.problems(), '')
+        self.assertIn('.bootargs = "gpu=1 ufs=2 metal_gmem=1",', boards.table_text(*boards.load()))
+
     def test_an_audio_dsp_is_described(self):
         path = self.dir / 'devices/phone/board.dts'
         self.board('"cpufreq-epss"', '"cpufreq-epss", "adsp"')
@@ -2118,10 +2127,14 @@ class Repository(unittest.TestCase):
         with self.assertRaises(SystemExit) as refused:
             boards.board_to_boot({'emulator': {}})
         self.assertIn('no package with a boot { } section', str(refused.exception))
-        # the board's arguments, one replaced in its place, new ones after them
-        self.assertEqual(boards.boot_arguments(plain), ['gpu=0', 'cpufreq=1', '-v'])
+        # the board's arguments the loader reads (the kernel has the others built in), one replaced in its place, new
+        # ones after them
+        self.assertEqual(boards.boot_arguments(plain), [])
         self.assertEqual(boards.boot_arguments(plain, ['gpu=1', 'cpus=1', 'thermal=2', 'cpus=2']),
-                         ['gpu=1', 'cpufreq=1', '-v', 'cpus=2', 'thermal=2'])
+                         ['gpu=1', 'cpus=2', 'thermal=2'])
+        loader = {'boot': {'bootargs': ['gpu=1', 'ufs=2', 'cpufreq=1', 'ufs_native=1']}}
+        self.assertEqual(boards.boot_arguments(loader), ['ufs=2', 'ufs_native=1'])
+        self.assertEqual(boards.boot_arguments(loader, ['ufs=1', 'gpu=0']), ['ufs=1', 'ufs_native=1', 'gpu=0'])
         self.assertEqual(plain['boot']['bootargs'], ['gpu=0', 'cpufreq=1', '-v'])       # (the board is not changed)
         with self.assertRaises(SystemExit) as refused:
             boards.boot_arguments(plain, ['two words'])

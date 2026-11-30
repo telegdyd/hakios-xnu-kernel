@@ -2241,6 +2241,52 @@ diff --git a/pexpert/arm/pe_kprintf.c b/pexpert/arm/pe_kprintf.c
  	uart_putc(c);
  }
  
+diff --git a/pexpert/gen/bootargs.c b/pexpert/gen/bootargs.c
+--- a/pexpert/gen/bootargs.c
++++ b/pexpert/gen/bootargs.c
+@@ -28,6 +28,12 @@
+ #include <pexpert/pexpert.h>
+ #include <pexpert/device_tree.h>
+ 
++/* HakiOS: the board's own boot arguments (its board.dts boot { bootargs }, put into the kernel's board table by
++ * tools/boards.py; drivers/board/board.c). An argument the command line does not name is looked up there, so what
++ * the board runs with is on by default and a command line carries a run's own words and the offs (gpu=0). NULL
++ * before the device tree is there, and on a machine whose loader named no board. */
++extern const char *hakios_board_bootargs(void);
++
+ #if defined(CONFIG_XNUPOST)
+ #include <tests/xnupost.h>
+ #endif
+@@ -194,7 +200,13 @@
+ 	void            *arg_ptr,
+ 	int                     max_len)
+ {
+-	return PE_parse_boot_argn_internal(PE_boot_args(), arg_string, arg_ptr, max_len, FALSE);
++	const char *board;
++
++	if (PE_parse_boot_argn_internal(PE_boot_args(), arg_string, arg_ptr, max_len, FALSE)) {
++		return TRUE;
++	}
++	board = hakios_board_bootargs();
++	return board != NULL && PE_parse_boot_argn_internal((char *)(uintptr_t)board, arg_string, arg_ptr, max_len, FALSE);
+ }
+ 
+ boolean_t
+@@ -214,7 +226,13 @@
+ 	char            *arg_ptr,
+ 	int                     strlen)
+ {
+-	return PE_parse_boot_argn_internal(PE_boot_args(), arg_string, arg_ptr, strlen, TRUE);
++	const char *board;
++
++	if (PE_parse_boot_argn_internal(PE_boot_args(), arg_string, arg_ptr, strlen, TRUE)) {
++		return TRUE;
++	}
++	board = hakios_board_bootargs();
++	return board != NULL && PE_parse_boot_argn_internal((char *)(uintptr_t)board, arg_string, arg_ptr, strlen, TRUE);
+ }
+ 
+ #if defined(CONFIG_XNUPOST)
 diff --git a/pexpert/pexpert/arm64/board_config.h b/pexpert/pexpert/arm64/board_config.h
 --- a/pexpert/pexpert/arm64/board_config.h
 +++ b/pexpert/pexpert/arm64/board_config.h

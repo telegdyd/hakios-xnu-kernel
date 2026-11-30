@@ -177,9 +177,11 @@ def board_of(name):
 
 
 def boot_arguments(board, preset):
-    """The board's arguments and its cpus=, then the defconfig's, each replacing one of the same name (as ./bench)."""
+    """The board's arguments the loader reads (boards.LOADER_ARGS: the kernel has the others built in) and its cpus=,
+    then the defconfig's, each replacing one of the same name (as ./bench)."""
     boot = board.get('boot', {})
-    given = list(boot.get('bootargs', [])) + ([f'cpus={boot["cpus"]}'] if boot.get('cpus') else [])
+    given = [a for a in boot.get('bootargs', []) if a.split('=', 1)[0] in boards.LOADER_ARGS] + \
+        ([f'cpus={boot["cpus"]}'] if boot.get('cpus') else [])
     merged = {}
     for argument in given + list(defconfig.arguments(preset).values()):
         merged[defconfig.key(argument)] = argument
