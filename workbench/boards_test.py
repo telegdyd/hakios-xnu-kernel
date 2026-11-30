@@ -530,6 +530,14 @@ class Check(Sandbox):
         path.write_text(listed + '/ {\n\trtc {\n\t\tperipheral = <0x061>;\n\t\tname = "the PMK8350\'s RTC";\n\t};\n};\n')
         self.assertIn('.rtc = { .peripheral = 0x061, .name = "the PMK8350\'s RTC" },', boards.table_text(*boards.load()))
 
+    def test_the_words_the_loader_reads_are_the_ones_kept_on_a_command_line(self):
+        # (a word left off that the loader reads is lost at once: ufs_write=1 and usb_net=1 were, 30 November)
+        read = set()
+        for source in (ROOT / 'arch/arm64/boot').rglob('*.c'):
+            for word in re.findall(r'starts_with\(c, "(-?[a-z_]+)', source.read_text()):
+                read.add(word)
+        self.assertEqual(sorted(read), sorted(boards.LOADER_ARGS))
+
     def test_the_boards_own_arguments_are_in_the_kernels_table(self):
         # boot { bootargs }: the kernel's fallback for an argument the command line does not name (board.c)
         self.assertNotIn('.bootargs =', boards.table_text(*boards.load()))
@@ -2129,9 +2137,9 @@ class Repository(unittest.TestCase):
         self.assertIn('no package with a boot { } section', str(refused.exception))
         # the board's arguments the loader reads (the kernel has the others built in), one replaced in its place, new
         # ones after them
-        self.assertEqual(boards.boot_arguments(plain), [])
+        self.assertEqual(boards.boot_arguments(plain), ['-v'])
         self.assertEqual(boards.boot_arguments(plain, ['gpu=1', 'cpus=1', 'thermal=2', 'cpus=2']),
-                         ['gpu=1', 'cpus=2', 'thermal=2'])
+                         ['-v', 'gpu=1', 'cpus=2', 'thermal=2'])
         loader = {'boot': {'bootargs': ['gpu=1', 'ufs=2', 'cpufreq=1', 'ufs_native=1']}}
         self.assertEqual(boards.boot_arguments(loader), ['ufs=2', 'ufs_native=1'])
         self.assertEqual(boards.boot_arguments(loader, ['ufs=1', 'gpu=0']), ['ufs=1', 'ufs_native=1', 'gpu=0'])

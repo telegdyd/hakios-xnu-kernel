@@ -1590,7 +1590,8 @@ def board_to_boot(boards, name=None):
 # { bootargs }, only these go on a command line. The kernel has the rest built in (the board table's .bootargs, which
 # PE_parse_boot_argn falls back on, and kern.bootargs shows): a command line holds 608 bytes with the loader's own words,
 # and a board's whole list on it left a run few to add before the kernel cut the line.
-LOADER_ARGS = ('bootcpu', 'cpus', 'cpumask', 'torch', 'ufs', 'ufs_native', 'loader_return_after', 'serial', 'rd', 'identity')
+LOADER_ARGS = ('bootcpu', 'cpus', 'cpumask', 'usb_net', 'battery', 'torch', 'cam', 'gamut', 'ufs', 'ufs_probe',
+               'ufs_write', 'ufs_native', 'loader_return_after', 'loader_stay', '-v', 'serial', 'rd')
 
 
 def boot_arguments(board, more=()):
