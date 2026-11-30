@@ -26,6 +26,10 @@
  * made with the wrong return type reads a register that was never written, which is how a
  * "measurement" turns into a plausible number -- hence one helper per return shape and no
  * generic one.
+ *
+ * Darwin 27 (darwin/userland/root26-darwin.sh puts it in /hakios/bin): `metal_caps N` sets
+ * HAKIOS_METAL_PROFILE=N before the device is made, so HakiosMetalCA.m answers featureProfile N
+ * in this process alone; boot-arg metal_caps=1 shows it the device (UI-PERF-PLAN.md Task 24).
  */
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
@@ -42,11 +46,12 @@ static const struct { const char *name; NSUInteger value; } families[] = {
 	{ "MTLGPUFamilyApple3", 1003 }, { "MTLGPUFamilyApple4", 1004 },
 	{ "MTLGPUFamilyApple5", 1005 }, { "MTLGPUFamilyApple6", 1006 },
 	{ "MTLGPUFamilyApple7", 1007 }, { "MTLGPUFamilyApple8", 1008 },
+	{ "MTLGPUFamilyApple9", 1009 },
 	{ "MTLGPUFamilyMac1", 2001 },   { "MTLGPUFamilyMac2", 2002 },
 	{ "MTLGPUFamilyCommon1", 3001 },{ "MTLGPUFamilyCommon2", 3002 },
 	{ "MTLGPUFamilyCommon3", 3003 },
 	{ "MTLGPUFamilyMacCatalyst1", 4001 }, { "MTLGPUFamilyMacCatalyst2", 4002 },
-	{ "MTLGPUFamilyMetal3", 5001 },
+	{ "MTLGPUFamilyMetal3", 5001 }, { "MTLGPUFamilyMetal4", 5002 },
 };
 
 static const char *const feature_sets[] = {
@@ -123,7 +128,9 @@ show_uint(id dev, const char *name)
 int
 main(int argc, char **argv)
 {
-	(void) argc; (void) argv;
+	if (argc > 1) {
+		setenv("HAKIOS_METAL_PROFILE", argv[1], 1);
+	}
 	id dev = MTLCreateSystemDefaultDevice();
 
 	if (dev == nil) {

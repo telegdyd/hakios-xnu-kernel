@@ -2310,6 +2310,10 @@ hm_shown(const char *name)
 	if (strstr(args, "metal_all=1") != NULL) {
 		return true;
 	}
+	/* metal_caps=1: the capability sweep (components/metal/src/metal_caps.m) is shown it too */
+	if (strcmp(name, "metal_caps") == 0 && strstr(args, "metal_caps=1") != NULL) {
+		return true;
+	}
 	snprintf(list, sizeof(list), "%s", HM_SHOWN);
 	if ((at = strstr(args, "metal_procs=")) != NULL) {
 		size_t used = strlen(list);
@@ -2334,6 +2338,203 @@ hm_boot_arg_set(const char *what)
 	size_t size = sizeof(args) - 1;
 
 	return sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && strstr(args, what) != NULL;
+}
+
+/*
+ * Boot-arg metal_caps=1 (a diagnostic, UI-PERF-PLAN.md Task 24): every capability question asked of the device, who
+ * asked it and what it was told. CoreAnimation picks its render path (how many passes a blur or a glass layer takes)
+ * from such answers, and most of them are _MTLDevice's own, inherited and derived from -featureProfile, so nothing of
+ * this file sees them asked. Every instance method of the device's class chain named like a capability -- supports*,
+ * are*Supported, is*Supported, *Support* -- whose answer and arguments are integers or objects is wrapped: the call goes
+ * to the method it replaced and its answer is printed, once per (selector, arguments) and again on powers of two of
+ * that count, with the three callers beyond libobjc (shared-cache addresses as the cache lays them out, for dscsel).
+ * A selector nothing in the chain implements is not a capability anyone answers; it is refused out loud already.
+ */
+static void hm_where(char *out, size_t size, uintptr_t address);
+
+static struct {
+	SEL sel;
+	IMP imp;            /* what the wrapper calls: the class's own method, or the inherited one */
+	char ret;           /* the answer's type code */
+	unsigned args;      /* arguments after _cmd */
+	char argType[2];
+} hm_caps_methods[192];
+static unsigned hm_caps_count;
+
+static bool
+hm_caps_integer(char c)
+{
+	return strchr("BcCsSiIlLqQ@", c) != NULL;
+}
+
+static bool
+hm_caps_named(const char *name)
+{
+	return strncmp(name, "supports", 8) == 0 || strstr(name, "Support") != NULL || strstr(name, "upported") != NULL;
+}
+
+static void
+hm_caps_value(char *out, size_t size, char type, uint64_t v)
+{
+	if (type == '@') {
+		snprintf(out, size, "%s", v != 0 ? class_getName(object_getClass((id)(uintptr_t)v)) : "nil");
+	} else if (type == 'B' || type == 'c' || type == 'C') {
+		snprintf(out, size, "%s", (v & 0xff) != 0 ? "YES" : "NO");
+	} else if (type == 'q' || type == 'l') {
+		snprintf(out, size, "%lld", (long long)v);
+	} else if (type == 'i' || type == 's') {
+		snprintf(out, size, "%d", (int)v);
+	} else {
+		snprintf(out, size, "%llu", (unsigned long long)(type == 'I' || type == 'S' ? (uint32_t)v : v));
+	}
+}
+
+static void
+hm_caps_note(unsigned m, uint64_t a, uint64_t b, uint64_t answer)
+{
+	static struct { unsigned m; uint64_t a, b; unsigned long times; } seen[512];
+	static unsigned nseen;
+	static unsigned long beyond;
+	static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+	const char *name = sel_getName(hm_caps_methods[m].sel);
+	unsigned long times = 0;
+	char args[96] = "", reply[64], line[700];
+	size_t at;
+	void *frames[12];
+	int n, shown = 0;
+
+	if (hm_caps_methods[m].argType[0] == '@') a = a != 0;   /* (objects told apart by class only, below) */
+	if (hm_caps_methods[m].argType[1] == '@') b = b != 0;
+	pthread_mutex_lock(&lock);
+	{
+		unsigned i;
+
+		for (i = 0; i < nseen; i++) {
+			if (seen[i].m == m && seen[i].a == a && seen[i].b == b) break;
+		}
+		if (i == nseen && nseen < sizeof(seen) / sizeof(seen[0])) {
+			seen[nseen].m = m;
+			seen[nseen].a = a;
+			seen[nseen].b = b;
+			nseen++;
+		}
+		times = i < nseen ? ++seen[i].times : ++beyond;
+	}
+	pthread_mutex_unlock(&lock);
+	if ((times & (times - 1)) != 0) {
+		return;
+	}
+	for (unsigned k = 0; k < hm_caps_methods[m].args; k++) {
+		char one[48];
+
+		hm_caps_value(one, sizeof(one), hm_caps_methods[m].argType[k], k == 0 ? a : b);
+		snprintf(args + strlen(args), sizeof(args) - strlen(args), "%s%s", k ? ", " : "", one);
+	}
+	hm_caps_value(reply, sizeof(reply), hm_caps_methods[m].ret, answer);
+	at = (size_t)snprintf(line, sizeof(line), "caps: -%s%s%s%s = %s", name, args[0] ? " (" : "", args, args[0] ? ")" : "", reply);
+	if (times > 1) {
+		at += (size_t)snprintf(line + at, sizeof(line) - at, " (the %lu'th time)", times);
+	}
+	at += (size_t)snprintf(line + at, sizeof(line) - at, "; asked by");
+	n = backtrace(frames, (int)(sizeof(frames) / sizeof(frames[0])));
+	for (int i = 1; i < n && shown < 3 && at < sizeof(line) - 80; i++) {
+		Dl_info info;
+		const char *image = "?";
+		uintptr_t address = (uintptr_t)ptrauth_strip(frames[i], ptrauth_key_return_address);
+
+		if (dladdr((const void *)address, &info) != 0 && info.dli_fname != NULL) {
+			image = strrchr(info.dli_fname, '/');
+			image = image != NULL ? image + 1 : info.dli_fname;
+		}
+		if (strcmp(image, "HakiosMetal") == 0 || strcmp(image, "libobjc.A.dylib") == 0) {
+			continue;
+		}
+		at += (size_t)snprintf(line + at, sizeof(line) - at, "%s %s", shown ? "," : "", image);
+		hm_where(line + at, sizeof(line) - at, address);
+		at += strlen(line + at);
+		shown++;
+	}
+	hm_print("%s\n", line);
+}
+
+#define HM_CAPS_WRAP(N)										\
+	static uint64_t										\
+	hm_caps_wrap_##N(id self, SEL cmd, uint64_t a, uint64_t b)				\
+	{											\
+		uint64_t r = ((uint64_t (*)(id, SEL, uint64_t, uint64_t))hm_caps_methods[N].imp)(self, cmd, a, b); \
+												\
+		hm_caps_note(N, a, b, r);							\
+		return r;									\
+	}
+/* one function per wrapped method: the wrapper finds its original by its own number, not by a search of _cmd */
+#define HM_CAPS_WRAP8(N) HM_CAPS_WRAP(N##0) HM_CAPS_WRAP(N##1) HM_CAPS_WRAP(N##2) HM_CAPS_WRAP(N##3) \
+	HM_CAPS_WRAP(N##4) HM_CAPS_WRAP(N##5) HM_CAPS_WRAP(N##6) HM_CAPS_WRAP(N##7)
+#define HM_CAPS_LIST8(N) hm_caps_wrap_##N##0, hm_caps_wrap_##N##1, hm_caps_wrap_##N##2, hm_caps_wrap_##N##3, \
+	hm_caps_wrap_##N##4, hm_caps_wrap_##N##5, hm_caps_wrap_##N##6, hm_caps_wrap_##N##7
+HM_CAPS_WRAP8(0) HM_CAPS_WRAP8(1) HM_CAPS_WRAP8(2) HM_CAPS_WRAP8(3) HM_CAPS_WRAP8(4) HM_CAPS_WRAP8(5)
+HM_CAPS_WRAP8(6) HM_CAPS_WRAP8(7) HM_CAPS_WRAP8(8) HM_CAPS_WRAP8(9) HM_CAPS_WRAP8(10) HM_CAPS_WRAP8(11)
+HM_CAPS_WRAP8(12) HM_CAPS_WRAP8(13) HM_CAPS_WRAP8(14) HM_CAPS_WRAP8(15) HM_CAPS_WRAP8(16) HM_CAPS_WRAP8(17)
+HM_CAPS_WRAP8(18) HM_CAPS_WRAP8(19) HM_CAPS_WRAP8(20) HM_CAPS_WRAP8(21) HM_CAPS_WRAP8(22) HM_CAPS_WRAP8(23)
+static uint64_t (*const hm_caps_wraps[])(id, SEL, uint64_t, uint64_t) = {
+	HM_CAPS_LIST8(0), HM_CAPS_LIST8(1), HM_CAPS_LIST8(2), HM_CAPS_LIST8(3), HM_CAPS_LIST8(4), HM_CAPS_LIST8(5),
+	HM_CAPS_LIST8(6), HM_CAPS_LIST8(7), HM_CAPS_LIST8(8), HM_CAPS_LIST8(9), HM_CAPS_LIST8(10), HM_CAPS_LIST8(11),
+	HM_CAPS_LIST8(12), HM_CAPS_LIST8(13), HM_CAPS_LIST8(14), HM_CAPS_LIST8(15), HM_CAPS_LIST8(16), HM_CAPS_LIST8(17),
+	HM_CAPS_LIST8(18), HM_CAPS_LIST8(19), HM_CAPS_LIST8(20), HM_CAPS_LIST8(21), HM_CAPS_LIST8(22), HM_CAPS_LIST8(23),
+};
+
+static void
+hm_caps_install(Class device)
+{
+	unsigned skipped = 0, full = 0;
+
+	for (Class c = device; c != Nil && c != [NSObject class]; c = class_getSuperclass(c)) {
+		unsigned n = 0;
+		Method *methods = class_copyMethodList(c, &n);
+
+		for (unsigned i = 0; i < n; i++) {
+			SEL sel = method_getName(methods[i]);
+			const char *name = sel_getName(sel);
+			unsigned args = method_getNumberOfArguments(methods[i]) - 2;
+			char ret[8], at[2][8] = { "", "" };
+			bool ok, taken = false;
+
+			if (!hm_caps_named(name)) continue;
+			for (unsigned k = 0; k < hm_caps_count; k++) {
+				taken = taken || hm_caps_methods[k].sel == sel;   /* (a subclass's method is the one called) */
+			}
+			if (taken) continue;
+			method_getReturnType(methods[i], ret, sizeof(ret));
+			ok = args <= 2 && hm_caps_integer(ret[0]) && ret[0] != '@';
+			for (unsigned k = 0; k < args && k < 2; k++) {
+				method_getArgumentType(methods[i], k + 2, at[k], sizeof(at[k]));
+				ok = ok && hm_caps_integer(at[k][0]);
+			}
+			if (!ok) {
+				skipped++;
+				continue;
+			}
+			if (hm_caps_count == sizeof(hm_caps_methods) / sizeof(hm_caps_methods[0])) {
+				full++;
+				continue;
+			}
+			hm_caps_methods[hm_caps_count].sel = sel;
+			hm_caps_methods[hm_caps_count].ret = ret[0];
+			hm_caps_methods[hm_caps_count].args = args;
+			hm_caps_methods[hm_caps_count].argType[0] = at[0][0];
+			hm_caps_methods[hm_caps_count].argType[1] = at[1][0];
+			if (c == device) {
+				hm_caps_methods[hm_caps_count].imp = method_getImplementation(methods[i]);
+				method_setImplementation(methods[i], (IMP)hm_caps_wraps[hm_caps_count]);
+			} else {
+				hm_caps_methods[hm_caps_count].imp = method_getImplementation(methods[i]);
+				class_addMethod(device, sel, (IMP)hm_caps_wraps[hm_caps_count], method_getTypeEncoding(methods[i]));
+			}
+			hm_caps_count++;
+		}
+		free(methods);
+	}
+	hm_print("caps: metal_caps=1: %u capability methods of %s's chain wrapped; %u named like one but not integers "
+		 "(not wrapped), %u past the table\n", hm_caps_count, class_getName(device), skipped, full);
 }
 
 /*
@@ -2374,6 +2575,11 @@ hm_own_cache_dir(const char *dir)
 			    "metal_procs=NAME,NAME: those too)\n", name ? name : "?", HM_SHOWN[0] ? ", and " : "", HM_SHOWN);
 			return nil;     /* (not released: before -init, _MTLDevice's -dealloc reads what -init never set) */
 		}
+	}
+	if (hm_boot_arg_set("metal_caps=1")) {
+		static dispatch_once_t once;
+
+		dispatch_once(&once, ^{ hm_caps_install([HakiosMetalDevice class]); });
 	}
 	/* (hakios) metal_m2v=1: the device is UniXNU's Metal on Vulkan instead (AdrenoMetal's frontend over metal2vulkan
 	 * over Turnip, tools/mk-m2v.sh; linked in by userland/userland/build.sh M2V=1): its own objects, from the device down */
@@ -2599,11 +2805,11 @@ hm_own_cache_dir(const char *dir)
 	_target.target = 0;
 	_target.version = 0;
 	_target.name = _targetName;
-	hm_print("device: %s on IOAcceleratorES service %#x; the compiler is %s; feature profile 1 (Apple1, Apple2 and "
-		 "Common1); pipelines.%s is the precompiled pipeline library Metal will look for and not find\n",
+	hm_print("device: %s on IOAcceleratorES service %#x; the compiler is %s; feature profile %lu; pipelines.%s is the "
+		 "precompiled pipeline library Metal will look for and not find\n",
 		 [_name UTF8String], (unsigned)port,
 		 hakios_metal_has_compiler() ? "in this build" : "NOT in this build (make ios MESA=1): every pipeline will be refused",
-		 _targetName);
+		 (unsigned long)[self featureProfile], _targetName);
 	return self;
 }
 
@@ -2629,8 +2835,30 @@ hm_own_cache_dir(const char *dir)
  * aborts -- from the Siri orb SpringBoard builds at startup (logs/202838-run.log, seven crashes in a row). 1 claims
  * Apple1, Apple2 and Common1 (measured: the line at the first queue), the least that MPS takes; the render test passes
  * as with 0, and SpringBoard then finishes its startup and stays up (logs/203759-run.log). What Apple2 promises beyond
- * Apple1 that is not served -- ASTC, say -- is refused where it is asked for, by name, as everything else is. */
-- (NSUInteger)featureProfile { return 1; }
+ * Apple1 that is not served -- ASTC, say -- is refused where it is asked for, by name, as everything else is.
+ *
+ * HAKIOS_METAL_PROFILE=N in a process's environment (0, 1 or 4 to 9; a diagnostic, UI-PERF-PLAN.md Task 24): that
+ * profile in that process alone, so that metal_caps can read what each one makes Metal answer, in one boot, without
+ * the window server's device changing. */
+- (NSUInteger)featureProfile
+{
+	static long profile = -1;
+
+	if (profile < 0) {
+		const char *env = getenv("HAKIOS_METAL_PROFILE");
+		char *end = NULL;
+		long asked = env != NULL ? strtol(env, &end, 10) : -1;
+
+		profile = 1;
+		if (env != NULL && end != env && *end == '\0' && (asked == 0 || asked == 1 || (asked >= 4 && asked <= 9))) {
+			profile = asked;
+			hm_print("feature profile %ld, from HAKIOS_METAL_PROFILE\n", profile);
+		} else if (env != NULL) {
+			hm_print("HAKIOS_METAL_PROFILE=%s is not 0, 1 or 4 to 9 (2, 3 and 10-12 abort in initLimits); profile 1\n", env);
+		}
+	}
+	return (NSUInteger)profile;
+}
 
 /* Not measured: nothing has asked the kernel what one allocation may be. It only has to be non-zero for initLimits
  * to accept it; a buffer longer than the kernel gives is refused at -newBufferWithLength:options:, with the reason. */

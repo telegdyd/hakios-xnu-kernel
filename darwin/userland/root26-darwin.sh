@@ -57,6 +57,10 @@ pac_strip "$OBJ/uibench"
 # what the panel shows, as a PNG (kern.hakios.screen; sweet-sh.py /hakios/bin/screencap > screen.png)
 $DYN -framework CoreFoundation -framework CoreGraphics -framework ImageIO -o "$OBJ/screencap" "$US/src/screencap.c"
 pac_strip "$OBJ/screencap"
+# what the Metal device answers to capability questions (components/metal/src/metal_caps.m; `metal_caps N`: feature
+# profile N in that process; boot-arg metal_caps=1 shows it the device)
+$DYN -framework Foundation -framework Metal -lobjc -o "$OBJ/metal_caps" "$RN/../components/metal/src/metal_caps.m"
+pac_strip "$OBJ/metal_caps"
 # the command runner on the USB Ethernet link (usb_net=1: TCP 5143 of en2; the job list starts it; the client is the
 # OnePlus 10 Pro package's tools/sweet-sh.py). SWEETD=0: not in the image
 if [ "${SWEETD-1}" != 0 ]; then
@@ -100,6 +104,7 @@ cp "$OBJ/rwtouch" "$T/bin/rwtouch"
 cp "$OBJ/uibench" "$T/bin/uibench"
 cp "$US/uibench.steps" "$T/share/uibench.steps"
 cp "$OBJ/screencap" "$T/bin/screencap"
+cp "$OBJ/metal_caps" "$T/bin/metal_caps"
 # sweetd and its token: SWEETD_TOKEN=FILE, else $OBJ/sweetd.token, made here once (never in git; the client reads the
 # same file). Not with SHARE=1: an image for somebody else gets no token of ours, and sweetd then runs nothing
 if [ -f "$OBJ/sweetd" ] && [ "${SWEETD-1}" != 0 ]; then
