@@ -1520,8 +1520,7 @@ TEST(a_stage_that_writes_its_device_buffers_is_told_from_one_that_reads_them) {
 // with them -- an FS with images and no buffers too. It links with tri_flat_vs.
 TEST(a_fragment_image_compiles_past_the_vertex_stages_ibos) {
     if (!hasCompiler()) {
-        std::printf("       (no compiler in this build: the fragment image did not compile)
-");
+        std::printf("       (no compiler in this build: the fragment image did not compile)\n");
         return;
     }
     std::vector<uint8_t> bc = bitcodeOf("tri_img_fs"), vsBc = bitcodeOf("tri_flat_vs");
@@ -1531,8 +1530,7 @@ TEST(a_fragment_image_compiles_past_the_vertex_stages_ibos) {
     std::shared_ptr<CompiledStage> alone = compileStage(bc.data(), bc.size(), &why);
     CHECK(alone != nullptr);
     if (alone == nullptr) {
-        std::printf("       %s
-", why.c_str());
+        std::printf("       %s\n", why.c_str());
         return;
     }
     CHECK(alone->writesMemory);
@@ -1551,8 +1549,7 @@ TEST(a_fragment_image_compiles_past_the_vertex_stages_ibos) {
     if (vs == nullptr) return;
     auto linked = linkProgram(vs, alone, PixelFormat::kRGBA8Unorm, &why);
     CHECK(linked != nullptr);
-    if (linked == nullptr) std::printf("       %s
-", why.c_str());
+    if (linked == nullptr) std::printf("       %s\n", why.c_str());
     if (linked != nullptr) CHECK((linked->program.ssboWrites & 2) != 0);
 }
 

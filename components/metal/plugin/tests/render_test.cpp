@@ -4150,8 +4150,7 @@ TEST(a_draw_stores_through_an_image_in_the_3d_ibo_table) {
     fsb.textures = {nullptr, img.get()};
     Encoded e(r, p, pass, wholeDraw(), render::Options{}, Bindings{}, fsb);
     CHECK(e.ok);
-    if (!e.ok) std::printf("       %s
-", e.error.c_str());
+    if (!e.ok) std::printf("       %s\n", e.error.c_str());
     CHECK_EQ(e.reg(REG_A6XX_SP_IBO_COUNT), 2u);
     CHECK_EQ((e.reg(REG_A6XX_SP_FS_CONFIG) & A6XX_SP_CS_CONFIG_NIBO__MASK) >> A6XX_SP_CS_CONFIG_NIBO__SHIFT, 2u);
     CHECK_EQ((e.reg(REG_A6XX_SP_VS_CONFIG) & A6XX_SP_CS_CONFIG_NIBO__MASK) >> A6XX_SP_CS_CONFIG_NIBO__SHIFT, 0u);
@@ -4162,8 +4161,7 @@ TEST(a_draw_stores_through_an_image_in_the_3d_ibo_table) {
     // run on the fake: the image slot judged as a dispatch's is (check2d), the draw completes
     auto cb = drawOnce(r, p, pass, wholeDraw(), render::Options{}, Bindings{}, fsb);
     CHECK(cb->status() == CommandBuffer::kCompleted);
-    if (cb->status() != CommandBuffer::kCompleted) std::printf("       %s | %s
-", cb->error().c_str(), r.fake->stats().lastFault.c_str());
+    if (cb->status() != CommandBuffer::kCompleted) std::printf("       %s | %s\n", cb->error().c_str(), r.fake->stats().lastFault.c_str());
     CHECK_EQ(r.fake->stats().lastDraw.gfxIbos, 2u);
     // the twins
     Encoded none(r, p, pass, wholeDraw());
