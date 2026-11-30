@@ -2358,7 +2358,7 @@ static struct {
 	char ret;           /* the answer's type code */
 	unsigned args;      /* arguments after _cmd */
 	char argType[2];
-} hm_caps_methods[192];
+} hm_caps_methods[320];
 static unsigned hm_caps_count;
 
 static bool
@@ -2457,30 +2457,41 @@ hm_caps_note(unsigned m, uint64_t a, uint64_t b, uint64_t answer)
 	hm_print("%s\n", line);
 }
 
-#define HM_CAPS_WRAP(N)										\
+/* (the name pastes digits, so wrap_1_2 is the group's 1, member 2: method 8 * 1 + 2, which is also its place in
+ * hm_caps_wraps; a name of pasted digits alone, wrap_12, numbered by hand, was method 12 at place 10 and read past
+ * the table at the end -- a NULL call that ended backboardd at its first capability question, 2026-11-30) */
+#define HM_CAPS_WRAP(N, K)									\
 	static uint64_t										\
-	hm_caps_wrap_##N(id self, SEL cmd, uint64_t a, uint64_t b)				\
+	hm_caps_wrap_##N##_##K(id self, SEL cmd, uint64_t a, uint64_t b)			\
 	{											\
-		uint64_t r = ((uint64_t (*)(id, SEL, uint64_t, uint64_t))hm_caps_methods[N].imp)(self, cmd, a, b); \
+		uint64_t r = ((uint64_t (*)(id, SEL, uint64_t, uint64_t))hm_caps_methods[8 * (N) + (K)].imp)(self, cmd, a, b); \
 												\
-		hm_caps_note(N, a, b, r);							\
+		hm_caps_note(8 * (N) + (K), a, b, r);						\
 		return r;									\
 	}
 /* one function per wrapped method: the wrapper finds its original by its own number, not by a search of _cmd */
-#define HM_CAPS_WRAP8(N) HM_CAPS_WRAP(N##0) HM_CAPS_WRAP(N##1) HM_CAPS_WRAP(N##2) HM_CAPS_WRAP(N##3) \
-	HM_CAPS_WRAP(N##4) HM_CAPS_WRAP(N##5) HM_CAPS_WRAP(N##6) HM_CAPS_WRAP(N##7)
-#define HM_CAPS_LIST8(N) hm_caps_wrap_##N##0, hm_caps_wrap_##N##1, hm_caps_wrap_##N##2, hm_caps_wrap_##N##3, \
-	hm_caps_wrap_##N##4, hm_caps_wrap_##N##5, hm_caps_wrap_##N##6, hm_caps_wrap_##N##7
+#define HM_CAPS_WRAP8(N) HM_CAPS_WRAP(N, 0) HM_CAPS_WRAP(N, 1) HM_CAPS_WRAP(N, 2) HM_CAPS_WRAP(N, 3) \
+	HM_CAPS_WRAP(N, 4) HM_CAPS_WRAP(N, 5) HM_CAPS_WRAP(N, 6) HM_CAPS_WRAP(N, 7)
+#define HM_CAPS_LIST8(N) hm_caps_wrap_##N##_0, hm_caps_wrap_##N##_1, hm_caps_wrap_##N##_2, hm_caps_wrap_##N##_3, \
+	hm_caps_wrap_##N##_4, hm_caps_wrap_##N##_5, hm_caps_wrap_##N##_6, hm_caps_wrap_##N##_7
 HM_CAPS_WRAP8(0) HM_CAPS_WRAP8(1) HM_CAPS_WRAP8(2) HM_CAPS_WRAP8(3) HM_CAPS_WRAP8(4) HM_CAPS_WRAP8(5)
 HM_CAPS_WRAP8(6) HM_CAPS_WRAP8(7) HM_CAPS_WRAP8(8) HM_CAPS_WRAP8(9) HM_CAPS_WRAP8(10) HM_CAPS_WRAP8(11)
 HM_CAPS_WRAP8(12) HM_CAPS_WRAP8(13) HM_CAPS_WRAP8(14) HM_CAPS_WRAP8(15) HM_CAPS_WRAP8(16) HM_CAPS_WRAP8(17)
 HM_CAPS_WRAP8(18) HM_CAPS_WRAP8(19) HM_CAPS_WRAP8(20) HM_CAPS_WRAP8(21) HM_CAPS_WRAP8(22) HM_CAPS_WRAP8(23)
+HM_CAPS_WRAP8(24) HM_CAPS_WRAP8(25) HM_CAPS_WRAP8(26) HM_CAPS_WRAP8(27) HM_CAPS_WRAP8(28) HM_CAPS_WRAP8(29)
+HM_CAPS_WRAP8(30) HM_CAPS_WRAP8(31) HM_CAPS_WRAP8(32) HM_CAPS_WRAP8(33) HM_CAPS_WRAP8(34) HM_CAPS_WRAP8(35)
+HM_CAPS_WRAP8(36) HM_CAPS_WRAP8(37) HM_CAPS_WRAP8(38) HM_CAPS_WRAP8(39)
 static uint64_t (*const hm_caps_wraps[])(id, SEL, uint64_t, uint64_t) = {
 	HM_CAPS_LIST8(0), HM_CAPS_LIST8(1), HM_CAPS_LIST8(2), HM_CAPS_LIST8(3), HM_CAPS_LIST8(4), HM_CAPS_LIST8(5),
 	HM_CAPS_LIST8(6), HM_CAPS_LIST8(7), HM_CAPS_LIST8(8), HM_CAPS_LIST8(9), HM_CAPS_LIST8(10), HM_CAPS_LIST8(11),
 	HM_CAPS_LIST8(12), HM_CAPS_LIST8(13), HM_CAPS_LIST8(14), HM_CAPS_LIST8(15), HM_CAPS_LIST8(16), HM_CAPS_LIST8(17),
 	HM_CAPS_LIST8(18), HM_CAPS_LIST8(19), HM_CAPS_LIST8(20), HM_CAPS_LIST8(21), HM_CAPS_LIST8(22), HM_CAPS_LIST8(23),
+	HM_CAPS_LIST8(24), HM_CAPS_LIST8(25), HM_CAPS_LIST8(26), HM_CAPS_LIST8(27), HM_CAPS_LIST8(28), HM_CAPS_LIST8(29),
+	HM_CAPS_LIST8(30), HM_CAPS_LIST8(31), HM_CAPS_LIST8(32), HM_CAPS_LIST8(33), HM_CAPS_LIST8(34), HM_CAPS_LIST8(35),
+	HM_CAPS_LIST8(36), HM_CAPS_LIST8(37), HM_CAPS_LIST8(38), HM_CAPS_LIST8(39),
 };
+_Static_assert(sizeof(hm_caps_wraps) / sizeof(hm_caps_wraps[0]) == sizeof(hm_caps_methods) / sizeof(hm_caps_methods[0]),
+	       "one wrapper per place in hm_caps_methods");
 
 static void
 hm_caps_install(Class device)
