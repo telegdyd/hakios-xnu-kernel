@@ -173,8 +173,10 @@ uint8_t elementOf(nir_alu_type t) {
 // sample, sampler_index through the sampler table ([[sampler(m)]], :2537; a txf names 0 and reads no sampler:
 // nir_tex_instr_need_sampler); an image intrinsic addresses src[0], a constant the front end wrote from the binding
 // (air_intrinsics.c:2306-2347), through IBO slot numSsbos + index (ir3_image.c:50-52). The front end emits no deref,
-// no handle and no texture_offset, so a non-constant index is refused by name rather than guessed at.
-bool walkTextures(nir_shader* nir, Kernel& k, uint32_t* highestSampler, std::string* why) {
+// no handle and no texture_offset, so a non-constant index is refused by name rather than guessed at -- except one the
+// front end made for a mip level chosen at run time (AIR_LEVEL_IMAGE_BASE + level, nir_air.h), which is the image at
+// Metal index LEVEL_IMAGE - 1 (0: none) and is taken as a store or a size query of that texture.
+bool walkTextures(nir_shader* nir, Kernel& k, uint32_t* highestSampler, std::string* why, uint32_t levelImage = 0) {
     const std::string name = nir->info.name ? nir->info.name : "the kernel";
     *highestSampler = 0;
     bool anySampler = false;
@@ -232,10 +234,15 @@ bool walkTextures(nir_shader* nir, Kernel& k, uint32_t* highestSampler, std::str
                         return refuse(why, name + " uses an image atomic: not served yet");
                     }
                     if (!load && !store && !size) continue;
+                    uint32_t index;
                     if (!nir_src_is_const(in->src[0])) {
-                        return refuse(why, name + " stores or loads through an image chosen at run time: only Metal's own [[texture(n)]] indices are served");
+                        if (levelImage == 0 || load) {
+                            return refuse(why, name + " stores or loads through an image chosen at run time: only Metal's own [[texture(n)]] indices are served");
+                        }
+                        index = levelImage - 1;
+                    } else {
+                        index = uint32_t(nir_src_as_uint(in->src[0]));
                     }
-                    uint32_t index = uint32_t(nir_src_as_uint(in->src[0]));
                     KernelTexture* t = nullptr;
                     if (!slot(index, "image", &t)) return false;
                     const char* dimName = nullptr;
@@ -549,8 +556,8 @@ bool inlineSamplersOf(const Translation& t, std::vector<std::pair<uint32_t, Samp
 }
 
 // The slot the front end reserves for air.get_null_texture_*, which the runtime owes a 1x1 texture of its own
-// (nir_air.h). A draw binds one (CommandQueue::nullTexture); a dispatch does not yet, so a kernel asking for it is
-// refused here rather than at every dispatch. A stage's slot is marked in the kernel's table for the draw to find.
+// (nir_air.h). A draw and a dispatch bind one (CommandQueue::nullTexture); SERVED false refuses a caller that does not,
+// here rather than at every use. The slot is marked in the kernel's table for the draw or dispatch to find.
 bool nullTextures(const Translation& t, Kernel& k, bool served, std::string* why) {
     for (unsigned i = 0; i < t.info.num_resources; i++) {
         const air_resource& r = t.info.resources[i];
@@ -1329,8 +1336,8 @@ std::unique_ptr<CompiledKernel> compileAir(const void* bitcode, size_t size, std
     auto out = std::make_unique<CompiledKernel>();
     out->chipId = gCompilerChip;
     uint32_t highestSampler = 0;
-    if (!walkTextures(t.nir, out->kernel, &highestSampler, why)) return nullptr;
-    if (!nullTextures(t, out->kernel, false, why)) return nullptr;
+    if (!walkTextures(t.nir, out->kernel, &highestSampler, why, t.info.level_image)) return nullptr;
+    if (!nullTextures(t, out->kernel, true, why)) return nullptr;
     if (!inlineSamplersOf(t, &out->inlineSamplers, why)) return nullptr;
     if (!compileVariant(t, PassOrder::kCompute, why)) return nullptr;
     KernelHome home{out->kernel, out->words, out->immediates, out->resources, out->name, out->listing};
@@ -1338,6 +1345,9 @@ std::unique_ptr<CompiledKernel> compileAir(const void* bitcode, size_t size, std
     out->threadgroupBytes = t.info.threadgroup_bytes;
     out->hasThreadgroupArg = t.info.has_threadgroup_arg;
     out->threadgroupArgBase = t.info.threadgroup_arg_base;
+    out->imageblockDataSize = t.info.imageblock_data_size;
+    out->imageblockBase = t.info.imageblock_base;
+    out->levelImage = t.info.level_image;
     return out;
 }
 

@@ -1379,6 +1379,7 @@ HM_REFUSES_OUT_LOUD
 	unsigned _highestSampler;
 	NSMutableArray *_scratch;                   /* the buffers -setBytes: made, alive until -endEncoding */
 	NSUInteger _threadgroupLength;              /* setThreadgroupMemoryLength: at index 0, given to each dispatch */
+	NSUInteger _imageblockWidth, _imageblockHeight;   /* setImageblockWidth:height:, given to each dispatch; 0 the threadgroup's */
 	char _refused[160];                         /* a binding this encoder could not take: the dispatch is failed by it */
 }
 - (instancetype)initWithHakiosCommandBuffer:(HakiosMetalCommandBuffer *)commandBuffer;
@@ -2848,6 +2849,11 @@ hm_own_cache_dir(const char *dir)
  * as with 0, and SpringBoard then finishes its startup and stays up (logs/203759-run.log). What Apple2 promises beyond
  * Apple1 that is not served -- ASTC, say -- is refused where it is asked for, by name, as everything else is.
  *
+ * 5 is the A11's own: Apple1 to Apple4. CoreAnimation reads Apple4 as "image blocks" and moves its blurs and backdrop
+ * captures from render-pass ping-pong to compute kernels with an explicit imageblock, which the front end serves out of
+ * threadgroup memory (UI-PERF-PLAN.md Task 24). The tile shaders and raster order groups Metal derives from Apple4
+ * are answered NO below: there is no tile memory, and no kernel needs the groups. Boot-arg metal_apple4=0 goes back to 1.
+ *
  * HAKIOS_METAL_PROFILE=N in a process's environment (0, 1 or 4 to 9; a diagnostic, UI-PERF-PLAN.md Task 24): that
  * profile in that process alone, so that metal_caps can read what each one makes Metal answer, in one boot, without
  * the window server's device changing. */
@@ -2860,16 +2866,22 @@ hm_own_cache_dir(const char *dir)
 		char *end = NULL;
 		long asked = env != NULL ? strtol(env, &end, 10) : -1;
 
-		profile = 1;
+		profile = hm_boot_arg_set("metal_apple4=0") ? 1 : 5;
 		if (env != NULL && end != env && *end == '\0' && (asked == 0 || asked == 1 || (asked >= 4 && asked <= 9))) {
 			profile = asked;
 			hm_print("feature profile %ld, from HAKIOS_METAL_PROFILE\n", profile);
 		} else if (env != NULL) {
-			hm_print("HAKIOS_METAL_PROFILE=%s is not 0, 1 or 4 to 9 (2, 3 and 10-12 abort in initLimits); profile 1\n", env);
+			hm_print("HAKIOS_METAL_PROFILE=%s is not 0, 1 or 4 to 9 (2, 3 and 10-12 abort in initLimits); profile %ld\n", env, profile);
 		}
 	}
 	return (NSUInteger)profile;
 }
+
+/* Metal derives these from Apple4 (familySupportsTileShaders is supportsFamily:Apple4); this GPU has no tile memory
+ * for a tile shader, and CoreAnimation's only users of the groups are fragment paths that do not need them */
+- (BOOL)supportsTileShaders { return NO; }
+- (BOOL)areRasterOrderGroupsSupported { return NO; }
+- (BOOL)supportsRasterOrderGroups { return NO; }
 
 /* Not measured: nothing has asked the kernel what one allocation may be. It only has to be non-zero for initLimits
  * to accept it; a buffer longer than the kernel gives is refused at -newBufferWithLength:options:, with the reason. */
@@ -5728,6 +5740,10 @@ HM_REFUSES_OUT_LOUD
 - (NSUInteger)maxTotalThreadsPerThreadgroup { return hakios_metal_kernel_max_threads(_kernel); }
 - (NSUInteger)threadExecutionWidth          { return hakios_metal_kernel_execution_width(_kernel); }
 - (NSUInteger)staticThreadgroupMemoryLength { return hakios_metal_kernel_threadgroup_memory(_kernel); }
+- (NSUInteger)imageblockMemoryLengthForDimensions:(MTLSize)dimensions
+{
+	return dimensions.width * dimensions.height * MAX(dimensions.depth, (NSUInteger)1) * hakios_metal_kernel_imageblock_data_size(_kernel);
+}
 - (id)device                                { return _device; }
 - (NSString *)label                         { return _label; }
 - (BOOL)supportIndirectCommandBuffers       { return NO; }   /* a dispatch's grid is read here, not by the GPU */
@@ -8380,6 +8396,14 @@ hm_rows_texture(HakiosMetalBlitCommandEncoder *self, hakios_metal_cb *cb, hakios
 	}
 }
 
+/* A kernel's explicit imageblock is threadgroup memory here (the front end's air.imageblock_data): this many elements of
+ * it past the kernel's static arrays, rows the threadgroup's width (another width fails the dispatch, by name) */
+- (void)setImageblockWidth:(NSUInteger)width height:(NSUInteger)height
+{
+	_imageblockWidth = width;
+	_imageblockHeight = height;
+}
+
 - (void)dispatchThreadgroups:(MTLSize)groups threadsPerThreadgroup:(MTLSize)threads
 {
 	[self hakiosDispatch:groups indirect:nil offset:0 threads:threads];
@@ -8422,6 +8446,7 @@ hm_rows_texture(HakiosMetalBlitCommandEncoder *self, hakios_metal_cb *cb, hakios
 	 * buffer then ends in error with that sentence, and it is printed here as well. The arrays go up to their
 	 * watermarks: an entry past what the kernel declares is ignored there, as Metal ignores it. */
 	hakios_metal_cb_set_threadgroup_length(cb, (unsigned)_threadgroupLength);
+	hakios_metal_cb_set_imageblock_size(cb, (unsigned)_imageblockWidth, (unsigned)_imageblockHeight);
 	if (args != nil && ![args respondsToSelector:@selector(hakiosBuffer)]) {
 		hm_print("refused: an indirect dispatch whose argument buffer is not this device's; the command buffer is failed\n");
 		hakios_metal_cb_refuse(cb, "an indirect dispatch's argument buffer from another device");

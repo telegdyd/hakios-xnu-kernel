@@ -343,6 +343,8 @@ public:
     // the descriptor a stib/ldib addresses it through, at IBO slot numSsbos + index: the same without PITCHALIGN,
     // MIPLVLS and SAMPLES (fd6_view.c:383-397)
     a6xx::TexConst storageDescriptor() const;
+    // level L's storage view, of a 2D texture: that level's rows alone, as fdl6_view_init makes a one-level image view
+    a6xx::TexConst storageDescriptor(uint32_t level) const;
     // whether a shader that addresses a texture as T (its dim and array form) addresses this one as what it is: the
     // TP reads the descriptor's TYPE and DEPTH, not the instruction's dimension, so any other pairing reads wrong texels
     bool isShaped(const KernelTexture& t) const;

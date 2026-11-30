@@ -122,6 +122,7 @@ void hakios_metal_kernel_threadgroup_size(hakios_metal_kernel *kernel, unsigned 
 unsigned hakios_metal_kernel_max_threads(hakios_metal_kernel *kernel);
 unsigned hakios_metal_kernel_execution_width(hakios_metal_kernel *kernel);
 unsigned hakios_metal_kernel_threadgroup_memory(hakios_metal_kernel *kernel);   /* bytes it declares statically */
+unsigned hakios_metal_kernel_imageblock_data_size(hakios_metal_kernel *kernel);   /* bytes an element of its explicit imageblock; 0 none */
 
 /* a texture of the GPU's own layout (linear rows of hakios_metal_texture_bytes_per_row bytes, the memory behind them a
  * buffer the command buffers keep alive while they use it) */
@@ -591,6 +592,10 @@ int hakios_metal_cb_append(hakios_metal_cb *cb, hakios_metal_cb *other);
 /* setThreadgroupMemoryLength:atIndex: 0 for the dispatches that follow on CB: LENGTH bytes for a kernel's
  * [[threadgroup(0)]] argument, given past its static threadgroup arrays (a kernel without the argument ignores it) */
 void hakios_metal_cb_set_threadgroup_length(hakios_metal_cb *cb, unsigned length);
+/* the imageblock size of the dispatches that follow (setImageblockWidth:height:); 0 x 0 is the threadgroup's size. A
+ * kernel's explicit imageblock is that many elements past its static arrays; a width other than the threadgroup's fails
+ * the dispatch */
+void hakios_metal_cb_set_imageblock_size(hakios_metal_cb *cb, unsigned width, unsigned height);
 /* something the caller could not record: the command buffer will end in HAKIOS_METAL_ERROR, saying WHY */
 void hakios_metal_cb_fail(hakios_metal_cb *cb, const char *why);
 /* CALLBACK(CB, CONTEXT) runs once, after completion or error, on the queue's thread; may be NULL */

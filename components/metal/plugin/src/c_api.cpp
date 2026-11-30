@@ -145,6 +145,8 @@ struct hakios_metal_cb {
     std::vector<std::shared_ptr<Texture>> vsTextures;
     std::vector<std::optional<Sampler>> vsSamplers;
     uint32_t threadgroupLength = 0;   // hakios_metal_cb_set_threadgroup_length's, for the dispatches that follow
+    uint32_t imageblockWidth = 0;     // hakios_metal_cb_set_imageblock_size's; 0 is the threadgroup's size
+    uint32_t imageblockHeight = 0;
     std::shared_ptr<Buffer> indirect;  // hakios_metal_cb_set_indirect's, for the next draw alone
     std::vector<CommandBuffer::DrawTime> drawTimes;   // hakios_metal_cb_draw_time's, read at its first call (I 0)
     uint64_t indirectOffset = 0;
@@ -386,6 +388,7 @@ void hakios_metal_kernel_threadgroup_size(hakios_metal_kernel* k, unsigned size[
 unsigned hakios_metal_kernel_max_threads(hakios_metal_kernel*) { return compute::kMaxLocalThreads; }
 unsigned hakios_metal_kernel_execution_width(hakios_metal_kernel* k) { return k->kernel->kernel.doubleThreadsize ? 128 : 64; }
 unsigned hakios_metal_kernel_threadgroup_memory(hakios_metal_kernel* k) { return k->kernel->threadgroupBytes; }
+unsigned hakios_metal_kernel_imageblock_data_size(hakios_metal_kernel* k) { return k->kernel->imageblockDataSize; }
 
 hakios_metal_buffer* hakios_metal_buffer_new(hakios_metal_device* d, uint64_t length) {
     std::string why;
@@ -1065,9 +1068,9 @@ int hakios_metal_cb_generate_mipmaps(hakios_metal_cb* cb, hakios_metal_texture* 
 namespace {
 // the dispatches' shared half: the bindings from the C tables, the dispatch itself (DO), and what has to live until
 // the GPU is done with it
-int dispatchWith(hakios_metal_cb* cb, hakios_metal_kernel* k, hakios_metal_buffer* const* buffers, const uint64_t* offsets, unsigned count,
-                 hakios_metal_texture* const* textures, unsigned textureCount, hakios_metal_sampler* const* samplers, unsigned samplerCount,
-                 const std::function<bool(const Bindings&)>& dispatch) {
+int dispatchWith(hakios_metal_cb* cb, hakios_metal_kernel* k, const uint32_t threads[3], hakios_metal_buffer* const* buffers, const uint64_t* offsets,
+                 unsigned count, hakios_metal_texture* const* textures, unsigned textureCount, hakios_metal_sampler* const* samplers,
+                 unsigned samplerCount, const std::function<bool(const Bindings&)>& dispatch) {
     Bindings b;
     b.buffers.resize(count);
     for (unsigned i = 0; i < count; i++) {
@@ -1090,6 +1093,21 @@ int dispatchWith(hakios_metal_cb* cb, hakios_metal_kernel* k, hakios_metal_buffe
     }
     // the encoder's threadgroup memory goes past the kernel's static arrays, where the front end put the argument
     if (k->kernel->hasThreadgroupArg) b.sharedBytes = k->kernel->threadgroupArgBase + cb->threadgroupLength;
+    // an explicit imageblock goes there too, the encoder's size (setImageblockWidth:height:) or the threadgroup's. Its
+    // rows are the threadgroup's width in the kernel (the front end's layout), so another width cannot be given.
+    if (k->kernel->imageblockDataSize != 0) {
+        const uint32_t w = cb->imageblockWidth != 0 ? cb->imageblockWidth : threads[0];
+        const uint32_t h = cb->imageblockHeight != 0 ? cb->imageblockHeight : threads[1];
+        if (w != threads[0]) {
+            const std::string why = k->kernel->name + ": an imageblock " + std::to_string(w) + " wide over threadgroups " +
+                                    std::to_string(threads[0]) + " wide; its rows are the threadgroup's width here";
+            failed(why);
+            cb->cb->refuse(why);
+            return -1;
+        }
+        b.sharedBytes = k->kernel->imageblockBase + w * h * k->kernel->imageblockDataSize;
+    }
+    b.levelImage = k->kernel->levelImage;
     // the members of its argument buffers, from what the sets hold, at the indices the front end gave them
     std::vector<std::shared_ptr<const void>> members;
     std::string whyMembers;
@@ -1125,7 +1143,7 @@ int hakios_metal_cb_dispatch2(hakios_metal_cb* cb, hakios_metal_kernel* k, const
                               hakios_metal_sampler* const* samplers, unsigned samplerCount) {
     syncAll(cb);
     const uint32_t g[3] = {groups[0], groups[1], groups[2]}, t[3] = {threads[0], threads[1], threads[2]};
-    return dispatchWith(cb, k, buffers, offsets, count, textures, textureCount, samplers, samplerCount,
+    return dispatchWith(cb, k, t, buffers, offsets, count, textures, textureCount, samplers, samplerCount,
                         [&](const Bindings& b) { return cb->cb->dispatch(k->kernel->kernel, g, t, b); });
 }
 
@@ -1135,7 +1153,7 @@ int hakios_metal_cb_dispatch_indirect(hakios_metal_cb* cb, hakios_metal_kernel* 
                                       hakios_metal_sampler* const* samplers, unsigned samplerCount) {
     syncAll(cb);
     const uint32_t t[3] = {threads[0], threads[1], threads[2]};
-    const int r = dispatchWith(cb, k, buffers, offsets, count, textures, textureCount, samplers, samplerCount,
+    const int r = dispatchWith(cb, k, t, buffers, offsets, count, textures, textureCount, samplers, samplerCount,
                                [&](const Bindings& b) { return cb->cb->dispatchIndirect(k->kernel->kernel, *args->buffer, argsOffset, t, b); });
     if (r == 0) cb->cb->keep(args->buffer);   // the GPU reads the counts out of it as it runs
     return r;
@@ -1144,6 +1162,12 @@ int hakios_metal_cb_dispatch_indirect(hakios_metal_cb* cb, hakios_metal_kernel* 
 void hakios_metal_cb_set_threadgroup_length(hakios_metal_cb* cb, unsigned length) {
     if (deferring(cb)) return cb->deferrer->post(cb->pending, [cb, length] { cb->threadgroupLength = length; });
     cb->threadgroupLength = length;
+}
+
+void hakios_metal_cb_set_imageblock_size(hakios_metal_cb* cb, unsigned width, unsigned height) {
+    if (deferring(cb)) return cb->deferrer->post(cb->pending, [cb, width, height] { cb->imageblockWidth = width; cb->imageblockHeight = height; });
+    cb->imageblockWidth = width;
+    cb->imageblockHeight = height;
 }
 
 int hakios_metal_cb_append(hakios_metal_cb* cb, hakios_metal_cb* other) {

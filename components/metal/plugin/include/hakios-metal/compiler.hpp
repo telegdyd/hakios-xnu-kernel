@@ -78,6 +78,12 @@ struct CompiledKernel {
     // a [[threadgroup(0)]] argument the encoder sizes: it starts threadgroupArgBase bytes in, past the static arrays
     bool hasThreadgroupArg = false;
     uint32_t threadgroupArgBase = 0;
+    // an explicit imageblock (Metal's imageblock<T, imageblock_layout_explicit>) in threadgroup memory from
+    // imageblockBase: imageblockDataSize bytes for each element, rows threads-per-threadgroup wide; 0 when none
+    uint32_t imageblockDataSize = 0;
+    uint32_t imageblockBase = 0;
+    // a texture whose mip levels the kernel stores to at run time (Bindings::levelImage): its Metal index + 1; 0 none
+    uint32_t levelImage = 0;
 };
 
 // a vertex or fragment function compiled here (render.hpp's Stage), owning what its Stage points into

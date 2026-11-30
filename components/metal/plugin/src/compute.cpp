@@ -291,6 +291,19 @@ bool encodeAny(pm4::Stream& stream, const Kernel& k, const uint32_t groups[3], u
                     return false;
                 }
                 d = tex->storageDescriptor();
+            } else if (bindings.levelImage != 0 && i >= kLevelImageBase && i < kLevelImageBase + kLevelImageCount) {
+                // a level the kernel picks at run time: level i - kLevelImageBase of the texture, its own storage view; a
+                // level past the texture's is the hole (Metal leaves a store there undefined)
+                const uint32_t t = bindings.levelImage - 1, level = i - kLevelImageBase;
+                const Texture* tex = t < bindings.textures.size() ? bindings.textures[t] : nullptr;
+                if (tex == nullptr) {
+                    return refuse(why, std::string(k.name) + ": no texture bound at index " + n(t) + " (it stores to its mip levels)");
+                }
+                if (tex->type() != TextureType::k2D || tex->compressed() || (tex->usage() & kTextureUsageWrite) == 0) {
+                    return refuse(why, std::string(k.name) + " stores to the mip levels of texture " + n(t) +
+                                           ": a linear 2D texture made with shader-write usage is what that takes");
+                }
+                d = level < tex->levels() ? tex->storageDescriptor(level) : bufferIbo(table + kTableHoleAt, 1);
             } else {
                 d = bufferIbo(table + kTableHoleAt, 1);
             }
@@ -310,7 +323,11 @@ bool encodeAny(pm4::Stream& stream, const Kernel& k, const uint32_t groups[3], u
         for (uint32_t t = 0; t < numTex; t++) {
             if (k.textures[t].kind != kTexSampled) continue;
             const Texture* tex = nullptr;
-            if (!boundTexture(t, &tex)) {
+            if (k.textures[t].isNull && t < bindings.textures.size() && bindings.textures[t] != nullptr) {
+                // the null texture's slot, bound by the dispatch (CommandBuffer::dispatchAny), read in whatever shape the
+                // kernel asks, as a draw reads it (render.cpp)
+                tex = bindings.textures[t];
+            } else if (!boundTexture(t, &tex)) {
                 return false;
             }
             TexConst d = tex->sampledDescriptor();
@@ -691,13 +708,33 @@ bool CommandBuffer::dispatchAny(const Kernel& k, const uint32_t* groups, const B
     Bindings withScratch;
     const Bindings* b = &bindings;
     std::shared_ptr<Buffer> scratch;
+    // the null texture's slot (air.get_null_texture_*) is the front end's, not the application's: the queue's texture
+    // goes there, as a draw binds it (render.cpp)
+    std::shared_ptr<Texture> null;
+    for (uint32_t i = 0; i < kMaxTextureSlots && i < k.numTextureSlots; i++) {
+        if (k.textures[i].kind != kTexSampled || !k.textures[i].isNull) continue;
+        if (null == nullptr && (null = queue_.nullTexture(&why)) == nullptr) {
+            return fail(std::string("no null texture: ") + why);
+        }
+        if (b != &withScratch) {
+            withScratch = bindings;
+            b = &withScratch;
+        }
+        if (withScratch.textures.size() <= i) withScratch.textures.resize(i + 1, nullptr);
+        withScratch.textures[i] = null.get();
+    }
+    if (null != nullptr) keepAlive(null);
     if (k.pvtmemSize != 0) {
-        withScratch = bindings;
+        if (b != &withScratch) withScratch = bindings;
         scratch = queue_.privateMemory(k.pvtmemSize, k.pvtmemPerWave, &withScratch.privateMemory, &why);
         if (scratch == nullptr) {
             return fail(std::string("no private memory: ") + why);
         }
         b = &withScratch;
+    }
+    if (null != nullptr) {
+        use(*null->buffer(), false);
+        keep(null->buffer());
     }
     pm4::Stream added(stream_.chipId());   // (the chip this buffer was made for: asked again, a stopped GPU answers 0)
     const bool encoded = args != nullptr ? compute::encodeIndirect(added, k, args->gpuAddress() + offset, loc, *b, immediates, program, table.gpuAddress(),
@@ -734,7 +771,7 @@ bool CommandBuffer::dispatchAny(const Kernel& k, const uint32_t* groups, const B
     for (size_t i = 0; i < bindings.textures.size(); i++) {
         const Texture* t = bindings.textures[i];
         if (t == nullptr) continue;
-        bool writes = i < kMaxTextureSlots && k.textures[i].kind == kTexImage && k.textures[i].write;
+        bool writes = (i < kMaxTextureSlots && k.textures[i].kind == kTexImage && k.textures[i].write) || i + 1 == bindings.levelImage;
         use(*t->buffer(), writes);
         keep(t->buffer());
     }

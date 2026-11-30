@@ -406,7 +406,27 @@ struct air_shader_info {
     */
    bool has_threadgroup_arg;
    unsigned threadgroup_arg_base;
+
+   /* A compute kernel's explicit imageblock: an element of imageblock_data_size
+    * bytes for each (x, y) of the encoder's imageblock, row by row, in threadgroup
+    * memory from imageblock_base. Its rows are threads_per_threadgroup.x wide,
+    * Metal's default imageblock size, so the runtime gives the dispatch
+    * imageblock_base + width * height * imageblock_data_size bytes and refuses an
+    * imageblock (setImageblockWidth:height:) of any other width. 0 when none.
+    */
+   unsigned imageblock_data_size;
+   unsigned imageblock_base;
+
+   /* A store to a mip level the kernel chooses at run time (QuartzCore's
+    * variable_blur_*_compute write their imageblock to level u.lod): level L of
+    * the texture at Metal index level_image - 1 is image AIR_LEVEL_IMAGE_BASE + L,
+    * one storage view a level, which the runtime binds. 0 when there is none.
+    */
+   unsigned level_image;
 };
+
+#define AIR_LEVEL_IMAGE_BASE 4
+#define AIR_LEVEL_IMAGE_COUNT 12
 
 /* The word, field by field. A runtime that holds only `sampler_state` can call
  * this; `air_resource.sampler` is what it returns.

@@ -2253,64 +2253,50 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
       return true;
    }
 
-   /* A TILE SHADER's imageblock. Named here rather than left to the catch-all
-    * at the end of this function, because that one printed "interface: input
-    * air.imageblock" -- the key it met, which reads like a decision and was
-    * only a gap. There are two walls behind it and the near one is NOT the
-    * Adreno's, so the sentence has to say which is which or the next reader
-    * spends a day on the wrong one.
+   /* An imageblock argument. Two kinds, and only one is a tile shader.
     *
-    * THE NEAR WALL: nothing on this device can ask for these modules.
-    * QuartzCore reaches its four tile_downsample_* pipelines from exactly two
-    * places, and both ask one question first -- the same bit either way, bit 23
-    * of the capability word at ctx+0xa3c:
+    * IMPLICIT (`!"air.imageblock", !"implicit"`): the imageblock of a tile
+    * shader, the pass's own tile memory. The Adreno has none: Mesa 25.0.7 has no
+    * tile memory in src/freedreno, and the one instruction that reads the tile
+    * buffer is fragment-only (ir3_compiler_nir.c, nir_texop_txf_ms_fb).
+    * components/metal/docs/air.md section 3 has what a driver would do instead.
+    * QuartzCore's 13 tile_* kernels are these, and CoreAnimation only asks for
+    * them behind -[MTLDevice supportsTileShaders], which this port answers NO.
     *
-    *   CA::OGL::BlurState::tile_downsample   0x1883d3578  get(property 37), and
-    *                                                      returns 0 on a zero
-    *   CA::OGL::MetalContext::warmup_shaders 0x188476350  ldrb [ctx, #0xa3e]
-    *                                         0x188476354  tbz w8, #7 -> skip
-    *
-    * `get` (0x1882e8a78) is that bit and a CA default; the bit is set by
-    * CA::OGL::new_metal_context (0x18847fbfc) from -[MTLDevice
-    * supportsTileShaders]; and Metal answers that as
-    * -[_MTLDevice supportsTileShaders] (0x181aa897c) ->
-    * -[_MTLDeviceFeatureQueries familySupportsTileShaders] (0x181b216b0), whose
-    * whole body is `supportsFamily:` with w2 = 0x3ec -- MTLGPUFamilyApple4.
-    * -[_MTLDevice initGPUFamilySupport] (0x181a1be1c) builds that list from
-    * -featureProfile through a jump table at 0x181b5bc7c: profile 0 claims
-    * Apple1, profile 1 adds Apple2, and Apple4 first appears at profile 5
-    * (0x181a1c424). This port answers 0 or 1 (userland/src/redwoodmetal.m,
-    * boot-arg metal_profile=), and the phone itself has printed
-    * supportsFamily:Apple4 = 0.
-    *
-    * Apple4 is not a later generation's feature, which is the part worth
-    * saying out loud: it is the iPhone X's OWN family, and Apple's A11 driver
-    * answers profile 5. These four shaders run on this very phone under iOS.
-    * The only reason nothing here can ask for them is that this port claims
-    * less than its hardware is.
-    *
-    * THE FAR WALL is the Adreno's, and it is why raising the profile would buy
-    * a refusal rather than a shader: Mesa 25.0.7 has no tile memory anywhere in
-    * src/freedreno, and the one instruction that reads the tile buffer is
-    * fragment-only by assertion (ir3_compiler_nir.c, nir_texop_txf_ms_fb).
-    * components/metal/docs/air.md section 3 has what the DRIVER would have to do instead -- break
-    * the pass, resolve the attachment, dispatch an ordinary kernel -- which is
-    * the round trip tile shading exists to avoid, and which belongs to whoever
-    * writes the pass splitting and not to this function.
-    *
-    * Only the near wall is in the message, because air_error's buffer is 256
-    * bytes (air_private.h) and vsnprintf cuts the rest off mid-word without
-    * saying so: a longer sentence would have ended at "-featureProfile" in
-    * every report, and the second wall is exactly the half that would have
-    * gone. The message names the one that decides and points here for the one
-    * that would decide next.
+    * EXPLICIT (`!"explicit"`, imageblock<T, imageblock_layout_explicit>) in a
+    * KERNEL: a threadgroup's block of W x H elements of air.imageblock_data_size
+    * bytes, read and written through air.imageblock_data(coord, 0, 0) and stored
+    * with air.write_imageblock_slice_to_texture_2d. That is threadgroup memory,
+    * which this GPU has. QuartzCore's 33 compute blur and backdrop kernels
+    * (downsample_*, narrow_blur_*, compute_simd_blur_*, variable_blur_*,
+    * backdrop_capture_compute_tile_*) are these. The block goes past the static
+    * arrays, as a [[threadgroup(0)]] argument does, rows threads_per_threadgroup.x
+    * wide (air_intrinsics.c, imageblock_op); the struct parameter itself is
+    * never read.
     */
-   if (md_key(node, "air.imageblock") >= 0)
-      return air_error(c, "interface: an imageblock input -- a tile shader nothing on "
-                          "this device can ask for: CoreAnimation builds these only "
-                          "behind -[MTLDevice supportsTileShaders] = "
-                          "supportsFamily:Apple4, and this port claims at most Apple2 "
-                          "(components/metal/docs/air.md 3 has the other wall)");
+   if (md_key(node, "air.imageblock") >= 0) {
+      int k = md_key(node, "air.imageblock");
+      const char *layout = md_str(node, k + 1);
+      if (!layout || strcmp(layout, "explicit"))
+         return air_error(c, "interface: an implicit imageblock input -- a tile "
+                             "shader's tile memory, which this GPU has none of "
+                             "(supportsTileShaders answers NO)");
+      if (c->nir->info.stage != MESA_SHADER_COMPUTE)
+         return air_error(c, "interface: an explicit imageblock in a %s function "
+                             "(only a kernel's is translated)",
+                          gl_shader_stage_name(c->nir->info.stage));
+      uint64_t size = 0;
+      if (!md_key_int(node, "air.imageblock_data_size", &size) || !size || size > 64 ||
+          size % 4)
+         return air_error(c, "interface: an explicit imageblock of %u bytes an element",
+                          (unsigned)size);
+      if (c->imageblock_data_size)
+         return air_error(c, "interface: a second imageblock");
+      c->imageblock_data_size = size;
+      struct air_ptr p = { .class = AIR_PTR_SHARED };
+      c->params[param] = air_val_ptr(c, p);
+      return true;
+   }
 
    /* system values */
    for (unsigned i = 0; i < ARRAY_SIZE(sysvals); i++) {
@@ -7031,6 +7017,17 @@ air_to_nir(void *mem_ctx, const void *bitcode, size_t size, const char *entry_po
       if (c.shared_size)
          c.params[c.tg_param_plus1 - 1]->ptr.offset = nir_imm_int(&c.b, c.shared_size);
    }
+   if (!c.error[0] && c.imageblock_data_size) {
+      /* the imageblock past the static arrays too, sized by the dispatch, so it
+       * cannot share the runtime tail with a threadgroup argument
+       */
+      if (c.tg_param_plus1)
+         air_error(&c, "interface: an imageblock and a threadgroup buffer in one kernel");
+      c.shared_size = ALIGN_POT(c.shared_size, 16);
+      c.imageblock_base = c.shared_size;
+      c.info->imageblock_base = c.shared_size;
+      c.info->imageblock_data_size = c.imageblock_data_size;
+   }
    if (!c.error[0])
       materialise_globals(&c);
    if (!c.error[0])
@@ -7084,6 +7081,30 @@ interface_read:
       default:
          break;
       }
+   }
+
+   if (c.info->level_image) {
+      /* the written texture's levels, one image each (air_intrinsics.c, imageblock_op),
+       * in image slots that must not be Metal's own
+       */
+      for (unsigned i = 0; i < c.info->num_resources; i++) {
+         const struct air_resource *r = &c.info->resources[i];
+         if ((r->kind == AIR_RESOURCE_TEXTURE || r->kind == AIR_RESOURCE_IMAGE) &&
+             r->index >= AIR_LEVEL_IMAGE_BASE) {
+            if (error)
+               *error = ralloc_asprintf(mem_ctx, "interface: a texture at index %u beside "
+                                        "a store to mip levels chosen at run time, which "
+                                        "take image slots %u and up", r->index,
+                                        AIR_LEVEL_IMAGE_BASE);
+            ralloc_free(c.nir);
+            ralloc_free(ctx);
+            return NULL;
+         }
+      }
+      c.nir->info.num_images = MAX2(c.nir->info.num_images,
+                                    AIR_LEVEL_IMAGE_BASE + AIR_LEVEL_IMAGE_COUNT);
+      for (unsigned i = 0; i < AIR_LEVEL_IMAGE_COUNT; i++)
+         BITSET_SET(c.nir->info.images_used, AIR_LEVEL_IMAGE_BASE + i);
    }
 
    c.nir->scratch_size = c.scratch_size;

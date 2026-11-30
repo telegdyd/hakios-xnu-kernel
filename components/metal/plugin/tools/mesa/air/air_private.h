@@ -275,6 +275,14 @@ struct air_ctx {
    unsigned shared_size;
    unsigned tg_param_plus1;   /* the [[threadgroup(0)]] argument's parameter + 1; 0 none */
 
+   /* A kernel's explicit imageblock (Metal's imageblock<T, imageblock_layout_explicit>),
+    * kept in threadgroup memory past the static arrays: element (x, y) is at
+    * imageblock_base + (y * threads_per_threadgroup.x + x) * imageblock_data_size.
+    * imageblock_data_size is 0 when the kernel has none.
+    */
+   unsigned imageblock_data_size;
+   unsigned imageblock_base;
+
    /* module-scope variables, by their air_global */
    struct hash_table *globals;
 

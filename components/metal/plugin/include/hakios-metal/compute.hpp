@@ -61,6 +61,9 @@ struct Bindings {
     // a dispatch's threadgroup memory in bytes when more than the kernel's own (Kernel::sharedSize): the encoder's
     // setThreadgroupMemoryLength: past the static arrays (CompiledKernel::threadgroupArgBase); 0 is the kernel's own
     uint32_t sharedBytes = 0;
+    // the texture (its Metal index + 1; 0 none) whose mip level L the kernel stores to as image kLevelImageBase + L: one
+    // storage view a level in those IBO slots (the front end's AIR_LEVEL_IMAGE_BASE, for a level chosen at run time)
+    uint32_t levelImage = 0;
     // texture slots holding the queue's null texture because the application bound nothing there (a draw's own doing,
     // CommandBuffer::draw): sampled as the null slot is, in whatever dimension and class the shader declares
     uint32_t nullMask = 0;
@@ -68,6 +71,7 @@ struct Bindings {
 
 namespace compute {
 
+constexpr uint32_t kLevelImageBase = 4, kLevelImageCount = 12;    // nir_air.h's AIR_LEVEL_IMAGE_BASE and _COUNT
 constexpr uint32_t kMaxLocalThreads = 1024;     // the hardware's threadgroup limit, and the NDRANGE fields' (10 bits)
 constexpr uint32_t kMaxSharedBytes = 32 * 1024; // threadgroup memory a group can have (freedreno_devices.py: the A635's cs_shared_mem_size)
 // What a dispatch owns in GPU memory besides the program, one 16 KiB page on the phone whatever the size (gpu.cpp rounds

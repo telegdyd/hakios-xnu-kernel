@@ -31,6 +31,8 @@
 #include "fixtures/tex_fill_air.hpp"
 #include "fixtures/tex_size_h_air.hpp"
 #include "fixtures/tg_arg_air.hpp"
+#include "fixtures/ib_store_air.hpp"
+#include "fixtures/a730/ib_store_air.hpp"
 #include "fixtures/ptr_phi_air.hpp"
 #include "fixtures/tex_sample_gid_air.hpp"
 #include "fixtures/tex_fill_h_air.hpp"
@@ -231,6 +233,25 @@ TEST(a_threadgroup_argument_starts_past_the_static_arrays) {
     // the twin: a kernel with no threadgroup argument says so, and keeps its base at 0
     auto fill = compareWithFixture("tex_fill", kernels::tex_fill_air, "tex_fill", "stib");
     if (fill) CHECK(!fill->hasThreadgroupArg);
+}
+
+// An explicit imageblock (QuartzCore's compute blurs): threadgroup memory past the static arrays, an element of 8 bytes
+// (half4) for each thread, stored to the texture by a loop in the one thread that asks (stl in, ldl and stib out). The
+// dispatch is given imageblockBase + width * height * 8 bytes.
+TEST(an_explicit_imageblock_is_threadgroup_memory_stored_by_a_loop) {
+    if (!hasCompiler()) {
+        std::printf("       (no compiler in this build: the imageblock did not run)\n");
+        return;
+    }
+    auto k = compareWithFixture("ib_store", kernels::ib_store_air, "ib_store", "stl.u16");
+    if (k) {
+        CHECK_EQ(k->imageblockDataSize, 8u);
+        CHECK_EQ(k->imageblockBase, 0u);
+        CHECK(!k->hasThreadgroupArg);
+        CHECK(k->listing.find("ldl.u16") != std::string::npos);
+        CHECK(k->listing.find("stib") != std::string::npos);
+    }
+    if (hasCompiler(kChipA730.id)) compareWithFixture("ib_store", kernels::a730_ib_store_air, "ib_store", "stl.u16", kChipA730.id);
 }
 
 // Pointer phis into one buffer at run-time offsets (a branch's two GEPs, a pointer stepped round a loop) translate:
