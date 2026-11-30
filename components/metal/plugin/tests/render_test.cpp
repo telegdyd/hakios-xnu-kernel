@@ -323,8 +323,8 @@ TEST(render_refuses_what_the_first_draw_does_not_serve_by_name) {
         p.vs.k.numSsbos = 1;   // a device buffer: the 3D IBO table, refused here for want of the buffer
         p.vs.k.numIbos = 1;
         refused(r, p, pass, d, "hand_vs: no buffer bound at index 0 (a device buffer it addresses)");
-        p.vs.k.numIbos = 2;    // an image beside it
-        refused(r, p, pass, d, "hand_vs has 2 IBO slots for 1 device buffer(s): images in a draw are not served");
+        p.vs.k.numIbos = 49;   // more slots than the 3D table holds
+        refused(r, p, pass, d, "hand_vs has 49 IBO slots for 1 device buffer(s): the 3D IBO table holds 48");
         p = handProgram();
         p.fs.k.numUbos = 1;   // an indexed constant buffer: served through a UBO descriptor, refused here for want of the buffer
         refused(r, p, pass, d, "hand_fs: no buffer bound at index 0 (a constant buffer it indexes)");
@@ -4127,6 +4127,59 @@ TEST(a_draw_loads_the_3d_ibo_table_an_ldib_reads_through) {
     CHECK(has(faultOf(r, words), "the 3D IBO descriptors were not loaded into SB6_IBO from where SP_IBO points, or not as many as SP_IBO_COUNT says"));
     memset(static_cast<uint8_t*>(e.table->contents()) + render::kTableVsAt, 0, 64);
     CHECK(has(faultOf(r, e.stream.words()), "IBO 0 is all zeros"));
+}
+
+// --- an image in a draw: the 3D IBO table's slots after a stage's buffers -----------------------------------------------------
+
+// A fragment stage that stores through [[texture(1)]] as an image (CoreAnimation's inplace_copy_lph stores through its
+// texture 3): ir3 puts image i at IBO numSsbos + i, so slot 0 is the hole (texture 0 is no image) and slot 1 the
+// texture's storage view; the FS's NIBO counts both, the draw marks the texture written. Twins: nothing bound, a
+// texture made without write usage, a compressed one, one of another class -- each refused by name.
+TEST(a_draw_stores_through_an_image_in_the_3d_ibo_table) {
+    using namespace a6xx;
+    Rig r;
+    auto t = target(r);
+    RenderPass pass;
+    pass.color0 = t.get();
+    Program p = flatProgram();
+    p.fs.k.textures[1] = KernelTexture{kTexImage, kTexDim2D, 0, kElemFloat, 32, 0, 1, 0, 0};
+    p.fs.k.numTextureSlots = 2;
+    p.fs.k.numIbos = 2;
+    auto img = target(r, 64, 64, kTextureUsageRead | kTextureUsageWrite);
+    Bindings fsb;
+    fsb.textures = {nullptr, img.get()};
+    Encoded e(r, p, pass, wholeDraw(), render::Options{}, Bindings{}, fsb);
+    CHECK(e.ok);
+    if (!e.ok) std::printf("       %s
+", e.error.c_str());
+    CHECK_EQ(e.reg(REG_A6XX_SP_IBO_COUNT), 2u);
+    CHECK_EQ((e.reg(REG_A6XX_SP_FS_CONFIG) & A6XX_SP_CS_CONFIG_NIBO__MASK) >> A6XX_SP_CS_CONFIG_NIBO__SHIFT, 2u);
+    CHECK_EQ((e.reg(REG_A6XX_SP_VS_CONFIG) & A6XX_SP_CS_CONFIG_NIBO__MASK) >> A6XX_SP_CS_CONFIG_NIBO__SHIFT, 0u);
+    const TexConst hole = bufferIbo(e.table->gpuAddress() + render::kTableHoleAt, 1);
+    const TexConst view = img->storageDescriptor();
+    CHECK(memcmp(e.tableWords() + render::kTableVsAt / 4, hole.dword, sizeof hole.dword) == 0);
+    CHECK(memcmp(e.tableWords() + render::kTableVsAt / 4 + 16, view.dword, sizeof view.dword) == 0);
+    // run on the fake: the image slot judged as a dispatch's is (check2d), the draw completes
+    auto cb = drawOnce(r, p, pass, wholeDraw(), render::Options{}, Bindings{}, fsb);
+    CHECK(cb->status() == CommandBuffer::kCompleted);
+    if (cb->status() != CommandBuffer::kCompleted) std::printf("       %s | %s
+", cb->error().c_str(), r.fake->stats().lastFault.c_str());
+    CHECK_EQ(r.fake->stats().lastDraw.gfxIbos, 2u);
+    // the twins
+    Encoded none(r, p, pass, wholeDraw());
+    CHECK(!none.ok);
+    expectRefusal(none.error, "tri_flat_fs_air: no texture bound at index 1 (an image it stores to or loads from)");
+    auto readOnly = target(r, 64, 64, kTextureUsageRead);
+    Bindings ro;
+    ro.textures = {nullptr, readOnly.get()};
+    Encoded eRo(r, p, pass, wholeDraw(), render::Options{}, Bindings{}, ro);
+    CHECK(!eRo.ok);
+    expectRefusal(eRo.error, "texture 1 was made without shader-write usage; tri_flat_fs_air writes it");
+    Program u = p;
+    u.fs.k.textures[1].element = kElemUint;
+    Encoded eU(r, u, pass, wholeDraw(), render::Options{}, Bindings{}, fsb);
+    CHECK(!eU.ok);
+    CHECK(has(eU.error, "stores through it as texture2d<"));
 }
 
 // --- draws into one pass: the command buffer joins a draw to the open pass into the same attachments -------------------------

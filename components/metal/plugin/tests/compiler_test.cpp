@@ -961,17 +961,15 @@ TEST(compiler_link_refuses_what_the_first_draw_does_not_serve) {
     m->stage.k.numTextureSlots = 4;
     CHECK(link(vs, m) != nullptr);
     m = copyOf(fs);
-    m->stage.k.textures[1].kind = kTexImage;
-    CHECK(link(vs, m) == nullptr);
-    expectRefusal(why, "the fragment stage tri_flat_fs stores through texture 1 as an image: images in a draw (the 3D IBO table) are not served");
+    m->stage.k.textures[1].kind = kTexImage;   // an image links: the draw puts its storage view in the 3D IBO table
+    CHECK(link(vs, m) != nullptr);
     m = copyOf(vs);
-    m->stage.k.textures[0].kind = kTexSampled;   // and in a vertex stage (SB6_VS_TEX); an image there is refused as in the FS
+    m->stage.k.textures[0].kind = kTexSampled;   // and in a vertex stage (SB6_VS_TEX); an image there links as in the FS
     m->stage.k.numTextureSlots = 1;
     m->stage.k.samplerMask = 1;
     CHECK(link(m, fs) != nullptr);
     m->stage.k.textures[0].kind = kTexImage;
-    CHECK(link(m, fs) == nullptr);
-    expectRefusal(why, "the vertex stage tri_flat_vs stores through texture 0 as an image: images in a draw (the 3D IBO table) are not served");
+    CHECK(link(m, fs) != nullptr);
     m = copyOf(fs);
     m->stage.numColorOutputs = 2;   // [[color(1)]] counted and not written: a gap, which links (the draw serves gaps)
     CHECK(link(vs, m) != nullptr);
@@ -1515,6 +1513,47 @@ TEST(a_stage_that_writes_its_device_buffers_is_told_from_one_that_reads_them) {
     if (writes == nullptr) std::printf("       %s\n", why.c_str());
     CHECK(reads != nullptr && !reads->writesMemory);
     CHECK(writes != nullptr && writes->writesMemory);
+}
+
+// An image in a fragment stage (tri_img_fs stores through [[texture(1)]], as CoreAnimation's inplace_copy_lph through
+// its 3): IBO num_ssbos + 1, written (writesMemory), and compiled past the vertex stage's IBOs (iboBase) it moves
+// with them -- an FS with images and no buffers too. It links with tri_flat_vs.
+TEST(a_fragment_image_compiles_past_the_vertex_stages_ibos) {
+    if (!hasCompiler()) {
+        std::printf("       (no compiler in this build: the fragment image did not compile)
+");
+        return;
+    }
+    std::vector<uint8_t> bc = bitcodeOf("tri_img_fs"), vsBc = bitcodeOf("tri_flat_vs");
+    CHECK(!bc.empty() && !vsBc.empty());
+    if (bc.empty() || vsBc.empty()) return;
+    std::string why;
+    std::shared_ptr<CompiledStage> alone = compileStage(bc.data(), bc.size(), &why);
+    CHECK(alone != nullptr);
+    if (alone == nullptr) {
+        std::printf("       %s
+", why.c_str());
+        return;
+    }
+    CHECK(alone->writesMemory);
+    CHECK_EQ(alone->stage.k.textures[1].kind, uint8_t(kTexImage));
+    CHECK(alone->stage.k.textures[1].write != 0);
+    CHECK_EQ(alone->stage.k.numSsbos, 0u);
+    CHECK_EQ(alone->stage.k.numIbos, 2u);   // texture 0 is no image: slot 0 the draw's hole, slot 1 the image
+    std::shared_ptr<CompiledStage> moved = compileStage(bc.data(), bc.size(), &why, {}, 3);
+    CHECK(moved != nullptr);
+    if (moved == nullptr) return;
+    CHECK_EQ(moved->iboBase, 3u);
+    CHECK_EQ(moved->stage.k.numSsbos, 3u);
+    CHECK_EQ(moved->stage.k.numIbos, 5u);   // the image at 3 + 1
+    std::shared_ptr<CompiledStage> vs = compileStage(vsBc.data(), vsBc.size(), &why);
+    CHECK(vs != nullptr);
+    if (vs == nullptr) return;
+    auto linked = linkProgram(vs, alone, PixelFormat::kRGBA8Unorm, &why);
+    CHECK(linked != nullptr);
+    if (linked == nullptr) std::printf("       %s
+", why.c_str());
+    if (linked != nullptr) CHECK((linked->program.ssboWrites & 2) != 0);
 }
 
 // The compiled-stage cache (compileStage, HAKIOS_METAL_CACHE and HAKIOS_METAL_CACHE_SEED): a stage compiled once is

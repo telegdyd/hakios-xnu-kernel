@@ -1257,8 +1257,9 @@ hakios_metal_program* hakios_metal_program_new_for_device(hakios_metal_device* d
         fsConstants = nullptr;
         fsCount = 0;
     }
-    // the FS's device buffers past the VS's in the one IBO table the two share
-    std::unique_ptr<CompiledStage> fs = compileStage(fsBitcode, fsSize, &why, constantsOf(fsConstants, fsCount), vs->stage.k.numSsbos, nullptr, chip);
+    // the FS's device buffers and images past the VS's in the one IBO table the two share
+    std::unique_ptr<CompiledStage> fs = compileStage(fsBitcode, fsSize, &why, constantsOf(fsConstants, fsCount), std::max(vs->stage.k.numSsbos, vs->stage.k.numIbos),
+                                                     nullptr, chip);
     if (fs == nullptr) {
         failed(why);
         return nullptr;
