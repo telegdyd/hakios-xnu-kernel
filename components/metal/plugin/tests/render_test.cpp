@@ -381,8 +381,9 @@ TEST(render_refuses_what_the_first_draw_does_not_serve_by_name) {
             CHECK_EQ(st.lastDraw.fsTextureCount, 0u);
         }
         p = handProgram();
-        p.fs.k.textures[2].kind = kTexImage;
-        refused(r, p, pass, d, "hand_fs stores through texture 2 as an image: images in a draw (the 3D IBO table) are not served");
+        p.fs.k.textures[2].kind = kTexImage;   // an image: IBO 2 of the 3D table, refused here for want of the texture
+        p.fs.k.numIbos = 3;
+        refused(r, p, pass, d, "hand_fs: no texture bound at index 2 (an image it stores to or loads from)");
         p = handProgram();
         p.fs.k.samplerMask = 1u << 16;
         refused(r, p, pass, d, "hand_fs names texture or sampler indices past 15: the tables hold 16");

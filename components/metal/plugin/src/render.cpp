@@ -667,7 +667,12 @@ Attachment attachmentOf(const RenderPass& p, uint32_t i) {
 bool stageTextures(const Stage& fs, const Bindings& b, const RenderPass& pass, StageTextures* out, std::string* why, const GmemPlan* gmem = nullptr) {
     const Kernel& k = fs.k;
     const std::string name = stageName(fs);
-    out->numTex = k.numTextureSlots;
+    // the texture table up to the highest slot sampled: an image's slot is an IBO (gfxIbos), and counted here it would
+    // make SP_xS_TEX_COUNT larger than NTEX (the fake's hang)
+    out->numTex = 0;
+    for (uint32_t t = 0; t < k.numTextureSlots && t < kMaxTextureSlots; t++) {
+        if (k.textures[t].kind == kTexSampled) out->numTex = t + 1;
+    }
     if (out->numTex == 0) {
         if (fs.numSamplerPrefetch != 0) {
             return refuse(why, name + " prefetches a texture and loads none: ir3's tables disagree");
