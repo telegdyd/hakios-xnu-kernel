@@ -555,6 +555,9 @@ void hakios_metal_set_state_memo(int on);
 /* draw-state groups (DRAW-STATE-PLAN.md A1, A4): 0 off, 1 on in every pass as turnip runs them, 2 on with every group
  * marked dirty at every draw, 3 on in sysmem passes alone; render::setDrawState (off until set) */
 void hakios_metal_set_draw_state(int mode);
+/* a draw's bindings kept and named for the GPU once a command buffer, each texture's descriptor made once, a draw's
+ * tables made without allocating (DRAW-STATE-PLAN.md A2): 1, the default, or 0 as before */
+void hakios_metal_set_bindings_once(int on);
 /* which way the draws' state went since the last call (drawprof.hpp's Way): OUT[0..3] the draws in groups in sysmem passes,
  * in GMEM passes and in passes recorded both ways, and those writing their state; OUT[4..7] the words those draws added to their streams; OUT[8] the
  * pipelines' group sets made. Then counts from nothing again. */

@@ -22,6 +22,7 @@
 #include <atomic>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <string>
 
 #include "hakios-metal/a6xx.hpp"
@@ -347,7 +348,13 @@ public:
     // the descriptor a sam/isaml reads this texture through: TYPE 2D, PITCHALIGN log2(cpp), MIPLVLS 0, SAMPLES one,
     // DEPTH 1, ARRAY_PITCH the layer's bytes, the format's swap and swizzle (fd6_view.c:232-250)
     // (with mip levels: all of them, MIPLVLS levels - 1 and the layer the whole of them, fd6_view.c:232-250)
-    a6xx::TexConst sampledDescriptor() const;
+    // Made once (DRAW-STATE-PLAN.md A2): nothing it reads changes once the texture is made, and a draw asked for it
+    // again for every texture it samples
+    a6xx::TexConst sampledDescriptor() const {
+        if (!bindingsOnce()) return makeSampledDescriptor();
+        std::call_once(sampledOnce_, [this] { sampled_ = makeSampledDescriptor(); });
+        return sampled_;
+    }
     // ...of mip level L alone: what a framebuffer fetch reads of an attachment drawn at that level
     a6xx::TexConst levelDescriptor(uint32_t level) const;
     // the descriptor a stib/ldib addresses it through, at IBO slot numSsbos + index: the same without PITCHALIGN,
@@ -360,6 +367,9 @@ public:
     bool isShaped(const KernelTexture& t) const;
 
 private:
+    a6xx::TexConst makeSampledDescriptor() const;
+    mutable std::once_flag sampledOnce_;
+    mutable a6xx::TexConst sampled_{};
     static std::shared_ptr<Texture> wrapTwoPlanes(std::shared_ptr<Buffer> buffer, const SurfaceInfo& s, const std::string& name, const TextureDesc& desc,
                                                   const FormatInfo* info, const SurfacePlane* chroma, std::string* why);
     Texture(std::shared_ptr<Buffer> buffer, const TextureDesc& desc, const FormatInfo* info, uint64_t pitch, uint64_t offset = 0,

@@ -393,47 +393,47 @@ struct VertexFetch {
 // a step other than per vertex, a stride of 0, no buffer bound at the layout's index, and a fetch that reads past the
 // bound length for the draw's last vertex (Metal requires the bytes to be there; the GPU would read whatever follows).
 bool vertexFetch(const Stage& vs, const VertexDescriptor& vd, const Draw& draw, const Bindings& b, VertexFetch* f, std::string* why) {
-    const std::string name = stageName(vs);
+    auto name = [&]() { return std::string(stageName(vs)); };   // (built only for a refusal, DRAW-STATE-PLAN.md A2)
     for (uint32_t i = 0; i < vs.numInputs; i++) {
         const StageInput& in = vs.inputs[i];
         if (in.sysval || in.regid == kRegidNone) continue;
         if (in.slot < kVertAttribGeneric0 || in.slot - kVertAttribGeneric0 >= kMaxVertexAttributes) {
-            return refuse(why, name + ": an input at slot " + n(in.slot) + " that is not a [[stage_in]] attribute");
+            return refuse(why, name() + ": an input at slot " + n(in.slot) + " that is not a [[stage_in]] attribute");
         }
         const uint32_t loc = in.slot - kVertAttribGeneric0;
         const VertexAttribute& a = vd.attributes[loc];
         if (a.format == VertexFormat::kInvalid) {
-            return refuse(why, name + " reads [[attribute(" + n(loc) + ")]], which the vertex descriptor does not describe");
+            return refuse(why, name() + " reads [[attribute(" + n(loc) + ")]], which the vertex descriptor does not describe");
         }
         const VertexFormatInfo* fi = vertexFormatInfo(a.format);
         if (fi == nullptr) {
-            return refuse(why, name + ": [[attribute(" + n(loc) + ")]] is MTLVertexFormat " + n(uint32_t(a.format)) +
+            return refuse(why, name() + ": [[attribute(" + n(loc) + ")]] is MTLVertexFormat " + n(uint32_t(a.format)) +
                                    ": the 1010102, RG11B10 and RGB9E5 formats are not served");
         }
         if (a.bufferIndex >= kMaxVertexBuffers) {
-            return refuse(why, name + ": [[attribute(" + n(loc) + ")]] is fetched from buffer " + n(a.bufferIndex) + ": the layouts are 0 to 30");
+            return refuse(why, name() + ": [[attribute(" + n(loc) + ")]] is fetched from buffer " + n(a.bufferIndex) + ": the layouts are 0 to 30");
         }
         if (a.offset > 0xfff) {
-            return refuse(why, name + ": [[attribute(" + n(loc) + ")]] at offset " + n(a.offset) + ": VFD_DECODE_INSTR.OFFSET holds 12 bits");
+            return refuse(why, name() + ": [[attribute(" + n(loc) + ")]] at offset " + n(a.offset) + ": VFD_DECODE_INSTR.OFFSET holds 12 bits");
         }
         const VertexLayout& l = vd.layouts[a.bufferIndex];
         const bool perInstance = l.step == VertexStep::kPerInstance;
         if (l.step != VertexStep::kPerVertex && !perInstance) {
-            return refuse(why, name + ": buffer " + n(a.bufferIndex) + " steps " + (l.step == VertexStep::kConstant ? "constantly" : "in an unknown way") +
+            return refuse(why, name() + ": buffer " + n(a.bufferIndex) + " steps " + (l.step == VertexStep::kConstant ? "constantly" : "in an unknown way") +
                                    ": per-vertex and per-instance fetch are served");
         }
         if (perInstance && l.stepRate == 0) {
-            return refuse(why, name + ": buffer " + n(a.bufferIndex) + " steps per instance at a rate of 0: Metal's step rate is 1 or more");
+            return refuse(why, name() + ": buffer " + n(a.bufferIndex) + " steps per instance at a rate of 0: Metal's step rate is 1 or more");
         }
         if (l.stride == 0 || l.stride > 0xfff) {
-            return refuse(why, name + ": buffer " + n(a.bufferIndex) + "'s stride of " + n(l.stride) + ": 1 to 4095 bytes (VFD_FETCH_STRIDE holds 12 bits)");
+            return refuse(why, name() + ": buffer " + n(a.bufferIndex) + "'s stride of " + n(l.stride) + ": 1 to 4095 bytes (VFD_FETCH_STRIDE holds 12 bits)");
         }
         if (a.bufferIndex >= b.buffers.size() || b.buffers[a.bufferIndex].buffer == nullptr) {
-            return refuse(why, name + ": no buffer bound at index " + n(a.bufferIndex) + " (the vertex buffer of [[attribute(" + n(loc) + ")]])");
+            return refuse(why, name() + ": no buffer bound at index " + n(a.bufferIndex) + " (the vertex buffer of [[attribute(" + n(loc) + ")]])");
         }
         const Binding& x = b.buffers[a.bufferIndex];
         if (x.offset > x.buffer->length()) {
-            return refuse(why, name + ": buffer " + n(a.bufferIndex) + ": offset " + n(x.offset) + " lies past its end");
+            return refuse(why, name() + ": buffer " + n(a.bufferIndex) + ": offset " + n(x.offset) + " lies past its end");
         }
         const uint64_t bytes = x.buffer->length() - x.offset;
         // the last element the draw fetches: for a per-instance attribute baseInstance + (instanceCount - 1) / stepRate
@@ -449,7 +449,7 @@ bool vertexFetch(const Stage& vs, const VertexDescriptor& vd, const Draw& draw, 
                                               : uint64_t(draw.vertexStart) + (draw.vertexCount == 0 ? 0 : draw.vertexCount - 1);
             const uint64_t need = last * l.stride + a.offset + fi->bytes;
             if (need > bytes) {
-                return refuse(why, name + ": [[attribute(" + n(loc) + ")]] of " + (perInstance ? "instance step " : "vertex ") + n(uint32_t(last)) + " ends at byte " +
+                return refuse(why, name() + ": [[attribute(" + n(loc) + ")]] of " + (perInstance ? "instance step " : "vertex ") + n(uint32_t(last)) + " ends at byte " +
                                        n(need) + " of buffer " + n(a.bufferIndex) + "; " + n(bytes) + " are bound");
             }
             // per instance: INSTANCED and the divisor in VFD_DECODE_STEP_RATE (tu6_emit_vertex_input, tu_pipeline.cc:2345-2354);
@@ -614,7 +614,6 @@ struct StageTextures {
     uint32_t numTex = 0, numSamp = 0;
     uint32_t texWords[kMaxTextureSlots][16] = {};
     uint32_t sampWords[kMaxTextureSlots][4] = {};
-    std::vector<const Texture*> used;
 };
 
 const char* elementOf(uint8_t e) { return e == kElemFloat ? "float" : e == kElemUint ? "uint" : e == kElemInt ? "int" : "?"; }
@@ -666,7 +665,7 @@ Attachment attachmentOf(const RenderPass& p, uint32_t i) {
 
 bool stageTextures(const Stage& fs, const Bindings& b, const RenderPass& pass, StageTextures* out, std::string* why, const GmemPlan* gmem = nullptr) {
     const Kernel& k = fs.k;
-    const std::string name = stageName(fs);
+    auto name = [&]() { return std::string(stageName(fs)); };   // (built only for a refusal, DRAW-STATE-PLAN.md A2)
     // the texture table up to the highest slot sampled: an image's slot is an IBO (gfxIbos), and counted here it would
     // make SP_xS_TEX_COUNT larger than NTEX (the fake's hang)
     out->numTex = 0;
@@ -675,7 +674,7 @@ bool stageTextures(const Stage& fs, const Bindings& b, const RenderPass& pass, S
     }
     if (out->numTex == 0) {
         if (fs.numSamplerPrefetch != 0) {
-            return refuse(why, name + " prefetches a texture and loads none: ir3's tables disagree");
+            return refuse(why, name() + " prefetches a texture and loads none: ir3's tables disagree");
         }
         return true;
     }
@@ -686,11 +685,11 @@ bool stageTextures(const Stage& fs, const Bindings& b, const RenderPass& pass, S
             // a framebuffer fetch's slot (compiler.cpp: lowerFbRead): the attachment it reads, at the level the pass draws
             const Attachment a = attachmentOf(pass, kt.fbTarget - 1u);
             if (a.texture == nullptr) {
-                return refuse(why, name + " reads [[color(" + n(kt.fbTarget - 1u) + ")]] through framebuffer fetch and the pass has no colour attachment " +
+                return refuse(why, name() + " reads [[color(" + n(kt.fbTarget - 1u) + ")]] through framebuffer fetch and the pass has no colour attachment " +
                                        n(kt.fbTarget - 1u));
             }
             if (a.slice != 0) {
-                return refuse(why, name + " reads [[color(" + n(kt.fbTarget - 1u) + ")]] through framebuffer fetch from slice " + n(a.slice) +
+                return refuse(why, name() + " reads [[color(" + n(kt.fbTarget - 1u) + ")]] through framebuffer fetch from slice " + n(a.slice) +
                                        ": a fetch from a layer, face or plane past the first is not served");
             }
             TexConst d = a.texture->levelDescriptor(a.level);
@@ -712,7 +711,7 @@ bool stageTextures(const Stage& fs, const Bindings& b, const RenderPass& pass, S
             continue;
         }
         if (t >= b.textures.size() || b.textures[t] == nullptr) {
-            return refuse(why, name + ": no texture bound at index " + n(t));
+            return refuse(why, name() + ": no texture bound at index " + n(t));
         }
         const Texture* tex = b.textures[t];
         if (kt.isNull || ((b.nullMask >> t) & 1) != 0) {
@@ -722,25 +721,23 @@ bool stageTextures(const Stage& fs, const Bindings& b, const RenderPass& pass, S
             // through it reads its one texel as the 2D sample does (probe 9s), so whatever is in that texel is what both read.
             TexConst d = tex->sampledDescriptor();
             memcpy(out->texWords[t], d.dword, sizeof d.dword);
-            out->used.push_back(tex);
             continue;
         }
         if (!tex->isShaped(kt)) {
-            return refuse(why, name + " samples texture " + n(t) + " as " +
+            return refuse(why, name() + " samples texture " + n(t) + " as " +
                                    (kt.dim == kTexDim1D ? "1D" : kt.dim == kTexDim2D ? "2D" : kt.dim == kTexDim3D ? "3D" : kt.dim == kTexDimCube ? "a cube" : kt.dim == kTexDimMS ? "2D multisample" : "another kind") +
                                    (kt.isArray ? " array" : "") + " and texture " + n(t) + " is of type " + n(uint32_t(tex->type())) +
                                    ": 1D, 2D, 2D array, 2D multisample, cube and 3D, each as itself, are served in a draw");
         }
         if (kt.element != tex->info().element) {
-            return refuse(why, "texture " + n(t) + " is " + tex->info().name + " (" + elementOf(tex->info().element) + "); " + name + " reads it as texture2d<" +
+            return refuse(why, "texture " + n(t) + " is " + tex->info().name + " (" + elementOf(tex->info().element) + "); " + name() + " reads it as texture2d<" +
                                    elementOf(kt.element) + ">");
         }
         if ((tex->usage() & kTextureUsageRead) == 0) {
-            return refuse(why, "texture " + n(t) + " was made without shader-read usage; " + name + " samples it");
+            return refuse(why, "texture " + n(t) + " was made without shader-read usage; " + name() + " samples it");
         }
         TexConst d = tex->sampledDescriptor();
         memcpy(out->texWords[t], d.dword, sizeof d.dword);
-        out->used.push_back(tex);
     }
     out->numSamp = 1;
     for (uint32_t m = 0; m < kMaxTextureSlots; m++) {
@@ -757,18 +754,18 @@ bool stageTextures(const Stage& fs, const Bindings& b, const RenderPass& pass, S
         memcpy(out->sampWords[m], b.samplers[m]->words, 16);
     }
     if (fs.numSamplerPrefetch > kMaxSamplerPrefetch) {
-        return refuse(why, name + " has " + n(fs.numSamplerPrefetch) + " texture prefetches: ir3 makes at most " + n(kMaxSamplerPrefetch));
+        return refuse(why, name() + " has " + n(fs.numSamplerPrefetch) + " texture prefetches: ir3 makes at most " + n(kMaxSamplerPrefetch));
     }
     for (uint32_t i = 0; i < fs.numSamplerPrefetch; i++) {
         const SamplerPrefetch& pf = fs.prefetch[i];
         if (pf.bindless != 0) {
-            return refuse(why, name + "'s prefetch " + n(i) + " is bindless: the textures here are SB6_FS_TEX tables");
+            return refuse(why, name() + "'s prefetch " + n(i) + " is bindless: the textures here are SB6_FS_TEX tables");
         }
         if (pf.cmd != TEX_PREFETCH_SAM) {
-            return refuse(why, name + "'s prefetch " + n(i) + " is not a plain sample (TEX_PREFETCH_SAM): no other prefetch is written here");
+            return refuse(why, name() + "'s prefetch " + n(i) + " is not a plain sample (TEX_PREFETCH_SAM): no other prefetch is written here");
         }
         if (pf.texId >= out->numTex || k.textures[pf.texId].kind != kTexSampled || ((k.samplerMask >> pf.sampId) & 1) == 0) {
-            return refuse(why, name + "'s prefetch " + n(i) + " samples texture " + n(pf.texId) + " with sampler " + n(pf.sampId) +
+            return refuse(why, name() + "'s prefetch " + n(i) + " samples texture " + n(pf.texId) + " with sampler " + n(pf.sampId) +
                                    ": not a texture and a sampler the FS declares");
         }
     }
@@ -825,35 +822,34 @@ bool uboDescriptors(const Stage& s, const Bindings& b, uint64_t program, std::ve
 struct GfxIbos {
     uint32_t count = 0;
     uint32_t words[kMaxGfxIbos][16] = {};
-    std::vector<const Buffer*> used;
 };
 
 // the texture at Metal index I that STAGE loads or stores as an image: the shape, class and usage its instructions
 // take, linear rows (compute.cpp's boundTexture, the same rules)
 bool drawImage(const Stage& s, const Bindings& b, uint32_t i, const Texture** out, std::string* why) {
     const KernelTexture& t = s.k.textures[i];
-    const std::string name = stageName(s);
+    auto name = [&]() { return std::string(stageName(s)); };   // (built only for a refusal, DRAW-STATE-PLAN.md A2)
     if (i >= b.textures.size() || b.textures[i] == nullptr) {
-        return refuse(why, name + ": no texture bound at index " + n(i) + " (an image it stores to or loads from)");
+        return refuse(why, name() + ": no texture bound at index " + n(i) + " (an image it stores to or loads from)");
     }
     const Texture* tex = b.textures[i];
     const bool storable = tex->type() == TextureType::k2D || tex->type() == TextureType::k2DArray || tex->type() == TextureType::k3D;
     if (!tex->isShaped(t) || !storable) {
-        return refuse(why, name + " addresses texture " + n(i) + " as an image of another shape; texture " + n(i) + " is of type " + n(uint32_t(tex->type())) +
+        return refuse(why, name() + " addresses texture " + n(i) + " as an image of another shape; texture " + n(i) + " is of type " + n(uint32_t(tex->type())) +
                                ": a draw stores into 2D, 2D-array and 3D textures, each as itself");
     }
     if (t.element != tex->info().element) {
-        return refuse(why, "texture " + n(i) + " is " + tex->info().name + " (" + elementOf(tex->info().element) + "); " + name + " stores through it as texture2d<" +
+        return refuse(why, "texture " + n(i) + " is " + tex->info().name + " (" + elementOf(tex->info().element) + "); " + name() + " stores through it as texture2d<" +
                                elementOf(t.element) + ">");
     }
     if (tex->compressed()) {
         // (before A7XX nothing stores or loads UBWC through the IBO path, turnip's ubwc_possible, tu_image.cc:376-387)
-        return refuse(why, name + " addresses texture " + n(i) + " as an image, and it is compressed: an image is loaded and stored through linear rows alone on this GPU");
+        return refuse(why, name() + " addresses texture " + n(i) + " as an image, and it is compressed: an image is loaded and stored through linear rows alone on this GPU");
     }
     // (shader-write usage is not asked for, as in a dispatch (compute.cpp): Metal does not hold a draw to it; the
     // compressed refusal above is what a store needs)
     if (t.read && (tex->usage() & kTextureUsageRead) == 0) {
-        return refuse(why, "texture " + n(i) + " was made without shader-read usage; " + name + " loads from it");
+        return refuse(why, "texture " + n(i) + " was made without shader-read usage; " + name() + " loads from it");
     }
     *out = tex;
     return true;
@@ -911,7 +907,6 @@ bool gfxIbos(const Stage& vs, const Bindings& vsb, const Stage& fs, const Bindin
                 }
                 TexConst d = bufferIbo(x.buffer->gpuAddress() + x.offset, uint32_t(elements));
                 memcpy(out->words[tableSlot], d.dword, sizeof d.dword);
-                out->used.push_back(x.buffer);
             }
             out->count = std::max(out->count, tableSlot + 1);
         }
@@ -1436,7 +1431,14 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
         return false;
     }
     // each stage's pushed constant ranges out of its own [[buffer(n)]] table (Metal's setVertexBuffer / setFragmentBuffer)
-    std::vector<PushedRange> vsRanges, fsRanges;
+    // (this thread's, emptied a draw: made anew they were allocations a draw, DRAW-STATE-PLAN.md A2; encodeDraw does not
+    // come back in here before it returns)
+    static thread_local std::vector<PushedRange> tVsRanges, tFsRanges;
+    std::vector<PushedRange> ownVs, ownFs;
+    std::vector<PushedRange>& vsRanges = bindingsOnce() ? tVsRanges : ownVs;
+    std::vector<PushedRange>& fsRanges = bindingsOnce() ? tFsRanges : ownFs;
+    vsRanges.clear();
+    fsRanges.clear();
     if (!pushedRanges(vs, vsBindings, &vsRanges, why) || !pushedRanges(fs, fsBindings, &fsRanges, why)) {
         return false;
     }
@@ -1569,7 +1571,10 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
     if (!stageTextures(vs, vsBindings, pass, &vsTex, why, gmem) || !stageTextures(fs, fsBindings, pass, &fsTex, why, gmem)) {
         return false;
     }
-    std::vector<uint32_t> vsUbos, fsUbos;
+    static thread_local std::vector<uint32_t> tVsUbos, tFsUbos;
+    std::vector<uint32_t> ownVsUbos, ownFsUbos;
+    std::vector<uint32_t>& vsUbos = bindingsOnce() ? tVsUbos : ownVsUbos;
+    std::vector<uint32_t>& fsUbos = bindingsOnce() ? tFsUbos : ownFsUbos;
     if (!uboDescriptors(vs, vsBindings, vsProgram, &vsUbos, why) || !uboDescriptors(fs, fsBindings, fsProgram, &fsUbos, why)) {
         return false;
     }
@@ -3475,7 +3480,7 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
             *from = to;
         }
         to->privateMemory = pm;
-        use(*scratch, true);
+        useOnce(*scratch, true);
     }
     clock.mark(drawprof::kNulls);
     // the two programs' words, once per command buffer, and the draw's table, in pieces (command.hpp: Piece): a piece is
@@ -3644,8 +3649,8 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
         void use(const std::shared_ptr<Buffer>& holder) override {
             if (holder == nullptr || holder.get() == cb.groupsKept_) return;
             cb.groupsKept_ = holder.get();
-            cb.use(*holder, false);
-            cb.keep(holder);
+            cb.useOnce(*holder, false);
+            cb.keepOnce(holder);
         }
         bool place(const uint32_t* words, uint32_t count, uint64_t* address, std::string* why) override {
             Piece p;
@@ -3834,18 +3839,18 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
     for (const auto& [b, writes] : {std::pair<const Bindings*, bool>{vsb, program.vs.k.numSsbos != 0}, {fsb, program.fs.k.numSsbos != 0}}) {
         for (const Binding& x : b->buffers) {
             if (x.buffer != nullptr) {
-                use(*x.buffer, writes);
+                useOnce(*x.buffer, writes);
             }
         }
     }
     if (d.indexBuffer != nullptr) {
-        use(*d.indexBuffer, false);
+        useOnce(*d.indexBuffer, false);
     }
     if (d.indirect != nullptr) {
-        use(*d.indirect, false);
+        useOnce(*d.indirect, false);
     }
     if (d.visibilityMode != 0 && d.visibility != nullptr) {
-        use(*d.visibility, true);   // the result word is written; the command buffer keeps the buffer until it is
+        useOnce(*d.visibility, true);   // the result word is written; the command buffer keeps the buffer until it is
     }
     // both stages' textures: alive until the GPU is done (the descriptors in the table point at them), read, and written
     // where the stage stores through one as an image, as a dispatch marks its own
@@ -3854,8 +3859,8 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
             const Texture* t = b->textures[i];
             if (t == nullptr) continue;
             const bool writes = i < kMaxTextureSlots && k->textures[i].kind == kTexImage && k->textures[i].write;
-            use(*t->buffer(), writes);
-            keep(t->buffer());
+            useOnce(*t->buffer(), writes);
+            keepOnce(t->buffer());
         }
     }
     clock.mark(drawprof::kUses);
@@ -3974,13 +3979,13 @@ bool CommandBuffer::generateMipmaps(const Texture& t, const render::Options& opt
 void CommandBuffer::useAttachments(const RenderPass& pass) {
     for (const Texture* t : {pass.color0, pass.depth}) {
         if (t == nullptr) continue;
-        use(*t->buffer(), true);
-        keep(t->buffer());
+        useOnce(*t->buffer(), true);
+        keepOnce(t->buffer());
     }
     for (const ColorAttachment& a : pass.more) {
         if (a.texture == nullptr) continue;
-        use(*a.texture->buffer(), true);
-        keep(a.texture->buffer());
+        useOnce(*a.texture->buffer(), true);
+        keepOnce(a.texture->buffer());
     }
 }
 
@@ -4003,6 +4008,8 @@ bool CommandBuffer::append(CommandBuffer& other) {
     other.kept_.clear();
     other.groupsKept_ = nullptr;
     other.keptAny_.clear();
+    other.seen_.clear();      // (what it saw is this one's now, kept and named here; seen again, it is kept once more)
+    other.seenUses_.clear();
     counts_.passes += other.counts_.passes;
     counts_.draws += other.counts_.draws;
     counts_.dispatches += other.counts_.dispatches;

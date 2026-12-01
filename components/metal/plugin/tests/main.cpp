@@ -3,6 +3,7 @@
 #include <deque>
 #include <string>
 
+#include "hakios-metal/command.hpp"
 #include "hakios-metal/fake_gpu.hpp"
 #include "hakios-metal/render.hpp"
 #include "test.hpp"
@@ -25,8 +26,11 @@ int main(int argc, char** argv) {
                             : strcmp(equiv, "plugin-dirty") == 0  ? 2u
                             : strcmp(equiv, "plugin-sysmem") == 0 ? 3u
                                                                   : 0u;
-    if (twice && !regroup && plugin == 0 && strcmp(equiv, "same") != 0) {
-        std::fprintf(stderr, "HM_DRAWSTATE_EQUIV=%s: same, regroup, plugin, plugin-dirty or plugin-sysmem\n", equiv);
+    // "bindings" (A2): both runs with the groups as the plug-in has them (1), the first with the bindings kept, named and
+    // described a draw as before (gBindingsOnce off), the second once a command buffer
+    const bool bindings = twice && strcmp(equiv, "bindings") == 0;
+    if (twice && !regroup && !bindings && plugin == 0 && strcmp(equiv, "same") != 0) {
+        std::fprintf(stderr, "HM_DRAWSTATE_EQUIV=%s: same, regroup, plugin, plugin-dirty, plugin-sysmem or bindings\n", equiv);
         return 2;
     }
     static std::deque<FakeGpu::Harness> harnesses;   // kept to the end: a GPU outliving its test hands its draws over here
@@ -42,12 +46,14 @@ int main(int argc, char** argv) {
             c.run();
         } else {
             FakeGpu::Harness& first = harnesses.emplace_back();
-            hakios::metal::render::setDrawState(0);
+            hakios::metal::render::setDrawState(bindings ? 1u : 0u);
+            hakios::metal::gBindingsOnce.store(!bindings);
             FakeGpu::setHarness(&first);
             c.run();
             FakeGpu::Harness& second = harnesses.emplace_back();
             second.regroup = regroup;
-            hakios::metal::render::setDrawState(plugin);
+            hakios::metal::render::setDrawState(bindings ? 1u : plugin);
+            hakios::metal::gBindingsOnce.store(true);
             FakeGpu::setHarness(&second);
             c.run();
             FakeGpu::setHarness(nullptr);

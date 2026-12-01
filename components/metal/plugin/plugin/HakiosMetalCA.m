@@ -9872,6 +9872,10 @@ hm_trace_draw(const void *which, const char *program, const struct hakios_metal_
 		if (ds != NULL) drawState = atoi(ds + strlen("metal_drawstate="));
 		hakios_metal_set_draw_state(drawState);
 		HM_ONCE("draw-state groups: %s (metal_drawstate=%d)\n", drawState == 0 ? "off" : drawState == 2 ? "on, every group dirty" : drawState == 3 ? "on in sysmem passes alone" : "on", drawState);
+		/* bindings kept and named once a command buffer, descriptors made once (DRAW-STATE-PLAN.md A2); metal_bindings=0 as before */
+		const int bindingsOnce = !(haveArgs && strstr(args, "metal_bindings=0") != NULL);
+		hakios_metal_set_bindings_once(bindingsOnce);
+		HM_ONCE("bindings once a command buffer: %s (metal_bindings=%d)\n", bindingsOnce ? "on" : "off", bindingsOnce);
 	});
 
 	if (began != 0) __asm__ volatile("mrs %0, TPIDR_EL0" : "=r"(tpidr));   /* (the processor number: set_thread_registers, cswitch.s) */

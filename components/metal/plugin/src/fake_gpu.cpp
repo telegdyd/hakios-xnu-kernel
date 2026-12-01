@@ -3470,6 +3470,8 @@ int FakeGpu::call(uint32_t request, void* data, size_t size) {
         for (uint32_t i = 0; i < s->nr_bos; i++) {
             if (buffers_.count(bos[i].handle) == 0) return ENOENT;   // a buffer the GPU would not know: refused
         }
+        stats_.lastSubmitBos.clear();
+        for (uint32_t i = 0; i < s->nr_bos; i++) stats_.lastSubmitBos.emplace_back(bos[i].handle, bos[i].flags);
         Job job{0, {}};
         for (uint32_t i = 0; i < s->nr_cmds; i++) {
             const MsmSubmitCmd* cmd = &cmds[i];

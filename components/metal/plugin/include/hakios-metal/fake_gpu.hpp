@@ -188,6 +188,7 @@ public:
         uint32_t binningPasses = 0, binnedDraws = 0, binData = 0;   // binning passes, the draws in them, tiles told their streams
         uint64_t storedPixels = 0;  // pixels the stores wrote: the whole target once, granule padding included, when the tiles tile it
         uint32_t groupsRun = 0;     // draw-state group blocks run (at a draw, or at once by LOAD_IMMED)
+        std::vector<std::pair<uint32_t, uint32_t>> lastSubmitBos;   // the last submission's buffers: handle and flags, in its order
     };
 
     // ASYNC: submissions run on a thread of their own, after DELAY_US each, as the real GPU runs them after the call

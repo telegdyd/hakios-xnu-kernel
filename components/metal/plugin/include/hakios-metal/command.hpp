@@ -35,6 +35,11 @@ namespace hakios::metal {
 class CommandQueue;
 class Texture;
 
+// A draw's bindings held and named for the GPU once a command buffer, a texture's descriptor made once, and a draw's
+// tables made without allocating (DRAW-STATE-PLAN.md A2); metal_bindings=0 turns it off (hakios_metal_set_bindings_once)
+inline std::atomic<bool> gBindingsOnce{true};
+inline bool bindingsOnce() { return gBindingsOnce.load(std::memory_order_relaxed); }
+
 // a buffer a program sees: a GEM object with its length (MTLBuffer's -length may be less than the object's size)
 class Buffer {
 public:
@@ -121,6 +126,19 @@ public:
     void keep(std::shared_ptr<const Buffer> b) { kept_.push_back(std::move(b)); }
     // anything else it uses (a compiled kernel's words), the same way
     void keepAlive(std::shared_ptr<const void> p) { keptAny_.push_back(std::move(p)); }
+    // ...once a command buffer (DRAW-STATE-PLAN.md A2): a draw names the target, program, textures and buffers the draws
+    // before it named, and keeping each again was an atomic count and a list entry each (some ten a draw, some 2,000
+    // entries a command buffer). Found by the object's address, which no other object has while this one is kept.
+    template <class T>
+    void keepOnce(const std::shared_ptr<T>& b) {
+        if (b == nullptr) return;
+        if (!bindingsOnce() || seen_.add(b.get(), 0)) kept_.push_back(b);
+    }
+    template <class T>
+    void keepAliveOnce(const std::shared_ptr<T>& p) {
+        if (p == nullptr) return;
+        if (!bindingsOnce() || seen_.add(p.get(), 0)) keptAny_.push_back(p);
+    }
     // OTHER's recorded work after this one's, as if it had been recorded here: its packets, what it names and what it
     // keeps alive -- a parallel render encoder's sub-encoders each record into a command buffer of their own, from any
     // thread in any order, and are appended in the order they were made. OTHER is left empty and is not committed; an
@@ -262,6 +280,63 @@ private:
     // the end of it, however it ends: the status, the handlers (which see that status), and only then the waiters
     void finish(Status s, bool recycle = true);
     void use(const Buffer& b, bool write) { uses_.push_back(BoUse{&b.bo(), write}); }
+    // ...once a command buffer, a later write marking the one entry written (A2: the list the kernel's submit walks held
+    // each buffer once a draw). Only for a buffer this command buffer keeps or the queue owns: its address is the key.
+    void useOnce(const Buffer& b, bool write) {
+        if (!bindingsOnce()) return use(b, write);
+        uint32_t* at = nullptr;
+        if (seenUses_.add(&b.bo(), uint32_t(uses_.size()), &at)) {
+            uses_.push_back(BoUse{&b.bo(), write});
+        } else if (write) {
+            uses_[*at].write = true;
+        }
+    }
+public:
+    // An object's address to a word, for the command buffer's once-only lists (keepOnce, useOnce): open addressing,
+    // emptied with the lists it stands for
+    class Seen {
+    public:
+        // true when KEY was not there (it is now, with VALUE); *AT the word it holds either way
+        bool add(const void* key, uint32_t value, uint32_t** at = nullptr) {
+            if (keys_.empty() || 2 * (used_ + 1) > keys_.size()) grow();
+            const size_t mask = keys_.size() - 1;
+            const uintptr_t k = reinterpret_cast<uintptr_t>(key);
+            for (size_t i = size_t((uint64_t(k >> 4) * 0x9e3779b97f4a7c15ull) >> 40) & mask;; i = (i + 1) & mask) {
+                if (keys_[i] == k) {
+                    if (at != nullptr) *at = &values_[i];
+                    return false;
+                }
+                if (keys_[i] == 0) {
+                    keys_[i] = k;
+                    values_[i] = value;
+                    used_++;
+                    if (at != nullptr) *at = &values_[i];
+                    return true;
+                }
+            }
+        }
+        void clear() {
+            if (used_ == 0) return;
+            std::fill(keys_.begin(), keys_.end(), uintptr_t(0));
+            used_ = 0;
+        }
+    private:
+        void grow() {
+            std::vector<uintptr_t> keys = std::move(keys_);
+            std::vector<uint32_t> values = std::move(values_);
+            keys_.assign(std::max<size_t>(256, keys.size() * 2), 0);
+            values_.assign(keys_.size(), 0);
+            used_ = 0;
+            for (size_t i = 0; i < keys.size(); i++) {
+                if (keys[i] != 0) add(reinterpret_cast<const void*>(keys[i]), values[i]);
+            }
+        }
+        std::vector<uintptr_t> keys_;
+        std::vector<uint32_t> values_;
+        size_t used_ = 0;
+    };
+private:
+    Seen seen_, seenUses_;   // keepOnce's and keepAliveOnce's; useOnce's, to its entry in uses_
 public:
     // What each register written in a pass holds, for appendDeduped: a draw writes some 500 of them and almost all
     // hold their value already, so each is looked up once, in an open-addressed table of its own (std::unordered_map's

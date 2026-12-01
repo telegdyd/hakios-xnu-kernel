@@ -1480,12 +1480,13 @@ static RenderPass passOf(const struct hakios_metal_render_pass* pass) {
 
 // the pass's texture objects, alive until the GPU is done with them, whatever the caller frees meanwhile
 static void keepPassAlive(hakios_metal_cb* cb, const struct hakios_metal_render_pass* pass) {
-    if (pass->color0 != nullptr) cb->cb->keepAlive(pass->color0->texture);
+    // (once a command buffer: every draw of a pass names the same ones, DRAW-STATE-PLAN.md A2)
+    if (pass->color0 != nullptr) cb->cb->keepAliveOnce(pass->color0->texture);
     for (const auto& m : pass->more) {
-        if (m.texture != nullptr) cb->cb->keepAlive(m.texture->texture);
+        if (m.texture != nullptr) cb->cb->keepAliveOnce(m.texture->texture);
     }
-    if (pass->depth != nullptr) cb->cb->keepAlive(pass->depth->texture);
-    if (pass->visibility != nullptr) cb->cb->keep(pass->visibility->buffer);   // the result words the draws write
+    if (pass->depth != nullptr) cb->cb->keepAliveOnce(pass->depth->texture);
+    if (pass->visibility != nullptr) cb->cb->keepOnce(pass->visibility->buffer);   // the result words the draws write
 }
 
 int hakios_metal_cb_draw(hakios_metal_cb* cb, hakios_metal_program* p, const struct hakios_metal_render_pass* pass,
@@ -1511,15 +1512,24 @@ int drawCommon(hakios_metal_cb* cb, hakios_metal_program* p, const struct hakios
     cb->indirect = nullptr;
     // the two [[buffer(n)]] tables by Metal's index (setVertexBuffer / setFragmentBuffer); render::encode reads what each
     // stage's pushed ranges name and refuses a range with nothing bound by name
-    auto table = [](hakios_metal_buffer* const* buffers, const uint64_t* offsets, unsigned count) {
-        Bindings b;
-        b.buffers.resize(count);
+    // (the tables are this thread's, emptied and filled again a draw: made anew, their six lists were six allocations
+    // and six frees a draw, DRAW-STATE-PLAN.md A2. A draw does not come back in here before it returns.)
+    static thread_local Bindings tVsb, tFsb;
+    static thread_local std::vector<std::shared_ptr<const void>> tMembers;
+    Bindings fresh, freshFs;
+    Bindings& vsb = bindingsOnce() ? tVsb : fresh;
+    Bindings& fsb = bindingsOnce() ? tFsb : freshFs;
+    auto table = [](Bindings& b, hakios_metal_buffer* const* buffers, const uint64_t* offsets, unsigned count) {
+        b.buffers.assign(count, Binding{});
+        b.textures.clear();
+        b.samplers.clear();
+        b.privateMemory = PrivateMemory{};
+        b.sharedBytes = b.levelImage = b.nullMask = 0;
         for (unsigned i = 0; i < count; i++) {
             if (buffers != nullptr && buffers[i] != nullptr) b.buffers[i] = Binding{buffers[i]->buffer.get(), offsets != nullptr ? offsets[i] : 0};
         }
-        return b;
     };
-    Bindings vsb = table(vsBuffers, vsOffsets, vsCount);
+    table(vsb, vsBuffers, vsOffsets, vsCount);
     // the vertex stage's textures and samplers, as hakios_metal_cb_set_vertex_textures left them, and its own constexpr
     // samplers past them, as the fragment stage's below
     for (const auto& t : cb->vsTextures) vsb.textures.push_back(t.get());
@@ -1528,7 +1538,7 @@ int drawCommon(hakios_metal_cb* cb, hakios_metal_program* p, const struct hakios
         if (vsb.samplers.size() <= index) vsb.samplers.resize(index + 1, nullptr);
         vsb.samplers[index] = &sampler;
     }
-    Bindings fsb = table(fsBuffers, fsOffsets, fsCount);
+    table(fsb, fsBuffers, fsOffsets, fsCount);
     // the fragment stage's [[texture(n)]] and [[sampler(n)]] by Metal's index (setFragmentTexture / setFragmentSamplerState)
     fsb.textures.resize(fsTextureCount, nullptr);
     for (unsigned i = 0; i < fsTextureCount; i++) {
@@ -1544,15 +1554,18 @@ int drawCommon(hakios_metal_cb* cb, hakios_metal_program* p, const struct hakios
         fsb.samplers[index] = &sampler;
     }
     // both stages' argument-buffer members, from what the sets hold, at the indices the front end gave them
-    std::vector<std::shared_ptr<const void>> members;
+    std::vector<std::shared_ptr<const void>>& members = tMembers;
+    members.clear();
     std::string whyMembers;
     if (!bindArgumentBuffers(p->program->vs->resources, &vsb, &members, &whyMembers) ||
         !bindArgumentBuffers(p->program->fs->resources, &fsb, &members, &whyMembers)) {
+        members.clear();
         failed(whyMembers);
         cb->cb->refuse(whyMembers);
         return -1;
     }
-    for (auto& m : members) cb->cb->keepAlive(std::move(m));
+    for (auto& m : members) cb->cb->keepAliveOnce(m);
+    members.clear();
     const RenderPass rp = passOf(pass);
     // what MTLRenderCommandEncoder's default viewport covers: the first attachment the pass has, colour before depth
     // (a depth-only pass's is the depth texture)
@@ -1617,20 +1630,22 @@ int drawCommon(hakios_metal_cb* cb, hakios_metal_program* p, const struct hakios
         return -1;
     }
     if (clock.last != 0) clock.last = drawprof::now();
-    // the bound buffers live until the GPU has read them, whatever the caller frees meanwhile
-    for (unsigned i = 0; i < vsCount; i++) if (vsBuffers != nullptr && vsBuffers[i] != nullptr) cb->cb->keep(vsBuffers[i]->buffer);
-    for (unsigned i = 0; i < fsCount; i++) if (fsBuffers != nullptr && fsBuffers[i] != nullptr) cb->cb->keep(fsBuffers[i]->buffer);
+    // the bound buffers live until the GPU has read them, whatever the caller frees meanwhile; each once a command
+    // buffer (DRAW-STATE-PLAN.md A2), and so the index buffer as well, which the draw names for the GPU by its address
+    for (unsigned i = 0; i < vsCount; i++) if (vsBuffers != nullptr && vsBuffers[i] != nullptr) cb->cb->keepOnce(vsBuffers[i]->buffer);
+    for (unsigned i = 0; i < fsCount; i++) if (fsBuffers != nullptr && fsBuffers[i] != nullptr) cb->cb->keepOnce(fsBuffers[i]->buffer);
+    if (indexBuffer != nullptr) cb->cb->keepOnce(indexBuffer->buffer);
     // the target's memory and object, and the program's words, live until the GPU is done, whatever the caller frees meanwhile
-    if (target != nullptr) cb->cb->keep(target->buffer());
+    if (target != nullptr) cb->cb->keepOnce(target->buffer());
     keepPassAlive(cb, pass);
-    cb->cb->keepAlive(p->program);
+    cb->cb->keepAliveOnce(p->program);
     for (unsigned i = 0; i < fsTextureCount; i++) {
-        if (fsTextures != nullptr && fsTextures[i] != nullptr) cb->cb->keepAlive(fsTextures[i]->texture);   // the draw keeps the memory already
+        if (fsTextures != nullptr && fsTextures[i] != nullptr) cb->cb->keepAliveOnce(fsTextures[i]->texture);   // the draw keeps the memory already
     }
     for (const auto& t : cb->vsTextures) {
-        if (t != nullptr) cb->cb->keepAlive(t);
+        if (t != nullptr) cb->cb->keepAliveOnce(t);
     }
-    if (indirect != nullptr) cb->cb->keep(indirect);   // the CP reads the draw's words out of it as it runs
+    if (indirect != nullptr) cb->cb->keepOnce(indirect);   // the CP reads the draw's words out of it as it runs
     clock.mark(drawprof::kApiAfter);
     return 0;
 }
@@ -1638,6 +1653,7 @@ int drawCommon(hakios_metal_cb* cb, hakios_metal_program* p, const struct hakios
 
 void hakios_metal_set_state_memo(int on) { render::setStateMemo(on != 0); }
 void hakios_metal_set_draw_state(int mode) { render::setDrawState(mode < 0 ? 0u : uint32_t(mode)); }
+void hakios_metal_set_bindings_once(int on) { gBindingsOnce.store(on != 0, std::memory_order_relaxed); }
 void hakios_metal_draw_ways(unsigned long long out[9]) {
     for (uint32_t i = 0; i < drawprof::kWays; i++) {
         out[i] = drawprof::ways[i];

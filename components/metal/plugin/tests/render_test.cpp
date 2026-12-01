@@ -4095,6 +4095,66 @@ std::shared_ptr<Buffer> bufferWith(Rig& r, const void* bytes, uint64_t length) {
     if (b != nullptr) memcpy(b->contents(), bytes, length);
     return b;
 }
+
+// DRAW-STATE-PLAN.md A2: a draw's bindings named for the GPU and kept once a command buffer, not once a draw. The
+// kernel is given the same buffers with the same flags either way (the target written, the textures and the index
+// buffer read), the draws find the same state, and a second command buffer, its lists emptied, names them all again.
+TEST(a_command_buffer_names_its_draws_bindings_once_and_the_gpu_is_given_the_same_buffers) {
+    using namespace a6xx;
+    Rig r;
+    auto t = target(r);
+    auto tex1 = target(r, 4, 4, kTextureUsageRead);
+    auto tex2 = target(r, 4, 4, kTextureUsageRead);
+    Sampler smp = nearestClamp();
+    RenderPass pass;
+    pass.color0 = t.get();
+    const uint16_t idx16[6] = {0, 1, 2, 2, 1, 3};
+    auto ib = bufferWith(r, idx16, sizeof idx16);
+    Draw d = wholeDraw(6);
+    d.indexBuffer = ib.get();
+    d.indexType = 0;
+    const Program p = texProgram();
+    const bool was = bindingsOnce();
+    auto run = [&](bool once, std::vector<std::pair<uint32_t, uint32_t>>* bos) {
+        gBindingsOnce.store(once);
+        auto cb = r.queue->commandBuffer();
+        bool ok = true;
+        for (const Texture* x : {tex1.get(), tex1.get(), tex2.get(), tex1.get()}) {
+            Bindings fsb;
+            fsb.textures = {x};
+            fsb.samplers = {&smp};
+            ok = cb->draw(p, pass, d, Bindings{}, fsb) && ok;
+        }
+        cb->commit();
+        cb->waitUntilCompleted();
+        *bos = r.fake->stats().lastSubmitBos;
+        std::sort(bos->begin(), bos->end());
+        return ok && cb->status() == CommandBuffer::kCompleted;
+    };
+    std::vector<std::pair<uint32_t, uint32_t>> off, on, again;
+    CHECK(run(false, &off));
+    CHECK(run(true, &on));
+    CHECK(run(true, &again));
+    gBindingsOnce.store(was);
+    CHECK(off == on);
+    CHECK(on == again);
+    CHECK(on.size() >= 5u);   // (the commands, the target, two textures, the index buffer; the queue's own besides)
+    for (size_t i = 1; i < on.size(); i++) CHECK(on[i].first != on[i - 1].first);
+    const uint32_t handles[4] = {t->buffer()->bo().handle(), tex1->buffer()->bo().handle(), tex2->buffer()->bo().handle(), ib->bo().handle()};
+    for (uint32_t h : handles) {
+        auto it = std::find_if(on.begin(), on.end(), [h](const std::pair<uint32_t, uint32_t>& b) { return b.first == h; });
+        CHECK(it != on.end());
+        if (it != on.end()) CHECK_EQ((it->second & kSubmitBoWrite) != 0, h == handles[0]);
+    }
+    // a texture's descriptor, made once, is the one made each time
+    gBindingsOnce.store(false);
+    const TexConst fresh = tex2->sampledDescriptor();
+    gBindingsOnce.store(true);
+    const TexConst kept = tex2->sampledDescriptor();
+    gBindingsOnce.store(was);
+    CHECK(memcmp(fresh.dword, kept.dword, sizeof fresh.dword) == 0);
+    CHECK_EQ(r.fake->stats().faults, 0u);
+}
 }  // namespace
 
 TEST(an_indexed_draw_is_the_seven_word_form_with_primitive_restart) {

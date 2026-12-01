@@ -640,6 +640,8 @@ void CommandBuffer::finish(Status s, bool recycle) {
         slab_.reset();
         queue_.giveSlabs(&slabs_);
         keptAny_.clear();
+        seen_.clear();
+        seenUses_.clear();
     }
     // (when !recycle -- a wait that timed out with no reset -- kept_, slab_, slabs_ and keptAny_ stay referenced so none
     // of their memory is freed or pooled while the GPU may still be reading it; the queue quarantines the whole buffer)
