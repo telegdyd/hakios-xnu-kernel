@@ -4,7 +4,16 @@
  * the kernel PC when the thread was in the kernel. Every hakios_prof_secs (default 10) the log gets the 60 commonest PCs
  * ("dprof: PC count", user ones first marked u, kernel ones k) and the process's images outside the shared cache with
  * their load addresses and the cache's slide, so the PCs can be named on the host (ipsw dyld a2s for the cache, nm
- * for our own libraries). After Data A Live's pandora_prof.c (ShueiTsuki/data-a-live), without its call stacks.
+ * for our own libraries). After Data A Live's pandora_prof.c (ShueiTsuki/data-a-live).
+ *
+ * hakios_prof_thread=NAME keeps the samples to the process's thread of that name (backboardd's render thread is
+ * com.apple.coreanimation.display.primary). A sample in the kernel also counts, each in its own list:
+ *   c  every return address up the kernel stack (inclusive: how much of the time is under that function),
+ *   e  how the thread came in from user mode, from the exception it last took there (upcb's ESR): a system call
+ *      ("ec<<32 | x16": a BSD number, negative for a Mach trap), or an EL0 data/instruction abort with its fault
+ *      status code,
+ *   s  the user code that came in: the caller of the system call stub (LR), or the instruction that faulted (PC).
+ * Interrupt handlers are not seen (the sample is itself an interrupt); time with interrupts masked lands just after.
  */
 #include <kern/processor.h>
 #include <kern/thread.h>
@@ -16,6 +25,7 @@
 #include <arm/cpu_data_internal.h>
 #include <arm/machine_routines.h>
 #include <mach/arm/thread_status.h>
+#include <mach/thread_info.h>
 #include <arm64/proc_reg.h>
 #include <kdp/kdp_dyld.h>
 #include <vm/vm_map.h>
@@ -31,35 +41,82 @@ extern kern_return_t cpu_xcall(int cpu_number, broadcastFunc func, void *param);
 #define PROF_CPUS       8
 #define PROF_SLOTS      8192u           /* distinct PCs a period */
 
-static struct {
+/* kinds of counted value, and the letter the report shows for each */
+enum { K_USER, K_USER_LR, K_KERNEL, K_CALLER, K_ENTRY, K_SOURCE, K_KINDS };
+static const char prof_kind_letter[K_KINDS] = { 'u', 'l', 'k', 'c', 'e', 's' };
+static const unsigned prof_kind_shown[K_KINDS] = { 40, 20, 40, 60, 40, 40 };
+#define PROF_SHOWN_MAX  60
+
+struct prof_slot {
 	uint64_t pc;
 	uint32_t count;
-} *prof_pcs;
+	uint32_t kind;  /* K_* + 1 (0: a free slot) */
+};
+static struct prof_slot *prof_pcs;
 static uint64_t prof_samples, prof_user, prof_lost;
 static task_t prof_task;
+static thread_t prof_target;   /* hakios_prof_thread's thread, or none: all of prof_task's */
 static char prof_name[17];
+static char prof_thread_name[MAXTHREADNAMESIZE];
 static int prof_param = 1;
 static LCK_GRP_DECLARE(prof_grp, "hakios_prof");
 static LCK_SPIN_DECLARE(prof_lock, &prof_grp);
 
+/* (with prof_lock held) */
 static void
-prof_count(uint64_t pc)
+prof_count(unsigned kind, uint64_t pc)
 {
-	uint32_t h = (uint32_t)((pc >> 2) * 2654435761u);
+	uint32_t h = (uint32_t)(((pc >> 2) ^ ((uint64_t)kind << 29)) * 2654435761u);
 
-	lck_spin_lock(&prof_lock);
 	for (uint32_t i = 0; i < 16; i++) {
-		uint32_t k = (h + i) % PROF_SLOTS;
+		struct prof_slot *slot = &prof_pcs[(h + i) % PROF_SLOTS];
 
-		if (prof_pcs[k].pc == pc || prof_pcs[k].pc == 0) {
-			prof_pcs[k].pc = pc;
-			prof_pcs[k].count++;
-			lck_spin_unlock(&prof_lock);
+		if (slot->kind == 0 || (slot->pc == pc && slot->kind == kind + 1)) {
+			slot->pc = pc;
+			slot->kind = kind + 1;
+			slot->count++;
 			return;
 		}
 	}
 	prof_lost++;
-	lck_spin_unlock(&prof_lock);
+}
+
+/* A kernel sample: up the kernel stack by its frame records, and how the thread came in from user mode. */
+static void
+prof_kernel(thread_t th, const arm_saved_state_t *st)
+{
+	vm_offset_t lo = th->kernel_stack, hi = lo + kernel_stack_size;
+	uint64_t fp = get_saved_state_fp(st);
+	const arm_saved_state_t *up = th->machine.upcb;
+
+	prof_count(K_KERNEL, get_saved_state_pc(st));
+	if (lo != 0) {
+		for (unsigned depth = 0; depth < 24 && fp >= lo && fp + 16 <= hi && (fp & 7) == 0; depth++) {
+			uint64_t next = ((const uint64_t *)fp)[0], ret = ((const uint64_t *)fp)[1];
+
+			if (ret == 0) {
+				break;
+			}
+			prof_count(K_CALLER, ret);
+			if (next <= fp) {
+				break;
+			}
+			fp = next;
+		}
+	}
+	if (up != NULL && is_saved_state64(up)) {
+		uint64_t esr = get_saved_state_esr(up);
+		uint64_t ec = ESR_EC(esr);
+
+		if (ec == ESR_EC_SVC_64) {
+			prof_count(K_ENTRY, (ec << 32) | (uint32_t)get_saved_state_reg(up, 16));
+			prof_count(K_SOURCE, get_saved_state_lr(up) & 0x0000fffffffffffcull);
+		} else {
+			prof_count(K_ENTRY, (ec << 32) |
+			    (ec == ESR_EC_DABORT_EL0 || ec == ESR_EC_IABORT_EL0 ? (esr & 0x3f) : 0));
+			prof_count(K_SOURCE, get_saved_state_pc(up) & 0x0000ffffffffffffull);
+		}
+	}
 }
 
 static void
@@ -69,18 +126,21 @@ prof_sample_cpu(void *arg __unused)
 	cpu_data_t *cd = getCpuDatap();
 	const arm_saved_state_t *st;
 
-	if (th == THREAD_NULL || get_threadtask(th) != prof_task || (st = (const arm_saved_state_t *)cd->cpu_int_state) == NULL) {
+	if (th == THREAD_NULL || get_threadtask(th) != prof_task || (prof_target != THREAD_NULL && th != prof_target) ||
+	    (st = (const arm_saved_state_t *)cd->cpu_int_state) == NULL) {
 		return;
 	}
+	lck_spin_lock(&prof_lock);
 	if (PSR64_IS_USER(get_saved_state_cpsr(st))) {
-		prof_count(get_saved_state_pc(st) & 0x0000ffffffffffffull);   /* (the PAC bits off) */
-		/* ... and who called the leaf it is in (its return address, LR): marked 2 */
-		prof_count((get_saved_state_lr(st) & 0x0000fffffffffffcull) | 2);
+		prof_count(K_USER, get_saved_state_pc(st) & 0x0000ffffffffffffull);    /* (the PAC bits off) */
+		/* ... and who called the leaf it is in (its return address, LR) */
+		prof_count(K_USER_LR, get_saved_state_lr(st) & 0x0000fffffffffffcull);
 		prof_user++;
 	} else {
-		prof_count(get_saved_state_pc(st) | 1);                         /* (odd: a kernel PC) */
+		prof_kernel(th, st);
 	}
 	prof_samples++;
+	lck_spin_unlock(&prof_lock);
 }
 
 static void
@@ -121,8 +181,8 @@ prof_report(void)
 	static struct {
 		uint64_t pc;
 		uint32_t count;
-	} top[100];
-	uint64_t samples, user;
+	} top[K_KINDS][PROF_SHOWN_MAX];
+	uint64_t samples, user, lost;
 	boolean_t istate;
 
 	bzero(top, sizeof(top));
@@ -135,15 +195,17 @@ prof_report(void)
 	lck_spin_lock(&prof_lock);
 	for (uint32_t k = 0; k < PROF_SLOTS; k++) {
 		uint32_t c = prof_pcs[k].count;
+		unsigned kind = prof_pcs[k].kind - 1, shown;
 
-		if (c == 0) {
+		if (prof_pcs[k].kind == 0 || kind >= K_KINDS) {
 			continue;
 		}
-		for (unsigned t = 0; t < 100; t++) {
-			if (c > top[t].count) {
-				memmove(&top[t + 1], &top[t], (99 - t) * sizeof(top[0]));
-				top[t].pc = prof_pcs[k].pc;
-				top[t].count = c;
+		shown = prof_kind_shown[kind];
+		for (unsigned t = 0; t < shown; t++) {
+			if (c > top[kind][t].count) {
+				memmove(&top[kind][t + 1], &top[kind][t], (shown - 1 - t) * sizeof(top[0][0]));
+				top[kind][t].pc = prof_pcs[k].pc;
+				top[kind][t].count = c;
 				break;
 			}
 		}
@@ -151,13 +213,16 @@ prof_report(void)
 	bzero(prof_pcs, PROF_SLOTS * sizeof(prof_pcs[0]));
 	samples = prof_samples;
 	user = prof_user;
-	prof_samples = prof_user = 0;
+	lost = prof_lost;
+	prof_samples = prof_user = prof_lost = 0;
 	lck_spin_unlock(&prof_lock);
 	ml_set_interrupts_enabled(istate);
-	hakios_tl("dprof: %s: %llu samples (%llu in user code), %llu lost\n", prof_name, samples, user, prof_lost);
-	for (unsigned t = 0; t < 100 && top[t].count; t++) {
-		hakios_tl("dprof: %c %#llx %u\n", (top[t].pc & 1) ? 'k' : (top[t].pc & 2) ? 'l' : 'u', top[t].pc & ~3ull,
-		    top[t].count);
+	hakios_tl("dprof: %s%s%s: %llu samples (%llu in user code), %llu lost\n", prof_name,
+	    prof_thread_name[0] ? " " : "", prof_thread_name, samples, user, lost);
+	for (unsigned kind = 0; kind < K_KINDS; kind++) {
+		for (unsigned t = 0; t < prof_kind_shown[kind] && top[kind][t].count; t++) {
+			hakios_tl("dprof: %c %#llx %u\n", prof_kind_letter[kind], top[kind][t].pc, top[kind][t].count);
+		}
 	}
 }
 
@@ -180,6 +245,38 @@ prof_find(void)
 	return found;
 }
 
+/* hakios_prof_thread's thread in prof_task, referenced, or none */
+static thread_t
+prof_find_thread(void)
+{
+	thread_t found = THREAD_NULL, th;
+
+	task_lock(prof_task);
+	queue_iterate(&prof_task->threads, th, thread_t, task_threads) {
+		char name[MAXTHREADNAMESIZE];
+
+		thread_get_thread_name(th, name);
+		if (strncmp(name, prof_thread_name, sizeof(name)) == 0) {
+			thread_reference(th);
+			found = th;
+			break;
+		}
+	}
+	task_unlock(prof_task);
+	return found;
+}
+
+static void
+prof_forget_thread(void)
+{
+	thread_t was = prof_target;
+
+	if (was != THREAD_NULL) {
+		prof_target = THREAD_NULL;
+		thread_deallocate(was);
+	}
+}
+
 static void
 prof_thread(__unused void *arg, __unused wait_result_t wr)
 {
@@ -191,6 +288,7 @@ prof_thread(__unused void *arg, __unused wait_result_t wr)
 		delay(1000);
 		if (prof_task == TASK_NULL || !prof_task->active) {
 			if (tick % 1000 == 0) {
+				prof_forget_thread();
 				if (prof_task != TASK_NULL) {
 					task_deallocate(prof_task);
 				}
@@ -198,11 +296,25 @@ prof_thread(__unused void *arg, __unused wait_result_t wr)
 			}
 			continue;
 		}
+		if (prof_thread_name[0] != 0) {
+			/* (once a second: a thread that ended let go, and the name looked for while there is none) */
+			if (tick % 1000 == 0 && prof_target != THREAD_NULL && !prof_target->active) {
+				prof_forget_thread();
+			}
+			if (prof_target == THREAD_NULL) {
+				if (tick % 1000 == 0 && (prof_target = prof_find_thread()) != THREAD_NULL) {
+					hakios_tl("dprof: %s's thread %s found (id %llu)\n", prof_name, prof_thread_name,
+					    thread_tid(prof_target));
+				}
+				continue;
+			}
+		}
 		for (int cpu = 0; cpu < PROF_CPUS && cpu <= ml_get_max_cpu_number(); cpu++) {
 			cpu_data_t *cd = cpu_datap(cpu);
 			thread_t t = cd != NULL ? cd->cpu_active_thread : THREAD_NULL;
 
-			if (cpu == cpu_number() || t == THREAD_NULL || get_threadtask(t) != prof_task) {
+			if (cpu == cpu_number() || t == THREAD_NULL || get_threadtask(t) != prof_task ||
+			    (prof_target != THREAD_NULL && t != prof_target)) {
 				continue;
 			}
 			(void)cpu_xcall(cpu, prof_sample_cpu, &prof_param);
@@ -309,6 +421,7 @@ hakios_prof_start(void)
 		}
 		return;
 	}
+	(void)PE_parse_boot_arg_str("hakios_prof_thread", prof_thread_name, sizeof(prof_thread_name));
 	prof_pcs = kalloc_data(PROF_SLOTS * sizeof(prof_pcs[0]), Z_WAITOK | Z_ZERO);
 	if (prof_pcs != NULL && kernel_thread_start_priority(prof_thread, NULL, BASEPRI_KERNEL, &thread) == KERN_SUCCESS) {
 		thread_deallocate(thread);
