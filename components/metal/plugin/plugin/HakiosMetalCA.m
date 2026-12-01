@@ -89,6 +89,8 @@
 #include <sys/sysctl.h>
 #include <sys/stat.h>
 #include <fcntl.h>
+#include <limits.h>
+#include <pwd.h>
 #import <Metal/Metal.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
@@ -2757,16 +2759,28 @@ hm_own_cache_dir(const char *dir)
 	 * out by design, so a cache in /var/tmp started empty at every boot and the first minute of every boot paid the
 	 * 66 to 103 compiles again. A cache in the image (HM_CACHE_SEED, read-only, put there by
 	 * tools/metal-cache-seed.sh from an earlier boot's) is looked in after it and never written. */
-	/* (a process that may not use HM_CACHE_DIR -- the window server's sandbox, or one of hm_shown()'s that is not root --
-	 * falls back on /var/tmp as before, and past a directory there that another user holds on one of its own: a cache
-	 * for this boot only is better than none, and one shared with another user is worse than none) */
+	/* (a process that is not root -- the window server itself, backboardd, runs as mobile -- may not make HM_CACHE_DIR in
+	 * /var/db, and finds it root's 0700 when a root process made it first. It keeps its stages in its own home's
+	 * Library/Caches instead, kept across boots like the rest of /private/var: with /var/tmp, every boot of the installed
+	 * system compiled CoreAnimation's uber shader specialisations again, 126 of them at 0.25 to 0.6 s each in the first
+	 * gestures (DRAW-STATE-PLAN.md section 12, item 1). A process with no such home falls back on /var/tmp as before,
+	 * and past a directory there that another user holds on one of its own: a cache for this boot only is better than
+	 * none, and one shared with another user is worse than none) */
 	{
-		char mine[64];
+		char mine[64], home[PATH_MAX];
 		const char *dir = NULL;
+		const struct passwd *pw = getpwuid(geteuid());
 
 		snprintf(mine, sizeof(mine), "/var/tmp/hakios-metal-cache-%u", (unsigned)geteuid());
+		home[0] = 0;
+		if (geteuid() != 0 && pw != NULL && pw->pw_dir != NULL && pw->pw_dir[0] == '/' &&
+		    (size_t)snprintf(home, sizeof(home), "%s/Library/Caches/hakios-metal", pw->pw_dir) >= sizeof(home)) {
+			home[0] = 0;
+		}
 		if (hm_own_cache_dir(HM_CACHE_DIR)) {
 			dir = HM_CACHE_DIR;
+		} else if (home[0] != 0 && hm_own_cache_dir(home)) {
+			dir = home;
 		} else if (hm_own_cache_dir("/var/tmp/hakios-metal-cache")) {
 			dir = "/var/tmp/hakios-metal-cache";
 		} else if (hm_own_cache_dir(mine)) {
@@ -2775,6 +2789,7 @@ hm_own_cache_dir(const char *dir)
 		if (dir != NULL) {
 			setenv("HAKIOS_METAL_CACHE", dir, 0);
 		}
+		HM_ONCE("compiled stages kept in %s\n", dir != NULL ? dir : "no directory: none kept");
 	}
 	{
 		struct stat st;
