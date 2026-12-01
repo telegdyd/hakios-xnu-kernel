@@ -157,6 +157,8 @@ static void gpu_gx_ref(bool acquire);
 static bool gpu_gx_get(void);
 static void gpu_gx_put(void);
 static void gpu_ifpc_stop(void);
+static void doorbell_start(void);
+static void doorbell_take_over(void);
 
 /*
  * The kernel's log reaches the loader when a run is over, and a run that ends in a reset
@@ -2400,6 +2402,7 @@ gpu_ifpc_boot(void)
 		}
 		ifpc_config = 1;
 		ifpc_on = 1;
+		doorbell_start();
 	} else if (!ifpc_config) {
 		return true;
 	}
@@ -2713,6 +2716,7 @@ gpu_gx_get(void)
 	if (!ifpc_config) {
 		return true;
 	}
+	doorbell_take_over();
 	gpu_gx_ref(true);
 	for (unsigned i = 0; i < 10000; i++) {
 		if (rd(gmu.base + GMU_AO_AHB_FENCE_CTRL) == 0 && !(rd(gmu.base + GMU_GX_STATUS) & 3)) {
@@ -2823,24 +2827,24 @@ ring_register(uint32_t number, uint32_t value)
 }
 
 /*
- * What has been written to the ring since the last time: out to memory, and the core told how far to read. With
- * gpu-ifpc the write goes through the GMU's fence and wakes a collapsed core; one the fence dropped is written again
- * (KGSL gen7_fenced_write), for 10 ms at most: false, and the core is given up.
+ * gpu-ifpc's doorbell: a write position the GMU's fence dropped (the core was collapsed) is written again by a thread of
+ * its own until the core takes it, as KGSL's dispatcher thread does (gen7_fenced_write) -- not by the program that
+ * submitted. The core collapses after 300 us idle, so at 120 Hz every frame's first submission found it down, and the
+ * window server's render thread spun in ring_send() while it woke: a quarter of that thread's time in the kernel
+ * (DRAW-STATE-PLAN.md 12.2). The position, its writes and the fence's answer are taken under doorbell_lock (interrupts
+ * off), so the core is never told an older position after a newer one. gpu_gx_get() takes a pending doorbell over
+ * (its own writes wake the core), and every way to power the GPU down passes through it first, so the thread does not
+ * touch a register after that. gpu_doorbell=0: the submitting thread waits, as before.
  */
+static LCK_SPIN_DECLARE(doorbell_lock, &gpu_gx_group);
+static bool doorbell_pending;           /* a dropped write position the doorbell thread is to write again */
+static bool doorbell_started;
+static uint64_t doorbell_since, doorbell_deferred, doorbell_wait;  /* (doorbell_wait: absolute time, all the waits) */
+extern uint32_t hakios_gpu_fence_event;
+
 static bool
-ring_send(void)
+ring_send_waiting(void)
 {
-	if (ring_at >= ring_sent) {
-		to_memory(core_ring.memory + 4 * ring_sent, 4 * (ring_at - ring_sent));
-	} else {
-		to_memory(core_ring.memory + 4 * ring_sent, 4 * (RING_WORDS - ring_sent));
-		to_memory(core_ring.memory, 4 * ring_at);
-	}
-	ring_sent = ring_at;
-	wr(gpu.base + CP_RB_WPTR, ring_at);
-	if (!ifpc_config) {
-		return true;
-	}
 	for (unsigned i = 0; i < 10000; i++) {
 		hakios_barrier();
 		if (!(rd(gmu.base + GMU_AHB_FENCE_STATUS) & 1)) {
@@ -2854,6 +2858,159 @@ ring_send(void)
 	printf("adreno: gpu-ifpc: the GMU's fence drops the ring's write position (status %#x, gx status %#x): the 3D core "
 	    "is given up\n", rd(gmu.base + GMU_AHB_FENCE_STATUS), rd(gmu.base + GMU_GX_STATUS));
 	return false;
+}
+
+static uint64_t
+doorbell_wait_us(void)
+{
+	uint64_t ns;
+
+	absolutetime_to_nanoseconds(doorbell_wait, &ns);
+	return ns / 1000;
+}
+
+/* The doorbell thread's one job: the pending write position written again until the fence lets it through. */
+static void
+doorbell_ring(void)
+{
+	boolean_t interrupts;
+	uint32_t status = 0, gx = 0;
+	bool failed = false;
+
+	for (unsigned i = 0; i < 10000; i++) {
+		spin_us(1);
+		interrupts = ml_set_interrupts_enabled(FALSE);
+		lck_spin_lock(&doorbell_lock);
+		if (!doorbell_pending) {        /* (gpu_gx_get() has it) */
+			lck_spin_unlock(&doorbell_lock);
+			ml_set_interrupts_enabled(interrupts);
+			return;
+		}
+		if (!(rd(gmu.base + GMU_AHB_FENCE_STATUS) & 1)) {
+			doorbell_pending = false;
+			doorbell_wait += mach_absolute_time() - doorbell_since;
+			lck_spin_unlock(&doorbell_lock);
+			ml_set_interrupts_enabled(interrupts);
+			return;
+		}
+		wr(gpu.base + CP_RB_WPTR, ring_sent);
+		hakios_barrier();
+		lck_spin_unlock(&doorbell_lock);
+		ml_set_interrupts_enabled(interrupts);
+	}
+	interrupts = ml_set_interrupts_enabled(FALSE);
+	lck_spin_lock(&doorbell_lock);
+	if (doorbell_pending) {
+		doorbell_pending = false;
+		ifpc_failed = 1;
+		ifpc_wake_failures++;
+		failed = true;
+		status = rd(gmu.base + GMU_AHB_FENCE_STATUS);
+		gx = rd(gmu.base + GMU_GX_STATUS);
+	}
+	lck_spin_unlock(&doorbell_lock);
+	ml_set_interrupts_enabled(interrupts);
+	if (failed) {
+		printf("adreno: gpu-ifpc: the GMU's fence drops the ring's write position (status %#x, gx status %#x): the 3D "
+		    "core is given up\n", status, gx);
+		thread_wakeup((event_t)&hakios_gpu_fence_event);        /* (whoever waits for a submission: it will not come) */
+	}
+}
+
+static void
+doorbell_main(__unused void *arg, __unused wait_result_t result)
+{
+	for (;;) {
+		boolean_t interrupts = ml_set_interrupts_enabled(FALSE);
+
+		lck_spin_lock(&doorbell_lock);
+		if (!doorbell_pending) {
+			assert_wait((event_t)&doorbell_pending, THREAD_UNINT);
+			lck_spin_unlock(&doorbell_lock);
+			ml_set_interrupts_enabled(interrupts);
+			(void)thread_block(THREAD_CONTINUE_NULL);
+			continue;
+		}
+		lck_spin_unlock(&doorbell_lock);
+		ml_set_interrupts_enabled(interrupts);
+		doorbell_ring();
+	}
+}
+
+/* With gpu-ifpc set up: the doorbell thread, once a boot (gpu_doorbell=0: none, the submitter waits). */
+static void
+doorbell_start(void)
+{
+	uint32_t wanted = 1;
+	thread_t thread;
+
+	if (doorbell_started) {
+		return;
+	}
+	PE_parse_boot_argn("gpu_doorbell", &wanted, sizeof(wanted));
+	if (!wanted) {
+		printf("adreno: gpu-ifpc: gpu_doorbell=0: a submission waits for the core to wake\n");
+		return;
+	}
+	if (kernel_thread_start(doorbell_main, NULL, &thread) != KERN_SUCCESS) {
+		printf("adreno: gpu-ifpc: no doorbell thread: a submission waits for the core to wake\n");
+		return;
+	}
+	thread_deallocate(thread);
+	doorbell_started = true;
+}
+
+/* gpu_gx_get(): a pending doorbell is the caller's from here (its own writes of the position wake the core). */
+static void
+doorbell_take_over(void)
+{
+	boolean_t interrupts = ml_set_interrupts_enabled(FALSE);
+
+	lck_spin_lock(&doorbell_lock);
+	doorbell_pending = false;
+	lck_spin_unlock(&doorbell_lock);
+	ml_set_interrupts_enabled(interrupts);
+}
+
+/*
+ * What has been written to the ring since the last time: out to memory, and the core told how far to read. With
+ * gpu-ifpc the write goes through the GMU's fence and wakes a collapsed core; one the fence dropped is written again
+ * (KGSL gen7_fenced_write) by the doorbell thread, or without one here, for 10 ms at most: false, and the core is
+ * given up.
+ */
+static bool
+ring_send(void)
+{
+	boolean_t interrupts;
+	bool wake = false;
+
+	if (ring_at >= ring_sent) {
+		to_memory(core_ring.memory + 4 * ring_sent, 4 * (ring_at - ring_sent));
+	} else {
+		to_memory(core_ring.memory + 4 * ring_sent, 4 * (RING_WORDS - ring_sent));
+		to_memory(core_ring.memory, 4 * ring_at);
+	}
+	if (!ifpc_config || !doorbell_started) {
+		ring_sent = ring_at;
+		wr(gpu.base + CP_RB_WPTR, ring_at);
+		return !ifpc_config || ring_send_waiting();
+	}
+	interrupts = ml_set_interrupts_enabled(FALSE);
+	lck_spin_lock(&doorbell_lock);
+	ring_sent = ring_at;
+	wr(gpu.base + CP_RB_WPTR, ring_at);
+	hakios_barrier();
+	if (!doorbell_pending && (rd(gmu.base + GMU_AHB_FENCE_STATUS) & 1)) {
+		doorbell_pending = wake = true;
+		doorbell_since = mach_absolute_time();
+		doorbell_deferred++;
+	}
+	lck_spin_unlock(&doorbell_lock);
+	ml_set_interrupts_enabled(interrupts);
+	if (wake) {
+		thread_wakeup_one((event_t)&doorbell_pending);
+	}
+	return true;
 }
 
 /* Let the 3D core have what is in the ring, and wait until it has taken all of it and rests. */
@@ -5382,14 +5539,17 @@ hakios_gpu_ifpc_line(char *line, size_t size)
 		return;
 	}
 	if (slumber_asleep) {
-		snprintf(line, size, "on %u failed %u asleep 1 collapses -1 gx_status 0 power_state 0 wakes %llu wake_failures %llu\n",
-		    ifpc_on, ifpc_failed, ifpc_wakes, ifpc_wake_failures);
+		snprintf(line, size, "on %u failed %u asleep 1 collapses -1 gx_status 0 power_state 0 wakes %llu wake_failures %llu "
+		    "doorbell %u deferred %llu waited_us %llu\n", ifpc_on, ifpc_failed, ifpc_wakes, ifpc_wake_failures,
+		    doorbell_started, doorbell_deferred, doorbell_wait_us());
 		return;
 	}
 	counted = gpu_ifpc_count(&count);
-	snprintf(line, size, "on %u failed %u collapses %lld gx_status %#x power_state %#x wakes %llu wake_failures %llu\n",
+	snprintf(line, size, "on %u failed %u collapses %lld gx_status %#x power_state %#x wakes %llu wake_failures %llu "
+	    "doorbell %u deferred %llu waited_us %llu\n",
 	    ifpc_on, ifpc_failed, counted ? (long long)count : -1ll, rd(gmu.base + GMU_GX_STATUS),
-	    rd(gmu.base + GMU_RPMH_POWER_STATE), ifpc_wakes, ifpc_wake_failures);
+	    rd(gmu.base + GMU_RPMH_POWER_STATE), ifpc_wakes, ifpc_wake_failures, doorbell_started, doorbell_deferred,
+	    doorbell_wait_us());
 }
 
 /* ---- beside the steps: deeper idle collapse (board feature gpu-slumber) ------------------------------------- */

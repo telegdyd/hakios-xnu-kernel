@@ -143,6 +143,7 @@ void assert_wait(void *event, int interruptible);
 void assert_wait_timeout(void *event, int interruptible, uint32_t interval, uint64_t scale);
 wait_result_t thread_block(thread_continue_t continuation);
 void thread_wakeup(void *event);
+void thread_wakeup_one(void *event);
 kern_return_t kernel_thread_start(thread_continue_t fn, void *arg, thread_t *thread);
 void thread_deallocate(thread_t thread);
 thread_t current_thread(void);

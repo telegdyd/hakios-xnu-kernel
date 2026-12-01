@@ -151,6 +151,13 @@ thread_wakeup(void *event __unused)
 	pthread_mutex_unlock(&big);
 }
 
+/* (the fake wakes every waiter: one is among them) */
+void
+thread_wakeup_one(void *event)
+{
+	thread_wakeup(event);
+}
+
 struct start { thread_continue_t fn; void *arg; };
 
 /* where thread_terminate() takes a driver's thread: back to its start, which returns it to pthreads. Not

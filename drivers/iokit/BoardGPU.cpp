@@ -701,7 +701,7 @@ SYSCTL_PROC(_kern_hakios, OID_AUTO, gpu_ifpc, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG
 static int
 ifpcStateSysctl(__unused struct sysctl_oid * oidp, __unused void * arg1, __unused int arg2, struct sysctl_req * req)
 {
-	char line[192] = "off (no GPU)\n";
+	char line[256] = "off (no GPU)\n";
 
 	if (gGPULock != NULL) {
 		IOLockLock(gGPULock);
