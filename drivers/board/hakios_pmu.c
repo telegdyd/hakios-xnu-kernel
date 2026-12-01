@@ -23,10 +23,37 @@
 enum { RENDER, SPRINGBOARD, TARGETS };
 static const char *const target_names[TARGETS] = { "render", "springboard" };
 
-/* INST_RETIRED, L1I_CACHE_REFILL, L1D_CACHE_REFILL, L2D_CACHE_REFILL,
- * DTLB_WALK and ITLB_WALK. Use PMCEID to check each event on each CPU. */
-static const unsigned events[] = { 0x08, 0x01, 0x03, 0x17, 0x34, 0x35 };
-#define EVENT_COUNT (sizeof(events) / sizeof(events[0]))
+/* By default INST_RETIRED, L1I_CACHE_REFILL, L1D_CACHE_REFILL, L2D_CACHE_REFILL,
+ * DTLB_WALK and ITLB_WALK. Boot-arg pmu_events=0x08,0x23,... (up to six common
+ * events, 0x00-0x3f) replaces them in order. PMCEID says which each CPU counts:
+ * an event it does not count stays out of the row's mask. */
+#define EVENT_COUNT 6
+static unsigned events[EVENT_COUNT] = { 0x08, 0x01, 0x03, 0x17, 0x34, 0x35 };
+static TUNABLE_STR(hakios_pmu_events, 64, "pmu_events", "");
+
+static void
+pmu_events_init(void)
+{
+	const char *p = hakios_pmu_events;
+	unsigned n = 0, parsed[EVENT_COUNT];
+	while (*p != '\0' && n < EVENT_COUNT) {
+		char *end;
+		unsigned long v = strtoul(p, &end, 0);
+		if (end == p || v > 0x3f) {
+			printf("hakios_pmu: pmu_events=%s: each event 0x00-0x3f, comma separated; keeping the default\n", hakios_pmu_events);
+			return;
+		}
+		parsed[n++] = (unsigned)v;
+		p = *end == ',' ? end + 1 : end;
+	}
+	for (unsigned i = 0; i < n; ++i) {
+		events[i] = parsed[i];
+	}
+	for (unsigned i = n; n != 0 && i < EVENT_COUNT; ++i) {
+		events[i] = 0x08;   /* (a short list repeats INST_RETIRED in the rest) */
+	}
+}
+STARTUP(TUNABLES, STARTUP_RANK_LAST, pmu_events_init);
 
 struct pmu_total {
 	uint64_t slices, cycles, count[EVENT_COUNT], faults;
@@ -38,6 +65,8 @@ struct pmu_cpu {
 	unsigned active;       /* one-based target, zero while disarmed */
 	uint32_t mask;
 	uint64_t faults;
+	uint64_t supported;    /* PMCEID1:PMCEID0's low halves, as the last slice found them */
+	uint32_t midr;
 	struct pmu_total total[TARGETS];
 };
 
@@ -127,6 +156,8 @@ pmu_start(struct pmu_cpu *cpu, unsigned target)
 	WRITE(PMCNTENSET_EL0, mask);
 	__asm__ volatile("isb" ::: "memory");
 	cpu->mask = mask;
+	cpu->supported = supported;
+	cpu->midr = (uint32_t)READ(MIDR_EL1);
 	cpu->faults = 0;
 	cpu->active = target + 1;
 }
@@ -214,6 +245,21 @@ pmu_sysctl SYSCTL_HANDLER_ARGS
 			if (error) {
 				return error;
 			}
+		}
+	}
+	/* the events counted, and which common events each CPU that ran a slice counts */
+	for (unsigned cpu = 0; cpu < MAX_CPUS; ++cpu) {
+		uint64_t supported = os_atomic_load(&pmu_cpus[cpu].supported, relaxed);
+		if (supported == 0) {
+			continue;
+		}
+		char line[160];
+		int n = snprintf(line, sizeof(line), "events %u %08x %016llx %02x %02x %02x %02x %02x %02x\n", cpu,
+		    os_atomic_load(&pmu_cpus[cpu].midr, relaxed), supported, events[0], events[1], events[2], events[3],
+		    events[4], events[5]);
+		int error = SYSCTL_OUT(req, line, n);
+		if (error) {
+			return error;
 		}
 	}
 	return SYSCTL_OUT(req, "", 1);

@@ -579,6 +579,7 @@ beside the code, so the file named in each heading has the full explanation.
 | Argument | What the source says |
 | --- | --- |
 | `ui_pmu` | ui_pmu=1 enables user-mode CPU counters for the UI threads through kern.hakios.pmu. |
+| `pmu_events` | With `ui_pmu=1`: up to six common PMU events (0x00-0x3f), comma separated, in place of the default instructions, L1I/L1D/L2D refills, DTLB and ITLB walks; for example `pmu_events=0x08,0x23,0x24,0x35,0x34,0x01` for front- and back-end stalls. kern.hakios.pmu adds an `events` line per CPU: its MIDR, the common events it counts (PMCEID) and the events in use. |
 
 ### `bsd/dev/board/ipa.c`
 
