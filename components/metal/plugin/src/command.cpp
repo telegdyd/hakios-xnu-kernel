@@ -186,19 +186,32 @@ void CommandQueue::giveBuffer(std::shared_ptr<Buffer> b) {
 
 std::shared_ptr<Buffer> CommandQueue::takeSlab(uint64_t bytes, std::string* why) { return takeBuffer(bytes, why); }
 
+std::atomic<uint64_t> CommandQueue::serials_{0};
+
 bool CommandQueue::stateBlock(const uint32_t* words, uint32_t count, uint64_t* address, std::shared_ptr<Buffer>* holder, std::string* why) {
     const uint64_t bytes = (4ull * std::max<uint32_t>(count, 1) + 63) & ~uint64_t(63);
     std::shared_ptr<Buffer> b;
     uint64_t offset = 0;
     {
         std::lock_guard<std::mutex> g(lock_);
+        auto keep = [&](const std::shared_ptr<Buffer>& made, uint64_t length) {
+            if (made == nullptr) return;
+            // (past the bound, every block goes: the pipelines' sets find theirs gone and make them again here)
+            if (stateKeptBytes_ + length > kStateKeptBytes) {
+                stateKept_.clear();
+                stateKeptBytes_ = 0;
+            }
+            stateKept_.push_back(made);
+            stateKeptBytes_ += length;
+        };
         if (bytes > kStateChunkBytes / 4) {
             b = newBuffer(gpu_, bytes, why);
+            keep(b, bytes);
         } else {
             if (stateChunk_ == nullptr || kStateChunkBytes - stateUsed_ < bytes) {
-                // (the full one lives on in the pipelines' sets and the command buffers that named it)
                 stateChunk_ = newBuffer(gpu_, kStateChunkBytes, why);
                 stateUsed_ = 0;
+                keep(stateChunk_, kStateChunkBytes);
             }
             b = stateChunk_;
             offset = stateUsed_;

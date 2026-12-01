@@ -1739,6 +1739,8 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
     if (grouped) {
         std::vector<uint32_t>& key = tPipeKey;
         key.clear();
+        key.push_back(uint32_t(groups->domain));
+        key.push_back(uint32_t(groups->domain >> 32));
         uint32_t attached = 0;
         for (uint32_t i = 0; i < kMaxColorOutputs; i++) attached |= attachmentOf(pass, i).texture != nullptr ? 1u << i : 0u;
         key.push_back(attached | (pass.depth != nullptr ? 1u : 0u) << 8 | (g7 ? 1u : 0u) << 9 | (dual ? 1u : 0u) << 10 | numRt << 12 | blendMask << 16);
@@ -1761,9 +1763,11 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
             std::lock_guard<std::mutex> g(program.memo->lock);
             for (auto& s : program.memo->groupSets) {
                 if (s->key == key) {
+                    // (its memory let go by the queue -- the queue gone, or its blocks past their bound -- it is made again)
+                    pipeHolder = s->holder.lock();
+                    if (pipeHolder == nullptr) break;
                     memcpy(pipeAddress, s->address, sizeof pipeAddress);
                     memcpy(pipeCount, s->count, sizeof pipeCount);
-                    pipeHolder = s->holder;
                     build = false;
                     break;
                 }
@@ -2502,11 +2506,16 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
                 set->count[i] = pipeCount[i];
             }
             std::lock_guard<std::mutex> g(program.memo->lock);
-            // (a set replaced past kMaxGroupSets lives on in the command buffers that named it: their HOLDER)
-            if (program.memo->groupSets.size() < ProgramMemo::kMaxGroupSets) {
-                program.memo->groupSets.push_back(std::move(set));
+            // (in place of one of the same key whose memory has gone; else a new one, or past kMaxGroupSets in place of
+            // the oldest -- whose blocks live on in the command buffers that named them)
+            auto& sets = program.memo->groupSets;
+            auto same = std::find_if(sets.begin(), sets.end(), [&](const std::unique_ptr<ProgramMemo::GroupSet>& s) { return s->key == set->key; });
+            if (same != sets.end()) {
+                *same = std::move(set);
+            } else if (sets.size() < ProgramMemo::kMaxGroupSets) {
+                sets.push_back(std::move(set));
             } else {
-                program.memo->groupSets[program.memo->nextGroupSet++ % ProgramMemo::kMaxGroupSets] = std::move(set);
+                sets[program.memo->nextGroupSet++ % ProgramMemo::kMaxGroupSets] = std::move(set);
             }
         }
         groups->use(pipeHolder);
@@ -3636,6 +3645,7 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
     } groupSink(*this);
     // (the draw before it in this pass wrote its state directly: the groups' registers are not what their blocks left)
     groupSink.dirtyAll = useGroups && joins && !open_->grouped;
+    groupSink.domain = queue_.serial();
     // The state a draw's program and pass alone decide (render::Options' zsNone, mrt, msaaOff, renderCntl, lrzOff, vpc,
     // fsInputs, fsOutputs: register writes and nothing else) is not encoded again for a draw whose program, blending,
     // sample count and options are the last draw's in this pass: deduplication dropped every word of it anyway, and

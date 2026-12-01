@@ -246,15 +246,17 @@ struct ProgramMemo {
     std::mutex lock;   // (a deferred command buffer records on its worker while the window server records another)
     std::vector<std::unique_ptr<Entry>> entries;   // (an entry stays where it is: its words, once written, are read without the lock)
     // The pipeline's draw-state groups (DRAW-STATE-PLAN.md A1; render::StateGroups): the state the program, its
-    // blending, its vertex descriptor and the pass's attachments decide, written once into GPU memory HOLDER keeps, one
-    // block a group, for a draw whose KEY is the same (render.cpp: encodeDraw's pipeline key, which holds the programs'
-    // and private memory's addresses as well). A block is never written again: one the GPU may still run stays as it is.
+    // blending, its vertex descriptor and the pass's attachments decide, written once into GPU memory, one block a
+    // group, for a draw whose KEY is the same (render.cpp: encodeDraw's pipeline key, which holds the queue the memory is
+    // whose and the programs' and private memory's addresses as well). The memory is the queue's (CommandQueue::
+    // stateBlock), held here only weakly: a program outlives its queue, and its GPU, and a set whose HOLDER has gone is
+    // made again. A block is never written again: one the GPU may still run stays as it is.
     static constexpr uint32_t kPipelineGroups = 6;   // program config, VS, VPC, FS, blend, vertex input
     struct GroupSet {
         std::vector<uint32_t> key;
         uint64_t address[kPipelineGroups] = {};
         uint32_t count[kPipelineGroups] = {};
-        std::shared_ptr<Buffer> holder;
+        std::weak_ptr<Buffer> holder;
     };
     std::vector<std::unique_ptr<GroupSet>> groupSets;   // (under lock; a set stays where it is, as an entry does)
     uint32_t nextGroupSet = 0;                          // (under lock: which set a new key replaces once there are kMaxGroupSets)
@@ -642,6 +644,8 @@ public:
     // every pipeline group marked DIRTY at this draw: the draw before it in the pass wrote its state directly, so a
     // block set again at the address it last ran from must run again all the same
     bool dirtyAll = false;
+    // whose memory persist() gives (the queue's serial, never reused): a set made for another queue is not this one's
+    uint64_t domain = 0;
 };
 
 // The same draw in three parts, for a pass of several (CommandBuffer::draw joins a draw to the open pass into the same
