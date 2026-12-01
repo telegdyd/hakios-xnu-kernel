@@ -152,6 +152,13 @@ std::unique_ptr<CompiledStage> compileStage(const void* bitcode, size_t size, st
 // end's refusal).
 bool knownBufferControlBytes(const void* bitcode, size_t size, const FunctionConstants& constants, uint32_t binding, size_t length,
                              std::vector<uint8_t>* mask, std::string* why);
+// What compileStage and knownBufferControlBytes would answer from the cache alone (HAKIOS_METAL_CACHE, its seeds):
+// nullptr / false when the cache does not hold it, and nothing is compiled. A file read, for a caller that cannot wait
+// for a compilation but can for that (the draw: an uber shader drawn while its variant loads costs far more).
+std::unique_ptr<CompiledStage> compileStageCached(const void* bitcode, size_t size, const FunctionConstants& constants, uint32_t iboBase,
+                                                 const KnownBuffer* known, uint32_t chipId = kChipA635.id);
+bool knownBufferControlBytesCached(const void* bitcode, size_t size, const FunctionConstants& constants, uint32_t binding, size_t length,
+                                   std::vector<uint8_t>* mask);
 // The name a stage compiled from these is filed under in the cache ("" with no cache configured): for the tests
 std::string stageCacheFileName(const void* bitcode, size_t size, const FunctionConstants& constants, uint32_t iboBase, const KnownBuffer* known,
                                uint32_t chipId = kChipA635.id);

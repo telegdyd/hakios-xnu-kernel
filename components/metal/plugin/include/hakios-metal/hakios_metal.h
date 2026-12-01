@@ -329,6 +329,12 @@ hakios_metal_program *hakios_metal_program_specialize_part(hakios_metal_program 
  * (compiler.hpp: knownBufferControlBytes): MASK gets LENGTH bytes, 1 where so. 0, or -1 with the reason. */
 int hakios_metal_function_control_bytes(const void *fs_bitcode, size_t fs_size, const hakios_metal_constant *fs_constants,
     unsigned fs_count, unsigned binding, size_t length, uint8_t *mask);
+/* ...the same two from the compiled-stage cache alone (HAKIOS_METAL_CACHE and its seeds), compiling nothing: NULL / -1,
+ * with no reason left, when the cache does not hold it. A file read, for the draw itself. */
+hakios_metal_program *hakios_metal_program_specialize_cached(hakios_metal_program *base, const void *fs_bitcode, size_t fs_size,
+    const hakios_metal_constant *fs_constants, unsigned fs_count, unsigned binding, const void *bytes, const uint8_t *fold, size_t length);
+int hakios_metal_function_control_bytes_cached(const void *fs_bitcode, size_t fs_size, const hakios_metal_constant *fs_constants,
+    unsigned fs_count, unsigned binding, size_t length, uint8_t *mask);
 /* STAGE 0 = vertex, 1 = fragment: how many instruction words that stage compiled to */
 unsigned hakios_metal_program_stage_words(hakios_metal_program *program, unsigned stage);
 void hakios_metal_program_free(hakios_metal_program *program);

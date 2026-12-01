@@ -66,6 +66,10 @@ bool knownBufferControlBytes(const void*, size_t, const FunctionConstants&, uint
 
 std::string stageCacheFileName(const void*, size_t, const FunctionConstants&, uint32_t, const KnownBuffer*, uint32_t) { return {}; }
 
+std::unique_ptr<CompiledStage> compileStageCached(const void*, size_t, const FunctionConstants&, uint32_t, const KnownBuffer*, uint32_t) { return nullptr; }
+
+bool knownBufferControlBytesCached(const void*, size_t, const FunctionConstants&, uint32_t, size_t, std::vector<uint8_t>*) { return false; }
+
 #else
 
 namespace {
@@ -1576,7 +1580,100 @@ std::unique_ptr<CompiledStage> stageCacheLoad(const std::string& path, bool trus
     if (!stageWithinLimits(*s)) return nullptr;
     return s;
 }
+
+// the stage filed under NAME: in the writable cache, else in a seed; nullptr when in neither
+std::unique_ptr<CompiledStage> stageCacheFind(const std::string& name) {
+    if (name.empty()) return nullptr;
+    const std::string cached = stageCacheWritable(name);
+    if (!cached.empty()) {
+        if (std::unique_ptr<CompiledStage> s = stageCacheLoad(cached, false)) return s;
+    }
+    const char* seed = getenv("HAKIOS_METAL_CACHE_SEED");
+    for (const char* p = seed; p != nullptr && *p != 0;) {
+        const char* colon = strchr(p, ':');
+        const std::string dir(p, colon != nullptr ? size_t(colon - p) : strlen(p));
+        p = colon != nullptr ? colon + 1 : nullptr;
+        if (dir.empty()) continue;
+        if (std::unique_ptr<CompiledStage> s = stageCacheLoad(dir + name, true)) return s;
+    }
+    return nullptr;
+}
+
+// A function's control bytes (knownBufferControlBytes), kept beside its stages: saying them is a whole translation of
+// the module (CoreAnimation's 93 KB uber shaders: a few hundred ms on the phone), and a pipeline draws with the uber
+// shader itself until they are known -- 17 to 138 ms of GPU a pass in Settings. Filed under the stage name of the
+// function with none of the buffer known, ".fold" in place of ".stage".
+constexpr uint32_t kFoldMagic = 0x46434d48;   // "HMCF"
+std::string foldCacheName(const void* bitcode, size_t size, const FunctionConstants& constants, uint32_t binding, size_t length) {
+    KnownBuffer none;
+    none.binding = binding;
+    none.bytes.assign(length, 0);
+    none.fold.assign(length, 0);
+    std::string name = stageCacheName(bitcode, size, constants, 0, &none);
+    if (name.size() > 6) name.replace(name.size() - 6, 6, ".fold");
+    return name;
+}
+
+bool foldCacheLoad(const std::string& path, bool trusted, size_t length, std::vector<uint8_t>* mask) {
+    FILE* f = fopen(path.c_str(), "rb");
+    if (f == nullptr) return false;
+    struct stat st;
+    if (!trusted && (fstat(fileno(f), &st) != 0 || !S_ISREG(st.st_mode) || (st.st_uid != geteuid() && st.st_uid != 0) ||
+                     (st.st_mode & (S_IWGRP | S_IWOTH)) != 0)) {
+        fclose(f);
+        return false;
+    }
+    uint8_t data[8 + 256 + 1];
+    const size_t n = fread(data, 1, sizeof(data), f);
+    fclose(f);
+    CacheReader r{data, data + n};
+    if (r.u32() != kFoldMagic || r.u32() != length || length > 256) return false;
+    std::vector<uint8_t> m(length);
+    if (!r.raw(m.data(), length) || r.p != r.end) return false;
+    *mask = std::move(m);
+    return true;
+}
+
+bool foldCacheFind(const std::string& name, size_t length, std::vector<uint8_t>* mask) {
+    if (name.empty()) return false;
+    const std::string cached = stageCacheWritable(name);
+    if (!cached.empty() && foldCacheLoad(cached, false, length, mask)) return true;
+    const char* seed = getenv("HAKIOS_METAL_CACHE_SEED");
+    for (const char* p = seed; p != nullptr && *p != 0;) {
+        const char* colon = strchr(p, ':');
+        const std::string dir(p, colon != nullptr ? size_t(colon - p) : strlen(p));
+        p = colon != nullptr ? colon + 1 : nullptr;
+        if (!dir.empty() && foldCacheLoad(dir + name, true, length, mask)) return true;
+    }
+    return false;
+}
+
+void foldCacheSave(const std::string& name, const std::vector<uint8_t>& mask) {
+    const std::string path = stageCacheWritable(name);
+    if (path.empty() || mask.size() > 256) return;
+    CacheWriter w;
+    w.u32(kFoldMagic);
+    w.u32(uint32_t(mask.size()));
+    w.raw(mask.data(), mask.size());
+    const std::string tmp = path + "." + std::to_string(std::hash<std::thread::id>()(std::this_thread::get_id())) + ".tmp";
+    FILE* f = fopen(tmp.c_str(), "wb");
+    if (f == nullptr) return;
+    const bool written = fwrite(w.out.data(), 1, w.out.size(), f) == w.out.size();
+    fclose(f);
+    if (!written || rename(tmp.c_str(), path.c_str()) != 0) remove(tmp.c_str());
+}
 }  // namespace
+
+std::unique_ptr<CompiledStage> compileStageCached(const void* bitcode, size_t size, const FunctionConstants& constants, uint32_t iboBase,
+                                                 const KnownBuffer* known, uint32_t chipId) {
+    CompilerTarget target(chipId);
+    return stageCacheFind(stageCacheName(bitcode, size, constants, iboBase, known));
+}
+
+bool knownBufferControlBytesCached(const void* bitcode, size_t size, const FunctionConstants& constants, uint32_t binding, size_t length,
+                                   std::vector<uint8_t>* mask) {
+    return foldCacheFind(foldCacheName(bitcode, size, constants, binding, length), length, mask);
+}
 
 std::string stageCacheFileName(const void* bitcode, size_t size, const FunctionConstants& constants, uint32_t iboBase, const KnownBuffer* known,
                                uint32_t chipId) {
@@ -1586,6 +1683,8 @@ std::string stageCacheFileName(const void* bitcode, size_t size, const FunctionC
 
 bool knownBufferControlBytes(const void* bitcode, size_t size, const FunctionConstants& constants, uint32_t binding, size_t length,
                              std::vector<uint8_t>* mask, std::string* why) {
+    const std::string filed = foldCacheName(bitcode, size, constants, binding, length);
+    if (foldCacheFind(filed, length, mask)) return true;
     if (theCompiler() == nullptr) return refuse(why, "ir3 has no compiler for chip 0x06030500");
     // the function's NIR as a specialisation starts from (the kept translation of the module), nothing folded
     KnownBuffer none;
@@ -1650,6 +1749,7 @@ bool knownBufferControlBytes(const void* bitcode, size_t size, const FunctionCon
             for (uint64_t i = at; i < at + n && i < length; i++) (*mask)[i] = 1;
         }
     }
+    foldCacheSave(filed, *mask);
     return true;
 }
 
@@ -1662,19 +1762,7 @@ std::unique_ptr<CompiledStage> compileStage(const void* bitcode, size_t size, st
     }
     const std::string name = stageCacheName(bitcode, size, constants, iboBase, known);
     const std::string cached = stageCacheWritable(name);
-    if (!cached.empty()) {
-        if (std::unique_ptr<CompiledStage> s = stageCacheLoad(cached, false)) return s;
-    }
-    if (!name.empty()) {
-        const char* seed = getenv("HAKIOS_METAL_CACHE_SEED");
-        for (const char* p = seed; p != nullptr && *p != 0;) {
-            const char* colon = strchr(p, ':');
-            const std::string dir(p, colon != nullptr ? size_t(colon - p) : strlen(p));
-            p = colon != nullptr ? colon + 1 : nullptr;
-            if (dir.empty()) continue;
-            if (std::unique_ptr<CompiledStage> s = stageCacheLoad(dir + name, true)) return s;
-        }
-    }
+    if (std::unique_ptr<CompiledStage> s = stageCacheFind(name)) return s;
     std::unique_ptr<CompiledStage> with = compileStageOnce(bitcode, size, why, constants, iboBase, known);
     std::unique_ptr<CompiledStage> chosen;
     if (with == nullptr || with->stage.k.pvtmemSize == 0 || !theCompiler()->has_preamble) {

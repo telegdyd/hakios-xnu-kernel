@@ -6595,6 +6595,16 @@ static struct {
 	struct { unsigned w, h, origin; double bytes; } bySize[16];
 } hm_fps = { PTHREAD_MUTEX_INITIALIZER, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, {{0, 0, 0, 0, 0, 0}}, 0, "", {{"", 0, 0}}, NO, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, {0}, {0}, 0, {0}, {{0, 0, 0, 0}} };
 
+/* metal_fps: an uber shader's draws (hakiosProgramFor:), specialised or drawn whole and why -- each whole one is the
+ * 56 000-instruction stage over its pass, 17 to 138 ms of GPU in Settings (ui-perf-plan.md Task 24 step 17) -- and the
+ * variants and control-byte masks loaded at the draw from the cache. Counted by any thread, atomically. */
+static struct {
+	unsigned specialised, wholeMask, wholeCompile, wholeCap, wholeOther;
+	unsigned variantsLoaded, masksLoaded, compiles;
+	unsigned long long loadNs;
+} hm_spec_stat;
+#define HM_SPEC_COUNT(field) __atomic_fetch_add(&hm_spec_stat.field, 1, __ATOMIC_RELAXED)
+
 /* boot-arg metal_gmem=1: tiled rendering (render::Options::gmem) for a pass that can have it, GMEM or sysmem chosen by
  * what each cost such passes before (hakios_metal_cb_set_gmem_tuned). Off by default: for CoreAnimation it won nothing
  * -- a pass of 23 draws took the GPU 5 ms in GMEM against 0.13 in sysmem, and SpringBoard's tour as a whole 7.1 ms a
@@ -7145,6 +7155,16 @@ hm_fps_note(BOOL present, double gpu, double latency, hakios_metal_cb *cb)
 				 "%u given up and kept, %u freed\n", made, bytes >> 10, reused, hm_memoryless_stat.made, hm_memoryless_stat.again,
 				 hm_memoryless_stat.kept, hm_memoryless_stat.freed);
 			memset(&hm_memoryless_stat, 0, sizeof(hm_memoryless_stat));
+			if (hm_spec_stat.specialised + hm_spec_stat.wholeMask + hm_spec_stat.wholeCompile + hm_spec_stat.wholeCap + hm_spec_stat.wholeOther +
+			    hm_spec_stat.variantsLoaded + hm_spec_stat.masksLoaded + hm_spec_stat.compiles != 0) {
+				hm_print("fps: ... uber shaders: %u draws specialised, %u drawn whole (%u waiting for the control bytes, %u for a compile, "
+					 "%u past the variants a pipeline keeps, %u without the buffer); at the draw from the cache %u variants and %u masks, "
+					 "%.1f ms in all; %u compiles started\n",
+					 hm_spec_stat.specialised, hm_spec_stat.wholeMask + hm_spec_stat.wholeCompile + hm_spec_stat.wholeCap + hm_spec_stat.wholeOther,
+					 hm_spec_stat.wholeMask, hm_spec_stat.wholeCompile, hm_spec_stat.wholeCap, hm_spec_stat.wholeOther, hm_spec_stat.variantsLoaded,
+					 hm_spec_stat.masksLoaded, hm_spec_stat.loadNs / 1e6, hm_spec_stat.compiles);
+				memset(&hm_spec_stat, 0, sizeof(hm_spec_stat));
+			}
 			if (hm_paths_stat.cut + hm_paths_stat.left + hm_paths_stat.asIs + hm_paths_stat.fills != 0) {
 				hm_print("fps: ... paths: %u path_blit/path_clear cut to %u rectangles, %u left out, %u as they came; the whole mask marked "
 					 "%u times (the last by %s)\n", hm_paths_stat.cut, hm_paths_stat.rects, hm_paths_stat.left, hm_paths_stat.asIs,
@@ -8868,35 +8888,86 @@ hm_spec_off(void)
  * on the phone, and a frame must not wait for it). HM_SPEC_QUEUES of them, a variant to each in turn: Settings asked
  * for 140 in a minute, one queue took them one after another, and its draws went unspecialised (3 to 8 ms each instead
  * of tens of microseconds) all that time; every thread has its own compiler (hakios-metal's compiler.cpp), so they
- * compile at once on the cores the window server leaves. 64 contents at most a pipeline; past them the pipeline's own. */
+ * compile at once on the cores the window server leaves. HM_SPEC_MAX contents at most a pipeline; past them the
+ * pipeline's own. A variant or control-byte mask already in the cache is taken at the draw, not on a queue. */
 #define HM_SPEC_QUEUES 3
+/* The variants a pipeline keeps, each content of its control bytes one. Those contents are CoreAnimation's enums (layer
+ * kinds, blend and filter modes, texture counts), not its colours: a bounded set, the same from boot to boot -- but
+ * VfxXgh+A3Xghfc met the 64 that were kept before in every boot, and past them drew with its 56 800-instruction stage for
+ * as long as the window server lived. A variant is a few hundred instruction words. */
+#define HM_SPEC_MAX 256
+
+static uint64_t hm_spec_ns(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
+
+/* boot-arg metal_spec_whole=1: every byte of the buffer chooses the path, as before the control bytes were said */
+static BOOL
+hm_spec_whole(void)
+{
+	static int whole = -1;
+
+	if (whole < 0) whole = hm_boot_arg_set("metal_spec_whole=1");
+	return whole != 0;
+}
+
+/* boot-arg metal_spec_sync=0: the variants and control bytes come only from the queues, 64 variants a pipeline, as before */
+static BOOL
+hm_spec_sync(void)
+{
+	static int off = -1;
+
+	if (off < 0) off = hm_boot_arg_set("metal_spec_sync=0");
+	return off == 0;
+}
+
 - (hakios_metal_program *)hakiosProgramFor:(hakios_metal_buffer *const *)buffers offsets:(const uint64_t *)offsets count:(unsigned)count
 {
 	static dispatch_queue_t compiling[HM_SPEC_QUEUES];
 	static unsigned turn;
 	static dispatch_once_t once;
 
-	if (_specBinding < 0 || (unsigned)_specBinding >= count || buffers[_specBinding] == NULL) return _program;
+	if (_specBinding < 0) return _program;
+	if ((unsigned)_specBinding >= count || buffers[_specBinding] == NULL) {
+		HM_SPEC_COUNT(wholeOther);
+		return _program;
+	}
 	const uint8_t *bytes = (const uint8_t *)hakios_metal_buffer_contents(buffers[_specBinding]);
 	const uint64_t length = hakios_metal_buffer_length(buffers[_specBinding]), at = offsets[_specBinding];
-	if (bytes == NULL || at > length || length - at < _specLength) return _program;
+	if (bytes == NULL || at > length || length - at < _specLength) {
+		HM_SPEC_COUNT(wholeOther);
+		return _program;
+	}
 	dispatch_once(&once, ^{
 		for (unsigned i = 0; i < HM_SPEC_QUEUES; i++) {
 			compiling[i] = dispatch_queue_create("hakios.metal.specialise", DISPATCH_QUEUE_SERIAL);
 		}
 	});
-	/* the bytes that choose the path, found once (a translation of the uber shader: on a queue of the compiles, the frame
-	 * drawn meanwhile by its own program); with boot-arg metal_spec_whole=1, every byte, as before */
+	/* the bytes that choose the path, found once: from the cache here, at the draw (a file read), as an earlier process
+	 * or pipeline said them; else by a translation of the uber shader on a queue of the compiles, the frames drawn
+	 * meanwhile by its own program. With boot-arg metal_spec_whole=1, every byte, as before. */
 	BOOL ask = NO;
 	@synchronized(self) {
 		if (!_specFoldKnown && !_specFoldAsked) _specFoldAsked = ask = YES;
+	}
+	if (ask && !hm_spec_whole() && hm_spec_sync()) {
+		uint8_t fold[256];
+		const uint64_t t0 = hm_spec_ns();
+
+		if (hakios_metal_function_control_bytes_cached([_fsAir bytes], [_fsAir length], _fsConstants, _fsConstantCount, (unsigned)_specBinding,
+							       _specLength, fold) == 0) {
+			__atomic_fetch_add(&hm_spec_stat.loadNs, (unsigned long long)(hm_spec_ns() - t0), __ATOMIC_RELAXED);
+			HM_SPEC_COUNT(masksLoaded);
+			@synchronized(self) {
+				memcpy(_specFold, fold, _specLength);
+				_specFoldKnown = YES;
+			}
+			ask = NO;
+		}
 	}
 	if (ask) {
 		[self retain];
 		dispatch_async(compiling[__atomic_fetch_add(&turn, 1, __ATOMIC_RELAXED) % HM_SPEC_QUEUES], ^{
 			uint8_t fold[256];
-			static int whole = -1;
-			if (whole < 0) whole = hm_boot_arg_set("metal_spec_whole=1");
+			const BOOL whole = hm_spec_whole();
 			int ok = !whole ? hakios_metal_function_control_bytes([_fsAir bytes], [_fsAir length], _fsConstants, _fsConstantCount,
 									      (unsigned)_specBinding, _specLength, fold) : -1;
 			unsigned control = 0;
@@ -8915,24 +8986,54 @@ hm_spec_off(void)
 			[self release];
 		});
 	}
-	if (!_specFoldKnown) return _program;
+	if (!_specFoldKnown) {
+		HM_SPEC_COUNT(wholeMask);
+		return _program;
+	}
 	uint8_t chosen[256];
 	for (unsigned i = 0; i < _specLength; i++) chosen[i] = _specFold[i] != 0 ? bytes[at + i] : 0;
 	NSData *key = [NSData dataWithBytes:chosen length:_specLength];
 	hakios_metal_program *found = _program;
-	BOOL start = NO;
+	BOOL start = NO, capped = NO;
 
 	@synchronized(self) {
 		id have = [_specialised objectForKey:key];
 
 		if ([have isKindOfClass:[NSValue class]]) {
 			found = (hakios_metal_program *)[have pointerValue];
-		} else if (have == nil && [_specialised count] < 64) {
+		} else if (have == nil && [_specialised count] < (hm_spec_sync() ? HM_SPEC_MAX : 64)) {
 			[_specialised setObject:[NSNull null] forKey:key];
 			start = YES;
+		} else if (have == nil) {
+			capped = YES;
 		}
 	}
+	/* a variant compiled before, by this process or an earlier one, is in the cache: loaded here, at the draw (a file
+	 * read and a link, 1 to 4 ms once), not on a queue -- the frame that waited for the queue drew its pass with the uber
+	 * shader, 124 ms of GPU in Settings with every variant in the cache */
+	if (start && hm_spec_sync()) {
+		const uint64_t t0 = hm_spec_ns();
+		hakios_metal_program *p = hakios_metal_program_specialize_cached(_program, [_fsAir bytes], [_fsAir length], _fsConstants, _fsConstantCount,
+										(unsigned)_specBinding, chosen, _specFold, _specLength);
+		if (p != NULL) {
+			__atomic_fetch_add(&hm_spec_stat.loadNs, (unsigned long long)(hm_spec_ns() - t0), __ATOMIC_RELAXED);
+			HM_SPEC_COUNT(variantsLoaded);
+			@synchronized(self) {
+				[_specialised setObject:[NSValue valueWithPointer:p] forKey:key];
+			}
+			found = p;
+			start = NO;
+		}
+	}
+	if (found != _program) {
+		HM_SPEC_COUNT(specialised);
+	} else if (capped) {
+		HM_SPEC_COUNT(wholeCap);
+	} else {
+		HM_SPEC_COUNT(wholeCompile);
+	}
 	if (start) {
+		HM_SPEC_COUNT(compiles);
 		[self retain];
 		dispatch_async(compiling[__atomic_fetch_add(&turn, 1, __ATOMIC_RELAXED) % HM_SPEC_QUEUES], ^{
 			struct timespec t0, t1;

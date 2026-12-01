@@ -1305,9 +1305,20 @@ int hakios_metal_function_control_bytes(const void* fsBitcode, size_t fsSize, co
     return 0;
 }
 
-hakios_metal_program* hakios_metal_program_specialize_part(hakios_metal_program* base, const void* fsBitcode, size_t fsSize,
-                                                          const hakios_metal_constant* fsConstants, unsigned fsCount, unsigned binding,
-                                                          const void* bytes, const uint8_t* fold, size_t length) {
+int hakios_metal_function_control_bytes_cached(const void* fsBitcode, size_t fsSize, const hakios_metal_constant* fsConstants, unsigned fsCount,
+                                               unsigned binding, size_t length, uint8_t* mask) {
+    std::vector<uint8_t> m;
+    if (fsBitcode == nullptr || fsSize == 0 || mask == nullptr ||
+        !knownBufferControlBytesCached(fsBitcode, fsSize, constantsOf(fsConstants, fsCount), binding, length, &m) || m.size() != length) {
+        return -1;
+    }
+    memcpy(mask, m.data(), length);
+    return 0;
+}
+
+// BASE with the fragment stage made from FSBITCODE for KNOWN: compiled (or from the cache), or only from the cache
+static hakios_metal_program* specializeFor(hakios_metal_program* base, const void* fsBitcode, size_t fsSize, const hakios_metal_constant* fsConstants,
+                                           unsigned fsCount, unsigned binding, const void* bytes, const uint8_t* fold, size_t length, bool cachedOnly) {
     if (base == nullptr || fsBitcode == nullptr || fsSize == 0 || bytes == nullptr) {
         failed("a specialisation needs the program, its fragment function's bitcode and the buffer's bytes");
         return nullptr;
@@ -1318,9 +1329,11 @@ hakios_metal_program* hakios_metal_program_specialize_part(hakios_metal_program*
     known.bytes.assign(static_cast<const uint8_t*>(bytes), static_cast<const uint8_t*>(bytes) + length);
     if (fold != nullptr) known.fold.assign(fold, fold + length);
     const Program& was = base->program->program;
-    std::unique_ptr<CompiledStage> fs = compileStage(fsBitcode, fsSize, &why, constantsOf(fsConstants, fsCount), was.fsIboBase, &known, base->program->vs->chipId);
+    std::unique_ptr<CompiledStage> fs =
+        cachedOnly ? compileStageCached(fsBitcode, fsSize, constantsOf(fsConstants, fsCount), was.fsIboBase, &known, base->program->vs->chipId)
+                   : compileStage(fsBitcode, fsSize, &why, constantsOf(fsConstants, fsCount), was.fsIboBase, &known, base->program->vs->chipId);
     if (fs == nullptr) {
-        failed(why);
+        if (!cachedOnly) failed(why);
         return nullptr;
     }
     std::unique_ptr<CompiledProgram> p = linkProgram(base->program->vs, std::move(fs), PixelFormat(base->color), &why);
@@ -1337,6 +1350,18 @@ hakios_metal_program* hakios_metal_program_specialize_part(hakios_metal_program*
     r->program = std::move(p);
     r->color = base->color;
     return r;
+}
+
+hakios_metal_program* hakios_metal_program_specialize_part(hakios_metal_program* base, const void* fsBitcode, size_t fsSize,
+                                                          const hakios_metal_constant* fsConstants, unsigned fsCount, unsigned binding,
+                                                          const void* bytes, const uint8_t* fold, size_t length) {
+    return specializeFor(base, fsBitcode, fsSize, fsConstants, fsCount, binding, bytes, fold, length, false);
+}
+
+hakios_metal_program* hakios_metal_program_specialize_cached(hakios_metal_program* base, const void* fsBitcode, size_t fsSize,
+                                                            const hakios_metal_constant* fsConstants, unsigned fsCount, unsigned binding,
+                                                            const void* bytes, const uint8_t* fold, size_t length) {
+    return specializeFor(base, fsBitcode, fsSize, fsConstants, fsCount, binding, bytes, fold, length, true);
 }
 
 unsigned hakios_metal_program_stage_words(hakios_metal_program* p, unsigned stage) {

@@ -1447,6 +1447,70 @@ TEST(a_buffers_control_bytes_are_those_its_control_flow_reads) {
     unsetenv("HAKIOS_METAL_CACHE_SEED");
 }
 
+// What the draw takes from the cache without compiling (ui-perf-plan.md Task 24 step 17): a function's control bytes and
+// a variant, each absent until said or compiled once, then the same as compiled -- and a mask of another length, or a
+// damaged mask file, not taken.
+TEST(control_bytes_and_a_variant_come_from_the_cache_without_a_compile) {
+    if (!hasCompiler()) {
+        std::printf("       (no compiler in this build: the cache did not run)\n");
+        return;
+    }
+    std::vector<uint8_t> bc = bitcodeOf("tri_cloop_fs");
+    CHECK(!bc.empty());
+    if (bc.empty()) return;
+    char base[] = "/tmp/hakios-metal-cache-test-XXXXXX";
+    CHECK(mkdtemp(base) != nullptr);
+    setenv("HAKIOS_METAL_CACHE", base, 1);
+    unsetenv("HAKIOS_METAL_CACHE_SEED");
+    std::vector<uint8_t> mask, cached;
+    std::string why;
+    CHECK(!knownBufferControlBytesCached(bc.data(), bc.size(), {}, 0, 32, &cached));
+    CHECK(knownBufferControlBytes(bc.data(), bc.size(), {}, 0, 32, &mask, &why));
+    CHECK(knownBufferControlBytesCached(bc.data(), bc.size(), {}, 0, 32, &cached));
+    CHECK(cached == mask && mask.size() == 32);
+    CHECK(!knownBufferControlBytesCached(bc.data(), bc.size(), {}, 0, 16, &cached));   // (another length: another file)
+    CHECK(!knownBufferControlBytesCached(bc.data(), bc.size(), {}, 1, 32, &cached));   // (another binding)
+    uint8_t bytes[32] = {};
+    const uint32_t n = 3;
+    memcpy(bytes, &n, 4);
+    KnownBuffer known;
+    known.bytes.assign(bytes, bytes + 32);
+    known.fold = mask;
+    CHECK(compileStageCached(bc.data(), bc.size(), {}, 0, &known) == nullptr);
+    auto compiled = compileStage(bc.data(), bc.size(), &why, {}, 0, &known);
+    CHECK(compiled != nullptr);
+    auto loaded = compileStageCached(bc.data(), bc.size(), {}, 0, &known);
+    CHECK(loaded != nullptr && compiled != nullptr && loaded->words == compiled->words);
+    known.bytes[16] ^= 0x40;   // (a byte that is not a control byte: the same variant)
+    CHECK(compileStageCached(bc.data(), bc.size(), {}, 0, &known) != nullptr);
+    known.bytes[0] = 4;        // (the loop's bound: not compiled yet)
+    CHECK(compileStageCached(bc.data(), bc.size(), {}, 0, &known) == nullptr);
+    // a damaged mask file is not believed, and saying the bytes again writes it whole
+    std::string fold;
+    if (DIR* dir = opendir(base)) {
+        while (dirent* e = readdir(dir)) {
+            const std::string name = e->d_name;
+            if (name.size() > 5 && name.compare(name.size() - 5, 5, ".fold") == 0) fold = std::string(base) + "/" + name;
+        }
+        closedir(dir);
+    }
+    CHECK(!fold.empty());
+    if (!fold.empty()) {
+        CHECK(truncate(fold.c_str(), 20) == 0);
+        CHECK(!knownBufferControlBytesCached(bc.data(), bc.size(), {}, 0, 32, &cached));
+        CHECK(knownBufferControlBytes(bc.data(), bc.size(), {}, 0, 32, &cached, &why) && cached == mask);
+        CHECK(knownBufferControlBytesCached(bc.data(), bc.size(), {}, 0, 32, &cached) && cached == mask);
+    }
+    unsetenv("HAKIOS_METAL_CACHE");
+    if (DIR* dir = opendir(base)) {
+        while (dirent* e = readdir(dir)) {
+            if (e->d_name[0] != '.') remove((std::string(base) + "/" + e->d_name).c_str());
+        }
+        closedir(dir);
+    }
+    rmdir(base);
+}
+
 // Three specialisations of one module at once, as the plug-in's three queues start them: one thread translates the
 // module and the two others wait for it and take copies (compiler.cpp: translatedAgain), and each comes out with its own
 // buffer's values -- a copy that carried another's folded values, or a thread that took a half-made one, would show

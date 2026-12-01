@@ -5,8 +5,13 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <string>
 #include <thread>
 #include <vector>
+
+#include <dirent.h>
+#include <stdlib.h>
+#include <unistd.h>
 
 #include "hakios-metal/hakios_metal.h"
 #include "test.hpp"
@@ -143,6 +148,69 @@ TEST(c_api_compiles_for_each_device_and_specializes_for_the_same_chip) {
         }
         hakios_metal_texture_free(rt); hakios_metal_queue_free(q); hakios_metal_close(d);
     }
+}
+
+// The draw's own way to a variant (the plug-in's hakiosProgramFor:): from the cache alone, NULL until a specialisation
+// has compiled it once, then a program that draws as the compiled one -- and NULL, compiling nothing, with no cache.
+TEST(c_api_takes_a_variant_and_its_control_bytes_from_the_cache_alone) {
+    if (!hakios_metal_has_compiler()) return;
+    auto vs = readFile("out/host/kernels/tri_flat_vs.bc");
+    auto fs = readFile("out/host/kernels/tri_cloop_fs.bc");
+    CHECK(!vs.empty() && !fs.empty());
+    if (vs.empty() || fs.empty()) return;
+    char base[] = "/tmp/hakios-metal-cache-test-XXXXXX";
+    CHECK(mkdtemp(base) != nullptr);
+    unsetenv("HAKIOS_METAL_CACHE_SEED");
+    unsetenv("HAKIOS_METAL_CACHE");
+    auto* d = hakios_metal_open_fake_chip(0x07030001u);
+    auto* q = hakios_metal_queue_new(d);
+    auto* rt = hakios_metal_texture_new(d, 2, 70, 64, 64, 5);
+    struct hakios_metal_render_pass pass{};
+    pass.color0 = rt; pass.load_action = 1; pass.store_action = 1;
+    auto* p = hakios_metal_program_new_for_device(d, vs.data(), vs.size(), nullptr, 0, fs.data(), fs.size(), nullptr, 0, 70);
+    CHECK(p != nullptr);
+    if (p != nullptr) {
+        uint8_t bytes[32] = {}, fold[32] = {};
+        bytes[0] = 3;
+        CHECK(hakios_metal_program_specialize_cached(p, fs.data(), fs.size(), nullptr, 0, 0, bytes, nullptr, 32) == nullptr);   // (no cache)
+        setenv("HAKIOS_METAL_CACHE", base, 1);
+        CHECK_EQ(hakios_metal_function_control_bytes_cached(fs.data(), fs.size(), nullptr, 0, 0, 32, fold), -1);
+        CHECK_EQ(hakios_metal_function_control_bytes(fs.data(), fs.size(), nullptr, 0, 0, 32, fold), 0);
+        uint8_t again[32] = {};
+        CHECK_EQ(hakios_metal_function_control_bytes_cached(fs.data(), fs.size(), nullptr, 0, 0, 32, again), 0);
+        CHECK(memcmp(fold, again, 32) == 0);
+        CHECK(hakios_metal_program_specialize_cached(p, fs.data(), fs.size(), nullptr, 0, 0, bytes, fold, 32) == nullptr);
+        auto* compiled = hakios_metal_program_specialize_part(p, fs.data(), fs.size(), nullptr, 0, 0, bytes, fold, 32);
+        CHECK(compiled != nullptr);
+        auto* loaded = hakios_metal_program_specialize_cached(p, fs.data(), fs.size(), nullptr, 0, 0, bytes, fold, 32);
+        CHECK(loaded != nullptr);
+        if (compiled != nullptr && loaded != nullptr) {
+            CHECK_EQ(hakios_metal_program_stage_words(loaded, 1), hakios_metal_program_stage_words(compiled, 1));
+            auto* buffer = hakios_metal_buffer_new(d, 32);
+            memcpy(hakios_metal_buffer_contents(buffer), bytes, 32);
+            hakios_metal_buffer* buffers[] = {buffer};
+            const uint64_t offset = 0;
+            auto* cb = hakios_metal_cb_new(q);
+            CHECK_EQ(hakios_metal_cb_draw(cb, loaded, &pass, nullptr, nullptr, 3, 0, 3, 1, nullptr, nullptr, 0, buffers, &offset, 1), 0);
+            hakios_metal_cb_commit(cb, nullptr, nullptr);
+            hakios_metal_cb_wait(cb);
+            CHECK_EQ(hakios_metal_cb_status(cb), HAKIOS_METAL_COMPLETED);
+            hakios_metal_cb_free(cb);
+            hakios_metal_buffer_free(buffer);
+        }
+        hakios_metal_program_free(loaded);
+        hakios_metal_program_free(compiled);
+        hakios_metal_program_free(p);
+    }
+    unsetenv("HAKIOS_METAL_CACHE");
+    hakios_metal_texture_free(rt); hakios_metal_queue_free(q); hakios_metal_close(d);
+    if (DIR* dir = opendir(base)) {
+        while (dirent* e = readdir(dir)) {
+            if (e->d_name[0] != '.') remove((std::string(base) + "/" + e->d_name).c_str());
+        }
+        closedir(dir);
+    }
+    rmdir(base);
 }
 
 namespace {
