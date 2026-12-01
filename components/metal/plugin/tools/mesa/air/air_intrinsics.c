@@ -1087,6 +1087,9 @@ barrier_op(struct air_ctx *c, const struct air_inst *in, bool simdgroup)
     * answer to a question nobody asked, and a barrier that orders nothing is
     * exactly what an execution-only barrier is.
     */
+   /* the threadgroup's slice stores filled before it ("slice stores") */
+   if (!simdgroup)
+      air_ib_flush(c, true);
    nir_barrier(&c->b,
                .execution_scope = simdgroup ? SCOPE_SUBGROUP : SCOPE_WORKGROUP,
                .memory_scope = modes ? SCOPE_WORKGROUP : SCOPE_NONE,
@@ -2706,16 +2709,25 @@ sincos_op(struct air_ctx *c, const struct air_inst *in)
 
 /* A kernel's explicit imageblock lives in threadgroup memory from
  * c->imageblock_base, one element of c->imageblock_data_size bytes for each
- * (x, y), rows threads_per_threadgroup.x wide (air_to_nir.c, the interface; the
- * runtime refuses an imageblock of another width). Only this file reads and
- * writes the layout, so any layout that gives each (x, y) its own element would
- * do; this one is Metal's default imageblock size.
+ * (x, y), rows max(32, threads_per_threadgroup.x) apart (air_to_nir.c, the
+ * interface). 32 is an Apple tile's width, the widest imageblock Metal sets
+ * (QuartzCore's variable blurs set 32 over threadgroups 20 wide); the threadgroup's
+ * width covers Metal's default imageblock, the threadgroup's own size. The runtime
+ * reserves stride x height and refuses a wider block. Only this file reads and
+ * writes the layout, so any layout that gives each (x, y) its own element would do.
  */
+static nir_def *
+imageblock_stride(struct air_ctx *c)
+{
+   return nir_umax(&c->b, nir_channel(&c->b, nir_load_workgroup_size(&c->b), 0),
+                   nir_imm_int(&c->b, 32));
+}
+
 static nir_def *
 imageblock_offset(struct air_ctx *c, nir_def *coord)
 {
    coord = nir_u2u32(&c->b, coord);
-   nir_def *w = nir_channel(&c->b, nir_load_workgroup_size(&c->b), 0);
+   nir_def *w = imageblock_stride(c);
    nir_def *idx = nir_iadd(&c->b, nir_imul(&c->b, nir_channel(&c->b, coord, 1), w),
                            nir_channel(&c->b, coord, 0));
    return nir_iadd_imm(&c->b, nir_imul_imm(&c->b, idx, c->imageblock_data_size),
@@ -2735,9 +2747,8 @@ imageblock_new_block(struct air_ctx *c)
  * and air.write_imageblock_slice_to_texture_2d.i16.v4f{16,32}(texture, element,
  * i1 true, <2 x i16> origin, <2 x i16> extent, <2 x i16> coord, i16 lod, i1 false,
  * i32 n): the extent's elements from the origin stored to the texture at coord,
- * clipped to the texture. QuartzCore calls it from one thread of the group after
- * a barrier, so it is a loop in the thread that calls it: unstructured, as the
- * rest of the body is (nir_lower_goto_ifs structures it).
+ * clipped to the texture. The call fills a record and the threadgroup makes the
+ * store ("slice stores", below).
  */
 static bool
 imageblock_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n)
@@ -2769,6 +2780,12 @@ imageblock_op(struct air_ctx *c, const struct air_inst *in, const struct air_nam
    if (!bits || in->num_operands != 10)
       return air_error(c, "intrinsic: air.%s of %s (only a 2D slice of half4 or float4 "
                           "is translated)", n->part[0], vt);
+   unsigned slot = 0;
+   while (slot < c->ib_slices && c->ib_slice_inst[slot] != in)
+      slot++;
+   if (slot == c->ib_slices)
+      return air_error(c, "intrinsic: air.%s outside the kernel's own body (in a function "
+                          "it calls), which the threadgroup cannot share", n->part[0]);
    struct air_ptr tex;
    if (!tex_handle(c, in, 1, AIR_PTR_TEXTURE, &tex))
       return false;
@@ -2806,60 +2823,190 @@ imageblock_op(struct air_ctx *c, const struct air_inst *in, const struct air_nam
    origin = nir_u2u32(&c->b, origin);
    extent = nir_u2u32(&c->b, extent);
    dst = nir_u2u32(&c->b, dst);
-   nir_def *base = src->ptr.offset ? src->ptr.offset : nir_imm_int(&c->b, 0);
-   nir_def *w = nir_channel(&c->b, nir_load_workgroup_size(&c->b), 0);
-   nir_def *size = nir_image_size(&c->b, 2, 32, image, nir_imm_int(&c->b, 0),
-                                  .image_dim = GLSL_SAMPLER_DIM_2D);
-   nir_def *ex = nir_channel(&c->b, extent, 0), *ey = nir_channel(&c->b, extent, 1);
+   nir_def *base = src->ptr.offset ? nir_u2u32(&c->b, src->ptr.offset) : nir_imm_int(&c->b, 0);
 
-   nir_builder entry = nir_builder_at(nir_before_impl(c->b.impl));
-   nir_def *rx = nir_decl_reg(&entry, 1, 32, 0);
-   nir_def *ry = nir_decl_reg(&entry, 1, 32, 0);
-   nir_store_reg(&c->b, nir_imm_int(&c->b, 0), rx);
-   nir_store_reg(&c->b, nir_imm_int(&c->b, 0), ry);
-
-   nir_block *head = imageblock_new_block(c), *body = imageblock_new_block(c),
-             *store = imageblock_new_block(c), *next = imageblock_new_block(c),
-             *done = imageblock_new_block(c);
-   nir_goto(&c->b, head);
-
-   c->b.cursor = nir_after_block(head);
-   nir_def *y = nir_load_reg(&c->b, ry);
-   nir_goto_if(&c->b, body, nir_ult(&c->b, y, ey), done);
-
-   c->b.cursor = nir_after_block(body);
-   nir_def *x = nir_load_reg(&c->b, rx);
-   y = nir_load_reg(&c->b, ry);
-   nir_def *tx = nir_iadd(&c->b, nir_channel(&c->b, dst, 0), x);
-   nir_def *ty = nir_iadd(&c->b, nir_channel(&c->b, dst, 1), y);
-   nir_def *inside = nir_iand(&c->b, nir_ult(&c->b, x, ex),
-                              nir_iand(&c->b, nir_ult(&c->b, tx, nir_channel(&c->b, size, 0)),
-                                       nir_ult(&c->b, ty, nir_channel(&c->b, size, 1))));
-   nir_goto_if(&c->b, store, inside, next);
-
-   c->b.cursor = nir_after_block(store);
-   nir_def *bx = nir_iadd(&c->b, nir_channel(&c->b, origin, 0), x);
-   nir_def *by = nir_iadd(&c->b, nir_channel(&c->b, origin, 1), y);
-   nir_def *off = nir_iadd(&c->b, base,
-                           nir_imul_imm(&c->b, nir_iadd(&c->b, nir_imul(&c->b, by, w), bx),
-                                        c->imageblock_data_size));
-   nir_def *v = nir_load_shared(&c->b, 4, bits, off, .base = 0, .align_mul = bits / 2);
-   nir_image_store(&c->b, image,
-                   nir_vec4(&c->b, tx, ty, nir_imm_int(&c->b, 0), nir_imm_int(&c->b, 0)),
-                   nir_imm_int(&c->b, 0), v, nir_imm_int(&c->b, 0),
-                   .image_dim = GLSL_SAMPLER_DIM_2D, .image_array = false,
-                   .src_type = bits == 16 ? nir_type_float16 : nir_type_float32);
-   nir_goto(&c->b, next);
-
-   c->b.cursor = nir_after_block(next);
-   nir_def *nx = nir_iadd_imm(&c->b, x, 1);
-   nir_def *wrap = nir_uge(&c->b, nx, ex);
-   nir_store_reg(&c->b, nir_bcsel(&c->b, wrap, nir_imm_int(&c->b, 0), nx), rx);
-   nir_store_reg(&c->b, nir_iadd(&c->b, y, nir_b2i32(&c->b, wrap)), ry);
-   nir_goto(&c->b, head);
-
-   c->b.cursor = nir_after_block(done);
+   /* the record; the whole threadgroup makes the store at the next barrier or the
+    * kernel's end (air_ib_flush)
+    */
+   nir_def *words[9] = {
+      nir_imm_int(&c->b, 1), image, base,
+      nir_channel(&c->b, origin, 0), nir_channel(&c->b, origin, 1),
+      nir_channel(&c->b, extent, 0), nir_channel(&c->b, extent, 1),
+      nir_channel(&c->b, dst, 0), nir_channel(&c->b, dst, 1),
+   };
+   const unsigned at = c->ib_record_base + slot * AIR_IB_RECORD_BYTES;
+   nir_store_shared(&c->b, nir_vec(&c->b, words + 1, 4), nir_imm_int(&c->b, at + 4),
+                    .base = 0, .align_mul = 4);
+   nir_store_shared(&c->b, nir_vec(&c->b, words + 5, 4), nir_imm_int(&c->b, at + 20),
+                    .base = 0, .align_mul = 4);
+   nir_store_shared(&c->b, words[0], nir_imm_int(&c->b, at), .base = 0, .align_mul = 4);
    return true;
+}
+
+/* -- slice stores --------------------------------------------------------
+ *
+ * QuartzCore calls air.write_imageblock_slice_to_texture_2d from one thread of
+ * the group (tid == 0) after a barrier; Apple's GPU stores the block itself. Made
+ * by that one thread here, it was a loop of up to 32 x 32 image stores a
+ * threadgroup in one lane: ~1.3 ms of GPU a dispatch, slower than the render
+ * passes the compute blurs replace (UI-PERF-PLAN.md Task 24, run-20261201-014240).
+ *
+ * So the call site only fills a record (imageblock_op), and every thread makes
+ * the store at the next point all of them reach: a threadgroup barrier
+ * (barrier_op, before it) or the kernel's end (ib_exit, which every return of the
+ * kernel's own body goes through). There each thread stores element i of each
+ * filled record for i from its local index, stepping by the threadgroup's size.
+ * The block is read and the texture written before anyone passes the barrier, as
+ * on Apple's GPU.
+ */
+
+/* the slice stores of the kernel's own body, a record each, found before any is
+ * translated: a barrier met first stores the ones after it in the module
+ */
+bool
+air_ib_scan(struct air_ctx *c, const struct air_function *f)
+{
+   c->ib_slices = 0;
+   c->ib_kernel_fn = f;
+   for (unsigned bi = 0; bi < f->num_blocks; bi++) {
+      const struct air_block *blk = &f->blocks[bi];
+      for (unsigned i = 0; i < blk->num_insts; i++) {
+         const struct air_inst *in = blk->insts[i];
+         if (in->op != AIR_OP_CALL || !in->num_operands)
+            continue;
+         const struct air_value *callee = in->operands[0];
+         if (callee->kind != AIR_VALUE_FUNCTION || !callee->name ||
+             strncmp(callee->name, "air.write_imageblock_slice_to_texture_2d.", 41))
+            continue;
+         if (c->ib_slices == AIR_IB_MAX_SLICES)
+            return air_error(c, "intrinsic: more than %u imageblock slice stores in a kernel",
+                             AIR_IB_MAX_SLICES);
+         /* the image a flush stores to is a constant slot, as everything that reads
+          * the NIR wants (compiler.cpp), unless the level is chosen at run time
+          */
+         struct air_ptr tex;
+         uint64_t lod = 0;
+         if (in->num_operands != 10 || !tex_handle(c, in, 1, AIR_PTR_TEXTURE, &tex))
+            return air_error(c, "intrinsic: an imageblock slice store whose texture is not "
+                                "the kernel's own argument");
+         const char *vt = strrchr(callee->name, '.');
+         c->ib_slice_bits[c->ib_slices] = vt && !strcmp(vt, ".v4f32") ? 32 : 16;
+         c->ib_slice_binding[c->ib_slices] = tex.binding;
+         c->ib_slice_level[c->ib_slices] = !air_const_uint(in->operands[7], &lod) || lod;
+         c->ib_slice_inst[c->ib_slices++] = in;
+      }
+   }
+   return true;
+}
+
+static void
+ib_barrier(struct air_ctx *c, nir_variable_mode modes)
+{
+   nir_barrier(&c->b, .execution_scope = SCOPE_WORKGROUP, .memory_scope = SCOPE_WORKGROUP,
+               .memory_semantics = NIR_MEMORY_ACQ_REL, .memory_modes = modes);
+}
+
+/* the kernel's first instructions: no record is filled */
+void
+air_ib_prologue(struct air_ctx *c)
+{
+   for (unsigned s = 0; s < c->ib_slices; s++)
+      nir_store_shared(&c->b, nir_imm_int(&c->b, 0),
+                       nir_imm_int(&c->b, c->ib_record_base + s * AIR_IB_RECORD_BYTES),
+                       .base = 0, .align_mul = 4);
+   ib_barrier(c, nir_var_mem_shared);
+}
+
+/* Every thread: the filled records' elements, a share each. Mid-kernel (at a
+ * barrier) the records are emptied for the next store, between barriers of their
+ * own, so that no thread reads a record another has already emptied and none is
+ * filled again before it is emptied. At the end nothing comes after.
+ */
+void
+air_ib_flush(struct air_ctx *c, bool mid_kernel)
+{
+   if (!c->ib_slices)
+      return;
+   ib_barrier(c, nir_var_mem_shared);
+   nir_def *rec[AIR_IB_MAX_SLICES][9];
+   for (unsigned s = 0; s < c->ib_slices; s++) {
+      const unsigned at = c->ib_record_base + s * AIR_IB_RECORD_BYTES;
+      rec[s][0] = nir_load_shared(&c->b, 1, 32, nir_imm_int(&c->b, at), .base = 0, .align_mul = 4);
+      nir_def *a = nir_load_shared(&c->b, 4, 32, nir_imm_int(&c->b, at + 4), .base = 0, .align_mul = 4);
+      nir_def *b = nir_load_shared(&c->b, 4, 32, nir_imm_int(&c->b, at + 20), .base = 0, .align_mul = 4);
+      for (unsigned k = 0; k < 4; k++) {
+         rec[s][1 + k] = nir_channel(&c->b, a, k);
+         rec[s][5 + k] = nir_channel(&c->b, b, k);
+      }
+   }
+   if (mid_kernel) {
+      ib_barrier(c, nir_var_mem_shared);
+      for (unsigned s = 0; s < c->ib_slices; s++)
+         nir_store_shared(&c->b, nir_imm_int(&c->b, 0),
+                          nir_imm_int(&c->b, c->ib_record_base + s * AIR_IB_RECORD_BYTES),
+                          .base = 0, .align_mul = 4);
+   }
+
+   nir_def *ws = nir_load_workgroup_size(&c->b);
+   nir_def *threads = nir_imul(&c->b, nir_imul(&c->b, nir_channel(&c->b, ws, 0),
+                                               nir_channel(&c->b, ws, 1)),
+                               nir_channel(&c->b, ws, 2));
+   nir_def *stride = imageblock_stride(c);
+   nir_builder entry = nir_builder_at(nir_before_impl(c->b.impl));
+
+   for (unsigned s = 0; s < c->ib_slices; s++) {
+      const unsigned bits = c->ib_slice_bits[s];
+      nir_def **r = rec[s];
+      nir_def *image = c->ib_slice_level[s] ? r[1] : nir_imm_int(&c->b, c->ib_slice_binding[s]);
+      nir_def *base = r[2];
+      nir_def *ox = r[3], *oy = r[4], *ex = r[5], *ey = r[6], *dx = r[7], *dy = r[8];
+      /* an empty record stores nothing: its count is 0 */
+      nir_def *count = nir_bcsel(&c->b, nir_ine_imm(&c->b, r[0], 0),
+                                 nir_imul(&c->b, ex, ey), nir_imm_int(&c->b, 0));
+      nir_def *ri = nir_decl_reg(&entry, 1, 32, 0);
+      nir_store_reg(&c->b, nir_load_local_invocation_index(&c->b), ri);
+
+      nir_block *head = imageblock_new_block(c), *body = imageblock_new_block(c),
+                *store = imageblock_new_block(c), *next = imageblock_new_block(c),
+                *done = imageblock_new_block(c);
+      nir_goto(&c->b, head);
+
+      c->b.cursor = nir_after_block(head);
+      nir_def *i = nir_load_reg(&c->b, ri);
+      nir_goto_if(&c->b, body, nir_ult(&c->b, i, count), done);
+
+      c->b.cursor = nir_after_block(body);
+      i = nir_load_reg(&c->b, ri);
+      nir_def *size = nir_image_size(&c->b, 2, 32, image, nir_imm_int(&c->b, 0),
+                                     .image_dim = GLSL_SAMPLER_DIM_2D);
+      nir_def *y = nir_udiv(&c->b, i, ex);
+      nir_def *x = nir_isub(&c->b, i, nir_imul(&c->b, y, ex));
+      nir_def *tx = nir_iadd(&c->b, dx, x), *ty = nir_iadd(&c->b, dy, y);
+      nir_def *inside = nir_iand(&c->b, nir_ult(&c->b, tx, nir_channel(&c->b, size, 0)),
+                                 nir_ult(&c->b, ty, nir_channel(&c->b, size, 1)));
+      nir_goto_if(&c->b, store, inside, next);
+
+      c->b.cursor = nir_after_block(store);
+      nir_def *bx = nir_iadd(&c->b, ox, x), *by = nir_iadd(&c->b, oy, y);
+      nir_def *off = nir_iadd(&c->b, base,
+                              nir_imul_imm(&c->b, nir_iadd(&c->b, nir_imul(&c->b, by, stride), bx),
+                                           c->imageblock_data_size));
+      nir_def *v = nir_load_shared(&c->b, 4, bits, off, .base = 0, .align_mul = bits / 2);
+      nir_image_store(&c->b, image,
+                      nir_vec4(&c->b, tx, ty, nir_imm_int(&c->b, 0), nir_imm_int(&c->b, 0)),
+                      nir_imm_int(&c->b, 0), v, nir_imm_int(&c->b, 0),
+                      .image_dim = GLSL_SAMPLER_DIM_2D, .image_array = false,
+                      .src_type = bits == 16 ? nir_type_float16 : nir_type_float32);
+      nir_goto(&c->b, next);
+
+      c->b.cursor = nir_after_block(next);
+      nir_store_reg(&c->b, nir_iadd(&c->b, nir_load_reg(&c->b, ri), threads), ri);
+      nir_goto(&c->b, head);
+
+      c->b.cursor = nir_after_block(done);
+   }
+   if (mid_kernel)
+      ib_barrier(c, nir_var_mem_shared | nir_var_image);
 }
 
 bool

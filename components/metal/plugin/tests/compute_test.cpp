@@ -645,7 +645,13 @@ TEST(a_texture_dispatch_that_does_not_fit_is_refused_before_anything_reaches_the
     CHECK(has(refused(r, texFillLike(), bind({}, {nullptr})), "tex_fill: no texture bound at index 0"));
     CHECK(has(refused(r, texFillLike(), bind({}, {f32.get()})), "texture 0 is R32Float (float); tex_fill stores through it as texture2d<uint>"));
     CHECK(has(refused(r, texFillLike(), bind({}, {rgba.get()})), "texture 0 is RGBA8Unorm (float); tex_fill stores through it as texture2d<uint>"));
-    CHECK(has(refused(r, texFillLike(), bind({}, {readOnly.get()})), "texture 0 was made without shader-write usage; tex_fill writes it"));
+    {
+        // shader-write usage is not asked for (Metal does not hold a kernel to it; QuartzCore's compute blurs store into
+        // textures made without it): an uncompressed texture made for reads alone is stored to
+        const uint32_t g[3] = {8, 4, 1}, l[3] = {8, 8, 1};
+        auto cb = r.queue->commandBuffer();
+        CHECK(cb->dispatch(texFillLike(), g, l, bind({}, {readOnly.get()})));
+    }
     {
         Kernel k = texFillLike();
         k.textures[0].dim = kTexDim3D;
@@ -987,7 +993,11 @@ TEST(the_three_texture_kernels_compiled_in_process_dispatch_on_the_fake) {
     // the refusals hold for the real kernels too
     CHECK(has(refused(r, copy->kernel, bind({}, {out.get()})), "tex_copy: no texture bound at index 1"));
     CHECK(has(refused(r, sample->kernel, bind({Binding{result.get(), 0}}, {rgba.get()})), "tex_sample_gid: no sampler bound at index 0"));
-    CHECK(has(refused(r, fill->kernel, bind({Binding{c.get(), 0}}, {in.get()})), "texture 0 was made without shader-write usage; tex_fill writes it"));
+    {
+        const uint32_t g[3] = {8, 4, 1}, l[3] = {8, 8, 1};   // no shader-write usage asked for (above)
+        auto cb = r.queue->commandBuffer();
+        CHECK(cb->dispatch(fill->kernel, g, l, bind({Binding{c.get(), 0}}, {in.get()})));
+    }
 }
 #endif
 

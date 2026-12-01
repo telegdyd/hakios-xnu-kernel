@@ -850,9 +850,8 @@ bool drawImage(const Stage& s, const Bindings& b, uint32_t i, const Texture** ou
         // (before A7XX nothing stores or loads UBWC through the IBO path, turnip's ubwc_possible, tu_image.cc:376-387)
         return refuse(why, name + " addresses texture " + n(i) + " as an image, and it is compressed: an image is loaded and stored through linear rows alone on this GPU");
     }
-    if (t.write && (tex->usage() & kTextureUsageWrite) == 0) {
-        return refuse(why, "texture " + n(i) + " was made without shader-write usage; " + name + " writes it");
-    }
+    // (shader-write usage is not asked for, as in a dispatch (compute.cpp): Metal does not hold a draw to it; the
+    // compressed refusal above is what a store needs)
     if (t.read && (tex->usage() & kTextureUsageRead) == 0) {
         return refuse(why, "texture " + n(i) + " was made without shader-read usage; " + name + " loads from it");
     }

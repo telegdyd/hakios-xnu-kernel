@@ -5745,6 +5745,19 @@ translate_body(struct air_ctx *c)
     */
    _mesa_hash_table_insert(c->blocks, &f->blocks[0], nir_start_block(c->b.impl));
 
+   /* a kernel whose slice stores the threadgroup makes (air_intrinsics.c, "slice
+    * stores"): its records start empty, and every return goes through one block
+    * where the threadgroup makes the stores still filled
+    */
+   const bool ib_kernel = c->ib_slices && f == c->ib_kernel_fn;
+   if (ib_kernel) {
+      c->b.cursor = nir_after_block(nir_start_block(c->b.impl));
+      air_ib_prologue(c);
+      c->ib_exit = nir_block_create(c->nir);
+      exec_list_push_tail(&c->b.impl->body, &c->ib_exit->cf_node.node);
+      c->ib_exit->cf_node.parent = &c->b.impl->cf_node;
+   }
+
    unsigned *order = rzalloc_array(c->mem_ctx, unsigned, MAX2(f->num_blocks, 1));
    unsigned num_order = reverse_post_order(c, f, order);
 
@@ -5852,7 +5865,7 @@ translate_body(struct air_ctx *c)
       case AIR_OP_RET:
          if (!emit_return(c, term))
             return false;
-         nir_goto(&c->b, c->b.impl->end_block);
+         nir_goto(&c->b, ib_kernel ? c->ib_exit : c->b.impl->end_block);
          break;
       case AIR_OP_BR:
          if (term->num_targets == 1) {
@@ -5997,6 +6010,12 @@ translate_body(struct air_ctx *c)
             strcat(c->error, where);
          return false;
       }
+   }
+
+   if (ib_kernel) {
+      c->b.cursor = nir_after_block(c->ib_exit);
+      air_ib_flush(c, false);
+      nir_goto(&c->b, c->b.impl->end_block);
    }
 
    /* the phi stores, now that every value exists */
@@ -7024,6 +7043,11 @@ air_to_nir(void *mem_ctx, const void *bitcode, size_t size, const char *entry_po
       if (c.tg_param_plus1)
          air_error(&c, "interface: an imageblock and a threadgroup buffer in one kernel");
       c.shared_size = ALIGN_POT(c.shared_size, 16);
+      /* the slice stores' records first (air_intrinsics.c, "slice stores"), then the block */
+      if (air_ib_scan(&c, c.fn)) {
+         c.ib_record_base = c.shared_size;
+         c.shared_size += c.ib_slices * AIR_IB_RECORD_BYTES;
+      }
       c.imageblock_base = c.shared_size;
       c.info->imageblock_base = c.shared_size;
       c.info->imageblock_data_size = c.imageblock_data_size;

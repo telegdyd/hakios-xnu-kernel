@@ -235,9 +235,10 @@ TEST(a_threadgroup_argument_starts_past_the_static_arrays) {
     if (fill) CHECK(!fill->hasThreadgroupArg);
 }
 
-// An explicit imageblock (QuartzCore's compute blurs): threadgroup memory past the static arrays, an element of 8 bytes
-// (half4) for each thread, stored to the texture by a loop in the one thread that asks (stl in, ldl and stib out). The
-// dispatch is given imageblockBase + width * height * 8 bytes.
+// An explicit imageblock (QuartzCore's compute blurs): threadgroup memory past the static arrays and its slice store's
+// record (48 bytes), an element of 8 bytes (half4) for each thread; the one thread that asks fills the record and the
+// threadgroup stores the block at the kernel's end (stl in, ldl and stib out). The dispatch is given imageblockBase +
+// max(32, width) * height * 8 bytes.
 TEST(an_explicit_imageblock_is_threadgroup_memory_stored_by_a_loop) {
     if (!hasCompiler()) {
         std::printf("       (no compiler in this build: the imageblock did not run)\n");
@@ -246,7 +247,7 @@ TEST(an_explicit_imageblock_is_threadgroup_memory_stored_by_a_loop) {
     auto k = compareWithFixture("ib_store", kernels::ib_store_air, "ib_store", "stl.u16");
     if (k) {
         CHECK_EQ(k->imageblockDataSize, 8u);
-        CHECK_EQ(k->imageblockBase, 0u);
+        CHECK_EQ(k->imageblockBase, 48u);
         CHECK(!k->hasThreadgroupArg);
         CHECK(k->listing.find("ldl.u16") != std::string::npos);
         CHECK(k->listing.find("stib") != std::string::npos);

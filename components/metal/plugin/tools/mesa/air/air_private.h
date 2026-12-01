@@ -277,11 +277,29 @@ struct air_ctx {
 
    /* A kernel's explicit imageblock (Metal's imageblock<T, imageblock_layout_explicit>),
     * kept in threadgroup memory past the static arrays: element (x, y) is at
-    * imageblock_base + (y * threads_per_threadgroup.x + x) * imageblock_data_size.
+    * imageblock_base + (y * max(32, threads_per_threadgroup.x) + x) * imageblock_data_size.
     * imageblock_data_size is 0 when the kernel has none.
     */
    unsigned imageblock_data_size;
    unsigned imageblock_base;
+
+   /* The kernel's slice stores (air.write_imageblock_slice_to_texture_2d), made by
+    * the whole threadgroup (air_intrinsics.c, "slice stores"): the call site, in the
+    * one thread that calls it, fills a record in threadgroup memory from
+    * ib_record_base, and every thread stores its share of each filled record at
+    * the next threadgroup barrier and at the kernel's end (ib_exit). One record a
+    * call site, in the order air_ib_scan found them.
+    */
+#define AIR_IB_MAX_SLICES 4
+#define AIR_IB_RECORD_BYTES 48
+   unsigned ib_slices;
+   const struct air_inst *ib_slice_inst[AIR_IB_MAX_SLICES];
+   unsigned ib_slice_bits[AIR_IB_MAX_SLICES];
+   unsigned ib_slice_binding[AIR_IB_MAX_SLICES];   /* the texture's image slot */
+   bool ib_slice_level[AIR_IB_MAX_SLICES];         /* a level chosen at run time: the record's image */
+   unsigned ib_record_base;
+   const struct air_function *ib_kernel_fn;
+   struct nir_block *ib_exit;
 
    /* module-scope variables, by their air_global */
    struct hash_table *globals;
@@ -333,6 +351,9 @@ struct air_ptr air_ptr_add(struct air_ctx *c, struct air_ptr ptr, nir_def *bytes
 
 /* air.* and llvm.* calls; the result is set on the instruction by the callee */
 bool air_translate_call(struct air_ctx *c, const struct air_inst *in, const char *name);
+bool air_ib_scan(struct air_ctx *c, const struct air_function *f);
+void air_ib_prologue(struct air_ctx *c);
+void air_ib_flush(struct air_ctx *c, bool mid_kernel);
 /* a call of a function defined in this module, folded in by nir_inline_functions */
 bool air_call_in_module(struct air_ctx *c, const struct air_inst *in, const char *name);
 

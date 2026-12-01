@@ -409,10 +409,11 @@ struct air_shader_info {
 
    /* A compute kernel's explicit imageblock: an element of imageblock_data_size
     * bytes for each (x, y) of the encoder's imageblock, row by row, in threadgroup
-    * memory from imageblock_base. Its rows are threads_per_threadgroup.x wide,
-    * Metal's default imageblock size, so the runtime gives the dispatch
-    * imageblock_base + width * height * imageblock_data_size bytes and refuses an
-    * imageblock (setImageblockWidth:height:) of any other width. 0 when none.
+    * memory from imageblock_base. Its rows are max(32, threads_per_threadgroup.x)
+    * apart, so the runtime gives the dispatch imageblock_base + that * height *
+    * imageblock_data_size bytes and refuses a wider imageblock
+    * (setImageblockWidth:height:). Under imageblock_base are the slice stores'
+    * records (air_intrinsics.c). 0 when none.
     */
    unsigned imageblock_data_size;
    unsigned imageblock_base;

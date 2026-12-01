@@ -240,9 +240,9 @@ bool encodeAny(pm4::Stream& stream, const Kernel& k, const uint32_t groups[3], u
                 return refuse(why, std::string(k.name) + " addresses texture " + n(i) + " as an image, and it is compressed: " +
                                        "an image is loaded and stored through linear rows alone on this GPU");
             }
-            if (t.write && (tex->usage() & kTextureUsageWrite) == 0) {
-                return refuse(why, "texture " + n(i) + " was made without shader-write usage; " + k.name + " writes it");
-            }
+            // (shader-write usage is not asked for: Metal does not hold a kernel to it, and QuartzCore's compute blurs
+            // store their imageblocks into textures made for render targets and reads alone. What a store needs is
+            // linear rows, which the compressed refusal above keeps.)
             if (t.read && (tex->usage() & kTextureUsageRead) == 0) {
                 return refuse(why, "texture " + n(i) + " was made without shader-read usage; " + k.name + " loads from it");
             }
@@ -299,9 +299,9 @@ bool encodeAny(pm4::Stream& stream, const Kernel& k, const uint32_t groups[3], u
                 if (tex == nullptr) {
                     return refuse(why, std::string(k.name) + ": no texture bound at index " + n(t) + " (it stores to its mip levels)");
                 }
-                if (tex->type() != TextureType::k2D || tex->compressed() || (tex->usage() & kTextureUsageWrite) == 0) {
+                if (tex->type() != TextureType::k2D || tex->compressed()) {
                     return refuse(why, std::string(k.name) + " stores to the mip levels of texture " + n(t) +
-                                           ": a linear 2D texture made with shader-write usage is what that takes");
+                                           ": a linear 2D texture is what that takes");
                 }
                 d = level < tex->levels() ? tex->storageDescriptor(level) : bufferIbo(table + kTableHoleAt, 1);
             } else {

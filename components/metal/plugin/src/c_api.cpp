@@ -1094,18 +1094,20 @@ int dispatchWith(hakios_metal_cb* cb, hakios_metal_kernel* k, const uint32_t thr
     // the encoder's threadgroup memory goes past the kernel's static arrays, where the front end put the argument
     if (k->kernel->hasThreadgroupArg) b.sharedBytes = k->kernel->threadgroupArgBase + cb->threadgroupLength;
     // an explicit imageblock goes there too, the encoder's size (setImageblockWidth:height:) or the threadgroup's. Its
-    // rows are the threadgroup's width in the kernel (the front end's layout), so another width cannot be given.
+    // rows are max(32, the threadgroup's width) apart in the kernel (the front end's layout: 32 is an Apple tile's
+    // width, the widest imageblock Metal sets; QuartzCore's variable blurs set 32 over threadgroups 20 wide).
     if (k->kernel->imageblockDataSize != 0) {
         const uint32_t w = cb->imageblockWidth != 0 ? cb->imageblockWidth : threads[0];
         const uint32_t h = cb->imageblockHeight != 0 ? cb->imageblockHeight : threads[1];
-        if (w != threads[0]) {
+        const uint32_t stride = std::max<uint32_t>(32, threads[0]);
+        if (w > stride) {
             const std::string why = k->kernel->name + ": an imageblock " + std::to_string(w) + " wide over threadgroups " +
-                                    std::to_string(threads[0]) + " wide; its rows are the threadgroup's width here";
+                                    std::to_string(threads[0]) + " wide; its rows are max(32, the threadgroup's width) here";
             failed(why);
             cb->cb->refuse(why);
             return -1;
         }
-        b.sharedBytes = k->kernel->imageblockBase + w * h * k->kernel->imageblockDataSize;
+        b.sharedBytes = k->kernel->imageblockBase + stride * h * k->kernel->imageblockDataSize;
     }
     b.levelImage = k->kernel->levelImage;
     // the members of its argument buffers, from what the sets hold, at the indices the front end gave them

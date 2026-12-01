@@ -4172,8 +4172,7 @@ TEST(a_draw_stores_through_an_image_in_the_3d_ibo_table) {
     Bindings ro;
     ro.textures = {nullptr, readOnly.get()};
     Encoded eRo(r, p, pass, wholeDraw(), render::Options{}, Bindings{}, ro);
-    CHECK(!eRo.ok);
-    expectRefusal(eRo.error, "texture 1 was made without shader-write usage; tri_flat_fs_air writes it");
+    CHECK(eRo.ok);   // shader-write usage is not asked for (Metal does not hold a draw to it)
     Program u = p;
     u.fs.k.textures[1].element = kElemUint;
     Encoded eU(r, u, pass, wholeDraw(), render::Options{}, Bindings{}, fsb);
