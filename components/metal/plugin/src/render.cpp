@@ -2497,6 +2497,7 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
             if (!groups->persist(all.data(), uint32_t(all.size()), &base, &pipeHolder, why)) {
                 return false;
             }
+            if (drawprof::on) drawprof::groupSetsMade++;
             auto set = std::make_unique<ProgramMemo::GroupSet>();
             set->key = tPipeKey;
             set->holder = pipeHolder;
@@ -3682,6 +3683,11 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
         return refuseWork(why);
     }
     if (clock.last != 0) clock.last = drawprof::now();
+    if (drawprof::on) {
+        const drawprof::Way way = useGroups ? drawprof::kWayGroups : gmem ? drawprof::kWayGmem : dual ? drawprof::kWayDual : drawprof::kWayOff;
+        drawprof::ways[way]++;
+        drawprof::wayWords[way] += body.size();
+    }
     if (dual) {
         // the same draw for sysmem: its table the same words but for a fetch's descriptor, which reads memory there
         Piece sysTable = table;

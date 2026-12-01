@@ -7090,6 +7090,16 @@ hm_fps_note(BOOL present, double gpu, double latency, hakios_metal_cb *cb)
 				hm_print("fps: ... core draw by section over %u draws, us each: %s; %.1f in all (a clock read %.0f ns, ~17 a draw)\n", timed,
 					 [line UTF8String], sum, readNs);
 			}
+			/* which way the draws' state went (DRAW-STATE-PLAN.md A1): in groups, or in the stream and why, with the words a draw of each */
+			unsigned long long ways[9];
+			hakios_metal_draw_ways(ways);
+			if (ways[0] + ways[1] + ways[2] + ways[3] != 0) {
+				#define HM_PER(i) (ways[i] ? (double)ways[4 + (i)] / ways[i] : 0.0)
+				hm_print("fps: ... draw state: %llu draws in groups (%.0f words each), %llu in GMEM passes (%.0f), %llu in passes recorded both ways (%.0f), "
+					 "%llu with groups off (%.0f); %llu pipeline group sets made\n",
+					 ways[0], HM_PER(0), ways[1], HM_PER(1), ways[2], HM_PER(2), ways[3], HM_PER(3), ways[8]);
+				#undef HM_PER
+			}
 		}
 		if (hm_sampling()) hm_sample_report();
 		if (hm_timeline_on() && hm_fps.sampledBytes[0] + hm_fps.sampledBytes[1] + hm_fps.sampledBytes[2] + hm_fps.sampledBytes[3] + hm_fps.sampledBytes[4] +
