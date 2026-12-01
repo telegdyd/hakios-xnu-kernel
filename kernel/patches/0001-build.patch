@@ -99,7 +99,7 @@ diff --git a/bsd/conf/Makefile.template b/bsd/conf/Makefile.template
 diff --git a/bsd/conf/files b/bsd/conf/files
 --- a/bsd/conf/files
 +++ b/bsd/conf/files
-@@ -108,6 +108,67 @@ bsd/dev/munge.c 			optional config_requires_u32_munging
+@@ -108,6 +108,68 @@ bsd/dev/munge.c 			optional config_requires_u32_munging
  bsd/dev/unix_startup.c			standard
  
  bsd/dev/monotonic.c         optional config_cpu_counters
@@ -124,6 +124,7 @@ diff --git a/bsd/conf/files b/bsd/conf/files
 +bsd/dev/board/usb_net.c	standard
 +bsd/dev/board/apple80211.c	standard
 +bsd/dev/board/cpufreq.c	standard
++bsd/dev/board/hakios_pmu.c	standard
 +bsd/dev/board/scmi_perf.c	standard
 +bsd/dev/board/ddr.c	standard
 +bsd/dev/board/soc_sleep.c	standard
@@ -167,7 +168,7 @@ diff --git a/bsd/conf/files b/bsd/conf/files
  
  bsd/libkern/crc32.c			standard
  bsd/libkern/random.c			standard
-@@ -155,6 +215,52 @@ bsd/miscfs/devfs/devfs_vfsops.c		optional devfs
+@@ -155,6 +217,52 @@ bsd/miscfs/devfs/devfs_vfsops.c		optional devfs
  bsd/miscfs/mockfs/mockfs_fsnode.c	optional mockfs
  bsd/miscfs/mockfs/mockfs_vfsops.c	optional mockfs
  bsd/miscfs/mockfs/mockfs_vnops.c	optional mockfs
@@ -220,7 +221,7 @@ diff --git a/bsd/conf/files b/bsd/conf/files
  
  bsd/miscfs/routefs/routefs_ops.c	optional routefs
  
-@@ -380,6 +486,7 @@ bsd/security/audit/audit_syscalls.c		standard
+@@ -380,6 +488,7 @@ bsd/security/audit/audit_syscalls.c		standard
  bsd/security/audit/audit_worker.c		optional config_audit
  
  bsd/pthread/pthread_shims.c		standard
@@ -228,7 +229,7 @@ diff --git a/bsd/conf/files b/bsd/conf/files
  bsd/pthread/pthread_priority.c		standard
  bsd/pthread/pthread_workqueue.c		standard
  
-@@ -403,6 +510,7 @@ bsd/kern/kern_debug.c			standard
+@@ -403,6 +512,7 @@ bsd/kern/kern_debug.c			standard
  bsd/kern/kern_symfile.c			standard
  bsd/kern/kern_descrip.c			standard
  bsd/kern/kern_guarded.c			standard

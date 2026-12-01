@@ -1,10 +1,11 @@
 /*
  * uibench: drive the screen through a list of steps, checking each one landed, and measure it.
  *
- *   usage: uibench run STEPS [quiet MS] [settle MS] [idle S] [prof] [timeline]    run STEPS in order
+ *   usage: uibench run STEPS [quiet MS] [settle MS] [idle S] [prof] [timeline] [pmu]
  *                                                   (first waiting at most idle S, 30, for the system to be quiet;
  *                                                   prof: backboardd's CPU profile of the steps after the last line;
- *                                                   timeline: active step windows in the clock used by catrace)
+ *                                                   timeline: active step windows in the clock used by catrace;
+ *                                                   pmu: UI thread counter snapshots before and after each gesture)
  *          uibench state                                what the screen is now (SpringBoard's answer)
  *          uibench do ACTION...                         one action (as in a step), then the state
  *          uibench catrace BACKBOARDD_PID SECONDS        QuartzCore frame and transaction markers (Darwin 27.2)
@@ -33,6 +34,7 @@
  * Gestures are written to /dev/hakios-touch in one go with each sample's time: the kernel posts them then
  * (board/input.c), with those times, so a swipe is the same swipe however busy the system is.
  */
+#include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <mach/mach_time.h>
@@ -83,6 +85,25 @@ static int device = -1;
 static mach_timebase_info_data_t timebase;
 static unsigned quiet_ms = 120, settle_ms = 3000;
 static bool timeline_on;
+static bool pmu_on;
+
+static void
+pmu_snapshot(char *out, size_t size)
+{
+	size_t length = size;
+	if (sysctlbyname("kern.hakios.pmu", out, &length, NULL, 0) != 0) {
+		snprintf(out, size, "error %s\n", strerror(errno));
+	}
+}
+
+static void
+pmu_print(const char *step, const char *edge, char *snapshot)
+{
+	char *line;
+	while ((line = strsep(&snapshot, "\n")) != NULL && *line != '\0') {
+		printf("pmu %s %s %s\n", step, edge, line);
+	}
+}
 
 static uint64_t
 ms_to_abs(double ms)
@@ -1521,6 +1542,10 @@ run(const char *path)
 		if (history == NULL) {
 			frame_step(frames, sizeof(frames));
 		}
+		char pmu_before[4096], pmu_after[sizeof(pmu_before)];
+		if (pmu_on && input_action) {
+			pmu_snapshot(pmu_before, sizeof(pmu_before));
+		}
 		started = mach_absolute_time();
 		start = abs_to_ms(started);
 		if (!act(w, nw, &s, why, sizeof(why))) {
@@ -1537,6 +1562,9 @@ run(const char *path)
 		}
 		was_still = wait_still_after(start, &still, input_action ? abs_to_ms(released) - 10 : 0);
 		ended = mach_absolute_time();
+		if (pmu_on && input_action) {
+			pmu_snapshot(pmu_after, sizeof(pmu_after));
+		}
 		if (!tap_action) {
 			if (history == NULL) {
 				frame_step(frames, sizeof(frames));
@@ -1571,6 +1599,9 @@ run(const char *path)
 			if (was_still && frame_last() > ended) {
 				was_still = wait_still_after(start, &still, abs_to_ms(released) - 10);
 				ended = mach_absolute_time();
+				if (pmu_on) {
+					pmu_snapshot(pmu_after, sizeof(pmu_after));
+				}
 				screen_grid(&grid_after);
 				moved = grid_moved(&grid_before, &grid_after);
 			}
@@ -1600,6 +1631,10 @@ run(const char *path)
 			}
 		} else {
 			frames_summary(frames, fsum, sizeof(fsum));
+		}
+		if (pmu_on && input_action) {
+			pmu_print(field[0], "begin", pmu_before);
+			pmu_print(field[0], "end", pmu_after);
 		}
 		cpu_top(cpu, sizeof(cpu));
 		passed += ok;
@@ -1656,6 +1691,8 @@ main(int argc, char **argv)
 				prof_on = true;
 			} else if (strcmp(argv[i], "timeline") == 0) {
 				timeline_on = true;
+			} else if (strcmp(argv[i], "pmu") == 0) {
+				pmu_on = true;
 			} else if (i + 1 >= argc) {
 				break;
 			} else if (strcmp(argv[i], "quiet") == 0) {
@@ -1682,7 +1719,7 @@ main(int argc, char **argv)
 		print_state("", &s);
 		return 0;
 	}
-	fprintf(stderr, "usage: uibench run STEPS [quiet MS] [settle MS] [idle S] [prof] [timeline]\n"
+	fprintf(stderr, "usage: uibench run STEPS [quiet MS] [settle MS] [idle S] [prof] [timeline] [pmu]\n"
 	    "       uibench state | uibench do ACTION... | uibench catrace BACKBOARDD_PID SECONDS\n");
 	return 2;
 }

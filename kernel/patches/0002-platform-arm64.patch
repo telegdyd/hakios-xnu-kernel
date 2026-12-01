@@ -527,6 +527,17 @@ diff --git a/osfmk/arm/rtclock.c b/osfmk/arm/rtclock.c
  }
  
  void
+diff --git a/osfmk/arm64/Makefile b/osfmk/arm64/Makefile
+--- a/osfmk/arm64/Makefile
++++ b/osfmk/arm64/Makefile
+@@ -47,6 +47,7 @@ INSTALL_SF_MD_LCL_LIST = \
+ # Headers used to compile xnu
+ EXPORT_MD_LIST = \
+ 	cpc_arm64.h \
++	hakios_pmu.h \
+ 	hv_hvc.h \
+ 	lowglobals.h \
+ 	machine_cpuid.h \
 diff --git a/osfmk/arm64/corecrypto/arm64_isa_compatibility.h b/osfmk/arm64/corecrypto/arm64_isa_compatibility.h
 --- a/osfmk/arm64/corecrypto/arm64_isa_compatibility.h
 +++ b/osfmk/arm64/corecrypto/arm64_isa_compatibility.h
@@ -1348,6 +1359,28 @@ diff --git a/osfmk/arm64/pac_asm.h b/osfmk/arm64/pac_asm.h
  
  /*
   * For pacga diversification we always put the tag type in the
+diff --git a/osfmk/arm64/pcb.c b/osfmk/arm64/pcb.c
+--- a/osfmk/arm64/pcb.c
++++ b/osfmk/arm64/pcb.c
+@@ -46,6 +46,7 @@
+ #include <kern/startup.h>
+ 
+ #include <machine/atomic.h>
++#include <arm64/hakios_pmu.h>
+ #include <arm64/proc_reg.h>
+ #include <arm64/machine_machdep.h>
+ #include <arm64/x86_64_compat.h>
+@@ -438,6 +439,10 @@ machine_switch_pmap_and_extended_context(thread_t old, thread_t new)
+ {
+ 	pmap_t new_pmap;
+ 
++	if (__improbable(hakios_pmu_enabled)) {
++		hakios_pmu_switch(old, new);
++	}
++
+ 
+ 
+ 
 diff --git a/osfmk/arm64/proc_reg.h b/osfmk/arm64/proc_reg.h
 --- a/osfmk/arm64/proc_reg.h
 +++ b/osfmk/arm64/proc_reg.h
@@ -1418,7 +1451,15 @@ diff --git a/osfmk/arm64/proc_reg.h b/osfmk/arm64/proc_reg.h
 diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
 --- a/osfmk/arm64/sleh.c
 +++ b/osfmk/arm64/sleh.c
-@@ -168,6 +168,7 @@ static void handle_bti_fail(arm_saved_state_t *state, uint64_t esr);
+@@ -68,6 +68,7 @@
+ #include <sys/errno.h>
+ #include <sys/kdebug.h>
+ #include <sys/code_signing.h>
++#include <arm64/hakios_pmu.h>
+ #include <sys/reason.h>
+ #include <kperf/kperf.h>
+ 
+@@ -168,6 +169,7 @@ static void handle_bti_fail(arm_saved_state_t *state, uint64_t esr);
  extern kern_return_t arm_fast_fault(pmap_t, vm_map_address_t, vm_prot_t, bool, bool);
  
  static void handle_uncategorized(arm_saved_state_t *);
@@ -1426,7 +1467,7 @@ diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
  
  static void handle_kernel_breakpoint(arm_saved_state_t *, uint64_t);
  
-@@ -184,6 +185,7 @@ static int is_alignment_fault(fault_status_t);
+@@ -184,6 +186,7 @@ static int is_alignment_fault(fault_status_t);
  typedef void (*abort_handler_t)(arm_saved_state_t *, uint64_t, vm_offset_t, fault_status_t, vm_prot_t, expected_fault_handler_t);
  static void handle_user_abort(arm_saved_state_t *, uint64_t, vm_offset_t, fault_status_t, vm_prot_t, expected_fault_handler_t);
  static void handle_kernel_abort(arm_saved_state_t *, uint64_t, vm_offset_t, fault_status_t, vm_prot_t, expected_fault_handler_t);
@@ -1434,7 +1475,7 @@ diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
  
  static void handle_pc_align(arm_saved_state_t *ss) __dead2;
  static void handle_sp_align(arm_saved_state_t *ss) __dead2;
-@@ -766,6 +768,8 @@ is_platform_error(uint64_t esr)
+@@ -766,6 +769,8 @@ is_platform_error(uint64_t esr)
  	       is_table_walk_error(fault_code);
  }
  
@@ -1443,7 +1484,7 @@ diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
  void
  sleh_synchronous(arm_context_t *context, uint64_t esr, vm_offset_t far, __unused bool did_initiate_panic_lockdown)
  {
-@@ -804,6 +808,23 @@ sleh_synchronous(arm_context_t *context, uint64_t esr, vm_offset_t far, __unused
+@@ -804,6 +809,23 @@ sleh_synchronous(arm_context_t *context, uint64_t esr, vm_offset_t far, __unused
  #endif
  	bool is_user = PSR64_IS_USER(get_saved_state_cpsr(state));
  
@@ -1467,7 +1508,7 @@ diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
  #if CONFIG_SPTM
  	// Lockdown should only be initiated for kernel exceptions
  	assert(!(is_user && did_initiate_panic_lockdown));
-@@ -895,6 +916,15 @@ sleh_synchronous(arm_context_t *context, uint64_t esr, vm_offset_t far, __unused
+@@ -895,6 +917,15 @@ sleh_synchronous(arm_context_t *context, uint64_t esr, vm_offset_t far, __unused
  	}
  #endif /* CONFIG_XNUPOST */
  
@@ -1483,7 +1524,7 @@ diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
  	if (__improbable(is_platform_error(esr))) {
  		/*
  		 * Must gather error info in platform error handler before
-@@ -1010,6 +1040,10 @@ sleh_synchronous(arm_context_t *context, uint64_t esr, vm_offset_t far, __unused
+@@ -1010,6 +1041,10 @@ sleh_synchronous(arm_context_t *context, uint64_t esr, vm_offset_t far, __unused
  			break;
  		}
  #endif /* CONFIG_XNUPOST */
@@ -1494,7 +1535,18 @@ diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
  		handle_uncategorized(&context->ss);
  		break;
  
-@@ -2989,7 +3023,10 @@ handle_simd_trap(arm_saved_state_t *state, uint64_t esr)
+@@ -1952,6 +1987,10 @@ handle_user_abort(arm_saved_state_t *state, uint64_t esr, vm_offset_t fault_addr
+ 		vm_offset_t     vm_fault_addr = fault_addr;
+ 		kern_return_t   result = KERN_FAILURE;
+ 
++		if (__improbable(hakios_pmu_enabled)) {
++			hakios_pmu_user_fault();
++		}
++
+ 		assert(map != kernel_map);
+ 
+ 		if (!(fault_type & VM_PROT_EXECUTE)) {
+@@ -2989,7 +3028,10 @@ handle_simd_trap(arm_saved_state_t *state, uint64_t esr)
  	uint32_t                   instr     = 0;
  
  	if (PSR64_IS_KERNEL(get_saved_state_cpsr(state))) {
@@ -1506,7 +1558,7 @@ diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
  	}
  
  	COPYIN(get_saved_state_pc(state), (char *)&instr, sizeof(instr));
-@@ -3236,12 +3273,23 @@ sleh_interrupt_handler_epilogue(void)
+@@ -3236,12 +3278,23 @@ sleh_interrupt_handler_epilogue(void)
  	recount_leave_interrupt();
  }
  
@@ -1530,7 +1582,7 @@ diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
  	sp = get_saved_state_sp(&context->ss);
  	vm_offset_t kstackptr = (vm_offset_t)thread->machine.kstackptr;
  	kernel_stack_bottom = round_page(kstackptr) - KERNEL_STACK_SIZE;
-@@ -3432,3 +3480,128 @@ sleh_panic_lockdown_should_initiate_el1_sp0_sync(uint64_t esr, uint64_t elr,
+@@ -3432,3 +3485,128 @@ sleh_panic_lockdown_should_initiate_el1_sp0_sync(uint64_t esr, uint64_t elr,
  }
  __SECURITY_STACK_DISALLOWED_POP
  #endif /* CONFIG_SPTM */
@@ -2257,7 +2309,7 @@ diff --git a/pexpert/gen/bootargs.c b/pexpert/gen/bootargs.c
  #if defined(CONFIG_XNUPOST)
  #include <tests/xnupost.h>
  #endif
-@@ -194,7 +200,13 @@
+@@ -194,7 +200,13 @@ PE_parse_boot_argn(
  	void            *arg_ptr,
  	int                     max_len)
  {
@@ -2272,7 +2324,7 @@ diff --git a/pexpert/gen/bootargs.c b/pexpert/gen/bootargs.c
  }
  
  boolean_t
-@@ -214,7 +226,13 @@
+@@ -214,7 +226,13 @@ PE_parse_boot_arg_str(
  	char            *arg_ptr,
  	int                     strlen)
  {
