@@ -173,6 +173,7 @@ FakeGpu::Harness* gHarness = nullptr;
 FakeGpu::FakeGpu(bool async, uint32_t delayUs, bool recovers, uint32_t chipId)
     : gmem_(chipInfo(chipId) ? chipInfo(chipId)->gmemBytes : 0), chipId_(chipId),
       async_(async), recovers_(recovers), delayUs_(delayUs) {
+    hlsqInvalidate_ = chipId == kChipA730.id ? registerOffset(kChipA730, Register::HLSQ_INVALIDATE_CMD) : uint32_t(a6xx::REG_A6XX_HLSQ_INVALIDATE_CMD);
     if (gHarness != nullptr) {
         harness_ = gHarness;
         harnessIndex_ = harness_->live.size();
@@ -583,6 +584,9 @@ bool FakeGpu::loadState(uint32_t opcode, const uint32_t* p, uint32_t count) {
             ConstLoad c{dstOff, units, src == SS6_DIRECT, {}};
             const uint32_t* w = src == SS6_DIRECT ? p + 3 : reinterpret_cast<const uint32_t*>(at(from, uint64_t(units) * 16));
             if (w != nullptr) c.words.assign(w, w + units * 4);
+            if (xs != nullptr) {
+                for (size_t j = 0; j < c.words.size(); j++) xs->constFile[4 * dstOff + uint32_t(j)] = c.words[j];
+            }
             (xs ? xs->consts : cs_.consts).push_back(std::move(c));
         }
         break;
@@ -2435,6 +2439,11 @@ bool FakeGpu::executeWords(const uint32_t* w, uint32_t words, int depth) {
             for (uint32_t j = 0; j < h.count; j++) {
                 regs_[h.reg + j] = p[j];   // kept as written; a dispatch or a draw is checked against them
                 written_.insert(h.reg + j);
+                if (h.reg + j == hlsqInvalidate_) {
+                    // (a stage's state invalidated: its constant file is what the loads after this put there)
+                    if (p[j] & A6XX_HLSQ_INVALIDATE_CMD_VS_STATE) vs_.constFile.clear();
+                    if (p[j] & A6XX_HLSQ_INVALIDATE_CMD_FS_STATE) fs_.constFile.clear();
+                }
                 if (h.reg + j == REG_A6XX_RB_CCU_CNTL) {
                     // "isn't pipelined" (tu_cmd_buffer.cc:373-377): both witnesses write it right after a CP_WAIT_FOR_IDLE
                     ccuCntlWritten_ = true;
@@ -3069,10 +3078,8 @@ void FakeGpu::snapshot() {
             put64(base + kKeyUbo + 4 * i, x.ubos[i].base);
             m[base + kKeyUbo + 4 * i + 2] = x.ubos[i].vec4s;
         }
-        // the constant file as the loads left it, the last one over a vec4 winning
-        for (const ConstLoad& c : x.consts) {
-            for (size_t j = 0; j < c.words.size(); j++) m[base + kKeyConst + 4ull * c.dstOffVec4 + j] = c.words[j];
-        }
+        // the constant file as the loads since the stage's last invalidate left it, the last one over a vec4 winning
+        for (const auto& [word, v] : x.constFile) m[base + kKeyConst + word] = v;
     };
     stage(kKeyStage + (1ull << 28), vs_);
     stage(kKeyStage + (2ull << 28), fs_);

@@ -299,7 +299,11 @@ private:
         bool programLoaded = false;
         uint64_t programFrom = 0;
         uint32_t programUnits = 0;
-        std::vector<ConstLoad> consts;
+        std::vector<ConstLoad> consts;   // this draw's loads (emptied at each draw: what its constlen is checked against)
+        // ...and the constant file as every load since the stage's last HLSQ_INVALIDATE_CMD left it, word by word: what
+        // the next draw finds, loaded by it or not -- a draw whose program groups the firmware skips (turnip's VS and FS
+        // groups hold the immediates) runs with what the draw before it loaded. The equivalence harness compares this.
+        std::map<uint32_t, uint32_t> constFile;
         bool sampLoaded = false, texLoaded = false;
         uint64_t sampFrom = 0, texFrom = 0;
         uint32_t sampUnits = 0, texUnits = 0;
@@ -416,6 +420,8 @@ private:
     bool binning_ = false;   // between RM6_BIN_VISIBILITY and the first tile: the draws only bin
     std::vector<uint8_t> gmem_;
     uint32_t chipId_;
+    // HLSQ_INVALIDATE_CMD where this chip has it (the A7XX moved it): a write of it empties the stages' constant files
+    uint32_t hlsqInvalidate_ = 0;
     bool gen7Thread_ = false, gen7ComputeDirty_ = false, gen7BlitDirty_ = false;
     bool gen7BatchReady(bool draw = false);
     bool gen7DrawReady();
