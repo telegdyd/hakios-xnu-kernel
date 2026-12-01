@@ -26,6 +26,9 @@
  *     window server here shows as a black screen (16.5; iOS 27 opens it): see poster_switcher_allowed().
  *   - The display dims and locks when idle: the missing telephony daemon is not reconnected to
  *     once a second, which reset the idle timer each time: see telephony_connection_error().
+ *   - Workaround: widget-page icon views on Today View and Home Screen pages with widgets (and their
+ *     widget stack container view controllers) are kept alive across swipes: see
+ *     keep_widget_icon_views() (sb_keep_widgets=0 for stock).
  *   - Darwin notifications as a remote control, for scripts (rwtouch notify NAME):
  *       com.hakios.unlock      what the lock screen does after "swipe up to open"
  *       com.hakios.layers      write down the layers SpringBoard has on the screen: see layers()
@@ -182,6 +185,10 @@ replace_method(const char *class_name, const char *selector, uintptr_t expected,
 #define UIBatteryViewShouldShowBoltIMP      0x184d8deacUL
 #define UIBatteryViewChargePercentIMP       0x184a90bbcUL
 #define UIBatteryViewSetChargePercentIMP    0x184e58184UL
+#define SBIconListViewSetCellVisibilityIMP  0x1c5e23080UL
+#define SBHWidgetStackVCForcesVisibleIMP    0x1c604ffe0UL
+#define SBHWidgetStackVCSetContentVisIMP    0x1c604acfcUL
+#define SBHWidgetStackVCSetPresModeIMP      0x1c604ad20UL
 #else
 #define UIDeviceBatteryLevelIMP             0x1897021b0UL
 #define UIDeviceBatteryStateIMP             0x189209794UL
@@ -1656,6 +1663,187 @@ display_link_rates(void)
 	    dl_max ? "; " DL_FULL_FOR "'s at the panel's rate (dl_max=1)" : "");
 }
 
+/*
+ * Workaround (ui-perf-plan.md Task 23, DRAW-STATE-PLAN.md 12.5): SpringBoardHome tears down and
+ * deactivates widget pages across three layers when Today View or a widget-bearing Home Screen
+ * page swipes offscreen:
+ *   1. SBIconListView setCellVisibility: recycles the icon views and destroys SBHWidgetStackViewControllers.
+ *   2. SBHWidgetStackViewController _updateWidgetViewsWithAnimationUpdateMode: checks
+ *      (_appearState == 0 && !forcesVisible) and removes every child SBHWidgetContainerViewController
+ *      and FrontBoard/Chrono host view controller, rebuilding them on the swipe back.
+ *   3. SBHWidgetStackViewController setContentVisibility: / setPresentationMode: flips kept stacks
+ *      to not-visible / Static (snapshot), causing CHUISWidgetHostViewController to thrash
+ *      WidgetRenderer_Default and unarchive .caar snapshots on swipes.
+ * Keep icon views, widget stack containers, and (while unlocked) settled visibility / Live mode
+ * alive for attached, unpurged Today View and Home Screen widget-page lists. Boot-arg
+ * sb_keep_widgets=0 restores stock behavior.
+ */
+#if defined(HAKIOS_IOS27)
+static void (*original_set_cell_visibility)(id self, SEL selector, unsigned long visibility, id visible, id prefetched);
+static BOOL (*original_widget_forces_visible)(id self, SEL selector);
+static void (*original_widget_set_content_visibility)(id self, SEL selector, unsigned long visibility);
+static void (*original_widget_set_presentation_mode)(id self, SEL selector, unsigned long mode);
+static Class icon_list_view_class;
+static unsigned keep_widget_said;
+static unsigned keep_widget_stack_said;
+static unsigned keep_widget_vis_said;
+static unsigned keep_widget_mode_said;
+
+static bool
+is_widget_page_location(id location)
+{
+	const char *name = location != NULL ? text_of(location) : NULL;
+
+	if (name == NULL) {
+		return false;
+	}
+	return strcmp(name, "SBIconLocationTodayView") == 0 ||
+	    strcmp(name, "SBIconLocationTodayViewOverlay") == 0 ||
+	    strcmp(name, "SBIconLocationRoot") == 0 ||
+	    strcmp(name, "SBIconLocationRootWithWidgets") == 0;
+}
+
+static bool
+is_subclass_of(id object, Class base)
+{
+	for (Class c = object != NULL && base != NULL ? object_getClass(object) : NULL;
+	    c != NULL; c = class_getSuperclass(c)) {
+		if (c == base) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static id
+kept_widget_list_view(id stack_vc)
+{
+	id view = SEND(id, stack_vc, "viewIfLoaded");
+
+	for (int depth = 0; view != NULL && depth < 24; depth++) {
+		if (is_subclass_of(view, icon_list_view_class)) {
+			if (!SEND(BOOL, view, "isPurged") && SEND(id, view, "superview") != NULL &&
+			    is_widget_page_location(SEND(id, view, "iconLocation"))) {
+				return view;
+			}
+			return NULL;
+		}
+		view = SEND(id, view, "superview");
+	}
+	return NULL;
+}
+
+static bool
+is_ui_locked(void)
+{
+	id mgr = ui_shared("SBLockScreenManager", "sharedInstanceForMainDisplay");
+
+	return mgr == NULL || !ui_has(mgr, "isUILocked", 'B') || SEND(BOOL, mgr, "isUILocked");
+}
+
+static void
+keep_widget_cell_visibility(id self, SEL selector, unsigned long visibility, id visible, id prefetched)
+{
+	if (visibility != 0 && !SEND(BOOL, self, "isPurged") && SEND(id, self, "superview") != NULL &&
+	    is_widget_page_location(SEND(id, self, "iconLocation")) && SEND(BOOL, self, "containsWidget")) {
+		bool hiding = visibility == 2 ||
+		    (visibility == 1 && (visible == NULL || SEND(unsigned long, visible, "count") == 0) &&
+		    (prefetched == NULL || SEND(unsigned long, prefetched, "count") == 0));
+		unsigned long displayed = SEND(unsigned long, self, "numberOfDisplayedIconViews");
+
+		if (!hiding || displayed > 0) {
+			if (keep_widget_said++ < 6) {
+				say("hakios: keeping widget-page icon views for %s (vis %lu -> 0, displayed %lu)\n",
+				    text_of(SEND(id, self, "iconLocation")), visibility, displayed);
+			}
+			visibility = 0;
+			visible = NULL;
+			prefetched = NULL;
+		}
+	}
+	original_set_cell_visibility(self, selector, visibility, visible, prefetched);
+}
+
+static BOOL
+keep_widget_forces_visible(id self, SEL selector)
+{
+	id list;
+
+	if (original_widget_forces_visible(self, selector)) {
+		return YES;
+	}
+	if ((list = kept_widget_list_view(self)) != NULL) {
+		if (keep_widget_stack_said++ < 8) {
+			say("hakios: keeping widget stack container for %s (%p)\n",
+			    text_of(SEND(id, list, "iconLocation")), (void *)self);
+		}
+		return YES;
+	}
+	return NO;
+}
+
+static void
+keep_widget_set_content_visibility(id self, SEL selector, unsigned long visibility)
+{
+	id list;
+
+	if (visibility >= 2 && SEND(unsigned long, self, "contentVisibility") <= 1 &&
+	    !is_ui_locked() && (list = kept_widget_list_view(self)) != NULL) {
+		if (keep_widget_vis_said++ < 8) {
+			say("hakios: keeping widget contentVisibility settled (blocked %lu) for %s (%p)\n",
+			    visibility, text_of(SEND(id, list, "iconLocation")), (void *)self);
+		}
+		return;
+	}
+	original_widget_set_content_visibility(self, selector, visibility);
+}
+
+static void
+keep_widget_set_presentation_mode(id self, SEL selector, unsigned long mode)
+{
+	id list;
+
+	if (mode != 0 && SEND(unsigned long, self, "presentationMode") == 0 &&
+	    !is_ui_locked() && (list = kept_widget_list_view(self)) != NULL) {
+		if (keep_widget_mode_said++ < 8) {
+			say("hakios: keeping widget presentationMode Live (blocked %lu) for %s (%p)\n",
+			    mode, text_of(SEND(id, list, "iconLocation")), (void *)self);
+		}
+		return;
+	}
+	original_widget_set_presentation_mode(self, selector, mode);
+}
+#endif
+
+static void
+keep_widget_icon_views(void)
+{
+#if defined(HAKIOS_IOS27)
+	char arguments[1024] = "";
+	size_t size = sizeof(arguments) - 1;
+	bool list_ok, stack_ok, vis_ok, mode_ok;
+
+	if (sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) == 0 && boot_arg(arguments, "sb_keep_widgets=0")) {
+		say("hakios: SpringBoard: stock widget-page icon recycling (sb_keep_widgets=0)\n");
+		return;
+	}
+	icon_list_view_class = objc_getClass("SBIconListView");
+	list_ok = replace_method("SBIconListView", "setCellVisibility:visibleGridCellIndexes:prefetchedGridCellIndexes:",
+	    SBIconListViewSetCellVisibilityIMP, (IMP)keep_widget_cell_visibility, (IMP *)&original_set_cell_visibility);
+	stack_ok = replace_method("SBHWidgetStackViewController", "forcesVisible",
+	    SBHWidgetStackVCForcesVisibleIMP, (IMP)keep_widget_forces_visible, (IMP *)&original_widget_forces_visible);
+	vis_ok = replace_method("SBHWidgetStackViewController", "setContentVisibility:",
+	    SBHWidgetStackVCSetContentVisIMP, (IMP)keep_widget_set_content_visibility,
+	    (IMP *)&original_widget_set_content_visibility);
+	mode_ok = replace_method("SBHWidgetStackViewController", "setPresentationMode:",
+	    SBHWidgetStackVCSetPresModeIMP, (IMP)keep_widget_set_presentation_mode,
+	    (IMP *)&original_widget_set_presentation_mode);
+	say("hakios: SpringBoard: keeping widget-page icon views (list %s, stack %s, vis %s, mode %s) "
+	    "(workaround; sb_keep_widgets=0 for stock)\n", list_ok ? "ok" : "NO", stack_ok ? "ok" : "NO",
+	    vis_ok ? "ok" : "NO", mode_ok ? "ok" : "NO");
+#endif
+}
+
 __attribute__((constructor))
 static void
 hakios_springboard_init(void)
@@ -1729,6 +1917,7 @@ hakios_springboard_init(void)
 	    (IMP)switcher_wallpaper_overlay, (IMP *)&original_switcher_wallpaper_overlay);
 	replace_method("SBTelephonyManager", "_serverConnectionDidError:", 0x1c4b278dcUL,
 	    (IMP)telephony_connection_error, (IMP *)&original_telephony_connection_error);
+	keep_widget_icon_views();
 	/*
 	 * Battery hooks on UIDevice: these are the methods every app and SpringBoard itself calls, so
 	 * hooking them here in the SpringBoard process covers both the status bar and any app that
