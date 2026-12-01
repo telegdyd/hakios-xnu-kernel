@@ -552,6 +552,13 @@ int hakios_metal_cb_pass_tiles(hakios_metal_cb *cb, unsigned i);
 unsigned hakios_metal_draw_profile(int on, double *us, const char **names, unsigned count);
 /* the draw-state memo on (1, the default) or off (0): render::setStateMemo */
 void hakios_metal_set_state_memo(int on);
+/* draw-state groups for sysmem passes (DRAW-STATE-PLAN.md A1): 0 off, 1 on as turnip runs them, 2 on with every group
+ * marked dirty at every draw; render::setDrawState (off until set) */
+void hakios_metal_set_draw_state(int mode);
+/* which way the draws' state went since the last call (drawprof.hpp's Way): OUT[0..3] the draws in groups, in GMEM passes,
+ * in passes recorded both ways, with groups off; OUT[4..7] the words those draws added to their streams; OUT[8] the
+ * pipelines' group sets made. Then counts from nothing again. */
+void hakios_metal_draw_ways(unsigned long long out[9]);
 /* why CB's last pass refused for GMEM was refused ("" when none was); valid while CB lives */
 const char *hakios_metal_cb_gmem_refusal(hakios_metal_cb *cb);
 /* why profiled pass I (hakios_metal_cb_pass_time's) of draws was drawn in sysmem, "" for a GMEM pass or past the passes;

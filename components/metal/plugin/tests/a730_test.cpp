@@ -577,7 +577,13 @@ private:
 };
 }  // namespace
 
+// (a test of the direct stream's words: every draw's state written there, whatever mode the suite runs in -- in draw-state
+// groups the invalidate is the program config group's, run by the command processor when the pipeline changes, as
+// turnip's is; DRAW-STATE-PLAN.md A1)
 TEST(a730_repeated_draws_keep_the_invalidate_command) {
+    const uint32_t was = render::drawState();
+    render::setDrawState(0);
+    struct Restore { uint32_t was; ~Restore() { render::setDrawState(was); } } restore{was};
     RecordingTransport* rec = nullptr;
     Gpu gpu([&] {
         auto t = std::make_unique<RecordingTransport>(std::make_unique<FakeGpu>(false, 0, true, kChipA730.id));
@@ -610,6 +616,50 @@ TEST(a730_repeated_draws_keep_the_invalidate_command) {
         i += h.count + 1;
     }
     CHECK_EQ(invalidates, 4u); // batch start and each draw: repeated values still execute the command
+}
+
+// The A730's draws with their state in draw-state groups (DRAW-STATE-PLAN.md A1): a draw then the same draw in one pass,
+// the words each adds to the stream with every draw's state there and with it in groups (a measurement, printed), the
+// second under a third of its words in full (the pass's own state, some 60 words, is still every draw's: the A730
+// deduplicates nothing); both buffers complete with no fault.
+TEST(a730_draws_in_draw_state_groups_write_a_fraction_of_their_words) {
+    const uint32_t was = render::drawState();
+    struct Restore { uint32_t was; ~Restore() { render::setDrawState(was); } } restore{was};
+    FakeGpu* fake = nullptr;
+    Gpu gpu([&] { auto f = std::make_unique<FakeGpu>(false, 0, true, kChipA730.id); fake = f.get(); return f; }());
+    std::string why;
+    auto queue = CommandQueue::make(gpu, &why);
+    TextureDesc desc;
+    desc.width = desc.height = 64;
+    desc.usage = kTextureUsageRenderTarget | kTextureUsageRead;
+    auto t = Texture::make(gpu, desc, &why);
+    CHECK(t != nullptr);
+    if (!t) return;
+    const Program flat{kernels::a730_tri_flat_vs_air, kernels::a730_tri_flat_fs_air, Linkage{}, "flat"};
+    RenderPass pass;
+    pass.color0 = t.get();
+    Draw d;
+    d.vertexCount = 3;
+    d.viewport = Viewport{0, 0, 64, 64, 0, 1};
+    d.scissor = Scissor{0, 0, 64, 64};
+    size_t words[2][2] = {};
+    for (uint32_t mode = 0; mode < 2; mode++) {
+        render::setDrawState(mode);
+        auto cb = queue->commandBuffer();
+        cb->setGmem(false);
+        const size_t at0 = cb->streamWords();
+        CHECK(cb->draw(flat, pass, d, {}, {}));
+        const size_t at1 = cb->streamWords();
+        CHECK(cb->draw(flat, pass, d, {}, {}));
+        words[mode][0] = at1 - at0;
+        words[mode][1] = cb->streamWords() - at1;
+        finish(cb);
+        CHECK(cb->status() == CommandBuffer::kCompleted);
+    }
+    std::printf("       A730, a draw then the same draw: %zu and %zu words with their state in the stream, %zu and %zu with it in groups\n", words[0][0],
+                words[0][1], words[1][0], words[1][1]);
+    CHECK(words[1][1] * 3 < words[0][1]);
+    CHECK_EQ(fake->stats().faults, 0u);
 }
 
 TEST(a730_probe_submissions_as_rd) {

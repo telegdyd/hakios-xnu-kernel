@@ -1637,6 +1637,16 @@ int drawCommon(hakios_metal_cb* cb, hakios_metal_program* p, const struct hakios
 }  // namespace
 
 void hakios_metal_set_state_memo(int on) { render::setStateMemo(on != 0); }
+void hakios_metal_set_draw_state(int mode) { render::setDrawState(mode < 0 ? 0u : uint32_t(mode)); }
+void hakios_metal_draw_ways(unsigned long long out[9]) {
+    for (uint32_t i = 0; i < drawprof::kWays; i++) {
+        out[i] = drawprof::ways[i];
+        out[drawprof::kWays + i] = drawprof::wayWords[i];
+        drawprof::ways[i] = drawprof::wayWords[i] = 0;
+    }
+    out[2 * drawprof::kWays] = drawprof::groupSetsMade;
+    drawprof::groupSetsMade = 0;
+}
 
 unsigned hakios_metal_draw_profile(int on, double* us, const char** names, unsigned count) {
     static const char* const kNames[drawprof::kCount] = {"api bindings", "api keeps", "nulls", "programs+table piece", "join/gmem", "pass begin",

@@ -245,6 +245,22 @@ struct ProgramMemo {
     };
     std::mutex lock;   // (a deferred command buffer records on its worker while the window server records another)
     std::vector<std::unique_ptr<Entry>> entries;   // (an entry stays where it is: its words, once written, are read without the lock)
+    // The pipeline's draw-state groups (DRAW-STATE-PLAN.md A1; render::StateGroups): the state the program, its
+    // blending, its vertex descriptor and the pass's attachments decide, written once into GPU memory, one block a
+    // group, for a draw whose KEY is the same (render.cpp: encodeDraw's pipeline key, which holds the queue the memory is
+    // whose and the programs' and private memory's addresses as well). The memory is the queue's (CommandQueue::
+    // stateBlock), held here only weakly: a program outlives its queue, and its GPU, and a set whose HOLDER has gone is
+    // made again. A block is never written again: one the GPU may still run stays as it is.
+    static constexpr uint32_t kPipelineGroups = 6;   // program config, VS, VPC, FS, blend, vertex input
+    struct GroupSet {
+        std::vector<uint32_t> key;
+        uint64_t address[kPipelineGroups] = {};
+        uint32_t count[kPipelineGroups] = {};
+        std::weak_ptr<Buffer> holder;
+    };
+    std::vector<std::unique_ptr<GroupSet>> groupSets;   // (under lock; a set stays where it is, as an entry does)
+    uint32_t nextGroupSet = 0;                          // (under lock: which set a new key replaces once there are kMaxGroupSets)
+    static constexpr uint32_t kMaxGroupSets = 16;
 };
 
 struct Program {
@@ -609,6 +625,29 @@ bool encode(pm4::Stream& stream, const Program& program, const RenderPass& pass,
             const Bindings& vsBindings, const Bindings& fsBindings, uint64_t vsProgram, uint64_t fsProgram,
             uint64_t table, uint8_t* tableCpu, std::string* why, const Options& options = Options{});
 
+// Draw-state groups (DRAW-STATE-PLAN.md A1). Given one, encodeInPass writes no register of the state a pipeline alone
+// decides: that state is a set of blocks in GPU memory made at the pipeline's first draw and kept by its memo
+// (ProgramMemo::GroupSet), in turnip's groups -- program config 0, VS 1, VPC 7, FS 8, blend 28, vertex input 29
+// (tu_cmd_buffer.h's tu_draw_state_group_id) -- and the draw's own state (its constants, descriptors, vertex buffers,
+// rasterizer, viewport, depth and stencil) a block of its own in group 9, after them. The draw names the blocks with
+// CP_SET_DRAW_STATE, and the command processor runs those that changed (turnip's tu6_draw_common). The pass's state
+// (the attachments, MSAA, LRZ) and the few registers turnip writes directly at a draw stay in the stream, before it.
+class StateGroups {
+public:
+    virtual ~StateGroups() = default;
+    // COUNT words into GPU memory that outlives the command buffer: their address, and HOLDER, which keeps it
+    virtual bool persist(const uint32_t* words, uint32_t count, uint64_t* address, std::shared_ptr<Buffer>* holder, std::string* why) = 0;
+    // a draw names blocks of HOLDER's: the command buffer keeps it, and gives the GPU its memory, until it completes
+    virtual void use(const std::shared_ptr<Buffer>& holder) = 0;
+    // COUNT words into the command buffer's own memory (a draw's group, when its table has no room left for it)
+    virtual bool place(const uint32_t* words, uint32_t count, uint64_t* address, std::string* why) = 0;
+    // every pipeline group marked DIRTY at this draw: the draw before it in the pass wrote its state directly, so a
+    // block set again at the address it last ran from must run again all the same
+    bool dirtyAll = false;
+    // whose memory persist() gives (the queue's serial, never reused): a set made for another queue is not this one's
+    uint64_t domain = 0;
+};
+
 // The same draw in three parts, for a pass of several (CommandBuffer::draw joins a draw to the open pass into the same
 // attachments): encodeBegin the batch start, the pass begin and the clears; encodeInPass one draw's state and the draw,
 // TABLE then the draw's own (its descriptors), the border colours and the timestamps being the pass's; encodeEnd the
@@ -622,7 +661,7 @@ bool encodeBegin(pm4::Stream& stream, const RenderPass& pass, uint64_t table, ui
 bool encodeInPass(pm4::Stream& stream, const Program& program, const RenderPass& pass, const Draw& draw,
                   const Bindings& vsBindings, const Bindings& fsBindings, uint64_t vsProgram, uint64_t fsProgram,
                   uint64_t table, uint8_t* tableCpu, std::string* why, const Options& options = Options{}, const GmemPlan* gmem = nullptr,
-                  bool afterFetch = false);
+                  bool afterFetch = false, StateGroups* groups = nullptr);
 void encodeEnd(pm4::Stream& stream, const RenderPass& pass, uint64_t table, const Options& options = Options{});
 
 // The A730 draw ladder's trace (a diagnostic, as gmemBinningTrace is for GMEM): with an address set, every A730 3D pass
@@ -650,6 +689,11 @@ void setA730Trace(uint64_t address);
 // The draw-state memo (render.cpp: steps 4-8 for the last pass, 12-14 and the link by pipeline): on unless turned off
 // (boot-arg metal_state_memo=0 in the plug-in); turning it either way forgets what this thread kept.
 void setStateMemo(bool on);
+// Draw-state groups (StateGroups) for CommandBuffer::draw's sysmem passes: 0 off (every draw writes its state, as
+// before), 1 on as turnip runs them, 2 on with every group marked DIRTY at every draw (the command processor runs all
+// of them each time: the bisect between the two). Off unless set (the plug-in sets 1; boot-arg metal_drawstate=0 or 2).
+void setDrawState(uint32_t mode);
+uint32_t drawState();
 
 // A pass with no draw: the batch start, the pass begin, the Clear's fill, the tail. What -[MTLRenderCommandEncoder
 // endEncoding] needs for an encoder that recorded nothing; any load action but kClear is refused (nothing to write).

@@ -7090,6 +7090,16 @@ hm_fps_note(BOOL present, double gpu, double latency, hakios_metal_cb *cb)
 				hm_print("fps: ... core draw by section over %u draws, us each: %s; %.1f in all (a clock read %.0f ns, ~17 a draw)\n", timed,
 					 [line UTF8String], sum, readNs);
 			}
+			/* which way the draws' state went (DRAW-STATE-PLAN.md A1): in groups, or in the stream and why, with the words a draw of each */
+			unsigned long long ways[9];
+			hakios_metal_draw_ways(ways);
+			if (ways[0] + ways[1] + ways[2] + ways[3] != 0) {
+				#define HM_PER(i) (ways[i] ? (double)ways[4 + (i)] / ways[i] : 0.0)
+				hm_print("fps: ... draw state: %llu draws in groups (%.0f words each), %llu in GMEM passes (%.0f), %llu in passes recorded both ways (%.0f), "
+					 "%llu with groups off (%.0f); %llu pipeline group sets made\n",
+					 ways[0], HM_PER(0), ways[1], HM_PER(1), ways[2], HM_PER(2), ways[3], HM_PER(3), ways[8]);
+				#undef HM_PER
+			}
 		}
 		if (hm_sampling()) hm_sample_report();
 		if (hm_timeline_on() && hm_fps.sampledBytes[0] + hm_fps.sampledBytes[1] + hm_fps.sampledBytes[2] + hm_fps.sampledBytes[3] + hm_fps.sampledBytes[4] +
@@ -9829,10 +9839,18 @@ hm_trace_draw(const void *which, const char *program, const struct hakios_metal_
 		/* the draw-state memo (render.cpp's StateMemo) is on; metal_state_memo=0 turns it off, to compare */
 		char args[1024] = {0};
 		size_t size = sizeof(args) - 1;
-		if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && strstr(args, "metal_state_memo=0") != NULL) {
+		const int haveArgs = sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0;
+		if (haveArgs && strstr(args, "metal_state_memo=0") != NULL) {
 			hakios_metal_set_state_memo(0);
 			HM_ONCE("draw-state memo: off (metal_state_memo=0)\n");
 		}
+		/* draw-state groups (DRAW-STATE-PLAN.md A1) on as turnip runs them; metal_drawstate=0 writes every draw's state
+		 * as before, metal_drawstate=2 marks every group dirty at every draw */
+		int drawState = 1;
+		const char *ds = haveArgs ? strstr(args, "metal_drawstate=") : NULL;
+		if (ds != NULL) drawState = atoi(ds + strlen("metal_drawstate="));
+		hakios_metal_set_draw_state(drawState);
+		HM_ONCE("draw-state groups: %s (metal_drawstate=%d)\n", drawState == 0 ? "off" : drawState == 2 ? "on, every group dirty" : "on", drawState);
 	});
 
 	if (began != 0) __asm__ volatile("mrs %0, TPIDR_EL0" : "=r"(tpidr));   /* (the processor number: set_thread_registers, cswitch.s) */

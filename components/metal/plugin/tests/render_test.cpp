@@ -45,6 +45,14 @@ using namespace hakios::metal;
 namespace kernels = hakios::metal::kernels;
 
 namespace {
+// A test of the stream's own words: every draw's state written there, whatever mode the suite runs in (the equivalence
+// harness's "plugin" puts most of it in draw-state groups, DRAW-STATE-PLAN.md A1), and the mode back at the end
+struct DirectDrawState {
+    uint32_t was = render::drawState();
+    explicit DirectDrawState(uint32_t mode = 0) { render::setDrawState(mode); }
+    ~DirectDrawState() { render::setDrawState(was); }
+};
+
 struct Rig {
     Rig() {
         auto f = std::make_unique<FakeGpu>();
@@ -3076,6 +3084,7 @@ TEST(a_profiled_command_buffer_lists_its_passes) {
 // carries the pass's whole state; with dedupRegs off it writes as many. Both buffers complete on the fake, whose checks
 // hold each draw's state together, so the registers left out were the ones already holding their values.
 TEST(a_draw_in_an_open_pass_leaves_out_registers_already_holding_their_values) {
+    DirectDrawState direct;
     Rig r;
     auto t = target(r);
     RenderPass a;
@@ -3226,6 +3235,51 @@ Sampler nearestClamp() {
 // draw on the phone -- some 30 us there on a big core (metal_fps=1's "draw calls by processor"); HAKIOS_METAL_BENCH=N
 // runs N rounds. Three shapes: one program over and over; a textured one; and two programs taking turns, so that every
 // draw carries its program's whole state, as CoreAnimation's draws mostly do)
+// A draw's state in draw-state groups (render::StateGroups, DRAW-STATE-PLAN.md A1): the pipeline's groups made at its
+// first draw and named again by the next, which writes a fraction of the words a draw writes its state with -- the same
+// program in one pass, with deduplication off as on the A730. The pipeline's set is made once; the fake runs the
+// second draw with only its own group and the program's skipped (set again at the addresses they last ran from), and
+// both buffers complete with no fault, the fake's checks holding each draw's state together from what the groups left.
+TEST(a_draw_with_draw_state_groups_writes_a_fraction_of_its_words) {
+    Rig r;
+    r.fake->setRegroup(false);   // (the plug-in's own groups counted, not the harness's regrouping of a direct stream)
+    auto t = target(r);
+    RenderPass a;
+    a.color0 = t.get();
+    const Program fp = flatProgram();
+    size_t words[2][2] = {};
+    uint32_t ran[2] = {};
+    for (uint32_t mode = 0; mode < 2; mode++) {
+        DirectDrawState state(mode);
+        render::Options o;
+        o.dedupRegs = false;
+        o.gmem = false;
+        auto cb = r.queue->commandBuffer();
+        const size_t at0 = cb->streamWords();
+        CHECK(cb->draw(fp, a, wholeDraw(), Bindings{}, Bindings{}, o));
+        const size_t at1 = cb->streamWords();
+        CHECK(cb->draw(fp, a, wholeDraw(), Bindings{}, Bindings{}, o));
+        words[mode][0] = at1 - at0;
+        words[mode][1] = cb->streamWords() - at1;
+        const uint32_t before = r.fake->stats().groupsRun;
+        cb->commit();
+        cb->waitUntilCompleted();
+        CHECK(cb->status() == CommandBuffer::kCompleted);
+        ran[mode] = r.fake->stats().groupsRun - before;
+    }
+    std::printf("       a draw then the same draw: %zu and %zu words with their state in the stream, %zu and %zu with it in groups; %u group blocks run\n",
+                words[0][0], words[0][1], words[1][0], words[1][1], ran[1]);
+    CHECK(words[1][1] * 3 < words[0][1]);   // the second draw: under a third of the words
+    {
+        std::lock_guard<std::mutex> g(fp.memo->lock);
+        CHECK_EQ(fp.memo->groupSets.size(), size_t(1));   // one pipeline, one set
+    }
+    // (the first draw: the program's five groups -- no vertex input -- and its own; the second its own alone)
+    CHECK_EQ(ran[0], 0u);
+    CHECK_EQ(ran[1], 7u);
+    CHECK_EQ(r.fake->stats().faults, 0u);
+}
+
 TEST(the_cost_of_a_draw_on_this_machine) {
     Rig r;
     auto t = target(r, 828, 1792);

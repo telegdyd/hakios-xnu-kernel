@@ -340,6 +340,8 @@ private:
         uint32_t fetches = 0;       // its draws that read their attachments (a framebuffer fetch): gmemWeight
         uint32_t missed = 0;        // attachments a draw needed that the plan had no bin for (GmemPlan::unplanned): it ended here
         bool lastFetched = false;   // the last draw read its attachments (render::encodeInPass's AFTER_FETCH for the next)
+        bool grouped = false;       // the last draw's state went in draw-state groups (render::StateGroups): one that did not
+                                    // wrote the groups' registers behind them, and the next grouped draw marks them DIRTY
     };
     void closePass();
     // A pass's record, the one closed last kept with its streams' and shadows' memory for the next pass of this buffer:
@@ -376,6 +378,9 @@ private:
     // the GPU address of K's words in this buffer, uploading them when they are not there; 0 with *WHY when out of memory
     uint64_t programAddress(const Kernel& k, std::string* why);
     std::unordered_multimap<const uint32_t*, Uploaded> uploaded_;
+    // the last pipeline-group holder this buffer kept and named for the GPU (render::StateGroups::use): most draws name
+    // the one before's chunk, kept once rather than once a draw
+    const Buffer* groupsKept_ = nullptr;
 
     // The queue, kept alive by every command buffer of it: the last reference to a queue may go inside a completed
     // handler (the plug-in's command buffer releasing its queue there), and the buffer still gives its memory back to
@@ -442,6 +447,17 @@ public:
     // 124 KB, into write-combined memory). Found by the words' pointer and taken only when every word is the same -- a
     // freed program's pointer may come back with other words, and then its entry goes. nullptr with *why.
     std::shared_ptr<Buffer> programBuffer(const Kernel& k, std::string* why, std::shared_ptr<const std::vector<uint32_t>>* words = nullptr);
+    // COUNT words of a pipeline's draw-state groups (render::StateGroups::persist, DRAW-STATE-PLAN.md A1) in memory that
+    // outlives every command buffer: cut from a chunk of kStateChunkBytes the queue fills from the front, 64-byte
+    // aligned, never written again. *ADDRESS where they are, *HOLDER their memory (the chunk, or a buffer of their own
+    // when they would take more than a quarter of one), which the queue keeps for its life -- past kStateKeptBytes of
+    // them it lets all go, and the pipelines' sets, which hold them weakly, are made again; a command buffer keeps what
+    // it named. False with *why.
+    static constexpr uint64_t kStateChunkBytes = 64 * 1024;
+    static constexpr uint64_t kStateKeptBytes = 16ull << 20;
+    bool stateBlock(const uint32_t* words, uint32_t count, uint64_t* address, std::shared_ptr<Buffer>* holder, std::string* why);
+    // this queue among every queue the process has made, never reused (render::StateGroups::domain)
+    uint64_t serial() const { return serial_; }
     // A slab for draw tables (CommandBuffer::piece): one a completed command buffer gave back, zeroed as a new one comes,
     // or a new one. The kernel's making of a 256 KB buffer, once every 32 draws, was most of a draw's CPU time on the
     // phone (40 us a draw on a fast core, where the same encoding on the host takes 5).
@@ -499,6 +515,12 @@ private:
     struct Resident { std::shared_ptr<const std::vector<uint32_t>> words; std::shared_ptr<Buffer> buffer; };
     std::unordered_multimap<const uint32_t*, Resident> resident_;   // (under lock_) programBuffer's
     uint64_t residentBytes_ = 0;
+    std::shared_ptr<Buffer> stateChunk_;   // (under lock_) stateBlock's chunk being filled, and how far
+    uint64_t stateUsed_ = 0;
+    std::vector<std::shared_ptr<Buffer>> stateKept_;   // (under lock_) every chunk and block buffer stateBlock made, and their bytes
+    uint64_t stateKeptBytes_ = 0;
+    static std::atomic<uint64_t> serials_;
+    const uint64_t serial_ = ++serials_;
     std::atomic<bool> vscOverflowed_{false};
     std::vector<std::shared_ptr<Buffer>> private_[2];   // (under lock_) privateMemory's, by layout, the last the current one
     uint32_t privatePerFiber_[2] = {0, 0};
