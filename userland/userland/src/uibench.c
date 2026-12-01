@@ -227,13 +227,48 @@ threads_print(const char *step)
  * start to the next, is split into the time the thread ran, the time it was runnable without a core (after a wake-up,
  * after being preempted) and the time it was blocked; and who had its core or the other cores meanwhile. Lines:
  *   sched: thread TID NAME pri CUR/BASE/MAX policy P              the window server's threads at the start
- *   sched: frame AT_US wall W run R ready-wake A ready-preempt B blocked K (ms) switches N cpus MASK
+ *   sched: frame AT_US wall W run R ready-wake A ready-preempt B blocked K (ms) switches N cpus MASK waker TID ms M
+ *                                                                 (the thread that ended its longest block, and how
+ *                                                                 long that block was; 0 when it never blocked)
  *   sched: summary ...                                            the frames by wall time, and the sums
  *   sched: who TID PROCESS THREAD ms M                            who held a core while the render thread waited
+ *   sched: waker TID PROCESS THREAD missed-ms M missed-wakes N all-ms A all-wakes W
+ *                                                                 who ended the render thread's blocks: the blocked
+ *                                                                 time each ended, in frames over 9.5 ms and in all
+ * The waker is the thread on the core that made the render thread runnable (kdebug's MACH_MAKE_RUNNABLE, its
+ * current thread): a wake from an interrupt is charged to whatever the interrupt came in on, an idle thread often.
  */
 #define SCHED_WHO       256
+#define SCHED_WAKERS    256
+#define SCHED_MISSED_MS 9.5
 
 static const char *sched_only;         /* (a test: "render" -- the render markers, backboardd's alone; "switch") */
+
+/* TID's process and thread name ("?" and "-" when gone); IDS is scratch */
+static void
+sched_name(uint64_t tid, uint64_t *ids, size_t ids_bytes, char *proc, size_t proc_size, char *thread, size_t thread_size)
+{
+	static int pids[4096];
+	int count = proc_listallpids(pids, sizeof(pids));
+
+	snprintf(proc, proc_size, "?");
+	snprintf(thread, thread_size, "-");
+	for (int p = 0; p < count && strcmp(proc, "?") == 0; p++) {
+		int m = proc_pidinfo(pids[p], PROC_PIDLISTTHREADIDS, 0, ids, (int)ids_bytes) / (int)sizeof(ids[0]);
+		for (int i = 0; i < m; i++) {
+			if (ids[i] == tid) {
+				struct proc_threadinfo t;
+
+				proc_name(pids[p], proc, (uint32_t)proc_size);
+				if (proc_pidinfo(pids[p], PROC_PIDTHREADID64INFO, ids[i], &t, sizeof(t)) == (int)sizeof(t)) {
+					snprintf(thread, thread_size, "%s pri %d", t.pth_name[0] ? t.pth_name : "-", t.pth_curpri);
+				}
+				break;
+			}
+		}
+	}
+	if (strcmp(proc, "?") == 0 && tid < 1000) snprintf(proc, proc_size, "kernel?");
+}
 
 static int
 sched_trace(const char *pid_arg, const char *seconds_arg)
@@ -244,6 +279,11 @@ sched_trace(const char *pid_arg, const char *seconds_arg)
 	static struct ca_trace_event events[READ_EVENTS];
 	static uint64_t ids[1024];
 	static struct { uint64_t tid, abs; } who[SCHED_WHO];
+	/* the wakers: blocked time each ended, in all frames and in missed ones; and this frame's, merged at its end */
+	static struct { uint64_t tid, all_abs, missed_abs; unsigned all_wakes, missed_wakes; } wakers[SCHED_WAKERS];
+	static struct { uint64_t tid, abs; } frame_wakes[64];
+	unsigned frame_wake_count = 0;
+	uint64_t block_from = 0, longest_abs = 0, longest_tid = 0;
 	unsigned filter[] = { KDBG_VALCHECK, RENDER, CSW, HANDOFF, RUNNABLE };
 	int info[5];
 	char name[64], *end;
@@ -375,8 +415,21 @@ sched_trace(const char *pid_arg, const char *seconds_arg)
 					unsigned b;
 
 					printf("sched: frame %.0f wall %.2f run %.2f ready-wake %.2f ready-preempt %.2f blocked %.2f "
-					    "switches %u cpus %#x\n", abs_to_ms(frame_at) * 1000, wall, part[0], part[1], part[2], part[3],
-					    switches, cpus);
+					    "switches %u cpus %#x waker %llu ms %.2f\n", abs_to_ms(frame_at) * 1000, wall, part[0], part[1],
+					    part[2], part[3], switches, cpus, (unsigned long long)longest_tid, abs_to_ms(longest_abs));
+					for (unsigned w = 0; w < frame_wake_count; w++) {
+						unsigned k;
+
+						for (k = 0; k < SCHED_WAKERS && wakers[k].tid != 0 && wakers[k].tid != frame_wakes[w].tid; k++) {}
+						if (k == SCHED_WAKERS) continue;
+						wakers[k].tid = frame_wakes[w].tid;
+						wakers[k].all_abs += frame_wakes[w].abs;
+						wakers[k].all_wakes++;
+						if (wall > SCHED_MISSED_MS && wall < 50) {
+							wakers[k].missed_abs += frame_wakes[w].abs;
+							wakers[k].missed_wakes++;
+						}
+					}
 					/* (a frame of the window server's next to an idle stretch is no frame of a gesture) */
 					if (wall < 50) {
 						for (b = 0; b < 5 && wall > bounds[b]; b++) {}
@@ -387,6 +440,8 @@ sched_trace(const char *pid_arg, const char *seconds_arg)
 					}
 				}
 				memset(part, 0, sizeof(part));
+				frame_wake_count = 0;
+				longest_abs = longest_tid = 0;
 				switches = 0;
 				cpus = state == 0 && cpu < 32 ? 1u << cpu : 0;
 				frame_at = at;
@@ -402,6 +457,7 @@ sched_trace(const char *pid_arg, const char *seconds_arg)
 				if (self == render) {
 					SCHED_ACCOUNT(at);
 					state = woke_running || (e->args[0] & PREEMPTED) != 0 ? 2 : 3;
+					block_from = state == 3 ? at : 0;
 					woke_running = false;
 					switches++;
 				}
@@ -414,6 +470,27 @@ sched_trace(const char *pid_arg, const char *seconds_arg)
 				if (state == 3) {
 					SCHED_ACCOUNT(at);
 					state = 1;
+					/* (the block's part in this frame: a block that began in the last one counts from this frame's start) */
+					const uint64_t from = block_from > frame_at ? block_from : frame_at;
+					if (from != 0 && at > from) {
+						const uint64_t blocked = at - from;
+						unsigned w;
+
+						for (w = 0; w < frame_wake_count && frame_wakes[w].tid != self; w++) {}
+						if (w < 64) {
+							if (w == frame_wake_count) {
+								frame_wakes[w].tid = self;
+								frame_wakes[w].abs = 0;
+								frame_wake_count++;
+							}
+							frame_wakes[w].abs += blocked;
+						}
+						if (blocked > longest_abs) {
+							longest_abs = blocked;
+							longest_tid = self;
+						}
+					}
+					block_from = 0;
 				} else if (state == 0) {
 					woke_running = true;
 				}
@@ -435,27 +512,27 @@ sched_trace(const char *pid_arg, const char *seconds_arg)
 			if (who[k].abs != 0 && (best < 0 || who[k].abs > who[best].abs)) best = k;
 		}
 		if (best < 0) break;
-		char proc[64] = "?", thread[64] = "-";
-		static int pids[4096];
-		int count = proc_listallpids(pids, sizeof(pids)) ;
-		for (int p = 0; p < count && strcmp(proc, "?") == 0; p++) {
-			int m = proc_pidinfo(pids[p], PROC_PIDLISTTHREADIDS, 0, ids, sizeof(ids)) / (int)sizeof(ids[0]);
-			for (int i = 0; i < m; i++) {
-				if (ids[i] == who[best].tid) {
-					struct proc_threadinfo t;
-
-					proc_name(pids[p], proc, sizeof(proc));
-					if (proc_pidinfo(pids[p], PROC_PIDTHREADID64INFO, ids[i], &t, sizeof(t)) == (int)sizeof(t)) {
-						snprintf(thread, sizeof(thread), "%s pri %d", t.pth_name[0] ? t.pth_name : "-", t.pth_curpri);
-					}
-					break;
-				}
-			}
-		}
-		if (strcmp(proc, "?") == 0 && who[best].tid < 1000) snprintf(proc, sizeof(proc), "kernel?");
+		char proc[64], thread[64];
+		sched_name(who[best].tid, ids, sizeof(ids), proc, sizeof(proc), thread, sizeof(thread));
 		printf("sched: who %llu %s %s ms %.1f\n", (unsigned long long)who[best].tid, proc, thread,
 		    abs_to_ms(who[best].abs));
 		who[best].abs = 0;
+	}
+	/* who woke the render thread from its blocks: by the blocked time they ended in missed frames, the most first */
+	for (int shown = 0; shown < 24; shown++) {
+		int best = -1;
+
+		for (int k = 0; k < SCHED_WAKERS && wakers[k].tid != 0; k++) {
+			if (wakers[k].all_wakes != 0 && (best < 0 || wakers[k].missed_abs > wakers[best].missed_abs ||
+			    (wakers[k].missed_abs == wakers[best].missed_abs && wakers[k].all_abs > wakers[best].all_abs))) best = k;
+		}
+		if (best < 0) break;
+		char proc[64], thread[64];
+		sched_name(wakers[best].tid, ids, sizeof(ids), proc, sizeof(proc), thread, sizeof(thread));
+		printf("sched: waker %llu %s %s missed-ms %.1f missed-wakes %u all-ms %.1f all-wakes %u\n",
+		    (unsigned long long)wakers[best].tid, proc, thread, abs_to_ms(wakers[best].missed_abs),
+		    wakers[best].missed_wakes, abs_to_ms(wakers[best].all_abs), wakers[best].all_wakes);
+		wakers[best].all_wakes = 0;
 	}
 	puts("sched: complete");
 	result = 0;

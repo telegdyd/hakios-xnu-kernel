@@ -14,7 +14,10 @@ enum Section : uint32_t {
     kApiBindings,    // drawCommon: the two stages' tables, samplers, argument buffers
     kApiAfter,       // drawCommon: what the draw keeps alive after CommandBuffer::draw
     kNulls,          // CommandBuffer::draw: freshen, the null texture, private memory
-    kPrograms,       // the two programs' addresses and the draw's table piece
+    kProgramHit,     // the two programs' addresses, both already in this command buffer (CommandBuffer::programAddress)
+    kProgramMiss,    // ... one or both not yet, so from the queue (CommandQueue::programBuffer, under its lock)
+    kPiece,          // the draw's table piece, cut from the open slab
+    kSlab,           // ... from a new slab (CommandQueue::takeSlab: a pooled one cleared, or one made)
     kJoin,           // whether the draw joins the open pass, GMEM's decision, closing the last pass
     kBegin,          // a new pass's head (encodeBegin) and its bookkeeping
     kCheck,          // encodeDraw up to the link: the checks, ranges, fetch, textures, UBOs, IBOs
@@ -39,6 +42,16 @@ enum Way : uint32_t { kWayGroups, kWayGmem, kWayDual, kWayOff, kWays };
 inline uint64_t ways[kWays] = {};
 inline uint64_t wayWords[kWays] = {};
 inline uint64_t groupSetsMade = 0;
+
+// what the program and table-piece sections did, counted while ON (DRAW-STATE-PLAN.md A5 task 1): the program lookups
+// that missed in their command buffer; of those, the ones the queue had and the ones it uploaded; the ticks spent
+// waiting for the queue's lock there; the slabs taken, and of those the ones made rather than pooled; the ticks spent
+// clearing pooled slabs. (dispatches' lookups and pieces count here too)
+enum Count : uint32_t { kProgramMisses, kProgramResident, kProgramUploads, kProgramLockTicks, kSlabsTaken, kSlabsMade, kSlabClearTicks, kCounts };
+inline uint64_t counts[kCounts] = {};
+inline void count(Count c, uint64_t n = 1) {
+    if (on) counts[c] += n;
+}
 
 inline uint64_t now() {
 #if defined(__APPLE__)

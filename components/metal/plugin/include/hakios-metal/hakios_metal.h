@@ -547,7 +547,7 @@ void hakios_metal_cb_gmem_counts(hakios_metal_cb *cb, unsigned *passes, unsigned
 int hakios_metal_cb_pass_attachments(hakios_metal_cb *cb, unsigned i, unsigned *attached, unsigned *touched);
 int hakios_metal_cb_pass_tiles(hakios_metal_cb *cb, unsigned i);
 /* the draws' processor time by section since the last call, in microseconds a draw, into US (COUNT of them, at most
- * 12: drawprof.hpp's order) and their names into NAMES; the timing on while ON. Returns the draws timed, then starts
+ * 15: drawprof.hpp's order) and their names into NAMES; the timing on while ON. Returns the draws timed, then starts
  * from nothing again. */
 unsigned hakios_metal_draw_profile(int on, double *us, const char **names, unsigned count);
 /* the draw-state memo on (1, the default) or off (0): render::setStateMemo */
@@ -559,6 +559,11 @@ void hakios_metal_set_draw_state(int mode);
  * in GMEM passes and in passes recorded both ways, and those writing their state; OUT[4..7] the words those draws added to their streams; OUT[8] the
  * pipelines' group sets made. Then counts from nothing again. */
 void hakios_metal_draw_ways(unsigned long long out[9]);
+/* what the program and table-piece sections did since the last call (drawprof.hpp's Count, DRAW-STATE-PLAN.md A5):
+ * OUT[0] program lookups missed in their command buffer, OUT[1] of those the queue had, OUT[2] uploaded, OUT[3] ns
+ * waiting for the queue's lock there, OUT[4] table slabs taken, OUT[5] of those made, OUT[6] ns clearing pooled ones.
+ * Then counts from nothing again. */
+void hakios_metal_draw_counts(unsigned long long out[7]);
 /* why CB's last pass refused for GMEM was refused ("" when none was); valid while CB lives */
 const char *hakios_metal_cb_gmem_refusal(hakios_metal_cb *cb);
 /* why profiled pass I (hakios_metal_cb_pass_time's) of draws was drawn in sysmem, "" for a GMEM pass or past the passes;

@@ -7092,18 +7092,24 @@ hm_fps_note(BOOL present, double gpu, double latency, hakios_metal_cb *cb)
 				for (int i = 0; i < 1000; i++) sink += mach_absolute_time();
 				readNs = (hm_now() - t0) * 1e6;   /* (1000 reads: microseconds over 1000 = ns each) */
 			}
-			double us[12];
-			const char *names[12];
-			const unsigned timed = hakios_metal_draw_profile(1, us, names, 12);
+			double us[15];
+			const char *names[15];
+			const unsigned timed = hakios_metal_draw_profile(1, us, names, 15);
+			unsigned long long counts[7];
+			hakios_metal_draw_counts(counts);
 			if (timed != 0) {
 				NSMutableString *line = [NSMutableString string];
 				double sum = 0;
-				for (unsigned i = 0; i < 12; i++) {
+				for (unsigned i = 0; i < 15; i++) {
 					[line appendFormat:@"%s%s %.1f", i ? ", " : "", names[i], us[i]];
 					sum += us[i];
 				}
 				hm_print("fps: ... core draw by section over %u draws, us each: %s; %.1f in all (a clock read %.0f ns, ~17 a draw)\n", timed,
 					 [line UTF8String], sum, readNs);
+				/* (DRAW-STATE-PLAN.md A5 task 1: what the program and table-piece sections did) */
+				hm_print("fps: ... programs and pieces over %u draws: %llu program lookups missed in their command buffer (%llu kept by the queue, "
+					 "%llu uploaded; %.1f us waiting for its lock in all); %llu table slabs taken (%llu made, the rest cleared in %.1f us in all)\n",
+					 timed, counts[0], counts[1], counts[2], counts[3] / 1e3, counts[4], counts[5], counts[6] / 1e3);
 			}
 			/* which way the draws' state went (DRAW-STATE-PLAN.md A1): in groups, or in the stream and why, with the words a draw of each */
 			unsigned long long ways[9];

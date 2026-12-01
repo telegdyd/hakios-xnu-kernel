@@ -3480,6 +3480,7 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
     clock.mark(drawprof::kNulls);
     // the two programs' words, once per command buffer, and the draw's table, in pieces (command.hpp: Piece): a piece is
     // 256-byte aligned, so SP_xS_OBJ_START is 128-byte aligned as the ST6_SHADER preload wants it (tu_shader.cc:1313-1316)
+    const uint64_t missesBefore = drawprof::counts[drawprof::kProgramMisses];
     const uint64_t vsProgram = programAddress(program.vs.k, &why);
     if (vsProgram == 0) {
         return fail(std::string("no memory for the vertex program: ") + why);
@@ -3488,11 +3489,13 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
     if (fsProgram == 0) {
         return fail(std::string("no memory for the fragment program: ") + why);
     }
+    clock.mark(drawprof::counts[drawprof::kProgramMisses] != missesBefore ? drawprof::kProgramMiss : drawprof::kProgramHit);
+    const uint64_t slabsBefore = drawprof::counts[drawprof::kSlabsTaken];
     Piece table;
     if (!piece(render::kTableBytes, &table, &why)) {
         return fail(std::string("no memory for the draw's table: ") + why);
     }
-    clock.mark(drawprof::kPrograms);
+    clock.mark(drawprof::counts[drawprof::kSlabsTaken] != slabsBefore ? drawprof::kSlab : drawprof::kPiece);
     // A draw into the open pass's attachments joins it: no batch start, no pass begin and no tail of its own, which a
     // pass per draw spent on every draw (the CCU flush and the cache flush waited for, each time). It joins when the
     // attachments are the same textures, it asks for no Clear (a Clear begins a pass), and the options are the same.

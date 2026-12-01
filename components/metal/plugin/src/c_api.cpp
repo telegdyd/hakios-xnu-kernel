@@ -1648,9 +1648,25 @@ void hakios_metal_draw_ways(unsigned long long out[9]) {
     drawprof::groupSetsMade = 0;
 }
 
+void hakios_metal_draw_counts(unsigned long long out[7]) {
+#if defined(__APPLE__)
+    mach_timebase_info_data_t tb;
+    mach_timebase_info(&tb);
+    const double nsPerTick = double(tb.numer) / tb.denom;
+#else
+    const double nsPerTick = 1.0;
+#endif
+    for (uint32_t i = 0; i < drawprof::kCounts; i++) {
+        const bool ticks = i == drawprof::kProgramLockTicks || i == drawprof::kSlabClearTicks;
+        out[i] = ticks ? (unsigned long long)(double(drawprof::counts[i]) * nsPerTick) : drawprof::counts[i];
+        drawprof::counts[i] = 0;
+    }
+}
+
 unsigned hakios_metal_draw_profile(int on, double* us, const char** names, unsigned count) {
-    static const char* const kNames[drawprof::kCount] = {"api bindings", "api keeps", "nulls", "programs+table piece", "join/gmem", "pass begin",
-                                                         "checks", "table words", "stream words", "dual", "append", "uses"};
+    static const char* const kNames[drawprof::kCount] = {"api bindings", "api keeps", "nulls", "programs cached", "programs from the queue", "table piece",
+                                                         "table piece new slab", "join/gmem", "pass begin", "checks", "table words", "stream words",
+                                                         "dual", "append", "uses"};
     const uint64_t draws = drawprof::draws;
 #if defined(__APPLE__)
     mach_timebase_info_data_t tb;

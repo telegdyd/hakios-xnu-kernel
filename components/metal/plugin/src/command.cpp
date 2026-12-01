@@ -1,6 +1,7 @@
 #include "hakios-metal/command.hpp"
 #include "hakios-metal/texture.hpp"
 #include "hakios-metal/chip.hpp"
+#include "hakios-metal/drawprof.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -106,6 +107,7 @@ bool CommandBuffer::piece(uint64_t bytes, Piece* out, std::string* why) {
         if (out->buffer != nullptr) slabs_.push_back(out->buffer);
     } else {
         if (slab_ == nullptr || kSlabBytes - slabUsed_ < bytes) {
+            drawprof::count(drawprof::kSlabsTaken);
             slab_ = queue_.takeSlab(kSlabBytes, why);
             slabUsed_ = 0;
             if (slab_ != nullptr) slabs_.push_back(slab_);
@@ -140,6 +142,7 @@ uint64_t CommandBuffer::programAddress(const Kernel& k, std::string* why) {
         if (same(it->second)) return it->second.gpuAddress;
     }
     (void)n;
+    drawprof::count(drawprof::kProgramMisses);
     std::shared_ptr<const std::vector<uint32_t>> words;
     std::shared_ptr<Buffer> b = queue_.programBuffer(k, why, &words);
     if (b == nullptr) return 0;
@@ -184,7 +187,19 @@ void CommandQueue::giveBuffer(std::shared_ptr<Buffer> b) {
     freeBuffers_[b->length()].push_back(std::move(b));
 }
 
-std::shared_ptr<Buffer> CommandQueue::takeSlab(uint64_t bytes, std::string* why) { return takeBuffer(bytes, why); }
+std::shared_ptr<Buffer> CommandQueue::takeSlab(uint64_t bytes, std::string* why) {
+    if (!drawprof::on) return takeBuffer(bytes, why);
+    // (timed: a pooled slab's clearing, or a new one counted as made)
+    const uint32_t made = gBuffersMade;
+    const uint64_t t = drawprof::now();
+    std::shared_ptr<Buffer> b = takeBuffer(bytes, why);
+    if (gBuffersMade != made) {
+        drawprof::count(drawprof::kSlabsMade);
+    } else {
+        drawprof::count(drawprof::kSlabClearTicks, drawprof::now() - t);
+    }
+    return b;
+}
 
 std::atomic<uint64_t> CommandQueue::serials_{0};
 
@@ -240,12 +255,15 @@ void CommandQueue::giveSlabs(std::vector<std::shared_ptr<Buffer>>* slabs) {
 }
 
 std::shared_ptr<Buffer> CommandQueue::programBuffer(const Kernel& k, std::string* why, std::shared_ptr<const std::vector<uint32_t>>* words) {
+    const uint64_t waitFrom = drawprof::on ? drawprof::now() : 0;
     std::lock_guard<std::mutex> g(lock_);
+    if (waitFrom != 0) drawprof::count(drawprof::kProgramLockTicks, drawprof::now() - waitFrom);
     const auto [first, last] = resident_.equal_range(k.words);
     for (auto it = first; it != last;) {
         const Resident& r = it->second;
         if (r.words->size() == k.numWords && std::memcmp(r.words->data(), k.words, 4ull * k.numWords) == 0) {
             if (words != nullptr) *words = r.words;
+            drawprof::count(drawprof::kProgramResident);
             return r.buffer;
         }
         residentBytes_ -= 4ull * r.words->size();
@@ -256,6 +274,7 @@ std::shared_ptr<Buffer> CommandQueue::programBuffer(const Kernel& k, std::string
         resident_.clear();
         residentBytes_ = 0;
     }
+    drawprof::count(drawprof::kProgramUploads);
     std::shared_ptr<Buffer> b = newZeroedBuffer(gpu_, 4ull * std::max<uint32_t>(k.numWords, 1), why);
     if (b == nullptr || b->contents() == nullptr) return nullptr;
     memcpy(b->contents(), k.words, 4ull * k.numWords);
