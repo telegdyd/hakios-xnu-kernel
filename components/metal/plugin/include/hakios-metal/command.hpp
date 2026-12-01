@@ -147,7 +147,8 @@ public:
     // what each costs, beside what it was (a draw pass with its target's size and its draws, a copy, a clear, a
     // dispatch). Read once the buffer has completed. metal_fps names a frame's slowest passes with it.
     enum PassKind : uint32_t { kPassDraw = 0, kPassCopy = 1, kPassClear = 2, kPassDispatch = 3 };
-    struct PassTime { PassKind kind; uint32_t width, height, draws; double us; uint32_t tiles = 0; uint64_t tuneKey = 0; uint8_t attached = 0, touched = 0; std::string sysmemWhy; };   // ATTACHED / TOUCHED: the colour attachments set, and those its draws wrote or read (a GMEM pass's)   // tiles 0: in sysmem; tuneKey: CommandQueue::preferGmem's
+    struct PassTime { PassKind kind; uint32_t width, height, draws; double us; uint32_t tiles = 0; uint64_t tuneKey = 0; uint8_t attached = 0, touched = 0; std::string sysmemWhy;
+                     std::string first, last; const char* lastRaw = nullptr; uintptr_t target = 0; };   // FIRST / LAST: the program (or kernel) of its first and last draw, copied (setNamePasses); TARGET: its first attachment, to tell a pass opened again on the same one   // ATTACHED / TOUCHED: the colour attachments set, and those its draws wrote or read (a GMEM pass's)   // tiles 0: in sysmem; tuneKey: CommandQueue::preferGmem's
     static constexpr uint32_t kMaxProfiled = 64;
     void setProfile(bool on) { profile_ = on; }
     // ...and each draw of a sysmem pass on its own, the first kMaxProfiledDraws: a wait for idle before it and after it,
@@ -209,6 +210,18 @@ public:
     std::vector<PassTime> passTimes() const;
     // why profiled pass I of a draw was drawn in sysmem ("" for a GMEM pass, or one not profiled); valid while the buffer lives
     const char* passSysmemWhy(size_t i) const { return i < profiled_.size() ? profiled_[i].sysmemWhy.c_str() : ""; }
+    // the profiled pass now open: what it draws or dispatches (metal_fps=passes); NAME outlives the buffer's completion
+    // (copied only when the program changes, and only while setNamePasses is on: off, it costs a test a draw)
+    void setNamePasses(bool on) { namePasses_ = on; }
+    void nameProfiled(const char* name, uintptr_t target = 0) {
+        if (!namePasses_ || !profile_ || profiled_.empty() || name == nullptr) return;
+        PassTime& t = profiled_.back();
+        if (t.lastRaw == name) return;
+        if (t.lastRaw == nullptr) t.first = name, t.target = target;
+        t.last = name;
+        t.lastRaw = name;
+    }
+    const PassTime* passNamed(size_t i) const { return i < profiled_.size() ? &profiled_[i] : nullptr; }
 
 private:
     friend class CommandQueue;
@@ -220,6 +233,7 @@ private:
     bool skipRefused_ = false;
     Counts counts_;
     bool profile_ = false;
+    bool namePasses_ = false;   // setNamePasses's
     bool tuning_ = false;     // setGmemTuned's (cleared by a failed stamp buffer too)
     bool profileDraws_ = false;
     std::vector<DrawTime> drawsProfiled_;

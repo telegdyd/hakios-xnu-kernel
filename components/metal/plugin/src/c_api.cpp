@@ -1024,6 +1024,21 @@ const char* hakios_metal_cb_gmem_refusal(hakios_metal_cb* cb) {
 const char* hakios_metal_cb_pass_sysmem_why(hakios_metal_cb* cb, unsigned i) {
     syncOne(cb); return cb->cb->passSysmemWhy(i); }
 
+void hakios_metal_cb_set_name_passes(hakios_metal_cb* cb, int on) {
+    if (deferring(cb)) return cb->deferrer->post(cb->pending, [cb, on] { cb->cb->setNamePasses(on != 0); });
+    cb->cb->setNamePasses(on != 0);
+}
+
+int hakios_metal_cb_pass_names(hakios_metal_cb* cb, unsigned i, const char** first, const char** last, unsigned long* target) {
+    syncOne(cb);
+    const CommandBuffer::PassTime* t = cb->cb->passNamed(i);
+    if (t == nullptr) return -1;
+    if (first) *first = t->first.c_str();
+    if (last) *last = t->last.c_str();
+    if (target) *target = (unsigned long)t->target;
+    return 0;
+}
+
 int hakios_metal_cb_pass_attachments(hakios_metal_cb* cb, unsigned i, unsigned* attached, unsigned* touched) {
     syncOne(cb);
     const std::vector<CommandBuffer::PassTime> t = cb->cb->passTimes();

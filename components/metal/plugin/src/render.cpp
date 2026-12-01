@@ -3565,6 +3565,7 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
     open_->lastFetched = program.fs.fbRead != 0;
     open_->fetches += program.fs.fbRead != 0 ? 1 : 0;
     open_->draws++;
+    nameProfiled(program.name, uintptr_t(pass.color0 != nullptr ? pass.color0 : pass.depth));
     pm4::Stream& into = open_->gmem ? open_->bodies : stream_;
     // (each draw listed; a draw of a sysmem pass timed as well, one in tiles not: its tiles' draws interleave)
     const bool listed = profileDraws_ && drawsProfiled_.size() < kMaxProfiledDraws;

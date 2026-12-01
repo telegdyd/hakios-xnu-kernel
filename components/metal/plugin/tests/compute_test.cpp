@@ -736,6 +736,27 @@ bool allZero(const uint32_t* w, size_t n) {
 }
 }  // namespace
 
+// metal_fps=sources: a profiled pass keeps what made it by name, only while naming is on (a copy: the kernel may go first)
+TEST(a_profiled_dispatch_pass_is_named_after_its_kernel_when_asked) {
+    Rig r;
+    auto out = texture(r, PixelFormat::kR32Uint, 64, 32);
+    for (bool named : {false, true}) {
+        auto cb = r.queue->commandBuffer();
+        cb->setProfile(true);
+        cb->setNamePasses(named);
+        CHECK(cb->dispatch(texFillLike(), kGroups8x4, kLocal8x8, bind({}, {out.get()})));
+        cb->commit();
+        cb->waitUntilCompleted();
+        const CommandBuffer::PassTime* t = cb->passNamed(0);
+        CHECK(t != nullptr);
+        if (t == nullptr) continue;
+        CHECK_EQ(t->kind, CommandBuffer::kPassDispatch);
+        CHECK(t->first == (named ? "tex_fill" : ""));
+        CHECK(t->last == t->first);
+        CHECK(cb->passNamed(1) == nullptr);
+    }
+}
+
 TEST(a_dispatch_of_an_image_only_kernel_puts_a_storage_descriptor_at_ibo_0_and_no_texture_state) {
     // tex_fill's shape: the image at [[texture(0)]] of a kernel with no device buffer is IBO slot 0; no sampled texture,
     // so no CS_TEX group at all, as Gallium emits for such a shader (SP_CS_TEX_COUNT is never written: it reads 0)

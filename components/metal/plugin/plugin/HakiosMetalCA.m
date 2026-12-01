@@ -608,6 +608,7 @@ static void hm_fps_waited(double seconds);   /* metal_fps: time in -waitUntilCom
 static void hm_fps_drew(double seconds, unsigned cpu);   /* metal_fps: our time in a draw call */
 static void hm_fps_core(double seconds);   /* metal_fps: the core's time in a draw call */
 static BOOL hm_fps_on(void);                          /* metal_fps: command buffers timed pass by pass */
+static BOOL hm_sources_armed(void);                   /* metal_fps=sources and /private/var/tmp/hm-sources there */
 #define HM_CACHE_DIR  "/private/var/db/hakios-metal-cache"     /* compiled stages, kept across boots by var_store */
 #define HM_CACHE_SEED "/hakios/share/hakios-metal-cache"     /* the same, baked into the image (read-only) */
 static BOOL hm_gmem_on(void);                         /* metal_gmem=1: tiled rendering where a pass allows it */
@@ -6064,6 +6065,7 @@ HM_REFUSES_OUT_LOUD
 		hakios_metal_cb_set_gmem_off(_cb, hm_gmem_off());
 		hakios_metal_cb_set_gmem_tuned(_cb, (hm_gmem_off() & 8) == 0);   /* metal_gmem_off's 8: GMEM wherever a pass can have it */
 		hakios_metal_cb_set_profile_draws(_cb, hm_fps_draws());
+		hakios_metal_cb_set_name_passes(_cb, hm_sources_armed());
 	}
 	_owesSlot = YES;
 	return self;
@@ -6711,6 +6713,30 @@ hm_gmem_draws(void)
 	return (unsigned)draws;
 }
 
+/* metal_fps=sources, armed by /private/var/tmp/hm-sources (a runner makes it before a gesture and removes it after):
+ * looked for twice a second at most */
+static BOOL
+hm_sources_armed(void)
+{
+	static int on = -1;
+	static double checked;
+	static BOOL armed;
+
+	if (on < 0) {
+		char args[1024] = {0};
+		size_t size = sizeof(args) - 1;
+
+		on = sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && strstr(args, "metal_fps=sources") != NULL;
+	}
+	if (on == 0) return NO;
+	const double now = hm_now();
+	if (now - checked >= 0.5) {
+		checked = now;
+		armed = access("/private/var/tmp/hm-sources", F_OK) == 0;
+	}
+	return armed;
+}
+
 static BOOL
 hm_fps_on(void)
 {
@@ -6761,6 +6787,46 @@ hm_fps_note(BOOL present, double gpu, double latency, hakios_metal_cb *cb)
 				hm_fps.tiles += tl;
 				if (hakios_metal_cb_gmem_refusal(cb)[0] != 0) {
 					strlcpy(hm_fps.gmemWhy, hakios_metal_cb_gmem_refusal(cb), sizeof(hm_fps.gmemWhy));
+				}
+			}
+			/* (diagnostic, metal_fps=sources, UI-PERF-PLAN.md Task 24 step 13) while /private/var/tmp/hm-sources is there: each
+			 * command buffer of 3 passes or more in a line, and the passes of the first 3 and of each with more passes than any
+			 * before it, with what opened and closed each: its kind, its size, its draws, its first attachment (as a letter,
+			 * the same letter for the same target in one buffer) and its first and last program or kernel. Which of
+			 * CoreAnimation's paths make a frame's passes is read off these. */
+			{
+				static unsigned listed, most, buffer;
+				if (!hm_sources_armed()) {
+					listed = 0, most = 0;
+				} else {
+					const int n = hakios_metal_cb_pass_time(cb, 0, NULL, NULL, NULL, NULL, NULL);
+					if (n >= 3) {
+						buffer++;
+						hm_print("sources: buffer %u: %d passes (%u draws, %u dispatches, %u copies, %u clears), %.1f ms on the GPU\n", buffer, n,
+							 draws, dispatches, copies, clears, gpu * 1e3);
+					}
+					if (n >= 3 && (listed < 3 || (unsigned)n > most)) {
+						unsigned long targets[64];
+						unsigned ntargets = 0;
+						listed++;
+						most = MAX(most, (unsigned)n);
+						for (int i = 0; i < n; i++) {
+							unsigned kind = 0, width = 0, height = 0, pd = 0;
+							double us = 0;
+							const char *first = "", *last = "";
+							unsigned long target = 0;
+							unsigned t;
+							hakios_metal_cb_pass_time(cb, (unsigned)i, &kind, &width, &height, &pd, &us);
+							hakios_metal_cb_pass_names(cb, (unsigned)i, &first, &last, &target);
+							for (t = 0; t < ntargets && targets[t] != target; t++) {
+							}
+							if (t == ntargets && ntargets < 64) targets[ntargets++] = target;
+							static const char *kinds[] = { "draw", "copy", "clear", "dispatch" };
+							hm_print("sources: buffer %u pass %2d %-8s %4ux%-4u %3ud %c %.2f ms | %.180s%s%.180s\n", buffer, i, kind < 4 ? kinds[kind] : "?",
+								 width, height, pd, target == 0 ? '-' : (char)('A' + MIN(t, 25u)), us / 1e3, first,
+								 strcmp(first, last) != 0 ? " .. " : "", strcmp(first, last) != 0 ? last : "");
+						}
+					}
 				}
 			}
 			/* (diagnostic, metal_fps=passes) every pass of one command buffer in 200 that took the GPU 4 ms or more: what a

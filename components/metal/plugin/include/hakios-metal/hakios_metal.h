@@ -557,6 +557,11 @@ const char *hakios_metal_cb_gmem_refusal(hakios_metal_cb *cb);
 /* why profiled pass I (hakios_metal_cb_pass_time's) of draws was drawn in sysmem, "" for a GMEM pass or past the passes;
  * valid while CB lives */
 const char *hakios_metal_cb_pass_sysmem_why(hakios_metal_cb *cb, unsigned i);
+/* profiled pass I's first and last program or kernel ("" for a copy or clear) and its first attachment's identity, to
+ * tell a pass opened again on the same target (metal_fps=passes); -1 past the passes; valid while CB lives */
+/* with profiling on (hakios_metal_cb_set_profile), each pass's first and last program kept by name: */
+void hakios_metal_cb_set_name_passes(hakios_metal_cb *cb, int on);
+int hakios_metal_cb_pass_names(hakios_metal_cb *cb, unsigned i, const char **first, const char **last, unsigned long *target);
 int hakios_metal_cb_refuse(hakios_metal_cb *cb, const char *why);
 unsigned hakios_metal_cb_skipped(hakios_metal_cb *cb, const char **last);
 /* -generateMipmapsForTexture: */
