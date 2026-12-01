@@ -1,11 +1,13 @@
 /*
  * uibench: drive the screen through a list of steps, checking each one landed, and measure it.
  *
- *   usage: uibench run STEPS [quiet MS] [settle MS] [idle S] [prof] [timeline] [pmu]
+ *   usage: uibench run STEPS [quiet MS] [settle MS] [idle S] [prof] [timeline] [pmu] [threads]
  *                                                   (first waiting at most idle S, 30, for the system to be quiet;
  *                                                   prof: backboardd's CPU profile of the steps after the last line;
  *                                                   timeline: active step windows in the clock used by catrace;
- *                                                   pmu: UI thread counter snapshots before and after each gesture)
+ *                                                   pmu: UI thread counter snapshots before and after each gesture;
+ *                                                   threads: each backboardd and SpringBoard thread's user and
+ *                                                   kernel time in each gesture)
  *          uibench state                                what the screen is now (SpringBoard's answer)
  *          uibench do ACTION...                         one action (as in a step), then the state
  *          uibench catrace BACKBOARDD_PID SECONDS        QuartzCore frame and transaction markers (Darwin 27.2)
@@ -155,6 +157,68 @@ struct proc_threadinfo {
 	int32_t pth_cpu_usage, pth_policy, pth_run_state, pth_flags, pth_sleep_time, pth_curpri, pth_priority, pth_maxpriority;
 	char pth_name[64];
 };
+
+/* threads: every thread of backboardd and SpringBoard, its user and kernel time (ns) before and after a gesture. Lines
+ *   thr STEP PROCESS TID NAME user MS sys MS     the gesture's share, for a thread of 1 ms or more */
+static bool threads_on;
+#define THREADS_MAX 768
+struct thread_time {
+	uint64_t tid, user, sys;
+	char proc[16], name[48];
+};
+static struct thread_time threads_before[THREADS_MAX], threads_after[THREADS_MAX];
+static int threads_before_n, threads_after_n;
+
+static int
+threads_look(struct thread_time *out)
+{
+	static int pids[4096];
+	static uint64_t tids[1024];
+	int n = proc_listallpids(pids, sizeof(pids)), count = 0;
+	for (int p = 0; p < n; p++) {
+		char proc[64];
+		if (pids[p] <= 0 || proc_name(pids[p], proc, sizeof(proc)) <= 0 ||
+		    (strcmp(proc, "backboardd") != 0 && strcmp(proc, "SpringBoard") != 0)) {
+			continue;
+		}
+		int m = proc_pidinfo(pids[p], PROC_PIDLISTTHREADIDS, 0, tids, sizeof(tids)) / (int)sizeof(tids[0]);
+		for (int i = 0; i < m && count < THREADS_MAX; i++) {
+			struct proc_threadinfo t;
+			if (proc_pidinfo(pids[p], PROC_PIDTHREADID64INFO, tids[i], &t, sizeof(t)) != (int)sizeof(t)) {
+				continue;
+			}
+			out[count].tid = tids[i];
+			out[count].user = t.pth_user_time;
+			out[count].sys = t.pth_system_time;
+			snprintf(out[count].proc, sizeof(out[count].proc), "%s", proc);
+			snprintf(out[count].name, sizeof(out[count].name), "%s", t.pth_name[0] ? t.pth_name : "-");
+			for (char *c = out[count].name; *c; c++) {
+				if (*c == ' ') *c = '_';
+			}
+			count++;
+		}
+	}
+	return count;
+}
+
+static void
+threads_print(const char *step)
+{
+	for (int a = 0; a < threads_after_n; a++) {
+		uint64_t user = threads_after[a].user, sys = threads_after[a].sys;
+		for (int b = 0; b < threads_before_n; b++) {
+			if (threads_before[b].tid == threads_after[a].tid) {
+				user -= threads_before[b].user;
+				sys -= threads_before[b].sys;
+				break;
+			}
+		}
+		if (user + sys >= 1000000) {
+			printf("thr %s %s %llu %s user %.1f sys %.1f\n", step, threads_after[a].proc, (unsigned long long)threads_after[a].tid,
+			    threads_after[a].name, user / 1e6, sys / 1e6);
+		}
+	}
+}
 
 /*
  * uibench schedtrace BACKBOARDD_PID SECONDS: where the window server's render thread is in each frame it draws. From
@@ -1546,6 +1610,9 @@ run(const char *path)
 		if (pmu_on && input_action) {
 			pmu_snapshot(pmu_before, sizeof(pmu_before));
 		}
+		if (threads_on && input_action) {
+			threads_before_n = threads_look(threads_before);
+		}
 		started = mach_absolute_time();
 		start = abs_to_ms(started);
 		if (!act(w, nw, &s, why, sizeof(why))) {
@@ -1564,6 +1631,9 @@ run(const char *path)
 		ended = mach_absolute_time();
 		if (pmu_on && input_action) {
 			pmu_snapshot(pmu_after, sizeof(pmu_after));
+		}
+		if (threads_on && input_action) {
+			threads_after_n = threads_look(threads_after);
 		}
 		if (!tap_action) {
 			if (history == NULL) {
@@ -1602,6 +1672,9 @@ run(const char *path)
 				if (pmu_on) {
 					pmu_snapshot(pmu_after, sizeof(pmu_after));
 				}
+				if (threads_on) {
+					threads_after_n = threads_look(threads_after);
+				}
 				screen_grid(&grid_after);
 				moved = grid_moved(&grid_before, &grid_after);
 			}
@@ -1635,6 +1708,9 @@ run(const char *path)
 		if (pmu_on && input_action) {
 			pmu_print(field[0], "begin", pmu_before);
 			pmu_print(field[0], "end", pmu_after);
+		}
+		if (threads_on && input_action) {
+			threads_print(field[0]);
 		}
 		cpu_top(cpu, sizeof(cpu));
 		passed += ok;
@@ -1693,6 +1769,8 @@ main(int argc, char **argv)
 				timeline_on = true;
 			} else if (strcmp(argv[i], "pmu") == 0) {
 				pmu_on = true;
+			} else if (strcmp(argv[i], "threads") == 0) {
+				threads_on = true;
 			} else if (i + 1 >= argc) {
 				break;
 			} else if (strcmp(argv[i], "quiet") == 0) {
@@ -1719,7 +1797,7 @@ main(int argc, char **argv)
 		print_state("", &s);
 		return 0;
 	}
-	fprintf(stderr, "usage: uibench run STEPS [quiet MS] [settle MS] [idle S] [prof] [timeline] [pmu]\n"
+	fprintf(stderr, "usage: uibench run STEPS [quiet MS] [settle MS] [idle S] [prof] [timeline] [pmu] [threads]\n"
 	    "       uibench state | uibench do ACTION... | uibench catrace BACKBOARDD_PID SECONDS\n");
 	return 2;
 }
