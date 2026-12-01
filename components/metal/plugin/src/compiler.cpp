@@ -405,6 +405,68 @@ bool dropUnreadScratch(nir_shader* nir) {
     return true;
 }
 
+// The local arrays as values, when every load_scratch and store_scratch left has a constant offset and moves 32-bit
+// components: each 4-byte slot a function variable of its own, made SSA values by nir_lower_vars_to_ssa (which minds
+// the control flow), and the private memory gone. A specialisation folds the indices the uber shader computed from its
+// buffer into constants, but the front end had made its allocas scratch before that: a 384-word variant of
+// CoreAnimation's VfxXgh fragment stage stored the constant 3 in p[4], read it back as a loop's bound and kept 512
+// bytes of private memory a fiber for it -- 24 to 39 ms of GPU a full-screen draw, where its like without took 1.
+bool scratchToRegisters(nir_shader* nir) {
+    if (nir->scratch_size == 0 || nir->scratch_size > 1024) return false;
+    std::vector<nir_intrinsic_instr*> accesses;
+    nir_foreach_function_impl(impl, nir) {
+        nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+                if (instr->type != nir_instr_type_intrinsic) continue;
+                nir_intrinsic_instr* in = nir_instr_as_intrinsic(instr);
+                if (in->intrinsic != nir_intrinsic_load_scratch && in->intrinsic != nir_intrinsic_store_scratch) continue;
+                const bool load = in->intrinsic == nir_intrinsic_load_scratch;
+                nir_src& offset = in->src[load ? 0 : 1];
+                const unsigned bits = load ? in->def.bit_size : nir_src_bit_size(in->src[0]);
+                const unsigned comps = load ? in->def.num_components : nir_src_num_components(in->src[0]);
+                if (!nir_src_is_const(offset) || bits != 32) return false;
+                const uint64_t at = nir_src_as_uint(offset);
+                if (at % 4 != 0 || at + 4ull * comps > nir->scratch_size) return false;
+                accesses.push_back(in);
+            }
+        }
+    }
+    if (accesses.empty()) return false;
+    nir_function_impl* impl = nullptr;
+    unsigned impls = 0;
+    nir_foreach_function_impl(i, nir) {
+        impl = i;
+        impls++;
+    }
+    if (impls != 1) return false;   // (the front end inlines into the entry point: one body, its variables its own)
+    std::vector<nir_variable*> slots(nir->scratch_size / 4, nullptr);
+    nir_builder b = nir_builder_create(impl);
+    for (nir_intrinsic_instr* in : accesses) {
+        const bool load = in->intrinsic == nir_intrinsic_load_scratch;
+        const unsigned first = unsigned(nir_src_as_uint(in->src[load ? 0 : 1]) / 4);
+        const unsigned comps = load ? in->def.num_components : nir_src_num_components(in->src[0]);
+        for (unsigned c = 0; c < comps; c++) {
+            if (slots[first + c] == nullptr) slots[first + c] = nir_local_variable_create(impl, glsl_uint_type(), "scratch_slot");
+        }
+        b.cursor = nir_before_instr(&in->instr);
+        if (load) {
+            nir_def* parts[NIR_MAX_VEC_COMPONENTS];
+            for (unsigned c = 0; c < comps; c++) parts[c] = nir_load_deref(&b, nir_build_deref_var(&b, slots[first + c]));
+            nir_def_rewrite_uses(&in->def, nir_vec(&b, parts, comps));
+        } else {
+            const unsigned mask = nir_intrinsic_write_mask(in);
+            for (unsigned c = 0; c < comps; c++) {
+                if (mask & (1u << c)) nir_store_deref(&b, nir_build_deref_var(&b, slots[first + c]), nir_channel(&b, in->src[0].ssa, c), 1);
+            }
+        }
+        nir_instr_remove(&in->instr);
+    }
+    nir_metadata_preserve(impl, nir_metadata_control_flow);
+    nir->scratch_size = 0;
+    nir_lower_vars_to_ssa(nir);
+    return true;
+}
+
 // HAKIOS_METAL_PHASES=1: each phase of a stage's compile timed, on standard error (where a specialisation's time goes)
 void phase(const char* what) {
     static const bool on = getenv("HAKIOS_METAL_PHASES") != nullptr;
@@ -495,6 +557,16 @@ bool translate(const void* bitcode, size_t size, Translation& t, std::string* wh
         // module asked for -- left, ir3 gave a stage of 64 words 512 bytes a fiber, and compileStage compiled it a
         // second time without its preamble for that)
         dropUnreadScratch(t.nir);
+        // (and the arrays still read, at offsets the folding made constant, made values; with their values known the
+        // branches and loop bounds they decide fold too; HAKIOS_METAL_KEEP_SCRATCH=1 leaves them in private memory, for A/B)
+        if (getenv("HAKIOS_METAL_KEEP_SCRATCH") == nullptr && scratchToRegisters(t.nir)) {
+            for (bool progress = true; progress;) {
+                progress = nir_opt_dead_cf(t.nir);
+                progress = nir_opt_dce(t.nir) || progress;
+                progress = nir_copy_prop(t.nir) || progress;
+                progress = nir_opt_constant_folding(t.nir) || progress;
+            }
+        }
     }
     phase("the known buffer folded");
     return true;

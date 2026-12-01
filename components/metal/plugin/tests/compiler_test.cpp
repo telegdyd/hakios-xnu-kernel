@@ -1447,6 +1447,50 @@ TEST(a_buffers_control_bytes_are_those_its_control_flow_reads) {
     unsetenv("HAKIOS_METAL_CACHE_SEED");
 }
 
+// A local array indexed by what the buffer decides is private memory in the function's own stage; specialised for the
+// index, its offsets are constants, and the array is values: no private memory, no reads of it, the loop it bounds
+// decided (tri_cscratch_fs; CoreAnimation's VfxXgh variants did this at 512 bytes a fiber, ui-perf-plan.md Task 24 step 17).
+// With HAKIOS_METAL_KEEP_SCRATCH the same specialisation keeps it, so that the test is seen to reach the private memory.
+TEST(a_specialisation_makes_its_constant_indexed_arrays_values) {
+    if (!hasCompiler()) {
+        std::printf("       (no compiler in this build: nothing specialised)\n");
+        return;
+    }
+    std::vector<uint8_t> bc = bitcodeOf("tri_cscratch_fs");
+    CHECK(!bc.empty());
+    if (bc.empty()) return;
+    std::string why;
+    auto own = compileStage(bc.data(), bc.size(), &why, {}, 0, nullptr, kChipA730.id);
+    CHECK(own != nullptr);
+    if (own == nullptr) {
+        std::printf("       %s\n", why.c_str());
+        return;
+    }
+    CHECK(own->stage.k.pvtmemSize > 0);   // (the index unknown: the array in private memory)
+    std::vector<uint8_t> mask;
+    CHECK(knownBufferControlBytes(bc.data(), bc.size(), {}, 0, 32, &mask, &why));
+    CHECK(mask.size() == 32 && mask[0] == 1);   // (the index is a control byte: an address is computed from it)
+    KnownBuffer known;
+    known.bytes.assign(32, 0);
+    known.bytes[0] = 2;
+    known.bytes[16] = 0x80;   // (a: read as before)
+    known.fold = mask;
+    setenv("HAKIOS_METAL_KEEP_SCRATCH", "1", 1);
+    auto kept = compileStage(bc.data(), bc.size(), &why, {}, 0, &known, kChipA730.id);
+    unsetenv("HAKIOS_METAL_KEEP_SCRATCH");
+    CHECK(kept != nullptr && kept->stage.k.pvtmemSize > 0);
+    auto values = compileStage(bc.data(), bc.size(), &why, {}, 0, &known, kChipA730.id);
+    CHECK(values != nullptr);
+    if (values == nullptr) {
+        std::printf("       %s\n", why.c_str());
+        return;
+    }
+    CHECK_EQ(values->stage.k.pvtmemSize, 0u);
+    CHECK(values->listing.find("ldp") == std::string::npos && values->listing.find("stp") == std::string::npos);
+    CHECK(values->listing.find("jump") == std::string::npos);   // (the loop's bound known: unrolled)
+    if (kept != nullptr) CHECK(values->words.size() <= kept->words.size());
+}
+
 // What the draw takes from the cache without compiling (ui-perf-plan.md Task 24 step 17): a function's control bytes and
 // a variant, each absent until said or compiled once, then the same as compiled -- and a mask of another length, or a
 // damaged mask file, not taken.
