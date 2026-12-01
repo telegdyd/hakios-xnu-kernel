@@ -2883,17 +2883,6 @@ hm_own_cache_dir(const char *dir)
 - (BOOL)areRasterOrderGroupsSupported { return NO; }
 - (BOOL)supportsRasterOrderGroups { return NO; }
 
-/* STOPGAP (UI-PERF-PLAN.md Task 24, owner-agreed): profile 5 answers Apple3 NO, Apple4 kept. CoreAnimation's one Apple3
- * test (image_parameters, QuartzCore 0x1843f9584) picks MTLPixelFormatRGB10A8_2P_XR10 (550), a two-plane format this
- * plug-in does not serve, and backboardd aborts on it (run-20261201-000216). Without Apple3 that image keeps the format
- * profile 1 gives it; the compute blurs follow Apple4 alone. Comes out once 550 is served. */
-- (BOOL)supportsFamily:(MTLGPUFamily)family
-{
-	if ((NSInteger)family == 1003 && [self featureProfile] == 5)
-		return NO;
-	return [super supportsFamily:family];
-}
-
 /* Not measured: nothing has asked the kernel what one allocation may be. It only has to be non-zero for initLimits
  * to accept it; a buffer longer than the kernel gives is refused at -newBufferWithLength:options:, with the reason. */
 - (uint64_t)maxBufferLength { return 256ULL << 20; }
