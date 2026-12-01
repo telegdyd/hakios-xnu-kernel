@@ -31,9 +31,10 @@ inline uint64_t ticks[kCount] = {};
 inline uint64_t draws = 0;
 inline bool inDual = false;   // (encodeDraw's second recording of a draw, counted as kDual by its caller)
 
-// Which way each draw's state went (DRAW-STATE-PLAN.md A1), counted while ON: in draw-state groups, or in the stream
-// because its pass was drawn in tiles, recorded both ways, or groups were off; the words each way's draws added to
-// their stream; and the pipelines' group sets made (render::StateGroups)
+// Which way each draw's state went (DRAW-STATE-PLAN.md A1, A4), counted while ON: in draw-state groups in a sysmem
+// pass, in a pass drawn in tiles, in a pass recorded both ways, or in the stream (groups off, or not for this pass);
+// the words each way's draws added to their stream (the GMEM recording's, for a pass recorded both ways); and the
+// pipelines' group sets made (render::StateGroups)
 enum Way : uint32_t { kWayGroups, kWayGmem, kWayDual, kWayOff, kWays };
 inline uint64_t ways[kWays] = {};
 inline uint64_t wayWords[kWays] = {};

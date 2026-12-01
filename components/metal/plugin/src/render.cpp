@@ -1380,12 +1380,15 @@ uint32_t gDrawState = 0;
 enum GroupSlot : uint32_t { kSlotConfig, kSlotVs, kSlotVpc, kSlotFs, kSlotBlend, kSlotVertexInput };
 static_assert(ProgramMemo::kPipelineGroups == 6, "a slot for each pipeline group");
 constexpr uint32_t kGroupId[ProgramMemo::kPipelineGroups] = {0, 1, 7, 8, 28, 29};   // TU_DRAW_STATE_PROGRAM_CONFIG, _VS, _VPC, _FS, DYNAMIC + BLEND, DYNAMIC + VERTEX_INPUT
-// the modes each runs in, tu_cs_emit_draw_state's: the VS, FS and VPC in GMEM and sysmem (the binning pass has a VS
-// group of its own, TU_DRAW_STATE_VS_BINNING), the others in every mode
+// the modes each runs in: every group in every mode (DRAW-STATE-PLAN.md A4). Turnip runs its VS, FS and VPC groups in
+// GMEM and sysmem alone because its binning pass has a VS of its own (TU_DRAW_STATE_VS_BINNING, a variant that writes
+// the position alone); here the binning pass replays the draws as they are (encodeGmem), so it needs the same program,
+// outputs and fragment state the tiles get, as it had when every draw wrote its state directly
 constexpr uint32_t kAllModes = CP_SET_DRAW_STATE__0_BINNING | CP_SET_DRAW_STATE__0_GMEM | CP_SET_DRAW_STATE__0_SYSMEM;
-constexpr uint32_t kGroupModes[ProgramMemo::kPipelineGroups] = {kAllModes, CP_SET_DRAW_STATE__0_GMEM | CP_SET_DRAW_STATE__0_SYSMEM,
-                                                                CP_SET_DRAW_STATE__0_GMEM | CP_SET_DRAW_STATE__0_SYSMEM,
-                                                                CP_SET_DRAW_STATE__0_GMEM | CP_SET_DRAW_STATE__0_SYSMEM, kAllModes, kAllModes};
+constexpr uint32_t kGroupModes[ProgramMemo::kPipelineGroups] = {kAllModes, kAllModes, kAllModes, kAllModes, kAllModes, kAllModes};
+// DIRTY always, as tu_cs_emit_draw_state marks TU_DRAW_STATE_VS and _FS: their loads (the immediates, A6XX's program
+// preload) are what PROGRAM_CONFIG's HLSQ_INVALIDATE_CMD drops, so they run whenever it may have
+constexpr bool kGroupAlwaysDirty[ProgramMemo::kPipelineGroups] = {false, true, false, true, false, false};
 constexpr uint32_t kDrawGroupId = 9;   // the draw's own state, after the program's groups (turnip's TU_DRAW_STATE_VB and on)
 thread_local pm4::Stream tPipe[ProgramMemo::kPipelineGroups], tDrawGroup;
 thread_local std::vector<uint32_t> tPipeKey;
@@ -1731,6 +1734,7 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
     // or made at this draw (BUILD: the pipeline's steps written into tPipe, put in memory at the end). With groups the
     // memo's words for steps 12-14 are not used: those steps are the VPC and FS groups' words.
     const bool grouped = groups != nullptr && program.memo != nullptr;
+    if (groups != nullptr) groups->grouped = grouped;
     if (grouped) memoHit = false;
     uint64_t pipeAddress[ProgramMemo::kPipelineGroups] = {};
     uint32_t pipeCount[ProgramMemo::kPipelineGroups] = {};
@@ -2522,9 +2526,12 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
         groups->use(pipeHolder);
         const uint32_t drawCount = uint32_t(tDrawGroup.size());
         uint64_t drawAddress = 0;
-        if (drawCount != 0 && copyAt + 4ull * drawCount <= kConstCopyEnd) {
-            memcpy(tableCpu + copyAt, tDrawGroup.words().data(), 4ull * drawCount);
-            drawAddress = table + copyAt;
+        const uint32_t groupAt = (std::max(copyAt, groups->tableFrom) + 15u) & ~15u;
+        groups->tableEnd = 0;
+        if (drawCount != 0 && groupAt + 4ull * drawCount <= kConstCopyEnd) {
+            memcpy(tableCpu + groupAt, tDrawGroup.words().data(), 4ull * drawCount);
+            drawAddress = table + groupAt;
+            groups->tableEnd = groupAt + 4 * drawCount;
         } else if (drawCount != 0 && !groups->place(tDrawGroup.words().data(), drawCount, &drawAddress, why)) {
             return false;
         }
@@ -2545,11 +2552,11 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
         };
         for (uint32_t i = 0; i < ProgramMemo::kPipelineGroups; i++) {
             if (kGroupId[i] > kDrawGroupId) break;
-            entry(kGroupId[i], pipeCount[i], pipeAddress[i], kGroupModes[i], dirty);
+            entry(kGroupId[i], pipeCount[i], pipeAddress[i], kGroupModes[i], dirty || kGroupAlwaysDirty[i]);
         }
         entry(kDrawGroupId, drawCount, drawAddress, kAllModes, true);
         for (uint32_t i = 0; i < ProgramMemo::kPipelineGroups; i++) {
-            if (kGroupId[i] > kDrawGroupId) entry(kGroupId[i], pipeCount[i], pipeAddress[i], kGroupModes[i], dirty);
+            if (kGroupId[i] > kDrawGroupId) entry(kGroupId[i], pipeCount[i], pipeAddress[i], kGroupModes[i], dirty || kGroupAlwaysDirty[i]);
         }
         stream.packet(CP_SET_DRAW_STATE, ds, k);
     }
@@ -3620,10 +3627,11 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
         }
     }
     render::Options encodeOptions = options;
-    // Draw-state groups (render::StateGroups, DRAW-STATE-PLAN.md A1) for a draw of a sysmem pass recorded one way. A pass
-    // drawn in tiles or recorded both ways keeps every draw's state in the stream: GMEM, binning and the dual recording
-    // are stage A4's.
-    const bool useGroups = render::drawState() != 0 && !gmem && !dual;
+    // Draw-state groups (render::StateGroups, DRAW-STATE-PLAN.md A1 and A4) for a draw of any pass: sysmem, in tiles (the
+    // binning pass and every tile replay the draw's CP_SET_DRAW_STATE from the pass's IB2s, and its blocks are never
+    // written again), and both recordings of a pass recorded both ways. metal_drawstate=3 keeps them to sysmem passes
+    // recorded one way, as A1 had them.
+    const bool useGroups = render::drawState() != 0 && (render::drawState() != 3 || (!gmem && !dual));
     struct Groups final : render::StateGroups {
         CommandBuffer& cb;
         explicit Groups(CommandBuffer& c) : cb(c) {}
@@ -3644,8 +3652,10 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
             return true;
         }
     } groupSink(*this);
-    // (the draw before it in this pass wrote its state directly: the groups' registers are not what their blocks left)
-    groupSink.dirtyAll = useGroups && joins && !open_->grouped;
+    // (the draw before it in this pass wrote its state directly: the groups' registers are not what their blocks left;
+    // or it opens the pass: a GMEM pass's words run once for the binning pass and once a tile, and each run's first
+    // draw would otherwise find the groups as the run before left them, its blocks skipped as already run)
+    groupSink.dirtyAll = useGroups && (!joins || !open_->grouped);
     groupSink.domain = queue_.serial();
     // The state a draw's program and pass alone decide (render::Options' zsNone, mrt, msaaOff, renderCntl, lrzOff, vpc,
     // fsInputs, fsOutputs: register writes and nothing else) is not encoded again for a draw whose program, blending,
@@ -3683,8 +3693,9 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
         return refuseWork(why);
     }
     if (clock.last != 0) clock.last = drawprof::now();
+    const bool grouped = useGroups && groupSink.grouped;
     if (drawprof::on) {
-        const drawprof::Way way = useGroups ? drawprof::kWayGroups : gmem ? drawprof::kWayGmem : dual ? drawprof::kWayDual : drawprof::kWayOff;
+        const drawprof::Way way = !grouped ? drawprof::kWayOff : dual ? drawprof::kWayDual : gmem ? drawprof::kWayGmem : drawprof::kWayGroups;
         drawprof::ways[way]++;
         drawprof::wayWords[way] += body.size();
     }
@@ -3700,9 +3711,12 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
         sysOptions.fbReadBarrier = options.fbReadBarrier;
         sysOptions.fbReadOrderAll = false;
         sysOptions.fbReadBarrierLight = options.fbReadBarrierLight;
+        // (its groups the GMEM draw's pipeline set, found again; its own group after the GMEM draw's when the table is
+        // the same one)
+        groupSink.tableFrom = sysTable.gpuAddress() == table.gpuAddress() ? groupSink.tableEnd : 0;
         drawprof::inDual = true;
         const bool encoded = render::encodeInPass(bodySys, program, pass, d, *vsb, *fsb, vsProgram, fsProgram, sysTable.gpuAddress(), sysTable.contents(), &why,
-                                                  sysOptions, nullptr, joins && open_->lastFetched);
+                                                  sysOptions, nullptr, joins && open_->lastFetched, useGroups ? &groupSink : nullptr);
         drawprof::inDual = false;
         if (!encoded) {
             gmemClears_ = 0;
@@ -3769,7 +3783,7 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
         }
     }
     open_->lastFetched = program.fs.fbRead != 0;
-    open_->grouped = useGroups;
+    open_->grouped = grouped;
     open_->fetches += program.fs.fbRead != 0 ? 1 : 0;
     open_->draws++;
     nameProfiled(program.name, uintptr_t(pass.color0 != nullptr ? pass.color0 : pass.depth));

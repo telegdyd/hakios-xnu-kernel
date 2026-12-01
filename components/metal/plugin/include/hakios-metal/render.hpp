@@ -641,9 +641,16 @@ public:
     virtual void use(const std::shared_ptr<Buffer>& holder) = 0;
     // COUNT words into the command buffer's own memory (a draw's group, when its table has no room left for it)
     virtual bool place(const uint32_t* words, uint32_t count, uint64_t* address, std::string* why) = 0;
-    // every pipeline group marked DIRTY at this draw: the draw before it in the pass wrote its state directly, so a
-    // block set again at the address it last ran from must run again all the same
+    // every pipeline group marked DIRTY at this draw: the draw before it in the pass wrote its state directly, or the
+    // draw opens a pass whose words run more than once (a GMEM pass's binning pass and tiles: what the groups last ran
+    // with is then the end of the run before), so a block set again at the address it last ran from must run again
     bool dirtyAll = false;
+    // where in the draw's table its own group may start (in) and where the group it put there ended (out, 0 when it put
+    // none there): a table another recording's draw shares (a pass recorded both ways, its sysmem draw sharing the GMEM
+    // draw's table) takes the second group after the first, past the constant copies both make
+    uint32_t tableFrom = 0, tableEnd = 0;
+    // set by the encoder: the draw's state went in groups (a program with no memo writes it directly)
+    bool grouped = false;
     // whose memory persist() gives (the queue's serial, never reused): a set made for another queue is not this one's
     uint64_t domain = 0;
 };
@@ -689,9 +696,10 @@ void setA730Trace(uint64_t address);
 // The draw-state memo (render.cpp: steps 4-8 for the last pass, 12-14 and the link by pipeline): on unless turned off
 // (boot-arg metal_state_memo=0 in the plug-in); turning it either way forgets what this thread kept.
 void setStateMemo(bool on);
-// Draw-state groups (StateGroups) for CommandBuffer::draw's sysmem passes: 0 off (every draw writes its state, as
-// before), 1 on as turnip runs them, 2 on with every group marked DIRTY at every draw (the command processor runs all
-// of them each time: the bisect between the two). Off unless set (the plug-in sets 1; boot-arg metal_drawstate=0 or 2).
+// Draw-state groups (StateGroups) for CommandBuffer::draw's passes, sysmem, GMEM and recorded both ways: 0 off (every
+// draw writes its state, as before), 1 on as turnip runs them, 2 on with every group marked DIRTY at every draw (the
+// command processor runs all of them each time: the bisect between the two), 3 on in sysmem passes recorded one way
+// alone (DRAW-STATE-PLAN.md A1's reach, for A/B runs). Off unless set (the plug-in sets 1; boot-arg metal_drawstate).
 void setDrawState(uint32_t mode);
 uint32_t drawState();
 

@@ -7095,8 +7095,8 @@ hm_fps_note(BOOL present, double gpu, double latency, hakios_metal_cb *cb)
 			hakios_metal_draw_ways(ways);
 			if (ways[0] + ways[1] + ways[2] + ways[3] != 0) {
 				#define HM_PER(i) (ways[i] ? (double)ways[4 + (i)] / ways[i] : 0.0)
-				hm_print("fps: ... draw state: %llu draws in groups (%.0f words each), %llu in GMEM passes (%.0f), %llu in passes recorded both ways (%.0f), "
-					 "%llu with groups off (%.0f); %llu pipeline group sets made\n",
+				hm_print("fps: ... draw state: in groups %llu draws in sysmem passes (%.0f words each), %llu in GMEM passes (%.0f), %llu in passes recorded both ways (%.0f); "
+					 "%llu writing their state (%.0f); %llu pipeline group sets made\n",
 					 ways[0], HM_PER(0), ways[1], HM_PER(1), ways[2], HM_PER(2), ways[3], HM_PER(3), ways[8]);
 				#undef HM_PER
 			}
@@ -9844,13 +9844,13 @@ hm_trace_draw(const void *which, const char *program, const struct hakios_metal_
 			hakios_metal_set_state_memo(0);
 			HM_ONCE("draw-state memo: off (metal_state_memo=0)\n");
 		}
-		/* draw-state groups (DRAW-STATE-PLAN.md A1) on as turnip runs them; metal_drawstate=0 writes every draw's state
-		 * as before, metal_drawstate=2 marks every group dirty at every draw */
+		/* draw-state groups (DRAW-STATE-PLAN.md A1, A4) on in every pass as turnip runs them; metal_drawstate=0 writes
+		 * every draw's state as before, 2 marks every group dirty at every draw, 3 keeps groups to sysmem passes */
 		int drawState = 1;
 		const char *ds = haveArgs ? strstr(args, "metal_drawstate=") : NULL;
 		if (ds != NULL) drawState = atoi(ds + strlen("metal_drawstate="));
 		hakios_metal_set_draw_state(drawState);
-		HM_ONCE("draw-state groups: %s (metal_drawstate=%d)\n", drawState == 0 ? "off" : drawState == 2 ? "on, every group dirty" : "on", drawState);
+		HM_ONCE("draw-state groups: %s (metal_drawstate=%d)\n", drawState == 0 ? "off" : drawState == 2 ? "on, every group dirty" : drawState == 3 ? "on in sysmem passes alone" : "on", drawState);
 	});
 
 	if (began != 0) __asm__ volatile("mrs %0, TPIDR_EL0" : "=r"(tpidr));   /* (the processor number: set_thread_registers, cswitch.s) */

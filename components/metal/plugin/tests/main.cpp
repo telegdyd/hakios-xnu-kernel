@@ -14,14 +14,19 @@ using hakios::metal::FakeGpu;
 // same way twice (the baseline: the harness itself and the tests' determinism); "regroup" runs it the second time with
 // each draw's state moved into draw-state groups by the fake (FakeGpu::Harness::regroup).
 // "plugin" runs it the second time with the plug-in's own draw-state groups on (render::setDrawState 1, DRAW-STATE-PLAN.md
-// A1), "plugin-dirty" with every group marked dirty (2): the first run writes every draw's state directly.
+// A1, A4), "plugin-dirty" with every group marked dirty (2), "plugin-sysmem" with groups in sysmem passes alone (3, A1's
+// reach): the first run writes every draw's state directly.
 int main(int argc, char** argv) {
     const char* equiv = getenv("HM_DRAWSTATE_EQUIV");
     const bool twice = equiv != nullptr && *equiv != '\0';
     const bool regroup = twice && strcmp(equiv, "regroup") == 0;
-    const uint32_t plugin = !twice ? 0u : strcmp(equiv, "plugin") == 0 ? 1u : strcmp(equiv, "plugin-dirty") == 0 ? 2u : 0u;
+    const uint32_t plugin = !twice                                ? 0u
+                            : strcmp(equiv, "plugin") == 0        ? 1u
+                            : strcmp(equiv, "plugin-dirty") == 0  ? 2u
+                            : strcmp(equiv, "plugin-sysmem") == 0 ? 3u
+                                                                  : 0u;
     if (twice && !regroup && plugin == 0 && strcmp(equiv, "same") != 0) {
-        std::fprintf(stderr, "HM_DRAWSTATE_EQUIV=%s: same, regroup, plugin or plugin-dirty\n", equiv);
+        std::fprintf(stderr, "HM_DRAWSTATE_EQUIV=%s: same, regroup, plugin, plugin-dirty or plugin-sysmem\n", equiv);
         return 2;
     }
     static std::deque<FakeGpu::Harness> harnesses;   // kept to the end: a GPU outliving its test hands its draws over here

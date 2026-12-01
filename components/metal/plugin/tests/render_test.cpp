@@ -17,6 +17,7 @@
 
 #include "hakios-metal/a6xx.hpp"
 #include "hakios-metal/command.hpp"
+#include "hakios-metal/drawprof.hpp"
 #include "hakios-metal/fake_gpu.hpp"
 #include "hakios-metal/render.hpp"
 #include "hakios-metal/texture.hpp"
@@ -379,6 +380,7 @@ TEST(render_refuses_what_the_first_draw_does_not_serve_by_name) {
             expectRefusal(r2.fake->stats().lastFault, "SP_VS_CONFIG names 0 textures and 0 samplers; SP_VS_TEX_COUNT says 1 (NTEX must cover it and equal NSAMP)");
             p.vs.k.numSamp = 1;
             p.vs.k.samplerMask = 1;
+            p.memo = std::make_shared<ProgramMemo>();   // (another stage: a program's memo holds what its stages decide)
             drawOnce(p);
             const auto& st = r2.fake->stats();
             if (st.faults != 1) std::printf("       fake: %s\n", st.lastFault.c_str());
@@ -3238,7 +3240,8 @@ Sampler nearestClamp() {
 // A draw's state in draw-state groups (render::StateGroups, DRAW-STATE-PLAN.md A1): the pipeline's groups made at its
 // first draw and named again by the next, which writes a fraction of the words a draw writes its state with -- the same
 // program in one pass, with deduplication off as on the A730. The pipeline's set is made once; the fake runs the
-// second draw with only its own group and the program's skipped (set again at the addresses they last ran from), and
+// second draw with its own group and the VS and FS groups (DIRTY always) and the program's others skipped (set again at
+// the addresses they last ran from), and
 // both buffers complete with no fault, the fake's checks holding each draw's state together from what the groups left.
 TEST(a_draw_with_draw_state_groups_writes_a_fraction_of_its_words) {
     Rig r;
@@ -3274,9 +3277,10 @@ TEST(a_draw_with_draw_state_groups_writes_a_fraction_of_its_words) {
         std::lock_guard<std::mutex> g(fp.memo->lock);
         CHECK_EQ(fp.memo->groupSets.size(), size_t(1));   // one pipeline, one set
     }
-    // (the first draw: the program's five groups -- no vertex input -- and its own; the second its own alone)
+    // (the first draw: the program's five groups -- no vertex input -- and its own; the second its own and the VS and FS
+    // groups, DIRTY at every draw as turnip has them, the others skipped)
     CHECK_EQ(ran[0], 0u);
-    CHECK_EQ(ran[1], 7u);
+    CHECK_EQ(ran[1], 9u);
     CHECK_EQ(r.fake->stats().faults, 0u);
 }
 
@@ -6475,6 +6479,76 @@ TEST(a_binned_gmem_pass_bins_its_draws_then_tells_each_tile_its_streams) {
         c2->commit();
         c2->waitUntilCompleted();
         CHECK(r.fake->stats().faults > s.faults);
+    }
+}
+
+// Draw-state groups in the passes that replay their draws (DRAW-STATE-PLAN.md A4): a binned GMEM pass of two programs
+// taking turns over several tiles, and a pass recorded both ways closing in tiles (enough draws) and in sysmem (too
+// few). Each comes out the same to the byte with every draw's state in the stream and with it in groups; the GMEM
+// draws in groups write a fraction of the words (a measurement, printed), the groups run in the binning pass and in
+// every tile (each run's first draw marks them DIRTY), and the fake faults nowhere.
+TEST(draws_in_tiles_and_both_ways_keep_their_state_in_draw_state_groups) {
+    struct Shape { const char* name; bool binned; uint32_t draws, minDraws; uint32_t gmemPasses; };
+    for (const Shape& sh : {Shape{"binned GMEM", true, 6, 0, 1}, Shape{"both ways, tiles", false, 6, 4, 1}, Shape{"both ways, sysmem", false, 3, 4, 0}}) {
+        std::vector<uint8_t> got[2];
+        size_t words[2] = {};
+        uint32_t ran[2] = {}, tiles = 0;
+        for (uint32_t mode = 0; mode < 2; mode++) {
+            DirectDrawState state(mode);
+            // (the words each draw added to its pass's recording -- for tiles, the IB2 every tile runs: drawprof's)
+            struct Prof {
+                bool was = drawprof::on;
+                Prof() {
+                    drawprof::on = true;
+                    for (uint32_t w = 0; w < drawprof::kWays; w++) drawprof::ways[w] = drawprof::wayWords[w] = 0;
+                }
+                ~Prof() { drawprof::on = was; }
+            } prof;
+            Rig r;
+            r.fake->setRegroup(false);   // (the plug-in's own groups, not the harness's regrouping of a direct stream)
+            auto t = target(r, 1125, 300, kTextureUsageRenderTarget | kTextureUsageRead, PixelFormat::kBGRA8Unorm);
+            fillCoords(*t);
+            RenderPass a;
+            a.color0 = t.get();
+            render::Options o;
+            o.gmemBinning = sh.binned;
+            o.dedupRegs = false;   // (as on the A730: the words counted are every draw's own)
+            const Program fp = flatProgram(), cp = colorProgram();
+            auto cb = r.queue->commandBuffer();
+            if (sh.minDraws != 0) {
+                cb->setGmemMinDraws(sh.minDraws);
+                cb->setGmemOff(CommandBuffer::kGmemAlwaysDual);
+            }
+            for (uint32_t i = 0; i < sh.draws; i++) {
+                Draw d = wholeDraw(3, 1125, 300);
+                d.viewport = Viewport{double(i * 150), double(i * 30), 400, 200, 0, 1};   // (over several tiles, each draw its own place)
+                CHECK(cb->draw(i % 2 ? cp : fp, a, d, Bindings{}, Bindings{}, o));
+            }
+            const uint32_t before = r.fake->stats().groupsRun;
+            cb->commit();
+            cb->waitUntilCompleted();
+            CHECK(cb->status() == CommandBuffer::kCompleted);
+            const auto s = r.fake->stats();
+            CHECK_EQ(s.faults, 0u);
+            if (s.faults) std::printf("       %s: %s\n", sh.name, s.lastFault.c_str());
+            CHECK_EQ(cb->counts().gmemPasses, sh.gmemPasses);
+            if (sh.binned) CHECK(s.binningPasses == 1 && cb->counts().binnedPasses == 1);
+            ran[mode] = s.groupsRun - before;
+            for (uint32_t w = 0; w < drawprof::kWays; w++) words[mode] += drawprof::wayWords[w];
+            tiles = s.tiles;
+            const uint8_t* p = static_cast<const uint8_t*>(t->contents());
+            for (uint32_t y = 0; y < 300; y++) got[mode].insert(got[mode].end(), p + y * t->bytesPerRow(), p + y * t->bytesPerRow() + 1125 * 4);
+        }
+        CHECK(got[0] == got[1]);
+        CHECK_EQ(ran[0], 0u);
+        CHECK(ran[1] > 0);
+        if (sh.gmemPasses != 0) {
+            CHECK(tiles > 1);
+            // (every run of the draws -- the binning pass, each tile -- runs each of the two pipelines' groups at least once)
+            CHECK(ran[1] >= (tiles + (sh.binned ? 1u : 0u)) * 7u);
+        }
+        std::printf("       %s, %u draws: %zu words recorded with every draw's state there, %zu with it in groups; %u group blocks run\n", sh.name, sh.draws,
+                    words[0], words[1], ran[1]);
     }
 }
 
