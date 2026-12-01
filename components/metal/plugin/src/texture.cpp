@@ -80,6 +80,10 @@ constexpr FormatInfo kFormats[] = {
     {PixelFormat::kRG11B10Float, FMT6_11_11_10_FLOAT, 4, WZYX, false, false, kElemFloat, "RG11B10Float"},
     {PixelFormat::kRGB10A2Unorm, FMT6_10_10_10_2_UNORM, 4, WZYX, true, false, kElemFloat, "RGB10A2Unorm", false, false, false, 1, 1, FMT6_10_10_10_2_UNORM_DEST},
     {PixelFormat::kBGR10A2Unorm, FMT6_10_10_10_2_UNORM, 4, WXYZ, true, false, kElemFloat, "BGR10A2Unorm", false, false, false, 1, 1, FMT6_10_10_10_2_UNORM_DEST},
+    // XR: RGBA16Float storage (FormatInfo::extendedRange); 554 has no alpha
+    {PixelFormat::kRGB10A8_2P_XR10, FMT6_16_16_16_16_FLOAT, 8, WZYX, true, false, kElemFloat, "RGB10A8_2P_XR10", false, false, false, 1, 1, FMT6_NONE, 0, true},
+    {PixelFormat::kBGRA10_XR, FMT6_16_16_16_16_FLOAT, 8, WZYX, true, false, kElemFloat, "BGRA10_XR", false, false, false, 1, 1, FMT6_NONE, 0, true},
+    {PixelFormat::kBGR10_XR, FMT6_16_16_16_16_FLOAT, 8, WZYX, false, false, kElemFloat, "BGR10_XR", false, false, false, 1, 1, FMT6_NONE, 0, true},
     {PixelFormat::kRGBA32Uint, FMT6_32_32_32_32_UINT, 16, WZYX, true, false, kElemUint, "RGBA32Uint"},
     {PixelFormat::kRGBA32Float, FMT6_32_32_32_32_FLOAT, 16, WZYX, true, false, kElemFloat, "RGBA32Float"},
     {PixelFormat::kDepth16Unorm, FMT6_16_UNORM, 2, WZYX, false, false, kElemFloat, "Depth16Unorm", true},
@@ -528,6 +532,9 @@ namespace {
 // the region check both directions share: W x H pixels at (X, Y) inside the texture, and the caller's rows at least a
 // row of W pixels apart (Metal's -replaceRegion: asks the same of bytesPerRow)
 bool regionFits(const Texture& t, uint32_t level, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint64_t bytesPerRow, std::string* why) {
+    if (t.info().extendedRange) {
+        return refuse(why, std::string("CPU rows of a ") + t.info().name + " texture: it is stored as RGBA16Float, not in Metal's layout (the GPU's alone)");
+    }
     if (level >= t.levels()) {
         return refuse(why, "mip level " + n(level) + " of a texture of " + n(t.levels()));
     }
@@ -997,6 +1004,10 @@ std::shared_ptr<Texture> Texture::wrapSurface(Gpu& gpu, uint32_t surfaceId, cons
         refuse(why, std::string("a ") + info->name + " texture over an IOSurface: a compressed format is a texture of its own (-replaceRegion: fills it)");
         return nullptr;
     }
+    if (info->extendedRange) {
+        refuse(why, std::string("a ") + info->name + " texture over IOSurface " + n(surfaceId) + ": an XR format is stored as RGBA16Float, not the surface's layout");
+        return nullptr;
+    }
     if ((desc.usage & ~(kTextureUsageRead | kTextureUsageWrite | kTextureUsageRenderTarget)) != 0) {
         refuse(why, "texture usage " + n(desc.usage) + " has bits other than shader read (1), shader write (2) and render target (4): not served");
         return nullptr;
@@ -1116,7 +1127,7 @@ std::shared_ptr<Texture> Texture::wrapTwoPlanes(std::shared_ptr<Buffer> buffer, 
 
 std::shared_ptr<Texture> Texture::overBuffer(std::shared_ptr<Buffer> buffer, uint64_t offset, uint64_t bytesPerRow, const TextureDesc& desc, std::string* why) {
     const FormatInfo* info = formatInfo(desc.format);
-    if (info == nullptr || info->depth || info->twoPlane || info->blockW > 1) {
+    if (info == nullptr || info->depth || info->twoPlane || info->blockW > 1 || info->extendedRange) {
         refuse(why, "a texture over a buffer of pixel format " + n(uint32_t(desc.format)) + ": one of the colour formats served (texture.hpp: PixelFormat) is what a buffer takes");
         return nullptr;
     }
@@ -1205,7 +1216,8 @@ std::shared_ptr<Texture> Texture::view(const std::shared_ptr<Texture>& parent, P
     // another format reads the same bytes otherwise: the same size a pixel and a plain colour layout on both sides, as
     // Metal's own rule for views has it (a depth or two-plane layout is not rows of pixels a second format could name)
     if (info == nullptr || (format != p.format() && (info->depth || info->twoPlane || info->blockW > 1 || p.info().depth || p.info().twoPlane ||
-                                                      p.info().blockW > 1 || info->bytesPerPixel != p.info().bytesPerPixel))) {
+                                                      p.info().blockW > 1 || info->bytesPerPixel != p.info().bytesPerPixel ||
+                                                      info->extendedRange || p.info().extendedRange))) {
         refuse(why, asked + ": a view reads the texture's own format, or another uncompressed colour format of as many bytes a pixel");
         return nullptr;
     }

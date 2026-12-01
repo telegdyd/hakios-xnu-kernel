@@ -1336,3 +1336,42 @@ TEST(a_stencil_view_reads_the_s8_plane) {
     auto depthOnly = Texture::make(r.gpu, z, &why);
     CHECK(depthOnly != nullptr && Texture::view(depthOnly, PixelFormat::kX32Stencil8, TextureType::k2D, 0, 1, 0, 1, &why) == nullptr);
 }
+
+// The XR formats CoreAnimation's Apple4 path draws into (550, 552, 554): RGBA16Float underneath, which every XR value
+// fits exactly. A render target, sampled and stored as that; 554 reads alpha as one. CPU rows, a buffer under one and
+// a view as another format are refused by name, since the bytes are not Metal's layout.
+TEST(an_xr_texture_is_rgba16float_underneath_and_the_gpus_alone) {
+    using namespace a6xx;
+    Rig r;
+    std::string why;
+    for (PixelFormat pf : {PixelFormat::kRGB10A8_2P_XR10, PixelFormat::kBGRA10_XR, PixelFormat::kBGR10_XR}) {
+        const FormatInfo* f = formatInfo(pf);
+        CHECK(f != nullptr);
+        if (f == nullptr) continue;
+        CHECK(f->extendedRange);
+        CHECK_EQ(uint32_t(f->fmt6), uint32_t(FMT6_16_16_16_16_FLOAT));
+        CHECK_EQ(f->bytesPerPixel, 8u);
+        CHECK_EQ(f->hasAlpha, pf != PixelFormat::kBGR10_XR);
+        TextureDesc d;
+        d.format = pf;
+        d.width = 16;
+        d.height = 8;
+        d.usage = kTextureUsageRead | kTextureUsageWrite | kTextureUsageRenderTarget;
+        auto t = Texture::make(r.gpu, d, &why);
+        CHECK(t != nullptr);
+        if (t == nullptr) continue;
+        const TexConst c = t->sampledDescriptor();
+        CHECK_EQ((c.dword[0] & A6XX_TEX_CONST_0_FMT__MASK) >> A6XX_TEX_CONST_0_FMT__SHIFT, uint32_t(FMT6_16_16_16_16_FLOAT));
+        uint8_t px[8 * 16] = {};
+        why.clear();
+        CHECK(!t->replace(0, 0, 0, 16, 1, px, sizeof px, &why));
+        CHECK(why.find("RGBA16Float") != std::string::npos);
+        why.clear();
+        CHECK(!t->read(0, 0, 0, 16, 1, px, sizeof px, &why));
+        CHECK(why.find(f->name) != std::string::npos);
+        CHECK(Texture::view(t, PixelFormat::kRGBA16Float, TextureType::k2D, 0, 1, 0, 1, &why) == nullptr);
+        CHECK(Texture::view(t, pf, TextureType::k2D, 0, 1, 0, 1, &why) != nullptr);
+    }
+    CHECK(formatInfo(PixelFormat(551)) == nullptr);   // the _sRGB forms are not served
+    CHECK(formatInfo(PixelFormat(553)) == nullptr);
+}

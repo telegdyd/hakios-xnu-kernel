@@ -88,6 +88,13 @@ enum class PixelFormat : uint32_t {
     // ycbcr_matrix (fixed_frag's fc_has_ycbcr_matrix). The TP's NV12 format reads exactly that. Over a surface alone,
     // and for reading alone.
     kYCbCr8_420_2P = 500,
+    // the extended-range formats: 10-bit codes c read as (c - 384) / 510, so -0.75 to 1.25 (CoreVideo's 'w30r', 'w40a',
+    // 'b3a8'). The A730 has no such format. Stored as RGBA16Float, which holds every XR value exactly, samples, filters,
+    // blends and is written as one, so no shader knows the difference (FormatInfo::extendedRange). CoreAnimation's
+    // Apple4 path makes them as its own render targets (create_surface_with_properties: 554 becomes 550).
+    kRGB10A8_2P_XR10 = 550,   // XR10 colour and an A8 alpha plane: one RGBA16Float texture here
+    kBGRA10_XR = 552,         // 10 bits in the top of each of four 16-bit channels, alpha XR too
+    kBGR10_XR = 554,          // 10:10:10 packed in 32 bits, no alpha (w reads one)
     // ASTC, 128 bits a block of W x H texels: what an asset catalogue's images are on Apple's GPUs (ImageIO stages them
     // through -newTextureLayoutWithDescriptor:). Sampled alone; written by -replaceRegion: in whole blocks.
     // ETC2 and EAC, 4 x 4 blocks of 8 bytes (one or three channels, a 1-bit alpha) or 16 (two channels, or RGBA): sampled
@@ -186,6 +193,9 @@ struct FormatInfo {
     // PVRTC1 at 2 or 4 bits a texel: stored as the RGBA8 it decodes to, the processor decoding a whole level when it is
     // written (decodePvrtc), since no A6xx unit reads it; 0 for every other format
     uint32_t pvrtcBpp = 0;
+    // an extended-range format stored as RGBA16Float (PixelFormat::kBGRA10_XR says why): the GPU's alone. Its bytes are
+    // not Metal's layout, so CPU rows, an IOSurface or a buffer under it, and a view as another format are refused
+    bool extendedRange = false;
 };
 // PVRTC1 data of a W x H level (BPP 2 or 4) into W x H RGBA8 texels, row after row
 void decodePvrtc(const uint8_t* data, uint32_t w, uint32_t h, uint32_t bpp, uint8_t* rgba);
