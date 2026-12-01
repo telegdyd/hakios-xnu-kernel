@@ -60,6 +60,19 @@
 // RB_RENDER_CNTL.FLAG_MRTS (or a linear one with it), a UBWC texture sampled before anything wrote it, and a UBWC image
 // through an IBO. A load or a copy out of an image nothing wrote reads zeros.
 //
+// Draw-state groups (CP_SET_DRAW_STATE, DRAW-STATE-PLAN.md A0) run as the command processor's firmware is known to run
+// them (adreno_pm4.xml, turnip's tu_cs_emit_draw_state, afuc's emu-ds.c): 32 groups, each a block of COUNT words at an
+// address with an enable mask of the modes it runs in (BINNING, GMEM, SYSMEM). A group set runs at the next draw
+// (CP_DRAW_INDX_OFFSET, CP_DRAW_INDIRECT_MULTI) whose mode -- the binning pass, a GMEM tile, a sysmem pass -- its mask
+// holds, in ascending group ID, before the draw's own checks; LOAD_IMMED runs it at the packet instead. A group set
+// again to the address and count it last ran with is skipped unless DIRTY is set ("the firmware has an optimization
+// which skips executing groups that are set to the same value as the last draw", tu_cmd_buffer.cc): the model makes
+// the fewest re-runs the firmware is known to make, so a stream that leans on more fails here. DISABLE takes one group
+// out, DISABLE_ALL_GROUPS every one; groups outlive a submission, as the hardware's do (both drivers' batch starts
+// disable them all). A block may hold register writes and CP_LOAD_STATE6* alone. Faults: a group outside every buffer,
+// of no words without DISABLE, or enabled in no mode. (CP_SET_MODE's value is not read: what it selects is not
+// settled -- Gallium writes 1 for the binning pass and 0 otherwise -- and the markers already give the mode.)
+//
 // What it answers is what hakios's kernel driver answers (bsd/dev/hakios.adreno.c, hakios_gpu_parameter): GPU_ID 0,
 // the chip id 0x06030500 with a speed bin above it, 512 KiB of GMEM, 550 MHz. And it fails as that kernel fails. A
 // submission the GPU never finishes is a hang there, found by the wait's timeout alone (the GPU raises no fault for
@@ -174,11 +187,48 @@ public:
         uint32_t tileClears = 0;    // ...and clears in GMEM
         uint32_t binningPasses = 0, binnedDraws = 0, binData = 0;   // binning passes, the draws in them, tiles told their streams
         uint64_t storedPixels = 0;  // pixels the stores wrote: the whole target once, granule padding included, when the tiles tile it
+        uint32_t groupsRun = 0;     // draw-state group blocks run (at a draw, or at once by LOAD_IMMED)
     };
 
     // ASYNC: submissions run on a thread of their own, after DELAY_US each, as the real GPU runs them after the call
     // has returned; otherwise at once, inside the submit call. RECOVERS: the kernel resets the GPU after a hang
     // (gpu_recover=1); false is the kernel without it, where the first hang ends every later wait at once.
+    // The effective state a draw found, for the equivalence harness (DRAW-STATE-PLAN.md A0): every register, each
+    // graphics stage's loads (its program, its constant file vec4 by vec4 with the last load winning, its sampler and
+    // texture tables, its UBO descriptors), the 3D IBO table, the pseudo registers and the mode (1 binning, 2 GMEM,
+    // 4 sysmem: CP_SET_DRAW_STATE's enable bits), keyed so that two draws compare key by key. Two words that make an
+    // address inside a buffer (lo at key K, hi at K + 1) -- a 64-bit register of a6xx.xml (address-registers.inc) or one
+    // the model reads as an address, a load's source, a UBO's base -- are kept by drawSnapshots() as an offset (at K) and the buffer (at K + 1:
+    // 0xadd00000 | the order the draws first named it in; ADDRESSES holds those keys), so a stream that allocates more
+    // or fewer buffers of its own (group blocks) still compares equal. Constants are compared as they are.
+    struct DrawSnapshot {
+        std::map<uint64_t, uint32_t> state;
+        std::set<uint64_t> addresses;
+        std::map<uint64_t, std::pair<uint32_t, uint32_t>> inBuffer;   // (as recorded) lo key -> buffer handle, offset
+    };
+    // the keys of DrawSnapshot::state beyond the registers (whose keys are their offsets)
+    static constexpr uint64_t kKeyStage = 1ull << 32;   // + stage (1 VS, 2 FS) << 28 + one of these
+    static constexpr uint64_t kKeyProgram = 0, kKeySamp = 0x10, kKeyTex = 0x18, kKeyUbo = 0x100000, kKeyConst = 0x200000;
+    static constexpr uint64_t kKeyGfxIbo = 2ull << 32, kKeyPseudo = 3ull << 32, kKeyMode = 4ull << 32;
+    // The harness's side of a run of the tests: while one is installed every FakeGpu made records its draws and gives
+    // them up in the order the GPUs were made (gpus(): the destroyed ones' and the live ones' as they are now).
+    // REGROUP: each GPU moves the register writes and CP_LOAD_STATE6 packets right before each draw into draw-state
+    // groups in memory of its own and runs those instead (regrouped() says how) -- turnip's shape of stream, made from
+    // the driver's direct one, so every test's draws go through the group engine and must find what direct writes gave.
+    struct Harness {
+        bool regroup = false;
+        std::vector<std::vector<DrawSnapshot>> done;   // by the order the GPUs were made, filled as each is destroyed
+        std::vector<FakeGpu*> live;                     // ...the same index while it lives (nullptr once gone)
+        uint64_t groupsRun = 0;                         // the destroyed GPUs' Stats::groupsRun, summed
+        std::vector<std::vector<DrawSnapshot>> gpus();
+    };
+    static void setHarness(Harness* h);   // nullptr: none (the default)
+    // the first difference between two runs' draws (GPU by GPU, draw by draw, key by key), or "" when there is none
+    static std::string compareDraws(const std::vector<std::vector<DrawSnapshot>>& a, const std::vector<std::vector<DrawSnapshot>>& b);
+    void recordDraws(bool on);                   // record each draw's effective state from now on
+    std::vector<DrawSnapshot> drawSnapshots();   // the draws recorded so far, their buffers ranked
+    void setRegroup(bool on);                    // what Harness::regroup does, for this GPU alone
+
     explicit FakeGpu(bool async = false, uint32_t delayUs = 0, bool recovers = true, uint32_t chipId = 0x06030500);
     ~FakeGpu() override;
 
@@ -257,6 +307,35 @@ private:
     };
 
     uint8_t* at(uint64_t iova, uint64_t length);
+    bool executeWords(const uint32_t* w, uint32_t words, int depth);   // execute's loop, over words already fetched
+    // the draw-state groups: set by CP_SET_DRAW_STATE, run at a draw in its mode (runGroups)
+    struct Group {
+        bool active = false, dirty = false;
+        uint32_t count = 0, mask = 0;   // MASK: word 0's BINNING/GMEM/SYSMEM bits >> 20
+        uint64_t address = 0;
+        bool ran = false;               // what it last ran with, for the firmware's skip of a group set the same
+        uint32_t ranCount = 0;
+        uint64_t ranAddress = 0;
+    };
+    Group groups_[32];
+    bool inGroup_ = false;   // running a group's block: registers and CP_LOAD_STATE6* alone
+    bool setDrawState(const uint32_t* p, uint32_t count);
+    bool runGroup(uint32_t id);
+    bool runGroups();
+    uint32_t drawMode() const { return binning_ ? 1u : inTile_ ? 2u : 4u; }
+    // the harness: the draws recorded (recordDraws) and the streams rewritten into groups (setRegroup)
+    bool recording_ = false, regroup_ = false;
+    mutable std::set<uint32_t> addressRegs_;   // registers the model has read as the low half of an address
+    bool isAddressKey(uint64_t k) const;
+    std::vector<DrawSnapshot> snapshots_;
+    uint32_t handleOf(uint64_t iova, uint64_t* offset) const;   // the buffer IOVA is inside, 0 when none
+    void snapshot();
+    std::vector<uint32_t> regrouped(const uint32_t* w, uint32_t words);
+    static constexpr uint64_t kGroupArena = 0xf000000000ull;   // where regrouped()'s blocks live: no buffer of the kernel's
+    std::vector<uint32_t> arena_;                               // ...their words
+    std::map<std::vector<uint32_t>, uint64_t> arenaBlocks_;     // ...one block for each content
+    Harness* harness_ = nullptr;   // the harness this GPU was made under, and its index there
+    size_t harnessIndex_ = 0;
     void run(const Job& job);
     bool execute(uint64_t address, uint32_t words, int depth);
     // CP_LOAD_STATE6_FRAG, _GEOM or the plain form (OPCODE), keyed on its state block

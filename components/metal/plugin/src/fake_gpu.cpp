@@ -167,11 +167,20 @@ bool allZero(const uint32_t* d, uint32_t n) {
     }
     return true;
 }
+FakeGpu::Harness* gHarness = nullptr;
 }  // namespace
 
 FakeGpu::FakeGpu(bool async, uint32_t delayUs, bool recovers, uint32_t chipId)
     : gmem_(chipInfo(chipId) ? chipInfo(chipId)->gmemBytes : 0), chipId_(chipId),
       async_(async), recovers_(recovers), delayUs_(delayUs) {
+    if (gHarness != nullptr) {
+        harness_ = gHarness;
+        harnessIndex_ = harness_->live.size();
+        harness_->live.push_back(this);
+        harness_->done.emplace_back();
+        recording_ = true;
+        regroup_ = harness_->regroup;
+    }
     if (async_) {
         thread_ = std::thread([this] { worker(); });
     }
@@ -186,6 +195,11 @@ FakeGpu::~FakeGpu() {
     changed_.notify_all();
     if (thread_.joinable()) {
         thread_.join();
+    }
+    if (harness_ != nullptr) {
+        harness_->done[harnessIndex_] = drawSnapshots();
+        harness_->live[harnessIndex_] = nullptr;
+        harness_->groupsRun += stats_.groupsRun;
     }
 }
 
@@ -262,6 +276,9 @@ std::vector<uint8_t> FakeGpu::memory(uint64_t iova, uint64_t length) {
 }
 
 uint8_t* FakeGpu::at(uint64_t iova, uint64_t length) {
+    if (iova >= kGroupArena && length <= 4 * arena_.size() && iova - kGroupArena <= 4 * arena_.size() - length) {
+        return reinterpret_cast<uint8_t*>(arena_.data()) + (iova - kGroupArena);
+    }
     for (auto& [handle, b] : buffers_) {
         if (iova >= b.iova && length <= b.bytes.size() && iova - b.iova <= b.bytes.size() - length) {
             return b.bytes.data() + (iova - b.iova);
@@ -365,6 +382,7 @@ uint32_t FakeGpu::reg(uint32_t r, uint32_t word) const {
 uint64_t FakeGpu::reg64(uint32_t r) const {
     r = chipOffset(chipId_, r);
     if (r == kRegisterAbsent) return 0;
+    addressRegs_.insert(r);
     auto lo = regs_.find(r), hi = regs_.find(r + 1);
     return (lo == regs_.end() ? 0 : lo->second) | (uint64_t(hi == regs_.end() ? 0 : hi->second) << 32);
 }
@@ -969,6 +987,7 @@ bool FakeGpu::execCs(const uint32_t* p, uint32_t count, bool indirect) {
         constexpr uint32_t kSpCsBindlessBase0 = 0xa9e8;   // REG_A7XX_SP_CS_BINDLESS_BASE(0), the A6xx's offset too
         auto raw = [&](uint32_t r) -> uint64_t { auto it = regs_.find(r); return it == regs_.end() ? 0 : it->second; };
         const uint64_t base = raw(kSpCsBindlessBase0) | raw(kSpCsBindlessBase0 + 1) << 32;
+        addressRegs_.insert(kSpCsBindlessBase0);
         if ((config & A6XX_SP_CS_CONFIG_BINDLESS_IBO) == 0) {
             fault("SP_CS_CONFIG does not mark the A730's IBOs bindless (BINDLESS_IBO)");
             return false;
@@ -1583,6 +1602,7 @@ bool FakeGpu::eventBlit() {
 // together (fake_gpu.hpp's file comment lists what); what the GPU does with state that does not is hang or write
 // nothing, and a fault here stands for either. Nothing is rasterized.
 bool FakeGpu::execDraw(const uint32_t* p, uint32_t count) {
+    if (recording_) snapshot();
     if (chipId_ == kChipA730.id && !gen7DrawReady()) return false;
     using namespace a6xx;
     if (count != 3 && count != 7) {
@@ -2073,6 +2093,7 @@ bool FakeGpu::execDraw(const uint32_t* p, uint32_t count) {
         // marks them BINDLESS_IBO; the SB6_IBO prefetch as many as SP_IBO_COUNT
         const uint32_t at0 = gen7::REG_A7XX_SP_BINDLESS_BASE;
         const uint64_t base = (regs_.count(at0) ? regs_.at(at0) : 0) | uint64_t(regs_.count(at0 + 1) ? regs_.at(at0 + 1) : 0) << 32;
+        addressRegs_.insert(at0);
         if (!written_.count(at0) || (base & 3) != gen7::BINDLESS_DESCRIPTOR_64B) {
             fault("an A730 draw with 3D IBOs and no SP_BINDLESS_BASE[0] of 64-byte descriptors written in this submission");
             return false;
@@ -2384,12 +2405,20 @@ bool FakeGpu::execute(uint64_t address, uint32_t words, int depth) {
         fault("command execution is not modeled for this chip ID yet");
         return false;
     }
-    using namespace a6xx;
     const uint32_t* w = reinterpret_cast<const uint32_t*>(at(address, 4ull * words));
     if (w == nullptr) {
         fault("the command stream is not inside a buffer");
         return false;
     }
+    if (regroup_) {
+        const std::vector<uint32_t> r = regrouped(w, words);
+        if (!r.empty()) return executeWords(r.data(), uint32_t(r.size()), depth);
+    }
+    return executeWords(w, words, depth);
+}
+
+bool FakeGpu::executeWords(const uint32_t* w, uint32_t words, int depth) {
+    using namespace a6xx;
     for (uint32_t i = 0; i < words;) {
         pm4::Header h = readHeader(w[i]);
         if (h.kind == pm4::Header::kBad) {
@@ -2413,6 +2442,10 @@ bool FakeGpu::execute(uint64_t address, uint32_t words, int depth) {
                 }
             }
         } else {
+            if (inGroup_ && h.opcode != CP_LOAD_STATE6 && h.opcode != CP_LOAD_STATE6_GEOM && h.opcode != CP_LOAD_STATE6_FRAG && h.opcode != pm4::kNop) {
+                fault(text("opcode 0x%02llx inside a draw-state group: register writes and CP_LOAD_STATE6 are what this GPU model runs there", h.opcode));
+                return false;
+            }
             switch (h.opcode) {
             case 0x17: // CP_THREAD_CONTROL
                 if (chipId_ != kChipA730.id || h.count != 1 || p[0] != 0x08000001) {
@@ -2591,17 +2624,11 @@ bool FakeGpu::execute(uint64_t address, uint32_t words, int depth) {
                     return false;
                 }
                 break;
-            case CP_SET_DRAW_STATE: {
-                // only the 3-word disable-all form both batch starts send (fd6_emit_restore; tu_disable_draw_states): this
-                // driver writes its registers directly, and a state group with an address would apply at the draw over them
-                if (h.count != 3 || (p[0] & CP_SET_DRAW_STATE__0_DISABLE_ALL_GROUPS) == 0 ||
-                    fieldOf(p[0], CP_SET_DRAW_STATE__0_COUNT__MASK, CP_SET_DRAW_STATE__0_COUNT__SHIFT) != 0 || p[1] != 0 || p[2] != 0) {
-                    fault("draw-state groups are not what this GPU model runs: registers are written directly (only CP_SET_DRAW_STATE's 3-word disable-all form is taken)");
-                    return false;
-                }
+            case CP_SET_DRAW_STATE:
+                if (!setDrawState(p, h.count)) return false;
                 break;
-            }
             case CP_DRAW_INDIRECT_MULTI: {
+                if (!runGroups()) return false;
                 // one draw (DRAW_COUNT 1), its words read from memory as the packet runs (tu_CmdDrawIndirect's layout:
                 // Vulkan's draw commands, Metal's indirect arguments): the CP sets VFD_INDEX_OFFSET and
                 // VFD_INSTANCE_START_OFFSET from them and the draw goes on as CP_DRAW_INDX_OFFSET's would, checked the same
@@ -2637,7 +2664,7 @@ bool FakeGpu::execute(uint64_t address, uint32_t words, int depth) {
                 break;
             }
             case CP_DRAW_INDX_OFFSET:
-                if (!execDraw(p, h.count)) {
+                if (!runGroups() || !execDraw(p, h.count)) {
                     return false;
                 }
                 break;
@@ -2901,6 +2928,334 @@ bool FakeGpu::execute(uint64_t address, uint32_t words, int depth) {
         i += 1 + h.count;
     }
     return true;
+}
+
+// --- draw-state groups (fake_gpu.hpp says what is modelled) -------------------------------------------------------------
+
+bool FakeGpu::setDrawState(const uint32_t* p, uint32_t count) {
+    using namespace a6xx;
+    if (count == 0 || count % 3 != 0) {
+        fault(text("CP_SET_DRAW_STATE of %llu words: not whole 3-word groups", count));
+        return false;
+    }
+    constexpr uint32_t kKnown = CP_SET_DRAW_STATE__0_COUNT__MASK | CP_SET_DRAW_STATE__0_DIRTY | CP_SET_DRAW_STATE__0_DISABLE |
+                                CP_SET_DRAW_STATE__0_DISABLE_ALL_GROUPS | CP_SET_DRAW_STATE__0_LOAD_IMMED | CP_SET_DRAW_STATE__0_BINNING |
+                                CP_SET_DRAW_STATE__0_GMEM | CP_SET_DRAW_STATE__0_SYSMEM | CP_SET_DRAW_STATE__0_GROUP_ID__MASK;
+    for (uint32_t k = 0; k < count; k += 3) {
+        const uint32_t w0 = p[k];
+        const uint64_t address = p[k + 1] | uint64_t(p[k + 2]) << 32;
+        const uint32_t n = fieldOf(w0, CP_SET_DRAW_STATE__0_COUNT__MASK, CP_SET_DRAW_STATE__0_COUNT__SHIFT);
+        const uint32_t id = fieldOf(w0, CP_SET_DRAW_STATE__0_GROUP_ID__MASK, CP_SET_DRAW_STATE__0_GROUP_ID__SHIFT);
+        const uint32_t mask = (w0 >> 20) & 7u;
+        if ((w0 & ~kKnown) != 0) {
+            fault(text("CP_SET_DRAW_STATE word 0 %#llx: bits outside its fields", w0));
+            return false;
+        }
+        if ((w0 & CP_SET_DRAW_STATE__0_DISABLE_ALL_GROUPS) != 0) {
+            // (fd6_emit_restore, tu_disable_draw_states: the flag alone, group 0, no address)
+            if (w0 != CP_SET_DRAW_STATE__0_DISABLE_ALL_GROUPS || address != 0) {
+                fault("CP_SET_DRAW_STATE's DISABLE_ALL_GROUPS with a count, an address or other bits: both drivers send it alone");
+                return false;
+            }
+            for (Group& g : groups_) g = Group{};
+            continue;
+        }
+        Group& g = groups_[id];
+        if ((w0 & CP_SET_DRAW_STATE__0_DISABLE) != 0) {
+            g = Group{};   // (and set again, it runs: turnip re-sends every group after disabling them, for them to run)
+            continue;
+        }
+        if (n == 0) {
+            fault(text("draw-state group %llu of no words without DISABLE (both drivers disable an empty group)", id));
+            return false;
+        }
+        if (mask == 0) {
+            fault(text("draw-state group %llu enabled in no mode: none of BINNING, GMEM and SYSMEM", id));
+            return false;
+        }
+        if (address % 4 != 0 || at(address, 4ull * n) == nullptr) {
+            fault(text("draw-state group %llu of %llu words at %#llx: outside every buffer or not 4-aligned", id, n, address));
+            return false;
+        }
+        g.active = true;
+        g.count = n;
+        g.address = address;
+        g.mask = mask;
+        // set to what it last ran with, it is skipped, unless DIRTY
+        g.dirty = (w0 & CP_SET_DRAW_STATE__0_DIRTY) != 0 || !g.ran || g.ranAddress != address || g.ranCount != n;
+        if ((w0 & CP_SET_DRAW_STATE__0_LOAD_IMMED) != 0 && !runGroup(id)) return false;
+    }
+    return true;
+}
+
+bool FakeGpu::runGroup(uint32_t id) {
+    Group& g = groups_[id];
+    const uint32_t* w = reinterpret_cast<const uint32_t*>(at(g.address, 4ull * g.count));
+    if (w == nullptr) {
+        fault(text("draw-state group %llu's block at %#llx is outside every buffer when it runs", id, g.address));
+        return false;
+    }
+    inGroup_ = true;
+    const bool ok = executeWords(w, g.count, 2);
+    inGroup_ = false;
+    g.ran = true;
+    g.ranAddress = g.address;
+    g.ranCount = g.count;
+    g.dirty = false;
+    stats_.groupsRun++;
+    return ok;
+}
+
+bool FakeGpu::runGroups() {
+    const uint32_t mode = drawMode();
+    for (uint32_t id = 0; id < 32; id++) {
+        const Group& g = groups_[id];
+        if (g.active && g.dirty && (g.mask & mode) != 0 && !runGroup(id)) return false;
+    }
+    return true;
+}
+
+// --- the equivalence harness -------------------------------------------------------------------------------------------
+
+void FakeGpu::setHarness(Harness* h) { gHarness = h; }
+
+std::vector<std::vector<FakeGpu::DrawSnapshot>> FakeGpu::Harness::gpus() {
+    std::vector<std::vector<DrawSnapshot>> out = done;
+    for (size_t i = 0; i < live.size(); i++) {
+        if (live[i] != nullptr) out[i] = live[i]->drawSnapshots();
+    }
+    return out;
+}
+
+void FakeGpu::recordDraws(bool on) {
+    std::lock_guard<std::mutex> g(lock_);
+    recording_ = on;
+}
+
+void FakeGpu::setRegroup(bool on) {
+    std::lock_guard<std::mutex> g(lock_);
+    regroup_ = on;
+}
+
+uint32_t FakeGpu::handleOf(uint64_t iova, uint64_t* offset) const {
+    for (const auto& [handle, b] : buffers_) {
+        if (iova >= b.iova && iova - b.iova < b.bytes.size()) {
+            *offset = iova - b.iova;
+            return handle;
+        }
+    }
+    return 0;
+}
+
+void FakeGpu::snapshot() {
+    DrawSnapshot s;
+    auto& m = s.state;
+    for (const auto& [r, v] : regs_) m[r] = v;
+    auto put64 = [&](uint64_t key, uint64_t v) {
+        m[key] = uint32_t(v);
+        m[key + 1] = uint32_t(v >> 32);
+    };
+    auto stage = [&](uint64_t base, const StageLoads& x) {
+        m[base + kKeyProgram] = x.programLoaded;
+        put64(base + kKeyProgram + 1, x.programFrom);
+        m[base + kKeyProgram + 3] = x.programUnits;
+        m[base + kKeySamp] = x.sampLoaded;
+        put64(base + kKeySamp + 1, x.sampFrom);
+        m[base + kKeySamp + 3] = x.sampUnits;
+        m[base + kKeyTex] = x.texLoaded;
+        put64(base + kKeyTex + 1, x.texFrom);
+        m[base + kKeyTex + 3] = x.texUnits;
+        for (size_t i = 0; i < x.ubos.size(); i++) {
+            put64(base + kKeyUbo + 4 * i, x.ubos[i].base);
+            m[base + kKeyUbo + 4 * i + 2] = x.ubos[i].vec4s;
+        }
+        // the constant file as the loads left it, the last one over a vec4 winning
+        for (const ConstLoad& c : x.consts) {
+            for (size_t j = 0; j < c.words.size(); j++) m[base + kKeyConst + 4ull * c.dstOffVec4 + j] = c.words[j];
+        }
+    };
+    stage(kKeyStage + (1ull << 28), vs_);
+    stage(kKeyStage + (2ull << 28), fs_);
+    m[kKeyGfxIbo] = gfxIbosLoaded_;
+    put64(kKeyGfxIbo + 1, gfxIbosFrom_);
+    m[kKeyGfxIbo + 3] = gfxIboUnits_;
+    for (uint32_t r = 0; r < 11; r++) put64(kKeyPseudo + 2 * r, pseudo_[r]);
+    m[kKeyMode] = drawMode();
+    // every two words that make an address inside a buffer: that buffer and the offset (which of them are addresses
+    // is drawSnapshots()'s to say: the model may read a register as one only after this draw)
+    for (auto it = m.begin(); it != m.end(); ++it) {
+        auto hi = std::next(it);
+        if (hi == m.end() || hi->first != it->first + 1) continue;
+        const uint64_t v = it->second | uint64_t(hi->second) << 32;
+        if (v < 0x100000000ull || v >= nextIova_) continue;
+        uint64_t offset = 0;
+        const uint32_t handle = handleOf(v, &offset);
+        if (handle != 0) s.inBuffer[it->first] = {handle, uint32_t(offset)};
+    }
+    snapshots_.push_back(std::move(s));
+}
+
+bool FakeGpu::isAddressKey(uint64_t k) const {
+    // a6xx.xml's 64-bit registers, and any other the model reads as an address
+    static const std::set<uint32_t> kAddressRegs = {
+#define ADDRESS_REG(offset) offset,
+#include "hakios-metal/address-registers.inc"
+#undef ADDRESS_REG
+    };
+    if (k < kKeyStage) return kAddressRegs.count(uint32_t(k)) != 0 || addressRegs_.count(uint32_t(k)) != 0;
+    if (k >= kKeyMode) return false;
+    if (k >= kKeyPseudo) return (k - kKeyPseudo) % 2 == 0;
+    if (k >= kKeyGfxIbo) return k == kKeyGfxIbo + 1;
+    const uint64_t f = k & 0x0fffffffull;
+    if (f >= kKeyConst) return false;
+    if (f >= kKeyUbo) return (f - kKeyUbo) % 4 == 0;
+    return f == kKeyProgram + 1 || f == kKeySamp + 1 || f == kKeyTex + 1;
+}
+
+std::vector<FakeGpu::DrawSnapshot> FakeGpu::drawSnapshots() {
+    std::lock_guard<std::mutex> g(lock_);
+    std::vector<DrawSnapshot> out = snapshots_;
+    // each buffer by the order the draws first named it in (draw by draw, key by key): what the GPU was shown, whatever
+    // else was allocated, and whichever recycled buffer a command buffer was given
+    std::map<uint32_t, uint32_t> rank;
+    for (auto& s : out) {
+        for (const auto& [k, where] : s.inBuffer) {
+            if (!isAddressKey(k)) continue;
+            auto it = rank.emplace(where.first, uint32_t(rank.size())).first;
+            s.state[k] = where.second;
+            s.state[k + 1] = 0xadd00000u | it->second;
+            s.addresses.insert(k + 1);
+        }
+        s.inBuffer.clear();
+    }
+    return out;
+}
+
+namespace {
+std::string keyName(uint64_t k) {
+    using G = FakeGpu;
+    if (k < G::kKeyStage) return text("register 0x%04llx", k);
+    if (k >= G::kKeyMode) return "the mode (1 binning, 2 GMEM, 4 sysmem)";
+    if (k >= G::kKeyPseudo) return text("pseudo register %llu, word %llu", (k - G::kKeyPseudo) / 2, (k - G::kKeyPseudo) % 2);
+    if (k >= G::kKeyGfxIbo) return text("the 3D IBO table's load, field %llu", k - G::kKeyGfxIbo);
+    const std::string stage = ((k >> 28) & 0xf) == 1 ? "VS" : "FS";
+    const uint64_t f = k & 0x0fffffffull;
+    if (f >= G::kKeyConst) return stage + text(" constant vec4 %llu, component %llu", (f - G::kKeyConst) / 4, (f - G::kKeyConst) % 4);
+    if (f >= G::kKeyUbo) return stage + text(" UBO descriptor %llu, field %llu", (f - G::kKeyUbo) / 4, (f - G::kKeyUbo) % 4);
+    if (f >= G::kKeyTex) return stage + text(" texture table load, field %llu", f - G::kKeyTex);
+    if (f >= G::kKeySamp) return stage + text(" sampler table load, field %llu", f - G::kKeySamp);
+    return stage + text(" program load, field %llu", f - G::kKeyProgram);
+}
+}  // namespace
+
+std::string FakeGpu::compareDraws(const std::vector<std::vector<DrawSnapshot>>& a, const std::vector<std::vector<DrawSnapshot>>& b) {
+    if (a.size() != b.size()) return text("%llu GPUs made in the first run, %llu in the second", a.size(), b.size());
+    for (size_t g = 0; g < a.size(); g++) {
+        if (a[g].size() != b[g].size()) return text("GPU %llu: %llu draws in the first run, %llu in the second", g, a[g].size(), b[g].size());
+        for (size_t d = 0; d < a[g].size(); d++) {
+            const auto& x = a[g][d].state;
+            const auto& y = b[g][d].state;
+            auto i = x.begin(), j = y.begin();
+            while (i != x.end() || j != y.end()) {
+                const std::string where = text("GPU %llu, draw %llu: ", g, d);
+                if (j == y.end() || (i != x.end() && i->first < j->first)) {
+                    return where + keyName(i->first) + text(" is %#llx in the first run and not written in the second", i->second);
+                }
+                if (i == x.end() || j->first < i->first) {
+                    return where + keyName(j->first) + text(" is %#llx in the second run and not written in the first", j->second);
+                }
+                if (i->second != j->second) {
+                    const bool addr = a[g][d].addresses.count(i->first) || b[g][d].addresses.count(j->first);
+                    return where + keyName(i->first) + text(" is %#llx in the first run, %#llx in the second", i->second, j->second) +
+                           (addr ? " (the buffer of an address: 0xaddNNNNN is the Nth the draws named)" : "");
+                }
+                ++i;
+                ++j;
+            }
+        }
+    }
+    return "";
+}
+
+// The stream at W as turnip would shape it: each run of register writes and CP_LOAD_STATE6 packets right before a
+// draw moved into up to four draw-state groups (IDs 1-4, every mode, one block in the arena for each content) that
+// CP_SET_DRAW_STATE sets right before the draw; every other packet as it was. RB_CCU_CNTL stays out (it is not
+// pipelined and wants its WFI right before it; turnip never puts it in a group). The groups are DIRTY unless the run is
+// word for word the last draw's, nothing but that draw came between, and no load reads memory -- then they are set
+// unchanged and the firmware's skip leaves them alone. Empty when the stream has no draw or does not parse (it then
+// runs as it is, and faults the same).
+std::vector<uint32_t> FakeGpu::regrouped(const uint32_t* w, uint32_t words) {
+    using namespace a6xx;
+    struct Packet {
+        uint32_t at, words;
+        bool movable, draw, indirect;
+    };
+    std::vector<Packet> ps;
+    bool anyDraw = false;
+    for (uint32_t i = 0; i < words;) {
+        pm4::Header h = readHeader(w[i]);
+        if (h.kind == pm4::Header::kBad || h.count > words - i - 1) return {};
+        Packet pk{i, 1 + h.count, false, false, false};
+        if (h.kind == pm4::Header::kRegisters) {
+            pk.movable = !(REG_A6XX_RB_CCU_CNTL >= h.reg && REG_A6XX_RB_CCU_CNTL < h.reg + h.count);
+        } else if (h.opcode == CP_LOAD_STATE6 || h.opcode == CP_LOAD_STATE6_GEOM || h.opcode == CP_LOAD_STATE6_FRAG) {
+            pk.movable = true;
+            pk.indirect = h.count == 0 || fieldOf(w[i + 1], CP_LOAD_STATE6_0_STATE_SRC__MASK, CP_LOAD_STATE6_0_STATE_SRC__SHIFT) != SS6_DIRECT;
+        } else if (h.opcode == CP_DRAW_INDX_OFFSET || h.opcode == CP_DRAW_INDIRECT_MULTI) {
+            pk.draw = anyDraw = true;
+        }
+        ps.push_back(pk);
+        i += 1 + h.count;
+    }
+    if (!anyDraw) return {};
+    std::vector<uint32_t> out;
+    out.reserve(words + 64);
+    auto copy = [&](size_t from, size_t to) {
+        for (size_t k = from; k < to; k++) out.insert(out.end(), w + ps[k].at, w + ps[k].at + ps[k].words);
+    };
+    std::vector<uint32_t> lastRun;   // the words the last draw's groups held
+    bool outside = true;             // something other than a draw and its groups since the last draw
+    size_t runFrom = 0;              // the first packet of the movable run before the one looked at
+    for (size_t k = 0; k < ps.size(); k++) {
+        if (ps[k].movable) continue;
+        if (!ps[k].draw || runFrom == k) {
+            if (runFrom != k || !ps[k].draw) outside = true;
+            copy(runFrom, k + 1);
+            runFrom = k + 1;
+            continue;
+        }
+        const size_t n = k - runFrom, per = (n + 3) / 4;
+        const std::vector<uint32_t> run(w + ps[runFrom].at, w + ps[k].at);
+        bool indirect = false;
+        for (size_t j = runFrom; j < k; j++) indirect = indirect || ps[j].indirect;
+        const bool same = !outside && !indirect && run == lastRun;
+        out.push_back(pm4::type7(CP_SET_DRAW_STATE, 12));
+        for (uint32_t c = 0; c < 4; c++) {
+            const size_t from = runFrom + c * per, to = std::min(k, from + per);
+            if (from >= to) {
+                out.insert(out.end(), {setDrawState0(0, CP_SET_DRAW_STATE__0_DISABLE, c + 1), 0u, 0u});
+                continue;
+            }
+            const std::vector<uint32_t> block(w + ps[from].at, w + ps[to - 1].at + ps[to - 1].words);
+            auto it = arenaBlocks_.find(block);
+            uint64_t address;
+            if (it == arenaBlocks_.end()) {
+                address = kGroupArena + 4ull * arena_.size();
+                arena_.insert(arena_.end(), block.begin(), block.end());
+                arenaBlocks_.emplace(block, address);
+            } else {
+                address = it->second;
+            }
+            const uint32_t flags = CP_SET_DRAW_STATE__0_BINNING | CP_SET_DRAW_STATE__0_GMEM | CP_SET_DRAW_STATE__0_SYSMEM | (same ? 0u : CP_SET_DRAW_STATE__0_DIRTY);
+            out.insert(out.end(), {setDrawState0(uint32_t(block.size()), flags, c + 1), uint32_t(address), uint32_t(address >> 32)});
+        }
+        copy(k, k + 1);
+        lastRun = run;
+        outside = false;
+        runFrom = k + 1;
+    }
+    copy(runFrom, ps.size());
+    return out;
 }
 
 // A submission the GPU never finishes, as the kernel treats it. With recovery, the GPU is reset and everything it

@@ -1917,9 +1917,10 @@ TEST(the_fake_refuses_the_packets_a_draw_stream_may_not_carry) {
     {
         Twin w;
         size_t ds = w.e.find(CP_SET_DRAW_STATE);
-        w.words[ds + 1] = setDrawState0(4, 0, 1);   // a group of 4 dwords at an address: applied at the draw over the direct writes
+        w.words[ds + 1] = setDrawState0(4, 0, 1);   // a group of 4 dwords at an address, in no mode
         w.words[ds + 2] = uint32_t(w.e.table->gpuAddress());
-        CHECK(has(w.fault(), "draw-state groups are not what this GPU model runs: registers are written directly (only CP_SET_DRAW_STATE's 3-word disable-all form is taken)"));
+        w.words[ds + 3] = uint32_t(w.e.table->gpuAddress() >> 32);
+        CHECK(has(w.fault(), "draw-state group 1 enabled in no mode: none of BINNING, GMEM and SYSMEM"));
     }
     {
         Twin w;
@@ -1959,6 +1960,224 @@ TEST(the_fake_refuses_the_packets_a_draw_stream_may_not_carry) {
         size_t load = w.e.findLoad(CP_LOAD_STATE6_FRAG, ST6_SHADER, SB6_FS_SHADER);
         w.words[load + 1] = loadState6_0(0, ST6_IBO, SS6_INDIRECT, SB6_FS_TEX, 1);
         CHECK(has(w.fault(), "a load of type 3 into the fragment texture block (SB6_FS_TEX): not samplers (ST6_SHADER) or textures (ST6_CONSTANTS)"));
+    }
+}
+
+// --- draw-state groups (DRAW-STATE-PLAN.md A0): the fake runs them as the firmware does ---------------------------------
+
+namespace {
+constexpr uint32_t kProbe = 0x3ff00;   // past every register (and nothing reads it): a group writes it, a draw's snapshot shows it
+constexpr uint32_t kEvery = a6xx::CP_SET_DRAW_STATE__0_BINNING | a6xx::CP_SET_DRAW_STATE__0_GMEM | a6xx::CP_SET_DRAW_STATE__0_SYSMEM;
+
+std::vector<uint32_t> probe(uint32_t v) { return {pm4::type4(kProbe, 1), v}; }
+std::vector<uint32_t> setGroup(uint32_t id, uint32_t count, uint32_t flags, uint64_t a) {
+    return {pm4::type7(a6xx::CP_SET_DRAW_STATE, 3), a6xx::setDrawState0(count, flags, id), uint32_t(a), uint32_t(a >> 32)};
+}
+std::vector<uint32_t> operator+(std::vector<uint32_t> a, const std::vector<uint32_t>& b) {
+    a.insert(a.end(), b.begin(), b.end());
+    return a;
+}
+
+// the index of the first type-7 header of OPCODE in WORDS, or -1
+size_t findIn(const std::vector<uint32_t>& words, uint32_t opcode) {
+    for (size_t i = 0; i < words.size();) {
+        pm4::Header h = pm4::decode(words[i]);
+        if (h.kind == pm4::Header::kCommand && h.opcode == opcode) return i;
+        i += 1 + h.count;
+    }
+    return size_t(-1);
+}
+
+// the flat draw with a test's packets put in: groups' blocks in a buffer of their own
+struct GroupTwin : Twin {
+    GroupTwin() {
+        r.fake->setRegroup(false);   // (these streams are the groups: the harness's regrouping stays out of them)
+        int e = 0;
+        blocks = r.gpu->newBo(65536, 0, &e);
+        CHECK(blocks != nullptr);
+    }
+    // WORDS as a block AT words into the buffer; its address
+    uint64_t put(uint32_t at, const std::vector<uint32_t>& ws) {
+        memcpy(static_cast<uint32_t*>(blocks->cpu()) + at, ws.data(), 4 * ws.size());
+        return blocks->gpuAddress() + 4ull * at;
+    }
+    // BEFORE right before the draw; with AGAIN, AGAIN and then the draw a second time right after it
+    void splice(const std::vector<uint32_t>& before, const std::vector<uint32_t>& again = {}, bool twice = false) {
+        size_t d = findIn(words, a6xx::CP_DRAW_INDX_OFFSET);
+        CHECK(d != size_t(-1));
+        words.insert(words.begin() + d, before.begin(), before.end());
+        if (!twice) return;
+        d += before.size();
+        const std::vector<uint32_t> draw(words.begin() + d, words.begin() + d + 1 + pm4::decode(words[d]).count);
+        const std::vector<uint32_t> after = again + draw;
+        words.insert(words.begin() + d + draw.size(), after.begin(), after.end());
+    }
+    // the stream run: the probe's value at each draw (kNone when nothing wrote it)
+    std::vector<uint32_t> run() {
+        r.fake->recordDraws(true);
+        Raw raw(r);
+        CHECK_EQ(raw.submit(words), 0);
+        if (r.fake->stats().faults != 0) std::fprintf(stderr, "  fault: %s\n", r.fake->stats().lastFault.c_str());
+        std::vector<uint32_t> v;
+        for (const auto& s : r.fake->drawSnapshots()) v.push_back(s.state.count(kProbe) ? s.state.at(kProbe) : Encoded::kNone);
+        return v;
+    }
+    uint32_t ran() { return r.fake->stats().groupsRun; }
+    std::unique_ptr<Bo> blocks;
+};
+using V = std::vector<uint32_t>;
+}  // namespace
+
+TEST(a_draw_state_group_runs_at_the_draw_in_its_modes_and_is_skipped_when_set_the_same) {
+    using namespace a6xx;
+    {
+        // set before the draw, it runs at the draw (a sysmem pass)
+        GroupTwin w;
+        w.splice(setGroup(1, 2, CP_SET_DRAW_STATE__0_SYSMEM, w.put(0, probe(0x1234))));
+        CHECK(w.run() == V{0x1234});
+        CHECK_EQ(w.ran(), 1u);
+    }
+    {
+        // a group of GMEM tiles alone does not run in a sysmem pass, nor one of the binning pass alone
+        GroupTwin w;
+        w.splice(setGroup(1, 2, CP_SET_DRAW_STATE__0_GMEM, w.put(0, probe(0x1234))) + setGroup(2, 2, CP_SET_DRAW_STATE__0_BINNING, w.put(8, probe(0x5678))));
+        CHECK(w.run() == V{Encoded::kNone});
+        CHECK_EQ(w.ran(), 0u);
+    }
+    {
+        // set again the same before a second draw: the firmware skips it, so a direct write in between stands
+        GroupTwin w;
+        const uint64_t a = w.put(0, probe(0x1234));
+        w.splice(setGroup(1, 2, kEvery, a), probe(0x5555) + setGroup(1, 2, kEvery, a), true);
+        CHECK(w.run() == (V{0x1234, 0x5555}));
+        CHECK_EQ(w.ran(), 1u);
+    }
+    {
+        // ...unless DIRTY
+        GroupTwin w;
+        const uint64_t a = w.put(0, probe(0x1234));
+        w.splice(setGroup(1, 2, kEvery, a), probe(0x5555) + setGroup(1, 2, kEvery | CP_SET_DRAW_STATE__0_DIRTY, a), true);
+        CHECK(w.run() == (V{0x1234, 0x1234}));
+        CHECK_EQ(w.ran(), 2u);
+    }
+    {
+        // ...or set to another block
+        GroupTwin w;
+        const uint64_t a = w.put(0, probe(0x1234)), b = w.put(8, probe(0x7777));
+        w.splice(setGroup(1, 2, kEvery, a), probe(0x5555) + setGroup(1, 2, kEvery, b), true);
+        CHECK(w.run() == (V{0x1234, 0x7777}));
+    }
+    {
+        // ...or disabled in between (one group, or all of them)
+        GroupTwin w;
+        const uint64_t a = w.put(0, probe(0x1234));
+        w.splice(setGroup(1, 2, kEvery, a), probe(0x5555) + setGroup(1, 0, CP_SET_DRAW_STATE__0_DISABLE, 0) + setGroup(1, 2, kEvery, a), true);
+        CHECK(w.run() == (V{0x1234, 0x1234}));
+        GroupTwin x;
+        const uint64_t c = x.put(0, probe(0x1234));
+        x.splice(setGroup(1, 2, kEvery, c), probe(0x5555) + setGroup(0, 0, CP_SET_DRAW_STATE__0_DISABLE_ALL_GROUPS, 0) + setGroup(1, 2, kEvery, c), true);
+        CHECK(x.run() == (V{0x1234, 0x1234}));
+    }
+    {
+        // a group left set and not set again does not run at the next draw
+        GroupTwin w;
+        w.splice(setGroup(1, 2, kEvery, w.put(0, probe(0x1234))), probe(0x5555), true);
+        CHECK(w.run() == (V{0x1234, 0x5555}));
+        CHECK_EQ(w.ran(), 1u);
+    }
+    {
+        // LOAD_IMMED runs it at the packet: a direct write after it stands at the draw
+        GroupTwin w;
+        w.splice(setGroup(1, 2, kEvery | CP_SET_DRAW_STATE__0_LOAD_IMMED, w.put(0, probe(0x1234))) + probe(0x5555));
+        CHECK(w.run() == V{0x5555});
+        CHECK_EQ(w.ran(), 1u);
+    }
+    {
+        // groups run in ascending ID, whatever order they were set in: group 2's write stands
+        GroupTwin w;
+        w.splice(setGroup(2, 2, kEvery, w.put(0, probe(0x2222))) + setGroup(1, 2, kEvery, w.put(8, probe(0x1111))));
+        CHECK(w.run() == V{0x2222});
+        CHECK_EQ(w.ran(), 2u);
+    }
+}
+
+TEST(the_fake_refuses_draw_state_groups_that_do_not_hold_together) {
+    using namespace a6xx;
+    {
+        GroupTwin w;
+        w.splice(setGroup(1, 0, kEvery, w.put(0, probe(0x1234))));
+        CHECK(has(w.fault(), "draw-state group 1 of no words without DISABLE (both drivers disable an empty group)"));
+    }
+    {
+        GroupTwin w;
+        w.splice(setGroup(1, 2, kEvery, 0x10));
+        CHECK(has(w.fault(), "draw-state group 1 of 2 words at 0x10: outside every buffer or not 4-aligned"));
+    }
+    {
+        // a draw (or anything but register writes and CP_LOAD_STATE6) inside a group
+        GroupTwin w;
+        const size_t d = findIn(w.words, CP_DRAW_INDX_OFFSET);
+        const V draw(w.words.begin() + d, w.words.begin() + d + 4);
+        w.splice(setGroup(1, 4, kEvery, w.put(0, draw)));
+        CHECK(has(w.fault(), "opcode 0x38 inside a draw-state group: register writes and CP_LOAD_STATE6 are what this GPU model runs there"));
+    }
+    {
+        GroupTwin w;
+        w.splice(setGroup(0, 0, CP_SET_DRAW_STATE__0_DISABLE_ALL_GROUPS, w.put(0, probe(0))));
+        CHECK(has(w.fault(), "CP_SET_DRAW_STATE's DISABLE_ALL_GROUPS with a count, an address or other bits: both drivers send it alone"));
+    }
+    {
+        GroupTwin w;
+        w.splice({pm4::type7(CP_SET_DRAW_STATE, 2), 0, 0});
+        CHECK(has(w.fault(), "CP_SET_DRAW_STATE of 2 words: not whole 3-word groups"));
+    }
+    {
+        GroupTwin w;
+        w.splice(setGroup(1, 2, kEvery | 0x00800000u, w.put(0, probe(0))));
+        CHECK(has(w.fault(), "CP_SET_DRAW_STATE word 0 0x1f00002: bits outside its fields"));
+    }
+}
+
+// The harness's own proof: the flat draw run as written and run regrouped (its state moved into groups) leave the same
+// state at the draw; so does a stream whose buffers all moved; and one changed register is found and named.
+TEST(the_flat_draw_regrouped_finds_what_its_direct_writes_gave) {
+    auto draws = [](Rig& r, const std::vector<uint32_t>& words, bool regroup) {
+        r.fake->recordDraws(true);
+        r.fake->setRegroup(regroup);
+        Raw raw(r);
+        CHECK_EQ(raw.submit(words), 0);
+        CHECK_EQ(r.fake->stats().faults, 0u);
+        return std::vector<std::vector<FakeGpu::DrawSnapshot>>{r.fake->drawSnapshots()};
+    };
+    Twin a, b;
+    const auto direct = draws(a.r, a.words, false);
+    const auto grouped = draws(b.r, b.words, true);
+    CHECK_EQ(direct[0].size(), size_t(1));
+    CHECK(b.r.fake->stats().groupsRun >= 2);
+    const std::string d = FakeGpu::compareDraws(direct, grouped);
+    CHECK(d.empty());
+    if (!d.empty()) std::fprintf(stderr, "  %s\n", d.c_str());
+    {
+        // every buffer 64 KiB further on: the same draw
+        Rig r;
+        int e = 0;
+        auto pad = r.gpu->newBo(65536, 0, &e);
+        auto t = target(r);
+        RenderPass pass;
+        pass.color0 = t.get();
+        Encoded en(r, flatProgram(), pass, wholeDraw());
+        const std::string moved = FakeGpu::compareDraws(direct, draws(r, en.stream.words(), true));
+        CHECK(moved.empty());
+        if (!moved.empty()) std::fprintf(stderr, "  %s\n", moved.c_str());
+    }
+    {
+        Twin c;
+        c.at(a6xx::REG_A6XX_GRAS_SU_CNTL) ^= 1u;   // CULL_FRONT
+        const std::string why = FakeGpu::compareDraws(direct, draws(c.r, c.words, true));
+        char want[64];
+        std::snprintf(want, sizeof want, "GPU 0, draw 0: register 0x%04x is ", unsigned(a6xx::REG_A6XX_GRAS_SU_CNTL));
+        CHECK(has(why, want));
+        if (!has(why, want)) std::fprintf(stderr, "  got \"%s\"\n", why.c_str());
     }
 }
 
@@ -4238,6 +4457,9 @@ TEST(draws_into_the_same_attachments_share_one_pass) {
 // server at boot). Fifty such, then one waited for: they all ran, and the pool gave their slabs to the later ones.
 TEST(a_command_buffer_released_in_flight_gives_its_buffers_back) {
     Rig r;
+    // (which pooled buffer each command buffer gets depends on when the queue hands the last ones back: not for the
+    // draw-state harness to compare)
+    r.fake->recordDraws(false);
     auto t = target(r);
     RenderPass pass;
     pass.color0 = t.get();
