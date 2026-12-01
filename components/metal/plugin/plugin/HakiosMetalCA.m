@@ -9829,10 +9829,18 @@ hm_trace_draw(const void *which, const char *program, const struct hakios_metal_
 		/* the draw-state memo (render.cpp's StateMemo) is on; metal_state_memo=0 turns it off, to compare */
 		char args[1024] = {0};
 		size_t size = sizeof(args) - 1;
-		if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && strstr(args, "metal_state_memo=0") != NULL) {
+		const int haveArgs = sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0;
+		if (haveArgs && strstr(args, "metal_state_memo=0") != NULL) {
 			hakios_metal_set_state_memo(0);
 			HM_ONCE("draw-state memo: off (metal_state_memo=0)\n");
 		}
+		/* draw-state groups (DRAW-STATE-PLAN.md A1) on as turnip runs them; metal_drawstate=0 writes every draw's state
+		 * as before, metal_drawstate=2 marks every group dirty at every draw */
+		int drawState = 1;
+		const char *ds = haveArgs ? strstr(args, "metal_drawstate=") : NULL;
+		if (ds != NULL) drawState = atoi(ds + strlen("metal_drawstate="));
+		hakios_metal_set_draw_state(drawState);
+		HM_ONCE("draw-state groups: %s (metal_drawstate=%d)\n", drawState == 0 ? "off" : drawState == 2 ? "on, every group dirty" : "on", drawState);
 	});
 
 	if (began != 0) __asm__ volatile("mrs %0, TPIDR_EL0" : "=r"(tpidr));   /* (the processor number: set_thread_registers, cswitch.s) */

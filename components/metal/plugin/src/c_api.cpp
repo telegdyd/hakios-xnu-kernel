@@ -1637,6 +1637,7 @@ int drawCommon(hakios_metal_cb* cb, hakios_metal_program* p, const struct hakios
 }  // namespace
 
 void hakios_metal_set_state_memo(int on) { render::setStateMemo(on != 0); }
+void hakios_metal_set_draw_state(int mode) { render::setDrawState(mode < 0 ? 0u : uint32_t(mode)); }
 
 unsigned hakios_metal_draw_profile(int on, double* us, const char** names, unsigned count) {
     static const char* const kNames[drawprof::kCount] = {"api bindings", "api keeps", "nulls", "programs+table piece", "join/gmem", "pass begin",

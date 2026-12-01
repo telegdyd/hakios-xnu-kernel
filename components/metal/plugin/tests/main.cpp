@@ -4,6 +4,7 @@
 #include <string>
 
 #include "hakios-metal/fake_gpu.hpp"
+#include "hakios-metal/render.hpp"
 #include "test.hpp"
 
 using hakios::metal::FakeGpu;
@@ -12,12 +13,15 @@ using hakios::metal::FakeGpu;
 // found, and the two runs' draws must be the same, GPU by GPU, draw by draw, register by register. "same" runs it the
 // same way twice (the baseline: the harness itself and the tests' determinism); "regroup" runs it the second time with
 // each draw's state moved into draw-state groups by the fake (FakeGpu::Harness::regroup).
+// "plugin" runs it the second time with the plug-in's own draw-state groups on (render::setDrawState 1, DRAW-STATE-PLAN.md
+// A1), "plugin-dirty" with every group marked dirty (2): the first run writes every draw's state directly.
 int main(int argc, char** argv) {
     const char* equiv = getenv("HM_DRAWSTATE_EQUIV");
     const bool twice = equiv != nullptr && *equiv != '\0';
     const bool regroup = twice && strcmp(equiv, "regroup") == 0;
-    if (twice && !regroup && strcmp(equiv, "same") != 0) {
-        std::fprintf(stderr, "HM_DRAWSTATE_EQUIV=%s: same or regroup\n", equiv);
+    const uint32_t plugin = !twice ? 0u : strcmp(equiv, "plugin") == 0 ? 1u : strcmp(equiv, "plugin-dirty") == 0 ? 2u : 0u;
+    if (twice && !regroup && plugin == 0 && strcmp(equiv, "same") != 0) {
+        std::fprintf(stderr, "HM_DRAWSTATE_EQUIV=%s: same, regroup, plugin or plugin-dirty\n", equiv);
         return 2;
     }
     static std::deque<FakeGpu::Harness> harnesses;   // kept to the end: a GPU outliving its test hands its draws over here
@@ -33,13 +37,16 @@ int main(int argc, char** argv) {
             c.run();
         } else {
             FakeGpu::Harness& first = harnesses.emplace_back();
+            hakios::metal::render::setDrawState(0);
             FakeGpu::setHarness(&first);
             c.run();
             FakeGpu::Harness& second = harnesses.emplace_back();
             second.regroup = regroup;
+            hakios::metal::render::setDrawState(plugin);
             FakeGpu::setHarness(&second);
             c.run();
             FakeGpu::setHarness(nullptr);
+            hakios::metal::render::setDrawState(0);
             {
                 const auto a = first.gpus(), b = second.gpus();
                 const std::string d = FakeGpu::compareDraws(a, b);
