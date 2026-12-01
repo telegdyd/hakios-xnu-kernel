@@ -3242,6 +3242,7 @@ Sampler nearestClamp() {
 // both buffers complete with no fault, the fake's checks holding each draw's state together from what the groups left.
 TEST(a_draw_with_draw_state_groups_writes_a_fraction_of_its_words) {
     Rig r;
+    r.fake->setRegroup(false);   // (the plug-in's own groups counted, not the harness's regrouping of a direct stream)
     auto t = target(r);
     RenderPass a;
     a.color0 = t.get();
