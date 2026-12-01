@@ -620,7 +620,8 @@ TEST(a730_repeated_draws_keep_the_invalidate_command) {
 
 // The A730's draws with their state in draw-state groups (DRAW-STATE-PLAN.md A1): a draw then the same draw in one pass,
 // the words each adds to the stream with every draw's state there and with it in groups (a measurement, printed), the
-// second under a quarter of its words in full; both buffers complete with no fault.
+// second under a third of its words in full (the pass's own state, some 60 words, is still every draw's: the A730
+// deduplicates nothing); both buffers complete with no fault.
 TEST(a730_draws_in_draw_state_groups_write_a_fraction_of_their_words) {
     const uint32_t was = render::drawState();
     struct Restore { uint32_t was; ~Restore() { render::setDrawState(was); } } restore{was};
@@ -657,7 +658,7 @@ TEST(a730_draws_in_draw_state_groups_write_a_fraction_of_their_words) {
     }
     std::printf("       A730, a draw then the same draw: %zu and %zu words with their state in the stream, %zu and %zu with it in groups\n", words[0][0],
                 words[0][1], words[1][0], words[1][1]);
-    CHECK(words[1][1] * 4 < words[0][1]);
+    CHECK(words[1][1] * 3 < words[0][1]);
     CHECK_EQ(fake->stats().faults, 0u);
 }
 
