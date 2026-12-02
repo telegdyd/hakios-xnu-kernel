@@ -2194,7 +2194,6 @@ static struct {
  * meanwhile are said as "PROF bo-cache" */
 static uint64_t cp_bo_began[4];
 static bool cp_bo_known;
-}
 
 static void
 cp_bo_stats(uint64_t out[4])
