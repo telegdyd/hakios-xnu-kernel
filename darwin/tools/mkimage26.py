@@ -242,27 +242,40 @@ def english_lprojs():
     empty: they are only how CoreFoundation knows which languages the bundle has. A walk of files never meets
     an empty directory, so they were not in the image, and every string of such a bundle came out as its key --
     SpringBoard's low battery alert said LOW_BATT_TITLE, ENABLE_LOW_POWER and CLOSE (select-system.py made
-    them for 16.5's image: KEEP_LANG).
+    them for 16.5's image: KEEP_LANG). The unpacked root has them only where a file is in them (7z extracts files,
+    not empty directories: 52 of iOS 27's 3461 en.lproj), so they are taken from the root's listing, rootfs.slt
+    beside it; without it Settings' Battery page and Spotlight showed BATTERY_TITLE and their other keys.
     """
     keep = ('en', 'Base', 'English', 'en_US', 'en_GB')
-    made = 0
+    found = set()
     for dp, dn, fns in os.walk(ROOT):
         for name in dn:
-            if not name.endswith('.lproj') or name[:-len('.lproj')] not in keep:
-                continue
-            full = os.path.join(dp, name)
-            if os.path.islink(full):
-                continue
-            rel = full[len(ROOT) + 1:]
-            if rel.startswith('private/var/staged_system_apps/'):
-                rel = 'Applications/' + rel[len('private/var/staged_system_apps/'):]
-            elif rel.startswith('private/var/'):
-                continue
-            bundle = os.path.join(WORK, os.path.dirname(rel))
-            dst = os.path.join(WORK, rel)
-            if os.path.isdir(bundle) and not os.path.lexists(dst):
-                os.makedirs(dst)
-                made += 1
+            if not os.path.islink(os.path.join(dp, name)):
+                found.add(os.path.join(dp, name)[len(ROOT) + 1:])
+    listing = I + '/rootfs.slt'
+    if os.path.exists(listing):
+        path = None
+        for line in open(listing, errors='replace'):
+            if line.startswith('Path = '):
+                path = line[len('Path = '):].rstrip('\n')
+            elif line.startswith('Mode = d') and path:
+                found.add(path)
+    made = 0
+    for rel in sorted(found):
+        name = os.path.basename(rel)
+        if not name.endswith('.lproj') or name[:-len('.lproj')] not in keep:
+            continue
+        if os.path.islink(os.path.join(ROOT, rel)):
+            continue
+        if rel.startswith('private/var/staged_system_apps/'):
+            rel = 'Applications/' + rel[len('private/var/staged_system_apps/'):]
+        elif rel.startswith('private/var/'):
+            continue
+        bundle = os.path.join(WORK, os.path.dirname(rel))
+        dst = os.path.join(WORK, rel)
+        if os.path.isdir(bundle) and not os.path.lexists(dst):
+            os.makedirs(dst)
+            made += 1
     return made
 
 
