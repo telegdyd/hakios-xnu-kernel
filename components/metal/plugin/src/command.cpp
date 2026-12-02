@@ -1306,7 +1306,7 @@ void CommandQueue::submit(std::shared_ptr<CommandBuffer> cb) {
     // (its words are in the GPU's buffer now: the memory goes to the next command buffer, a few kept at most)
     if (spareStreams_.size() < kSpareStreams) spareStreams_.push_back(cb->stream_.release());
     cb->status_ = CommandBuffer::kCommitted;
-    cb->faultsAtCommit_ = gpu_.faults();
+    cb->faultsAtCommit_ = gKernelTrim.load(std::memory_order_relaxed) ? gpu_.faultsSeen() : gpu_.faults();
     int e = gpu_.submit(id_, *cb->commands_, runs, cb->uses_, &cb->fence_);
     if (e != 0) {
         cb->error_ = std::string("the driver refused the submission: ") + strerror(e);

@@ -45,6 +45,10 @@ inline bool bindingsOnce() { return gBindingsOnce.load(std::memory_order_relaxed
 // hazard-tracked cache flushes/invalidates instead of per-pass/dispatch full drains, and dropping the gmemMinDraws
 // floor on reopened render passes; metal_cheap_breaks=0 turns it off.
 inline std::atomic<bool> gCheapBreaks{true};
+// the render thread's calls into the kernel trimmed (DRAW-STATE-PLAN.md 12.2): newBo's sizes rounded up to buckets (a
+// quarter of their power of two: at most a quarter more), and a commit's reset count from the waiters' last asking
+// instead of its own; metal_kernel_trim=0 turns both off
+inline std::atomic<bool> gKernelTrim{true};
 inline bool cheapBreaks() { return gCheapBreaks.load(std::memory_order_relaxed); }
 inline std::atomic<uint32_t> gReopenFetchWeight{2};
 inline uint32_t reopenFetchWeight() { return gReopenFetchWeight.load(std::memory_order_relaxed); }

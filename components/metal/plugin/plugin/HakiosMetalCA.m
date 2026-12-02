@@ -1372,15 +1372,80 @@ HM_REFUSES_OUT_LOUD
 - (instancetype)initWithHakiosCommandBuffer:(HakiosMetalCommandBuffer *)commandBuffer;
 @end
 
+/*
+ * An encoder's binding tables, apart from the object (DRAW-STATE-PLAN.md 12.2): with them inside, a render encoder was
+ * ~7 KB, and each one the window server let go of at the end of a frame took a page of its block back to the kernel
+ * (xzone malloc's madvise of a freed small block's whole pages; 4 KB pages here), to be faulted in again by the next:
+ * 40% of the render thread's madvise time. The tables are kept in a pool instead, given out zeroed.
+ */
+struct hm_render_binds {
+	HakiosMetalBuffer *vsBuffers[HM_MAX_BUFFERS], *fsBuffers[HM_MAX_BUFFERS];
+	hakios_metal_buffer *vsRaw[HM_MAX_BUFFERS], *fsRaw[HM_MAX_BUFFERS];
+	uint64_t vsOffsets[HM_MAX_BUFFERS], fsOffsets[HM_MAX_BUFFERS];
+	HakiosMetalTexture *fsTextures[HM_MAX_TEXTURES], *vsTextures[HM_MAX_TEXTURES];
+	HakiosMetalSamplerState *fsSamplers[HM_MAX_SAMPLERS], *vsSamplers[HM_MAX_SAMPLERS];
+	hakios_metal_texture *fsTexRaw[HM_MAX_TEXTURES], *vsTexRaw[HM_MAX_TEXTURES];
+	hakios_metal_sampler *fsSampRaw[HM_MAX_SAMPLERS], *vsSampRaw[HM_MAX_SAMPLERS];
+};
+struct hm_compute_binds {
+	HakiosMetalBuffer *buffers[HM_MAX_BUFFERS];
+	uint64_t offsets[HM_MAX_BUFFERS];
+	HakiosMetalTexture *textures[HM_MAX_TEXTURES];
+	HakiosMetalSamplerState *samplers[HM_MAX_SAMPLERS];
+};
+union hm_binds {
+	union hm_binds *next;           /* (in the pool) */
+	struct hm_render_binds render;
+	struct hm_compute_binds compute;
+};
+#define HM_BINDS_KEPT   64
+static union hm_binds *hm_binds_pool;
+static unsigned hm_binds_pooled;
+static pthread_mutex_t hm_binds_lock = PTHREAD_MUTEX_INITIALIZER;
+
+/* a zeroed block of tables (NULL: no memory) */
+static union hm_binds *
+hm_binds_take(void)
+{
+	union hm_binds *b;
+
+	pthread_mutex_lock(&hm_binds_lock);
+	b = hm_binds_pool;
+	if (b != NULL) {
+		hm_binds_pool = b->next;
+		hm_binds_pooled--;
+	}
+	pthread_mutex_unlock(&hm_binds_lock);
+	if (b == NULL) {
+		return calloc(1, sizeof(*b));
+	}
+	memset(b, 0, sizeof(*b));
+	return b;
+}
+
+static void
+hm_binds_give(union hm_binds *b)
+{
+	if (b == NULL) {
+		return;
+	}
+	pthread_mutex_lock(&hm_binds_lock);
+	if (hm_binds_pooled < HM_BINDS_KEPT) {
+		b->next = hm_binds_pool;
+		hm_binds_pool = b;
+		hm_binds_pooled++;
+		b = NULL;
+	}
+	pthread_mutex_unlock(&hm_binds_lock);
+	free(b);
+}
+
 @interface HakiosMetalComputeCommandEncoder : _MTLCommandEncoder {
 	HakiosMetalCommandBuffer *_commandBuffer;   /* not retained, as above */
 	HakiosMetalComputePipelineState *_pipeline;
-	HakiosMetalBuffer *_buffers[HM_MAX_BUFFERS];
-	uint64_t _offsets[HM_MAX_BUFFERS];
+	struct hm_compute_binds *_b;                /* _buffers, _offsets, _textures, _samplers (the pool's: hm_binds_take) */
 	unsigned _highest;                          /* one past the highest index bound */
-	HakiosMetalTexture *_textures[HM_MAX_TEXTURES];         /* by Metal texture index: a sampled texture or an image, the kernel decides */
 	unsigned _highestTexture;
-	HakiosMetalSamplerState *_samplers[HM_MAX_SAMPLERS];    /* by Metal sampler index */
 	unsigned _highestSampler;
 	NSMutableArray *_scratch;                   /* the buffers -setBytes: made, alive until -endEncoding */
 	NSUInteger _threadgroupLength;              /* setThreadgroupMemoryLength: at index 0, given to each dispatch */
@@ -1411,18 +1476,11 @@ HM_REFUSES_OUT_LOUD
 	BOOL _hasViewport, _hasScissor;             /* unset: hakios-metal takes the whole attachment (NULL) */
 	id _indirectArgs;                           /* the next draw is indirect: its words at _indirectOffset of this buffer */
 	NSUInteger _indirectOffset;
-	HakiosMetalBuffer *_vsBuffers[HM_MAX_BUFFERS];
-	HakiosMetalBuffer *_fsBuffers[HM_MAX_BUFFERS];
-	hakios_metal_buffer *_vsRaw[HM_MAX_BUFFERS], *_fsRaw[HM_MAX_BUFFERS];
-	uint64_t _vsOffsets[HM_MAX_BUFFERS], _fsOffsets[HM_MAX_BUFFERS];
+	/* the per-stage buffer, texture and sampler tables (_vsBuffers, _fsTextures ...; the fragment stage's textures and
+	 * samplers retained, the vertex stage's the same way): the pool's (hm_binds_take) */
+	struct hm_render_binds *_b;
 	unsigned _vsHighest, _fsHighest;            /* one past the highest index bound, per stage */
-	HakiosMetalTexture *_fsTextures[HM_MAX_TEXTURES];         /* the fragment stage's [[texture(n)]], retained */
-	HakiosMetalSamplerState *_fsSamplers[HM_MAX_SAMPLERS];    /* ... and [[sampler(n)]] */
-	hakios_metal_texture *_fsTexRaw[HM_MAX_TEXTURES], *_vsTexRaw[HM_MAX_TEXTURES];
-	hakios_metal_sampler *_fsSampRaw[HM_MAX_SAMPLERS], *_vsSampRaw[HM_MAX_SAMPLERS];
 	unsigned _fsHighestTexture, _fsHighestSampler;
-	HakiosMetalTexture *_vsTextures[HM_MAX_TEXTURES];         /* the vertex stage's, the same way */
-	HakiosMetalSamplerState *_vsSamplers[HM_MAX_SAMPLERS];
 	unsigned _vsHighestTexture, _vsHighestSampler;
 	BOOL _vsTexDirty;                           /* YES when vertex textures/samplers changed since last draw */
 	NSMutableArray *_scratch;                   /* the buffers -setVertexBytes:/-setFragmentBytes: made */
@@ -2856,6 +2914,9 @@ hm_own_cache_dir(const char *dir)
 			if (rw != NULL) reopenWeight = (unsigned)atoi(rw + strlen("metal_reopen_fetch_weight="));
 			const int reopenFloor = haveArgs && strstr(args, "metal_reopen_fetch_floor=1") != NULL;
 			hakios_metal_set_cheap_breaks(cheap);
+			const int trim = !(haveArgs && strstr(args, "metal_kernel_trim=0") != NULL);
+			hakios_metal_set_kernel_trim(trim);
+			HM_ONCE("kernel trim: %s (metal_kernel_trim=%d)\n", trim ? "on" : "off", trim);
 			hakios_metal_set_reopen_fetch_weight(reopenWeight, reopenFloor);
 			HM_ONCE("cheap pass breaks: %s (metal_cheap_breaks=%d, reopen_fetch_weight=%u, reopen_floor=%d)\n",
 				cheap ? "on" : "off", cheap, reopenWeight, reopenFloor);
@@ -8287,6 +8348,10 @@ hm_rows_texture(HakiosMetalBlitCommandEncoder *self, hakios_metal_cb *cb, hakios
  * ============================================================================================================ */
 
 @implementation HakiosMetalComputeCommandEncoder
+#define _buffers (_b->buffers)
+#define _offsets (_b->offsets)
+#define _textures (_b->textures)
+#define _samplers (_b->samplers)
 
 + (void)load
 {
@@ -8323,6 +8388,13 @@ hm_rows_texture(HakiosMetalBlitCommandEncoder *self, hakios_metal_cb *cb, hakios
 	if (self == nil) {
 		return nil;
 	}
+	union hm_binds *binds = hm_binds_take();
+
+	if (binds == NULL) {
+		[self release];
+		return nil;
+	}
+	_b = &binds->compute;
 	_commandBuffer = commandBuffer;
 	return self;
 }
@@ -8330,14 +8402,17 @@ hm_rows_texture(HakiosMetalBlitCommandEncoder *self, hakios_metal_cb *cb, hakios
 - (void)dealloc
 {
 	[_pipeline release];
-	for (unsigned i = 0; i < HM_MAX_BUFFERS; i++) {
-		[_buffers[i] release];
-	}
-	for (unsigned i = 0; i < HM_MAX_TEXTURES; i++) {
-		[_textures[i] release];
-	}
-	for (unsigned i = 0; i < HM_MAX_SAMPLERS; i++) {
-		[_samplers[i] release];
+	if (_b != NULL) {
+		for (unsigned i = 0; i < HM_MAX_BUFFERS; i++) {
+			[_buffers[i] release];
+		}
+		for (unsigned i = 0; i < HM_MAX_TEXTURES; i++) {
+			[_textures[i] release];
+		}
+		for (unsigned i = 0; i < HM_MAX_SAMPLERS; i++) {
+			[_samplers[i] release];
+		}
+		hm_binds_give((union hm_binds *)_b);
 	}
 	[_scratch release];
 	[super dealloc];
@@ -8673,6 +8748,10 @@ hm_rows_texture(HakiosMetalBlitCommandEncoder *self, hakios_metal_cb *cb, hakios
 	[super endEncoding];   /* MUST: the base class retains the command buffer and this is what releases it */
 }
 
+#undef _buffers
+#undef _offsets
+#undef _textures
+#undef _samplers
 @end
 
 /* ============================================================================================================
@@ -9144,6 +9223,20 @@ hm_spec_sync(void)
  * ============================================================================================================ */
 
 @implementation HakiosMetalRenderCommandEncoder
+#define _vsBuffers (_b->vsBuffers)
+#define _fsBuffers (_b->fsBuffers)
+#define _vsRaw (_b->vsRaw)
+#define _fsRaw (_b->fsRaw)
+#define _vsOffsets (_b->vsOffsets)
+#define _fsOffsets (_b->fsOffsets)
+#define _fsTextures (_b->fsTextures)
+#define _vsTextures (_b->vsTextures)
+#define _fsSamplers (_b->fsSamplers)
+#define _vsSamplers (_b->vsSamplers)
+#define _fsTexRaw (_b->fsTexRaw)
+#define _vsTexRaw (_b->vsTexRaw)
+#define _fsSampRaw (_b->fsSampRaw)
+#define _vsSampRaw (_b->vsSampRaw)
 
 /* The public protocol is defined only in the AGX bundle on this phone (as MTLComputeCommandEncoder is); the @protocol()
  * reference compiles it into this image, and the catch-all finds every member's encoding through it. */
@@ -9201,6 +9294,13 @@ hm_spec_sync(void)
 	if (self == nil) {
 		return nil;
 	}
+	union hm_binds *binds = hm_binds_take();
+
+	if (binds == NULL) {
+		[self release];
+		return nil;
+	}
+	_b = &binds->render;
 	_commandBuffer = commandBuffer;
 	_sub = sub;
 	_colorTexture = [texture retain];
@@ -9235,17 +9335,20 @@ hm_spec_sync(void)
 	}
 	[_colorTexture release];
 	[_pipeline release];
-	for (unsigned i = 0; i < HM_MAX_BUFFERS; i++) {
-		[_vsBuffers[i] release];
-		[_fsBuffers[i] release];
-	}
-	for (unsigned i = 0; i < HM_MAX_TEXTURES; i++) {
-		[_fsTextures[i] release];
-		[_vsTextures[i] release];
-	}
-	for (unsigned i = 0; i < HM_MAX_SAMPLERS; i++) {
-		[_fsSamplers[i] release];
-		[_vsSamplers[i] release];
+	if (_b != NULL) {
+		for (unsigned i = 0; i < HM_MAX_BUFFERS; i++) {
+			[_vsBuffers[i] release];
+			[_fsBuffers[i] release];
+		}
+		for (unsigned i = 0; i < HM_MAX_TEXTURES; i++) {
+			[_fsTextures[i] release];
+			[_vsTextures[i] release];
+		}
+		for (unsigned i = 0; i < HM_MAX_SAMPLERS; i++) {
+			[_fsSamplers[i] release];
+			[_vsSamplers[i] release];
+		}
+		hm_binds_give((union hm_binds *)_b);
 	}
 	[_scratch release];
 	[_visibilityCounted release];
@@ -10497,6 +10600,20 @@ hm_trace_draw(const void *which, const char *program, const struct hakios_metal_
 	[super endEncoding];   /* MUST: the base class retains the command buffer and this is what releases it */
 }
 
+#undef _vsBuffers
+#undef _fsBuffers
+#undef _vsRaw
+#undef _fsRaw
+#undef _vsOffsets
+#undef _fsOffsets
+#undef _fsTextures
+#undef _vsTextures
+#undef _fsSamplers
+#undef _vsSamplers
+#undef _fsTexRaw
+#undef _vsTexRaw
+#undef _fsSampRaw
+#undef _vsSampRaw
 @end
 
 @implementation HakiosMetalParallelRenderCommandEncoder

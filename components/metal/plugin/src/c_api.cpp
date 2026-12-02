@@ -1688,6 +1688,7 @@ void hakios_metal_set_state_memo(int on) { render::setStateMemo(on != 0); }
 void hakios_metal_set_draw_state(int mode) { render::setDrawState(mode < 0 ? 0u : uint32_t(mode)); }
 void hakios_metal_set_bindings_once(int on) { gBindingsOnce.store(on != 0, std::memory_order_relaxed); }
 void hakios_metal_set_cheap_breaks(int on) { gCheapBreaks.store(on != 0, std::memory_order_relaxed); }
+void hakios_metal_set_kernel_trim(int on) { gKernelTrim.store(on != 0, std::memory_order_relaxed); }
 void hakios_metal_set_reopen_fetch_weight(unsigned weight, int floorOn) {
     gReopenFetchWeight.store(weight, std::memory_order_relaxed);
     gReopenGmemFloor.store(floorOn != 0, std::memory_order_relaxed);

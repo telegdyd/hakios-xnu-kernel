@@ -566,6 +566,9 @@ void hakios_metal_set_draw_state(int mode);
 void hakios_metal_set_bindings_once(int on);
 /* cheap pass breaks & cheaper dispatches (ui-perf-plan.md Task 24 step 16): 1 on (default), 0 legacy per-pass init/tail */
 void hakios_metal_set_cheap_breaks(int on);
+/* the render thread's calls into the kernel trimmed (DRAW-STATE-PLAN.md 12.2): buffer sizes in buckets, a commit's GPU
+ * reset count from the last one read: 1 on (default), 0 as before */
+void hakios_metal_set_kernel_trim(int on);
 /* reopened render passes' fetch weight (default 2) and whether to keep the gmemMinDraws floor (default 0) */
 void hakios_metal_set_reopen_fetch_weight(unsigned weight, int floorOn);
 /* which way the draws' state went since the last call (drawprof.hpp's Way): OUT[0..3] the draws in groups in sysmem passes,

@@ -189,6 +189,9 @@ public:
     uint32_t chipId();
     // how many times the kernel has reset a hung GPU in this run (0 when it cannot say)
     uint64_t faults();
+    // faults()'s last answer to anybody, without asking the kernel: the queues' waiters ask at every completion
+    // (DRAW-STATE-PLAN.md 12.2: a commit's own asking was a call into the kernel on the render thread every frame)
+    uint64_t faultsSeen() const { return faultsSeen_.load(std::memory_order_relaxed); }
 
     // a buffer of SIZE bytes (rounded up to a page), its GPU address and its mapping; nullptr with *error set. ZEROED:
     // its bytes 0, as the kernel's new memory is (Metal's buffers); false for a texture, whose contents Metal leaves
@@ -244,6 +247,7 @@ private:
     std::unique_ptr<Transport> t_;
     // (after t_, the members inline code of other files reads keep their places: texture.o, which the compiled-stage
     // cache's key is made of, stays the same)
+    std::atomic<uint64_t> faultsSeen_{0};
     std::atomic<uint32_t> chip_{~0u};   // chipId()'s answer once asked (~0: not yet)
     void release(Bo& bo);
     // The buffers newBo made and their owner let go of: kept, mapped, by (size, flags), for the next newBo of the same,

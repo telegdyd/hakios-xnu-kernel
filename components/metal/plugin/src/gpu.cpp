@@ -1,4 +1,5 @@
 #include "hakios-metal/gpu.hpp"
+#include "hakios-metal/command.hpp"
 #include "hakios-metal/pm4.hpp"
 
 #include <cerrno>
@@ -54,7 +55,9 @@ uint32_t Gpu::chipId() {
 
 uint64_t Gpu::faults() {
     uint64_t v = 0;
-    return param(kParamFaults, &v) == 0 ? v : 0;
+    v = param(kParamFaults, &v) == 0 ? v : 0;
+    faultsSeen_.store(v, std::memory_order_relaxed);
+    return v;
 }
 
 void Gpu::cacheTrim(int64_t now, uint64_t keep, std::vector<Cached>* gone) {
@@ -103,6 +106,15 @@ std::unique_ptr<Bo> Gpu::newBo(uint64_t size, uint32_t flags, int* error, bool z
     }
     MsmGemNew n{};
     n.size = (size + kPage - 1) & ~(kPage - 1);
+    if (gKernelTrim.load(std::memory_order_relaxed) && n.size > 4 * kPage && n.size <= kCacheLargest) {
+        // (a size that grows a few rows a frame -- the window server's offscreen textures following an animation --
+        // missed the cache every frame: half its misses had a smaller one kept. Rounded up to a quarter of its power of
+        // two, it finds last frame's again; as freedreno's buckets)
+        uint64_t step = 1;
+        while ((step << 1) <= n.size) step <<= 1;
+        step >>= 2;
+        n.size = (n.size + step - 1) & ~(step - 1);
+    }
     n.flags = flags;
     {
         // one let go of before, of this size: given again once the GPU is done with it (the newest first: likeliest to
