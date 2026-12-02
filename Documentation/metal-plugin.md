@@ -50,7 +50,7 @@ week before these were 20 frames a second everywhere and 31–36 ms for the home
 | The bundle | `darwin/userland/metal.sh` | the plug-in over the driver and Mesa, arm64e, pacstrip, ldid → `$OBJ/HakiosMetal` |
 | The images | `darwin/userland/root26-darwin.sh`, `darwin/tools/mkimage26.py --metal` | the bundle in the small image (`/hakios/lib/HakiosMetal.bundle`); in the system image the link `/System/Library/Extensions/HakiosMetal.bundle` to it, and the system's `.metallib` files |
 
-Only the window server is shown the device (the plug-in's default). `metal_all=1` shows it to every process.
+The window server, MercuryPosterExtension and iconservicesagent are shown the device (the plug-in's default). `metal_all=1` shows it to every process.
 
 ## Building and booting
 
@@ -163,17 +163,19 @@ this machine: `metal_air_dump=1`, `components/metal/plugin/tools/airdump.py`, `s
   of the objects that make it (`compiler.o`, `link.o`, `texture.o`) and the Mesa archives (`src/cache_build.cpp`):
   a change to the encoder's headers leaves the seeded stages good; one to the compiler or to `Stage`'s layout
   calls for a new seed.
-- **Other processes.** Only the window server is shown the device (`metal_procs=NAME,NAME` shows it to others).
+- **Other processes.** The window server, MercuryPosterExtension and iconservicesagent are shown the device
+  (`metal_procs=NAME,NAME` shows it to others).
   iconservicesagent draws iOS 26's icons with RenderBox, SwiftUI's renderer, and downsamples them with CoreImage.
-  With `metal_procs=iconservicesagent` every pipeline it asks for now compiles: its custom effects link the visible
+  Every pipeline it asks for compiles: its custom effects link the visible
   functions they call (`custom_fn`, through the pipeline's linked functions), and CoreImage's stitched kernels
   (`ci_asgDownH_affine_nearest` and its kin) build their samplers in a function that returns them. RenderBox
   accumulates a path's coverage by programmable blending, every edge of the path in one draw; in a sysmem pass
   those draws are now kept in raster order (`FLUSH_PER_OVERLAP_AND_OVERWRITE`), without which the icons lost rows
-  and had their right edges cut straight. The Settings rows looked at then have their icons, after some 20 s of
-  compiles on the first look. Not yet the default: the stages it compiles are not in the seeded cache, and the whole
-  of it has had one boot.
-  Without the device it draws the home screen's icons on the processor and leaves some of Settings' rows empty.
+  and had their right edges cut straight. The first look compiles its stages (some 20 s); its own stage cache keeps
+  them. Without the device CoreUI's shared CIContext is CoreImage's software one, which refuses the 8-bit working
+  format, and the Wi-Fi, Bluetooth, Battery, Camera and Control Center rows of Settings stay empty. With the device,
+  RenderBox needs its `default.metallib` on the system volume or it aborts: the system image is built with
+  `mkimage26.py --metal`.
 - **Tile shaders** stay refused while `supportsTileShaders` is NO, as it is.
 - **Other phones' GPUs.** The driver's tables are the A635's (chip 0x06030500, redwood's Adreno 642L). It
   refuses another chip by name rather than hang it (`hakios_metal_chip_known`). Renoir's Adreno 642
