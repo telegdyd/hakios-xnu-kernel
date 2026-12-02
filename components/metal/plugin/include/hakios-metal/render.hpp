@@ -522,6 +522,7 @@ struct Options {
                                      // show what it fixes (probe gmem_fetch_map)
     uint8_t rotate2d = 0;        // encodeBlit's RB_2D_BLIT_CNTL.ROTATE (a6xx_rotation: 0, 90, 180, 270, hflip, vflip as 0..5);
                                  // a quarter turn takes a destination rectangle of the source's sides swapped
+    bool fbReadSysmemLight = false;   // on A730, sysmem fbRead barrier uses 1-word CCU_CLEAN_COLOR + CACHE_INVALIDATE + WFI (no CP_WAIT_REG_MEM)
 };
 // A draw joins the open pass only with options equal to the pass's, compared as bytes (CommandBuffer::draw): with a
 // member wider than a byte the struct had padding, which a stack-made Options leaves as garbage, and draws that should
@@ -596,7 +597,8 @@ bool gmemDrawOk(const Program& program, const RenderPass& pass, const Draw& draw
 // BODIES: the draws' words in memory, as runs of whole packets (address, words) one CP_INDIRECT_BUFFER can take each
 // (pm4::kMaxIbWords), called one after another in every tile
 void encodeGmem(pm4::Stream& stream, const RenderPass& pass, const GmemPlan& plan, const std::vector<std::pair<uint64_t, uint32_t>>& bodies,
-                uint64_t table, const Options& o, uint32_t load, uint32_t store, bool fetch, uint32_t clear = 0, const uint32_t (*clearWords)[4] = nullptr, uint64_t vsc = 0);
+                uint64_t table, const Options& o, uint32_t load, uint32_t store, bool fetch, uint32_t clear = 0, const uint32_t (*clearWords)[4] = nullptr, uint64_t vsc = 0,
+                bool cleanColor = true, bool cleanDepth = true, bool cheapBreak = false);
 // the visibility streams' memory a binned GMEM pass needs: each pipe's draw stream and its size word, each pipe's
 // primitive stream
 constexpr uint32_t kVscDrawPitch = 0x4000, kVscPrimPitch = 0x20000;
@@ -655,13 +657,16 @@ public:
     uint64_t domain = 0;
 };
 
+// Once-per-command-buffer hardware init (batchStart + drawStatic + border colors + sysmem RB_CCU_CNTL).
+void encodeHwInit(pm4::Stream& stream, uint64_t borderColors);
+
 // The same draw in three parts, for a pass of several (CommandBuffer::draw joins a draw to the open pass into the same
 // attachments): encodeBegin the batch start, the pass begin and the clears; encodeInPass one draw's state and the draw,
 // TABLE then the draw's own (its descriptors), the border colours and the timestamps being the pass's; encodeEnd the
 // tail into the pass's TABLE. encode is the three over one table.
-// (SKIP_CLEARS: colour attachments whose Clear a GMEM pass does in its tiles instead)
+// (SKIP_CLEARS: colour attachments whose Clear a GMEM pass does in its tiles instead; SKIP_PASS_BEGIN: pure GMEM passes)
 bool encodeBegin(pm4::Stream& stream, const RenderPass& pass, uint64_t table, uint8_t* tableCpu, std::string* why,
-                 const Options& options = Options{}, uint32_t skipClears = 0);
+                 const Options& options = Options{}, uint32_t skipClears = 0, bool skipPassBegin = false);
 // (GMEM: the pass's plan when it is drawn in tiles -- the attachments' bins in RB_MRT's BASE_GMEM, a framebuffer fetch
 // reading its bin in GMEM; nullptr in sysmem. AFTER_FETCH: the draw before it in the pass read its attachments too, so
 // in raster order a fetch needs no barrier)
@@ -706,7 +711,7 @@ uint32_t drawState();
 // A pass with no draw: the batch start, the pass begin, the Clear's fill, the tail. What -[MTLRenderCommandEncoder
 // endEncoding] needs for an encoder that recorded nothing; any load action but kClear is refused (nothing to write).
 bool encodeClear(pm4::Stream& stream, const RenderPass& pass, uint64_t table, uint8_t* tableCpu, std::string* why,
-                 const Options& options = Options{});
+                 const Options& options = Options{}, bool cheapBreak = false);
 
 // A rectangle of a texture's level: X, Y its top left, W x H its size in pixels
 struct BlitRect {
@@ -720,14 +725,14 @@ struct BlitRect {
 // generateMipmaps does it, and an unfiltered copy moves the stored bytes. False with *why: a level or a rectangle outside the texture, a depth
 // texture, another format, a linear scale of an integer format, a texture copied into the very rectangle it is read from.
 bool encodeBlit(pm4::Stream& stream, const Texture& src, uint32_t srcLevel, BlitRect s, const Texture& dst, uint32_t dstLevel, BlitRect d, bool linear,
-                uint64_t table, uint8_t* tableCpu, std::string* why, const Options& o = Options{});
+                uint64_t table, uint8_t* tableCpu, std::string* why, const Options& o = Options{}, bool cheapBreak = false);
 
 // LENGTH bytes from GPU address FROM to TO, at any alignment, by the 2D engine: what the command processor, which moves
 // words, cannot do (turnip's copy_buffer with a block of one byte). Each piece is one row of R8_UNORM texels -- the
 // unorm round trip gives every byte back as it was -- whose source and destination are addressed from 64 bytes below
 // (what SP_PS_2D_SRC and RB_2D_DST take), the rest of the way being the rectangle's x, at most 0x4000 texels from there.
 // The two ranges must not overlap, as Metal asks of a copy. A pass of its own, with what it wrote in memory at its end.
-void encodeBytes(pm4::Stream& stream, uint64_t from, uint64_t to, uint64_t length, uint64_t table, uint8_t* tableCpu, const Options& o = Options{});
+void encodeBytes(pm4::Stream& stream, uint64_t from, uint64_t to, uint64_t length, uint64_t table, uint8_t* tableCpu, const Options& o = Options{}, bool cheapBreak = false);
 
 }  // namespace render
 

@@ -451,6 +451,9 @@ bool encodeAny(pm4::Stream& stream, const Kernel& k, const uint32_t groups[3], u
 
     // --- nothing is refused from here on: the stream, in computerator's order ---
     if (o.prelude && stream.gen7()) gen7::batchStart(stream);
+    if (!o.prelude && o.clearFsCtrl && stream.gen7()) {
+        reg(stream, REG_A6XX_SP_FS_CTRL_REG0, 0);
+    }
     if (o.prelude) {
         reg(stream, REG_A6XX_SP_MODE_CONTROL, A6XX_SP_MODE_CONTROL_CONSTANT_DEMOTION_ENABLE | A6XX_SP_MODE_CONTROL_ISAMMODE(ISAMMODE_GL));
         reg(stream, REG_A6XX_SP_PERFCTR_ENABLE, A6XX_SP_PERFCTR_ENABLE_CS);
@@ -465,11 +468,20 @@ bool encodeAny(pm4::Stream& stream, const Kernel& k, const uint32_t groups[3], u
         reg64(stream, REG_A6XX_SP_PS_TP_BORDER_COLOR_BASE_ADDR, table + kTableBorderColorAt);
     }
     if (o.invalidateCmd) {
-        // whatever state loads are still queued for any stage are dropped before the new program's
-        reg(stream, REG_A6XX_HLSQ_INVALIDATE_CMD,
-            A6XX_HLSQ_INVALIDATE_CMD_VS_STATE | A6XX_HLSQ_INVALIDATE_CMD_HS_STATE | A6XX_HLSQ_INVALIDATE_CMD_DS_STATE |
-                A6XX_HLSQ_INVALIDATE_CMD_GS_STATE | A6XX_HLSQ_INVALIDATE_CMD_FS_STATE | A6XX_HLSQ_INVALIDATE_CMD_CS_STATE |
-                A6XX_HLSQ_INVALIDATE_CMD_CS_IBO | A6XX_HLSQ_INVALIDATE_CMD_GFX_IBO);
+        if (o.invalidateCsOnly) {
+            if (stream.gen7()) {
+                const uint32_t invalidate = A6XX_HLSQ_INVALIDATE_CMD_CS_STATE | (nibo != 0 ? (0xffu << 9) : 0u);
+                stream.registers(registerOffset(kChipA730, Register::HLSQ_INVALIDATE_CMD), &invalidate, 1);
+            } else {
+                reg(stream, REG_A6XX_HLSQ_INVALIDATE_CMD, A6XX_HLSQ_INVALIDATE_CMD_CS_STATE | A6XX_HLSQ_INVALIDATE_CMD_CS_IBO);
+            }
+        } else {
+            // whatever state loads are still queued for any stage are dropped before the new program's
+            reg(stream, REG_A6XX_HLSQ_INVALIDATE_CMD,
+                A6XX_HLSQ_INVALIDATE_CMD_VS_STATE | A6XX_HLSQ_INVALIDATE_CMD_HS_STATE | A6XX_HLSQ_INVALIDATE_CMD_DS_STATE |
+                    A6XX_HLSQ_INVALIDATE_CMD_GS_STATE | A6XX_HLSQ_INVALIDATE_CMD_FS_STATE | A6XX_HLSQ_INVALIDATE_CMD_CS_STATE |
+                    A6XX_HLSQ_INVALIDATE_CMD_CS_IBO | A6XX_HLSQ_INVALIDATE_CMD_GFX_IBO);
+        }
     }
     reg(stream, REG_A6XX_HLSQ_CS_CNTL, hlsqCsCntl(k.constlen));
     {
@@ -548,8 +560,10 @@ bool encodeAny(pm4::Stream& stream, const Kernel& k, const uint32_t groups[3], u
         // On the A7xx the IBOs are bindless set 0 (compiler.cpp: lowerIboToBindless; non-bindless IBOs are unreliable
         // there). fd6_image.cc fd6_build_bindless_state<A7XX>(COMPUTE): invalidate the CS bindless state, set 0's base
         // with its descriptor size, then the IBO prefetch from that set (the "address" is set << 28 | dword offset)
-        const uint32_t invalidate = 0xffu << 9; // A7XX_HLSQ_INVALIDATE_CMD_CS_BINDLESS(0xff)
-        stream.registers(registerOffset(kChipA730, Register::HLSQ_INVALIDATE_CMD), &invalidate, 1);
+        if (!(o.invalidateCmd && o.invalidateCsOnly)) {
+            const uint32_t invalidate = 0xffu << 9; // A7XX_HLSQ_INVALIDATE_CMD_CS_BINDLESS(0xff)
+            stream.registers(registerOffset(kChipA730, Register::HLSQ_INVALIDATE_CMD), &invalidate, 1);
+        }
         const uint64_t base = (table + kTableIbosAt) | 3u; // BINDLESS_DESCRIPTOR_64B
         const uint32_t b[2] = {uint32_t(base), uint32_t(base >> 32)};
         stream.registers(0xa9e8, b, 2); // REG_A7XX_SP_CS_BINDLESS_BASE(0), the same offset as the A6xx's
@@ -569,6 +583,9 @@ bool encodeAny(pm4::Stream& stream, const Kernel& k, const uint32_t groups[3], u
         loadIndirect(stream, ST6_CONSTANTS, 0, numTex, table + kTableTexConstAt, SB6_CS_TEX);
         reg64(stream, REG_A6XX_SP_CS_TEX_CONST, table + kTableTexConstAt);
         reg(stream, REG_A6XX_SP_CS_TEX_COUNT, numTex);
+    } else if (o.texState) {
+        // Clear SP_CS_TEX_COUNT when a non-textured dispatch follows a textured one in the same submission.
+        reg(stream, REG_A6XX_SP_CS_TEX_COUNT, 0);
     }
     if (indirect != 0) {
         // the counts into the table's two vec4s, as turnip does for an offset CP_LOAD_STATE6 cannot read from
@@ -631,7 +648,9 @@ bool encodeAny(pm4::Stream& stream, const Kernel& k, const uint32_t groups[3], u
     if (instrlenWorkaround) {
         event(stream, LABEL);
     }
-    stream.waitForIdle();
+    if (o.postWfi) {
+        stream.waitForIdle();
+    }
     if (o.tail) {
         // the end, as computerator's cache_flush: the GPU says it is done, the caches are flushed, and the flush is waited for
         uint64_t ts = table + kTableTimestampsAt;
@@ -685,13 +704,21 @@ bool CommandBuffer::dispatchIndirect(const Kernel& k, const Buffer& args, uint64
     return dispatchAny(k, nullptr, &args, offset, local, bindings, immediates, options);
 }
 
+void appendStream(pm4::Stream& to, const pm4::Stream& from);
+
 bool CommandBuffer::dispatchAny(const Kernel& k, const uint32_t* groups, const Buffer* args, uint64_t offset, const uint32_t* local,
                                 const Bindings& bindings, const uint32_t* immediates, const compute::Options& options) {
     if (status_ > kEnqueued) {
         return fail("dispatch after commit");
     }
     if (!freshen(bindings)) return false;
+    closePass();   // a dispatch reads what the draws before it wrote: their writes are in hazards_ now
     std::string why;
+    const bool cheap = cheapBreaks() && options.prelude && options.tpState && options.invalidateCmd && options.invalidate &&
+                       options.tail && options.tailRbDone && options.tailCacheFlush && !options.tailTimestampBit && options.postWfi;
+    if (cheap && !ensureHwInit(&why)) {
+        return fail(why);
+    }
     const uint64_t program = programAddress(k, &why);
     if (program == 0) {
         return fail(std::string("no memory for the program: ") + why);
@@ -736,30 +763,76 @@ bool CommandBuffer::dispatchAny(const Kernel& k, const uint32_t* groups, const B
         use(*null->buffer(), false);
         keep(null->buffer());
     }
+    compute::Options eff = options;
+    if (cheap) {
+        eff.prelude = false;
+        eff.tpState = false;
+        eff.invalidateCmd = true;
+        eff.invalidateCsOnly = true;
+        eff.clearFsCtrl = true;
+        eff.invalidate = false;
+        eff.postWfi = false;
+        eff.tail = false;
+    }
     pm4::Stream added(stream_.chipId());   // (the chip this buffer was made for: asked again, a stopped GPU answers 0)
     const bool encoded = args != nullptr ? compute::encodeIndirect(added, k, args->gpuAddress() + offset, loc, *b, immediates, program, table.gpuAddress(),
-                                                                   table.contents(), &why, options)
-                                         : compute::encode(added, k, groups, loc, *b, immediates, program, table.gpuAddress(), table.contents(), &why, options);
+                                                                   table.contents(), &why, eff)
+                                         : compute::encode(added, k, groups, loc, *b, immediates, program, table.gpuAddress(), table.contents(), &why, eff);
     if (!encoded) {
         return refuseWork(why);
     }
+    auto bufferWrites = [&](size_t slot) -> bool {
+        return slot < k.numBufs || (k.numBufs == 0 && slot < k.numSsbos && !(slot < 32 && ((k.ssboUndeclared >> slot) & 1)));
+    };
+    auto texWrites = [&](size_t slot) -> bool {
+        return (slot < kMaxTextureSlots && k.textures[slot].kind == kTexImage && k.textures[slot].write) || slot + 1 == bindings.levelImage;
+    };
+    auto texReads = [&](size_t slot) -> bool {
+        return slot < kMaxTextureSlots && (k.textures[slot].kind == kTexSampled || (k.textures[slot].kind == kTexImage && k.textures[slot].read));
+    };
+    if (cheap) {
+        uint32_t flushFlags = 0;
+        if (args != nullptr) flushFlags |= hazardReadCp(&args->bo());
+        for (size_t i = 0; i < bindings.buffers.size(); i++) {
+            const Binding& bb = bindings.buffers[i];
+            if (bb.buffer == nullptr) continue;
+            flushFlags |= bufferWrites(i) ? hazardWriteUche(&bb.buffer->bo()) : hazardReadUche(&bb.buffer->bo());
+        }
+        for (size_t i = 0; i < b->textures.size(); i++) {
+            const Texture* t = b->textures[i];
+            if (t == nullptr) continue;
+            if (texWrites(i)) flushFlags |= hazardWriteUche(&t->buffer()->bo());
+            else if (texReads(i)) flushFlags |= hazardReadUche(&t->buffer()->bo());
+        }
+        if (!emitFlush(flushFlags, &why)) return fail(why);
+    }
     counts_.dispatches++;
-    const std::vector<uint32_t>& w = added.words();
-    closePass();   // a dispatch reads what the draws before it wrote: their pass's tail first
     stampStart(kPassDispatch, groups ? groups[0] : 0, groups ? groups[1] : 0);
     nameProfiled(k.name);
     stream_.packet(pm4::kNop, nullptr, 0);   // (a marker between encoders in the stream, for whoever reads it back)
-    for (size_t i = 0; i < w.size();) {
-        pm4::Header h = pm4::decode(w[i]);
-        // the encoder's packets are copied whole; Stream has no append, and the header is re-read only to find each end
-        if (h.kind == pm4::Header::kRegisters) {
-            stream_.registers(h.reg, &w[i + 1], h.count);
-        } else {
-            stream_.packet(h.opcode, h.count ? &w[i + 1] : nullptr, h.count);
-        }
-        i += 1 + h.count;
-    }
+    appendStream(stream_, added);
     stampEnd();
+    if (cheap) {
+        if (args != nullptr) noteRead(&args->bo());
+        for (size_t i = 0; i < bindings.buffers.size(); i++) {
+            const Binding& bb = bindings.buffers[i];
+            if (bb.buffer == nullptr) continue;
+            if (bufferWrites(i)) markUcheWrite(&bb.buffer->bo());
+            else noteRead(&bb.buffer->bo());
+        }
+        for (size_t i = 0; i < b->textures.size(); i++) {
+            const Texture* t = b->textures[i];
+            if (t == nullptr) continue;
+            if (texWrites(i)) markUcheWrite(&t->buffer()->bo());
+            else if (texReads(i)) noteRead(&t->buffer()->bo());
+        }
+        workNeedsEndCache_ = true;
+    } else if (options.tail && options.tailCacheFlush) {
+        for (auto& kv : hazards_) kv.second.dirty &= uint8_t(~(kDirtyUche | kDirtySysmemForUche));
+        ucheDirty_ = false;
+        workNeedsEndCache_ = false;
+        readSinceWfi_.clear();
+    }
     for (const Binding& bb : bindings.buffers) {
         if (bb.buffer != nullptr) {
             use(*bb.buffer, true);

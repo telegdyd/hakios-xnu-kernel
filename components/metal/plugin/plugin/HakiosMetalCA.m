@@ -2838,6 +2838,23 @@ hm_own_cache_dir(const char *dir)
 		 [_name UTF8String], (unsigned)port,
 		 hakios_metal_has_compiler() ? "in this build" : "NOT in this build (make ios MESA=1): every pipeline will be refused",
 		 (unsigned long)[self featureProfile], _targetName);
+	{
+		static dispatch_once_t cheapOnce;
+		dispatch_once(&cheapOnce, ^{
+			char args[1024] = {0};
+			size_t size = sizeof(args) - 1;
+			const int haveArgs = sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0;
+			const int cheap = !(haveArgs && strstr(args, "metal_cheap_breaks=0") != NULL);
+			unsigned reopenWeight = 2;
+			const char *rw = haveArgs ? strstr(args, "metal_reopen_fetch_weight=") : NULL;
+			if (rw != NULL) reopenWeight = (unsigned)atoi(rw + strlen("metal_reopen_fetch_weight="));
+			const int reopenFloor = haveArgs && strstr(args, "metal_reopen_fetch_floor=1") != NULL;
+			hakios_metal_set_cheap_breaks(cheap);
+			hakios_metal_set_reopen_fetch_weight(reopenWeight, reopenFloor);
+			HM_ONCE("cheap pass breaks: %s (metal_cheap_breaks=%d, reopen_fetch_weight=%u, reopen_floor=%d)\n",
+				cheap ? "on" : "off", cheap, reopenWeight, reopenFloor);
+		});
+	}
 	return self;
 }
 
@@ -6847,8 +6864,11 @@ hm_fps_note(BOOL present, double gpu, double latency, hakios_metal_cb *cb)
 							}
 							if (t == ntargets && ntargets < 64) targets[ntargets++] = target;
 							static const char *kinds[] = { "draw", "copy", "clear", "dispatch" };
-							hm_print("sources: buffer %u pass %2d %-8s %4ux%-4u %3ud %c %.2f ms | %.180s%s%.180s\n", buffer, i, kind < 4 ? kinds[kind] : "?",
-								 width, height, pd, target == 0 ? '-' : (char)('A' + MIN(t, 25u)), us / 1e3, first,
+							int tiles = kind == 0 ? hakios_metal_cb_pass_tiles(cb, (unsigned)i) : 0;
+							char modeBuf[16] = "  -";
+							if (kind == 0) snprintf(modeBuf, sizeof(modeBuf), tiles > 0 ? "%2dt" : "sys", tiles);
+							hm_print("sources: buffer %u pass %2d %-8s %4ux%-4u %3ud %c %s %.2f ms | %.180s%s%.180s\n", buffer, i, kind < 4 ? kinds[kind] : "?",
+								 width, height, pd, target == 0 ? '-' : (char)('A' + MIN(t, 25u)), modeBuf, us / 1e3, first,
 								 strcmp(first, last) != 0 ? " .. " : "", strcmp(first, last) != 0 ? last : "");
 						}
 					}

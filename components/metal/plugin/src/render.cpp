@@ -1224,21 +1224,22 @@ void tableStart(uint8_t* tableCpu) {
 void passStart(pm4::Stream& stream, uint32_t W, uint32_t H, uint64_t table, const Options& o, bool draw3d = false) {
     if (stream.gen7()) {
         // (a 3D batch opens with CP_SET_MODE 0, as fd6_emit_restore and the A6XX path do: no binning mode left by another owner)
-        if (draw3d) crumb(stream, kTraceEntry);
+        if (o.batchStart && draw3d) crumb(stream, kTraceEntry);
         if (o.batchStart && draw3d) command1(stream, CP_SET_MODE, 0);
-        if (draw3d) crumb(stream, kTraceSetMode);
+        if (o.batchStart && draw3d) crumb(stream, kTraceSetMode);
         if (o.batchStart) gen7::batchStart(stream);
         // A Clear alone: the 2D path, independent of A6xx render/GMEM state. Shared 2D fields keep MUTABLEEN/INDIRECT
         // clear; their formats are explicit.
         if (!draw3d) {
+            if (!o.batchStart) reg(stream, REG_A6XX_SP_FS_CTRL_REG0, 0);
             command1(stream, CP_SET_MARKER, setMarker0(RM6_DIRECT_RENDER));
             return;
         }
         // A pass with draws: freedreno's A7XX batch start and sysmem pass begin, as it wrote them for FD730
         // (gen7.cpp; device-info/2026-11-08-initial/metal-a730-draw/tri.txt). RB_CCU_CNTL2 is batchStart's.
-        crumb(stream, kTraceGen7Start);
+        if (o.batchStart) crumb(stream, kTraceGen7Start);
         if (o.batchStart) gen7::drawStatic(stream, table + kTableBorderColorAt, gA730Trace);
-        crumb(stream, kTraceBatchStart);
+        if (o.batchStart) crumb(stream, kTraceBatchStart);
         if (o.passBegin) {
             gen7::sysmemPassBegin(stream, W, H);
         } else if (o.marker) {
@@ -1884,11 +1885,17 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
         stream.waitForIdle();
     }
     if (barrier && gmem == nullptr) {
-        stream.waitForIdle();
-        eventTimestamp(stream, PC_CCU_FLUSH_COLOR_TS, table + kTableFbReadFlushAt, kFbReadFlushValue, false);
-        waitForWord(stream, table + kTableFbReadFlushAt, kFbReadFlushValue);
-        event(stream, CACHE_INVALIDATE);
-        stream.waitForIdle();
+        if (o.fbReadSysmemLight && g7) {
+            event(stream, PC_CCU_FLUSH_COLOR_TS);
+            event(stream, CACHE_INVALIDATE);
+            stream.waitForIdle();
+        } else {
+            stream.waitForIdle();
+            eventTimestamp(stream, PC_CCU_FLUSH_COLOR_TS, table + kTableFbReadFlushAt, kFbReadFlushValue, false);
+            waitForWord(stream, table + kTableFbReadFlushAt, kFbReadFlushValue);
+            event(stream, CACHE_INVALIDATE);
+            stream.waitForIdle();
+        }
     }
     // (steps 4-8 as the last pass's memo has them, when everything they read is the same: the step flags, the chip,
     // tiles or not, the depth and stencil attachments -- where they are and how they are laid out -- and each colour
@@ -2648,7 +2655,39 @@ bool encodeInPass(pm4::Stream& stream, const Program& program, const RenderPass&
     return encodeDraw(stream, program, pass, draw, vsBindings, fsBindings, vsProgram, fsProgram, table, tableCpu, why, o, false, gmem, afterFetch, groups);
 }
 
-bool encodeBegin(pm4::Stream& stream, const RenderPass& pass, uint64_t table, uint8_t* tableCpu, std::string* why, const Options& o, uint32_t skipClears) {
+void encodeHwInit(pm4::Stream& stream, uint64_t borderColors) {
+    if (stream.gen7()) {
+        crumb(stream, kTraceEntry);
+        command1(stream, CP_SET_MODE, 0);
+        crumb(stream, kTraceSetMode);
+        gen7::batchStart(stream);
+        crumb(stream, kTraceGen7Start);
+        gen7::drawStatic(stream, borderColors, gA730Trace);
+        crumb(stream, kTraceBatchStart);
+        return;
+    }
+    command1(stream, CP_SET_MODE, 0);
+    event(stream, PC_CCU_INVALIDATE_COLOR);
+    event(stream, PC_CCU_INVALIDATE_DEPTH);
+    event(stream, CACHE_INVALIDATE);
+    reg(stream, REG_A6XX_HLSQ_INVALIDATE_CMD, hlsqInvalidateCmdAll());
+    stream.waitForIdle();
+    for (const RegWrite& w : kStaticState) reg(stream, w.reg, w.value);
+    {
+        uint32_t w[3] = {setDrawState0(0, CP_SET_DRAW_STATE__0_DISABLE_ALL_GROUPS, 0), 0, 0};
+        stream.packet(CP_SET_DRAW_STATE, w, 3);
+    }
+    for (const RegWrite& w : kStaticStateAfterDrawState) reg(stream, w.reg, w.value);
+    for (uint32_t i = 0; i < kVfdFetchCount; i++) reg(stream, vfdFetchSize(i), 0);
+    reg64(stream, REG_A6XX_SP_TP_BORDER_COLOR_BASE_ADDR, borderColors);
+    reg64(stream, REG_A6XX_SP_PS_TP_BORDER_COLOR_BASE_ADDR, borderColors);
+    for (const RegWrite& w : kStaticStateTail) reg(stream, w.reg, w.value);
+    stream.waitForIdle();
+    reg(stream, REG_A6XX_RB_CCU_CNTL, rbCcuCntlSysmem());
+}
+
+bool encodeBegin(pm4::Stream& stream, const RenderPass& pass, uint64_t table, uint8_t* tableCpu, std::string* why, const Options& o, uint32_t skipClears,
+                 bool skipPassBegin) {
     if (!checkTarget(pass, why)) {
         return false;
     }
@@ -2657,7 +2696,7 @@ bool encodeBegin(pm4::Stream& stream, const RenderPass& pass, uint64_t table, ui
         return false;
     }
     tableStart(tableCpu);
-    passStart(stream, windowOf(pass).first, windowOf(pass).second, table, o, true);
+    passStart(stream, windowOf(pass).first, windowOf(pass).second, table, o, !skipPassBegin);
     clearAll(stream, pass, clears, table, skipClears);
     zsClears(stream, pass, table);
     crumb(stream, kTraceClears);
@@ -2889,7 +2928,8 @@ bool gmemDrawOk(const Program& program, const RenderPass& pass, const Draw& draw
 }
 
 void encodeGmem(pm4::Stream& stream, const RenderPass& pass, const GmemPlan& plan, const std::vector<std::pair<uint64_t, uint32_t>>& bodies,
-                uint64_t table, const Options& o, uint32_t load, uint32_t store, bool fetch, uint32_t clear, const uint32_t (*clearWords)[4], uint64_t vsc) {
+                uint64_t table, const Options& o, uint32_t load, uint32_t store, bool fetch, uint32_t clear, const uint32_t (*clearWords)[4], uint64_t vsc,
+                bool cleanColor, bool cleanDepth, bool cheapBreak) {
     const auto [W, H] = windowOf(pass);
     const bool g7 = stream.gen7();
     if (g7) {
@@ -2900,9 +2940,9 @@ void encodeGmem(pm4::Stream& stream, const RenderPass& pass, const GmemPlan& pla
         // fd7_emit_static_binning_regs): RB_UNKNOWN_8812 0 (the buffers in GMEM), RB_UNKNOWN_8E06 0, GRAS_UNKNOWN_8007 0,
         // GRAS_UNKNOWN_8110 2, RB_UNKNOWN_8E09 4, RB_BLIT_CLEAR_MODE GMEM for the event blits. No WFI: RB_CCU_CNTL2 is
         // pipelined (tu_emit_cache_flush_ccu, A7XX).
-        event(stream, PC_CCU_FLUSH_COLOR_TS);
-        event(stream, PC_CCU_FLUSH_DEPTH_TS);
-        stream.waitForIdle();
+        if (cleanColor) event(stream, PC_CCU_FLUSH_COLOR_TS);
+        if (cleanDepth) event(stream, PC_CCU_FLUSH_DEPTH_TS);
+        if (!cheapBreak) stream.waitForIdle();
         event(stream, PC_CCU_INVALIDATE_COLOR);
         event(stream, PC_CCU_INVALIDATE_DEPTH);
         gen7::raw(stream, gen7::REG_A7XX_RB_CCU_CNTL2, gen7::rbCcuCntl2(kChipA730, true));
@@ -3152,9 +3192,13 @@ void encodeGmem(pm4::Stream& stream, const RenderPass& pass, const GmemPlan& pla
     }
     // the stores out of the blit cache (tu6_tile_render_end's FD_CCU_CLEAN_BLIT_CACHE: PC_CCU_RESOLVE_TS on A6XX), waited
     // for as the tail waits for its flushes; then the CCU back where every other pass here expects it
-    eventTimestamp(stream, PC_CCU_RESOLVE_TS, table + kTableBlitFlushAt, kBlitFlushValue, false);
-    waitForWord(stream, table + kTableBlitFlushAt, kBlitFlushValue);
-    stream.waitForIdle();
+    if (cheapBreak && g7) {
+        event(stream, PC_CCU_RESOLVE_TS);
+    } else {
+        eventTimestamp(stream, PC_CCU_RESOLVE_TS, table + kTableBlitFlushAt, kBlitFlushValue, false);
+        waitForWord(stream, table + kTableBlitFlushAt, kBlitFlushValue);
+        stream.waitForIdle();
+    }
     if (g7) {
         // (GMEM to sysmem: the CCU's lines dropped, nothing to clean -- tu_emit_cache_flush_ccu -- then the sysmem split
         // batchStart writes and the sysmem pass's A7XX registers back for the tail and what follows)
@@ -3168,7 +3212,7 @@ void encodeGmem(pm4::Stream& stream, const RenderPass& pass, const GmemPlan& pla
     crumb(0x999);
 }
 
-bool encodeClear(pm4::Stream& stream, const RenderPass& pass, uint64_t table, uint8_t* tableCpu, std::string* why, const Options& o) {
+bool encodeClear(pm4::Stream& stream, const RenderPass& pass, uint64_t table, uint8_t* tableCpu, std::string* why, const Options& o, bool cheapBreak) {
     if (stream.gen7() && o.tailTimestampBit)
         return refuse(why, "the A730's events complete by an explicit value (CP_EVENT_WRITE7), not the A6XX's timestamp bit");
     if (!checkTarget(pass, why)) {
@@ -3186,14 +3230,14 @@ bool encodeClear(pm4::Stream& stream, const RenderPass& pass, uint64_t table, ui
     passStart(stream, windowOf(pass).first, windowOf(pass).second, table, o);
     clearAll(stream, pass, clears, table);
     zsClears(stream, pass, table);
-    passTail(stream, table, o, pass.depth != nullptr);
+    if (!cheapBreak) passTail(stream, table, o, pass.depth != nullptr);
     return true;
 }
 
 uint32_t halfBitsOf(float f) { return halfOf(f); }
 
 bool encodeBlit(pm4::Stream& stream, const Texture& src, uint32_t srcLevel, BlitRect s, const Texture& dst, uint32_t dstLevel, BlitRect d, bool linear,
-                uint64_t table, uint8_t* tableCpu, std::string* why, const Options& o) {
+                uint64_t table, uint8_t* tableCpu, std::string* why, const Options& o, bool cheapBreak) {
     const FormatInfo &sf = src.info(), &df = dst.info();
     if (sf.depth || df.depth) {
         return refuse(why, std::string("a copy of a ") + (sf.depth ? sf.name : df.name) + " texture: a depth texture is tiled, the 2D copy is written for linear ones");
@@ -3320,15 +3364,21 @@ bool encodeBlit(pm4::Stream& stream, const Texture& src, uint32_t srcLevel, Blit
     }
     command1(stream, CP_BLIT, cpBlit0(BLIT_OP_SCALE));
     // what a Clear's fill does after it, and then the pass's tail: the copy is in memory when the next thing reads it
-    eventTimestamp(stream, PC_CCU_FLUSH_COLOR_TS, table + kTableClearFlushAt, kClearFlushValue, false);
-    waitForWord(stream, table + kTableClearFlushAt, kClearFlushValue);
-    event(stream, PC_CCU_INVALIDATE_COLOR);
-    stream.waitForIdle();
-    passTail(stream, table, o, false);
+    if (cheapBreak && stream.gen7()) {
+        event(stream, PC_CCU_FLUSH_COLOR_TS);
+        event(stream, PC_CCU_INVALIDATE_COLOR);
+        stream.waitForIdle();
+    } else {
+        eventTimestamp(stream, PC_CCU_FLUSH_COLOR_TS, table + kTableClearFlushAt, kClearFlushValue, false);
+        waitForWord(stream, table + kTableClearFlushAt, kClearFlushValue);
+        event(stream, PC_CCU_INVALIDATE_COLOR);
+        stream.waitForIdle();
+        if (!cheapBreak) passTail(stream, table, o, false);
+    }
     return true;
 }
 
-void encodeBytes(pm4::Stream& stream, uint64_t from, uint64_t to, uint64_t length, uint64_t table, uint8_t* tableCpu, const Options& o) {
+void encodeBytes(pm4::Stream& stream, uint64_t from, uint64_t to, uint64_t length, uint64_t table, uint8_t* tableCpu, const Options& o, bool cheapBreak) {
     constexpr uint32_t kRow = 0x4000;   // the widest row: GRAS_2D_*'s 14-bit x, and the size turnip keeps x + width under
     tableStart(tableCpu);
     passStart(stream, kRow, 1, table, o);
@@ -3355,11 +3405,17 @@ void encodeBytes(pm4::Stream& stream, uint64_t from, uint64_t to, uint64_t lengt
         to += w;
         length -= w;
     }
-    eventTimestamp(stream, PC_CCU_FLUSH_COLOR_TS, table + kTableClearFlushAt, kClearFlushValue, false);
-    waitForWord(stream, table + kTableClearFlushAt, kClearFlushValue);
-    event(stream, PC_CCU_INVALIDATE_COLOR);
-    stream.waitForIdle();
-    passTail(stream, table, o, false);
+    if (cheapBreak && stream.gen7()) {
+        event(stream, PC_CCU_FLUSH_COLOR_TS);
+        event(stream, PC_CCU_INVALIDATE_COLOR);
+        stream.waitForIdle();
+    } else {
+        eventTimestamp(stream, PC_CCU_FLUSH_COLOR_TS, table + kTableClearFlushAt, kClearFlushValue, false);
+        waitForWord(stream, table + kTableClearFlushAt, kClearFlushValue);
+        event(stream, PC_CCU_INVALIDATE_COLOR);
+        stream.waitForIdle();
+        if (!cheapBreak) passTail(stream, table, o, false);
+    }
 }
 
 }  // namespace render
@@ -3429,6 +3485,10 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
     // those side effects: A730 probe 9r corrupts its joined draws with deduplication, and is exact without it.
     // Keep every draw's state until the gen7 shadow has its own hardware validation.
     if (a730) options.dedupRegs = false;
+    const bool cheap = cheapBreaks() && options.batchStart && options.ccuCntl && !options.ccuConcurrentResolve &&
+                       !options.tailTimestampBit && options.tailCcuFlush && options.tailDepthFlush &&
+                       options.tailCacheFlush && !options.tailRbDone;
+    if (cheap) options.fbReadSysmemLight = true;
     if (status_ > kEnqueued) {
         return fail("draw after commit");
     }
@@ -3537,6 +3597,22 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
         open_->sysStream.clear();
         open_->bodies.clear();
         open_->dual = open_->gmem = false;
+        if (open_->cheap) {
+            if (open_->pass.color0 != nullptr) markCcuColorWrite(*open_->pass.color0, open_->pass.level, open_->pass.slice);
+            for (const ColorAttachment& a : open_->pass.more) {
+                if (a.texture != nullptr) markCcuColorWrite(*a.texture, a.level, a.slice);
+            }
+            if (open_->pass.depth != nullptr) {
+                markCcuDepthWrite(&open_->pass.depth->buffer()->bo());
+                drawsNeedEndDepth_ = true;
+            }
+            if (open_->pass.stencil != nullptr && open_->pass.stencil != open_->pass.depth) {
+                markCcuDepthWrite(&open_->pass.stencil->buffer()->bo());
+                drawsNeedEndDepth_ = true;
+            }
+            drawsNeedEndCcu_ = true;
+            workNeedsEndCache_ = true;
+        }
     }
     if (joins && open_->gmem && (!tileable || missed)) {
         gmemWhy_ = gmemWhy;
@@ -3545,6 +3621,11 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
     }
     if (!joins) {
         closePass();
+    }
+    const bool reopened = !joins && pass.color0 != nullptr && pass.load == LoadAction::kLoad &&
+                          drawnTargets_.count(&pass.color0->buffer()->bo()) != 0;
+    if (!joins && cheap && !ensureHwInit(&why)) {
+        return fail(why);
     }
     render::GmemPlan plan;
     bool gmem = false, dual = false;
@@ -3628,8 +3709,13 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
                 if (t != nullptr && la == LoadAction::kClear && render::gmemClearWords(t->info(), cc, gmemClearWords_[i])) gmemClears_ |= 1u << i;
             }
         }
-        if (!render::encodeBegin(head, pass, passTable.gpuAddress(), passTable.contents(), &why, options, gmemClears_) ||
-            (dual && !render::encodeBegin(headSys, pass, passTable.gpuAddress(), passTable.contents(), &why, options))) {
+        render::Options beginOpts = options;
+        if (cheap) {
+            beginOpts.batchStart = false;
+            beginOpts.ccuCntl = false;
+        }
+        if (!render::encodeBegin(head, pass, passTable.gpuAddress(), passTable.contents(), &why, beginOpts, gmemClears_, cheap && gmem && !dual) ||
+            (dual && !render::encodeBegin(headSys, pass, passTable.gpuAddress(), passTable.contents(), &why, beginOpts))) {
             gmemClears_ = 0;
             return refuseWork(why);
         }
@@ -3732,6 +3818,43 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
         }
     }
     clock.mark(drawprof::kDual);
+    auto stageBufWrites = [&](const Kernel& k, uint8_t stageBit, size_t slot) -> bool {
+        return (program.ssboWrites & stageBit) != 0 && slot < k.numSsbos && !(slot < 32 && ((k.ssboUndeclared >> slot) & 1));
+    };
+    const bool useCheap = joins ? open_->cheap : cheap;
+    if (useCheap) {
+        uint32_t preFlush = 0;
+        if (!joins) {
+            if (pass.color0 != nullptr) preFlush |= hazardColorAttachment(*pass.color0, pass.level, pass.slice, gmem && !dual);
+            for (const ColorAttachment& a : pass.more) {
+                if (a.texture != nullptr) preFlush |= hazardColorAttachment(*a.texture, a.level, a.slice, gmem && !dual);
+            }
+            if (pass.depth != nullptr) preFlush |= hazardDepthAttachment(*pass.depth);
+            if (pass.stencil != nullptr && pass.stencil != pass.depth) preFlush |= hazardDepthAttachment(*pass.stencil);
+        }
+        for (const auto& [b, k, bit] : {std::tuple<const Bindings*, const Kernel*, uint8_t>{vsb, &program.vs.k, 1},
+                                        {fsb, &program.fs.k, 2}}) {
+            for (size_t i = 0; i < b->buffers.size(); i++) {
+                const Binding& x = b->buffers[i];
+                if (x.buffer == nullptr) continue;
+                preFlush |= stageBufWrites(*k, bit, i) ? hazardWriteUche(&x.buffer->bo()) : hazardReadUche(&x.buffer->bo());
+            }
+            for (size_t i = 0; i < b->textures.size(); i++) {
+                const Texture* t = b->textures[i];
+                if (t == nullptr) continue;
+                if (i < kMaxTextureSlots && k->textures[i].fbTarget != 0) continue;
+                const bool writes = i < kMaxTextureSlots && k->textures[i].kind == kTexImage && k->textures[i].write;
+                preFlush |= writes ? hazardWriteUche(&t->buffer()->bo()) : hazardReadUche(&t->buffer()->bo());
+            }
+        }
+        if (d.indexBuffer != nullptr) preFlush |= hazardReadUche(&d.indexBuffer->bo());
+        if (d.indirect != nullptr) preFlush |= hazardReadCp(&d.indirect->bo());
+        if (d.visibilityMode != 0 && d.visibility != nullptr) preFlush |= hazardWriteUche(&d.visibility->bo());
+        if (!emitFlush(preFlush, &why)) {
+            gmemClears_ = 0;
+            return fail(why);
+        }
+    }
     if (!joins) {
         {
             const Texture* first = pass.color0 != nullptr ? pass.color0 : pass.depth;
@@ -3767,6 +3890,8 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
         }
         open_->dual = dual;
         open_->gmem = gmem;
+        open_->reopened = reopened;
+        open_->cheap = cheap;
         open_->plan = plan;
         open_->clears = gmemClears_;
         memcpy(open_->clearWords, gmemClearWords_, sizeof open_->clearWords);
@@ -3834,7 +3959,7 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
     if (timed) drawStamp(uint32_t(2 * (timedDraws_ - 1) + 1));
     clock.mark(drawprof::kAppend);
     counts_.draws++;
-    if ((profile_ || tuning_) && !profiled_.empty()) profiled_.back().draws++;
+    if (needStamps() && !profiled_.empty()) profiled_.back().draws++;
     // a stage with device buffers may write them (ldib's table is stib's): its whole table is used for writing
     for (const auto& [b, writes] : {std::pair<const Bindings*, bool>{vsb, program.vs.k.numSsbos != 0}, {fsb, program.fs.k.numSsbos != 0}}) {
         for (const Binding& x : b->buffers) {
@@ -3862,6 +3987,50 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
             useOnce(*t->buffer(), writes);
             keepOnce(t->buffer());
         }
+    }
+    if (open_->cheap) {
+        const bool deferReads = open_->gmem || open_->dual;
+        auto pushRead = [&](const Bo* bo) {
+            if (bo == nullptr) return;
+            if (deferReads) open_->readBos.push_back(bo);
+            else noteRead(bo);
+        };
+        if (!deferReads) {
+            if (pass.color0 != nullptr) markCcuColorWrite(*pass.color0, pass.level, pass.slice);
+            for (const ColorAttachment& a : pass.more) {
+                if (a.texture != nullptr) markCcuColorWrite(*a.texture, a.level, a.slice);
+            }
+            if (pass.depth != nullptr) {
+                markCcuDepthWrite(&pass.depth->buffer()->bo());
+                drawsNeedEndDepth_ = true;
+            }
+            if (pass.stencil != nullptr && pass.stencil != pass.depth) {
+                markCcuDepthWrite(&pass.stencil->buffer()->bo());
+                drawsNeedEndDepth_ = true;
+            }
+            drawsNeedEndCcu_ = true;
+            workNeedsEndCache_ = true;
+        }
+        for (const auto& [b, k, bit] : {std::tuple<const Bindings*, const Kernel*, uint8_t>{vsb, &program.vs.k, 1},
+                                        {fsb, &program.fs.k, 2}}) {
+            for (size_t i = 0; i < b->buffers.size(); i++) {
+                const Binding& x = b->buffers[i];
+                if (x.buffer == nullptr) continue;
+                if (stageBufWrites(*k, bit, i)) markUcheWrite(&x.buffer->bo());
+                else pushRead(&x.buffer->bo());
+            }
+            for (size_t i = 0; i < b->textures.size(); i++) {
+                const Texture* t = b->textures[i];
+                if (t == nullptr) continue;
+                if (i < kMaxTextureSlots && k->textures[i].fbTarget != 0) continue;
+                const bool writes = i < kMaxTextureSlots && k->textures[i].kind == kTexImage && k->textures[i].write;
+                if (writes) markUcheWrite(&t->buffer()->bo());
+                else pushRead(&t->buffer()->bo());
+            }
+        }
+        if (d.indexBuffer != nullptr) pushRead(&d.indexBuffer->bo());
+        if (d.indirect != nullptr) pushRead(&d.indirect->bo());
+        if (d.visibilityMode != 0 && d.visibility != nullptr) markSysmemWrite(&d.visibility->bo(), true);
     }
     clock.mark(drawprof::kUses);
     if (clock.last != 0) drawprof::draws++;
@@ -3929,9 +4098,28 @@ bool CommandBuffer::blitInto(const Texture& src, uint32_t srcLevel, render::Blit
     if (!piece(render::kTableBytes, &table, &why)) {
         return fail(std::string("no memory for the copy's table: ") + why);
     }
+    const bool cheap = cheapBreaks() && options.batchStart && options.ccuCntl && !options.tailTimestampBit &&
+                       options.tailCcuFlush && options.tailDepthFlush && options.tailCacheFlush && !options.tailRbDone;
+    if (cheap && !ensureHwInit(&why)) {
+        return fail(why);
+    }
+    render::Options eff = options;
+    if (cheap) {
+        eff.batchStart = false;
+        eff.ccuCntl = false;
+    }
     pm4::Stream added(stream_.chipId());   // (the chip this buffer was made for: asked again, a stopped GPU answers 0)
-    if (!render::encodeBlit(added, src, srcLevel, s, dst, dstLevel, d, linear, table.gpuAddress(), table.contents(), &why, options)) {
+    if (!render::encodeBlit(added, src, srcLevel, s, dst, dstLevel, d, linear, table.gpuAddress(), table.contents(), &why, eff, cheap)) {
         return refuseWork(why);
+    }
+    if (cheap) {
+        uint32_t flags = hazardReadUche(&src.buffer()->bo()) | hazardWriteUche(&dst.buffer()->bo());
+        const auto it = hazards_.find(&dst.buffer()->bo());
+        if (it != hazards_.end()) {
+            if (it->second.dirty & kDirtyCcuColor) flags |= kFlushCcuColor | kFlushWfi;
+            if (it->second.dirty & kDirtyCcuDepth) flags |= kFlushCcuDepth | kFlushWfi;
+        }
+        if (!emitFlush(flags, &why)) return fail(why);
     }
     counts_.copies++;
     stampStart(kPassCopy, d.w, d.h);
@@ -3941,6 +4129,13 @@ bool CommandBuffer::blitInto(const Texture& src, uint32_t srcLevel, render::Blit
     use(*dst.buffer(), true);
     keep(src.buffer());
     keep(dst.buffer());
+    if (cheap) {
+        noteRead(&src.buffer()->bo());
+        markSysmemWrite(&dst.buffer()->bo(), false);
+        drawnTargets_.insert(&dst.buffer()->bo());
+        drawsNeedEndCcu_ = true;
+        workNeedsEndCache_ = true;
+    }
     return true;
 }
 
@@ -3999,8 +4194,38 @@ bool CommandBuffer::append(CommandBuffer& other) {
     }
     closePass();         // each pass ends in its own stream: nothing of this one's continues into the other's
     other.closePass();
+    if (cheapBreaks() && other.hwInited_) {
+        std::string why;
+        if (!flushAllDirty(&why)) return fail(why);
+    }
     appendStream(stream_, other.stream_);
     other.stream_ = pm4::Stream{};
+    if (cheapBreaks()) {
+        for (const auto& kv : other.hazards_) {
+            BoHazard& dst = hazards_[kv.first];
+            dst.dirty |= kv.second.dirty;
+            if (kv.second.dirty & kDirtyCcuColor) {
+                dst.ccuBase = kv.second.ccuBase;
+                dst.ccuPitch = kv.second.ccuPitch;
+                dst.ccuFormat = kv.second.ccuFormat;
+            }
+        }
+        for (const Bo* bo : other.readSinceWfi_) readSinceWfi_.insert(bo);
+        for (const Bo* bo : other.drawnTargets_) drawnTargets_.insert(bo);
+        ccuColorDirty_ |= other.ccuColorDirty_;
+        ccuDepthDirty_ |= other.ccuDepthDirty_;
+        ucheDirty_ |= other.ucheDirty_;
+        drawsNeedEndCcu_ |= other.drawsNeedEndCcu_;
+        drawsNeedEndDepth_ |= other.drawsNeedEndDepth_;
+        workNeedsEndCache_ |= other.workNeedsEndCache_;
+        hwInited_ |= other.hwInited_;
+        other.hazards_.clear();
+        other.readSinceWfi_.clear();
+        other.drawnTargets_.clear();
+        other.ccuColorDirty_ = other.ccuDepthDirty_ = other.ucheDirty_ = false;
+        other.drawsNeedEndCcu_ = other.drawsNeedEndDepth_ = other.workNeedsEndCache_ = false;
+        other.hwInited_ = false;
+    }
     uses_.insert(uses_.end(), other.uses_.begin(), other.uses_.end());
     kept_.insert(kept_.end(), other.kept_.begin(), other.kept_.end());
     keptAny_.insert(keptAny_.end(), other.keptAny_.begin(), other.keptAny_.end());
@@ -4026,7 +4251,7 @@ void CommandBuffer::closePass() {
     if (open_ == nullptr) {
         return;
     }
-    const uint32_t weight = gmemWeight(open_->draws, open_->fetches);
+    const uint32_t weight = gmemWeight(open_->draws, open_->fetches, open_->reopened);
     if (open_->kind != 0) queue_.noteDraws(open_->kind, open_->ordinal, weight);
     // what it touched, for its like's GMEM next time (gmemPlan's LIKELY): known of a pass drawn for tiles, either way
     if (open_->kind != 0 && open_->gmem) queue_.noteTouched(open_->kind, open_->ordinal, open_->written | open_->read | open_->clears | open_->missed);
@@ -4037,7 +4262,7 @@ void CommandBuffer::closePass() {
         } else {
             appendStream(stream_, open_->sysStream);
             open_->gmem = false;
-            if ((profile_ || tuning_) && !profiled_.empty()) {
+            if (needStamps() && !profiled_.empty()) {
                 profiled_.back().sysmemWhy = std::to_string(open_->draws) + " draws" +
                                              (open_->fetches ? " (" + std::to_string(open_->fetches) + " fetching, weighing " + std::to_string(weight) + ")" : "") +
                                              ", fewer than metal_gmem_draws=" + std::to_string(gmemMinDraws_);
@@ -4111,23 +4336,65 @@ void CommandBuffer::closePass() {
         // than 2^20 words, which one IB2 ran modulo 2^20)
         std::vector<std::pair<uint64_t, uint32_t>> bodies;
         for (const auto& [first, words] : pm4::ibRuns(w)) bodies.emplace_back(ib.gpuAddress() + 4ull * first, words);
+        const bool cleanColor = open_->cheap ? ccuColorDirty_ : true;
+        const bool cleanDepth = open_->cheap ? ccuDepthDirty_ : true;
         render::encodeGmem(tiles, open_->pass, plan, bodies, open_->table, open_->options, load, store, open_->read != 0,
-                           open_->clears, open_->clearWords, vsc);
+                           open_->clears, open_->clearWords, vsc, cleanColor, cleanDepth, open_->cheap);
         appendStream(stream_, tiles);
         counts_.gmemPasses++;
         if (vsc != 0) counts_.binnedPasses++;
         counts_.tiles += plan.tiles();
-        if ((profile_ || tuning_) && !profiled_.empty()) {
+        if (needStamps() && !profiled_.empty()) {
             profiled_.back().tiles = plan.tiles();
             uint8_t attached = 0;
             for (uint32_t i = 0; i < kMaxColorOutputs; i++) attached |= (i == 0 ? open_->pass.color0 : open_->pass.more[i - 1].texture) != nullptr ? 1u << i : 0u;
             profiled_.back().attached = attached;
             profiled_.back().touched = uint8_t(open_->written | open_->read);
         }
+        if (open_->cheap) {
+            if (cleanColor) {
+                for (auto& kv : hazards_) kv.second.dirty &= uint8_t(~kDirtyCcuColor);
+                ccuColorDirty_ = false;
+                drawsNeedEndCcu_ = false;
+            }
+            if (cleanDepth) {
+                for (auto& kv : hazards_) kv.second.dirty &= uint8_t(~kDirtyCcuDepth);
+                ccuDepthDirty_ = false;
+                drawsNeedEndDepth_ = false;
+            }
+            for (uint32_t i = 0; i < kMaxColorOutputs; i++) {
+                if (!((store >> i) & 1)) continue;
+                const Texture* t = i == 0 ? open_->pass.color0 : open_->pass.more[i - 1].texture;
+                if (t == nullptr) continue;
+                markSysmemWrite(&t->buffer()->bo(), !stream_.gen7());
+                drawnTargets_.insert(&t->buffer()->bo());
+            }
+            for (const Bo* bo : open_->readBos) noteRead(bo);
+            drawsNeedEndCcu_ = true;
+            workNeedsEndCache_ = true;
+        }
+    } else if (open_->cheap) {
+        if (open_->pass.color0 != nullptr) markCcuColorWrite(*open_->pass.color0, open_->pass.level, open_->pass.slice);
+        for (const ColorAttachment& a : open_->pass.more) {
+            if (a.texture != nullptr) markCcuColorWrite(*a.texture, a.level, a.slice);
+        }
+        if (open_->pass.depth != nullptr) {
+            markCcuDepthWrite(&open_->pass.depth->buffer()->bo());
+            drawsNeedEndDepth_ = true;
+        }
+        if (open_->pass.stencil != nullptr && open_->pass.stencil != open_->pass.depth) {
+            markCcuDepthWrite(&open_->pass.stencil->buffer()->bo());
+            drawsNeedEndDepth_ = true;
+        }
+        for (const Bo* bo : open_->readBos) noteRead(bo);
+        drawsNeedEndCcu_ = true;
+        workNeedsEndCache_ = true;
     }
-    pm4::Stream tail(stream_.chipId());
-    render::encodeEnd(tail, open_->pass, open_->table, open_->options);
-    appendStream(stream_, tail);
+    if (!open_->cheap) {
+        pm4::Stream tail(stream_.chipId());
+        render::encodeEnd(tail, open_->pass, open_->table, open_->options);
+        appendStream(stream_, tail);
+    }
     stampEnd();
     retirePass();
 }
@@ -4144,6 +4411,7 @@ void CommandBuffer::retirePass() {
     pm4::Stream bodies = std::move(p.bodies), sys = std::move(p.sysStream), head = std::move(p.headGmem);
     RegShadow regs = std::move(p.regs), bodyRegs = std::move(p.bodyRegs);
     std::vector<uint8_t> key = std::move(p.staticKey);
+    std::vector<const Bo*> readBos = std::move(p.readBos);
     p = OpenPass{};
     bodies.clear();
     sys.clear();
@@ -4151,12 +4419,14 @@ void CommandBuffer::retirePass() {
     regs.clear();
     bodyRegs.clear();
     key.clear();
+    readBos.clear();
     p.bodies = std::move(bodies);
     p.sysStream = std::move(sys);
     p.headGmem = std::move(head);
     p.regs = std::move(regs);
     p.bodyRegs = std::move(bodyRegs);
     p.staticKey = std::move(key);
+    p.readBos = std::move(readBos);
     sparePass_ = std::move(open_);
 }
 
@@ -4166,13 +4436,33 @@ bool CommandBuffer::clear(const RenderPass& pass, const render::Options& options
     }
     closePass();
     std::string why;
+    const bool cheap = cheapBreaks() && options.batchStart && options.ccuCntl && !options.tailTimestampBit &&
+                       options.tailCcuFlush && options.tailDepthFlush && options.tailCacheFlush && !options.tailRbDone;
+    if (cheap && !ensureHwInit(&why)) {
+        return fail(why);
+    }
     Piece table;
     if (!piece(render::kTableBytes, &table, &why)) {
         return fail(std::string("no memory for the pass's table: ") + why);
     }
+    render::Options eff = options;
+    if (cheap) {
+        eff.batchStart = false;
+        eff.ccuCntl = false;
+    }
     pm4::Stream added(stream_.chipId());   // (the chip this buffer was made for: asked again, a stopped GPU answers 0)
-    if (!render::encodeClear(added, pass, table.gpuAddress(), table.contents(), &why, options)) {
+    if (!render::encodeClear(added, pass, table.gpuAddress(), table.contents(), &why, eff, cheap)) {
         return refuseWork(why);
+    }
+    if (cheap) {
+        uint32_t flags = 0;
+        if (pass.color0 != nullptr) flags |= hazardColorAttachment(*pass.color0, pass.level, pass.slice, false);
+        for (const ColorAttachment& a : pass.more) {
+            if (a.texture != nullptr) flags |= hazardColorAttachment(*a.texture, a.level, a.slice, false);
+        }
+        if (pass.depth != nullptr) flags |= hazardDepthAttachment(*pass.depth);
+        if (pass.stencil != nullptr && pass.stencil != pass.depth) flags |= hazardDepthAttachment(*pass.stencil);
+        if (!emitFlush(flags, &why)) return fail(why);
     }
     counts_.clears++;
     {
@@ -4182,6 +4472,25 @@ bool CommandBuffer::clear(const RenderPass& pass, const render::Options& options
     appendStream(stream_, added);
     stampEnd();
     useAttachments(pass);
+    if (cheap) {
+        auto markCleared = [&](const Texture* t, LoadAction la) {
+            if (t == nullptr || la != LoadAction::kClear) return;
+            markSysmemWrite(&t->buffer()->bo(), false);
+            drawnTargets_.insert(&t->buffer()->bo());
+        };
+        markCleared(pass.color0, pass.load);
+        for (const ColorAttachment& a : pass.more) markCleared(a.texture, a.load);
+        if (pass.depth != nullptr && pass.depthLoad == LoadAction::kClear) {
+            markSysmemWrite(&pass.depth->buffer()->bo(), false);
+            drawsNeedEndDepth_ = true;
+        }
+        if (pass.stencil != nullptr && pass.stencilLoad == LoadAction::kClear) {
+            markSysmemWrite(&pass.stencil->buffer()->bo(), false);
+            drawsNeedEndDepth_ = true;
+        }
+        drawsNeedEndCcu_ = true;
+        workNeedsEndCache_ = true;
+    }
     return true;
 }
 

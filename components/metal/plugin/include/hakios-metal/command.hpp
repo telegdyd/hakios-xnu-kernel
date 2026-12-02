@@ -23,6 +23,7 @@
 #include <thread>
 #include <algorithm>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "hakios-metal/compute.hpp"
@@ -39,6 +40,16 @@ class Texture;
 // tables made without allocating (DRAW-STATE-PLAN.md A2); metal_bindings=0 turns it off (hakios_metal_set_bindings_once)
 inline std::atomic<bool> gBindingsOnce{true};
 inline bool bindingsOnce() { return gBindingsOnce.load(std::memory_order_relaxed); }
+
+// Cheap pass breaks & cheaper dispatches (ui-perf-plan.md Task 24 step 16): once-per-command-buffer hardware init,
+// hazard-tracked cache flushes/invalidates instead of per-pass/dispatch full drains, and dropping the gmemMinDraws
+// floor on reopened render passes; metal_cheap_breaks=0 turns it off.
+inline std::atomic<bool> gCheapBreaks{true};
+inline bool cheapBreaks() { return gCheapBreaks.load(std::memory_order_relaxed); }
+inline std::atomic<uint32_t> gReopenFetchWeight{2};
+inline uint32_t reopenFetchWeight() { return gReopenFetchWeight.load(std::memory_order_relaxed); }
+inline std::atomic<bool> gReopenGmemFloor{false};
+inline bool reopenGmemFloor() { return gReopenGmemFloor.load(std::memory_order_relaxed); }
 
 // a buffer a program sees: a GEM object with its length (MTLBuffer's -length may be less than the object's size)
 class Buffer {
@@ -211,8 +222,11 @@ public:
     // app opened, its stripes by the path renderer -- 9 draws, 2 of them fetches, weighing 25 -- took 293 ms in sysmem,
     // a frame of a third of a second (logs/113822-run.log).
     static constexpr uint32_t kFetchWeight = 8;
-    uint32_t gmemWeight(uint32_t draws, uint32_t fetches) const {
+    uint32_t gmemWeight(uint32_t draws, uint32_t fetches, bool reopened = false) const {
         if ((gmemOff_ & kGmemFetchWeight) || fetches == 0) return draws;
+        if (cheapBreaks() && reopened && !reopenGmemFloor()) {
+            return draws + reopenFetchWeight() * fetches;
+        }
         return std::max(draws + kFetchWeight * fetches, gmemMinDraws_);
     }
     // render::Options::gmemBinning for this buffer's draws besides each draw's own (either asks for it)
@@ -253,6 +267,7 @@ private:
     bool profile_ = false;
     bool namePasses_ = false;   // setNamePasses's
     bool tuning_ = false;     // setGmemTuned's (cleared by a failed stamp buffer too)
+    bool needStamps() const { return profile_ || (tuning_ && gmemMinDraws_ == 0); }
     bool profileDraws_ = false;
     std::vector<DrawTime> drawsProfiled_;
     uint32_t timedDraws_ = 0;   // (drawsProfiled_ with stamps: the next one's slot)
@@ -417,7 +432,51 @@ private:
         bool lastFetched = false;   // the last draw read its attachments (render::encodeInPass's AFTER_FETCH for the next)
         bool grouped = false;       // the last draw's state went in draw-state groups (render::StateGroups): one that did not
                                     // wrote the groups' registers behind them, and the next grouped draw marks them DIRTY
+        bool reopened = false;      // color0 already written earlier in this command buffer and loaded (kLoad)
+        bool cheap = false;         // opened under cheapBreaks(): tail deferred / GMEM cleanup pipelined
+        std::vector<const Bo*> readBos;   // deferred noteRead() for GMEM/dual passes until closePass()
     };
+    enum DirtyDomain : uint8_t {
+        kDirtyCcuColor      = 1u << 0,
+        kDirtyCcuDepth      = 1u << 1,
+        kDirtyUche          = 1u << 2,
+        kDirtySysmemForUche = 1u << 3,
+        kDirtySysmemForCcu  = 1u << 4,
+        kDirtySysmemForDepth = 1u << 5,
+    };
+    enum FlushFlag : uint32_t {
+        kFlushCcuColor = 1u << 0,
+        kFlushCcuDepth = 1u << 1,
+        kInvalCcuColor = 1u << 2,
+        kInvalCcuDepth = 1u << 3,
+        kFlushUche     = 1u << 4,
+        kInvalUche     = 1u << 5,
+        kInvalCche     = 1u << 6,
+        kWaitMemWrites = 1u << 7,
+        kFlushWfi      = 1u << 8,
+        kFlushWaitMe   = 1u << 9,
+    };
+    struct BoHazard {
+        uint8_t dirty = 0;
+        uint64_t ccuBase = 0;
+        uint32_t ccuPitch = 0;
+        uint32_t ccuFormat = 0;
+    };
+    bool ensureHwInit(std::string* why);
+    uint64_t flushScratchAddress(std::string* why);
+    bool emitFlush(uint32_t flags, std::string* why);
+    bool flushAllDirty(std::string* why);
+    uint32_t hazardReadUche(const Bo* bo) const;
+    uint32_t hazardWriteUche(const Bo* bo) const;
+    uint32_t hazardReadCp(const Bo* bo) const;
+    uint32_t hazardColorAttachment(const Texture& t, uint32_t level, uint32_t slice, bool gmem) const;
+    uint32_t hazardDepthAttachment(const Texture& t) const;
+    void markUcheWrite(const Bo* bo);
+    void markCcuColorWrite(const Texture& t, uint32_t level, uint32_t slice);
+    void markCcuDepthWrite(const Bo* bo);
+    void markSysmemWrite(const Bo* bo, bool staleCcu);
+    void noteRead(const Bo* bo);
+
     void closePass();
     // A pass's record, the one closed last kept with its streams' and shadows' memory for the next pass of this buffer:
     // made anew for every pass, its streams grew from nothing to a pass's size each time, and the frees of the large ones
@@ -481,6 +540,17 @@ private:
     uint64_t faultsAtCommit_ = 0;                       // the GPU's reset count then: one more by completion = given up, not run
     std::unique_ptr<Bo> commands_;
     int64_t committedAt_ = 0, completedAt_ = 0;
+    bool hwInited_ = false;
+    bool ccuColorDirty_ = false;
+    bool ccuDepthDirty_ = false;
+    bool ucheDirty_ = false;
+    bool drawsNeedEndCcu_ = false;
+    bool drawsNeedEndDepth_ = false;
+    bool workNeedsEndCache_ = false;
+    uint64_t flushScratch_ = 0;
+    std::unordered_map<const Bo*, BoHazard> hazards_;
+    std::unordered_set<const Bo*> readSinceWfi_;
+    std::unordered_set<const Bo*> drawnTargets_;
 };
 
 class CommandQueue : public std::enable_shared_from_this<CommandQueue> {
@@ -502,6 +572,9 @@ public:
     // assumption, not a reading -- nothing reachable says what Apple's null texture samples as (nir_air.h) -- and this
     // is the one place it lives; a probe may write the texel to see which instructions read it. nullptr with *why.
     std::shared_ptr<Texture> nullTexture(std::string* why);
+    // Persistent border-color table for the queue (3 * 128 bytes at page offset 0) so CommandBuffer::ensureHwInit can
+    // set SP_TP_BORDER_COLOR_BASE_ADDR once per command buffer instead of once per pass.
+    std::shared_ptr<Buffer> borderColorBuffer(std::string* why);
     // Private memory for a stage that wants BYTES a fiber in the PERWAVE layout: one buffer for every program of the
     // queue, as turnip keeps one a device (tu_setup_pvtmem, tu_shader.cc:2132-2190) -- a buffer a pipeline is 4 MiB for
     // 512 bytes a fiber on this GPU -- grown to the next power of two when a program wants more. A grown-out buffer is
@@ -574,6 +647,7 @@ private:
     Gpu::QueueHold hold_;   // first: let go after every other member, the last of them to touch the Gpu
     Gpu& gpu_;
     std::shared_ptr<Texture> null_;   // (under lock_) nullTexture's
+    std::shared_ptr<Buffer> borderColors_;   // (under lock_) borderColorBuffer's
     std::shared_ptr<Buffer> vsc_;     // (under lock_) vscBuffer's
     // (under poolLock_, a lock of its own: a command buffer gives its stamps back as it is destroyed, which can be under
     // lock_ -- the queue letting go of the last one in flight -- and lock_ there was the window server hung at boot)

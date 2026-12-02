@@ -1679,6 +1679,11 @@ int drawCommon(hakios_metal_cb* cb, hakios_metal_program* p, const struct hakios
 void hakios_metal_set_state_memo(int on) { render::setStateMemo(on != 0); }
 void hakios_metal_set_draw_state(int mode) { render::setDrawState(mode < 0 ? 0u : uint32_t(mode)); }
 void hakios_metal_set_bindings_once(int on) { gBindingsOnce.store(on != 0, std::memory_order_relaxed); }
+void hakios_metal_set_cheap_breaks(int on) { gCheapBreaks.store(on != 0, std::memory_order_relaxed); }
+void hakios_metal_set_reopen_fetch_weight(unsigned weight, int floorOn) {
+    gReopenFetchWeight.store(weight, std::memory_order_relaxed);
+    gReopenGmemFloor.store(floorOn != 0, std::memory_order_relaxed);
+}
 void hakios_metal_draw_ways(unsigned long long out[9]) {
     for (uint32_t i = 0; i < drawprof::kWays; i++) {
         out[i] = drawprof::ways[i];

@@ -2927,6 +2927,12 @@ bool FakeGpu::executeWords(const uint32_t* w, uint32_t words, int depth) {
                 }
                 break;
             }
+            case gen7::CP_CCHE_INVALIDATE:
+                if (chipId_ != kChipA730.id || h.count != 0) {
+                    fault("CP_CCHE_INVALIDATE on the wrong chip or with payload words");
+                    return false;
+                }
+                break;
             default: {
                 fault(text("opcode 0x%02llx is not one this GPU model runs", h.opcode));
                 return false;

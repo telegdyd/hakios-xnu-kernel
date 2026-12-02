@@ -133,6 +133,11 @@ struct Options {
     // A cap below a6xx::kInstrCacheSize (Mesa's instr_cache_size for this chip) on the program units CP_LOAD_STATE6
     // preloads; 0 is none. For a probe that has the GPU fetch the rest past the preload of a program that would fit.
     uint32_t preloadCap = 0;
+    // Cheap dispatch controls (Task 24 step 16): CommandBuffer::dispatchAny turns postWfi off and sets invalidateCsOnly
+    // and clearFsCtrl when cheapBreaks() is on, leaving defaults true for standalone compute::encode tests.
+    bool postWfi = true;
+    bool invalidateCsOnly = false;
+    bool clearFsCtrl = false;
 };
 
 // The whole dispatch into STREAM: KERNEL over GROUPS work groups of LOCAL threads each, BUFFERS bound by index,

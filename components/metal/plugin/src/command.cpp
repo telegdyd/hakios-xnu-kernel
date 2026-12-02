@@ -2,6 +2,7 @@
 #include "hakios-metal/texture.hpp"
 #include "hakios-metal/chip.hpp"
 #include "hakios-metal/drawprof.hpp"
+#include "hakios-metal/gen7.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -518,13 +519,13 @@ void CommandQueue::tuned(uint64_t key, bool gmem, double us) {
 }
 
 void CommandBuffer::stampStart(PassKind kind, uint32_t width, uint32_t height) {
-    if (!(profile_ || tuning_) || profiled_.size() >= kMaxProfiled) return;
+    if (!needStamps() || profiled_.size() >= kMaxProfiled) return;
     { PassTime t{}; t.kind = kind, t.width = width, t.height = height; profiled_.push_back(std::move(t)); }
     stamp(uint32_t(2 * (profiled_.size() - 1)));
 }
 
 void CommandBuffer::stampEnd() {
-    if (!(profile_ || tuning_) || profiled_.empty()) return;
+    if (!needStamps() || profiled_.empty()) return;
     stamp(uint32_t(2 * (profiled_.size() - 1) + 1));
 }
 
@@ -656,6 +657,227 @@ void CommandBuffer::finish(Status s, bool recycle) {
     done_.notify_all();
 }
 
+bool CommandBuffer::ensureHwInit(std::string* why) {
+    if (hwInited_) return true;
+    std::shared_ptr<Buffer> b = queue_.borderColorBuffer(why);
+    if (b == nullptr) return false;
+    useOnce(*b, false);
+    keepOnce(b);
+    render::encodeHwInit(stream_, b->gpuAddress());
+    hwInited_ = true;
+    return true;
+}
+
+uint64_t CommandBuffer::flushScratchAddress(std::string* why) {
+    if (flushScratch_ == 0) {
+        Piece p;
+        if (!piece(64, &p, why)) return 0;
+        memset(p.contents(), 0, 64);
+        flushScratch_ = p.gpuAddress();
+    }
+    return flushScratch_;
+}
+
+bool CommandBuffer::emitFlush(uint32_t flags, std::string* why) {
+    if (flags == 0) return true;
+    // Never invalidate a CCU that still holds dirty lines (tu6_emit_flushes).
+    if ((flags & kInvalCcuColor) && ccuColorDirty_) flags |= kFlushCcuColor;
+    if ((flags & kInvalCcuDepth) && ccuDepthDirty_) flags |= kFlushCcuDepth;
+    const bool g7 = stream_.gen7();
+    auto emitEv = [&](a6xx::vgt_event_type e) {
+        if (g7) {
+            gen7::event(stream_, e);
+        } else {
+            uint32_t w = a6xx::eventWrite0(e, false);
+            stream_.packet(a6xx::CP_EVENT_WRITE, &w, 1);
+        }
+    };
+    auto emitEvTs = [&](a6xx::vgt_event_type e, uint64_t slotOffset) -> bool {
+        if (g7) {
+            gen7::event(stream_, e);
+            return true;
+        }
+        const uint64_t base = flushScratchAddress(why);
+        if (base == 0) return false;
+        const uint64_t addr = base + slotOffset;
+        uint32_t w[4] = {a6xx::eventWrite0(e, false), uint32_t(addr), uint32_t(addr >> 32), 1};
+        stream_.packet(a6xx::CP_EVENT_WRITE, w, 4);
+        return true;
+    };
+    auto clearDomain = [&](uint8_t bit) {
+        for (auto& kv : hazards_) kv.second.dirty &= uint8_t(~bit);
+    };
+    if (flags & kFlushCcuColor) {
+        if (!emitEvTs(a6xx::PC_CCU_FLUSH_COLOR_TS, 0)) return false;
+        clearDomain(kDirtyCcuColor);
+        ccuColorDirty_ = false;
+        drawsNeedEndCcu_ = false;
+    }
+    if (flags & kFlushCcuDepth) {
+        if (!emitEvTs(a6xx::PC_CCU_FLUSH_DEPTH_TS, 4)) return false;
+        clearDomain(kDirtyCcuDepth);
+        ccuDepthDirty_ = false;
+        drawsNeedEndDepth_ = false;
+    }
+    if (flags & kInvalCcuColor) {
+        emitEv(a6xx::PC_CCU_INVALIDATE_COLOR);
+        clearDomain(kDirtySysmemForCcu);
+    }
+    if (flags & kInvalCcuDepth) {
+        emitEv(a6xx::PC_CCU_INVALIDATE_DEPTH);
+        clearDomain(kDirtySysmemForDepth);
+    }
+    if (flags & kFlushUche) {
+        if (!emitEvTs(a6xx::CACHE_FLUSH_TS, 8)) return false;
+        clearDomain(kDirtyUche);
+        ucheDirty_ = false;
+        workNeedsEndCache_ = false;
+    }
+    if (flags & kInvalUche) {
+        emitEv(a6xx::CACHE_INVALIDATE);
+        clearDomain(kDirtySysmemForUche);
+    }
+    if ((flags & kInvalCche) && g7 && !(flags & kInvalUche)) {
+        stream_.packet(gen7::CP_CCHE_INVALIDATE, nullptr, 0);
+    }
+    if (flags & kWaitMemWrites) {
+        stream_.waitMemWrites();
+    }
+    if (flags & kFlushWfi) {
+        stream_.waitForIdle();
+        readSinceWfi_.clear();
+    }
+    if (flags & kFlushWaitMe) {
+        stream_.waitForMe();
+    }
+    return true;
+}
+
+bool CommandBuffer::flushAllDirty(std::string* why) {
+    uint32_t flags = 0;
+    if (ccuColorDirty_ || drawsNeedEndCcu_) flags |= kFlushCcuColor;
+    if (ccuDepthDirty_ || drawsNeedEndDepth_) flags |= kFlushCcuDepth;
+    if (ucheDirty_ || workNeedsEndCache_) flags |= kFlushUche;
+    return emitFlush(flags, why);
+}
+
+uint32_t CommandBuffer::hazardReadUche(const Bo* bo) const {
+    if (bo == nullptr) return 0;
+    const auto it = hazards_.find(bo);
+    if (it == hazards_.end()) return 0;
+    const uint8_t d = it->second.dirty;
+    uint32_t flags = 0;
+    if (d & kDirtyCcuColor) flags |= kFlushCcuColor | kInvalUche | kFlushWfi;
+    if (d & kDirtyCcuDepth) flags |= kFlushCcuDepth | kInvalUche | kFlushWfi;
+    if (d & kDirtySysmemForUche) flags |= kInvalUche | kFlushWfi;
+    if (d & kDirtyUche) flags |= kInvalCche | kFlushWfi;
+    return flags;
+}
+
+uint32_t CommandBuffer::hazardWriteUche(const Bo* bo) const {
+    if (bo == nullptr) return 0;
+    uint32_t flags = 0;
+    const auto it = hazards_.find(bo);
+    if (it != hazards_.end()) {
+        const uint8_t d = it->second.dirty;
+        if (d & kDirtyCcuColor) flags |= kFlushCcuColor | kInvalUche | kFlushWfi;
+        if (d & kDirtyCcuDepth) flags |= kFlushCcuDepth | kInvalUche | kFlushWfi;
+        if (d & kDirtySysmemForUche) flags |= kInvalUche | kFlushWfi;
+        if (d & kDirtyUche) flags |= kFlushWfi;
+    }
+    if (readSinceWfi_.count(bo) != 0) flags |= kFlushWfi;
+    return flags;
+}
+
+uint32_t CommandBuffer::hazardReadCp(const Bo* bo) const {
+    if (bo == nullptr) return 0;
+    const auto it = hazards_.find(bo);
+    if (it == hazards_.end()) return 0;
+    const uint8_t d = it->second.dirty;
+    uint32_t flags = 0;
+    if (d & kDirtyUche) flags |= kFlushUche | kFlushWfi | kFlushWaitMe;
+    if (d & kDirtyCcuColor) flags |= kFlushCcuColor | kFlushWfi | kFlushWaitMe;
+    if (d & kDirtyCcuDepth) flags |= kFlushCcuDepth | kFlushWfi | kFlushWaitMe;
+    if (d & kDirtySysmemForUche) flags |= kFlushWfi | kFlushWaitMe;
+    return flags;
+}
+
+uint32_t CommandBuffer::hazardColorAttachment(const Texture& t, uint32_t level, uint32_t slice, bool gmem) const {
+    const Bo* bo = &t.buffer()->bo();
+    uint32_t flags = 0;
+    const auto it = hazards_.find(bo);
+    if (it != hazards_.end()) {
+        const uint8_t d = it->second.dirty;
+        if (gmem) {
+            if (d & kDirtyUche) flags |= kFlushUche | kFlushWfi;
+            if (d & kDirtyCcuColor) flags |= kFlushCcuColor | kFlushWfi;
+            if (d & kDirtyCcuDepth) flags |= kFlushCcuDepth | kFlushWfi;
+        } else {
+            if (d & kDirtyUche) flags |= kFlushUche | kInvalCcuColor | kFlushWfi;
+            if (d & kDirtySysmemForCcu) flags |= kInvalCcuColor | kFlushWfi;
+            if (d & kDirtyCcuDepth) flags |= kFlushCcuDepth | kInvalCcuColor | kFlushWfi;
+            if (d & kDirtyCcuColor) {
+                const uint64_t base = t.levelAddress(level) + (slice != 0 ? uint64_t(slice) * t.sliceBytes() : 0);
+                const uint32_t pitch = uint32_t(t.level(level).pitch);
+                const uint32_t fmt = uint32_t(t.format());
+                if (it->second.ccuBase != base || it->second.ccuPitch != pitch || it->second.ccuFormat != fmt) {
+                    flags |= kFlushCcuColor | kInvalCcuColor | kFlushWfi;
+                }
+            }
+        }
+    }
+    if (readSinceWfi_.count(bo) != 0) flags |= kFlushWfi;
+    return flags;
+}
+
+uint32_t CommandBuffer::hazardDepthAttachment(const Texture& t) const {
+    const Bo* bo = &t.buffer()->bo();
+    uint32_t flags = 0;
+    const auto it = hazards_.find(bo);
+    if (it != hazards_.end()) {
+        const uint8_t d = it->second.dirty;
+        if (d & kDirtyUche) flags |= kFlushUche | kInvalCcuDepth | kFlushWfi;
+        if (d & kDirtySysmemForDepth) flags |= kInvalCcuDepth | kFlushWfi;
+        if (d & kDirtyCcuColor) flags |= kFlushCcuColor | kInvalCcuDepth | kFlushWfi;
+    }
+    if (readSinceWfi_.count(bo) != 0) flags |= kFlushWfi;
+    return flags;
+}
+
+void CommandBuffer::markUcheWrite(const Bo* bo) {
+    if (bo == nullptr) return;
+    hazards_[bo].dirty |= kDirtyUche;
+    ucheDirty_ = true;
+}
+
+void CommandBuffer::markCcuColorWrite(const Texture& t, uint32_t level, uint32_t slice) {
+    const Bo* bo = &t.buffer()->bo();
+    BoHazard& h = hazards_[bo];
+    h.dirty |= kDirtyCcuColor;
+    h.ccuBase = t.levelAddress(level) + (slice != 0 ? uint64_t(slice) * t.sliceBytes() : 0);
+    h.ccuPitch = uint32_t(t.level(level).pitch);
+    h.ccuFormat = uint32_t(t.format());
+    ccuColorDirty_ = true;
+    drawnTargets_.insert(bo);
+}
+
+void CommandBuffer::markCcuDepthWrite(const Bo* bo) {
+    if (bo == nullptr) return;
+    hazards_[bo].dirty |= kDirtyCcuDepth;
+    ccuDepthDirty_ = true;
+}
+
+void CommandBuffer::markSysmemWrite(const Bo* bo, bool staleCcu) {
+    if (bo == nullptr) return;
+    uint8_t bits = kDirtySysmemForUche;
+    if (staleCcu) bits |= kDirtySysmemForCcu | kDirtySysmemForDepth;
+    hazards_[bo].dirty |= bits;
+}
+
+void CommandBuffer::noteRead(const Bo* bo) {
+    if (bo != nullptr) readSinceWfi_.insert(bo);
+}
+
 bool CommandBuffer::copy(const Buffer& from, uint64_t fromOffset, const Buffer& to, uint64_t toOffset, uint64_t length) {
     closePass();
     if (status_ > kEnqueued) {
@@ -668,20 +890,53 @@ bool CommandBuffer::copy(const Buffer& from, uint64_t fromOffset, const Buffer& 
     if (length == 0) {
         return true;
     }
+    std::string why;
+    const bool cheap = cheapBreaks();
     if (fromOffset % 4 || toOffset % 4 || length % 4) {
         // the command processor moves words; a copy of bytes goes through the 2D engine instead (a pass of its own).
         // MapKit's snapshot service copies rows of 2 bytes into its textures.
-        std::string why;
+        if (cheap && !ensureHwInit(&why)) return fail(why);
         Piece table;
         if (!piece(render::kTableBytes, &table, &why)) {
             return fail(std::string("no memory for the copy's table: ") + why);
         }
+        if (cheap) {
+            const uint32_t flags = hazardReadUche(&from.bo()) | hazardWriteUche(&to.bo()) |
+                                   (hazards_.count(&to.bo()) && (hazards_[&to.bo()].dirty & (kDirtyCcuColor | kDirtyCcuDepth))
+                                        ? (kFlushCcuColor | kFlushCcuDepth | kFlushWfi)
+                                        : 0u);
+            if (!emitFlush(flags, &why)) return fail(why);
+        }
+        render::Options o;
+        if (cheap) {
+            o.batchStart = false;
+            o.ccuCntl = false;
+        }
         pm4::Stream added(stream_.chipId());   // (the chip this buffer was made for: asked again, a stopped GPU answers 0)
-        render::encodeBytes(added, from.gpuAddress() + fromOffset, to.gpuAddress() + toOffset, length, table.gpuAddress(), table.contents());
+        render::encodeBytes(added, from.gpuAddress() + fromOffset, to.gpuAddress() + toOffset, length, table.gpuAddress(), table.contents(), o, cheap);
         appendStream(stream_, added);
         use(from, false);
         use(to, true);
+        if (cheap) {
+            noteRead(&from.bo());
+            markSysmemWrite(&to.bo(), false);
+            drawsNeedEndCcu_ = true;
+            workNeedsEndCache_ = true;
+        }
         return true;
+    }
+    if (cheap) {
+        uint32_t flags = hazardReadCp(&from.bo());
+        const auto it = hazards_.find(&to.bo());
+        if (it != hazards_.end()) {
+            const uint8_t d = it->second.dirty;
+            if (d & kDirtyUche) flags |= kFlushUche | kFlushWfi | kFlushWaitMe;
+            if (d & kDirtyCcuColor) flags |= kFlushCcuColor | kFlushWfi | kFlushWaitMe;
+            if (d & kDirtyCcuDepth) flags |= kFlushCcuDepth | kFlushWfi | kFlushWaitMe;
+            if (d & kDirtySysmemForUche) flags |= kFlushWfi | kFlushWaitMe;
+        }
+        if (readSinceWfi_.count(&to.bo()) != 0) flags |= kFlushWfi | kFlushWaitMe;
+        if (!emitFlush(flags, &why)) return fail(why);
     }
     uint64_t words = length / 4, done = 0;
     while (done < words) {
@@ -694,6 +949,10 @@ bool CommandBuffer::copy(const Buffer& from, uint64_t fromOffset, const Buffer& 
     }
     use(from, false);
     use(to, true);
+    if (cheap) {
+        noteRead(&from.bo());
+        markSysmemWrite(&to.bo(), true);
+    }
     return true;
 }
 
@@ -711,6 +970,20 @@ bool CommandBuffer::fill(const Buffer& b, uint64_t offset, uint64_t length, uint
     }
     if (length == 0) {
         return true;
+    }
+    if (cheapBreaks()) {
+        uint32_t flags = 0;
+        const auto it = hazards_.find(&b.bo());
+        if (it != hazards_.end()) {
+            const uint8_t d = it->second.dirty;
+            if (d & kDirtyUche) flags |= kFlushUche | kFlushWfi | kFlushWaitMe;
+            if (d & kDirtyCcuColor) flags |= kFlushCcuColor | kFlushWfi | kFlushWaitMe;
+            if (d & kDirtyCcuDepth) flags |= kFlushCcuDepth | kFlushWfi | kFlushWaitMe;
+            if (d & kDirtySysmemForUche) flags |= kFlushWfi | kFlushWaitMe;
+        }
+        if (readSinceWfi_.count(&b.bo()) != 0) flags |= kFlushWfi | kFlushWaitMe;
+        std::string why;
+        if (!emitFlush(flags, &why)) return fail(why);
     }
     uint32_t word = uint32_t(value) * 0x01010101u;
     uint64_t words = length / 4, base = b.gpuAddress() + offset;
@@ -730,6 +1003,9 @@ bool CommandBuffer::fill(const Buffer& b, uint64_t offset, uint64_t length, uint
         have += n;
     }
     use(b, true);
+    if (cheapBreaks()) {
+        markSysmemWrite(&b.bo(), true);
+    }
     return true;
 }
 
@@ -804,6 +1080,17 @@ std::shared_ptr<Texture> CommandQueue::nullTexture(std::string* why) {
     return null_;
 }
 
+std::shared_ptr<Buffer> CommandQueue::borderColorBuffer(std::string* why) {
+    std::lock_guard<std::mutex> g(lock_);
+    if (borderColors_ == nullptr) {
+        std::shared_ptr<Buffer> b = newZeroedBuffer(gpu_, 4096, why);
+        if (b == nullptr || b->contents() == nullptr) return nullptr;
+        writeBorderColors(static_cast<uint8_t*>(b->contents()));
+        borderColors_ = std::move(b);
+    }
+    return borderColors_;
+}
+
 namespace {
 // the A635's SP cores and fibers an SP (freedreno_devices.py, the 7c+ Gen 3 entry: num_ccu 2, fibers_per_sp 128 * 2 * 16)
 constexpr uint32_t kFibersPerSp = 128 * 2 * 16;
@@ -860,6 +1147,14 @@ void CommandQueue::submit(std::shared_ptr<CommandBuffer> cb) {
         return;
     }
     cb->closePass();   // the last pass's tail
+    {
+        std::string why;
+        if (!cb->flushAllDirty(&why)) {
+            cb->error_ = std::move(why);
+            cb->finish(CommandBuffer::kError);
+            return;
+        }
+    }
     // every command buffer ends with the GPU idle: what Metal's completion promises, that the work is done
     cb->stream_.waitMemWrites();
     cb->stream_.waitForIdle();

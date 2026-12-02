@@ -564,6 +564,10 @@ void hakios_metal_set_draw_state(int mode);
 /* a draw's bindings kept and named for the GPU once a command buffer, each texture's descriptor made once, a draw's
  * tables made without allocating (DRAW-STATE-PLAN.md A2): 1, the default, or 0 as before */
 void hakios_metal_set_bindings_once(int on);
+/* cheap pass breaks & cheaper dispatches (ui-perf-plan.md Task 24 step 16): 1 on (default), 0 legacy per-pass init/tail */
+void hakios_metal_set_cheap_breaks(int on);
+/* reopened render passes' fetch weight (default 2) and whether to keep the gmemMinDraws floor (default 0) */
+void hakios_metal_set_reopen_fetch_weight(unsigned weight, int floorOn);
 /* which way the draws' state went since the last call (drawprof.hpp's Way): OUT[0..3] the draws in groups in sysmem passes,
  * in GMEM passes and in passes recorded both ways, and those writing their state; OUT[4..7] the words those draws added to their streams; OUT[8] the
  * pipelines' group sets made. Then counts from nothing again. */

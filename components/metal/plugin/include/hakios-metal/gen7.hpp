@@ -52,6 +52,7 @@ inline constexpr uint32_t CCU_CLEAN_COLOR = 0x21; // adreno_pm4.xml.h:119
 inline constexpr uint32_t CCU_CLEAN_DEPTH = 0x20; // adreno_pm4.xml.h:118
 inline constexpr uint32_t CACHE_CLEAN = 0x31; // adreno_pm4.xml.h:121
 inline constexpr uint32_t CACHE_INVALIDATE7 = 0x33; // adreno_pm4.xml.h:123
+inline constexpr uint32_t CP_CCHE_INVALIDATE = 0x3a; // adreno_pm4.xml:663 (A7XX)
 inline constexpr uint32_t A7XX_SP_FS_PREFETCH_CMD_SRC__MASK = 0x0000007f; // a6xx.xml.h:9033
 inline constexpr uint32_t A7XX_SP_FS_PREFETCH_CMD_SRC__SHIFT = 0; // a6xx.xml.h:9034
 inline constexpr uint32_t A7XX_SP_FS_PREFETCH_CMD_SAMP_ID__MASK = 0x00000380; // a6xx.xml.h:9039

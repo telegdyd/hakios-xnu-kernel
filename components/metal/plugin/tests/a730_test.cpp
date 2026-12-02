@@ -14,6 +14,10 @@
 #include "fixtures/a730/tri_color_vs_air.hpp"
 #include "fixtures/a730/tri_tex_fs_air.hpp"
 #include "fixtures/a730/tri_dpos_vs_air.hpp"
+#include "fixtures/a730/tex_col16_air.hpp"
+#include "fixtures/a730/tex_fill_h_air.hpp"
+#include "fixtures/a730/tex_fill_air.hpp"
+#include "fixtures/a730/tri_fb_fs_air.hpp"
 #include "hakios-metal/render.hpp"
 #include <cstdio>
 #include <cstdlib>
@@ -705,6 +709,7 @@ TEST(a730_probe_submissions_as_rd) {
         d.scissor = Scissor{63, 0, 1, 1};
         render::setA730Trace(t->gpuAddress() + 48 * 4);
         auto cb = queue->commandBuffer();
+        cb->setGmem(false);
         const bool ok = cb->draw(flat, pass, d, Bindings{}, Bindings{}, render::Options{});
         if (!ok) std::printf("       %s\n", cb->error().c_str());
         CHECK(ok);
@@ -1127,16 +1132,19 @@ uint32_t a730CoordsWrong(const Texture& t) {
     }
     return wrong;
 }
-std::shared_ptr<Texture> a730Target(Rig& r, uint32_t w, uint32_t h) {
+std::shared_ptr<Texture> a730Target(Gpu& gpu, uint32_t w, uint32_t h) {
     TextureDesc desc;
     desc.width = w;
     desc.height = h;
     desc.format = PixelFormat::kBGRA8Unorm;
     desc.usage = kTextureUsageRenderTarget | kTextureUsageRead;
     std::string why;
-    auto t = Texture::make(r.gpu, desc, &why);
+    auto t = Texture::make(gpu, desc, &why);
     CHECK(t != nullptr);
     return t;
+}
+std::shared_ptr<Texture> a730Target(Rig& r, uint32_t w, uint32_t h) {
+    return a730Target(r.gpu, w, h);
 }
 Draw a730Whole(uint32_t w, uint32_t h) {
     Draw d;
@@ -1389,4 +1397,339 @@ TEST(a730_state_memo_writes_the_same_words) {
     CHECK(!off.empty());
     CHECK_EQ(off.size(), on.size());
     CHECK(off == on);
+}
+
+namespace {
+uint32_t countOpcode(const std::vector<uint32_t>& w, uint32_t opcode) {
+    uint32_t n = 0;
+    for (size_t i = 0; i < w.size();) {
+        const pm4::Header h = pm4::decode(w[i]);
+        if (h.kind == pm4::Header::kCommand && h.opcode == opcode) n++;
+        i += 1 + h.count;
+    }
+    return n;
+}
+uint32_t countGen7Event(const std::vector<uint32_t>& w, uint32_t ev) {
+    uint32_t n = 0;
+    for (size_t i = 0; i < w.size();) {
+        const pm4::Header h = pm4::decode(w[i]);
+        if (h.kind == pm4::Header::kCommand && h.opcode == gen7::CP_EVENT_WRITE7 && h.count >= 1 && (w[i + 1] & 0xffu) == ev) n++;
+        i += 1 + h.count;
+    }
+    return n;
+}
+uint32_t countDisableAllDrawStates(const std::vector<uint32_t>& w) {
+    uint32_t n = 0;
+    for (size_t i = 0; i < w.size();) {
+        const pm4::Header h = pm4::decode(w[i]);
+        if (h.kind == pm4::Header::kCommand && h.opcode == a6xx::CP_SET_DRAW_STATE && h.count >= 1 &&
+            (w[i + 1] & a6xx::CP_SET_DRAW_STATE__0_DISABLE_ALL_GROUPS) != 0)
+            n++;
+        i += 1 + h.count;
+    }
+    return n;
+}
+}  // namespace
+
+TEST(a730_cheap_dispatch_chain) {
+    RecordingTransport* rec = nullptr;
+    FakeGpu* fake = nullptr;
+    Gpu gpu([&] {
+        auto f = std::make_unique<FakeGpu>(false, 0, true, kChipA730.id);
+        fake = f.get();
+        auto t = std::make_unique<RecordingTransport>(std::move(f));
+        rec = t.get();
+        return t;
+    }());
+    std::string why;
+    auto queue = CommandQueue::make(gpu, &why);
+    CHECK(queue != nullptr);
+    auto b1 = newBuffer(gpu, 4096, &why);
+    auto b2 = newBuffer(gpu, 4096, &why);
+    auto b3 = newBuffer(gpu, 4096, &why);
+    auto cbuf = newBuffer(gpu, 4096, &why);
+    CHECK(b1 && b2 && b3 && cbuf);
+    static_cast<uint32_t*>(cbuf->contents())[0] = 0x1111u;
+
+    const uint32_t groups[3] = {1, 1, 1}, local[3] = {64, 1, 1};
+    // D1: fill_id writes b1 (SSBO 0), reads cbuf (UBO 1)
+    // D2: fill_id writes b2 (SSBO 0), reads b1 (UBO 1) -> UCHE->UCHE RAW on b1 (CCHE_INVALIDATE + WFI)
+    // D3: fill_id writes b3 (SSBO 0), reads cbuf (UBO 1) -> disjoint from D2 outputs (no WFI between D2 and D3!)
+    auto cb = queue->commandBuffer();
+    CHECK(cb->dispatch(kernels::a730_fill_id_air, groups, local, std::vector<Binding>{{b1.get(), 0}, {cbuf.get(), 0}}));
+    const size_t afterD1 = cb->streamWords();
+    CHECK(cb->dispatch(kernels::a730_fill_id_air, groups, local, std::vector<Binding>{{b2.get(), 0}, {b1.get(), 0}}));
+    const size_t afterD2 = cb->streamWords();
+    CHECK(cb->dispatch(kernels::a730_fill_id_air, groups, local, std::vector<Binding>{{b3.get(), 0}, {cbuf.get(), 0}}));
+    finish(cb);
+    CHECK_EQ(fake->stats().faults, 0u);
+    CHECK_EQ(fake->stats().dispatches, 3u);
+
+    const std::vector<uint32_t>& w = rec->last;
+    CHECK_EQ(countOpcode(w, gen7::CP_THREAD_CONTROL), 1u);
+    CHECK_EQ(countGen7Event(w, a6xx::RB_DONE_TS), 0u);
+    CHECK_EQ(countOpcode(w, a6xx::CP_WAIT_REG_MEM), 0u);
+    CHECK_EQ(countOpcode(w, a6xx::CP_WAIT_MEM_GTE), 0u);
+    CHECK_EQ(countGen7Event(w, gen7::CACHE_CLEAN), 1u);
+    CHECK_EQ(countOpcode(w, gen7::CP_CCHE_INVALIDATE), 1u);
+
+    // D1 -> D2 has CCHE_INVALIDATE + WFI; D2 -> D3 has no WFI before CP_EXEC_CS
+    std::vector<uint32_t> slice12(w.begin() + afterD1, w.begin() + afterD2);
+    std::vector<uint32_t> slice23(w.begin() + afterD2, w.end());
+    CHECK_EQ(countOpcode(slice12, gen7::CP_CCHE_INVALIDATE), 1u);
+    CHECK_EQ(countOpcode(slice12, pm4::kWaitForIdle), 1u);
+    CHECK_EQ(countOpcode(slice23, gen7::CP_CCHE_INVALIDATE), 0u);
+    // slice23 ends with submit's trailing WFI (1), not a pre-D3 WFI (would be 2)
+    CHECK_EQ(countOpcode(slice23, pm4::kWaitForIdle), 1u);
+}
+
+TEST(a730_cheap_pass_breaks_cc_pattern) {
+    struct Restore {
+        bool cheap;
+        uint32_t weight;
+        bool floorOn;
+        ~Restore() {
+            gCheapBreaks.store(cheap, std::memory_order_relaxed);
+            gReopenFetchWeight.store(weight, std::memory_order_relaxed);
+            gReopenGmemFloor.store(floorOn, std::memory_order_relaxed);
+        }
+    } restore{cheapBreaks(), reopenFetchWeight(), reopenGmemFloor()};
+
+    const Program flat{kernels::a730_tri_flat_vs_air, kernels::a730_tri_flat_fs_air, Linkage{}, "flat"};
+    const Program fbProg{kernels::a730_tri_flat_vs_air, kernels::a730_tri_fb_fs_air, Linkage{}, "fb"};
+    const Program texProg{kernels::a730_tri_color_vs_air, kernels::a730_tri_tex_fs_air, Linkage{}, "tex"};
+
+    auto runCC = [&](bool cheap, std::vector<uint32_t>* outWords, size_t* outBeforeP4) {
+        gCheapBreaks.store(cheap, std::memory_order_relaxed);
+        RecordingTransport* rec = nullptr;
+        FakeGpu* fake = nullptr;
+        Gpu gpu([&] {
+            auto f = std::make_unique<FakeGpu>(false, 0, true, kChipA730.id);
+            fake = f.get();
+            auto t = std::make_unique<RecordingTransport>(std::move(f));
+            rec = t.get();
+            return t;
+        }());
+        std::string why;
+        auto queue = CommandQueue::make(gpu, &why);
+        CHECK(queue != nullptr);
+        auto fTex = a730Target(gpu, 64, 64);
+        auto iTex = a730Target(gpu, 64, 64);
+        TextureDesc wDesc;
+        wDesc.width = 64;
+        wDesc.height = 64;
+        wDesc.format = PixelFormat::kBGRA8Unorm;
+        wDesc.usage = kTextureUsageRenderTarget | kTextureUsageRead | kTextureUsageWrite;
+        auto u2 = Texture::make(gpu, wDesc, &why);
+        auto b1 = newBuffer(gpu, 4096, &why);
+        auto b2 = newBuffer(gpu, 4096, &why);
+        auto freshTex = a730Target(gpu, 64, 64);
+        CHECK(fTex && iTex && u2 && b1 && b2 && freshTex);
+        Sampler smp;
+        CHECK(makeSampler(SamplerDesc{}, &smp, &why));
+
+        auto cb = queue->commandBuffer();
+        cb->setGmem(true);
+        cb->setGmemMinDraws(56);
+        RenderPass p1;
+        p1.color0 = fTex.get();
+        p1.load = LoadAction::kClear;
+        CHECK(cb->draw(flat, p1, a730Whole(64, 64), {}, {}));
+
+        // D1: tex_col16 reads fTex and writes b1; D2: fill_id reads b1 and writes b2; D3: tex_fill_h writes u2
+        const uint32_t groups[3] = {1, 1, 1}, local64[3] = {64, 1, 1}, local8[3] = {8, 8, 1};
+        Bindings db1;
+        db1.buffers = {{b1.get(), 0}};
+        db1.textures = {fTex.get()};
+        CHECK(cb->dispatch(kernels::a730_tex_col16_air, groups, local8, db1));
+
+        CHECK(cb->dispatch(kernels::a730_fill_id_air, groups, local64, std::vector<Binding>{{b2.get(), 0}, {b1.get(), 0}}));
+
+        Bindings db3;
+        db3.textures = {u2.get()};
+        CHECK(cb->dispatch(kernels::a730_tex_fill_h_air, groups, local8, db3));
+
+        // Pass 2: draw reading u2 into iTex (fresh target, kClear)
+        RenderPass p2;
+        p2.color0 = iTex.get();
+        p2.load = LoadAction::kClear;
+        Bindings fsb2;
+        fsb2.textures = {u2.get()};
+        fsb2.samplers = {&smp};
+        CHECK(cb->draw(texProg, p2, a730Whole(64, 64), {}, fsb2));
+
+        // Pass 3: reopen fTex (kLoad, reading iTex, with fbRead)
+        RenderPass p3;
+        p3.color0 = fTex.get();
+        p3.load = LoadAction::kLoad;
+        Bindings fsb3;
+        fsb3.textures = {iTex.get()};
+        fsb3.samplers = {&smp};
+        CHECK(cb->draw(texProg, p3, a730Whole(64, 64), {}, fsb3));
+        CHECK(cb->draw(fbProg, p3, a730Whole(64, 64), {}, {}));
+        if (outBeforeP4) *outBeforeP4 = cb->streamWords();
+
+        // Pass 4: fresh target with kClear + fbRead should still qualify for GMEM!
+        RenderPass p4;
+        p4.color0 = freshTex.get();
+        p4.load = LoadAction::kClear;
+        CHECK(cb->draw(fbProg, p4, a730Whole(64, 64), {}, {}));
+
+        finish(cb);
+        if (fake->stats().faults) std::printf("       fault(cheap=%d): %s\n", int(cheap), fake->stats().lastFault.c_str());
+        CHECK_EQ(fake->stats().faults, 0u);
+        *outWords = rec->last;
+        return cb->counts();
+    };
+
+    std::vector<uint32_t> cheapWords, legacyWords;
+    size_t beforeP4 = 0;
+    const auto countsCheap = runCC(true, &cheapWords, &beforeP4);
+    CHECK(beforeP4 <= cheapWords.size());
+    std::vector<uint32_t> preP4Words(cheapWords.begin(), cheapWords.begin() + std::min(beforeP4, cheapWords.size()));
+    CHECK_EQ(countOpcode(cheapWords, gen7::CP_THREAD_CONTROL), 1u);
+    CHECK_EQ(countDisableAllDrawStates(preP4Words), 1u);
+    CHECK_EQ(countOpcode(preP4Words, a6xx::CP_WAIT_REG_MEM), 2u);     // only p1/p2 kClear clears; 0 from pass tails/dispatches/fbRead
+    CHECK_EQ(countOpcode(cheapWords, a6xx::CP_WAIT_MEM_GTE), 0u);
+    CHECK_EQ(countGen7Event(cheapWords, a6xx::RB_DONE_TS), 0u);
+    // Reopened Pass 3 chose sysmem while fresh Pass 4 with fbRead chose GMEM -> 1 GMEM pass (Pass 4)
+    CHECK_EQ(countsCheap.gmemPasses, 1u);
+
+    const auto countsLegacy = runCC(false, &legacyWords, nullptr);
+    CHECK(countOpcode(legacyWords, gen7::CP_THREAD_CONTROL) > 1u);
+    CHECK(countOpcode(legacyWords, a6xx::CP_WAIT_REG_MEM) > 0u);
+    CHECK(countOpcode(legacyWords, a6xx::CP_WAIT_MEM_GTE) > 0u);
+    // Legacy floor forces reopened Pass 3 to GMEM as well -> 2 GMEM passes (Pass 3 + Pass 4)
+    CHECK_EQ(countsLegacy.gmemPasses, 2u);
+}
+
+TEST(a730_cheap_breaks_hazards_war_and_append) {
+    RecordingTransport* rec = nullptr;
+    FakeGpu* fake = nullptr;
+    Gpu gpu([&] {
+        auto f = std::make_unique<FakeGpu>(false, 0, true, kChipA730.id);
+        fake = f.get();
+        auto t = std::make_unique<RecordingTransport>(std::move(f));
+        rec = t.get();
+        return t;
+    }());
+    std::string why;
+    auto queue = CommandQueue::make(gpu, &why);
+    CHECK(queue != nullptr);
+    auto x = newBuffer(gpu, 4096, &why);
+    auto y = newBuffer(gpu, 4096, &why);
+    auto cbuf = newBuffer(gpu, 4096, &why);
+    auto tex = a730Target(gpu, 64, 64);
+    auto texOut = a730Target(gpu, 64, 64);
+    TextureDesc wDesc;
+    wDesc.width = 64;
+    wDesc.height = 64;
+    wDesc.format = PixelFormat::kBGRA8Unorm;
+    wDesc.usage = kTextureUsageRenderTarget | kTextureUsageRead | kTextureUsageWrite;
+    auto rwTex = Texture::make(gpu, wDesc, &why);
+    CHECK(x && y && cbuf && tex && texOut && rwTex);
+
+    const uint32_t groups[3] = {1, 1, 1}, local[3] = {64, 1, 1};
+    // 1. WAR hazard: D1 reads x (UBO 1), writes y; D2 writes x (SSBO 0) -> WFI between D1 and D2
+    {
+        auto cb = queue->commandBuffer();
+        CHECK(cb->dispatch(kernels::a730_fill_id_air, groups, local, std::vector<Binding>{{y.get(), 0}, {x.get(), 0}}));
+        const size_t afterD1 = cb->streamWords();
+        CHECK(cb->dispatch(kernels::a730_fill_id_air, groups, local, std::vector<Binding>{{x.get(), 0}, {cbuf.get(), 0}}));
+        finish(cb);
+        if (fake->stats().faults) std::printf("       fault(war): %s\n", fake->stats().lastFault.c_str());
+        CHECK_EQ(fake->stats().faults, 0u);
+        std::vector<uint32_t> between(rec->last.begin() + afterD1, rec->last.end());
+        CHECK(countOpcode(between, pm4::kWaitForIdle) >= 2u);   // pre-D2 WAR WFI + submit WFI
+    }
+
+    // 2. append() with dirty CCU state in parent CB and child CB
+    const Program flat{kernels::a730_tri_flat_vs_air, kernels::a730_tri_flat_fs_air, Linkage{}, "flat"};
+    {
+        auto cb = queue->commandBuffer();
+        cb->setGmem(false);
+        RenderPass p;
+        p.color0 = tex.get();
+        CHECK(cb->draw(flat, p, a730Whole(64, 64), {}, {}));
+        auto child = queue->commandBuffer();
+        child->setGmem(false);
+        RenderPass pChild;
+        pChild.color0 = texOut.get();
+        CHECK(child->draw(flat, pChild, a730Whole(64, 64), {}, {}));
+        CHECK(cb->append(*child));
+        finish(cb);
+        if (fake->stats().faults) std::printf("       fault(append): %s\n", fake->stats().lastFault.c_str());
+        CHECK_EQ(fake->stats().faults, 0u);
+        CHECK_EQ(countGen7Event(rec->last, gen7::CCU_CLEAN_COLOR), 2u);   // flushed parent before child + child at end
+    }
+
+    // 3. UCHE -> CCU hazard: compute image write to rwTex, then sysmem render pass into rwTex
+    {
+        auto cb = queue->commandBuffer();
+        cb->setGmem(false);
+        const uint32_t loc2[3] = {8, 8, 1};
+        Bindings db;
+        db.textures = {rwTex.get()};
+        CHECK(cb->dispatch(kernels::a730_tex_fill_h_air, groups, loc2, db));
+        const size_t afterDisp = cb->streamWords();
+        RenderPass p;
+        p.color0 = rwTex.get();
+        p.load = LoadAction::kLoad;
+        CHECK(cb->draw(flat, p, a730Whole(64, 64), {}, {}));
+        const size_t afterDraw = cb->streamWords();
+        finish(cb);
+        if (fake->stats().faults) std::printf("       fault(uche->ccu): %s\n", fake->stats().lastFault.c_str());
+        CHECK_EQ(fake->stats().faults, 0u);
+        CHECK(afterDraw <= rec->last.size());
+        std::vector<uint32_t> between(rec->last.begin() + afterDisp, rec->last.begin() + std::min(afterDraw, rec->last.size()));
+        CHECK_EQ(countGen7Event(between, gen7::CACHE_CLEAN), 1u);
+        CHECK(countGen7Event(between, a6xx::PC_CCU_INVALIDATE_COLOR) >= 1u);
+    }
+
+    // 4. GMEM -> UCHE hazard: GMEM writes tex, compute reads tex as sampled texture (CACHE_INVALIDATE7)
+    {
+        auto cb = queue->commandBuffer();
+        cb->setGmem(true);
+        RenderPass p;
+        p.color0 = tex.get();
+        CHECK(cb->draw(flat, p, a730Whole(64, 64), {}, {}));
+        const size_t afterPass = cb->streamWords();
+        const uint32_t loc2[3] = {8, 8, 1};
+        Bindings db;
+        db.buffers = {{x.get(), 0}};
+        db.textures = {tex.get()};
+        CHECK(cb->dispatch(kernels::a730_tex_col16_air, groups, loc2, db));
+        finish(cb);
+        if (fake->stats().faults) std::printf("       fault(gmem->uche): %s\n", fake->stats().lastFault.c_str());
+        CHECK_EQ(fake->stats().faults, 0u);
+        std::vector<uint32_t> after(rec->last.begin() + afterPass, rec->last.end());
+        CHECK(countGen7Event(after, gen7::CACHE_INVALIDATE7) >= 1u);
+    }
+}
+
+TEST(a730_no_stamps_when_min_draws_set) {
+    RecordingTransport* rec = nullptr;
+    FakeGpu* fake = nullptr;
+    Gpu gpu([&] {
+        auto f = std::make_unique<FakeGpu>(false, 0, true, kChipA730.id);
+        fake = f.get();
+        auto t = std::make_unique<RecordingTransport>(std::move(f));
+        rec = t.get();
+        return t;
+    }());
+    std::string why;
+    auto queue = CommandQueue::make(gpu, &why);
+    CHECK(queue != nullptr);
+    auto tex = a730Target(gpu, 64, 64);
+    CHECK(tex != nullptr);
+    const Program flat{kernels::a730_tri_flat_vs_air, kernels::a730_tri_flat_fs_air, Linkage{}, "flat"};
+    RenderPass p;
+    p.color0 = tex.get();
+    auto cb = queue->commandBuffer();
+    cb->setGmemTuned(true);
+    cb->setGmemMinDraws(56);
+    CHECK(cb->draw(flat, p, a730Whole(64, 64), {}, {}));
+    finish(cb);
+    CHECK_EQ(fake->stats().faults, 0u);
+    CHECK_EQ(countOpcode(rec->last, a6xx::CP_REG_TO_MEM), 0u);
 }
