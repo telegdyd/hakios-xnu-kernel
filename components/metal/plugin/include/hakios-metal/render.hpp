@@ -33,6 +33,7 @@
 //                 and a wait for it, which is what puts the colour in memory; LRZ_FLUSH; CACHE_FLUSH_TS and its wait.
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -254,6 +255,7 @@ struct ProgramMemo {
     static constexpr uint32_t kPipelineGroups = 6;   // program config, VS, VPC, FS, blend, vertex input
     struct GroupSet {
         std::vector<uint32_t> key;
+        uint64_t keyHash = 0;
         uint64_t address[kPipelineGroups] = {};
         uint32_t count[kPipelineGroups] = {};
         std::weak_ptr<Buffer> holder;
@@ -261,6 +263,37 @@ struct ProgramMemo {
     std::vector<std::unique_ptr<GroupSet>> groupSets;   // (under lock; a set stays where it is, as an entry does)
     uint32_t nextGroupSet = 0;                          // (under lock: which set a new key replaces once there are kMaxGroupSets)
     static constexpr uint32_t kMaxGroupSets = 16;
+
+    // Immutable per-program metadata derived once from vs and fs (guarded during init by lock, read via staticReady).
+    struct StaticInfo {
+        uint32_t vsNumTex = 0, vsNumSamp = 0, fsNumTex = 0, fsNumSamp = 0;
+        uint32_t vsIboCount = 0, fsIboCount = 0;
+        uint32_t fbReadMask = 0;
+        bool hasImage = false;
+        bool hasVsPvtMem = false, hasFsPvtMem = false;
+        bool stagesValid = false;
+        uint8_t fsColorMask = 0;
+        uint8_t fsColorClass[kMaxColorOutputs] = {};
+        struct AttrMeta { uint8_t index, compmask, regid; };
+        AttrMeta vsAttrs[kMaxVertexAttributes] = {};
+        uint8_t vsAttrCount = 0;
+        uint32_t rawVsIbos = 0, rawFsIbos = 0, rawVsSamp = 0, rawFsSamp = 0;
+        const uint32_t* rawVsWords = nullptr;
+        const uint32_t* rawFsWords = nullptr;
+    };
+    std::atomic<bool> staticReady{false};
+    StaticInfo staticInfo;
+
+    // Last queue upload of each stage's machine code so new command buffers avoid locking CommandQueue or memcmp'ing 124 KB.
+    struct UploadCache {
+        uint64_t domain = 0;
+        const uint32_t* words = nullptr;
+        uint32_t numWords = 0;
+        uint64_t gpuAddress = 0;
+        std::shared_ptr<const std::vector<uint32_t>> keptWords;
+        std::weak_ptr<Buffer> buffer;
+    };
+    UploadCache vsUpload, fsUpload;
 };
 
 struct Program {
@@ -634,6 +667,123 @@ bool encode(pm4::Stream& stream, const Program& program, const RenderPass& pass,
 // rasterizer, viewport, depth and stencil) a block of its own in group 9, after them. The draw names the blocks with
 // CP_SET_DRAW_STATE, and the command processor runs those that changed (turnip's tu6_draw_common). The pass's state
 // (the attachments, MSAA, LRZ) and the few registers turnip writes directly at a draw stay in the stream, before it.
+struct PassDrawState {
+    static constexpr uint32_t kNumGroups = 15;
+    struct GroupSlot {
+        uint64_t addr = 0;
+        uint32_t count = 0;
+        bool enabled = false;
+    };
+    GroupSlot groups[kNumGroups];
+
+    // A5.4: once-per-pass state (steps 4-8)
+    bool passStateEmitted = false;
+    uint64_t passStateSig = 0;
+
+    // Direct-write register shadows
+    bool primCntlSet = false;
+    uint32_t primCntl0 = 0;
+    bool restartSet = false;
+    uint32_t restartIndex = 0;
+    bool indexOffsetSet = false;
+    uint32_t indexOffset = 0, instanceOffset = 0;
+
+    // Pipeline fast-path (avoids locking ProgramMemo on repeated draws)
+    bool hasLastPipe = false;
+    const ProgramMemo* lastMemo = nullptr;
+    uint64_t lastVsProgram = 0, lastFsProgram = 0;
+    uint32_t lastPipeKey0 = 0, lastPipeKey1 = 0;
+    PrivateMemory lastVsPvt{}, lastFsPvt{};
+    ColorBlend lastBlend{};
+    ColorBlend lastMoreBlend[kMaxColorOutputs - 1]{};
+    uint32_t lastMoreBlendCount = 0;
+    bool lastHasAttrs = false;
+    uint64_t pipeAddress[ProgramMemo::kPipelineGroups] = {};
+    uint32_t pipeCount[ProgramMemo::kPipelineGroups] = {};
+    std::shared_ptr<Buffer> lastPipeHolder;
+
+    // 10: VB
+    bool hasVb = false;
+    uint32_t vbCount = 0;
+    struct VbEntry { uint32_t bi, size, stride; uint64_t base; } vb[kMaxVertexBuffers]{};
+    uint64_t vbAddr = 0;
+    uint32_t vbWords = 0;
+
+    // 11: CONSTS
+    bool hasConsts = false;
+    const Kernel* constsVsK = nullptr;
+    const Kernel* constsFsK = nullptr;
+    uint64_t constsVsProg = 0, constsFsProg = 0;
+    uint32_t constsUboCount = 0;
+    struct ConstsUboKey { uint64_t base; uint32_t length; } constsUbos[kMaxVertexBuffers * 2]{};
+    uint32_t constsPushCount = 0;
+    struct ConstsPushKey { uint64_t from; uint32_t offsetVec4, units, dataBytes; } constsPush[64]{};
+    uint8_t constsPushData[512]{};
+    uint32_t constsPushDataLen = 0;
+    uint64_t constsAddr = 0;
+    uint32_t constsWords = 0;
+
+    // 12: FS_TEX, 13: VS_TEX
+    struct TexCache {
+        bool valid = false;
+        const Kernel* kernel = nullptr;
+        uint32_t numTex = 0, numSamp = 0, nullMask = 0, fbReadMask = 0;
+        bool gmem = false;
+        uint32_t gmemBinW = 0;
+        const Texture* textures[kMaxTextureSlots]{};
+        uint32_t sampPresentMask = 0;
+        uint32_t sampWords[kMaxTextureSlots][4]{};
+        uint64_t addr = 0;
+        uint32_t words = 0;
+        void reset() { valid = false; kernel = nullptr; addr = 0; words = 0; }
+    } fsTex, vsTex;
+
+    // 15: VS_PARAMS
+    bool hasVsParams = false;
+    uint32_t vsParamsOff = 0, vsParamsStart = 0, vsParamsInst = 0;
+    uint64_t vsParamsAddr = 0;
+    uint32_t vsParamsWords = 0;
+
+    // 20: RAST (2-slot cache for alternating cull/ordering)
+    struct RastEntry { uint32_t key = 0; uint64_t addr = 0; uint32_t words = 0; bool valid = false; } rast[2];
+    uint32_t rastNext = 0;
+
+    // 21: VIEWPORT (2-slot cache)
+    struct ViewportKey {
+        double x, y, width, height, znear, zfar;
+        uint32_t scX, scY, scW, scH, winW, winH;
+    };
+    struct ViewportEntry { ViewportKey key{}; uint64_t addr = 0; uint32_t words = 0; bool valid = false; } viewport[2];
+    uint32_t viewportNext = 0;
+
+    // 22: ZSA (2-slot cache)
+    struct ZsaKey {
+        uint32_t blendColor[4];
+        uint32_t depthCompare;
+        uint8_t depthWrite, hasDepth, g7, fsKillOrDepth;
+        StencilState stencil;
+    };
+    struct ZsaEntry { ZsaKey key{}; uint64_t addr = 0; uint32_t words = 0; bool valid = false; } zsa[2];
+    uint32_t zsaNext = 0;
+
+    void reset() {
+        for (auto& g : groups) g = GroupSlot{};
+        passStateEmitted = false;
+        passStateSig = 0;
+        primCntlSet = restartSet = indexOffsetSet = false;
+        hasLastPipe = false;
+        lastMemo = nullptr;
+        lastPipeHolder.reset();
+        hasVb = hasConsts = hasVsParams = false;
+        fsTex.reset();
+        vsTex.reset();
+        for (auto& e : rast) e.valid = false;
+        for (auto& e : viewport) e.valid = false;
+        for (auto& e : zsa) e.valid = false;
+        rastNext = viewportNext = zsaNext = 0;
+    }
+};
+
 class StateGroups {
 public:
     virtual ~StateGroups() = default;
@@ -641,20 +791,22 @@ public:
     virtual bool persist(const uint32_t* words, uint32_t count, uint64_t* address, std::shared_ptr<Buffer>* holder, std::string* why) = 0;
     // a draw names blocks of HOLDER's: the command buffer keeps it, and gives the GPU its memory, until it completes
     virtual void use(const std::shared_ptr<Buffer>& holder) = 0;
-    // COUNT words into the command buffer's own memory (a draw's group, when its table has no room left for it)
+    // COUNT words into the command buffer's own memory
     virtual bool place(const uint32_t* words, uint32_t count, uint64_t* address, std::string* why) = 0;
-    // every pipeline group marked DIRTY at this draw: the draw before it in the pass wrote its state directly, or the
-    // draw opens a pass whose words run more than once (a GMEM pass's binning pass and tiles: what the groups last ran
-    // with is then the end of the run before), so a block set again at the address it last ran from must run again
+    // BYTES (aligned to ALIGN) into the command buffer's unzeroed draw slab
+    virtual bool alloc(uint32_t bytes, uint32_t align, uint64_t* gpuAddr, uint8_t** cpuPtr, std::string* why) = 0;
     bool dirtyAll = false;
-    // where in the draw's table its own group may start (in) and where the group it put there ended (out, 0 when it put
-    // none there): a table another recording's draw shares (a pass recorded both ways, its sysmem draw sharing the GMEM
-    // draw's table) takes the second group after the first, past the constant copies both make
     uint32_t tableFrom = 0, tableEnd = 0;
     // set by the encoder: the draw's state went in groups (a program with no memo writes it directly)
     bool grouped = false;
     // whose memory persist() gives (the queue's serial, never reused): a set made for another queue is not this one's
     uint64_t domain = 0;
+    // permanent 64-byte zero hole in GPU memory (CommandBuffer::holeAddress)
+    uint64_t holeAddress = 0;
+    // per-pass state shadow (A5.4 + split group caches)
+    PassDrawState* passState = nullptr;
+    // true when pass attachments already validated for this RenderPass
+    bool passChecked = false;
 };
 
 // Once-per-command-buffer hardware init (batchStart + drawStatic + border colors + sysmem RB_CCU_CNTL).

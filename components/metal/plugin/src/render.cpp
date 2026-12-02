@@ -13,6 +13,7 @@
 #include <cstring>
 #include <initializer_list>
 #include <memory>
+#include <optional>
 #include <tuple>
 #include <type_traits>
 
@@ -225,11 +226,11 @@ bool checkStage(const Stage& s, std::string* why) {
 // multiples of 8. Such a range is loaded direct from the bytes as they are when the draw is encoded: a snapshot, which
 // is what -setFragmentBytes: gives anyway, and what a caller that writes its uniforms before encoding cannot tell apart.
 struct PushedRange {
-    uint32_t offsetVec4, units;
-    uint64_t from;
-    std::vector<uint32_t> words;   // non-empty: load these direct instead of reading FROM
+    uint32_t offsetVec4 = 0, units = 0;
+    uint64_t from = 0;
+    uint32_t wordsOff = 0, wordsCount = 0;   // wordsCount != 0: load from wordPool instead of reading FROM
     // FROM not a multiple of 16: copied by the command processor to the draw's table at COPY_AT first and loaded from
-    // there (placeCopies), or, past the table's room, read by this processor into WORDS. The buffers are write-combined
+    // there (placeCopies), or, past the table's room, read by this processor into wordPool. The buffers are write-combined
     // for this processor, and its reads of them go to memory one by one: CoreAnimation binds its uniforms at multiples
     // of 8, and copying them so took 50-160 us a draw on the phone, most of a draw's encoding
     bool copy = false;
@@ -241,7 +242,7 @@ struct PushedRange {
 // The stage's pushed ranges against its own [[buffer(n)]] table, by compute's rules (compute.cpp: the range is ir3's,
 // in whole vec4 and padded -- a 16-byte float4 is pushed as 64 bytes -- so the read must stay inside the bound object's
 // pages, not inside the length bound; it must land inside the stage's constlen). False with *why naming the stage.
-bool pushedRanges(const Stage& s, const Bindings& b, std::vector<PushedRange>* out, std::string* why) {
+bool pushedRanges(const Stage& s, const Bindings& b, std::vector<PushedRange>* out, std::vector<uint32_t>* wordPool, std::string* why) {
     const Kernel& k = s.k;
     auto name = [&s]() { return std::string(stageName(s)); };   // (built only for a refusal: a string a draw is an allocation a draw)
     for (uint32_t i = 0; i < k.numUboRanges; i++) {
@@ -252,12 +253,19 @@ bool pushedRanges(const Stage& s, const Bindings& b, std::vector<PushedRange>* o
             if (r.offsetVec4 + r.sizeDwords / 4 > k.constlen) {
                 return refuse(why, name() + ": its constant data's range at vec4 " + n(r.offsetVec4) + " runs past its constlen of " + n(k.constlen));
             }
-            PushedRange p{r.offsetVec4, r.sizeDwords / 4, 0, std::vector<uint32_t>(r.sizeDwords, 0u)};
+            const uint32_t off = uint32_t(wordPool->size());
+            wordPool->resize(off + r.sizeDwords, 0u);
+            uint32_t* dst = wordPool->data() + off;
             for (uint32_t d = 0; d < r.sizeDwords; d++) {
                 const uint64_t at = uint64_t(r.startDword + d) * 4;
-                if (at + 4 <= k.constantDataSize) p.words[d] = k.words[k.constantDataOffset / 4 + r.startDword + d];
+                if (at + 4 <= k.constantDataSize) dst[d] = k.words[k.constantDataOffset / 4 + r.startDword + d];
             }
-            out->push_back(std::move(p));
+            PushedRange p;
+            p.offsetVec4 = r.offsetVec4;
+            p.units = r.sizeDwords / 4;
+            p.wordsOff = off;
+            p.wordsCount = r.sizeDwords;
+            out->push_back(p);
             continue;
         }
         if (r.block >= b.buffers.size() || b.buffers[r.block].buffer == nullptr) {
@@ -283,22 +291,32 @@ bool pushedRanges(const Stage& s, const Bindings& b, std::vector<PushedRange>* o
                 return refuse(why, name() + " reads " + n(r.sizeDwords * 4) + " bytes at " + n(r.startDword * 4) + " of constant buffer " + n(r.block) + "; " +
                                        n(bytes) + " are bound and " + n(mapped) + " mapped behind the offset, and nothing maps them here to load from");
             }
-            PushedRange p{r.offsetVec4, r.sizeDwords / 4, 0, std::vector<uint32_t>(r.sizeDwords, 0u)};
+            const uint32_t off = uint32_t(wordPool->size());
+            wordPool->resize(off + r.sizeDwords, 0u);
+            uint32_t* dst = wordPool->data() + off;
             const uint8_t* at = static_cast<const uint8_t*>(x.buffer->contents()) + x.offset;
             for (uint32_t d = 0; d < r.sizeDwords; d++) {
                 const uint64_t byte = uint64_t(r.startDword + d) * 4;
-                if (byte + 4 <= bytes) memcpy(&p.words[d], at + byte, 4);
+                if (byte + 4 <= bytes) memcpy(&dst[d], at + byte, 4);
             }
-            out->push_back(std::move(p));
+            PushedRange p;
+            p.offsetVec4 = r.offsetVec4;
+            p.units = r.sizeDwords / 4;
+            p.wordsOff = off;
+            p.wordsCount = r.sizeDwords;
+            out->push_back(p);
             continue;
         }
-        PushedRange p{r.offsetVec4, r.sizeDwords / 4, x.buffer->gpuAddress() + x.offset + 4ull * r.startDword, {}};
+        PushedRange p;
+        p.offsetVec4 = r.offsetVec4;
+        p.units = r.sizeDwords / 4;
+        p.from = x.buffer->gpuAddress() + x.offset + 4ull * r.startDword;
         if (p.from % 16 != 0) {
             p.copy = true;
             p.buffer = x.buffer;
             p.bufferOffset = x.offset + 4ull * r.startDword;
         }
-        out->push_back(std::move(p));
+        out->push_back(p);
     }
     return true;
 }
@@ -369,23 +387,30 @@ const VertexFormatInfo kVertexFormats[] = {
     {VertexFormat::kHalf, FMT6_16_FLOAT, WZYX, 2, true, "Half"},   // fd6_format_table.c:76
 };
 const VertexFormatInfo* vertexFormatInfo(VertexFormat f) {
-    for (const VertexFormatInfo& i : kVertexFormats) {
-        if (i.format == f) return &i;
-    }
-    return nullptr;
+    static const struct Lookup {
+        const VertexFormatInfo* byId[54] = {};
+        Lookup() {
+            for (const VertexFormatInfo& i : kVertexFormats) {
+                const uint32_t idx = static_cast<uint32_t>(i.format);
+                if (idx < 54) byId[idx] = &i;
+            }
+        }
+    } kLookup;
+    const uint32_t id = static_cast<uint32_t>(f);
+    return id < 54 ? kLookup.byId[id] : nullptr;
 }
 
 // What the vertex fetch registers get: decode entry n per [[attribute(n)]] up to the highest one the VS reads (holes
 // zero, as turnip writes them), fetch entry b per Metal buffer index used.
 struct VertexFetch {
     uint32_t count = 0;            // VFD_CONTROL_0.FETCH_CNT = DECODE_CNT (turnip writes both as the attribute count)
-    uint32_t decode[kMaxVertexAttributes] = {};
-    uint32_t stepRate[kMaxVertexAttributes] = {};
-    uint32_t dest[kMaxVertexAttributes] = {};
-    bool used[kMaxVertexBuffers] = {};
-    uint64_t base[kMaxVertexBuffers] = {};
-    uint32_t size[kMaxVertexBuffers] = {};
-    uint32_t stride[kMaxVertexBuffers] = {};
+    uint32_t decode[kMaxVertexAttributes];
+    uint32_t stepRate[kMaxVertexAttributes];
+    uint32_t dest[kMaxVertexAttributes];
+    bool used[kMaxVertexBuffers];
+    uint64_t base[kMaxVertexBuffers];
+    uint32_t size[kMaxVertexBuffers];
+    uint32_t stride[kMaxVertexBuffers];
 };
 
 // The VS's attributes against the descriptor and the VS's own [[buffer(n)]] table. Refused by name: an attribute the
@@ -393,6 +418,7 @@ struct VertexFetch {
 // a step other than per vertex, a stride of 0, no buffer bound at the layout's index, and a fetch that reads past the
 // bound length for the draw's last vertex (Metal requires the bytes to be there; the GPU would read whatever follows).
 bool vertexFetch(const Stage& vs, const VertexDescriptor& vd, const Draw& draw, const Bindings& b, VertexFetch* f, std::string* why) {
+    std::memset(static_cast<void*>(f), 0, sizeof *f);
     auto name = [&]() { return std::string(stageName(vs)); };   // (built only for a refusal, DRAW-STATE-PLAN.md A2)
     for (uint32_t i = 0; i < vs.numInputs; i++) {
         const StageInput& in = vs.inputs[i];
@@ -592,7 +618,7 @@ static_assert(kConstCopyAt % 16 == 0 && kConstCopyAt < kConstCopyEnd, "room for 
 
 // Each range to be copied a place in the table's copy room, in order; one that does not fit is read here instead (its
 // buffer's pages are this processor's to read, slowly). False with *why when that buffer is mapped nowhere.
-bool placeCopies(std::vector<PushedRange>* ranges, uint32_t* at, const Stage& stage, std::string* why) {
+bool placeCopies(std::vector<PushedRange>* ranges, std::vector<uint32_t>* wordPool, uint32_t* at, const Stage& stage, std::string* why) {
     for (PushedRange& r : *ranges) {
         if (!r.copy) continue;
         if (*at + r.units * 16 <= kConstCopyEnd) {
@@ -604,8 +630,12 @@ bool placeCopies(std::vector<PushedRange>* ranges, uint32_t* at, const Stage& st
             return refuse(why, std::string(stageName(stage)) + ": a constant buffer is bound at an address the CP cannot load from (not a multiple of 16), the table has no room to copy it to, and it is mapped nowhere to copy from");
         }
         r.copy = false;
-        r.words.resize(r.units * 4);
-        memcpy(r.words.data(), static_cast<const uint8_t*>(r.buffer->contents()) + r.bufferOffset, 16ull * r.units);
+        const uint32_t off = uint32_t(wordPool->size());
+        const uint32_t nwords = r.units * 4;
+        wordPool->resize(off + nwords);
+        r.wordsOff = off;
+        r.wordsCount = nwords;
+        memcpy(wordPool->data() + off, static_cast<const uint8_t*>(r.buffer->contents()) + r.bufferOffset, 16ull * r.units);
     }
     return true;
 }
@@ -1213,10 +1243,12 @@ void clearAll(pm4::Stream& stream, const RenderPass& pass, const ClearWords c[kM
 }
 
 // the table's words the stream addresses, zeroed before the GPU sees them
-void tableStart(uint8_t* tableCpu) {
+void tableStart(uint8_t* tableCpu, bool borderAndHole = true) {
     memset(tableCpu + kTableTimestampsAt, 0, kTableZeroedBytes);   // the tail's and the clears' values: 0 until the events write them
-    writeBorderColors(tableCpu + kTableBorderColorAt);     // the entries a sampler's BCOLOR names (the batch start points the TP here)
-    memset(tableCpu + kTableHoleAt, 0, 64);
+    if (borderAndHole) {
+        writeBorderColors(tableCpu + kTableBorderColorAt);     // the entries a sampler's BCOLOR names (the batch start points the TP here)
+        memset(tableCpu + kTableHoleAt, 0, 64);
+    }
 }
 
 // steps 1 to 3 of a pass: the batch start, the CCU set to sysmem, the pass begin -- what a draw and a Clear without a
@@ -1370,24 +1402,1560 @@ struct PassMemo {
 };
 thread_local PassMemo tPass;
 
-// Draw-state groups (StateGroups, DRAW-STATE-PLAN.md A1): setDrawState's mode, turnip's IDs for the groups, and the
-// streams a pipeline's groups and a draw's own group are written into before they go to memory
+// Draw-state groups (StateGroups, DRAW-STATE-PLAN.md A1, A2, A3): setDrawState's mode, turnip's IDs for the groups,
+// and streams used for building blocks before they go to GPU memory.
 uint32_t gDrawState = 0;
 enum GroupSlot : uint32_t { kSlotConfig, kSlotVs, kSlotVpc, kSlotFs, kSlotBlend, kSlotVertexInput };
 static_assert(ProgramMemo::kPipelineGroups == 6, "a slot for each pipeline group");
-constexpr uint32_t kGroupId[ProgramMemo::kPipelineGroups] = {0, 1, 7, 8, 28, 29};   // TU_DRAW_STATE_PROGRAM_CONFIG, _VS, _VPC, _FS, DYNAMIC + BLEND, DYNAMIC + VERTEX_INPUT
-// the modes each runs in: every group in every mode (DRAW-STATE-PLAN.md A4). Turnip runs its VS, FS and VPC groups in
-// GMEM and sysmem alone because its binning pass has a VS of its own (TU_DRAW_STATE_VS_BINNING, a variant that writes
-// the position alone); here the binning pass replays the draws as they are (encodeGmem), so it needs the same program,
-// outputs and fragment state the tiles get, as it had when every draw wrote its state directly
+constexpr uint32_t kGroupId[ProgramMemo::kPipelineGroups] = {0, 1, 7, 8, 28, 29};
 constexpr uint32_t kAllModes = CP_SET_DRAW_STATE__0_BINNING | CP_SET_DRAW_STATE__0_GMEM | CP_SET_DRAW_STATE__0_SYSMEM;
 constexpr uint32_t kGroupModes[ProgramMemo::kPipelineGroups] = {kAllModes, kAllModes, kAllModes, kAllModes, kAllModes, kAllModes};
-// DIRTY always, as tu_cs_emit_draw_state marks TU_DRAW_STATE_VS and _FS: their loads (the immediates, A6XX's program
-// preload) are what PROGRAM_CONFIG's HLSQ_INVALIDATE_CMD drops, so they run whenever it may have
 constexpr bool kGroupAlwaysDirty[ProgramMemo::kPipelineGroups] = {false, true, false, true, false, false};
-constexpr uint32_t kDrawGroupId = 9;   // the draw's own state, after the program's groups (turnip's TU_DRAW_STATE_VB and on)
+constexpr uint32_t kDrawGroupId = 9;
 thread_local pm4::Stream tPipe[ProgramMemo::kPipelineGroups], tDrawGroup;
 thread_local std::vector<uint32_t> tPipeKey;
+
+constexpr uint32_t kAllGroupIds[PassDrawState::kNumGroups] = {0, 1, 7, 8, 10, 11, 12, 13, 14, 15, 20, 21, 22, 28, 29};
+enum AllGroupIdx : uint32_t {
+    gCfg = 0, gVs = 1, gVpc = 2, gFs = 3,
+    gVb = 4, gConsts = 5, gFsTex = 6, gVsTex = 7, gIbo = 8, gVsParams = 9,
+    gRast = 10, gViewport = 11, gZsa = 12,
+    gBlend = 13, gVi = 14
+};
+constexpr uint32_t kPipeToAllIdx[ProgramMemo::kPipelineGroups] = {gCfg, gVs, gVpc, gFs, gBlend, gVi};
+constexpr bool kIsHlsqGroup[PassDrawState::kNumGroups] = {
+    false, true, false, true,   // 0, 1, 7, 8
+    false, true, true, true, true, true,   // 10, 11, 12, 13, 14, 15
+    false, false, false, false, false   // 20, 21, 22, 28, 29
+};
+
+const ProgramMemo::StaticInfo& staticInfoOf(const Program& program) {
+    auto matches = [&](const ProgramMemo::StaticInfo& si) {
+        return si.rawVsIbos == program.vs.k.numIbos && si.rawFsIbos == program.fs.k.numIbos &&
+               si.rawVsSamp == program.vs.k.numSamp && si.rawFsSamp == program.fs.k.numSamp &&
+               si.rawVsWords == program.vs.k.words && si.rawFsWords == program.fs.k.words;
+    };
+    if (program.memo->staticReady.load(std::memory_order_acquire) && matches(program.memo->staticInfo)) {
+        return program.memo->staticInfo;
+    }
+    std::lock_guard<std::mutex> g(program.memo->lock);
+    if (!program.memo->staticReady.load(std::memory_order_relaxed) || !matches(program.memo->staticInfo)) {
+        ProgramMemo::StaticInfo info{};
+        const Stage& vs = program.vs;
+        const Stage& fs = program.fs;
+        std::string dummyWhy;
+        bool valid = (vs.kind == kStageVertex && fs.kind == kStageFragment &&
+                      checkStage(vs, &dummyWhy) && checkStage(fs, &dummyWhy) &&
+                      vs.k.constlen + fs.k.constlen <= kMaxConstPipeline &&
+                      vs.clipMask == 0 && vs.cullMask == 0 && !vs.writesLayer && !vs.writesViewport &&
+                      fs.numColorOutputs <= kMaxColorOutputs &&
+                      fs.stencilRefRegid == kRegidNone && !fs.writesStencilref &&
+                      fs.sampleMaskRegid == kRegidNone && !fs.writesSmask &&
+                      fs.sampleIdRegid == kRegidNone && fs.sampleMaskInRegid == kRegidNone &&
+                      !validReg(fs.ijRegid[IJ_PERSP_SAMPLE]) && !validReg(fs.ijRegid[IJ_PERSP_CENTROID]) &&
+                      !validReg(fs.ijRegid[IJ_LINEAR_SAMPLE]) && !validReg(fs.ijRegid[IJ_LINEAR_CENTROID]) &&
+                      !fs.perSamp && !fs.readsPrimid);
+        for (uint32_t t = 0; t < vs.k.numTextureSlots && t < kMaxTextureSlots; t++) {
+            if (vs.k.textures[t].kind == kTexSampled) info.vsNumTex = t + 1;
+            else if (vs.k.textures[t].kind == kTexImage) info.hasImage = true;
+        }
+        for (uint32_t t = 0; t < fs.k.numTextureSlots && t < kMaxTextureSlots; t++) {
+            if (fs.k.textures[t].kind == kTexSampled) {
+                info.fsNumTex = t + 1;
+                if (fs.k.textures[t].fbTarget != 0) info.fbReadMask |= 1u << (fs.k.textures[t].fbTarget - 1u);
+            } else if (fs.k.textures[t].kind == kTexImage) {
+                info.hasImage = true;
+            }
+        }
+        if (info.vsNumTex != 0) {
+            info.vsNumSamp = 1;
+            for (uint32_t m = 0; m < kMaxTextureSlots; m++) {
+                if ((vs.k.samplerMask >> m) & 1) info.vsNumSamp = m + 1;
+            }
+        }
+        if (info.fsNumTex != 0) {
+            info.fsNumSamp = 1;
+            for (uint32_t m = 0; m < kMaxTextureSlots; m++) {
+                if ((fs.k.samplerMask >> m) & 1) info.fsNumSamp = m + 1;
+            }
+        } else if (fs.numSamplerPrefetch != 0) {
+            valid = false;
+        }
+        if (fs.numSamplerPrefetch > kMaxSamplerPrefetch) {
+            valid = false;
+        } else {
+            for (uint32_t i = 0; i < fs.numSamplerPrefetch; i++) {
+                const SamplerPrefetch& pf = fs.prefetch[i];
+                if (pf.bindless != 0 || pf.cmd != TEX_PREFETCH_SAM ||
+                    pf.texId >= info.fsNumTex || fs.k.textures[pf.texId].kind != kTexSampled ||
+                    ((fs.k.samplerMask >> pf.sampId) & 1) == 0) {
+                    valid = false;
+                }
+            }
+        }
+        info.vsIboCount = gfxIboCount(vs.k);
+        info.fsIboCount = gfxIboCount(fs.k);
+        info.hasVsPvtMem = vs.k.pvtmemSize != 0;
+        info.hasFsPvtMem = fs.k.pvtmemSize != 0;
+        for (uint32_t i = 0; i < vs.numInputs && i < kMaxStageInputs; i++) {
+            const StageInput& in = vs.inputs[i];
+            if (in.sysval || in.regid == kRegidNone) continue;
+            if (in.slot < kVertAttribGeneric0 || in.slot - kVertAttribGeneric0 >= kMaxVertexAttributes ||
+                info.vsAttrCount >= kMaxVertexAttributes) {
+                valid = false;
+                break;
+            }
+            info.vsAttrs[info.vsAttrCount++] = ProgramMemo::StaticInfo::AttrMeta{
+                uint8_t(in.slot - kVertAttribGeneric0), in.compmask, in.regid};
+        }
+        for (uint32_t i = 0; i < kMaxColorOutputs; i++) {
+            if (fs.colorRegid[i] != kRegidNone) info.fsColorMask |= 1u << i;
+            info.fsColorClass[i] = kElemFloat;
+        }
+        for (uint32_t k = 0; k < fs.numOutputs && k < kMaxStageOutputs; k++) {
+            if (fs.outputs[k].slot >= kFragResultData0 && fs.outputs[k].slot < kFragResultData0 + kMaxColorOutputs) {
+                info.fsColorClass[fs.outputs[k].slot - kFragResultData0] = fs.outputs[k].pad;
+            }
+        }
+        info.stagesValid = valid;
+        info.rawVsIbos = program.vs.k.numIbos;
+        info.rawFsIbos = program.fs.k.numIbos;
+        info.rawVsSamp = program.vs.k.numSamp;
+        info.rawFsSamp = program.fs.k.numSamp;
+        info.rawVsWords = program.vs.k.words;
+        info.rawFsWords = program.fs.k.words;
+        program.memo->staticInfo = info;
+        program.memo->staticReady.store(true, std::memory_order_release);
+    }
+    return program.memo->staticInfo;
+}
+
+void emitPassStateSteps(pm4::Stream& stream, const RenderPass& pass, const MrtWords mrts[kMaxColorOutputs],
+                        uint32_t numRt, uint32_t samples, uint32_t srgbMask, bool g7, const GmemPlan* gmem, const Options& o) {
+    if (o.zsNone && pass.depth == nullptr) {
+        regs(stream, REG_A6XX_RB_DEPTH_BUFFER_INFO, {A6XX_RB_DEPTH_BUFFER_INFO_DEPTH_FORMAT(DEPTH6_NONE), 0, 0, 0, 0, 0});
+        reg(stream, REG_A6XX_GRAS_SU_DEPTH_BUFFER_INFO, A6XX_GRAS_SU_DEPTH_BUFFER_INFO_DEPTH_FORMAT(DEPTH6_NONE));
+        reg(stream, REG_A6XX_RB_STENCIL_INFO, 0);
+    }
+    if (pass.depth != nullptr) {
+        const Texture& d = *pass.depth;
+        const uint64_t depthAt = d.levelAddress(pass.depthLevel) + uint64_t(pass.depthSlice) * d.sliceBytes();
+        const a6xx_depth_format depthFormat = d.format() == PixelFormat::kDepth16Unorm ? DEPTH6_16 : DEPTH6_32;
+        regs(stream, REG_A6XX_RB_DEPTH_BUFFER_INFO,
+             {A6XX_RB_DEPTH_BUFFER_INFO_DEPTH_FORMAT(depthFormat) | (g7 ? gen7::A7XX_RB_DEPTH_BUFFER_INFO_TILEMODE(TILE6_3) : 0u),
+              A6XX_RB_DEPTH_BUFFER_PITCH(uint32_t(d.level(pass.depthLevel).pitch)),
+              A6XX_RB_DEPTH_BUFFER_ARRAY_PITCH(uint32_t(d.depthPlaneBytes())), uint32_t(depthAt), uint32_t(depthAt >> 32), 0});
+        reg(stream, REG_A6XX_GRAS_SU_DEPTH_BUFFER_INFO, A6XX_GRAS_SU_DEPTH_BUFFER_INFO_DEPTH_FORMAT(depthFormat));
+        regs(stream, REG_A6XX_RB_DEPTH_FLAG_BUFFER_BASE, {0, 0, 0});
+        if (pass.stencil != nullptr) {
+            const uint64_t sb = d.gpuAddress() + d.stencilOffset();
+            regs(stream, REG_A6XX_RB_STENCIL_INFO,
+                 {A6XX_RB_STENCIL_INFO_SEPARATE_STENCIL | (g7 ? gen7::A7XX_RB_STENCIL_INFO_TILEMODE(TILE6_3) : 0u),
+                  uint32_t(d.stencilPitch() >> 6), uint32_t(d.stencilPlaneBytes() >> 6), uint32_t(sb), uint32_t(sb >> 32), 0});
+        } else {
+            reg(stream, REG_A6XX_RB_STENCIL_INFO, 0);
+        }
+    }
+    if (o.mrt) {
+        for (uint32_t i = 0; i < numRt; i++) {
+            const MrtWords& m = mrts[i];
+            const uint32_t bufInfo = m.bufInfo | (g7 && m.flagPitch != 0 ? 0x800u : 0u);
+            regs(stream, regRbMrt(REG_A6XX_RB_MRT_BUF_INFO, i), {bufInfo, m.pitch, m.arrayPitch, m.baseLo, m.baseHi, m.baseGmem});
+            reg(stream, regSpFsMrtReg(i), m.spFsMrtReg);
+            regs(stream, regRbMrtFlagBuffer(REG_A6XX_RB_MRT_FLAG_BUFFER_ADDR, i), {m.flagLo, m.flagHi, m.flagPitch});
+        }
+        reg(stream, REG_A6XX_GRAS_LRZ_MRT_BUF_INFO_0, A6XX_GRAS_LRZ_MRT_BUF_INFO_0_COLOR_FORMAT(mrtFormatOf(mrts[0].bufInfo)));
+        reg(stream, REG_A6XX_RB_DITHER_CNTL, 0);
+        reg(stream, REG_A6XX_RB_SRGB_CNTL, srgbMask);
+        reg(stream, REG_A6XX_SP_SRGB_CNTL, srgbMask);
+        reg(stream, REG_A6XX_GRAS_MAX_LAYER_INDEX, 0);
+    }
+    if (o.msaaOff) {
+        const a3xx_msaa_samples m = samples == 4 ? MSAA_FOUR : samples == 2 ? MSAA_TWO : MSAA_ONE;
+        regs(stream, REG_A6XX_SP_TP_RAS_MSAA_CNTL,
+             {A6XX_SP_TP_RAS_MSAA_CNTL_SAMPLES(m),
+              m == MSAA_ONE ? A6XX_SP_TP_DEST_MSAA_CNTL_MSAA_DISABLE : A6XX_SP_TP_DEST_MSAA_CNTL_SAMPLES(m)});
+        reg(stream, REG_A6XX_SP_TP_SAMPLE_CONFIG, 0);
+        regs(stream, REG_A6XX_GRAS_RAS_MSAA_CNTL,
+             {A6XX_GRAS_RAS_MSAA_CNTL_SAMPLES(m),
+              m == MSAA_ONE ? A6XX_GRAS_DEST_MSAA_CNTL_MSAA_DISABLE : A6XX_GRAS_DEST_MSAA_CNTL_SAMPLES(m), 0});
+        regs(stream, REG_A6XX_RB_RAS_MSAA_CNTL,
+             {A6XX_RB_RAS_MSAA_CNTL_SAMPLES(m),
+              m == MSAA_ONE ? A6XX_RB_DEST_MSAA_CNTL_MSAA_DISABLE : A6XX_RB_DEST_MSAA_CNTL_SAMPLES(m), 0});
+        reg(stream, REG_A6XX_RB_BLIT_GMEM_MSAA_CNTL, 0);
+    }
+    if (o.renderCntl && g7 && gmem == nullptr) {
+        reg(stream, REG_A6XX_RB_RENDER_CNTL, 0);
+        gen7::raw(stream, 0x8116, 0);
+    }
+    if (o.renderCntl && !g7) {
+        uint32_t flagMrts = 0;
+        for (uint32_t i = 0; i < numRt; i++) flagMrts |= mrts[i].flagPitch != 0 ? 1u << i : 0u;
+        reg(stream, REG_A6XX_RB_RENDER_CNTL, o.renderCntlZero ? 0u : rbRenderCntlSysmem() | A6XX_RB_RENDER_CNTL_FLAG_MRTS(flagMrts));
+    }
+    if (o.lrzOff) {
+        reg(stream, REG_A6XX_GRAS_LRZ_CNTL, 0);
+        reg(stream, REG_A6XX_RB_LRZ_CNTL, 0);
+        regs(stream, REG_A6XX_GRAS_LRZ_BUFFER_BASE, {0, 0, 0, 0, 0});
+        if (g7) {
+            gen7::raw(stream, 0x810b, 0);
+            gen7::raw(stream, 0x8113, 0);
+        }
+    }
+}
+
+void emitVpcAndFsSteps(pm4::Stream& sVpc, pm4::Stream& sFs, const Stage& fs, const Linkage& link,
+                       uint8_t activeColorMask, uint32_t numRt, uint32_t numOut, bool hasDepth, bool dual, bool g7, const Options& o) {
+    if (o.vpc) {
+        for (uint32_t i = 0; i < (link.cnt + 1) / 2; i++) {
+            const Linkage::Var& a = link.var[2 * i];
+            const bool hasB = 2 * i + 1 < link.cnt;
+            const Linkage::Var& b = link.var[hasB ? 2 * i + 1 : 2 * i];
+            reg(sVpc, regSpVsOutReg(i), spVsOutReg(a.regid, a.compmask, hasB ? b.regid : 0u, hasB ? b.compmask : 0u));
+        }
+        for (uint32_t i = 0; i < (link.cnt + 3) / 4; i++) {
+            uint32_t loc[4] = {0, 0, 0, 0};
+            for (uint32_t j = 0; j < 4 && 4 * i + j < link.cnt; j++) loc[j] = link.var[4 * i + j].loc;
+            reg(sVpc, regSpVsVpcDstReg(i), spVsVpcDstReg(loc[0], loc[1], loc[2], loc[3]));
+        }
+        reg(sVpc, REG_A6XX_VPC_VS_PACK, vpcVsPack(link.maxLoc, link.positionLoc, link.psizeLoc));
+        reg(sVpc, REG_A6XX_VPC_VS_CLIP_CNTL, vpcVsClipCntl(0));
+        reg(sVpc, REG_A6XX_VPC_VS_CLIP_CNTL_V2, vpcVsClipCntl(0));
+        reg(sVpc, REG_A6XX_GRAS_VS_CL_CNTL, grasVsClCntl(0, 0));
+        reg(sVpc, REG_A6XX_PC_VS_OUT_CNTL, pcVsOutCntl(link.maxLoc, link.psizeLoc != kLocNone));
+        reg(sVpc, REG_A6XX_SP_VS_PRIMITIVE_CNTL, spVsPrimitiveCntl(link.cnt));
+        reg(sVpc, REG_A6XX_VPC_VS_LAYER_CNTL, vpcVsLayerCntl());
+        reg(sVpc, REG_A6XX_VPC_VS_LAYER_CNTL_V2, vpcVsLayerCntl());
+        reg(sVpc, REG_A6XX_GRAS_VS_LAYER_CNTL, 0);
+        sVpc.registers(regVpcVaryingInterpMode(0), link.interpMode, kVpcVaryingRegs);
+        sVpc.registers(regVpcVaryingPsReplMode(0), link.psReplMode, kVpcVaryingRegs);
+        reg(sVpc, REG_A6XX_PC_PS_CNTL, 0);
+        if (g7) {
+            gen7::raw(sVpc, 0x8110, 0x2);
+            gen7::raw(sVpc, 0xa9aa, 0);
+        }
+        reg(sVpc, REG_A6XX_VPC_SO_CNTL, 0);
+        reg(sVpc, REG_A6XX_VPC_SO_STREAM_CNTL, 0);
+        reg(sVpc, REG_A6XX_PC_SO_STREAM_CNTL, 0);
+    }
+    const a6xx_threadsize fsThreads = fs.k.doubleThreadsize ? THREAD128 : THREAD64;
+    const uint32_t* ij = fs.ijRegid;
+    const bool needSize = validReg(fs.faceRegid) || fs.fragcoordCompmask != 0;
+    const uint32_t ijbits = ijBits(ij, needSize, false);
+    if (o.fsInputs) {
+        {
+            uint32_t w[1 + kMaxSamplerPrefetch];
+            w[0] = spFsPrefetchCntl(fs.numSamplerPrefetch, !validReg(ij[IJ_PERSP_PIXEL]), fs.prefetchEndOfQuad != 0);
+            if (g7) w[0] |= 0x1ffu << 6 | 0x1ffu << 16;
+            for (uint32_t i = 0; i < fs.numSamplerPrefetch; i++) {
+                const SamplerPrefetch& pf = fs.prefetch[i];
+                w[1 + i] = g7 ? gen7::spFsPrefetchCmd(pf.src, pf.dst, pf.wrmask, pf.half != 0, pf.cmd)
+                              : spFsPrefetchCmd(pf.src, pf.sampId, pf.texId, pf.dst, pf.wrmask, pf.half != 0, pf.cmd);
+            }
+            sFs.registers(REG_A6XX_SP_FS_PREFETCH_CNTL, w, 1 + fs.numSamplerPrefetch);
+            for (uint32_t i = 0; g7 && i < fs.numSamplerPrefetch; i++) {
+                gen7::raw(sFs, gen7::REG_A6XX_SP_FS_BINDLESS_PREFETCH_CMD + i, gen7::spFsBindlessPrefetchCmd(fs.prefetch[i].sampId, fs.prefetch[i].texId));
+            }
+        }
+        regs(sFs, REG_A6XX_HLSQ_CONTROL_1_REG,
+             {hlsqControl1Reg(), hlsqControl2Reg(fs.faceRegid, fs.sampleIdRegid, fs.sampleMaskInRegid, ij[IJ_PERSP_CENTER_RHW]),
+              hlsqControl3Reg(ij[IJ_PERSP_PIXEL], ij[IJ_LINEAR_PIXEL], ij[IJ_PERSP_CENTROID], ij[IJ_LINEAR_CENTROID]),
+              hlsqControl4Reg(ij[IJ_PERSP_SAMPLE], ij[IJ_LINEAR_SAMPLE], fs.fragCoordRegid, validReg(fs.fragCoordRegid) ? fs.fragCoordRegid + 2 : kRegidNone),
+              hlsqControl5Reg()});
+        if (g7) {
+            uint32_t sysvalRegs = 0;
+            for (uint32_t i = 0; i < kIjCount; i++) {
+                if (validReg(ij[i])) sysvalRegs += i == IJ_PERSP_CENTER_RHW ? 1 : 2;
+            }
+            for (uint32_t r : {fs.faceRegid, fs.sampleIdRegid, fs.sampleMaskInRegid}) sysvalRegs += validReg(r) ? 1 : 0;
+            sysvalRegs += validReg(fs.fragCoordRegid) ? 4 : 0;
+            gen7::raw(sFs, 0xa9ae, sysvalRegs | 0x300u);
+        }
+        reg(sFs, REG_A6XX_HLSQ_FS_CNTL_0, hlsqFsCntl0(fsThreads, fs.totalIn != 0));
+        reg(sFs, REG_A6XX_GRAS_CNTL, grasCntl(ijbits, fs.fragcoordCompmask));
+        regs(sFs, REG_A6XX_RB_RENDER_CONTROL0,
+             {rbRenderControl0(ijbits, fs.fragcoordCompmask, fs.totalIn != 0),
+              rbRenderControl1(validReg(fs.faceRegid), validReg(fs.sampleIdRegid), validReg(fs.sampleMaskInRegid), validReg(ij[IJ_PERSP_CENTER_RHW]))});
+        reg(sFs, REG_A6XX_RB_SAMPLE_CNTL, 0);
+        reg(sFs, REG_A6XX_GRAS_LRZ_PS_INPUT_CNTL, 0);
+        reg(sFs, REG_A6XX_GRAS_SAMPLE_CNTL, 0);
+        uint32_t disable[kVpcVarDisableRegs];
+        for (uint32_t i = 0; i < kVpcVarDisableRegs; i++) disable[i] = vpcVarDisable(link.varmask[i]);
+        sFs.registers(regVpcVarDisable(0), disable, kVpcVarDisableRegs);
+        reg(sFs, REG_A6XX_VPC_CNTL_0, vpcCntl0(fs.totalIn, kLocNone, fs.totalIn != 0, kLocNone));
+    }
+    if (o.fsOutputs) {
+        uint32_t components = link.mrtComponents;
+        for (uint32_t i = 0; i < kMaxColorOutputs; i++) {
+            if (((activeColorMask >> i) & 1) == 0) components &= ~(0xfu << (4 * i));
+        }
+        const bool fragDepth = fs.depthRegid != kRegidNone && hasDepth;
+        uint32_t out[3 + kMaxColorOutputs];
+        uint32_t outCount = 0;
+        out[outCount++] = components;
+        out[outCount++] = spFsOutputCntl0(fragDepth ? fs.depthRegid : kRegidNone, kRegidNone, kRegidNone, dual);
+        out[outCount++] = A6XX_SP_FS_OUTPUT_CNTL1_MRT(numRt);
+        for (uint32_t i = 0; i < numOut; i++) {
+            const uint32_t regid = ((activeColorMask >> i) & 1) ? fs.colorRegid[i] : kRegidNone;
+            out[outCount++] = spFsOutputReg(regid, fs.colorHalf[i] != 0);
+        }
+        sFs.registers(REG_A6XX_SP_FS_RENDER_COMPONENTS, out, outCount);
+        regs(sFs, REG_A6XX_RB_FS_OUTPUT_CNTL0,
+             {(fragDepth ? A6XX_RB_FS_OUTPUT_CNTL0_FRAG_WRITES_Z : 0u) | (dual ? A6XX_RB_FS_OUTPUT_CNTL0_DUAL_COLOR_IN_ENABLE : 0u),
+              A6XX_RB_FS_OUTPUT_CNTL1_MRT(numRt), components});
+        if (g7) {
+            const uint32_t none[2] = {0, 0};
+            sFs.registers(0xaa02, none, 2);
+        }
+    }
+}
+
+void emitRastGroupRegs(pm4::Stream& st, const Draw& draw, bool g7, bool ordered, bool orderedSysmem) {
+    reg(st, REG_A6XX_GRAS_CL_CNTL, grasClCntl(true, true, false, false, g7));
+    reg(st, REG_A6XX_GRAS_SU_CNTL, grasSuCntl(draw.cullMode == 1, draw.cullMode == 2, draw.winding == 0));
+    reg(st, REG_A6XX_VPC_POLYGON_MODE, A6XX_VPC_POLYGON_MODE_MODE(POLYMODE6_TRIANGLES));
+    reg(st, REG_A6XX_PC_POLYGON_MODE, A6XX_PC_POLYGON_MODE_MODE(POLYMODE6_TRIANGLES));
+    if (g7) gen7::raw(st, 0x9307, A6XX_VPC_POLYGON_MODE_MODE(POLYMODE6_TRIANGLES));
+    reg(st, REG_A6XX_PC_RASTER_CNTL, 0);
+    if (!g7) reg(st, REG_A6XX_VPC_UNKNOWN_9107, 0);
+    regs(st, REG_A6XX_GRAS_SU_POINT_MINMAX, {grasSuPointMinmax(1, 0xffc0), grasSuPointSize(16)});
+    regs(st, REG_A6XX_GRAS_SU_POLY_OFFSET_SCALE, {0, 0, 0});
+    if (!g7) {
+        reg(st, REG_A6XX_RB_UNKNOWN_8A00, 0);
+        reg(st, REG_A6XX_RB_UNKNOWN_8A10, 0);
+        reg(st, REG_A6XX_RB_UNKNOWN_8A20, 0);
+        reg(st, REG_A6XX_RB_UNKNOWN_8A30, 0);
+    }
+    reg(st, REG_A6XX_GRAS_SC_CNTL,
+        ordered         ? A6XX_GRAS_SC_CNTL_CCUSINGLECACHELINESIZE(2) | A6XX_GRAS_SC_CNTL_SINGLE_PRIM_MODE(FLUSH_PER_OVERLAP)
+        : orderedSysmem ? A6XX_GRAS_SC_CNTL_CCUSINGLECACHELINESIZE(2) | A6XX_GRAS_SC_CNTL_SINGLE_PRIM_MODE(FLUSH_PER_OVERLAP_AND_OVERWRITE)
+                        : grasScCntlSysmem());
+}
+
+void emitViewportGroupRegs(pm4::Stream& st, const Viewport& vp, const Scissor& sc, uint32_t W, uint32_t H) {
+    const ViewportWords v = viewportWords(vp.x, vp.y, vp.width, vp.height, vp.znear, vp.zfar);
+    regs(st, regGrasClVport(REG_A6XX_GRAS_CL_VPORT_XOFFSET, 0), {v.xoffset, v.xscale, v.yoffset, v.yscale, v.zoffset, v.zscale});
+    const uint32_t vx0 = uint32_t(std::max(0.0, std::floor(vp.x))), vy0 = uint32_t(std::max(0.0, std::floor(vp.y)));
+    const uint32_t vx1 = std::min(W, uint32_t(std::ceil(vp.x + vp.width))) - 1, vy1 = std::min(H, uint32_t(std::ceil(vp.y + vp.height))) - 1;
+    regs(st, regGrasScViewportScissor(REG_A6XX_GRAS_SC_VIEWPORT_SCISSOR_TL, 0), {scissorXY(vx0, vy0), scissorXY(vx1, vy1)});
+    const float zmin = float(std::min(vp.znear, vp.zfar)), zmax = float(std::max(vp.znear, vp.zfar));
+    regs(st, regGrasClZClamp(REG_A6XX_GRAS_CL_Z_CLAMP_MIN, 0), {fui(zmin), fui(zmax)});
+    reg(st, REG_A6XX_GRAS_CL_GUARDBAND_CLIP_ADJ, guardbandClipAdj(vp.x + vp.width / 2, vp.width / 2, vp.y + vp.height / 2, -vp.height / 2));
+    regs(st, REG_A6XX_RB_Z_CLAMP_MIN, {fui(zmin), fui(zmax)});
+    regs(st, regGrasScScreenScissor(REG_A6XX_GRAS_SC_SCREEN_SCISSOR_TL, 0), {scissorXY(sc.x, sc.y), scissorXY(sc.x + sc.width - 1, sc.y + sc.height - 1)});
+}
+
+void emitZsaGroupRegs(pm4::Stream& st, const Draw& draw, const RenderPass& pass, const Stage& fs, bool depthTest, bool g7) {
+    const StencilState& dSt = draw.stencil;
+    regs(st, REG_A6XX_RB_BLEND_RED_F32, {fui(draw.blendColor[0]), fui(draw.blendColor[1]), fui(draw.blendColor[2]), fui(draw.blendColor[3]), 0});
+    const bool stencilWrites = dSt.enabled && (dSt.front.writeMask != 0 || dSt.back.writeMask != 0);
+    const a6xx_ztest_mode zmode = pass.depth == nullptr ? (g7 ? A6XX_LATE_Z : A6XX_EARLY_Z)
+                                  : (!depthTest && !dSt.enabled) || (fs.hasKill && (draw.depth.write || stencilWrites)) || fs.depthRegid != kRegidNone
+                                      ? A6XX_LATE_Z
+                                      : A6XX_EARLY_Z;
+    const uint32_t depthCntl = pass.depth == nullptr ? 0u
+                               : (depthTest ? A6XX_RB_DEPTH_CNTL_Z_TEST_ENABLE | A6XX_RB_DEPTH_CNTL_Z_READ_ENABLE : 0u) |
+                                     (depthTest && draw.depth.write ? A6XX_RB_DEPTH_CNTL_Z_WRITE_ENABLE : 0u) |
+                                     A6XX_RB_DEPTH_CNTL_ZFUNC(adreno_compare_func(draw.depth.compare));
+    regs(st, REG_A6XX_RB_DEPTH_PLANE_CNTL,
+         {A6XX_RB_DEPTH_PLANE_CNTL_Z_MODE(zmode), depthCntl | (g7 ? A6XX_RB_DEPTH_CNTL_Z_CLAMP_ENABLE : 0u)});
+    regs(st, REG_A6XX_GRAS_SU_DEPTH_CNTL,
+         {depthTest && pass.depth != nullptr ? A6XX_GRAS_SU_DEPTH_CNTL_Z_TEST_ENABLE : 0u,
+          dSt.enabled ? A6XX_GRAS_SU_STENCIL_CNTL_STENCIL_ENABLE : 0u});
+    reg(st, REG_A6XX_GRAS_SU_DEPTH_PLANE_CNTL, A6XX_GRAS_SU_DEPTH_PLANE_CNTL_Z_MODE(zmode));
+    if (dSt.enabled) {
+        const StencilFace &f = dSt.front, &bk = dSt.back;
+        reg(st, REG_A6XX_RB_STENCIL_CONTROL,
+            A6XX_RB_STENCIL_CONTROL_STENCIL_ENABLE | A6XX_RB_STENCIL_CONTROL_STENCIL_ENABLE_BF | A6XX_RB_STENCIL_CONTROL_STENCIL_READ |
+                A6XX_RB_STENCIL_CONTROL_FUNC(adreno_compare_func(f.compare)) | A6XX_RB_STENCIL_CONTROL_FAIL(adreno_stencil_op(f.stencilFail)) |
+                A6XX_RB_STENCIL_CONTROL_ZPASS(adreno_stencil_op(f.pass)) | A6XX_RB_STENCIL_CONTROL_ZFAIL(adreno_stencil_op(f.depthFail)) |
+                A6XX_RB_STENCIL_CONTROL_FUNC_BF(adreno_compare_func(bk.compare)) | A6XX_RB_STENCIL_CONTROL_FAIL_BF(adreno_stencil_op(bk.stencilFail)) |
+                A6XX_RB_STENCIL_CONTROL_ZPASS_BF(adreno_stencil_op(bk.pass)) | A6XX_RB_STENCIL_CONTROL_ZFAIL_BF(adreno_stencil_op(bk.depthFail)));
+        regs(st, REG_A6XX_RB_STENCILREF, {(dSt.frontReference & 0xffu) | (dSt.backReference & 0xffu) << 8,
+                                          (f.readMask & 0xffu) | (bk.readMask & 0xffu) << 8,
+                                          (f.writeMask & 0xffu) | (bk.writeMask & 0xffu) << 8});
+    } else {
+        reg(st, REG_A6XX_RB_STENCIL_CONTROL, 0);
+        regs(st, REG_A6XX_RB_STENCILREF, {0, 0, 0});
+    }
+    regs(st, REG_A6XX_RB_Z_BOUNDS_MIN, {fui(0.0f), fui(1.0f)});
+}
+
+bool sameViewportKey(const PassDrawState::ViewportKey& a, const PassDrawState::ViewportKey& b) {
+    return a.x == b.x && a.y == b.y && a.width == b.width && a.height == b.height &&
+           a.znear == b.znear && a.zfar == b.zfar &&
+           a.scX == b.scX && a.scY == b.scY && a.scW == b.scW && a.scH == b.scH &&
+           a.winW == b.winW && a.winH == b.winH;
+}
+
+bool sameStencilFace(const StencilFace& a, const StencilFace& b) {
+    return a.compare == b.compare && a.stencilFail == b.stencilFail && a.depthFail == b.depthFail &&
+           a.pass == b.pass && a.readMask == b.readMask && a.writeMask == b.writeMask;
+}
+
+bool sameZsaKey(const PassDrawState::ZsaKey& a, const PassDrawState::ZsaKey& b) {
+    if (a.blendColor[0] != b.blendColor[0] || a.blendColor[1] != b.blendColor[1] ||
+        a.blendColor[2] != b.blendColor[2] || a.blendColor[3] != b.blendColor[3] ||
+        a.depthCompare != b.depthCompare || a.depthWrite != b.depthWrite ||
+        a.hasDepth != b.hasDepth || a.g7 != b.g7 || a.fsKillOrDepth != b.fsKillOrDepth ||
+        a.stencil.enabled != b.stencil.enabled) {
+        return false;
+    }
+    if (!a.stencil.enabled) return true;
+    return a.stencil.frontReference == b.stencil.frontReference &&
+           a.stencil.backReference == b.stencil.backReference &&
+           sameStencilFace(a.stencil.front, b.stencil.front) &&
+           sameStencilFace(a.stencil.back, b.stencil.back);
+}
+
+bool allocGroupStream(StateGroups* groups, const pm4::Stream& s, uint64_t* outAddr, uint32_t* outCount, std::string* why) {
+    const uint32_t nWords = uint32_t(s.size());
+    if (nWords == 0) {
+        *outAddr = 0;
+        *outCount = 0;
+        return true;
+    }
+    uint8_t* cpu = nullptr;
+    if (!groups->alloc(4u * nWords, 64, outAddr, &cpu, why)) return false;
+    std::memcpy(cpu, s.words().data(), 4ull * nWords);
+    *outCount = nWords;
+    return true;
+}
+
+bool emitStageTexGroup(const Stage& stage, uint32_t numTex, uint32_t numSamp, const Bindings& b, const RenderPass& pass,
+                       const GmemPlan* gmem, PassDrawState::TexCache& cache, StateGroups& groups, bool isFs,
+                       uint64_t* outAddr, uint32_t* outCount, std::string* why) {
+    const Kernel& k = stage.k;
+    auto name = [&]() { return std::string(stageName(stage)); };
+    uint32_t sampPresentMask = 0;
+    bool hit = cache.valid && cache.kernel == &k && cache.numTex == numTex && cache.numSamp == numSamp &&
+               cache.nullMask == b.nullMask && cache.gmem == (gmem != nullptr) &&
+               (gmem == nullptr || cache.gmemBinW == gmem->binW);
+    if (hit) {
+        for (uint32_t t = 0; t < numTex; t++) {
+            const KernelTexture& kt = k.textures[t];
+            if (kt.kind != kTexSampled) continue;
+            if (kt.fbTarget != 0) {
+                const Attachment a = attachmentOf(pass, kt.fbTarget - 1u);
+                if (a.texture == nullptr) {
+                    return refuse(why, name() + " reads [[color(" + n(kt.fbTarget - 1u) + ")]] through framebuffer fetch and the pass has no colour attachment " +
+                                           n(kt.fbTarget - 1u));
+                }
+                if (a.slice != 0) {
+                    return refuse(why, name() + " reads [[color(" + n(kt.fbTarget - 1u) + ")]] through framebuffer fetch from slice " + n(a.slice) +
+                                           ": a fetch from a layer, face or plane past the first is not served");
+                }
+                if (cache.textures[t] != a.texture) { hit = false; break; }
+            } else {
+                const Texture* tex = t < b.textures.size() ? b.textures[t] : nullptr;
+                if (tex == nullptr) {
+                    return refuse(why, name() + ": no texture bound at index " + n(t));
+                }
+                if (cache.textures[t] != tex) { hit = false; break; }
+            }
+        }
+    }
+    if (hit) {
+        for (uint32_t m = 0; m < numSamp; m++) {
+            if (((k.samplerMask >> m) & 1) == 0) continue;
+            const Sampler* sm = m < b.samplers.size() ? b.samplers[m] : nullptr;
+            if (sm != nullptr) {
+                sampPresentMask |= 1u << m;
+                if (((cache.sampPresentMask >> m) & 1) == 0 ||
+                    std::memcmp(cache.sampWords[m], sm->words, 16) != 0) {
+                    hit = false;
+                    break;
+                }
+            } else if ((cache.sampPresentMask >> m) & 1) {
+                hit = false;
+                break;
+            }
+        }
+    }
+    if (hit && cache.sampPresentMask == sampPresentMask) {
+        *outAddr = cache.addr;
+        *outCount = cache.words;
+        return true;
+    }
+
+    // Cache miss: validate and write only numTex * 64 + numSamp * 16 bytes directly via drawAlloc.
+    const uint32_t texBytes = numTex * 64;
+    const uint32_t sampBytes = numSamp * 16;
+    uint64_t texGpu = 0, sampGpu = 0;
+    uint8_t* texCpu = nullptr;
+    if (!groups.alloc(texBytes + sampBytes, 64, &texGpu, &texCpu, why)) return false;
+    sampGpu = texGpu + texBytes;
+    uint8_t* sampCpu = texCpu + texBytes;
+
+    for (uint32_t t = 0; t < numTex; t++) {
+        const KernelTexture& kt = k.textures[t];
+        if (kt.kind != kTexSampled) {
+            std::memset(texCpu + t * 64, 0, 64);
+            cache.textures[t] = nullptr;
+            continue;
+        }
+        if (kt.fbTarget != 0) {
+            const Attachment a = attachmentOf(pass, kt.fbTarget - 1u);
+            if (a.texture == nullptr) {
+                return refuse(why, name() + " reads [[color(" + n(kt.fbTarget - 1u) + ")]] through framebuffer fetch and the pass has no colour attachment " +
+                                       n(kt.fbTarget - 1u));
+            }
+            if (a.slice != 0) {
+                return refuse(why, name() + " reads [[color(" + n(kt.fbTarget - 1u) + ")]] through framebuffer fetch from slice " + n(a.slice) +
+                                       ": a fetch from a layer, face or plane past the first is not served");
+            }
+            TexConst d = a.texture->levelDescriptor(a.level);
+            if (gmem != nullptr) {
+                d.dword[0] &= ~(A6XX_TEX_CONST_0_TILE_MODE__MASK | A6XX_TEX_CONST_0_SWAP__MASK);
+                d.dword[0] |= A6XX_TEX_CONST_0_TILE_MODE(TILE6_2);
+                d.dword[2] = A6XX_TEX_CONST_2_TYPE(A6XX_TEX_2D) | A6XX_TEX_CONST_2_PITCH(gmem->binW * a.texture->info().bytesPerPixel);
+                d.dword[3] = 0;
+                d.dword[4] = gmem->base[kt.fbTarget - 1u];
+                d.dword[5] &= A6XX_TEX_CONST_5_DEPTH__MASK;
+                for (uint32_t w = 6; w < 16; w++) d.dword[w] = 0;
+            }
+            std::memcpy(texCpu + t * 64, d.dword, 64);
+            cache.textures[t] = a.texture;
+            continue;
+        }
+        if (t >= b.textures.size() || b.textures[t] == nullptr) {
+            return refuse(why, name() + ": no texture bound at index " + n(t));
+        }
+        const Texture* tex = b.textures[t];
+        if (!kt.isNull && ((b.nullMask >> t) & 1) == 0) {
+            if (!tex->isShaped(kt)) {
+                return refuse(why, name() + " samples texture " + n(t) + " as " +
+                                       (kt.dim == kTexDim1D ? "1D" : kt.dim == kTexDim2D ? "2D" : kt.dim == kTexDim3D ? "3D" : kt.dim == kTexDimCube ? "a cube" : kt.dim == kTexDimMS ? "2D multisample" : "another kind") +
+                                       (kt.isArray ? " array" : "") + " and texture " + n(t) + " is of type " + n(uint32_t(tex->type())) +
+                                       ": 1D, 2D, 2D array, 2D multisample, cube and 3D, each as itself, are served in a draw");
+            }
+            if (kt.element != tex->info().element) {
+                return refuse(why, "texture " + n(t) + " is " + tex->info().name + " (" + elementOf(tex->info().element) + "); " + name() + " reads it as texture2d<" +
+                                       elementOf(kt.element) + ">");
+            }
+            if ((tex->usage() & kTextureUsageRead) == 0) {
+                return refuse(why, "texture " + n(t) + " was made without shader-read usage; " + name() + " samples it");
+            }
+        }
+        std::memcpy(texCpu + t * 64, tex->sampledDescriptor().dword, 64);
+        cache.textures[t] = tex;
+    }
+    sampPresentMask = 0;
+    for (uint32_t m = 0; m < numSamp; m++) {
+        if (((k.samplerMask >> m) & 1) == 0 || m >= b.samplers.size() || b.samplers[m] == nullptr) {
+            std::memset(sampCpu + m * 16, 0, 16);
+            continue;
+        }
+        sampPresentMask |= 1u << m;
+        std::memcpy(sampCpu + m * 16, b.samplers[m]->words, 16);
+        std::memcpy(cache.sampWords[m], b.samplers[m]->words, 16);
+    }
+
+    if (tDrawGroup.size() != 0) tDrawGroup.clear();
+    const uint32_t opcode = isFs ? uint32_t(CP_LOAD_STATE6_FRAG) : uint32_t(CP_LOAD_STATE6_GEOM);
+    const a6xx_state_block sb = isFs ? SB6_FS_TEX : SB6_VS_TEX;
+    const uint32_t regSamp = isFs ? REG_A6XX_SP_FS_TEX_SAMP : REG_A6XX_SP_VS_TEX_SAMP;
+    const uint32_t regConst = isFs ? REG_A6XX_SP_FS_TEX_CONST : REG_A6XX_SP_VS_TEX_CONST;
+    const uint32_t regCount = isFs ? REG_A6XX_SP_FS_TEX_COUNT : REG_A6XX_SP_VS_TEX_COUNT;
+    uint32_t w[3] = {loadState6_0(0, ST6_SHADER, SS6_INDIRECT, sb, numSamp), CP_LOAD_STATE6_1_EXT_SRC_ADDR(uint32_t(sampGpu)),
+                     CP_LOAD_STATE6_2_EXT_SRC_ADDR_HI(uint32_t(sampGpu >> 32))};
+    tDrawGroup.packet(opcode, w, 3);
+    reg64(tDrawGroup, regSamp, sampGpu);
+    uint32_t tc[3] = {loadState6_0(0, ST6_CONSTANTS, SS6_INDIRECT, sb, numTex), CP_LOAD_STATE6_1_EXT_SRC_ADDR(uint32_t(texGpu)),
+                      CP_LOAD_STATE6_2_EXT_SRC_ADDR_HI(uint32_t(texGpu >> 32))};
+    tDrawGroup.packet(opcode, tc, 3);
+    reg64(tDrawGroup, regConst, texGpu);
+    reg(tDrawGroup, regCount, numTex);
+    if (!allocGroupStream(&groups, tDrawGroup, outAddr, outCount, why)) return false;
+
+    cache.valid = true;
+    cache.kernel = &k;
+    cache.numTex = numTex;
+    cache.numSamp = numSamp;
+    cache.nullMask = b.nullMask;
+    cache.gmem = gmem != nullptr;
+    cache.gmemBinW = gmem != nullptr ? gmem->binW : 0;
+    cache.sampPresentMask = sampPresentMask;
+    cache.addr = *outAddr;
+    cache.words = *outCount;
+    return true;
+}
+
+bool emitGroupedDraw(pm4::Stream& stream, const Program& program, const ProgramMemo::StaticInfo& si,
+                     const RenderPass& pass, const Draw& draw, const Bindings& vsBindings, const Bindings& fsBindings,
+                     uint64_t vsProgram, uint64_t fsProgram, uint64_t table, uint8_t* tableCpu, std::string* why,
+                     const Options& o, const GmemPlan* gmem, bool afterFetch, StateGroups* groups) {
+    drawprof::Clock clock;
+    if (drawprof::inDual) clock.last = 0;
+    if (tDrawGroup.chipId() != stream.chipId()) tDrawGroup = pm4::Stream(stream.chipId());
+    const bool g7 = stream.gen7();
+    const Stage& vs = program.vs;
+    const Stage& fs = program.fs;
+
+    static thread_local PassDrawState tLocalPs;
+    if (groups->passState == nullptr) tLocalPs.reset();
+    PassDrawState& ps = groups->passState != nullptr ? *groups->passState : tLocalPs;
+    struct LocalPsGuard {
+        PassDrawState* p;
+        ~LocalPsGuard() {
+            if (p != nullptr) {
+                p->lastPipeHolder.reset();
+                p->lastMemo = nullptr;
+            }
+        }
+    } localPsGuard{groups->passState == nullptr ? &tLocalPs : nullptr};
+
+    uint8_t activeColorMask = 0;
+    for (uint32_t i = 0; i < kMaxColorOutputs; i++) {
+        if ((si.fsColorMask >> i) == 0) break;
+        if (((si.fsColorMask >> i) & 1) == 0) continue;
+        if ((i == 1 && fs.dualSrcBlend) || attachmentOf(pass, i).texture != nullptr) activeColorMask |= 1u << i;
+    }
+
+    // --- private memory check (only when a stage actually uses private memory) ---
+    PrivateMemory vsPm{}, fsPm{};
+    if (si.hasVsPvtMem) {
+        const PrivateMemory& pm = vsBindings.privateMemory;
+        if (pm.address == 0) {
+            return refuse(why, std::string(stageName(vs)) + " wants " + n(vs.k.pvtmemSize) + " bytes of private memory a fiber and none is bound");
+        }
+        if (pm.perFiber < vs.k.pvtmemSize || pm.perWave != vs.k.pvtmemPerWave || pm.address % 32 != 0) {
+            return refuse(why, std::string(stageName(vs)) + " wants " + n(vs.k.pvtmemSize) + " bytes a fiber" + (vs.k.pvtmemPerWave ? " laid out a wave" : "") +
+                                   ": the private memory bound has " + n(pm.perFiber) + (pm.perWave ? " laid out a wave" : "") + " at " + n(pm.address));
+        }
+        vsPm = pm;
+    }
+    if (si.hasFsPvtMem) {
+        const PrivateMemory& pm = fsBindings.privateMemory;
+        if (pm.address == 0) {
+            return refuse(why, std::string(stageName(fs)) + " wants " + n(fs.k.pvtmemSize) + " bytes of private memory a fiber and none is bound");
+        }
+        if (pm.perFiber < fs.k.pvtmemSize || pm.perWave != fs.k.pvtmemPerWave || pm.address % 32 != 0) {
+            return refuse(why, std::string(stageName(fs)) + " wants " + n(fs.k.pvtmemSize) + " bytes a fiber" + (fs.k.pvtmemPerWave ? " laid out a wave" : "") +
+                                   ": the private memory bound has " + n(pm.perFiber) + (pm.perWave ? " laid out a wave" : "") + " at " + n(pm.address));
+        }
+        fsPm = pm;
+    }
+
+    // --- target & attachment compatibility ---
+    if (!groups->passChecked && !checkTarget(pass, why)) return false;
+    const Texture* firstAtt = firstAttachment(pass);
+    const uint32_t samples = firstAtt->samples();
+    const bool dual = fs.dualSrcBlend != 0;
+    const uint32_t numRt = dual ? 1u : std::max<uint32_t>(fs.numColorOutputs, 1);
+    const uint32_t numOut = dual ? 2u : numRt;
+
+    BlendWords blends[kMaxColorOutputs] = {};
+    uint32_t blendMask = 0;
+    for (uint32_t i = 0; i < numRt; i++) {
+        if (((activeColorMask >> i) & 1) == 0) continue;
+        const Texture* t = attachmentOf(pass, i).texture;
+        if (t == nullptr) {
+            return refuse(why, std::string(stageName(fs)) + " writes [[color(" + n(i) + ")]] and the pass has no colour attachment " + n(i));
+        }
+        const FormatInfo& f = t->info();
+        const uint8_t fsClass = si.fsColorClass[i];
+        const uint8_t formatClass = f.element == kElemFloat ? kElemFloat : kElemUint;
+        if ((fsClass == kElemFloat) != (formatClass == kElemFloat)) {
+            return refuse(why, std::string(stageName(fs)) + " returns " + (fsClass == kElemFloat ? "floats" : "integers") + " into " + f.name +
+                                   (i != 0 ? " (colour attachment " + n(i) + ")" : std::string()) + ", which holds " +
+                                   (formatClass == kElemFloat ? "floats" : "integers"));
+        }
+        const ColorBlend& cb = i == 0 ? program.blend : program.moreBlend[i - 1];
+        if (cb.enabled && !dual) {
+            const uint32_t factors[4] = {cb.srcRgb, cb.dstRgb, cb.srcAlpha, cb.dstAlpha};
+            static const char* const kWhich[4] = {"source RGB", "destination RGB", "source alpha", "destination alpha"};
+            for (int fk = 0; fk < 4; fk++) {
+                if (factors[fk] >= 15 && factors[fk] <= 18) {
+                    return refuse(why, std::string("the ") + kWhich[fk] + " blend factor " + n(factors[fk]) + " reads a second source colour, and " +
+                                           stageName(fs) + " writes none ([[color(0), index(1)]])");
+                }
+            }
+        }
+        if (!blendWords(cb, f, &blends[i], why)) {
+            return i == 0 ? false : refuse(why, "colour attachment " + n(i) + ": " + *why);
+        }
+        if (blends[i].enabled) blendMask |= 1u << i;
+    }
+
+    // --- per-draw dynamic validation ---
+    for (int i = 0; i < 4; i++) {
+        if (!std::isfinite(draw.blendColor[i])) {
+            return refuse(why, "a blend colour with a non-finite channel (channel " + n(uint32_t(i)) + ")");
+        }
+    }
+    if (draw.depth.compare > 7) {
+        return refuse(why, "depth compare function " + n(draw.depth.compare) + ": MTLCompareFunction runs Never 0 to Always 7");
+    }
+    const bool depthTest = draw.depth.compare != 7 || draw.depth.write;
+    const StencilState& st = draw.stencil;
+    if (st.enabled && pass.stencil == nullptr) {
+        return refuse(why, "a stencil test with no stencil attachment");
+    }
+    if (st.enabled) {
+        for (const StencilFace* f : {&st.front, &st.back}) {
+            if (f->compare > 7 || f->stencilFail > 7 || f->depthFail > 7 || f->pass > 7) {
+                return refuse(why, "a stencil face of compare " + n(f->compare) + " and operations " + n(f->stencilFail) + " / " + n(f->depthFail) + " / " + n(f->pass) +
+                                       ": MTLCompareFunction and MTLStencilOperation run 0 to 7");
+            }
+        }
+    }
+    if (depthTest && pass.depth == nullptr) {
+        return refuse(why, "a depth test (compare " + n(draw.depth.compare) + (draw.depth.write ? ", write" : "") + ") with no depth attachment");
+    }
+    pc_di_primtype prim = DI_PT_TRILIST;
+    switch (draw.primitive) {
+    case Primitive::kTriangle: prim = DI_PT_TRILIST; break;
+    case Primitive::kTriangleStrip: prim = DI_PT_TRISTRIP; break;
+    case Primitive::kLine: prim = DI_PT_LINELIST; break;
+    case Primitive::kLineStrip: prim = DI_PT_LINESTRIP; break;
+    case Primitive::kPoint: prim = DI_PT_POINTLIST; break;
+    default:
+        return refuse(why, "primitive " + n(uint32_t(draw.primitive)) + ": MTLPrimitiveType is Point (0), Line (1), LineStrip (2), Triangle (3) or TriangleStrip (4)");
+    }
+    const bool indirect = draw.indirect != nullptr;
+    if (indirect) {
+        const uint64_t words = draw.indexBuffer != nullptr ? 5 : 4;
+        if (draw.indirectOffset % 4 != 0 || draw.indirectOffset > draw.indirect->length() ||
+            4 * words > draw.indirect->length() - draw.indirectOffset) {
+            return refuse(why, "an indirect draw's arguments at " + n(draw.indirectOffset) + " of a " + n(draw.indirect->length()) + "-byte buffer: " + n(words) +
+                                   " words inside it, at a multiple of 4");
+        }
+        if (vs.k.driverParamsOffsetVec4 == 0) {
+            return refuse(why, std::string(stageName(vs)) + " reads its base vertex and instance from c0, which an indirect draw cannot write (DST_OFF 0 is none)");
+        }
+    } else if (draw.vertexCount == 0) {
+        return refuse(why, "a draw of 0 vertices");
+    } else if (draw.instanceCount == 0) {
+        return refuse(why, "a draw of 0 instances");
+    }
+    if (draw.visibilityMode > 2) {
+        return refuse(why, "visibility result mode " + n(draw.visibilityMode) + ": MTLVisibilityResultMode is Disabled (0), Boolean (1) or Counting (2)");
+    }
+    if (draw.visibilityMode != 0) {
+        if (draw.visibility == nullptr) {
+            return refuse(why, "a visibility result mode and no visibility result buffer in the pass");
+        }
+        if (draw.visibilityOffset % 8 != 0 || draw.visibilityOffset > draw.visibility->length() ||
+            8 > draw.visibility->length() - draw.visibilityOffset) {
+            return refuse(why, "a visibility result at offset " + n(draw.visibilityOffset) + ": a multiple of 8 with its 8 bytes inside the " +
+                                   n(draw.visibility->length()) + "-byte buffer");
+        }
+    }
+    uint64_t maxIndices = 0;
+    if (draw.indexBuffer != nullptr) {
+        if (draw.indexType > 1) {
+            return refuse(why, "index type " + n(draw.indexType) + ": MTLIndexType is UInt16 (0) or UInt32 (1)");
+        }
+        const uint32_t indexSize = draw.indexType == 0 ? 2 : 4;
+        if (draw.indexOffset % indexSize != 0 || draw.indexOffset > draw.indexBuffer->length()) {
+            return refuse(why, "an index buffer offset of " + n(draw.indexOffset) + ": a multiple of the index size (" + n(indexSize) + ") inside the buffer");
+        }
+        maxIndices = (draw.indexBuffer->length() - draw.indexOffset) / indexSize;
+        if (!indirect && draw.vertexCount > maxIndices) {
+            return refuse(why, "a draw of " + n(draw.vertexCount) + " indices from an index buffer holding " + n(maxIndices) + " past its offset");
+        }
+        if (draw.baseVertex < 0) {
+            return refuse(why, "a base vertex of " + std::to_string(draw.baseVertex) + ": a negative one is not served (VFD_INDEX_OFFSET is added unsigned)");
+        }
+        if (maxIndices > 0xffffffffull) maxIndices = 0xffffffffull;
+    }
+    if (draw.cullMode > 2 || draw.winding > 1) {
+        return refuse(why, "cull mode " + n(draw.cullMode) + ", winding " + n(draw.winding) + ": MTLCullMode is 0 to 2, MTLWinding 0 or 1");
+    }
+    const auto [W, H] = windowOf(pass);
+    const Viewport& vp = draw.viewport;
+    if (!finite(vp.x) || !finite(vp.y) || !finite(vp.width) || !finite(vp.height) || !finite(vp.znear) || !finite(vp.zfar)) {
+        return refuse(why, "a viewport with a non-finite value");
+    }
+    if (!(vp.width > 0.0) || !(vp.height > 0.0)) {
+        return refuse(why, "a viewport of " + n(uint64_t(std::max(vp.width, 0.0))) + " x " + n(uint64_t(std::max(vp.height, 0.0))) + " pixels: both sides must be positive");
+    }
+    if (vp.x >= double(W) || vp.y >= double(H) || vp.x + vp.width <= 0.0 || vp.y + vp.height <= 0.0) {
+        return refuse(why, "viewport (" + std::to_string(vp.x) + ", " + std::to_string(vp.y) + ", " + std::to_string(vp.width) + ", " + std::to_string(vp.height) +
+                               ") covers no pixel of the " + n(W) + " x " + n(H) + " target");
+    }
+    Scissor sc = draw.scissor;
+    if (sc.width == 0) {
+        sc = Scissor{0, 0, W, H};
+    } else if (sc.height == 0) {
+        return refuse(why, "a scissor of " + n(sc.width) + " x 0 pixels: an empty scissor draws nothing (width 0 means the whole target)");
+    } else if (uint64_t(sc.x) + sc.width > W || uint64_t(sc.y) + sc.height > H) {
+        return refuse(why, "scissor (" + n(sc.x) + ", " + n(sc.y) + ", " + n(sc.width) + ", " + n(sc.height) + ") lies outside the " + n(W) + " x " + n(H) + " target");
+    }
+    clock.mark(drawprof::kCheck);
+
+    // --- vertex attributes & VB group (10) ---
+    uint32_t newCount[PassDrawState::kNumGroups] = {};
+    uint64_t newAddr[PassDrawState::kNumGroups] = {};
+    VertexFetch fetch;
+    if (si.vsAttrCount != 0) {
+        if (!vertexFetch(vs, program.vertexDescriptor, draw, vsBindings, &fetch, why)) return false;
+        if (o.vfd) {
+            PassDrawState::VbEntry curVb[kMaxVertexBuffers];
+            uint32_t vbN = 0;
+            for (uint32_t bi = 0; bi < kMaxVertexBuffers; bi++) {
+                if (!fetch.used[bi]) continue;
+                curVb[vbN++] = PassDrawState::VbEntry{bi, fetch.size[bi], fetch.stride[bi], fetch.base[bi]};
+            }
+            bool vbHit = ps.hasVb && ps.vbCount == vbN;
+            for (uint32_t i = 0; vbHit && i < vbN; i++) {
+                const auto &a = curVb[i], &bk = ps.vb[i];
+                if (a.bi != bk.bi || a.size != bk.size || a.stride != bk.stride || a.base != bk.base) vbHit = false;
+            }
+            if (vbHit) {
+                newAddr[gVb] = ps.vbAddr;
+                newCount[gVb] = ps.vbWords;
+            } else {
+                tDrawGroup.clear();
+                for (uint32_t i = 0; i < vbN; i++) {
+                    const auto& e = curVb[i];
+                    regs(tDrawGroup, regVfdFetchBase(e.bi), {uint32_t(e.base), uint32_t(e.base >> 32), e.size, e.stride});
+                }
+                if (!allocGroupStream(groups, tDrawGroup, &newAddr[gVb], &newCount[gVb], why)) return false;
+                ps.hasVb = true;
+                ps.vbCount = vbN;
+                for (uint32_t i = 0; i < vbN; i++) ps.vb[i] = curVb[i];
+                ps.vbAddr = newAddr[gVb];
+                ps.vbWords = newCount[gVb];
+            }
+        }
+    }
+
+    // --- pipeline draw-state groups (0, 1, 7, 8, 28, 29) ---
+    groups->grouped = true;
+    const uint32_t totalIbos = std::max(si.vsIboCount, si.fsIboCount > program.fsIboBase ? si.fsIboCount : 0u);
+    uint32_t attached = 0;
+    for (uint32_t i = 0; i < kMaxColorOutputs; i++) attached |= attachmentOf(pass, i).texture != nullptr ? 1u << i : 0u;
+    const uint32_t keyWord0 = attached | (pass.depth != nullptr ? 1u : 0u) << 8 | (g7 ? 1u : 0u) << 9 | (dual ? 1u : 0u) << 10 |
+                              numRt << 12 | blendMask << 16;
+    const bool zeroFsTexInCfg = o.programConfig && o.fsTextures && si.fsNumTex == 0;
+    const bool zeroVsTexInCfg = o.programConfig && o.vsTextures && si.vsNumTex == 0;
+    const uint32_t keyWord1 = uint32_t(o.programConfig) | uint32_t(o.programVs) << 1 | uint32_t(o.programFs) << 2 |
+                              uint32_t(o.vfd) << 3 | uint32_t(o.vpc) << 4 | uint32_t(o.fsInputs) << 5 |
+                              uint32_t(o.fsOutputs) << 6 | uint32_t(o.blendZsa) << 7 |
+                              uint32_t(zeroFsTexInCfg) << 8 | uint32_t(zeroVsTexInCfg) << 9 |
+                              uint32_t(activeColorMask) << 16;
+
+    uint64_t pipeAddress[ProgramMemo::kPipelineGroups] = {};
+    uint32_t pipeCount[ProgramMemo::kPipelineGroups] = {};
+    std::shared_ptr<Buffer> pipeHolder;
+
+    auto sameBlend = [](const ColorBlend& a, const ColorBlend& b) {
+        return a.enabled == b.enabled && a.rgbOp == b.rgbOp && a.alphaOp == b.alphaOp &&
+               a.srcRgb == b.srcRgb && a.dstRgb == b.dstRgb && a.srcAlpha == b.srcAlpha &&
+               a.dstAlpha == b.dstAlpha && a.writeMask == b.writeMask;
+    };
+    auto samePvt = [](const PrivateMemory& a, const PrivateMemory& b) {
+        return a.address == b.address && a.perFiber == b.perFiber && a.perSp == b.perSp && a.perWave == b.perWave;
+    };
+
+    bool fastPipeHit = ps.hasLastPipe && ps.lastMemo == program.memo.get() &&
+                       ps.lastVsProgram == vsProgram && ps.lastFsProgram == fsProgram &&
+                       ps.lastPipeKey0 == keyWord0 && ps.lastPipeKey1 == keyWord1 &&
+                       (!si.hasVsPvtMem || samePvt(ps.lastVsPvt, vsPm)) &&
+                       (!si.hasFsPvtMem || samePvt(ps.lastFsPvt, fsPm)) &&
+                       sameBlend(ps.lastBlend, program.blend) &&
+                       ps.lastMoreBlendCount == numRt - 1 &&
+                       !ps.lastHasAttrs && si.vsAttrCount == 0 &&
+                       ps.lastPipeHolder != nullptr;
+    if (fastPipeHit && numRt > 1) {
+        for (uint32_t i = 0; i < numRt - 1; i++) {
+            if (!sameBlend(ps.lastMoreBlend[i], program.moreBlend[i])) { fastPipeHit = false; break; }
+        }
+    }
+
+    if (fastPipeHit) {
+        pipeHolder = ps.lastPipeHolder;
+        std::memcpy(pipeAddress, ps.pipeAddress, sizeof pipeAddress);
+        std::memcpy(pipeCount, ps.pipeCount, sizeof pipeCount);
+    } else {
+        uint32_t keyBuf[192];
+        uint32_t keyLen = 0;
+        auto pushKey = [&](uint32_t v) { keyBuf[keyLen++] = v; };
+        pushKey(uint32_t(groups->domain));
+        pushKey(uint32_t(groups->domain >> 32));
+        pushKey(keyWord0);
+        pushKey(keyWord1);
+        pushKey(totalIbos);
+        pushKey(uint32_t(vsProgram));
+        pushKey(uint32_t(vsProgram >> 32));
+        pushKey(uint32_t(fsProgram));
+        pushKey(uint32_t(fsProgram >> 32));
+        for (const PrivateMemory& pm : {vsPm, fsPm}) {
+            pushKey(uint32_t(pm.address));
+            pushKey(uint32_t(pm.address >> 32));
+            pushKey(pm.perFiber);
+            pushKey(pm.perSp);
+            pushKey(uint32_t(pm.perWave));
+        }
+        for (uint32_t i = 0; i < numRt; i++) {
+            pushKey(blends[i].mrtControl);
+            pushKey(blends[i].mrtBlendControl);
+        }
+        pushKey(fetch.count);
+        for (uint32_t loc = 0; loc < fetch.count; loc++) {
+            pushKey(fetch.decode[loc]);
+            pushKey(fetch.stepRate[loc]);
+            pushKey(fetch.dest[loc]);
+        }
+        uint64_t keyHash = 0xcbf29ce484222325ull;
+        for (uint32_t i = 0; i < keyLen; i++) keyHash = (keyHash ^ keyBuf[i]) * 0x100000001b3ull;
+
+        bool build = true;
+        {
+            std::lock_guard<std::mutex> g(program.memo->lock);
+            for (auto& s : program.memo->groupSets) {
+                if (s->keyHash == keyHash && s->key.size() == keyLen && std::memcmp(s->key.data(), keyBuf, 4ull * keyLen) == 0) {
+                    pipeHolder = s->holder.lock();
+                    if (pipeHolder == nullptr) break;
+                    std::memcpy(pipeAddress, s->address, sizeof pipeAddress);
+                    std::memcpy(pipeCount, s->count, sizeof pipeCount);
+                    build = false;
+                    break;
+                }
+            }
+        }
+        if (build) {
+            Linkage link{};
+            if (!render::link(vs, fs, &link, why)) return false;
+            if (link.cnt == 0 || link.cnt > kMaxStageOutputs || link.positionLoc == kLocNone || link.maxLoc == 0) {
+                return refuse(why, "the link of " + std::string(stageName(vs)) + " and " + stageName(fs) + " has no position entry");
+            }
+            for (pm4::Stream& s : tPipe) {
+                if (s.chipId() != stream.chipId()) s = pm4::Stream(stream.chipId());
+                s.clear();
+            }
+            if (o.programConfig) {
+                pm4::Stream& sCfg = tPipe[kSlotConfig];
+                reg(sCfg, REG_A6XX_HLSQ_INVALIDATE_CMD,
+                    A6XX_HLSQ_INVALIDATE_CMD_VS_STATE | A6XX_HLSQ_INVALIDATE_CMD_HS_STATE | A6XX_HLSQ_INVALIDATE_CMD_DS_STATE |
+                        A6XX_HLSQ_INVALIDATE_CMD_GS_STATE | A6XX_HLSQ_INVALIDATE_CMD_FS_STATE | A6XX_HLSQ_INVALIDATE_CMD_GFX_IBO |
+                        (g7 && totalIbos != 0 ? gen7::A7XX_HLSQ_INVALIDATE_CMD_GFX_BINDLESS(0xff) : 0u));
+                const uint32_t vsBindlessIbo = g7 && si.vsIboCount != 0 ? A6XX_SP_VS_CONFIG_BINDLESS_IBO : 0u;
+                const uint32_t fsBindlessIbo = g7 && si.fsIboCount != 0 ? A6XX_SP_VS_CONFIG_BINDLESS_IBO : 0u;
+                reg(sCfg, REG_A6XX_SP_VS_CONFIG, spXsConfig(vs.k.numSamp, vs.k.numSamp, si.vsIboCount) | vsBindlessIbo);
+                reg(sCfg, REG_A6XX_HLSQ_VS_CNTL, hlsqVsCntl(vs.k.constlen));
+                reg(sCfg, REG_A6XX_SP_HS_CONFIG, 0);
+                reg(sCfg, REG_A6XX_HLSQ_HS_CNTL, 0);
+                reg(sCfg, REG_A6XX_SP_DS_CONFIG, 0);
+                reg(sCfg, REG_A6XX_HLSQ_DS_CNTL, 0);
+                reg(sCfg, REG_A6XX_SP_GS_CONFIG, 0);
+                reg(sCfg, REG_A6XX_HLSQ_GS_CNTL, 0);
+                reg(sCfg, REG_A6XX_SP_FS_CONFIG, spXsConfig(fs.k.numSamp, fs.k.numSamp, si.fsIboCount) | fsBindlessIbo);
+                reg(sCfg, REG_A6XX_HLSQ_FS_CNTL, hlsqFsCntl(fs.k.constlen));
+                if (totalIbos == 0) reg(sCfg, REG_A6XX_SP_IBO_COUNT, 0);
+                if (zeroFsTexInCfg) reg(sCfg, REG_A6XX_SP_FS_TEX_COUNT, 0);
+                if (zeroVsTexInCfg) reg(sCfg, REG_A6XX_SP_VS_TEX_COUNT, 0);
+            }
+            auto emitStagePipe = [&](const Stage& st, uint64_t address, const PrivateMemory& pm, uint32_t ctrlReg0,
+                                     uint32_t regCtrl0, uint32_t regInstrlen, uint32_t regObjFirstExec, uint32_t regHwStackOffset,
+                                     pm4::Stream& pipe) {
+                reg(pipe, regCtrl0, ctrlReg0);
+                reg(pipe, regInstrlen, st.k.instrlen);
+                regs(pipe, regObjFirstExec,
+                     {0, uint32_t(address), uint32_t(address >> 32), A6XX_SP_CS_PVT_MEM_PARAM_MEMSIZEPERITEM(pm.perFiber),
+                      uint32_t(pm.address), uint32_t(pm.address >> 32),
+                      A6XX_SP_CS_PVT_MEM_SIZE_TOTALPVTMEMSIZE(pm.perSp) | (pm.perWave ? A6XX_SP_CS_PVT_MEM_SIZE_PERWAVEMEMLAYOUT : 0u)});
+                reg(pipe, regHwStackOffset, A6XX_SP_CS_PVT_MEM_HW_STACK_OFFSET_OFFSET(pm.perSp));
+                if (g7) {
+                    gen7::raw(pipe, st.kind == kStageVertex ? 0xa82du : 0xaa01u, 0);
+                } else {
+                    loadIndirect(pipe, st, ST6_SHADER, 0, std::min(st.k.instrlen, kInstrCacheSize), address);
+                }
+                if (st.k.numImmediates != 0) {
+                    std::vector<uint32_t> imm(st.k.immediates, st.k.immediates + st.k.numImmediates);
+                    imm.resize((imm.size() + 3) & ~size_t(3), 0);
+                    loadDirect(pipe, st, ST6_CONSTANTS, st.k.immediatesOffsetVec4, uint32_t(imm.size() / 4), imm.data(), uint32_t(imm.size()));
+                }
+            };
+            if (o.programVs) {
+                emitStagePipe(vs, vsProgram, vsPm,
+                              spVsCtrlReg0(uint32_t(vs.k.maxReg + 1), uint32_t(vs.k.maxHalfReg + 1), vs.k.branchstackHw, vs.k.mergedRegs, vs.k.earlyPreamble),
+                              REG_A6XX_SP_VS_CTRL_REG0, REG_A6XX_SP_VS_INSTRLEN, REG_A6XX_SP_VS_OBJ_FIRST_EXEC_OFFSET, REG_A6XX_SP_VS_PVT_MEM_HW_STACK_OFFSET,
+                              tPipe[kSlotVs]);
+            }
+            if (o.vfd) {
+                reg(tPipe[kSlotVs], REG_A6XX_PC_MULTIVIEW_CNTL, 0);
+                reg(tPipe[kSlotVs], REG_A6XX_VFD_MULTIVIEW_CNTL, 0);
+                regs(tPipe[kSlotVs], REG_A6XX_VFD_CONTROL_0,
+                     {A6XX_VFD_CONTROL_0_FETCH_CNT(fetch.count) | A6XX_VFD_CONTROL_0_DECODE_CNT(fetch.count),
+                      vfdControl1(vs.vertexIdRegid, vs.instanceIdRegid, kRegidNone, kRegidNone), vfdControl2None(),
+                      vfdControl3None(), vfdControl4None(), vfdControl5None(), 0});
+                if (fetch.count != 0) {
+                    std::vector<uint32_t> dec, dst;
+                    for (uint32_t loc = 0; loc < fetch.count; loc++) {
+                        dec.push_back(fetch.decode[loc]);
+                        dec.push_back(fetch.stepRate[loc]);
+                        dst.push_back(fetch.dest[loc]);
+                    }
+                    tPipe[kSlotVertexInput].registers(REG_A6XX_VFD_DECODE_INSTR, dec.data(), uint32_t(dec.size()));
+                    tPipe[kSlotVertexInput].registers(REG_A6XX_VFD_DEST_CNTL_INSTR, dst.data(), uint32_t(dst.size()));
+                }
+            }
+            if (o.programFs) {
+                const a6xx_threadsize fsThreads = fs.k.doubleThreadsize ? THREAD128 : THREAD64;
+                emitStagePipe(fs, fsProgram, fsPm,
+                              spFsCtrlReg0(uint32_t(fs.k.maxReg + 1), uint32_t(fs.k.maxHalfReg + 1), fs.k.branchstackHw, fsThreads, fs.totalIn != 0,
+                                           fs.needFullQuad != 0, fs.needPixlod != 0, fs.k.earlyPreamble, fs.k.mergedRegs),
+                              REG_A6XX_SP_FS_CTRL_REG0, REG_A6XX_SP_FS_INSTRLEN, REG_A6XX_SP_FS_OBJ_FIRST_EXEC_OFFSET, REG_A6XX_SP_FS_PVT_MEM_HW_STACK_OFFSET,
+                              tPipe[kSlotFs]);
+            }
+            emitVpcAndFsSteps(tPipe[kSlotVpc], tPipe[kSlotFs], fs, link, activeColorMask, numRt, numOut, pass.depth != nullptr, dual, g7, o);
+            if (o.blendZsa) {
+                pm4::Stream& sBlend = tPipe[kSlotBlend];
+                reg(sBlend, REG_A6XX_SP_BLEND_CNTL,
+                    A6XX_SP_BLEND_CNTL_ENABLE_BLEND(blendMask) | A6XX_SP_BLEND_CNTL_UNK8 | (dual ? A6XX_SP_BLEND_CNTL_DUAL_COLOR_IN_ENABLE : 0u));
+                reg(sBlend, REG_A6XX_RB_BLEND_CNTL,
+                    rbBlendCntl(true) | A6XX_RB_BLEND_CNTL_ENABLE_BLEND(blendMask) | (dual ? A6XX_RB_BLEND_CNTL_DUAL_COLOR_IN_ENABLE : 0u));
+                for (uint32_t i = 0; i < numRt; i++) {
+                    regs(sBlend, regRbMrt(REG_A6XX_RB_MRT_CONTROL, i), {blends[i].mrtControl, blends[i].mrtBlendControl});
+                }
+            }
+            std::vector<uint32_t> all;
+            uint32_t at[ProgramMemo::kPipelineGroups];
+            for (uint32_t i = 0; i < ProgramMemo::kPipelineGroups; i++) {
+                at[i] = uint32_t(all.size());
+                pipeCount[i] = uint32_t(tPipe[i].size());
+                all.insert(all.end(), tPipe[i].words().begin(), tPipe[i].words().end());
+            }
+            uint64_t base = 0;
+            if (!groups->persist(all.data(), uint32_t(all.size()), &base, &pipeHolder, why)) return false;
+            if (drawprof::on) drawprof::groupSetsMade++;
+            auto set = std::make_unique<ProgramMemo::GroupSet>();
+            set->key.assign(keyBuf, keyBuf + keyLen);
+            set->keyHash = keyHash;
+            set->holder = pipeHolder;
+            for (uint32_t i = 0; i < ProgramMemo::kPipelineGroups; i++) {
+                pipeAddress[i] = base + 4ull * at[i];
+                set->address[i] = pipeAddress[i];
+                set->count[i] = pipeCount[i];
+            }
+            std::lock_guard<std::mutex> g(program.memo->lock);
+            auto& sets = program.memo->groupSets;
+            auto same = std::find_if(sets.begin(), sets.end(), [&](const std::unique_ptr<ProgramMemo::GroupSet>& s) {
+                return s->keyHash == keyHash && s->key.size() == keyLen && std::memcmp(s->key.data(), keyBuf, 4ull * keyLen) == 0;
+            });
+            if (same != sets.end()) *same = std::move(set);
+            else if (sets.size() < ProgramMemo::kMaxGroupSets) sets.push_back(std::move(set));
+            else sets[program.memo->nextGroupSet++ % ProgramMemo::kMaxGroupSets] = std::move(set);
+        }
+        ps.hasLastPipe = true;
+        ps.lastMemo = program.memo.get();
+        ps.lastVsProgram = vsProgram;
+        ps.lastFsProgram = fsProgram;
+        ps.lastPipeKey0 = keyWord0;
+        ps.lastPipeKey1 = keyWord1;
+        ps.lastVsPvt = vsPm;
+        ps.lastFsPvt = fsPm;
+        ps.lastBlend = program.blend;
+        ps.lastMoreBlendCount = numRt - 1;
+        for (uint32_t i = 0; i < numRt - 1; i++) ps.lastMoreBlend[i] = program.moreBlend[i];
+        ps.lastHasAttrs = si.vsAttrCount != 0;
+        std::memcpy(ps.pipeAddress, pipeAddress, sizeof pipeAddress);
+        std::memcpy(ps.pipeCount, pipeCount, sizeof pipeCount);
+        ps.lastPipeHolder = pipeHolder;
+    }
+    groups->use(pipeHolder);
+    for (uint32_t i = 0; i < ProgramMemo::kPipelineGroups; i++) {
+        newAddr[kPipeToAllIdx[i]] = pipeAddress[i];
+        newCount[kPipeToAllIdx[i]] = pipeCount[i];
+    }
+
+    // --- CONSTS group (11): pushed constant ranges & UBO descriptors for VS + FS ---
+    static thread_local std::vector<PushedRange> tVsRangesG, tFsRangesG;
+    static thread_local std::vector<uint32_t> tRangeWordsG;
+    static thread_local std::vector<uint32_t> tVsUbosG, tFsUbosG;
+    const bool hasAnyConsts = (o.programVs && (vs.k.numUboRanges != 0 || vs.k.numUbos != 0)) ||
+                              (o.programFs && (fs.k.numUboRanges != 0 || fs.k.numUbos != 0));
+    if (hasAnyConsts) {
+        tVsRangesG.clear();
+        tFsRangesG.clear();
+        tRangeWordsG.clear();
+        if (o.programVs && !pushedRanges(vs, vsBindings, &tVsRangesG, &tRangeWordsG, why)) return false;
+        if (o.programFs && !pushedRanges(fs, fsBindings, &tFsRangesG, &tRangeWordsG, why)) return false;
+        if ((o.programVs && !uboDescriptors(vs, vsBindings, vsProgram, &tVsUbosG, why)) ||
+            (o.programFs && !uboDescriptors(fs, fsBindings, fsProgram, &tFsUbosG, why))) {
+            return false;
+        }
+        // Validate any unaligned ranges whose table has no room for copy (same refusal as placeCopies).
+        uint32_t checkCopyAt = kConstCopyAt;
+        if ((o.programVs && !placeCopies(&tVsRangesG, &tRangeWordsG, &checkCopyAt, vs, why)) ||
+            (o.programFs && !placeCopies(&tFsRangesG, &tRangeWordsG, &checkCopyAt, fs, why))) {
+            return false;
+        }
+
+        const uint32_t uboWordsTotal = (o.programVs ? uint32_t(tVsUbosG.size()) : 0u) + (o.programFs ? uint32_t(tFsUbosG.size()) : 0u);
+        const uint32_t pushCount = (o.programVs ? uint32_t(tVsRangesG.size()) : 0u) + (o.programFs ? uint32_t(tFsRangesG.size()) : 0u);
+        uint32_t copyBytesTotal = 0;
+        uint32_t inlineWordsTotal = 0;
+        for (const auto& vec : {&tVsRangesG, &tFsRangesG}) {
+            for (const PushedRange& r : *vec) {
+                if (r.copy) copyBytesTotal += r.units * 16;
+                else if (r.wordsCount != 0) inlineWordsTotal += r.wordsCount;
+            }
+        }
+        // Cache key match when no copy and no large inline payload (and <= limits).
+        bool constsHit = ps.hasConsts && ps.constsVsK == &vs.k && ps.constsFsK == &fs.k &&
+                         ps.constsVsProg == vsProgram && ps.constsFsProg == fsProgram &&
+                         ps.constsUboCount == uboWordsTotal / 2 && ps.constsPushCount == pushCount &&
+                         copyBytesTotal == 0 && 4u * inlineWordsTotal <= sizeof(ps.constsPushData);
+        if (constsHit) {
+            uint32_t ui = 0;
+            for (const auto& uv : {std::pair<bool, const std::vector<uint32_t>*>{o.programVs, &tVsUbosG}, {o.programFs, &tFsUbosG}}) {
+                if (!uv.first) continue;
+                for (size_t i = 0; i < uv.second->size(); i += 2, ui++) {
+                    if (ps.constsUbos[ui].base != (*uv.second)[i] || ps.constsUbos[ui].length != (*uv.second)[i + 1]) {
+                        constsHit = false;
+                        break;
+                    }
+                }
+                if (!constsHit) break;
+            }
+            uint32_t pi = 0, dataAt = 0;
+            for (const auto& rv : {std::pair<bool, const std::vector<PushedRange>*>{o.programVs, &tVsRangesG}, {o.programFs, &tFsRangesG}}) {
+                if (!rv.first || !constsHit) continue;
+                for (const PushedRange& r : *rv.second) {
+                    const uint32_t db = 4u * r.wordsCount;
+                    const auto& pk = ps.constsPush[pi++];
+                    if (pk.from != r.from || pk.offsetVec4 != r.offsetVec4 || pk.units != r.units || pk.dataBytes != db) {
+                        constsHit = false;
+                        break;
+                    }
+                    if (db != 0 && std::memcmp(ps.constsPushData + dataAt, tRangeWordsG.data() + r.wordsOff, db) != 0) {
+                        constsHit = false;
+                        break;
+                    }
+                    dataAt += db;
+                }
+            }
+            if (constsHit && dataAt != ps.constsPushDataLen) constsHit = false;
+        }
+        if (constsHit) {
+            newAddr[gConsts] = ps.constsAddr;
+            newCount[gConsts] = ps.constsWords;
+        } else {
+            uint64_t copyGpuBase = 0;
+            uint8_t* copyCpuUnused = nullptr;
+            if (copyBytesTotal != 0) {
+                if (!groups->alloc(copyBytesTotal, 64, &copyGpuBase, &copyCpuUnused, why)) return false;
+            }
+            uint32_t copyCursor = 0;
+            tDrawGroup.clear();
+            auto emitStageConsts = [&](const Stage& st, const std::vector<PushedRange>& ranges, const std::vector<uint32_t>& ubos) {
+                for (const PushedRange& r : ranges) {
+                    if (r.copy) {
+                        const uint64_t dst = copyGpuBase + copyCursor;
+                        copyCursor += r.units * 16;
+                        stream.memcpy(dst, r.from, r.units * 4);
+                        stream.packet(pm4::kWaitMemWrites, nullptr, 0);
+                        stream.waitForMe();
+                        loadIndirect(tDrawGroup, st, ST6_CONSTANTS, r.offsetVec4, r.units, dst);
+                    } else if (r.wordsCount != 0) {
+                        loadDirect(tDrawGroup, st, ST6_CONSTANTS, r.offsetVec4, r.units, tRangeWordsG.data() + r.wordsOff, r.wordsCount);
+                    } else {
+                        loadIndirect(tDrawGroup, st, ST6_CONSTANTS, r.offsetVec4, r.units, r.from);
+                    }
+                }
+                if (!ubos.empty()) {
+                    loadDirect(tDrawGroup, st, ST6_UBO, 0, uint32_t(ubos.size() / 2), ubos.data(), uint32_t(ubos.size()));
+                }
+            };
+            if (o.programVs) emitStageConsts(vs, tVsRangesG, tVsUbosG);
+            if (o.programFs) emitStageConsts(fs, tFsRangesG, tFsUbosG);
+            if (!allocGroupStream(groups, tDrawGroup, &newAddr[gConsts], &newCount[gConsts], why)) return false;
+            if (copyBytesTotal == 0 && pushCount <= 64 && uboWordsTotal / 2 <= kMaxVertexBuffers * 2 &&
+                4u * inlineWordsTotal <= sizeof(ps.constsPushData)) {
+                ps.hasConsts = true;
+                ps.constsVsK = &vs.k;
+                ps.constsFsK = &fs.k;
+                ps.constsVsProg = vsProgram;
+                ps.constsFsProg = fsProgram;
+                ps.constsUboCount = uboWordsTotal / 2;
+                uint32_t ui = 0;
+                for (const auto& uv : {std::pair<bool, const std::vector<uint32_t>*>{o.programVs, &tVsUbosG}, {o.programFs, &tFsUbosG}}) {
+                    if (!uv.first) continue;
+                    for (size_t i = 0; i < uv.second->size(); i += 2, ui++) {
+                        ps.constsUbos[ui] = PassDrawState::ConstsUboKey{(*uv.second)[i], (*uv.second)[i + 1]};
+                    }
+                }
+                ps.constsPushCount = pushCount;
+                uint32_t pi = 0, dataAt = 0;
+                for (const auto& rv : {std::pair<bool, const std::vector<PushedRange>*>{o.programVs, &tVsRangesG}, {o.programFs, &tFsRangesG}}) {
+                    if (!rv.first) continue;
+                    for (const PushedRange& r : *rv.second) {
+                        const uint32_t db = 4u * r.wordsCount;
+                        ps.constsPush[pi++] = PassDrawState::ConstsPushKey{r.from, r.offsetVec4, r.units, db};
+                        if (db != 0) {
+                            std::memcpy(ps.constsPushData + dataAt, tRangeWordsG.data() + r.wordsOff, db);
+                            dataAt += db;
+                        }
+                    }
+                }
+                ps.constsPushDataLen = dataAt;
+                ps.constsAddr = newAddr[gConsts];
+                ps.constsWords = newCount[gConsts];
+            } else {
+                ps.hasConsts = false;
+            }
+        }
+    }
+
+    // --- FS_TEX (12) & VS_TEX (13) ---
+    if (o.fsTextures && si.fsNumTex != 0) {
+        if (!emitStageTexGroup(fs, si.fsNumTex, si.fsNumSamp, fsBindings, pass, gmem, ps.fsTex, *groups, true,
+                               &newAddr[gFsTex], &newCount[gFsTex], why)) {
+            return false;
+        }
+    } else if (!o.programConfig && o.fsTextures) {
+        tDrawGroup.clear();
+        reg(tDrawGroup, REG_A6XX_SP_FS_TEX_COUNT, 0);
+        if (!allocGroupStream(groups, tDrawGroup, &newAddr[gFsTex], &newCount[gFsTex], why)) return false;
+    }
+    if (o.vsTextures && si.vsNumTex != 0) {
+        if (!emitStageTexGroup(vs, si.vsNumTex, si.vsNumSamp, vsBindings, pass, nullptr, ps.vsTex, *groups, false,
+                               &newAddr[gVsTex], &newCount[gVsTex], why)) {
+            return false;
+        }
+    } else if (!o.programConfig && o.vsTextures) {
+        tDrawGroup.clear();
+        reg(tDrawGroup, REG_A6XX_SP_VS_TEX_COUNT, 0);
+        if (!allocGroupStream(groups, tDrawGroup, &newAddr[gVsTex], &newCount[gVsTex], why)) return false;
+    }
+
+    // --- IBO (14) ---
+    if (o.programConfig && totalIbos != 0) {
+        GfxIbos ibos;
+        if (!gfxIbos(vs, vsBindings, fs, fsBindings, program.fsIboBase, 0, &ibos, why)) return false;
+        // Patch hole entries to use permanent borderColorBuffer hole instead of per-draw table + kTableHoleAt.
+        uint64_t holeAddr = groups->holeAddress;
+        if (holeAddr == 0) {
+            uint8_t* holeCpu = nullptr;
+            if (!groups->alloc(64, 64, &holeAddr, &holeCpu, why)) return false;
+            std::memset(holeCpu, 0, 64);
+        }
+        const TexConst holeDesc = bufferIbo(holeAddr, 1);
+        for (const auto& [s, b] : {std::pair<const Stage*, const Bindings*>{&vs, &vsBindings}, {&fs, &fsBindings}}) {
+            const uint32_t base = s == &fs ? program.fsIboBase : 0;
+            for (uint32_t tableSlot = std::max(base, s->k.numSsbos); tableSlot < gfxIboCount(s->k); tableSlot++) {
+                const uint32_t idx = tableSlot - s->k.numSsbos;
+                if (!(idx < kMaxTextureSlots && s->k.textures[idx].kind == kTexImage)) {
+                    std::memcpy(ibos.words[tableSlot], holeDesc.dword, sizeof holeDesc.dword);
+                }
+            }
+        }
+        uint64_t iboGpu = 0;
+        uint8_t* iboCpu = nullptr;
+        if (!groups->alloc(ibos.count * 64u, 64, &iboGpu, &iboCpu, why)) return false;
+        std::memcpy(iboCpu, ibos.words, size_t(ibos.count) * 64);
+        tDrawGroup.clear();
+        reg(tDrawGroup, REG_A6XX_SP_IBO_COUNT, ibos.count);
+        if (g7) {
+            gen7::raw(tDrawGroup, gen7::REG_A7XX_SP_BINDLESS_BASE, uint32_t(iboGpu) | gen7::BINDLESS_DESCRIPTOR_64B);
+            gen7::raw(tDrawGroup, gen7::REG_A7XX_SP_BINDLESS_BASE + 1, uint32_t(iboGpu >> 32));
+            uint32_t w[3] = {loadState6_0(0, ST6_SHADER, SS6_BINDLESS, SB6_IBO, ibos.count), 0, 0};
+            tDrawGroup.packet(CP_LOAD_STATE6, w, 3);
+        } else {
+            uint32_t w[3] = {loadState6_0(0, ST6_SHADER, SS6_INDIRECT, SB6_IBO, ibos.count),
+                             CP_LOAD_STATE6_1_EXT_SRC_ADDR(uint32_t(iboGpu)), CP_LOAD_STATE6_2_EXT_SRC_ADDR_HI(uint32_t(iboGpu >> 32))};
+            tDrawGroup.packet(CP_LOAD_STATE6, w, 3);
+            reg64(tDrawGroup, REG_A6XX_SP_IBO, iboGpu);
+        }
+        if (!allocGroupStream(groups, tDrawGroup, &newAddr[gIbo], &newCount[gIbo], why)) return false;
+    }
+
+    // --- VS_PARAMS (15) ---
+    if (vs.k.driverParamsOffsetVec4 >= 0) {
+        const uint32_t vStart = draw.indexBuffer != nullptr ? uint32_t(draw.baseVertex) : draw.vertexStart;
+        const uint32_t vOff = uint32_t(vs.k.driverParamsOffsetVec4);
+        if (ps.hasVsParams && ps.vsParamsOff == vOff && ps.vsParamsStart == vStart && ps.vsParamsInst == draw.baseInstance) {
+            newAddr[gVsParams] = ps.vsParamsAddr;
+            newCount[gVsParams] = ps.vsParamsWords;
+        } else {
+            const uint32_t params[4] = {0, vStart, draw.baseInstance, 0};
+            tDrawGroup.clear();
+            loadDirect(tDrawGroup, vs, ST6_CONSTANTS, vOff, 1, params, 4);
+            if (!allocGroupStream(groups, tDrawGroup, &newAddr[gVsParams], &newCount[gVsParams], why)) return false;
+            ps.hasVsParams = true;
+            ps.vsParamsOff = vOff;
+            ps.vsParamsStart = vStart;
+            ps.vsParamsInst = draw.baseInstance;
+            ps.vsParamsAddr = newAddr[gVsParams];
+            ps.vsParamsWords = newCount[gVsParams];
+        }
+    }
+
+    // --- RAST (20) ---
+    const bool ordered = (fs.fbRead || o.fbReadOrderAll) && o.fbReadOrdered && gmem != nullptr;
+    const bool orderedSysmem = fs.fbRead && o.fbReadOrderedSysmem && gmem == nullptr;
+    if (o.rast) {
+        const uint32_t rastKey = uint32_t(g7) | (draw.cullMode << 1) | (draw.winding << 3) |
+                                 (uint32_t(ordered) << 4) | (uint32_t(orderedSysmem) << 5);
+        int hitSlot = -1;
+        for (int s = 0; s < 2; s++) {
+            if (ps.rast[s].valid && ps.rast[s].key == rastKey) { hitSlot = s; break; }
+        }
+        if (hitSlot >= 0) {
+            newAddr[gRast] = ps.rast[hitSlot].addr;
+            newCount[gRast] = ps.rast[hitSlot].words;
+        } else {
+            tDrawGroup.clear();
+            emitRastGroupRegs(tDrawGroup, draw, g7, ordered, orderedSysmem);
+            if (!allocGroupStream(groups, tDrawGroup, &newAddr[gRast], &newCount[gRast], why)) return false;
+            auto& e = ps.rast[ps.rastNext++ & 1u];
+            e.valid = true;
+            e.key = rastKey;
+            e.addr = newAddr[gRast];
+            e.words = newCount[gRast];
+        }
+    }
+
+    // --- VIEWPORT (21) ---
+    if (o.viewportScissor) {
+        const PassDrawState::ViewportKey vk{vp.x, vp.y, vp.width, vp.height, vp.znear, vp.zfar,
+                                            sc.x, sc.y, sc.width, sc.height, W, H};
+        int hitSlot = -1;
+        for (int s = 0; s < 2; s++) {
+            if (ps.viewport[s].valid && sameViewportKey(ps.viewport[s].key, vk)) { hitSlot = s; break; }
+        }
+        if (hitSlot >= 0) {
+            newAddr[gViewport] = ps.viewport[hitSlot].addr;
+            newCount[gViewport] = ps.viewport[hitSlot].words;
+        } else {
+            tDrawGroup.clear();
+            emitViewportGroupRegs(tDrawGroup, vp, sc, W, H);
+            if (!allocGroupStream(groups, tDrawGroup, &newAddr[gViewport], &newCount[gViewport], why)) return false;
+            auto& e = ps.viewport[ps.viewportNext++ & 1u];
+            e.valid = true;
+            e.key = vk;
+            e.addr = newAddr[gViewport];
+            e.words = newCount[gViewport];
+        }
+    }
+
+    // --- ZSA (22) ---
+    if (o.blendZsa) {
+        const bool hasD = pass.depth != nullptr;
+        const bool stencilWrites = st.enabled && (st.front.writeMask != 0 || st.back.writeMask != 0);
+        const bool zModeLate = (hasD && (fs.hasKill && (draw.depth.write || stencilWrites))) || (hasD && fs.depthRegid != kRegidNone);
+        const PassDrawState::ZsaKey zk{{fui(draw.blendColor[0]), fui(draw.blendColor[1]), fui(draw.blendColor[2]), fui(draw.blendColor[3])},
+                                       draw.depth.compare, uint8_t(draw.depth.write), uint8_t(hasD), uint8_t(g7), uint8_t(zModeLate), st};
+        int hitSlot = -1;
+        for (int s = 0; s < 2; s++) {
+            if (ps.zsa[s].valid && sameZsaKey(ps.zsa[s].key, zk)) { hitSlot = s; break; }
+        }
+        if (hitSlot >= 0) {
+            newAddr[gZsa] = ps.zsa[hitSlot].addr;
+            newCount[gZsa] = ps.zsa[hitSlot].words;
+        } else {
+            tDrawGroup.clear();
+            emitZsaGroupRegs(tDrawGroup, draw, pass, fs, depthTest, g7);
+            if (!allocGroupStream(groups, tDrawGroup, &newAddr[gZsa], &newCount[gZsa], why)) return false;
+            auto& e = ps.zsa[ps.zsaNext++ & 1u];
+            e.valid = true;
+            e.key = zk;
+            e.addr = newAddr[gZsa];
+            e.words = newCount[gZsa];
+        }
+    }
+
+    clock.mark(drawprof::kTable);
+
+    // --- framebuffer fetch barrier (when applicable) ---
+    const bool barrier = fs.fbRead && o.fbReadBarrier && (!ordered || !afterFetch);
+    if (barrier && gmem != nullptr) {
+        if (!o.fbReadBarrierLight) stream.waitForIdle();
+        event(stream, CACHE_INVALIDATE);
+        stream.waitForIdle();
+    } else if (barrier && gmem == nullptr) {
+        if (o.fbReadSysmemLight && g7) {
+            event(stream, PC_CCU_FLUSH_COLOR_TS);
+            event(stream, CACHE_INVALIDATE);
+            stream.waitForIdle();
+        } else {
+            uint64_t tsAddr = table != 0 ? table + kTableFbReadFlushAt : 0;
+            if (tsAddr == 0) {
+                uint8_t* tsCpu = nullptr;
+                if (!groups->alloc(64, 64, &tsAddr, &tsCpu, why)) return false;
+                std::memset(tsCpu, 0, 4);
+            } else if (tableCpu != nullptr) {
+                std::memset(tableCpu + kTableFbReadFlushAt, 0, 4);
+            }
+            stream.waitForIdle();
+            eventTimestamp(stream, PC_CCU_FLUSH_COLOR_TS, tsAddr, kFbReadFlushValue, false);
+            waitForWord(stream, tsAddr, kFbReadFlushValue);
+            event(stream, CACHE_INVALIDATE);
+            stream.waitForIdle();
+        }
+    }
+
+    // --- A5.4: once-per-pass state (steps 4-8) emitted directly on draw 0 or MRT signature change ---
+    uint32_t srgbMask = 0;
+    for (uint32_t i = 0; i < numRt; i++) {
+        if (((activeColorMask >> i) & 1) == 0) continue;
+        const Attachment a = attachmentOf(pass, i);
+        if (a.texture != nullptr && a.texture->info().srgb) srgbMask |= 1u << i;
+    }
+    const uint64_t passSig = uint64_t(o.zsNone) | uint64_t(o.mrt) << 1 | uint64_t(o.msaaOff) << 2 |
+                             uint64_t(o.renderCntl) << 3 | uint64_t(o.renderCntlZero) << 4 | uint64_t(o.lrzOff) << 5 |
+                             uint64_t(g7) << 6 | uint64_t(gmem != nullptr) << 7 | uint64_t(numRt) << 8 |
+                             uint64_t(srgbMask) << 16 | uint64_t(samples) << 24;
+    if (!ps.passStateEmitted || ps.passStateSig != passSig) {
+        MrtWords mrts[kMaxColorOutputs] = {};
+        for (uint32_t i = 0; i < numRt; i++) {
+            const Attachment a = attachmentOf(pass, i);
+            const Texture* named = a.texture != nullptr ? a.texture : firstAtt != pass.depth ? firstAtt : nullptr;
+            if (named == nullptr) {
+                const FormatInfo& rgba = *formatInfo(PixelFormat::kRGBA8Unorm);
+                const Texture& d = *pass.depth;
+                mrts[i] = MrtWords{rbMrtBufInfo(rgba.fmt6, TILE6_LINEAR, rgba.swap), rbMrtPitch(uint32_t(d.bytesPerRow())),
+                                   rbMrtArrayPitch(uint32_t(d.buffer()->length())), uint32_t(d.gpuAddress()),
+                                   uint32_t(d.gpuAddress() >> 32), 0, spFsMrtReg(rgba.fmt6, false, false), false};
+                continue;
+            }
+            mrts[i] = a.texture != nullptr ? mrtWords(*named, a.level, a.slice)
+                                           : mrtWords(*named, named == attachmentOf(pass, 0).texture ? attachmentOf(pass, 0).level : 0,
+                                                      named == attachmentOf(pass, 0).texture ? attachmentOf(pass, 0).slice : 0);
+            if (gmem != nullptr && a.texture != nullptr) mrts[i].baseGmem = gmem->base[i];
+        }
+        emitPassStateSteps(stream, pass, mrts, numRt, samples, srgbMask, g7, gmem, o);
+        ps.passStateEmitted = true;
+        ps.passStateSig = passSig;
+    }
+
+    // --- CP_SET_DRAW_STATE: changed / invalidated / newly disabled groups in ascending ID order ---
+    const bool forceDirty = groups->dirtyAll || gDrawState == 2;
+    const bool needGroup0 = newCount[gCfg] != 0 &&
+                            (forceDirty || !ps.groups[gCfg].enabled || ps.groups[gCfg].addr != newAddr[gCfg] ||
+                             ps.groups[gCfg].count != newCount[gCfg]);
+    uint32_t ds[3 * PassDrawState::kNumGroups];
+    uint32_t k = 0;
+    for (uint32_t idx = 0; idx < PassDrawState::kNumGroups; idx++) {
+        auto& cur = ps.groups[idx];
+        const uint32_t id = kAllGroupIds[idx];
+        const uint32_t cnt = newCount[idx];
+        const uint64_t addr = newAddr[idx];
+        if (cnt == 0) {
+            if (forceDirty || cur.enabled) {
+                ds[k++] = setDrawState0(0, CP_SET_DRAW_STATE__0_DISABLE, id);
+                ds[k++] = 0;
+                ds[k++] = 0;
+            }
+            cur.enabled = false;
+            cur.addr = 0;
+            cur.count = 0;
+        } else {
+            const bool hlsqReload = needGroup0 && kIsHlsqGroup[idx];
+            const bool needEmit = forceDirty || !cur.enabled || cur.addr != addr || cur.count != cnt || hlsqReload;
+            if (needEmit) {
+                const bool dirtyBit = forceDirty || hlsqReload;
+                ds[k++] = setDrawState0(cnt, kAllModes | (dirtyBit ? CP_SET_DRAW_STATE__0_DIRTY : 0u), id);
+                ds[k++] = uint32_t(addr);
+                ds[k++] = uint32_t(addr >> 32);
+            }
+            cur.enabled = true;
+            cur.addr = addr;
+            cur.count = cnt;
+        }
+    }
+    if (k != 0) stream.packet(CP_SET_DRAW_STATE, ds, k);
+
+    // --- Direct register writes (ONLY when changed) ---
+    if (o.vfd) {
+        const uint32_t idxOff = draw.indexBuffer != nullptr ? uint32_t(draw.baseVertex) : draw.vertexStart;
+        const uint32_t instOff = draw.baseInstance;
+        if (!ps.indexOffsetSet || ps.indexOffset != idxOff || ps.instanceOffset != instOff) {
+            regs(stream, REG_A6XX_VFD_INDEX_OFFSET, {idxOff, instOff});
+            ps.indexOffsetSet = !indirect;
+            ps.indexOffset = idxOff;
+            ps.instanceOffset = instOff;
+        } else if (indirect) {
+            ps.indexOffsetSet = false;
+        }
+        const uint32_t rst = draw.indexBuffer != nullptr && draw.indexType == 0 ? 0xffffu : 0xffffffffu;
+        if (!ps.restartSet || ps.restartIndex != rst) {
+            reg(stream, REG_A6XX_PC_RESTART_INDEX, rst);
+            ps.restartSet = true;
+            ps.restartIndex = rst;
+        }
+    }
+    if (o.rast) {
+        const uint32_t pcPrim0 = draw.indexBuffer != nullptr ? A6XX_PC_PRIMITIVE_CNTL_0_PRIMITIVE_RESTART : 0u;
+        if (!ps.primCntlSet || ps.primCntl0 != pcPrim0) {
+            reg(stream, REG_A6XX_PC_PRIMITIVE_CNTL_0, pcPrim0);
+            if (g7) gen7::raw(stream, 0x9109, pcPrim0);
+            ps.primCntlSet = true;
+            ps.primCntl0 = pcPrim0;
+        }
+    }
+
+    crumb(stream, kTraceState);
+    const bool counting = draw.visibilityMode != 0;
+    uint64_t snapshots = table != 0 ? table + kTableVisibilityAt : 0;
+    uint64_t result = 0;
+    if (counting) {
+        if (snapshots == 0) {
+            uint8_t* visCpu = nullptr;
+            if (!groups->alloc(64, 64, &snapshots, &visCpu, why)) return false;
+            std::memset(visCpu, 0, 32);
+        }
+        result = draw.visibility->gpuAddress() + draw.visibilityOffset;
+        if (draw.visibilityReset) {
+            uint32_t w[4] = {uint32_t(result), uint32_t(result >> 32), 0, 0};
+            stream.packet(pm4::kMemWrite, w, 4);
+        }
+        reg(stream, REG_A6XX_RB_SAMPLE_COUNT_CONTROL, A6XX_RB_SAMPLE_COUNT_CONTROL_COPY);
+        reg64(stream, REG_A6XX_RB_SAMPLE_COUNT_ADDR, snapshots);
+        event(stream, ZPASS_DONE);
+        if (stream.gen7()) event(stream, PC_CCU_FLUSH_DEPTH_TS);
+    }
+    if (indirect) {
+        const uint64_t args = draw.indirect->gpuAddress() + draw.indirectOffset;
+        const uint32_t dstOff = vs.k.driverParamsOffsetVec4 > 0 ? uint32_t(vs.k.driverParamsOffsetVec4) : 0;
+        if (draw.indexBuffer != nullptr) {
+            const uint64_t base = draw.indexBuffer->gpuAddress() + draw.indexOffset;
+            uint32_t w[9] = {drawIndxOffset0(prim, DI_SRC_SEL_DMA, o.visCullUse ? USE_VISIBILITY : IGNORE_VISIBILITY) |
+                                 CP_DRAW_INDX_OFFSET_0_INDEX_SIZE(draw.indexType == 0 ? INDEX4_SIZE_16_BIT : INDEX4_SIZE_32_BIT),
+                             drawIndirectMulti1(INDIRECT_OP_INDEXED, dstOff), 1, uint32_t(base), uint32_t(base >> 32),
+                             uint32_t(maxIndices), uint32_t(args), uint32_t(args >> 32), 20};
+            stream.packet(CP_DRAW_INDIRECT_MULTI, w, 9);
+        } else {
+            uint32_t w[6] = {drawIndxOffset0(prim, DI_SRC_SEL_AUTO_INDEX, o.visCullUse ? USE_VISIBILITY : IGNORE_VISIBILITY),
+                             drawIndirectMulti1(INDIRECT_OP_NORMAL, dstOff), 1, uint32_t(args), uint32_t(args >> 32), 16};
+            stream.packet(CP_DRAW_INDIRECT_MULTI, w, 6);
+        }
+    } else if (draw.indexBuffer != nullptr) {
+        const uint64_t base = draw.indexBuffer->gpuAddress() + draw.indexOffset;
+        uint32_t w[7] = {drawIndxOffset0(prim, DI_SRC_SEL_DMA, o.visCullUse ? USE_VISIBILITY : IGNORE_VISIBILITY) |
+                             CP_DRAW_INDX_OFFSET_0_INDEX_SIZE(draw.indexType == 0 ? INDEX4_SIZE_16_BIT : INDEX4_SIZE_32_BIT),
+                         draw.instanceCount, draw.vertexCount, 0, uint32_t(base), uint32_t(base >> 32), uint32_t(maxIndices)};
+        stream.packet(CP_DRAW_INDX_OFFSET, w, 7);
+    } else {
+        uint32_t w[3] = {drawIndxOffset0(prim, DI_SRC_SEL_AUTO_INDEX, o.visCullUse ? USE_VISIBILITY : IGNORE_VISIBILITY),
+                         draw.instanceCount, draw.vertexCount};
+        stream.packet(CP_DRAW_INDX_OFFSET, w, 3);
+    }
+    crumb(stream, kTraceDrawn);
+    if (counting) {
+        const uint64_t end = snapshots + kVisibilityEndAt;
+        uint32_t ones[4] = {uint32_t(end), uint32_t(end >> 32), ~0u, ~0u};
+        stream.packet(pm4::kMemWrite, ones, 4);
+        stream.packet(pm4::kWaitMemWrites, nullptr, 0);
+        reg(stream, REG_A6XX_RB_SAMPLE_COUNT_CONTROL, A6XX_RB_SAMPLE_COUNT_CONTROL_COPY);
+        reg64(stream, REG_A6XX_RB_SAMPLE_COUNT_ADDR, end);
+        event(stream, ZPASS_DONE);
+        if (stream.gen7()) event(stream, PC_CCU_FLUSH_DEPTH_TS);
+        waitForWordNot(stream, end, ~0u);
+        uint32_t w[9] = {CP_MEM_TO_MEM_0_DOUBLE | CP_MEM_TO_MEM_0_NEG_C, uint32_t(result), uint32_t(result >> 32),
+                         uint32_t(result), uint32_t(result >> 32), uint32_t(end), uint32_t(end >> 32),
+                         uint32_t(snapshots), uint32_t(snapshots >> 32)};
+        stream.packet(CP_MEM_TO_MEM, w, 9);
+        stream.packet(pm4::kWaitMemWrites, nullptr, 0);
+    }
+    clock.mark(drawprof::kEmit);
+    return true;
+}
+
 }  // namespace
 
 void setStateMemo(bool on) {
@@ -1405,10 +2973,22 @@ namespace {
 bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& pass, const Draw& draw, const Bindings& vsBindings,
                 const Bindings& fsBindings, uint64_t vsProgram, uint64_t fsProgram, uint64_t table, uint8_t* tableCpu, std::string* why,
                 const Options& o, bool whole, const GmemPlan* gmem = nullptr, bool afterFetch = false, StateGroups* groups = nullptr) {
+    if (!whole && groups != nullptr && program.memo != nullptr && staticInfoOf(program).stagesValid) {
+        return emitGroupedDraw(stream, program, staticInfoOf(program), pass, draw, vsBindings, fsBindings,
+                               vsProgram, fsProgram, table, tableCpu, why, o, gmem, afterFetch, groups);
+    }
+    // If groups is set with table==0 (e.g., program.memo == nullptr fallback), lazily allocate an 8 KiB table once.
+    uint8_t* ownedTableCpu = nullptr;
+    if (table == 0 && groups != nullptr) {
+        if (!groups->alloc(render::kTableBytes, 256, &table, &ownedTableCpu, why)) return false;
+        tableCpu = ownedTableCpu;
+        tableStart(tableCpu);
+    }
     // The A730's draws: the state freedreno writes for FD730, in sysmem or in a tile (encodeGmem's A7XX branch, from
     // freedreno's FD730 GMEM stream: device-info/2026-11-28-a730-gmem)
     drawprof::Clock clock;
     if (drawprof::inDual) clock.last = 0;
+    if (tDrawGroup.chipId() != stream.chipId()) tDrawGroup = pm4::Stream(stream.chipId());
     const bool g7 = stream.gen7();
     const Stage& vs = program.vs;
     // A [[color(n)]] the pass has no attachment n for is written nowhere: Metal leaves that pipeline slot's format Invalid
@@ -1435,16 +3015,20 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
     // (this thread's, emptied a draw: made anew they were allocations a draw, DRAW-STATE-PLAN.md A2; encodeDraw does not
     // come back in here before it returns)
     static thread_local std::vector<PushedRange> tVsRanges, tFsRanges;
+    static thread_local std::vector<uint32_t> tRangeWords;
     std::vector<PushedRange> ownVs, ownFs;
+    std::vector<uint32_t> ownRangeWords;
     std::vector<PushedRange>& vsRanges = bindingsOnce() ? tVsRanges : ownVs;
     std::vector<PushedRange>& fsRanges = bindingsOnce() ? tFsRanges : ownFs;
+    std::vector<uint32_t>& rangeWords = bindingsOnce() ? tRangeWords : ownRangeWords;
     vsRanges.clear();
     fsRanges.clear();
-    if (!pushedRanges(vs, vsBindings, &vsRanges, why) || !pushedRanges(fs, fsBindings, &fsRanges, why)) {
+    rangeWords.clear();
+    if (!pushedRanges(vs, vsBindings, &vsRanges, &rangeWords, why) || !pushedRanges(fs, fsBindings, &fsRanges, &rangeWords, why)) {
         return false;
     }
     uint32_t copyAt = kConstCopyAt;   // (past the copies: where a draw's group goes when it fits, DRAW-STATE-PLAN.md A1)
-    if (!placeCopies(&vsRanges, &copyAt, vs, why) || !placeCopies(&fsRanges, &copyAt, fs, why)) return false;
+    if (!placeCopies(&vsRanges, &rangeWords, &copyAt, vs, why) || !placeCopies(&fsRanges, &rangeWords, &copyAt, fs, why)) return false;
     if (vs.k.constlen + fs.k.constlen > kMaxConstPipeline) {
         // ir3_compiler.c:185-188 max_const_pipeline = 512 vec4 for gen 6; ir3_trim_constlen (tu_pipeline.cc:2207) trims
         // a pipeline over it, here the sum is refused instead
@@ -2126,8 +3710,8 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
                 stream.packet(pm4::kWaitMemWrites, nullptr, 0);
                 stream.waitForMe();
                 loadIndirect(sDraw, s, ST6_CONSTANTS, r.offsetVec4, r.units, table + r.copyAt);
-            } else if (!r.words.empty()) {
-                loadDirect(sDraw, s, ST6_CONSTANTS, r.offsetVec4, r.units, r.words.data(), uint32_t(r.words.size()));
+            } else if (r.wordsCount != 0) {
+                loadDirect(sDraw, s, ST6_CONSTANTS, r.offsetVec4, r.units, rangeWords.data() + r.wordsOff, r.wordsCount);
             } else {
                 loadIndirect(sDraw, s, ST6_CONSTANTS, r.offsetVec4, r.units, r.from);
             }
@@ -2695,8 +4279,17 @@ bool encodeBegin(pm4::Stream& stream, const RenderPass& pass, uint64_t table, ui
     if (!clearsOf(pass, clears, why)) {
         return false;
     }
-    tableStart(tableCpu);
+    tableStart(tableCpu, o.batchStart);
     passStart(stream, windowOf(pass).first, windowOf(pass).second, table, o, !skipPassBegin);
+    if (stream.gen7() && !o.batchStart && !skipPassBegin) {
+        bool anyClear = (pass.depth != nullptr && pass.depthLoad == LoadAction::kClear) ||
+                        (pass.stencil != nullptr && pass.stencilLoad == LoadAction::kClear);
+        for (uint32_t i = 0; !anyClear && i < kMaxColorOutputs; i++) {
+            const Attachment a = attachmentOf(pass, i);
+            if (a.texture != nullptr && a.load == LoadAction::kClear && ((skipClears >> i) & 1) == 0) anyClear = true;
+        }
+        if (anyClear) reg(stream, REG_A6XX_SP_FS_CTRL_REG0, 0);
+    }
     clearAll(stream, pass, clears, table, skipClears);
     zsClears(stream, pass, table);
     crumb(stream, kTraceClears);
@@ -3497,6 +5090,7 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
     // copy first, by the 2D engine into the UBWC layout, in a pass of its own before this draw's
     if (!freshen(vsBindings, options) || !freshen(fsBindings, options)) return false;
     std::string why;
+    const ProgramMemo::StaticInfo* si = program.memo != nullptr ? &render::staticInfoOf(program) : nullptr;
     // the null texture's slot is the front end's, not the application's: the queue's texture goes there, over anything
     // bound at that index (an application cannot know the index, so whatever it bound there was not meant for it)
     Bindings vsWithNull, fsWithNull;
@@ -3528,44 +5122,63 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
     }
     // private memory is the queue's too: a stage that wants some is given the queue's buffer, which the submission
     // names for writing (the stage spills into it)
-    for (const auto& [k, from, to] : {std::tuple<const Kernel*, const Bindings**, Bindings*>{&program.vs.k, &vsb, &vsWithNull}, {&program.fs.k, &fsb, &fsWithNull}}) {
-        if (k->pvtmemSize == 0) continue;
-        PrivateMemory pm;
-        std::shared_ptr<Buffer> scratch = queue_.privateMemory(k->pvtmemSize, k->pvtmemPerWave, &pm, &why);
-        if (scratch == nullptr) {
-            return fail(std::string("no private memory: ") + why);
+    if (!si || si->hasVsPvtMem || si->hasFsPvtMem) {
+        for (const auto& [k, from, to] : {std::tuple<const Kernel*, const Bindings**, Bindings*>{&program.vs.k, &vsb, &vsWithNull}, {&program.fs.k, &fsb, &fsWithNull}}) {
+            if (k->pvtmemSize == 0) continue;
+            PrivateMemory pm;
+            std::shared_ptr<Buffer> scratch = queue_.privateMemory(k->pvtmemSize, k->pvtmemPerWave, &pm, &why);
+            if (scratch == nullptr) {
+                return fail(std::string("no private memory: ") + why);
+            }
+            if (*from != to) {
+                *to = **from;
+                *from = to;
+            }
+            to->privateMemory = pm;
+            useOnce(*scratch, true);
         }
-        if (*from != to) {
-            *to = **from;
-            *from = to;
-        }
-        to->privateMemory = pm;
-        useOnce(*scratch, true);
     }
     clock.mark(drawprof::kNulls);
-    // the two programs' words, once per command buffer, and the draw's table, in pieces (command.hpp: Piece): a piece is
-    // 256-byte aligned, so SP_xS_OBJ_START is 128-byte aligned as the ST6_SHADER preload wants it (tu_shader.cc:1313-1316)
+    // the two programs' words, once per command buffer (and cached per-queue in ProgramMemo)
     const uint64_t missesBefore = drawprof::counts[drawprof::kProgramMisses];
-    const uint64_t vsProgram = programAddress(program.vs.k, &why);
-    if (vsProgram == 0) {
-        return fail(std::string("no memory for the vertex program: ") + why);
-    }
-    const uint64_t fsProgram = programAddress(program.fs.k, &why);
-    if (fsProgram == 0) {
-        return fail(std::string("no memory for the fragment program: ") + why);
+    uint64_t vsProgram = 0, fsProgram = 0;
+    const uint32_t vsW0 = program.vs.k.numWords != 0 ? program.vs.k.words[0] : 0;
+    const uint32_t vsWL = program.vs.k.numWords != 0 ? program.vs.k.words[program.vs.k.numWords - 1] : 0;
+    const uint32_t fsW0 = program.fs.k.numWords != 0 ? program.fs.k.words[0] : 0;
+    const uint32_t fsWL = program.fs.k.numWords != 0 ? program.fs.k.words[program.fs.k.numWords - 1] : 0;
+    if (program.memo != nullptr && bindingsOnce() && program.memo.get() == lastProgMemo_ &&
+        program.vs.k.words == lastVsWords_ && program.vs.k.numWords == lastVsNum_ &&
+        program.fs.k.words == lastFsWords_ && program.fs.k.numWords == lastFsNum_ &&
+        vsW0 == lastVsWord0_ && vsWL == lastVsWordLast_ && fsW0 == lastFsWord0_ && fsWL == lastFsWordLast_) {
+        vsProgram = lastVsAddr_;
+        fsProgram = lastFsAddr_;
+    } else {
+        vsProgram = programAddress(program.vs.k, program.memo.get(), false, &why);
+        if (vsProgram == 0) {
+            return fail(std::string("no memory for the vertex program: ") + why);
+        }
+        fsProgram = programAddress(program.fs.k, program.memo.get(), true, &why);
+        if (fsProgram == 0) {
+            return fail(std::string("no memory for the fragment program: ") + why);
+        }
+        if (program.memo != nullptr && bindingsOnce()) {
+            lastProgMemo_ = program.memo.get();
+            lastVsWords_ = program.vs.k.words;
+            lastVsNum_ = program.vs.k.numWords;
+            lastFsWords_ = program.fs.k.words;
+            lastFsNum_ = program.fs.k.numWords;
+            lastVsWord0_ = vsW0;
+            lastVsWordLast_ = vsWL;
+            lastFsWord0_ = fsW0;
+            lastFsWordLast_ = fsWL;
+            lastVsAddr_ = vsProgram;
+            lastFsAddr_ = fsProgram;
+        }
     }
     clock.mark(drawprof::counts[drawprof::kProgramMisses] != missesBefore ? drawprof::kProgramMiss : drawprof::kProgramHit);
-    const uint64_t slabsBefore = drawprof::counts[drawprof::kSlabsTaken];
-    Piece table;
-    if (!piece(render::kTableBytes, &table, &why)) {
-        return fail(std::string("no memory for the draw's table: ") + why);
-    }
-    clock.mark(drawprof::counts[drawprof::kSlabsTaken] != slabsBefore ? drawprof::kSlab : drawprof::kPiece);
     // A draw into the open pass's attachments joins it: no batch start, no pass begin and no tail of its own, which a
     // pass per draw spent on every draw (the CCU flush and the cache flush waited for, each time). It joins when the
     // attachments are the same textures, it asks for no Clear (a Clear begins a pass), and the options are the same.
-    // (the same level and slice of each: a draw into another face of the cube, or another layer of the depth array, is
-    // another pass, whose attachments are other memory)
     bool joins = open_ != nullptr && open_->pass.color0 == pass.color0 && open_->pass.level == pass.level && open_->pass.slice == pass.slice &&
                  open_->pass.depth == pass.depth && open_->pass.depthLevel == pass.depthLevel && open_->pass.depthSlice == pass.depthSlice &&
                  open_->pass.stencil == pass.stencil && !(pass.stencil != nullptr && pass.stencilLoad == LoadAction::kClear) &&
@@ -3573,18 +5186,57 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
                  !(pass.depth != nullptr && pass.depthLoad == LoadAction::kClear) && pass.store == open_->pass.store &&
                  pass.depthStore == open_->pass.depthStore && std::memcmp(&open_->options, &options, sizeof options) == 0;
     for (uint32_t i = 0; joins && i < kMaxColorOutputs - 1; i++) {
-        // (the attachments past 0 the same textures and stores, none asking for a Clear: the same pass)
         const ColorAttachment &a = pass.more[i], &b = open_->pass.more[i];
         joins = a.texture == b.texture && a.level == b.level && a.slice == b.slice && a.store == b.store && (a.texture == nullptr || a.load != LoadAction::kClear);
     }
-    // GMEM is decided as a pass opens, before its first draw is encoded (a draw in a tile is encoded for the tile:
-    // encodeInPass). A draw a tile cannot replay ends a GMEM pass and opens a sysmem one of its own.
+    const bool alreadySysmem = joins && !open_->gmem && !open_->dual;
     std::string gmemWhy;
-    const bool tileable = options.gmem && gmem_ && render::gmemDrawOk(program, pass, d, *vsb, *fsb, &gmemWhy);
-    // (a draw into an attachment the pass's like did not touch, which has no bin: the tiles end before it, as before a
-    // draw they cannot replay, and the pass goes on in a pass of its own planned anew; its like's next time has a bin
-    // for it -- closePass notes it as touched)
-    const uint32_t needs = render::gmemNeeds(program, pass);
+    bool tileable = false;
+    uint32_t needs = 0;
+    if (!alreadySysmem && options.gmem && gmem_) {
+        auto gmemOkFast = [&]() -> bool {
+            if ((program.vs.k.numSsbos != 0 && (program.ssboWrites & 1)) || (program.fs.k.numSsbos != 0 && (program.ssboWrites & 2))) {
+                gmemWhy = "a stage that writes its device buffers: replayed per tile it would write them per tile";
+                return false;
+            }
+            if (si != nullptr) {
+                if (si->hasImage) {
+                    gmemWhy = "a stage that writes a texture";
+                    return false;
+                }
+            } else {
+                for (const Stage* s : {&program.vs, &program.fs}) {
+                    for (uint32_t i = 0; i < kMaxTextureSlots && i < s->k.numTextureSlots; i++) {
+                        if (s->k.textures[i].kind == kTexImage) {
+                            gmemWhy = "a stage that writes a texture";
+                            return false;
+                        }
+                    }
+                }
+            }
+            if (d.visibilityMode != 0) {
+                gmemWhy = "a visibility result: the tiles would count each sample once a tile";
+                return false;
+            }
+            if (joins) {
+                for (const Bindings* b : {vsb, fsb}) {
+                    for (const Texture* t : b->textures) {
+                        if (t == nullptr) continue;
+                        const Buffer* tb = t->buffer().get();
+                        for (uint32_t i = 0; i < open_->passAttachCount; i++) {
+                            if (tb == open_->passAttachBufs[i]) {
+                                return render::gmemDrawOk(program, pass, d, *vsb, *fsb, &gmemWhy);
+                            }
+                        }
+                    }
+                }
+                return true;
+            }
+            return render::gmemDrawOk(program, pass, d, *vsb, *fsb, &gmemWhy);
+        };
+        tileable = gmemOkFast();
+        needs = render::drawnAttachments(program, pass) | (si != nullptr ? si->fbReadMask : render::gmemNeeds(program, pass));
+    }
     const bool missed = tileable && joins && open_->gmem && (needs & open_->plan.unplanned) != 0;
     if (missed) {
         open_->missed |= needs & open_->plan.unplanned;
@@ -3597,6 +5249,8 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
         open_->sysStream.clear();
         open_->bodies.clear();
         open_->dual = open_->gmem = false;
+        std::swap(open_->drawState, open_->sysDrawState);
+        if (open_->sysDrawState != nullptr) open_->sysDrawState->reset();
         if (open_->cheap) {
             if (open_->pass.color0 != nullptr) markCcuColorWrite(*open_->pass.color0, open_->pass.level, open_->pass.slice);
             for (const ColorAttachment& a : open_->pass.more) {
@@ -3631,6 +5285,8 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
     bool gmem = false, dual = false;
     uint64_t tuneKey = 0, kind = 0;
     uint32_t ordinal = 0;
+    uint32_t prefetchedLikely = ~0u;
+    bool hasPrefetchedLikely = false;
     if (joins) {
         gmem = open_->gmem;
         dual = open_->dual;
@@ -3639,31 +5295,19 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
         gmem = render::gmemPlan(pass, &plan, &gmemWhy_, ~0u, stream_.chipId()) && tileable;
         if (!tileable) gmemWhy_ = gmemWhy;
         if (gmem && gmemMinDraws_ != 0) {
-            // Both ways, unless this pass's like has had few draws for a while: then it is sysmem and recorded only so
-            // (a light pass is most of CoreAnimation's, and recording each of its draws twice was 7.5 us a draw on the
-            // phone). By the peak of its recent times, not the last: an animation's heavy passes come between light
-            // ones of the same place, and judged by the last time, passes of 80 to 92 draws went to sysmem (the tour's
-            // GPU time 2.98 s to 4.42). One that grows past the bar after all stays in sysmem this once.
             kind = render::tuneKeyOf(pass);
             ordinal = ordinals_[kind]++;
-            const uint32_t peak = queue_.peakDraws(kind, ordinal), last = queue_.lastDraws(kind, ordinal);
+            uint32_t peak = 0, last = 0;
+            queue_.passHistory(kind, ordinal, &peak, &last, &prefetchedLikely);
+            hasPrefetchedLikely = true;
             if (peak != 0 && peak < gmemMinDraws_ / 2) {
                 gmem = false;
                 gmemWhy_ = "its like weighed " + std::to_string(peak) + " at most lately (draws, fetching ones weighted)";
             } else if (last >= gmemMinDraws_ && !(gmemOff_ & kGmemAlwaysDual)) {
-                // ...and tiles alone for one whose like cleared the bar last time (and so at its peak): the home screen's
-                // main pass, some 100 draws every frame, was recorded twice for the one recording closePass then took --
-                // the second the window server's processor time in the frame's chain, which waits for the GPU and then
-                // encodes. One that comes out light after all is drawn in tiles this once, as the bar's other side of
-                // the same guess.
             } else {
                 dual = true;
             }
         } else if (gmem && tuning_) {
-            // (by what the pass draws into, not where: the plug-in draws into a fresh copy of a surface each frame; and by
-            // its place in the buffer and how many draws it had last time, as a class of 1, 2-15, 16-63, 64-127, more:
-            // SpringBoard's passes of 80 draws took 13.8 to 16 ms in GMEM against 18.6 to 30.7 in sysmem, its passes of
-            // 46 draws 8 to 10 against 7.7 to 8, its light passes 5 against 0.13)
             kind = render::tuneKeyOf(pass);
             ordinal = ordinals_[kind]++;
             const uint32_t last = queue_.lastDraws(kind, ordinal);
@@ -3671,10 +5315,8 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
             tuneKey = (kind * 0x100000001b3ull ^ (uint64_t(ordinal) << 8 | cls)) | 1;
             gmem = queue_.preferGmem(tuneKey);
         }
-        // GMEM shared among the attachments the pass's like has touched lately, and those this draw needs and the pass
-        // clears, rather than among all it has (gmemPlan's LIKELY): CoreAnimation's main pass in 38 bins, not 56
         if (gmem && kind != 0 && !(gmemOff_ & (kGmemEveryAttachment | kGmemNoLikely))) {
-            uint32_t likely = queue_.likelyTouched(kind, ordinal), attached = 0;
+            uint32_t likely = hasPrefetchedLikely ? prefetchedLikely : queue_.likelyTouched(kind, ordinal), attached = 0;
             for (uint32_t i = 0; i < kMaxColorOutputs; i++) {
                 const Texture* t = i == 0 ? pass.color0 : pass.more[i - 1].texture;
                 if (t == nullptr) continue;
@@ -3688,17 +5330,26 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
         }
     }
     clock.mark(drawprof::kJoin);
-    Piece passTable;
-    // (every stream of a pass is the command buffer's chip: a stream left at the default chip encodes the A6XX path, and
-    // on the A730 that pass hung the GPU before its first packet of A7XX state; metal-a730-draw/phone-tri.txt)
+
+    const bool useGroups = render::drawState() != 0 && (render::drawState() != 3 || (!gmem && !dual));
+    Piece table;
+    if (!useGroups) {
+        const uint64_t slabsBefore = drawprof::counts[drawprof::kSlabsTaken];
+        if (!piece(render::kTableBytes, &table, &why)) {
+            return fail(std::string("no memory for the draw's table: ") + why);
+        }
+        clock.mark(drawprof::counts[drawprof::kSlabsTaken] != slabsBefore ? drawprof::kSlab : drawprof::kPiece);
+    }
+
     const uint32_t chip = stream_.chipId();
-    pm4::Stream head(chip), headSys(chip);
-    pm4::Stream& body = drawBody_;      // (made with the command buffer, its chip)
+    Piece passTable;
+    pm4::Stream& body = drawBody_;
     pm4::Stream& bodySys = drawBodySys_;
     body.clear();
-    bodySys.clear();
+    if (dual) bodySys.clear();
     if (!joins) {
-        if (!piece(render::kTableBytes, &passTable, &why)) {
+        const uint64_t passTableBytes = cheap ? 128u : render::kTableBytes;
+        if (!piece(passTableBytes, &passTable, &why)) {
             return fail(std::string("no memory for the pass's table: ") + why);
         }
         if (gmem) {
@@ -3714,18 +5365,19 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
             beginOpts.batchStart = false;
             beginOpts.ccuCntl = false;
         }
-        if (!render::encodeBegin(head, pass, passTable.gpuAddress(), passTable.contents(), &why, beginOpts, gmemClears_, cheap && gmem && !dual) ||
-            (dual && !render::encodeBegin(headSys, pass, passTable.gpuAddress(), passTable.contents(), &why, beginOpts))) {
+        if (drawHead_.chipId() != chip) drawHead_ = pm4::Stream(chip);
+        drawHead_.clear();
+        if (dual) {
+            if (drawHeadSys_.chipId() != chip) drawHeadSys_ = pm4::Stream(chip);
+            drawHeadSys_.clear();
+        }
+        if (!render::encodeBegin(drawHead_, pass, passTable.gpuAddress(), passTable.contents(), &why, beginOpts, gmemClears_, cheap && gmem && !dual) ||
+            (dual && !render::encodeBegin(drawHeadSys_, pass, passTable.gpuAddress(), passTable.contents(), &why, beginOpts))) {
             gmemClears_ = 0;
             return refuseWork(why);
         }
     }
     render::Options encodeOptions = options;
-    // Draw-state groups (render::StateGroups, DRAW-STATE-PLAN.md A1 and A4) for a draw of any pass: sysmem, in tiles (the
-    // binning pass and every tile replay the draw's CP_SET_DRAW_STATE from the pass's IB2s, and its blocks are never
-    // written again), and both recordings of a pass recorded both ways. metal_drawstate=3 keeps them to sysmem passes
-    // recorded one way, as A1 had them.
-    const bool useGroups = render::drawState() != 0 && (render::drawState() != 3 || (!gmem && !dual));
     struct Groups final : render::StateGroups {
         CommandBuffer& cb;
         explicit Groups(CommandBuffer& c) : cb(c) {}
@@ -3739,23 +5391,37 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
             cb.keepOnce(holder);
         }
         bool place(const uint32_t* words, uint32_t count, uint64_t* address, std::string* why) override {
-            Piece p;
-            if (!cb.piece(4ull * count, &p, why)) return false;
-            memcpy(p.contents(), words, 4ull * count);
-            *address = p.gpuAddress();
+            uint8_t* cpu = nullptr;
+            if (!cb.drawAlloc(4u * count, 64, address, &cpu, why)) return false;
+            std::memcpy(cpu, words, 4ull * count);
             return true;
         }
+        bool alloc(uint32_t bytes, uint32_t align, uint64_t* gpuAddr, uint8_t** cpuPtr, std::string* why) override {
+            return cb.drawAlloc(bytes, align, gpuAddr, cpuPtr, why);
+        }
     } groupSink(*this);
-    // (the draw before it in this pass wrote its state directly: the groups' registers are not what their blocks left;
-    // or it opens the pass: a GMEM pass's words run once for the binning pass and once a tile, and each run's first
-    // draw would otherwise find the groups as the run before left them, its blocks skipped as already run)
     groupSink.dirtyAll = useGroups && (!joins || !open_->grouped);
     groupSink.domain = queue_.serial();
-    // The state a draw's program and pass alone decide (render::Options' zsNone, mrt, msaaOff, renderCntl, lrzOff, vpc,
-    // fsInputs, fsOutputs: register writes and nothing else) is not encoded again for a draw whose program, blending,
-    // sample count and options are the last draw's in this pass: deduplication dropped every word of it anyway, and
-    // making the words was most of a draw's encoding (some 190 of its 350). Not after a packet that made the
-    // deduplication forget what the registers hold (staticKey emptied then), nor for a draw whose state is in groups.
+    groupSink.passChecked = joins;
+    if (useGroups) {
+        groupSink.holeAddress = holeAddress(&why);
+        if (groupSink.holeAddress == 0) {
+            gmemClears_ = 0;
+            return fail(why);
+        }
+        if (!joins) {
+            if (draw0State_ == nullptr) draw0State_ = std::make_unique<render::PassDrawState>();
+            else draw0State_->reset();
+            if (dual) {
+                if (sysDraw0State_ == nullptr) sysDraw0State_ = std::make_unique<render::PassDrawState>();
+                else sysDraw0State_->reset();
+            }
+        } else {
+            if (open_->drawState == nullptr) open_->drawState = std::make_unique<render::PassDrawState>();
+            if (dual && open_->sysDrawState == nullptr) open_->sysDrawState = std::make_unique<render::PassDrawState>();
+        }
+        groupSink.passState = joins ? open_->drawState.get() : draw0State_.get();
+    }
     std::vector<uint8_t> staticKey;
     if (options.dedupRegs && !useGroups) {
         staticKey.reserve(2 * sizeof(void*) + 3 * sizeof(uint32_t) + sizeof program.blend + sizeof program.moreBlend + sizeof encodeOptions);
@@ -3778,10 +5444,11 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
     if (gmem && (gmemOff_ & kGmemOrderAll)) encodeOptions.fbReadOrderAll = true;
     if (gmem && (gmemOff_ & kGmemHeavyBarrier)) encodeOptions.fbReadBarrierLight = false;
     const bool afterFetch = joins && open_->lastFetched;
-    // (a binned pass's draws are skipped by the tiles they miss: USE_VISIBILITY, which an override of 1 ignores)
     if (gmem && (options.gmemBinning || gmemBinning_) && queue_.binningOk() && options.gmemBinningStage < 3) encodeOptions.visCullUse = true;
     clock.mark(drawprof::kBegin);
-    if (!render::encodeInPass(body, program, pass, d, *vsb, *fsb, vsProgram, fsProgram, table.gpuAddress(), table.contents(), &why, encodeOptions,
+    const uint64_t drawTableGpu = table.buffer != nullptr ? table.gpuAddress() : 0;
+    uint8_t* const drawTableCpu = table.buffer != nullptr ? table.contents() : nullptr;
+    if (!render::encodeInPass(body, program, pass, d, *vsb, *fsb, vsProgram, fsProgram, drawTableGpu, drawTableCpu, &why, encodeOptions,
                               gmem ? &plan : nullptr, afterFetch, useGroups ? &groupSink : nullptr)) {
         gmemClears_ = 0;
         return refuseWork(why);
@@ -3794,9 +5461,8 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
         drawprof::wayWords[way] += body.size();
     }
     if (dual) {
-        // the same draw for sysmem: its table the same words but for a fetch's descriptor, which reads memory there
         Piece sysTable = table;
-        if (program.fs.fbRead && !piece(render::kTableBytes, &sysTable, &why)) {
+        if (!useGroups && program.fs.fbRead && !piece(render::kTableBytes, &sysTable, &why)) {
             gmemClears_ = 0;
             return fail(std::string("no memory for the draw's table: ") + why);
         }
@@ -3805,12 +5471,13 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
         sysOptions.fbReadBarrier = options.fbReadBarrier;
         sysOptions.fbReadOrderAll = false;
         sysOptions.fbReadBarrierLight = options.fbReadBarrierLight;
-        // (its groups the GMEM draw's pipeline set, found again; its own group after the GMEM draw's when the table is
-        // the same one)
-        groupSink.tableFrom = sysTable.gpuAddress() == table.gpuAddress() ? groupSink.tableEnd : 0;
+        groupSink.tableFrom = (sysTable.buffer != nullptr && table.buffer != nullptr && sysTable.gpuAddress() == table.gpuAddress()) ? groupSink.tableEnd : 0;
+        if (useGroups) groupSink.passState = joins ? open_->sysDrawState.get() : sysDraw0State_.get();
         drawprof::inDual = true;
-        const bool encoded = render::encodeInPass(bodySys, program, pass, d, *vsb, *fsb, vsProgram, fsProgram, sysTable.gpuAddress(), sysTable.contents(), &why,
-                                                  sysOptions, nullptr, joins && open_->lastFetched, useGroups ? &groupSink : nullptr);
+        const bool encoded = render::encodeInPass(bodySys, program, pass, d, *vsb, *fsb, vsProgram, fsProgram,
+                                                  sysTable.buffer != nullptr ? sysTable.gpuAddress() : 0,
+                                                  sysTable.buffer != nullptr ? sysTable.contents() : nullptr,
+                                                  &why, sysOptions, nullptr, joins && open_->lastFetched, useGroups ? &groupSink : nullptr);
         drawprof::inDual = false;
         if (!encoded) {
             gmemClears_ = 0;
@@ -3822,8 +5489,9 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
         return (program.ssboWrites & stageBit) != 0 && slot < k.numSsbos && !(slot < 32 && ((k.ssboUndeclared >> slot) & 1));
     };
     const bool useCheap = joins ? open_->cheap : cheap;
+    bool drawWrotePass = false;
+    uint32_t preFlush = 0;
     if (useCheap) {
-        uint32_t preFlush = 0;
         if (!joins) {
             if (pass.color0 != nullptr) preFlush |= hazardColorAttachment(*pass.color0, pass.level, pass.slice, gmem && !dual);
             for (const ColorAttachment& a : pass.more) {
@@ -3832,24 +5500,45 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
             if (pass.depth != nullptr) preFlush |= hazardDepthAttachment(*pass.depth);
             if (pass.stencil != nullptr && pass.stencil != pass.depth) preFlush |= hazardDepthAttachment(*pass.stencil);
         }
+        auto checkReadBo = [&](const Bo* bo) {
+            if (joins && open_->seenPassReads.contains(bo)) return;
+            preFlush |= hazardReadUche(bo);
+        };
         for (const auto& [b, k, bit] : {std::tuple<const Bindings*, const Kernel*, uint8_t>{vsb, &program.vs.k, 1},
                                         {fsb, &program.fs.k, 2}}) {
             for (size_t i = 0; i < b->buffers.size(); i++) {
                 const Binding& x = b->buffers[i];
                 if (x.buffer == nullptr) continue;
-                preFlush |= stageBufWrites(*k, bit, i) ? hazardWriteUche(&x.buffer->bo()) : hazardReadUche(&x.buffer->bo());
+                if (stageBufWrites(*k, bit, i)) {
+                    preFlush |= hazardWriteUche(&x.buffer->bo());
+                    drawWrotePass = true;
+                } else {
+                    checkReadBo(&x.buffer->bo());
+                }
             }
             for (size_t i = 0; i < b->textures.size(); i++) {
                 const Texture* t = b->textures[i];
                 if (t == nullptr) continue;
                 if (i < kMaxTextureSlots && k->textures[i].fbTarget != 0) continue;
                 const bool writes = i < kMaxTextureSlots && k->textures[i].kind == kTexImage && k->textures[i].write;
-                preFlush |= writes ? hazardWriteUche(&t->buffer()->bo()) : hazardReadUche(&t->buffer()->bo());
+                if (writes) {
+                    preFlush |= hazardWriteUche(&t->buffer()->bo());
+                    drawWrotePass = true;
+                } else {
+                    checkReadBo(&t->buffer()->bo());
+                }
             }
         }
-        if (d.indexBuffer != nullptr) preFlush |= hazardReadUche(&d.indexBuffer->bo());
-        if (d.indirect != nullptr) preFlush |= hazardReadCp(&d.indirect->bo());
-        if (d.visibilityMode != 0 && d.visibility != nullptr) preFlush |= hazardWriteUche(&d.visibility->bo());
+        if (d.indexBuffer != nullptr) checkReadBo(&d.indexBuffer->bo());
+        if (d.indirect != nullptr) {
+            if (!(joins && open_->seenPassReads.contains(&d.indirect->bo()))) {
+                preFlush |= hazardReadCp(&d.indirect->bo());
+            }
+        }
+        if (d.visibilityMode != 0 && d.visibility != nullptr) {
+            preFlush |= hazardWriteUche(&d.visibility->bo());
+            drawWrotePass = true;
+        }
         if (!emitFlush(preFlush, &why)) {
             gmemClears_ = 0;
             return fail(why);
@@ -3862,8 +5551,6 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
             stampStart(kPassDraw, first ? first->width() : 0, first ? first->height() : 0);
             if (profiled_.size() > stamped) {
                 profiled_.back().tuneKey = tuneKey;
-                // (why not GMEM, pass by pass: the last reason alone named whichever pass came last, and the heavy
-                // full-screen pass of SpringBoard's "home" stayed in sysmem without its reason ever being seen)
                 if (!gmem) {
                     profiled_.back().sysmemWhy = !(options.gmem && gmem_) ? std::string("GMEM off (metal_gmem=1 turns it on)")
                                                  : tuneKey != 0           ? std::string("the queue measured such passes cheaper in sysmem")
@@ -3873,20 +5560,32 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
             }
         }
         open_ = takePass();
-        // (a spare pass is this command buffer's, of its chip; a new one is made at the default)
         for (pm4::Stream* s : {&open_->bodies, &open_->sysStream, &open_->headGmem}) {
             if (s->chipId() != chip) *s = pm4::Stream(chip);
         }
         open_->pass = pass;
         open_->options = options;
         open_->table = passTable.gpuAddress();
+        {
+            uint32_t ac = 0;
+            for (uint32_t i = 0; i < kMaxColorOutputs; i++) {
+                const Texture* t = i == 0 ? pass.color0 : pass.more[i - 1].texture;
+                if (t != nullptr) open_->passAttachBufs[ac++] = t->buffer().get();
+            }
+            open_->passAttachCount = ac;
+        }
+        if (useGroups) {
+            std::swap(open_->drawState, draw0State_);
+            if (dual) std::swap(open_->sysDrawState, sysDraw0State_);
+        }
         if (dual) {
-            appendDeduped(open_->sysStream, headSys, open_->regs);
-            open_->headGmem = std::move(head);
+            appendDeduped(open_->sysStream, drawHeadSys_, open_->regs);
+            open_->headGmem.clear();
+            appendStream(open_->headGmem, drawHead_);
         } else if (options.dedupRegs) {
-            appendDeduped(stream_, head, open_->regs);
+            appendDeduped(stream_, drawHead_, open_->regs);
         } else {
-            appendStream(stream_, head);
+            appendStream(stream_, drawHead_);
         }
         open_->dual = dual;
         open_->gmem = gmem;
@@ -3911,8 +5610,12 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
             open_->area[3] = std::max(open_->area[3], a[3]);
         }
         open_->written |= render::drawnAttachments(program, pass);
-        for (uint32_t i = 0; i < kMaxTextureSlots && i < program.fs.k.numTextureSlots; i++) {
-            if (program.fs.k.textures[i].fbTarget != 0) open_->read |= 1u << (program.fs.k.textures[i].fbTarget - 1u);
+        if (si != nullptr) {
+            open_->read |= si->fbReadMask;
+        } else {
+            for (uint32_t i = 0; i < kMaxTextureSlots && i < program.fs.k.numTextureSlots; i++) {
+                if (program.fs.k.textures[i].fbTarget != 0) open_->read |= 1u << (program.fs.k.textures[i].fbTarget - 1u);
+            }
         }
     }
     open_->lastFetched = program.fs.fbRead != 0;
@@ -3921,20 +5624,17 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
     open_->draws++;
     nameProfiled(program.name, uintptr_t(pass.color0 != nullptr ? pass.color0 : pass.depth));
     pm4::Stream& into = open_->gmem ? open_->bodies : stream_;
-    // (each draw listed; a draw of a sysmem pass timed as well, one in tiles not: its tiles' draws interleave)
     const bool listed = profileDraws_ && drawsProfiled_.size() < kMaxProfiledDraws;
     const bool timed = listed && !open_->gmem;
     if (listed) {
         DrawTime dt{program.name != nullptr ? program.name : "?", 0};
-        dt.name += " fs:" + std::to_string(program.fs.k.numWords) + "w v:" + std::to_string(d.vertexCount) + (program.blend.enabled ? " blend" : "");   // (which variant: one function's pipelines differ by their constants)
-        // (and what its fragment stage samples: a draw's cost is mostly its texture reads, which the name does not tell)
+        dt.name += " fs:" + std::to_string(program.fs.k.numWords) + "w v:" + std::to_string(d.vertexCount) + (program.blend.enabled ? " blend" : "");
         for (size_t i = 0; i < fsBindings.textures.size(); i++) {
             const Texture* t = fsBindings.textures[i];
             if (t == nullptr || ((fsBindings.nullMask >> i) & 1)) continue;
             dt.name += " " + std::to_string(i) + ":" + std::to_string(t->width()) + "x" + std::to_string(t->height()) + "/" + t->info().name +
                        (t->levels() > 1 ? "/" + std::to_string(t->levels()) + "levels" : std::string());
         }
-        // ...and how: each sampler's first word (its filters, a6xx TEX_SAMP_0), in hex
         for (size_t i = 0; i < fsBindings.samplers.size(); i++) {
             const Sampler* sm = fsBindings.samplers[i];
             if (sm == nullptr) continue;
@@ -3960,42 +5660,26 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
     clock.mark(drawprof::kAppend);
     counts_.draws++;
     if (needStamps() && !profiled_.empty()) profiled_.back().draws++;
-    // a stage with device buffers may write them (ldib's table is stib's): its whole table is used for writing
-    for (const auto& [b, writes] : {std::pair<const Bindings*, bool>{vsb, program.vs.k.numSsbos != 0}, {fsb, program.fs.k.numSsbos != 0}}) {
-        for (const Binding& x : b->buffers) {
-            if (x.buffer != nullptr) {
-                useOnce(*x.buffer, writes);
-            }
+    const bool trackCheap = open_->cheap;
+    if (trackCheap && drawWrotePass) open_->seenPassReads.clear();
+    const bool deferReads = trackCheap && (open_->gmem || open_->dual);
+    auto isPassAttach = [&](const Bo* bo) {
+        if (open_->passAttachCount == 1) return &open_->passAttachBufs[0]->bo() == bo;
+        for (uint32_t i = 0; i < open_->passAttachCount; i++) {
+            if (&open_->passAttachBufs[i]->bo() == bo) return true;
         }
-    }
-    if (d.indexBuffer != nullptr) {
-        useOnce(*d.indexBuffer, false);
-    }
-    if (d.indirect != nullptr) {
-        useOnce(*d.indirect, false);
-    }
-    if (d.visibilityMode != 0 && d.visibility != nullptr) {
-        useOnce(*d.visibility, true);   // the result word is written; the command buffer keeps the buffer until it is
-    }
-    // both stages' textures: alive until the GPU is done (the descriptors in the table point at them), read, and written
-    // where the stage stores through one as an image, as a dispatch marks its own
-    for (const auto& [b, k] : {std::pair<const Bindings*, const Kernel*>{vsb, &program.vs.k}, {fsb, &program.fs.k}}) {
-        for (size_t i = 0; i < b->textures.size(); i++) {
-            const Texture* t = b->textures[i];
-            if (t == nullptr) continue;
-            const bool writes = i < kMaxTextureSlots && k->textures[i].kind == kTexImage && k->textures[i].write;
-            useOnce(*t->buffer(), writes);
-            keepOnce(t->buffer());
+        return false;
+    };
+    auto pushRead = [&](const Bo* bo) {
+        if (bo == nullptr) return;
+        if (!isPassAttach(bo)) {
+            if (!open_->seenPassReads.add(bo, 0)) return;
         }
-    }
-    if (open_->cheap) {
-        const bool deferReads = open_->gmem || open_->dual;
-        auto pushRead = [&](const Bo* bo) {
-            if (bo == nullptr) return;
-            if (deferReads) open_->readBos.push_back(bo);
-            else noteRead(bo);
-        };
-        if (!deferReads) {
+        if (deferReads) open_->readBos.push_back(bo);
+        else noteRead(bo);
+    };
+    if (trackCheap && !deferReads) {
+        if (!joins || preFlush != 0) {
             if (pass.color0 != nullptr) markCcuColorWrite(*pass.color0, pass.level, pass.slice);
             for (const ColorAttachment& a : pass.more) {
                 if (a.texture != nullptr) markCcuColorWrite(*a.texture, a.level, a.slice);
@@ -4008,29 +5692,45 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
                 markCcuDepthWrite(&pass.stencil->buffer()->bo());
                 drawsNeedEndDepth_ = true;
             }
-            drawsNeedEndCcu_ = true;
-            workNeedsEndCache_ = true;
         }
-        for (const auto& [b, k, bit] : {std::tuple<const Bindings*, const Kernel*, uint8_t>{vsb, &program.vs.k, 1},
-                                        {fsb, &program.fs.k, 2}}) {
-            for (size_t i = 0; i < b->buffers.size(); i++) {
-                const Binding& x = b->buffers[i];
-                if (x.buffer == nullptr) continue;
+        drawsNeedEndCcu_ = true;
+        workNeedsEndCache_ = true;
+    }
+    for (const auto& [b, k, bit] : {std::tuple<const Bindings*, const Kernel*, uint8_t>{vsb, &program.vs.k, 1},
+                                    {fsb, &program.fs.k, 2}}) {
+        const bool stageHasSsbos = k->numSsbos != 0;
+        for (size_t i = 0; i < b->buffers.size(); i++) {
+            const Binding& x = b->buffers[i];
+            if (x.buffer == nullptr) continue;
+            useOnce(*x.buffer, stageHasSsbos);
+            if (trackCheap) {
                 if (stageBufWrites(*k, bit, i)) markUcheWrite(&x.buffer->bo());
                 else pushRead(&x.buffer->bo());
             }
-            for (size_t i = 0; i < b->textures.size(); i++) {
-                const Texture* t = b->textures[i];
-                if (t == nullptr) continue;
-                if (i < kMaxTextureSlots && k->textures[i].fbTarget != 0) continue;
-                const bool writes = i < kMaxTextureSlots && k->textures[i].kind == kTexImage && k->textures[i].write;
+        }
+        for (size_t i = 0; i < b->textures.size(); i++) {
+            const Texture* t = b->textures[i];
+            if (t == nullptr) continue;
+            const bool writes = i < kMaxTextureSlots && k->textures[i].kind == kTexImage && k->textures[i].write;
+            useOnce(*t->buffer(), writes);
+            keepOnce(t->buffer());
+            if (trackCheap && !(i < kMaxTextureSlots && k->textures[i].fbTarget != 0)) {
                 if (writes) markUcheWrite(&t->buffer()->bo());
                 else pushRead(&t->buffer()->bo());
             }
         }
-        if (d.indexBuffer != nullptr) pushRead(&d.indexBuffer->bo());
-        if (d.indirect != nullptr) pushRead(&d.indirect->bo());
-        if (d.visibilityMode != 0 && d.visibility != nullptr) markSysmemWrite(&d.visibility->bo(), true);
+    }
+    if (d.indexBuffer != nullptr) {
+        useOnce(*d.indexBuffer, false);
+        if (trackCheap) pushRead(&d.indexBuffer->bo());
+    }
+    if (d.indirect != nullptr) {
+        useOnce(*d.indirect, false);
+        if (trackCheap) pushRead(&d.indirect->bo());
+    }
+    if (d.visibilityMode != 0 && d.visibility != nullptr) {
+        useOnce(*d.visibility, true);
+        if (trackCheap) markSysmemWrite(&d.visibility->bo(), true);
     }
     clock.mark(drawprof::kUses);
     if (clock.last != 0) drawprof::draws++;
@@ -4412,6 +6112,8 @@ void CommandBuffer::retirePass() {
     RegShadow regs = std::move(p.regs), bodyRegs = std::move(p.bodyRegs);
     std::vector<uint8_t> key = std::move(p.staticKey);
     std::vector<const Bo*> readBos = std::move(p.readBos);
+    Seen seenPassReads = std::move(p.seenPassReads);
+    std::unique_ptr<render::PassDrawState> drawState = std::move(p.drawState), sysDrawState = std::move(p.sysDrawState);
     p = OpenPass{};
     bodies.clear();
     sys.clear();
@@ -4420,6 +6122,9 @@ void CommandBuffer::retirePass() {
     bodyRegs.clear();
     key.clear();
     readBos.clear();
+    seenPassReads.clear();
+    if (drawState != nullptr) drawState->reset();
+    if (sysDrawState != nullptr) sysDrawState->reset();
     p.bodies = std::move(bodies);
     p.sysStream = std::move(sys);
     p.headGmem = std::move(head);
@@ -4427,6 +6132,9 @@ void CommandBuffer::retirePass() {
     p.bodyRegs = std::move(bodyRegs);
     p.staticKey = std::move(key);
     p.readBos = std::move(readBos);
+    p.seenPassReads = std::move(seenPassReads);
+    p.drawState = std::move(drawState);
+    p.sysDrawState = std::move(sysDrawState);
     sparePass_ = std::move(open_);
 }
 

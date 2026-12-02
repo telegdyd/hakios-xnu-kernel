@@ -15,7 +15,7 @@ namespace hakios::metal {
 
 CommandBuffer::CommandBuffer(std::shared_ptr<CommandQueue> queue)
     : owner_(std::move(queue)), queue_(*owner_), stream_(queue_.gpu().chipId()), drawBody_(stream_.chipId()),
-      drawBodySys_(stream_.chipId()) {}
+      drawBodySys_(stream_.chipId()), drawHead_(stream_.chipId()), drawHeadSys_(stream_.chipId()) {}
 
 namespace {
 constexpr size_t kCommandBo = 64 * 1024;           // one command buffer's packets, at most (grown when needed)
@@ -98,24 +98,26 @@ constexpr uint64_t kPageAlign = 4096;
 bool CommandBuffer::piece(uint64_t bytes, Piece* out, std::string* why) {
     bytes = (std::max<uint64_t>(bytes, 1) + kPieceAlign - 1) & ~(kPieceAlign - 1);
     const uint64_t align = bytes >= kPageAlign ? kPageAlign : kPieceAlign;
-    if (slab_ != nullptr) {
-        slabUsed_ = std::min(kSlabBytes, (slabUsed_ + align - 1) & ~(align - 1));
-    }
+    const uint64_t alignedUsed = slab_ != nullptr ? (slabUsed_ + align - 1) & ~(align - 1) : 0;
     if (bytes > kSlabBytes / 4) {
         // (a piece this large in a slab would leave most of the slab unused when the next one did not fit)
         out->buffer = queue_.takeBuffer(bytes, why);
         out->offset = 0;
         if (out->buffer != nullptr) slabs_.push_back(out->buffer);
     } else {
-        if (slab_ == nullptr || kSlabBytes - slabUsed_ < bytes) {
+        if (slab_ == nullptr || alignedUsed > kSlabBytes || kSlabBytes - alignedUsed < bytes) {
             drawprof::count(drawprof::kSlabsTaken);
-            slab_ = queue_.takeSlab(kSlabBytes, why);
+            slab_ = queue_.takeSlab(kSlabBytes, why, false);
             slabUsed_ = 0;
+            slabZeroed_ = false;
             if (slab_ != nullptr) slabs_.push_back(slab_);
+        } else {
+            slabUsed_ = alignedUsed;
         }
         out->buffer = slab_;
         out->offset = slabUsed_;
         if (slab_ != nullptr) {
+            if (!slabZeroed_) std::memset(out->contents(), 0, bytes);
             slabUsed_ += bytes;
         }
     }
@@ -123,34 +125,99 @@ bool CommandBuffer::piece(uint64_t bytes, Piece* out, std::string* why) {
         return false;
     }
     if (out->offset == 0) {
-        use(*out->buffer, true);
-        keep(out->buffer);
+        useOnce(*out->buffer, true);
+        keepOnce(out->buffer);
     }
     return true;
 }
 
-uint64_t CommandBuffer::programAddress(const Kernel& k, std::string* why) {
-    const uint32_t n = std::max<uint32_t>(k.numWords, 1);
-    auto same = [&](const Uploaded& u) {
-        if (u.words->size() != k.numWords) return false;
-        for (uint32_t i = 0; i < k.numWords; i += 64) {
-            if ((*u.words)[i] != k.words[i]) return false;
-        }
-        return k.numWords == 0 || u.words->back() == k.words[k.numWords - 1];
-    };
-    const auto [first, last] = uploaded_.equal_range(k.words);
-    for (auto it = first; it != last; ++it) {
-        if (same(it->second)) return it->second.gpuAddress;
+bool CommandBuffer::drawAlloc(uint32_t bytes, uint32_t align, uint64_t* gpuAddr, uint8_t** cpuPtr, std::string* why) {
+    if (bytes == 0) {
+        *gpuAddr = 0;
+        *cpuPtr = nullptr;
+        return true;
     }
-    (void)n;
+    const uint64_t a = std::max<uint64_t>(align, 64);
+    uint64_t off = slab_ != nullptr ? (slabUsed_ + a - 1) & ~(a - 1) : 0;
+    if (bytes > kSlabBytes / 4) {
+        std::shared_ptr<Buffer> b = queue_.takeBuffer(bytes, why, false);
+        if (b == nullptr) return false;
+        slabs_.push_back(b);
+        useOnce(*b, true);
+        keepOnce(b);
+        *gpuAddr = b->gpuAddress();
+        *cpuPtr = static_cast<uint8_t*>(b->contents());
+        return true;
+    }
+    if (slab_ == nullptr || off + bytes > kSlabBytes) {
+        drawprof::count(drawprof::kSlabsTaken);
+        std::shared_ptr<Buffer> b = queue_.takeSlab(kSlabBytes, why, false);
+        if (b == nullptr) return false;
+        slabs_.push_back(b);
+        useOnce(*b, true);
+        keepOnce(b);
+        slab_ = std::move(b);
+        slabUsed_ = 0;
+        slabZeroed_ = false;
+        off = 0;
+    }
+    *gpuAddr = slab_->gpuAddress() + off;
+    *cpuPtr = static_cast<uint8_t*>(slab_->contents()) + off;
+    slabUsed_ = off + bytes;
+    return true;
+}
+
+uint64_t CommandBuffer::programAddress(const Kernel& k, ProgramMemo* memo, bool isFs, std::string* why) {
+    if (uint64_t hit = uploaded_.find(k, memo, bindingsOnce()); hit != 0) {
+        return hit;
+    }
+    if (memo != nullptr && bindingsOnce()) {
+        std::shared_ptr<Buffer> b;
+        std::shared_ptr<const std::vector<uint32_t>> keptWords;
+        uint64_t gpuAddr = 0;
+        {
+            std::lock_guard<std::mutex> g(memo->lock);
+            ProgramMemo::UploadCache& u = isFs ? memo->fsUpload : memo->vsUpload;
+            if (u.domain == queue_.serial() && u.words == k.words && u.numWords == k.numWords && u.keptWords != nullptr) {
+                b = u.buffer.lock();
+                if (b != nullptr) {
+                    keptWords = u.keptWords;
+                    gpuAddr = u.gpuAddress;
+                }
+            }
+        }
+        if (b != nullptr && keptWords->size() == k.numWords) {
+            bool same = true;
+            for (uint32_t j = 0; j < k.numWords; j += 64) {
+                if ((*keptWords)[j] != k.words[j]) { same = false; break; }
+            }
+            if (same && (k.numWords == 0 || keptWords->back() == k.words[k.numWords - 1])) {
+                useOnce(*b, false);
+                keepOnce(b);
+                uploaded_.insert(k.words, std::move(keptWords), gpuAddr, memo);
+                return gpuAddr;
+            }
+        }
+    }
     drawprof::count(drawprof::kProgramMisses);
     std::shared_ptr<const std::vector<uint32_t>> words;
     std::shared_ptr<Buffer> b = queue_.programBuffer(k, why, &words);
     if (b == nullptr) return 0;
-    use(*b, false);
-    keep(b);
-    uploaded_.emplace(k.words, Uploaded{std::move(words), b->gpuAddress()});
-    return b->gpuAddress();
+    const uint64_t gpuAddr = b->gpuAddress();
+    if (memo != nullptr && bindingsOnce()) {
+        std::lock_guard<std::mutex> g(memo->lock);
+        ProgramMemo::UploadCache& u = isFs ? memo->fsUpload : memo->vsUpload;
+        u.domain = queue_.serial();
+        u.words = k.words;
+        u.numWords = k.numWords;
+        u.gpuAddress = gpuAddr;
+        u.keptWords = words;
+        u.buffer = b;
+    }
+    useOnce(*b, false);
+    keepOnce(b);
+    uploaded_.insert(k.words, std::move(words), gpuAddr, memo);
+    return gpuAddr;
 }
 
 namespace {
@@ -161,7 +228,7 @@ uint64_t sizeClass(uint64_t bytes) {
 }
 }  // namespace
 
-std::shared_ptr<Buffer> CommandQueue::takeBuffer(uint64_t bytes, std::string* why) {
+std::shared_ptr<Buffer> CommandQueue::takeBuffer(uint64_t bytes, std::string* why, bool zero) {
     const uint64_t size = sizeClass(bytes);
     std::shared_ptr<Buffer> b;
     {
@@ -173,9 +240,9 @@ std::shared_ptr<Buffer> CommandQueue::takeBuffer(uint64_t bytes, std::string* wh
             freeBytes_ -= size;
         }
     }
-    if (b == nullptr) return newZeroedBuffer(gpu_, size, why);
+    if (b == nullptr) return zero ? newZeroedBuffer(gpu_, size, why) : newBuffer(gpu_, size, why);
     gBuffersReused++;
-    memset(b->contents(), 0, size);   // (as a new one comes from the kernel)
+    if (zero) memset(b->contents(), 0, size);   // (as a new one comes from the kernel)
     return b;
 }
 
@@ -188,15 +255,15 @@ void CommandQueue::giveBuffer(std::shared_ptr<Buffer> b) {
     freeBuffers_[b->length()].push_back(std::move(b));
 }
 
-std::shared_ptr<Buffer> CommandQueue::takeSlab(uint64_t bytes, std::string* why) {
-    if (!drawprof::on) return takeBuffer(bytes, why);
+std::shared_ptr<Buffer> CommandQueue::takeSlab(uint64_t bytes, std::string* why, bool zero) {
+    if (!drawprof::on) return takeBuffer(bytes, why, zero);
     // (timed: a pooled slab's clearing, or a new one counted as made)
     const uint32_t made = gBuffersMade;
     const uint64_t t = drawprof::now();
-    std::shared_ptr<Buffer> b = takeBuffer(bytes, why);
+    std::shared_ptr<Buffer> b = takeBuffer(bytes, why, zero);
     if (gBuffersMade != made) {
         drawprof::count(drawprof::kSlabsMade);
-    } else {
+    } else if (zero) {
         drawprof::count(drawprof::kSlabClearTicks, drawprof::now() - t);
     }
     return b;
@@ -510,6 +577,31 @@ uint32_t CommandQueue::peakDraws(uint64_t kind, uint32_t ordinal) {
     return it == peakDraws_.end() ? 0 : it->second.draws;
 }
 
+void CommandQueue::passHistory(uint64_t kind, uint32_t ordinal, uint32_t* peak, uint32_t* last, uint32_t* likely) {
+    const uint64_t k = kindKey(kind, ordinal);
+    std::lock_guard<std::mutex> g(lock_);
+    if (peak != nullptr) {
+        auto it = peakDraws_.find(k);
+        *peak = it == peakDraws_.end() ? 0 : it->second.draws;
+    }
+    if (last != nullptr) {
+        auto it = lastDraws_.find(k);
+        *last = it == lastDraws_.end() ? 0 : it->second;
+    }
+    if (likely != nullptr) {
+        auto it = touched_.find(k);
+        if (it == touched_.end() || it->second.times == 0) {
+            *likely = ~0u;
+        } else {
+            uint32_t mask = 0;
+            for (uint32_t i = 0; i < kMaxColorOutputs; i++) {
+                if (it->second.at[i] != 0 && it->second.times - it->second.at[i] < kLikelyTimes) mask |= 1u << i;
+            }
+            *likely = mask;
+        }
+    }
+}
+
 void CommandQueue::tuned(uint64_t key, bool gmem, double us) {
     if (!(us > 0)) return;
     std::lock_guard<std::mutex> g(lock_);
@@ -615,7 +707,14 @@ CommandBuffer::~CommandBuffer() {
     if (owner_ != nullptr) {
         retirePass();
         if (sparePass_ != nullptr) {
-            CommandQueue::SpareRecord r{std::move(sparePass_), drawBody_.release(), drawBodySys_.release()};
+            uploaded_.clear();
+            seen_.clear();
+            seenUses_.clear();
+            if (draw0State_ != nullptr) draw0State_->reset();
+            if (sysDraw0State_ != nullptr) sysDraw0State_->reset();
+            CommandQueue::SpareRecord r{std::move(sparePass_), drawBody_.release(), drawBodySys_.release(),
+                                        drawHead_.release(), drawHeadSys_.release(), std::move(draw0State_),
+                                        std::move(sysDraw0State_), std::move(uploaded_), std::move(seen_), std::move(seenUses_)};
             std::lock_guard<std::mutex> g(queue_.poolLock_);
             if (queue_.spareRecords_.size() < kSpareStreams) queue_.spareRecords_.push_back(std::move(r));
         }
@@ -639,8 +738,14 @@ void CommandBuffer::finish(Status s, bool recycle) {
         kept_.clear();
         groupsKept_ = nullptr;
         slab_.reset();
+        slabUsed_ = 0;
+        slabZeroed_ = false;
         queue_.giveSlabs(&slabs_);
         keptAny_.clear();
+        uploaded_.clear();
+        lastProgMemo_ = nullptr;
+        if (draw0State_ != nullptr) draw0State_->reset();
+        if (sysDraw0State_ != nullptr) sysDraw0State_->reset();
         seen_.clear();
         seenUses_.clear();
     }
@@ -655,6 +760,16 @@ void CommandBuffer::finish(Status s, bool recycle) {
         finished_ = true;
     }
     done_.notify_all();
+}
+
+uint64_t CommandBuffer::holeAddress(std::string* why) {
+    if (holeAddress_ != 0) return holeAddress_;
+    std::shared_ptr<Buffer> b = queue_.borderColorBuffer(why);
+    if (b == nullptr) return 0;
+    useOnce(*b, false);
+    keepOnce(b);
+    holeAddress_ = b->gpuAddress() + render::kTableHoleAt;
+    return holeAddress_;
 }
 
 bool CommandBuffer::ensureHwInit(std::string* why) {
@@ -746,6 +861,7 @@ bool CommandBuffer::emitFlush(uint32_t flags, std::string* why) {
     if (flags & kFlushWfi) {
         stream_.waitForIdle();
         readSinceWfi_.clear();
+        if (open_ != nullptr) open_->seenPassReads.clear();
     }
     if (flags & kFlushWaitMe) {
         stream_.waitForMe();
@@ -1055,6 +1171,13 @@ std::shared_ptr<CommandBuffer> CommandQueue::commandBuffer() {
             cb->sparePass_ = std::move(r.pass);   // (its streams set to this buffer's chip as a pass opens: draw)
             cb->drawBody_.adopt(std::move(r.body));
             cb->drawBodySys_.adopt(std::move(r.bodySys));
+            cb->drawHead_.adopt(std::move(r.head));
+            cb->drawHeadSys_.adopt(std::move(r.headSys));
+            cb->draw0State_ = std::move(r.draw0State);
+            cb->sysDraw0State_ = std::move(r.sysDraw0State);
+            cb->uploaded_ = std::move(r.uploaded);
+            cb->seen_ = std::move(r.seen);
+            cb->seenUses_ = std::move(r.seenUses);
             spareRecords_.pop_back();
         }
     }

@@ -330,6 +330,15 @@ public:
                 }
             }
         }
+        bool contains(const void* key) const {
+            if (used_ == 0 || keys_.empty()) return false;
+            const size_t mask = keys_.size() - 1;
+            const uintptr_t k = reinterpret_cast<uintptr_t>(key);
+            for (size_t i = size_t((uint64_t(k >> 4) * 0x9e3779b97f4a7c15ull) >> 40) & mask;; i = (i + 1) & mask) {
+                if (keys_[i] == k) return true;
+                if (keys_[i] == 0) return false;
+            }
+        }
         void clear() {
             if (used_ == 0) return;
             std::fill(keys_.begin(), keys_.end(), uintptr_t(0));
@@ -435,6 +444,10 @@ private:
         bool reopened = false;      // color0 already written earlier in this command buffer and loaded (kLoad)
         bool cheap = false;         // opened under cheapBreaks(): tail deferred / GMEM cleanup pipelined
         std::vector<const Bo*> readBos;   // deferred noteRead() for GMEM/dual passes until closePass()
+        std::unique_ptr<render::PassDrawState> drawState, sysDrawState;
+        const Buffer* passAttachBufs[kMaxColorOutputs + 2] = {};
+        uint32_t passAttachCount = 0;
+        Seen seenPassReads;
     };
     enum DirtyDomain : uint8_t {
         kDirtyCcuColor      = 1u << 0,
@@ -497,23 +510,100 @@ private:
         uint8_t* contents() const { return static_cast<uint8_t*>(buffer->contents()) + offset; }
     };
     bool piece(uint64_t bytes, Piece* out, std::string* why);
+    bool drawAlloc(uint32_t bytes, uint32_t align, uint64_t* gpuAddr, uint8_t** cpuPtr, std::string* why);
     std::shared_ptr<Buffer> slab_;
     uint64_t slabUsed_ = 0;
+    bool slabZeroed_ = false;
     std::vector<std::shared_ptr<Buffer>> slabs_;   // every slab this buffer took, given back to the queue when it is done
     // A program's words where they are already in this command buffer, so that every draw with the program does not
     // upload them again. Found by the caller's pointer, but taken only when the words still look the same: the pointer
     // is the caller's to free and reuse. They are compared at every 64th word and the last, not all: the whole compare,
     // once a draw, was 7-10 us of a draw's 50 on the phone, and CoreAnimation's uber shader is 31 000 words. (The copy
     // compared is a CPU one: reading the piece back is uncached memory.)
-    struct Uploaded {
-        std::shared_ptr<const std::vector<uint32_t>> words;   // (the queue's copy, CommandQueue::programBuffer's: not one more each buffer)
-        uint64_t gpuAddress;
+public:
+    class UploadedMap {
+    public:
+        struct Entry {
+            const uint32_t* key = nullptr;
+            std::shared_ptr<const std::vector<uint32_t>> words;
+            uint64_t gpuAddress = 0;
+            const ProgramMemo* memo = nullptr;
+        };
+        uint64_t find(const Kernel& k, const ProgramMemo* memo = nullptr, bool fast = false) const {
+            if (entries_.empty() || k.words == nullptr) return 0;
+            const size_t mask = entries_.size() - 1;
+            const uintptr_t ptr = reinterpret_cast<uintptr_t>(k.words);
+            for (size_t i = size_t((uint64_t(ptr >> 3) * 0x9e3779b97f4a7c15ull) >> 40) & mask;; i = (i + 1) & mask) {
+                const Entry& e = entries_[i];
+                if (e.key == nullptr) return 0;
+                if (e.key == k.words && e.words->size() == k.numWords) {
+                    if (fast && memo != nullptr && e.memo == memo) {
+                        if (k.numWords == 0 || ((*e.words)[0] == k.words[0] && e.words->back() == k.words[k.numWords - 1])) {
+                            return e.gpuAddress;
+                        }
+                    } else {
+                        bool same = true;
+                        for (uint32_t j = 0; j < k.numWords; j += 64) {
+                            if ((*e.words)[j] != k.words[j]) { same = false; break; }
+                        }
+                        if (same && (k.numWords == 0 || e.words->back() == k.words[k.numWords - 1])) return e.gpuAddress;
+                    }
+                }
+            }
+        }
+        void insert(const uint32_t* key, std::shared_ptr<const std::vector<uint32_t>> words, uint64_t gpuAddress, const ProgramMemo* memo = nullptr) {
+            if (key == nullptr) return;
+            if (entries_.empty() || 2 * (used_ + 1) > entries_.size()) grow();
+            const size_t mask = entries_.size() - 1;
+            const uintptr_t ptr = reinterpret_cast<uintptr_t>(key);
+            for (size_t i = size_t((uint64_t(ptr >> 3) * 0x9e3779b97f4a7c15ull) >> 40) & mask;; i = (i + 1) & mask) {
+                if (entries_[i].key == nullptr) {
+                    entries_[i].key = key;
+                    entries_[i].words = std::move(words);
+                    entries_[i].gpuAddress = gpuAddress;
+                    entries_[i].memo = memo;
+                    used_++;
+                    return;
+                }
+            }
+        }
+        void clear() {
+            if (used_ == 0) return;
+            for (Entry& e : entries_) {
+                e.key = nullptr;
+                e.words.reset();
+                e.gpuAddress = 0;
+                e.memo = nullptr;
+            }
+            used_ = 0;
+        }
+    private:
+        void grow() {
+            std::vector<Entry> old = std::move(entries_);
+            entries_.resize(std::max<size_t>(128, old.size() * 2));
+            used_ = 0;
+            for (Entry& e : old) {
+                if (e.key != nullptr) insert(e.key, std::move(e.words), e.gpuAddress, e.memo);
+            }
+        }
+        std::vector<Entry> entries_;
+        size_t used_ = 0;
     };
+private:
     // the GPU address of K's words in this buffer, uploading them when they are not there; 0 with *WHY when out of memory
-    uint64_t programAddress(const Kernel& k, std::string* why);
-    std::unordered_multimap<const uint32_t*, Uploaded> uploaded_;
+    uint64_t programAddress(const Kernel& k, std::string* why) { return programAddress(k, nullptr, false, why); }
+    uint64_t programAddress(const Kernel& k, ProgramMemo* memo, bool isFs, std::string* why);
+    UploadedMap uploaded_;
+    const ProgramMemo* lastProgMemo_ = nullptr;
+    const uint32_t *lastVsWords_ = nullptr, *lastFsWords_ = nullptr;
+    uint32_t lastVsNum_ = 0, lastFsNum_ = 0;
+    uint32_t lastVsWord0_ = 0, lastVsWordLast_ = 0, lastFsWord0_ = 0, lastFsWordLast_ = 0;
+    uint64_t lastVsAddr_ = 0, lastFsAddr_ = 0;
     // the last pipeline-group holder this buffer kept and named for the GPU (render::StateGroups::use): most draws name
     // the one before's chunk, kept once rather than once a draw
+    // permanent 64-byte zero hole inside borderColorBuffer() for split draw-state groups
+    uint64_t holeAddress(std::string* why);
+    uint64_t holeAddress_ = 0;
     const Buffer* groupsKept_ = nullptr;
 
     // The queue, kept alive by every command buffer of it: the last reference to a queue may go inside a completed
@@ -529,6 +619,8 @@ private:
     // every draw, each grew from nothing a word at a time -- nine allocations for a draw's 350 words, and the phone's
     // allocator hands large frees back to the system (madvise), which the samples of a draw call showed beside them
     pm4::Stream drawBody_, drawBodySys_;
+    pm4::Stream drawHead_, drawHeadSys_;
+    std::unique_ptr<render::PassDrawState> draw0State_, sysDraw0State_;
     std::vector<BoUse> uses_;
     std::vector<std::shared_ptr<const Buffer>> kept_;   // the buffers it uses stay alive until it completes
     std::vector<std::shared_ptr<const void>> keptAny_;
@@ -609,11 +701,11 @@ public:
     // A slab for draw tables (CommandBuffer::piece): one a completed command buffer gave back, zeroed as a new one comes,
     // or a new one. The kernel's making of a 256 KB buffer, once every 32 draws, was most of a draw's CPU time on the
     // phone (40 us a draw on a fast core, where the same encoding on the host takes 5).
-    std::shared_ptr<Buffer> takeSlab(uint64_t bytes, std::string* why);
+    std::shared_ptr<Buffer> takeSlab(uint64_t bytes, std::string* why, bool zero = true);
     void giveSlabs(std::vector<std::shared_ptr<Buffer>>* slabs);
     // ...and any other buffer a command buffer makes for itself (a large piece, its counter stamps): BYTES rounded up to
-    // a power of two from 4 KB, zeroed; given back the same way, 32 MB of them kept at most
-    std::shared_ptr<Buffer> takeBuffer(uint64_t bytes, std::string* why);
+    // a power of two from 4 KB, zeroed unless zero==false; given back the same way, 32 MB of them kept at most
+    std::shared_ptr<Buffer> takeBuffer(uint64_t bytes, std::string* why, bool zero = true);
     void giveBuffer(std::shared_ptr<Buffer> b);
     // whether GMEM passes may still be binned: no pass's visibility streams have overrun their pitch (render::kVscOverflowAt,
     // read by checkVsc once a buffer with a binned pass has completed)
@@ -634,6 +726,7 @@ public:
     // now and then keeps its bin, and one touched for the first time ends its pass there once (GmemPlan::unplanned).
     static constexpr uint32_t kLikelyTimes = 16;
     uint32_t likelyTouched(uint64_t kind, uint32_t ordinal);
+    void passHistory(uint64_t kind, uint32_t ordinal, uint32_t* peak, uint32_t* last, uint32_t* likely);
     void noteTouched(uint64_t kind, uint32_t ordinal, uint32_t touched);
 
 
@@ -658,7 +751,10 @@ private:
     // one: freed with each buffer, their large blocks went back to the system by madvise, 1% of the render thread
     struct SpareRecord {
         std::unique_ptr<CommandBuffer::OpenPass> pass;
-        std::vector<uint32_t> body, bodySys;
+        std::vector<uint32_t> body, bodySys, head, headSys;
+        std::unique_ptr<render::PassDrawState> draw0State, sysDraw0State;
+        CommandBuffer::UploadedMap uploaded;
+        CommandBuffer::Seen seen, seenUses;
     };
     std::vector<SpareRecord> spareRecords_;
     struct Resident { std::shared_ptr<const std::vector<uint32_t>> words; std::shared_ptr<Buffer> buffer; };
