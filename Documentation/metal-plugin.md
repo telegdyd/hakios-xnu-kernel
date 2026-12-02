@@ -50,7 +50,7 @@ week before these were 20 frames a second everywhere and 31–36 ms for the home
 | The bundle | `darwin/userland/metal.sh` | the plug-in over the driver and Mesa, arm64e, pacstrip, ldid → `$OBJ/HakiosMetal` |
 | The images | `darwin/userland/root26-darwin.sh`, `darwin/tools/mkimage26.py --metal` | the bundle in the small image (`/hakios/lib/HakiosMetal.bundle`); in the system image the link `/System/Library/Extensions/HakiosMetal.bundle` to it, and the system's `.metallib` files |
 
-The window server, MercuryPosterExtension and iconservicesagent are shown the device (the plug-in's default). `metal_all=1` shows it to every process.
+Every process is shown the device (the plug-in's default). `metal_all=0` shows it to the window server, MercuryPosterExtension and iconservicesagent alone.
 
 ## Building and booting
 
@@ -163,8 +163,8 @@ this machine: `metal_air_dump=1`, `components/metal/plugin/tools/airdump.py`, `s
   of the objects that make it (`compiler.o`, `link.o`, `texture.o`) and the Mesa archives (`src/cache_build.cpp`):
   a change to the encoder's headers leaves the seeded stages good; one to the compiler or to `Stage`'s layout
   calls for a new seed.
-- **Other processes.** The window server, MercuryPosterExtension and iconservicesagent are shown the device
-  (`metal_procs=NAME,NAME` shows it to others).
+- **Other processes.** Every process is shown the device; with `metal_all=0` the window server,
+  MercuryPosterExtension and iconservicesagent alone (`metal_procs=NAME,NAME` adds others).
   iconservicesagent draws iOS 26's icons with RenderBox, SwiftUI's renderer, and downsamples them with CoreImage.
   Every pipeline it asks for compiles: its custom effects link the visible
   functions they call (`custom_fn`, through the pipeline's linked functions), and CoreImage's stitched kernels

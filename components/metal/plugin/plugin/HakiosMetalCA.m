@@ -2,7 +2,7 @@
  * (hakios) This is vcvkk's plug-in (github.com/vcvkk/darwin-redwood, branch hakios-workspace, userland/src/HakiosMetal.m
  * at eb9fdf5), the one that serves CoreAnimation's window server, with what this tree adds for it: CoreAnimation's
  * shaders chosen by pipeline (hm_bitcode_for()), QuartzCore's pipeline library given a default.metallib, stand-ins for
- * functions the library lacks (hm_stand_ins), and the device shown to the window server alone (metal_all=1: all).
+ * functions the library lacks (hm_stand_ins), and the device shown to every process (metal_all=0: the window server and a few).
  * Built instead of hakios-metal's plug-in with METAL_PLUGIN=ca (userland/userland/build.sh); the library it needs comes from
  * tools/ca-metallib.py.
  */
@@ -2360,8 +2360,9 @@ hm_window_server(void)
 	return is != 0;
 }
 
-/* whether the process NAME is shown the device: the window server, HM_SHOWN, boot-arg metal_procs=NAME,NAME, or
- * every process with metal_all=1 */
+/* whether the process NAME is shown the device: every process (2026-12-03: with the system's Metal libraries in the
+ * image SpringBoard and iconservicesagent no longer abort with it); boot-arg metal_all=0: the window server, HM_SHOWN
+ * and metal_procs=NAME,NAME alone */
 static bool
 hm_shown(const char *name)
 {
@@ -2378,7 +2379,7 @@ hm_shown(const char *name)
 	if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) != 0) {
 		args[0] = 0;
 	}
-	if (strstr(args, "metal_all=1") != NULL) {
+	if (strstr(args, "metal_all=0") == NULL) {
 		return true;
 	}
 	/* metal_caps=1: the capability sweep (components/metal/src/metal_caps.m) is shown it too */
@@ -2645,16 +2646,14 @@ hm_own_cache_dir(const char *dir)
 
 - (instancetype)initWithAcceleratorPort:(io_service_t)port
 {
-	/* (hakios) the window server is shown the device, and the processes of hm_shown(): every other client of this
-	 * image's Metal (SpringBoard through SiriUICore, mediaserverd, ...) finds pipeline libraries made for Apple's GPUs
-	 * with no default.metallib beside them and aborts, while without a device it takes the road it takes today.
-	 * Boot-arg metal_all=1: all. */
+	/* (hakios) every process is shown the device (hm_shown()); boot-arg metal_all=0: the window server and the
+	 * processes of HM_SHOWN and metal_procs= alone. */
 	{
 		const char *name = getprogname();
 
 		if (!hm_shown(name)) {
-			HM_ONCE("%s is not shown the device: the window server is%s%s (metal_all=1: every process; "
-			    "metal_procs=NAME,NAME: those too)\n", name ? name : "?", HM_SHOWN[0] ? ", and " : "", HM_SHOWN);
+			HM_ONCE("%s is not shown the device (metal_all=0): the window server is%s%s (metal_procs=NAME,NAME: "
+			    "those too)\n", name ? name : "?", HM_SHOWN[0] ? ", and " : "", HM_SHOWN);
 			return nil;     /* (not released: before -init, _MTLDevice's -dealloc reads what -init never set) */
 		}
 	}
