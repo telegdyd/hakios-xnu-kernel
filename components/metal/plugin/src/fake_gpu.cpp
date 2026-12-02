@@ -2440,9 +2440,23 @@ bool FakeGpu::executeWords(const uint32_t* w, uint32_t words, int depth) {
                 regs_[h.reg + j] = p[j];   // kept as written; a dispatch or a draw is checked against them
                 written_.insert(h.reg + j);
                 if (h.reg + j == hlsqInvalidate_) {
-                    // (a stage's state invalidated: its constant file is what the loads after this put there)
-                    if (p[j] & A6XX_HLSQ_INVALIDATE_CMD_VS_STATE) vs_.constFile.clear();
-                    if (p[j] & A6XX_HLSQ_INVALIDATE_CMD_FS_STATE) fs_.constFile.clear();
+                    // (a stage's state invalidated: its constant file, UBOs and texture loads are what the loads after this put there)
+                    if (p[j] & A6XX_HLSQ_INVALIDATE_CMD_VS_STATE) {
+                        vs_.constFile.clear();
+                        vs_.ubos.clear();
+                        vs_.texLoaded = vs_.sampLoaded = false;
+                        vs_.texUnits = vs_.sampUnits = 0;
+                    }
+                    if (p[j] & A6XX_HLSQ_INVALIDATE_CMD_FS_STATE) {
+                        fs_.constFile.clear();
+                        fs_.ubos.clear();
+                        fs_.texLoaded = fs_.sampLoaded = false;
+                        fs_.texUnits = fs_.sampUnits = 0;
+                    }
+                    if (p[j] & A6XX_HLSQ_INVALIDATE_CMD_GFX_IBO) {
+                        gfxIbosLoaded_ = false;
+                        gfxIboUnits_ = 0;
+                    }
                 }
                 if (h.reg + j == REG_A6XX_RB_CCU_CNTL) {
                     // "isn't pipelined" (tu_cmd_buffer.cc:373-377): both witnesses write it right after a CP_WAIT_FOR_IDLE
@@ -3063,23 +3077,85 @@ uint32_t FakeGpu::handleOf(uint64_t iova, uint64_t* offset) const {
 }
 
 void FakeGpu::snapshot() {
+    using namespace a6xx;
     DrawSnapshot s;
     auto& m = s.state;
     for (const auto& [r, v] : regs_) m[r] = v;
+    for (uint32_t r : {REG_A6XX_SP_FS_TEX_CONST, REG_A6XX_SP_FS_TEX_SAMP, REG_A6XX_SP_VS_TEX_CONST, REG_A6XX_SP_VS_TEX_SAMP,
+                       REG_A6XX_SP_CS_TEX_CONST, REG_A6XX_SP_CS_TEX_SAMP,
+                       REG_A6XX_SP_IBO, REG_A6XX_SP_TP_BORDER_COLOR_BASE_ADDR, REG_A6XX_SP_PS_TP_BORDER_COLOR_BASE_ADDR,
+                       REG_A6XX_RB_SAMPLE_COUNT_ADDR}) {
+        const uint32_t off = chipOffset(chipId_, r);
+        if (off != kRegisterAbsent) {
+            m.erase(off);
+            m.erase(off + 1);
+        }
+    }
+    for (uint32_t i = 0; i < 8; i++) {
+        m.erase(0xa9e8u + 2u * i);        // SP_CS_BINDLESS_BASE[i]
+        m.erase(0xa9e8u + 2u * i + 1u);
+    }
+    if (chipId_ == kChipA730.id) {
+        m.erase(gen7::REG_A7XX_SP_BINDLESS_BASE);
+        m.erase(gen7::REG_A7XX_SP_BINDLESS_BASE + 1);
+    }
     auto put64 = [&](uint64_t key, uint64_t v) {
         m[key] = uint32_t(v);
         m[key + 1] = uint32_t(v >> 32);
     };
-    auto stage = [&](uint64_t base, const StageLoads& x) {
+    const uint64_t bc = reg64(REG_A6XX_SP_TP_BORDER_COLOR_BASE_ADDR);
+    if (bc != 0) {
+        if (const uint8_t* bcm = at(bc, 384)) {
+            uint32_t w[96];
+            memcpy(w, bcm, sizeof w);
+            for (uint32_t k = 0; k < 96; k++) m[kKeyBorderColors + k] = w[k];
+        }
+        m[kKeyBorderColors + 96] = bc == reg64(REG_A6XX_SP_PS_TP_BORDER_COLOR_BASE_ADDR) ? 1u : 0u;
+    }
+    auto writeDesc = [&](uint64_t slotBase, const uint8_t* raw, bool checkHole) {
+        uint32_t w[16];
+        memcpy(w, raw, sizeof w);
+        bool zero = true;
+        for (uint32_t k = 0; k < 16; k++) zero = zero && w[k] == 0;
+        if (zero) {
+            for (uint32_t k = 0; k < 18; k++) m[slotBase + k] = 0;
+            return;
+        }
+        uint64_t addr = w[4] | uint64_t(w[5] & 0x1ffffu) << 32;
+        w[4] = 0;
+        w[5] &= ~0x1ffffu;
+        if (checkHole && fieldOf(w[2], A6XX_TEX_CONST_2_TYPE__MASK, A6XX_TEX_CONST_2_TYPE__SHIFT) == A6XX_TEX_BUFFER && w[1] == 1) {
+            const uint8_t* hm = at(addr, 64);
+            bool holeZero = hm != nullptr;
+            for (uint32_t k = 0; holeZero && k < 64; k++) holeZero = hm[k] == 0;
+            if ((bc != 0 && addr == bc + 384) || holeZero) addr = 0xdead0001ull;
+        }
+        for (uint32_t k = 0; k < 16; k++) m[slotBase + k] = w[k];
+        put64(slotBase + 16, addr);
+    };
+    auto stage = [&](uint64_t base, const StageLoads& x, uint32_t texCountReg) {
         m[base + kKeyProgram] = x.programLoaded;
         put64(base + kKeyProgram + 1, x.programFrom);
         m[base + kKeyProgram + 3] = x.programUnits;
-        m[base + kKeySamp] = x.sampLoaded;
-        put64(base + kKeySamp + 1, x.sampFrom);
-        m[base + kKeySamp + 3] = x.sampUnits;
-        m[base + kKeyTex] = x.texLoaded;
-        put64(base + kKeyTex + 1, x.texFrom);
-        m[base + kKeyTex + 3] = x.texUnits;
+        const uint32_t texCount = reg(texCountReg);
+        m[base + kKeySamp] = texCount ? x.sampLoaded : 0;
+        m[base + kKeySamp + 3] = texCount ? x.sampUnits : 0;
+        m[base + kKeyTex] = texCount ? x.texLoaded : 0;
+        m[base + kKeyTex + 3] = texCount ? x.texUnits : 0;
+        if (texCount != 0 && x.texLoaded && x.texUnits >= texCount) {
+            if (const uint8_t* td = at(x.texFrom, uint64_t(texCount) * 64)) {
+                for (uint32_t t = 0; t < texCount; t++) writeDesc(base + kKeyTexDesc + 20ull * t, td + 64ull * t, false);
+            }
+        }
+        if (texCount != 0 && x.sampLoaded && x.sampUnits != 0) {
+            if (const uint8_t* sd = at(x.sampFrom, uint64_t(x.sampUnits) * 16)) {
+                for (uint32_t si = 0; si < x.sampUnits; si++) {
+                    uint32_t sw[4];
+                    memcpy(sw, sd + 16ull * si, sizeof sw);
+                    for (uint32_t k = 0; k < 4; k++) m[base + kKeySampDesc + 4ull * si + k] = sw[k];
+                }
+            }
+        }
         for (size_t i = 0; i < x.ubos.size(); i++) {
             put64(base + kKeyUbo + 4 * i, x.ubos[i].base);
             m[base + kKeyUbo + 4 * i + 2] = x.ubos[i].vec4s;
@@ -3087,11 +3163,17 @@ void FakeGpu::snapshot() {
         // the constant file as the loads since the stage's last invalidate left it, the last one over a vec4 winning
         for (const auto& [word, v] : x.constFile) m[base + kKeyConst + word] = v;
     };
-    stage(kKeyStage + (1ull << 28), vs_);
-    stage(kKeyStage + (2ull << 28), fs_);
-    m[kKeyGfxIbo] = gfxIbosLoaded_;
-    put64(kKeyGfxIbo + 1, gfxIbosFrom_);
-    m[kKeyGfxIbo + 3] = gfxIboUnits_;
+    stage(kKeyStage + (1ull << 28), vs_, REG_A6XX_SP_VS_TEX_COUNT);
+    stage(kKeyStage + (2ull << 28), fs_, REG_A6XX_SP_FS_TEX_COUNT);
+    const uint32_t nibo = reg(REG_A6XX_SP_IBO_COUNT);
+    m[kKeyGfxIbo] = nibo ? gfxIbosLoaded_ : 0;
+    m[kKeyGfxIbo + 3] = nibo ? gfxIboUnits_ : 0;
+    if (nibo != 0 && gfxIbosLoaded_ && gfxIboUnits_ >= nibo) {
+        const uint64_t iboTable = chipId_ == kChipA730.id ? (reg64(gen7::REG_A7XX_SP_BINDLESS_BASE) & ~uint64_t(63)) : reg64(REG_A6XX_SP_IBO);
+        if (const uint8_t* id = at(iboTable, uint64_t(nibo) * 64)) {
+            for (uint32_t ii = 0; ii < nibo; ii++) writeDesc(kKeyGfxIboDesc + 20ull * ii, id + 64ull * ii, true);
+        }
+    }
     for (uint32_t r = 0; r < 11; r++) put64(kKeyPseudo + 2 * r, pseudo_[r]);
     m[kKeyMode] = drawMode();
     // every two words that make an address inside a buffer: that buffer and the offset (which of them are addresses
@@ -3118,11 +3200,20 @@ bool FakeGpu::isAddressKey(uint64_t k) const {
     if (k < kKeyStage) return kAddressRegs.count(uint32_t(k)) != 0 || addressRegs_.count(uint32_t(k)) != 0;
     if (k >= kKeyMode) return false;
     if (k >= kKeyPseudo) return (k - kKeyPseudo) % 2 == 0;
-    if (k >= kKeyGfxIbo) return k == kKeyGfxIbo + 1;
+    if (k >= kKeyGfxIboDesc) {
+        const uint64_t f = (k - kKeyGfxIboDesc) % 20;
+        return f == 16 || f == 7;
+    }
+    if (k >= kKeyGfxIbo) return false;
     const uint64_t f = k & 0x0fffffffull;
     if (f >= kKeyConst) return false;
     if (f >= kKeyUbo) return (f - kKeyUbo) % 4 == 0;
-    return f == kKeyProgram + 1 || f == kKeySamp + 1 || f == kKeyTex + 1;
+    if (f >= kKeySampDesc) return false;
+    if (f >= kKeyTexDesc) {
+        const uint64_t t = (f - kKeyTexDesc) % 20;
+        return t == 16 || t == 7;
+    }
+    return f == kKeyProgram + 1;
 }
 
 std::vector<FakeGpu::DrawSnapshot> FakeGpu::drawSnapshots() {
@@ -3148,13 +3239,17 @@ namespace {
 std::string keyName(uint64_t k) {
     using G = FakeGpu;
     if (k < G::kKeyStage) return text("register 0x%04llx", k);
+    if (k >= G::kKeyBorderColors) return k == G::kKeyBorderColors + 96 ? "border color base match" : text("border color word %llu", k - G::kKeyBorderColors);
     if (k >= G::kKeyMode) return "the mode (1 binning, 2 GMEM, 4 sysmem)";
     if (k >= G::kKeyPseudo) return text("pseudo register %llu, word %llu", (k - G::kKeyPseudo) / 2, (k - G::kKeyPseudo) % 2);
+    if (k >= G::kKeyGfxIboDesc) return text("3D IBO descriptor %llu word %llu", (k - G::kKeyGfxIboDesc) / 20, (k - G::kKeyGfxIboDesc) % 20);
     if (k >= G::kKeyGfxIbo) return text("the 3D IBO table's load, field %llu", k - G::kKeyGfxIbo);
     const std::string stage = ((k >> 28) & 0xf) == 1 ? "VS" : "FS";
     const uint64_t f = k & 0x0fffffffull;
     if (f >= G::kKeyConst) return stage + text(" constant vec4 %llu, component %llu", (f - G::kKeyConst) / 4, (f - G::kKeyConst) % 4);
     if (f >= G::kKeyUbo) return stage + text(" UBO descriptor %llu, field %llu", (f - G::kKeyUbo) / 4, (f - G::kKeyUbo) % 4);
+    if (f >= G::kKeySampDesc) return stage + text(" sampler descriptor %llu word %llu", (f - G::kKeySampDesc) / 4, (f - G::kKeySampDesc) % 4);
+    if (f >= G::kKeyTexDesc) return stage + text(" texture descriptor %llu word %llu", (f - G::kKeyTexDesc) / 20, (f - G::kKeyTexDesc) % 20);
     if (f >= G::kKeyTex) return stage + text(" texture table load, field %llu", f - G::kKeyTex);
     if (f >= G::kKeySamp) return stage + text(" sampler table load, field %llu", f - G::kKeySamp);
     return stage + text(" program load, field %llu", f - G::kKeyProgram);
@@ -3214,6 +3309,10 @@ std::vector<uint32_t> FakeGpu::regrouped(const uint32_t* w, uint32_t words) {
         } else if (h.opcode == CP_LOAD_STATE6 || h.opcode == CP_LOAD_STATE6_GEOM || h.opcode == CP_LOAD_STATE6_FRAG) {
             pk.movable = true;
             pk.indirect = h.count == 0 || fieldOf(w[i + 1], CP_LOAD_STATE6_0_STATE_SRC__MASK, CP_LOAD_STATE6_0_STATE_SRC__SHIFT) != SS6_DIRECT;
+        } else if (h.opcode == CP_SET_DRAW_STATE) {
+            for (uint32_t j = 0; j + 3 <= h.count; j += 3) {
+                if ((w[i + 1 + j] & CP_SET_DRAW_STATE__0_DISABLE_ALL_GROUPS) == 0) return {};
+            }
         } else if (h.opcode == CP_DRAW_INDX_OFFSET || h.opcode == CP_DRAW_INDIRECT_MULTI) {
             pk.draw = anyDraw = true;
         }

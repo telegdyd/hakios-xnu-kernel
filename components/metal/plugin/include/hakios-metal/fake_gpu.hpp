@@ -209,8 +209,9 @@ public:
     };
     // the keys of DrawSnapshot::state beyond the registers (whose keys are their offsets)
     static constexpr uint64_t kKeyStage = 1ull << 32;   // + stage (1 VS, 2 FS) << 28 + one of these
-    static constexpr uint64_t kKeyProgram = 0, kKeySamp = 0x10, kKeyTex = 0x18, kKeyUbo = 0x100000, kKeyConst = 0x200000;
-    static constexpr uint64_t kKeyGfxIbo = 2ull << 32, kKeyPseudo = 3ull << 32, kKeyMode = 4ull << 32;
+    static constexpr uint64_t kKeyProgram = 0, kKeySamp = 0x10, kKeyTex = 0x18, kKeyTexDesc = 0x20, kKeySampDesc = 0x1000, kKeyUbo = 0x100000, kKeyConst = 0x200000;
+    static constexpr uint64_t kKeyGfxIbo = 2ull << 32, kKeyGfxIboDesc = (2ull << 32) + 0x100;
+    static constexpr uint64_t kKeyPseudo = 3ull << 32, kKeyMode = 4ull << 32, kKeyBorderColors = 5ull << 32;
     // The harness's side of a run of the tests: while one is installed every FakeGpu made records its draws and gives
     // them up in the order the GPUs were made (gpus(): the destroyed ones' and the live ones' as they are now).
     // REGROUP: each GPU moves the register writes and CP_LOAD_STATE6 packets right before each draw into draw-state
