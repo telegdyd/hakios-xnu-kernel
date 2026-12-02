@@ -12,7 +12,9 @@
  *   e  how the thread came in from user mode, from the exception it last took there (upcb's ESR): a system call
  *      ("ec<<32 | x16": a BSD number, negative for a Mach trap), or an EL0 data/instruction abort with its fault
  *      status code,
- *   s  the user code that came in: the caller of the system call stub (LR), or the instruction that faulted (PC).
+ *   s  the user code that came in: the caller of the system call stub (LR), or the instruction that faulted (PC),
+ *   i  a sample that landed where interrupts were let in again (ml_set_interrupts_enabled_with_debug): the four
+ *      return addresses above it, which say whose time with interrupts masked it was (DRAW-STATE-PLAN.md 12.2).
  * Interrupt handlers are not seen (the sample is itself an interrupt); time with interrupts masked lands just after.
  */
 #include <kern/processor.h>
@@ -42,9 +44,9 @@ extern kern_return_t cpu_xcall(int cpu_number, broadcastFunc func, void *param);
 #define PROF_SLOTS      8192u           /* distinct PCs a period */
 
 /* kinds of counted value, and the letter the report shows for each */
-enum { K_USER, K_USER_LR, K_KERNEL, K_CALLER, K_ENTRY, K_SOURCE, K_KINDS };
-static const char prof_kind_letter[K_KINDS] = { 'u', 'l', 'k', 'c', 'e', 's' };
-static const unsigned prof_kind_shown[K_KINDS] = { 40, 20, 40, 60, 40, 40 };
+enum { K_USER, K_USER_LR, K_KERNEL, K_CALLER, K_ENTRY, K_SOURCE, K_IRQ, K_KINDS };
+static const char prof_kind_letter[K_KINDS] = { 'u', 'l', 'k', 'c', 'e', 's', 'i' };
+static const unsigned prof_kind_shown[K_KINDS] = { 40, 20, 40, 60, 40, 40, 40 };
 #define PROF_SHOWN_MAX  60
 
 struct prof_slot {
@@ -89,7 +91,10 @@ prof_kernel(thread_t th, const arm_saved_state_t *st)
 	uint64_t fp = get_saved_state_fp(st);
 	const arm_saved_state_t *up = th->machine.upcb;
 
-	prof_count(K_KERNEL, get_saved_state_pc(st));
+	const uint64_t pc = get_saved_state_pc(st);
+	const bool irq = pc - (uint64_t)(uintptr_t)&ml_set_interrupts_enabled_with_debug < 0x180;
+
+	prof_count(K_KERNEL, pc);
 	if (lo != 0) {
 		for (unsigned depth = 0; depth < 24 && fp >= lo && fp + 16 <= hi && (fp & 7) == 0; depth++) {
 			uint64_t next = ((const uint64_t *)fp)[0], ret = ((const uint64_t *)fp)[1];
@@ -98,6 +103,9 @@ prof_kernel(thread_t th, const arm_saved_state_t *st)
 				break;
 			}
 			prof_count(K_CALLER, ret);
+			if (irq && depth < 4) {
+				prof_count(K_IRQ, ret);
+			}
 			if (next <= fp) {
 				break;
 			}

@@ -2176,10 +2176,36 @@ static struct {
 	uint8_t name;           /* (as cp_seen's) */
 } cp_chain[CP_CHAINS];
 static uintptr_t cp_plugin_lo, cp_plugin_hi;    /* HakiosMetal's __TEXT, once it is loaded */
+/*
+ * ... and a sample that stands just after a system call's svc (the thread was in the kernel, or on its way out): the
+ * call's number (x16: BSD, negative a Mach trap) and the pc with the CP_SYS_DEPTH innermost frames of any image
+ * ("PROF NAME sys N COUNT PC < FRAME < ..."), which says whose frees end in madvise and whose calls in the GPU driver
+ * (DRAW-STATE-PLAN.md 12.2).
+ */
+#define CP_SYSCHAINS    2048
+#define CP_SYS_DEPTH    10
+static struct {
+	uintptr_t at[CP_SYS_DEPTH];
+	int32_t call;
+	uint32_t count;
+	uint8_t name;           /* (as cp_seen's) */
+} cp_sys[CP_SYSCHAINS];
 /* the Metal plug-in's buffer cache at the profile's start (hakios_metal_bo_cache_stats, looked up by name): its answers
  * meanwhile are said as "PROF bo-cache" */
-static uint64_t cp_bo_began[4];
+static uint64_t cp_bo_began[4], cp_miss_began[24];
 static bool cp_bo_known;
+
+/* (diagnostic, DRAW-STATE-PLAN.md 12.2) the cache's "none kept" answers by size and why: hakios_metal_bo_miss_stats */
+static void
+cp_miss_stats(uint64_t out[24])
+{
+	void (*stats)(uint64_t *) = (void (*)(uint64_t *))dlsym(RTLD_DEFAULT, "hakios_metal_bo_miss_stats");
+
+	memset(out, 0, 24 * sizeof(uint64_t));
+	if (stats != NULL) {
+		stats(out);
+	}
+}
 
 static void
 cp_bo_stats(uint64_t out[4])
@@ -2242,6 +2268,32 @@ cp_count_chain(unsigned name, const uintptr_t *all, unsigned n)
 		}
 		if (cp_chain[i].name == name + 1 && memcmp(cp_chain[i].at, at, sizeof(at)) == 0) {
 			cp_chain[i].count++;
+			return;
+		}
+	}
+	cp_lost++;
+}
+
+static void
+cp_count_sys(unsigned name, int32_t call, const uintptr_t *all, unsigned n)
+{
+	uintptr_t at[CP_SYS_DEPTH] = { 0 };
+	uint64_t h = (uint64_t)(uint32_t)call * 40503u + name;
+	unsigned i, k;
+
+	for (i = 0; i < n && i < CP_SYS_DEPTH; i++) {
+		at[i] = all[i];
+		h = h * 31 + (at[i] >> 2);
+	}
+	i = (unsigned)((h * 2654435761u) % CP_SYSCHAINS);
+	for (k = 0; k < CP_SYSCHAINS; k++, i = (i + 1) % CP_SYSCHAINS) {
+		if (cp_sys[i].name == 0) {
+			cp_sys[i].name = (uint8_t)(name + 1);
+			cp_sys[i].call = call;
+			memcpy(cp_sys[i].at, at, sizeof(at));
+		}
+		if (cp_sys[i].name == name + 1 && cp_sys[i].call == call && memcmp(cp_sys[i].at, at, sizeof(at)) == 0) {
+			cp_sys[i].count++;
 			return;
 		}
 	}
@@ -2311,6 +2363,24 @@ cp_write(double seconds)
 			    (unsigned long long)(now[1] - cp_bo_began[1]), (unsigned long long)(now[2] - cp_bo_began[2]),
 			    (unsigned long long)(now[3] - cp_bo_began[3]));
 		}
+	}
+	{
+		uint64_t now[24];
+		char line[512] = "";
+		int at = 0;
+
+		cp_miss_stats(now);
+		for (unsigned i = 0; i < 16; i++) {
+			if (now[i] != cp_miss_began[i]) {
+				at += snprintf(line + at, sizeof(line) - (size_t)at, " %lluK:%llu", 16ull << i,
+				    (unsigned long long)(now[i] - cp_miss_began[i]));
+			}
+		}
+		fprintf(f, "PROF bo-miss:%s; larger kept %llu, smaller kept %llu, other flags %llu, none near %llu, too large %llu
+",
+		    line, (unsigned long long)(now[16] - cp_miss_began[16]), (unsigned long long)(now[17] - cp_miss_began[17]),
+		    (unsigned long long)(now[18] - cp_miss_began[18]), (unsigned long long)(now[19] - cp_miss_began[19]),
+		    (unsigned long long)(now[20] - cp_miss_began[20]));
 	}
 	for (unsigned k = 0; k < cp_nnames; k++) {
 		unsigned best = CP_NAMES;
@@ -2382,6 +2452,39 @@ cp_write(double seconds)
 				fprintf(f, "PROF %s chain %u%s\n", cp_names[t].name[0] != 0 ? cp_names[t].name : "-", cp_chain[best].count, where);
 			}
 		}
+		{
+			static bool taken[CP_SYSCHAINS];
+			unsigned all = 0;
+
+			for (unsigned i = 0; i < CP_SYSCHAINS; i++) {
+				all += cp_sys[i].name == t + 1 ? cp_sys[i].count : 0;
+			}
+			fprintf(f, "PROF %s sys-samples %u\n", cp_names[t].name[0] != 0 ? cp_names[t].name : "-", all);
+			memset(taken, 0, sizeof(taken));
+			for (unsigned k = 0; k < 80; k++) {
+				unsigned best = CP_SYSCHAINS;
+				char where[CP_SYS_DEPTH * 160] = "";
+				size_t used = 0;
+
+				for (unsigned i = 0; i < CP_SYSCHAINS; i++) {
+					if (cp_sys[i].name == t + 1 && !taken[i] && (best == CP_SYSCHAINS || cp_sys[i].count > cp_sys[best].count)) {
+						best = i;
+					}
+				}
+				if (best == CP_SYSCHAINS) {
+					break;
+				}
+				taken[best] = true;
+				for (unsigned d = 0; d < CP_SYS_DEPTH && cp_sys[best].at[d] != 0 && used < sizeof(where); d++) {
+					char one[160];
+
+					ws_frame(one, sizeof(one), cp_sys[best].at[d], cache, cache_length);
+					used += (size_t)snprintf(where + used, sizeof(where) - used, "%s%s", d != 0 ? " <" : "", one);
+				}
+				fprintf(f, "PROF %s sys %d %u%s\n", cp_names[t].name[0] != 0 ? cp_names[t].name : "-", cp_sys[best].call,
+				    cp_sys[best].count, where);
+			}
+		}
 	}
 	fclose(f);
 	chmod(CP_FILE ".new", 0644);
@@ -2424,8 +2527,10 @@ cp_sampler(void *unused)
 			memset(cp_seen, 0, sizeof(cp_seen));
 			memset(cp_names, 0, sizeof(cp_names));
 			memset(cp_chain, 0, sizeof(cp_chain));
+			memset(cp_sys, 0, sizeof(cp_sys));
 			cp_nnames = cp_lost = cp_ticks = cp_samples = 0;
 			cp_bo_stats(cp_bo_began);
+			cp_miss_stats(cp_miss_began);
 		}
 		if (on && cp_plugin_hi == 0 && cp_ticks % 500 == 0) {
 			cp_find_plugin();
@@ -2450,6 +2555,8 @@ cp_sampler(void *unused)
 				mach_msg_type_number_t sn = ARM_THREAD_STATE64_COUNT;
 				uintptr_t all[CP_DEPTH];
 				unsigned n = 0;
+				bool syscall = false;
+				int32_t call = 0;
 
 				if (threads[t] == self || thread_info(threads[t], THREAD_BASIC_INFO, (thread_info_t)&basic, &bn) != KERN_SUCCESS ||
 				    basic.run_state != TH_STATE_RUNNING || thread_suspend(threads[t]) != KERN_SUCCESS) {
@@ -2462,6 +2569,21 @@ cp_sampler(void *unused)
 
 					/* (the pc, then the frame chain; not the lr, which is the caller only in a leaf and stale elsewhere) */
 					all[n++] = (uintptr_t)ptrauth_strip((void *)__darwin_arm_thread_state64_get_pc(st), ptrauth_key_function_pointer);
+					/* (just after "svc #0x80": the thread was in a system call; text, read without a lock) */
+					if ((all[0] & 3) == 0 && all[0] >= 4) {
+						uint32_t insn = 0;
+						vm_size_t got = 0;
+
+						if (vm_read_overwrite(mach_task_self(), (vm_address_t)(all[0] - 4), sizeof(insn),
+						    (vm_address_t)(uintptr_t)&insn, &got) == KERN_SUCCESS && got == sizeof(insn) &&
+						    insn == 0xd4001001u) {
+							syscall = true;
+							call = (int32_t)st.__x[16];
+							/* (a stub is a leaf without a frame: its caller is only in the lr) */
+							all[n++] = (uintptr_t)ptrauth_strip((void *)__darwin_arm_thread_state64_get_lr(st),
+							    ptrauth_key_return_address);
+						}
+					}
 					while (n < CP_DEPTH && fp != 0 && (fp & 7) == 0) {
 						uint64_t frame[2];
 						vm_size_t read = 0;
@@ -2492,6 +2614,9 @@ cp_sampler(void *unused)
 				cp_count(name, all[0], true);
 				if (cp_plugin_hi != 0) {
 					cp_count_chain(name, all, n);
+				}
+				if (syscall) {
+					cp_count_sys(name, call, all, n);
 				}
 				for (unsigned i = 0; i < n; i++) {
 					bool again = false;
