@@ -398,10 +398,10 @@ diff --git a/osfmk/kern/sched_clutch.c b/osfmk/kern/sched_clutch.c
 +	    highest_thread->bound_processor == PROCESSOR_NULL) {
 +		processor_t chosen = highest_thread->chosen_processor;
 +		if (chosen != PROCESSOR_NULL && chosen->processor_set == processor->processor_set &&
-+		    bit_test(sched_prime_cpu_map, chosen->cpu_id) &&
-+		    (chosen->state == PROCESSOR_DISPATCHING ||
-+		    bit_test(processor->processor_set->pending_AST_URGENT_cpu_mask, chosen->cpu_id) ||
-+		    atomic_bit_test(&processor->processor_set->pending_AST_PREEMPT_cpu_mask, chosen->cpu_id, memory_order_relaxed))) {
++		    bit_test(sched_prime_cpu_map, chosen->cpu_id) && bit_test(processor->processor_set->recommended_bitmask, chosen->cpu_id) &&
++		    (chosen->state == PROCESSOR_DISPATCHING || (chosen->state == PROCESSOR_RUNNING &&
++		    (bit_test(processor->processor_set->pending_AST_URGENT_cpu_mask, chosen->cpu_id) ||
++		    atomic_bit_test(&processor->processor_set->pending_AST_PREEMPT_cpu_mask, chosen->cpu_id, memory_order_relaxed))))) {
 +			return prev_thread;
 +		}
 +	}
