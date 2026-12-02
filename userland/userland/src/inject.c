@@ -2376,8 +2376,7 @@ cp_write(double seconds)
 				    (unsigned long long)(now[i] - cp_miss_began[i]));
 			}
 		}
-		fprintf(f, "PROF bo-miss:%s; larger kept %llu, smaller kept %llu, other flags %llu, none near %llu, too large %llu
-",
+		fprintf(f, "PROF bo-miss:%s; larger kept %llu, smaller kept %llu, other flags %llu, none near %llu, too large %llu\n",
 		    line, (unsigned long long)(now[16] - cp_miss_began[16]), (unsigned long long)(now[17] - cp_miss_began[17]),
 		    (unsigned long long)(now[18] - cp_miss_began[18]), (unsigned long long)(now[19] - cp_miss_began[19]),
 		    (unsigned long long)(now[20] - cp_miss_began[20]));
