@@ -16,8 +16,14 @@
  *   i  a sample that landed where interrupts were let in again (ml_set_interrupts_enabled_with_debug): the four
  *      return addresses above it, which say whose time with interrupts masked it was (DRAW-STATE-PLAN.md 12.2).
  * Interrupt handlers are not seen (the sample is itself an interrupt); time with interrupts masked lands just after.
+ *
+ * Also here, on every boot: the hang dump (hakios_hang_dump_request(), further down), a picture of every thread for a
+ * phone whose user space is stuck while the kernel still runs.
  */
 #include <kern/processor.h>
+#include <kern/recount.h>
+#include <kern/sched_prim.h>
+#include <vm/vm_shared_region_xnu.h>
 #include <kern/thread.h>
 #include <kern/task.h>
 #include <kern/clock.h>
@@ -413,6 +419,372 @@ prof_all_thread(__unused void *arg, __unused wait_result_t wr)
 	}
 }
 
+/*
+ * The hang dump: what every thread is doing, into the loader's log (the PC's live log) as it is found -- for a phone
+ * whose user space has stopped (no frames, sweetd silent, the power key not answered) while the kernel still runs and
+ * logs. iOS's own log is lost then: logd had not written its last minutes when the phone is forced to restart.
+ * Asked for by holding both volume keys for 2 s (buttons.c) or by sysctl kern.hakios.hang_dump=1; its own thread,
+ * at the kernel's highest priority, does it. All lines start "hang:", in this order:
+ *
+ *   hang: dump (WHY) ...           when, the kernel's slide, the shared cache's base and slide (launchd's)
+ *   hang: cpu N ...                each processor: off, or the thread on it and where it was (3 looks, 300 ms apart)
+ *   hang: busiest ...              the threads that took the most CPU time in the second between two counts: on one
+ *                                  processor (the others off while the display is) whoever starves the rest is here
+ *   hang: t PID NAME TID TNAME ST pPRI/BASE CPUms hHINT eEVENT k K... u PC,LR    every thread, not the idle ones
+ *        ST: R runnable (on a processor or waiting for one), W waiting, U uninterruptibly, S suspended, T ending;
+ *        HINT the block_hint (kern/block_hint.h: what kind of wait); EVENT what it waits for (an address, the low 40
+ *        bits); K the kernel stack, return addresses as offsets from 0xfffffff000000000 (unslid: they are the
+ *        kernel binary's own), or "c" and its continuation for a thread without a stack; PC,LR its user registers as
+ *        it last came into the kernel (shared cache addresses: less the slide above).
+ *   hang: end ...
+ * Nothing waits for a lock it cannot have: the task list and each task's threads are taken with a try, and walked
+ * without the lock when it stays held (read only; a thread that ends meanwhile could make it read freed memory, so
+ * that is said).
+ */
+#define HANG_THREADS    4096
+#define HANG_LOOKS      3
+
+static struct {
+	uint64_t tid;
+	uint64_t cpu;
+	int pid;
+	char name[17];
+	char tname[17];
+	int16_t pri;
+} hang_was[HANG_THREADS], hang_now[HANG_THREADS];
+static uint32_t hang_was_count, hang_now_count;
+static const char *volatile hang_why;
+static volatile uint32_t hang_asked;
+static bool hang_started;
+static struct {
+	volatile uint32_t seq;
+	uint64_t tid, pc, lr;
+	bool user;
+	char name[17];
+} hang_cpu[PROF_CPUS];
+
+static uint64_t
+hang_unslid(uint64_t a)
+{
+	a = (uint64_t)VM_KERNEL_STRIP_PTR(a);
+	if (VM_KERNEL_IS_SLID(a)) {
+		a -= vm_kernel_slide;
+	}
+	return a;
+}
+
+static void
+hang_proc_name(task_t task, char out[17], int *pid)
+{
+	void *p = task != TASK_NULL ? get_bsdtask_info(task) : NULL;
+
+	*pid = task != TASK_NULL ? task_pid(task) : -1;
+	if (task == kernel_task) {
+		strlcpy(out, "kernel_task", 17);
+	} else if (p != NULL) {
+		strlcpy(out, proc_name_address(p), 17);
+	} else {
+		strlcpy(out, "?", 17);
+	}
+}
+
+/* (in a cross-call's interrupt on the processor looked at) */
+static void
+hang_sample_cpu(void *arg __unused)
+{
+	cpu_data_t *cd = getCpuDatap();
+	const arm_saved_state_t *st = (const arm_saved_state_t *)cd->cpu_int_state;
+	thread_t th = current_thread();
+	int cpu = cpu_number(), pid;
+
+	if (cpu < 0 || cpu >= PROF_CPUS) {
+		return;
+	}
+	hang_cpu[cpu].tid = th != THREAD_NULL ? thread_tid(th) : 0;
+	hang_proc_name(th != THREAD_NULL ? get_threadtask(th) : TASK_NULL, hang_cpu[cpu].name, &pid);
+	if (st != NULL) {
+		hang_cpu[cpu].user = PSR64_IS_USER(get_saved_state_cpsr(st));
+		hang_cpu[cpu].pc = get_saved_state_pc(st);
+		hang_cpu[cpu].lr = get_saved_state_lr(st);
+	} else {
+		hang_cpu[cpu].pc = hang_cpu[cpu].lr = 0;
+	}
+	__atomic_fetch_add(&hang_cpu[cpu].seq, 1, __ATOMIC_RELEASE);
+}
+
+static void
+hang_cpus(unsigned look)
+{
+	for (int cpu = 0; cpu < PROF_CPUS && cpu <= ml_get_max_cpu_number(); cpu++) {
+		processor_t pr = cpu_to_processor(cpu);
+		cpu_data_t *cd = cpu_datap(cpu);
+		uint32_t seq;
+
+		if (pr == PROCESSOR_NULL || cd == NULL || pr->state == PROCESSOR_OFF_LINE) {
+			if (look == 0) {
+				hakios_tl("hang: cpu %d off\n", cpu);
+			}
+			continue;
+		}
+		if (cpu == cpu_number()) {
+			hakios_tl("hang: cpu %d look %u: this dump (state %d)\n", cpu, look, pr->state);
+			continue;
+		}
+		if (cd->cpu_active_thread != THREAD_NULL && cd->cpu_active_thread == pr->idle_thread) {
+			hakios_tl("hang: cpu %d look %u: idle\n", cpu, look);
+			continue;
+		}
+		seq = __atomic_load_n(&hang_cpu[cpu].seq, __ATOMIC_ACQUIRE);
+		(void)cpu_xcall(cpu, hang_sample_cpu, &prof_param);
+		for (unsigned w = 0; w < 50 && __atomic_load_n(&hang_cpu[cpu].seq, __ATOMIC_ACQUIRE) == seq; w++) {
+			delay(100);
+		}
+		if (__atomic_load_n(&hang_cpu[cpu].seq, __ATOMIC_ACQUIRE) == seq) {
+			hakios_tl("hang: cpu %d look %u: state %d, no answer to a cross-call in 5 ms (interrupts off there?)\n", cpu,
+			    look, pr->state);
+			continue;
+		}
+		hakios_tl("hang: cpu %d look %u: %s tid %llu, %s pc %#llx lr %#llx\n", cpu, look, hang_cpu[cpu].name,
+		    hang_cpu[cpu].tid, hang_cpu[cpu].user ? "user" : "kernel",
+		    hang_cpu[cpu].user ? hang_cpu[cpu].pc & 0x0000ffffffffffffull : hang_unslid(hang_cpu[cpu].pc),
+		    hang_cpu[cpu].user ? hang_cpu[cpu].lr & 0x0000ffffffffffffull : hang_unslid(hang_cpu[cpu].lr));
+	}
+}
+
+static bool
+hang_lock_tasks(void)
+{
+	for (unsigned i = 0; i < 500; i++) {
+		if (lck_mtx_try_lock(&tasks_threads_lock)) {
+			return true;
+		}
+		delay(1000);
+	}
+	return false;
+}
+
+/* one thread's line: what it is, what it waits for, its kernel stack and where it came in from user mode */
+static void
+hang_thread_line(thread_t th, int pid, const char *name)
+{
+	char line[192], tname[MAXTHREADNAMESIZE] = "";
+	struct recount_times_mach times = recount_thread_times(th);
+	int st = th->state, at;
+	uint64_t ns;
+	const arm_saved_state_t *up = th->machine.upcb;
+
+	thread_get_thread_name(th, tname);
+	absolutetime_to_nanoseconds(times.rtm_user + times.rtm_system, &ns);
+	at = snprintf(line, sizeof(line), "hang: t %d %.15s %llu %.16s %s%s%s%s%s p%d/%d %llums h%u e%llx k", pid, name,
+	    thread_tid(th), tname[0] ? tname : "-", (st & TH_RUN) ? "R" : "", (st & TH_WAIT) ? ((st & TH_UNINT) ? "U" : "W") : "",
+	    (st & TH_SUSP) ? "S" : "", (st & TH_TERMINATE) ? "T" : "", (st & (TH_RUN | TH_WAIT | TH_SUSP | TH_TERMINATE)) ? "" : "?",
+	    th->sched_pri, th->base_pri, ns / NSEC_PER_MSEC, (unsigned)th->block_hint,
+	    (unsigned long long)(th->wait_event & 0xffffffffffull));
+	if (th->kernel_stack == 0) {
+		at += snprintf(line + at, sizeof(line) - (size_t)at, " c%llx",
+		    hang_unslid((uint64_t)(uintptr_t)th->continuation) & 0xfffffffffull);
+	} else if ((st & TH_RUN) && th->last_processor != PROCESSOR_NULL && th->last_processor->active_thread == th) {
+		at += snprintf(line + at, sizeof(line) - (size_t)at, " on-cpu%d", th->last_processor->cpu_id);
+	} else {
+		vm_offset_t lo = th->kernel_stack, hi = lo + kernel_stack_size;
+		uint64_t fp, lr;
+
+		if (th->machine.kpcb != NULL) {
+			fp = th->machine.kpcb->ss_64.fp;
+			lr = th->machine.kpcb->ss_64.pc;
+		} else {
+			/* (kstackptr: the thread's struct thread_kernel_state, whose first member is this context) */
+			const arm_kernel_context_t *kc = (const arm_kernel_context_t *)th->machine.kstackptr;
+
+			fp = kc != NULL ? kc->ss.fp : 0;
+			lr = kc != NULL ? kc->ss.lr : 0;
+		}
+		for (unsigned depth = 0; depth < 8 && lr != 0 && at < (int)sizeof(line) - 40; depth++) {
+			at += snprintf(line + at, sizeof(line) - (size_t)at, " %llx", hang_unslid(lr) & 0xfffffffffull);
+			if (fp < lo || fp + 16 > hi || (fp & 7) != 0) {
+				break;
+			}
+			lr = ((const uint64_t *)fp)[1];
+			fp = ((const uint64_t *)fp)[0];
+		}
+	}
+	if (up != NULL && is_saved_state64(up) && at < (int)sizeof(line) - 30) {
+		(void)snprintf(line + at, sizeof(line) - (size_t)at, " u %llx,%llx", get_saved_state_pc(up) & 0x0000ffffffffffffull,
+		    get_saved_state_lr(up) & 0x0000ffffffffffffull);
+	}
+	hakios_tl("%s\n", line);
+	delay(2000);    /* (the loader's log goes out over USB at its own pace: not faster than it drains) */
+}
+
+/* Every thread's CPU time into hang_now (lines: also a line for each thread) */
+static void
+hang_walk(bool lines)
+{
+	task_t task;
+	bool locked = hang_lock_tasks();
+
+	if (!locked && lines) {
+		hakios_tl("hang: the task list's lock is held for 500 ms: walked without it\n");
+	}
+	hang_now_count = 0;
+	queue_iterate(&tasks, task, task_t, tasks) {
+		char name[17];
+		int pid;
+		thread_t th;
+		bool tlocked = task_lock_try(task);
+
+		hang_proc_name(task, name, &pid);
+		if (!tlocked && lines) {
+			hakios_tl("hang: %d %s: its lock is held: its threads walked without it\n", pid, name);
+		}
+		queue_iterate(&task->threads, th, thread_t, task_threads) {
+			struct recount_times_mach times;
+
+			if (th->state & TH_IDLE) {
+				continue;
+			}
+			if (hang_now_count < HANG_THREADS) {
+				times = recount_thread_times(th);
+				hang_now[hang_now_count].tid = thread_tid(th);
+				hang_now[hang_now_count].cpu = times.rtm_user + times.rtm_system;
+				hang_now[hang_now_count].pid = pid;
+				hang_now[hang_now_count].pri = th->sched_pri;
+				strlcpy(hang_now[hang_now_count].name, name, sizeof(hang_now[0].name));
+				if (lines) {
+					hang_now[hang_now_count].tname[0] = 0;
+				} else {
+					char tn[MAXTHREADNAMESIZE] = "";
+
+					thread_get_thread_name(th, tn);
+					strlcpy(hang_now[hang_now_count].tname, tn, sizeof(hang_now[0].tname));
+				}
+				hang_now_count++;
+			}
+			if (lines) {
+				hang_thread_line(th, pid, name);
+			}
+		}
+		if (tlocked) {
+			task_unlock(task);
+		}
+	}
+	if (locked) {
+		lck_mtx_unlock(&tasks_threads_lock);
+	}
+}
+
+static void
+hang_dump(const char *why)
+{
+	uint64_t now, ns;
+	clock_sec_t sec;
+	clock_usec_t usec;
+	task_t launchd = TASK_NULL, task;
+	char line[192] = "";
+	int at = 0;
+
+	now = mach_absolute_time();
+	absolutetime_to_nanoseconds(now, &ns);
+	clock_get_calendar_microtime(&sec, &usec);
+	if (hang_lock_tasks()) {
+		queue_iterate(&tasks, task, task_t, tasks) {
+			if (task_pid(task) == 1) {
+				launchd = task;
+				break;
+			}
+		}
+		lck_mtx_unlock(&tasks_threads_lock);
+	}
+	hakios_tl("hang: dump (%s) at %llu.%03llu s (%02u:%02u:%02u UTC); kernel slide %#lx; shared cache %#llx slide %#x\n",
+	    why, ns / NSEC_PER_SEC, ns / NSEC_PER_MSEC % 1000, (unsigned)(sec / 3600 % 24), (unsigned)(sec / 60 % 60),
+	    (unsigned)(sec % 60), (unsigned long)vm_kernel_slide,
+	    launchd != TASK_NULL && launchd->shared_region != NULL ? (unsigned long long)launchd->shared_region->sr_base_address : 0ull,
+	    launchd != TASK_NULL && launchd->shared_region != NULL ? launchd->shared_region->sr_slide : 0u);
+
+	/* who is on the processors, and who took the time in one second */
+	hang_walk(false);
+	bcopy(hang_now, hang_was, sizeof(hang_now[0]) * hang_now_count);
+	hang_was_count = hang_now_count;
+	for (unsigned look = 0; look < HANG_LOOKS; look++) {
+		hang_cpus(look);
+		delay(300 * 1000);
+	}
+	delay(100 * 1000);
+	hang_walk(false);
+	for (unsigned shown = 0; shown < 12; shown++) {
+		uint64_t best_took = 0;
+		uint32_t best = HANG_THREADS;
+
+		for (uint32_t i = 0; i < hang_now_count; i++) {
+			for (uint32_t j = 0; j < hang_was_count; j++) {
+				if (hang_was[j].tid == hang_now[i].tid) {
+					uint64_t took = hang_now[i].cpu > hang_was[j].cpu ? hang_now[i].cpu - hang_was[j].cpu : 0;
+
+					if (took > best_took) {
+						best_took = took;
+						best = i;
+					}
+					break;
+				}
+			}
+		}
+		if (best == HANG_THREADS) {
+			break;
+		}
+		absolutetime_to_nanoseconds(best_took, &ns);
+		at += snprintf(line + at, sizeof(line) - (size_t)at, " %d %s %llu %s p%d %llums;", hang_now[best].pid,
+		    hang_now[best].name, hang_now[best].tid, hang_now[best].tname[0] ? hang_now[best].tname : "-",
+		    hang_now[best].pri, ns / NSEC_PER_MSEC);
+		for (uint32_t j = 0; j < hang_was_count; j++) {
+			if (hang_was[j].tid == hang_now[best].tid) {
+				hang_was[j].cpu = hang_now[best].cpu;   /* (not chosen again) */
+			}
+		}
+		if (at > 120 || shown == 11) {
+			hakios_tl("hang: busiest in 1.0 s:%s\n", line);
+			at = 0;
+			line[0] = 0;
+		}
+	}
+	if (at > 0) {
+		hakios_tl("hang: busiest in 1.0 s:%s\n", line);
+	}
+
+	/* every thread */
+	hang_walk(true);
+	absolutetime_to_nanoseconds(mach_absolute_time() - now, &ns);
+	hakios_tl("hang: end: %u threads, %llu ms\n", hang_now_count, ns / NSEC_PER_MSEC);
+}
+
+static void
+hang_thread(__unused void *arg, __unused wait_result_t wr)
+{
+	for (;;) {
+		assert_wait((event_t)&hang_asked, THREAD_UNINT);
+		if (__atomic_exchange_n(&hang_asked, 0, __ATOMIC_ACQ_REL) != 0) {
+			clear_wait(current_thread(), THREAD_AWAKENED);
+		} else {
+			(void)thread_block(THREAD_CONTINUE_NULL);
+			(void)__atomic_exchange_n(&hang_asked, 0, __ATOMIC_ACQ_REL);
+		}
+		hang_dump(hang_why != NULL ? hang_why : "asked");
+	}
+}
+
+void hakios_hang_dump_request(const char *why);
+
+/* (any context that may wake a thread: the buttons' thread, a sysctl) */
+void
+hakios_hang_dump_request(const char *why)
+{
+	if (!hang_started) {
+		return;
+	}
+	hang_why = why;
+	__atomic_store_n(&hang_asked, 1, __ATOMIC_RELEASE);
+	thread_wakeup((event_t)&hang_asked);
+}
+
 void hakios_prof_start(void);
 
 void
@@ -420,6 +792,10 @@ hakios_prof_start(void)
 {
 	thread_t thread;
 
+	if (kernel_thread_start_priority(hang_thread, NULL, MAXPRI_KERNEL, &thread) == KERN_SUCCESS) {
+		thread_deallocate(thread);
+		hang_started = true;
+	}
 	if (!PE_parse_boot_arg_str("hakios_prof", prof_name, sizeof(prof_name)) || prof_name[0] == 0) {
 		return;
 	}

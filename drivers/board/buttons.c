@@ -505,6 +505,49 @@ SYSCTL_UINT(_kern_hakios, OID_AUTO, buttons_presses_up, CTLFLAG_RD | CTLFLAG_LOC
 SYSCTL_UINT(_kern_hakios, OID_AUTO, buttons_presses_down, CTLFLAG_RD | CTLFLAG_LOCKED, &volume_down.presses, 0,
     "presses of volume down");
 
+/*
+ * Both volume keys held for 2 s: the hang dump (prof.c), for a phone whose user space has stopped while the kernel
+ * runs -- the one thing still read then is this thread. Once a hold; sysctl kern.hakios.hang_dump=1 asks the same.
+ */
+#define HANG_HOLD_NS            (2ull * NSEC_PER_SEC)
+extern void hakios_hang_dump_request(const char *why) __attribute__((weak));
+static bool hang_combo_fired;
+
+static void
+hang_combo_check(void)
+{
+	uint64_t since, held;
+
+	if (!volume_up.down || !volume_down.down) {
+		hang_combo_fired = false;
+		return;
+	}
+	since = volume_up.since > volume_down.since ? volume_up.since : volume_down.since;
+	absolutetime_to_nanoseconds(mach_absolute_time() - since, &held);
+	if (!hang_combo_fired && held >= HANG_HOLD_NS && hakios_hang_dump_request != NULL) {
+		hang_combo_fired = true;
+		printf("buttons: both volume keys held for %llu ms: the hang dump\n", held / NSEC_PER_MSEC);
+		hakios_hang_dump_request("both volume keys");
+	}
+}
+
+static int
+hang_dump_sysctl SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	int value = 0, error = sysctl_handle_int(oidp, &value, 0, req);
+
+	if (error != 0 || req->newptr == USER_ADDR_NULL) {
+		return error;
+	}
+	if (value != 0 && hakios_hang_dump_request != NULL) {
+		hakios_hang_dump_request("sysctl");
+	}
+	return 0;
+}
+SYSCTL_PROC(_kern_hakios, OID_AUTO, hang_dump, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
+    hang_dump_sysctl, "I", "1: every thread's state into the loader's log (the hang dump; both volume keys held 2 s too)");
+
 static void
 quiet_log(const char *format, ...)
 {
@@ -901,6 +944,7 @@ buttons_thread(void *parameter, __unused wait_result_t result)
 			if (!keys_irq.on || !keys_steady()) {
 				buttons_poll();
 			}
+			hang_combo_check();
 			now = mach_absolute_time();
 			if ((keys_irq.on ? (now - summary_at >= minute_ns) : (tick % MINUTE_TICKS == 0)) ||
 			    (!keys_irq.on && tick == 10 * 1000 / POLL_MS)) {
