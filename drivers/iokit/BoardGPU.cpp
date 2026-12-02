@@ -1604,6 +1604,8 @@ struct gpu_kept {
 #define GPU_KEPT_BYTES          (160ull << 20)
 #define GPU_KEPT_SECONDS        60              /* a buffer not asked for again in so long is let go */
 #define GPU_KEEP_FROM           (256u << 10)    /* bytes: smaller ones are not worth it */
+/* boot-arg gpu_new_bzero=1: gemNew zeroes a new buffer again through a passing kernel mapping (the path before) */
+static TUNABLE(uint32_t, gGPUNewBzero, "gpu_new_bzero", 0);
 static TUNABLE(uint32_t, gGPUKeep, "gpu_keep", 1);      /* boot-arg gpu_keep=0 (a test): none kept; gpu_keep=2: kept ones cleared when given again */
 
 class HakiosGPUUserClient : public IOUserClient
@@ -2102,7 +2104,25 @@ HakiosGPUUserClient::gemNew(struct msm_gem_new * request)
 		memory->release();
 		memory = NULL;
 	}
-	if (memory != NULL) {
+	if (memory != NULL && gGPUNewBzero == 0) {
+		/*
+		 * The pages are new to the VM object and came zeroed when prepare() wired them (vm_page_zero_fill), through
+		 * the cached physical map: only those lines are pushed out, page run by page run, there. No second zeroing and
+		 * no passing kernel mapping (2.5% of the render thread's kernel time was this bzero; DRAW-STATE-PLAN.md 12.2).
+		 */
+		for (uint64_t offset = 0; offset < size;) {
+			IOByteCount got = 0;
+			addr64_t phys = memory->getPhysicalSegment(offset, &got, kIOMemoryMapperNone);
+
+			if (phys == 0 || got == 0) {
+				break;
+			}
+			got = MIN(got, size - offset);
+			flush_dcache64(phys, (unsigned) got, TRUE);
+			offset += got;
+		}
+		hakios_gpu_to_memory(NULL, 0);          /* (a barrier) */
+	} else if (memory != NULL) {
 		IOMemoryMap * passing = memory->map(kIOMapAnywhere | kIOMapDefaultCache);
 		if (passing != NULL) {
 			bzero((void *) passing->getVirtualAddress(), (size_t) size);
