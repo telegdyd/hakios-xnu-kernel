@@ -1649,6 +1649,9 @@ std::unique_ptr<CompiledStage> stageCacheLoad(const std::string& path, bool trus
     s->stage.k.numImmediates = uint32_t(s->immediates.size());
     s->stage.k.name = s->name.c_str();
     s->stage.k.source = "";
+    for (const Resource& res : s->resources) {
+        if (res.argbufSet != ~0u) { s->hasArgBuffers = true; break; }
+    }
     if (!stageWithinLimits(*s)) return nullptr;
     return s;
 }
@@ -1928,6 +1931,9 @@ std::unique_ptr<CompiledStage> compileStageOnce(const void* bitcode, size_t size
             if (out->varyingNames.size() <= n) out->varyingNames.resize(n + 1);
             out->varyingNames[n] = var.name ? var.name : "";
         }
+    }
+    for (const Resource& res : out->resources) {
+        if (res.argbufSet != ~0u) { out->hasArgBuffers = true; break; }
     }
     return out;
 }

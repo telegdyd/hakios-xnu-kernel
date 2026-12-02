@@ -97,6 +97,7 @@ struct CompiledStage {
     std::vector<std::pair<uint32_t, Sampler>> inlineSamplers;   // as CompiledKernel's
     uint32_t iboBase = 0;                    // compileStage's IBO_BASE, as it took effect (0 for a stage with no device buffers or images)
     bool writesMemory = true;                // the NIR stores to or does atomics on a device buffer (or global memory); false only when it was looked at and does not
+    bool hasArgBuffers = false;              // any resource has argbufSet != ~0u
     std::string name;
     std::string listing;
 };

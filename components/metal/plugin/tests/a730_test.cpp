@@ -663,6 +663,7 @@ TEST(a730_draws_in_draw_state_groups_write_a_fraction_of_their_words) {
     std::printf("       A730, a draw then the same draw: %zu and %zu words with their state in the stream, %zu and %zu with it in groups\n", words[0][0],
                 words[0][1], words[1][0], words[1][1]);
     CHECK(words[1][1] * 3 < words[0][1]);
+    CHECK(words[1][1] <= 8u);
     CHECK_EQ(fake->stats().faults, 0u);
 }
 
@@ -1732,4 +1733,82 @@ TEST(a730_no_stamps_when_min_draws_set) {
     finish(cb);
     CHECK_EQ(fake->stats().faults, 0u);
     CHECK_EQ(countOpcode(rec->last, a6xx::CP_REG_TO_MEM), 0u);
+}
+
+TEST(a730_split_groups_dual_gmem_and_fbread_with_disable_transitions) {
+    const uint32_t was = render::drawState();
+    struct Restore { uint32_t was; ~Restore() { render::setDrawState(was); } } restore{was};
+    FakeGpu* fake = nullptr;
+    Gpu gpu([&] { auto f = std::make_unique<FakeGpu>(false, 0, true, kChipA730.id); fake = f.get(); return f; }());
+    fake->setRegroup(false);
+    std::string why;
+    auto queue = CommandQueue::make(gpu, &why);
+    CHECK(queue != nullptr);
+    auto rt = a730Target(gpu, 64, 64);
+    auto tex = a730Target(gpu, 32, 32);
+    CHECK(rt && tex);
+    Sampler smp;
+    CHECK(makeSampler(SamplerDesc{}, &smp, &why));
+    const Program flat{kernels::a730_tri_flat_vs_air, kernels::a730_tri_flat_fs_air, Linkage{}, "flat"};
+    const Program texProg{kernels::a730_tri_color_vs_air, kernels::a730_tri_tex_fs_air, Linkage{}, "tex"};
+    const Program fbProg{kernels::a730_tri_flat_vs_air, kernels::a730_tri_fb_fs_air, Linkage{}, "fb"};
+
+    RenderPass p;
+    p.color0 = rt.get();
+    p.load = LoadAction::kClear;
+    RenderPass pLoad = p;
+    pLoad.load = LoadAction::kLoad;
+    Draw d = a730Whole(64, 64);
+    Bindings fsb;
+    fsb.textures = {tex.get()};
+    fsb.samplers = {&smp};
+
+    render::setDrawState(1);
+    // 1) Dual GMEM/sysmem pass that stays in GMEM with tex -> flat -> flat -> fbRead -> flat
+    {
+        auto cb = queue->commandBuffer();
+        cb->setGmem(true);
+        cb->setGmemMinDraws(56);
+        CHECK(cb->draw(texProg, p, d, {}, fsb));
+        CHECK(cb->draw(flat, pLoad, d, {}, {}));
+        const size_t at0 = cb->streamWords();
+        CHECK(cb->draw(flat, pLoad, d, {}, {}));
+        CHECK(cb->streamWords() - at0 <= 8u);
+        CHECK(cb->draw(fbProg, pLoad, d, {}, {}));
+        CHECK(cb->draw(flat, pLoad, d, {}, {}));
+        finish(cb);
+        if (fake->stats().faults) std::printf("       fake(gmem): %s\n", fake->stats().lastFault.c_str());
+        CHECK_EQ(fake->stats().faults, 0u);
+        CHECK_EQ(cb->counts().gmemPasses, 1u);
+    }
+    // 2) Dual GMEM/sysmem pass forced to fall back to sysmem mid-pass via visibility query
+    {
+        auto q2 = CommandQueue::make(gpu, &why);
+        CHECK(q2 != nullptr);
+        auto rt2 = a730Target(gpu, 96, 64);
+        auto vis = newBuffer(gpu, 64, &why);
+        CHECK(rt2 && vis);
+        RenderPass p2;
+        p2.color0 = rt2.get();
+        p2.load = LoadAction::kClear;
+        RenderPass p2Load = p2;
+        p2Load.load = LoadAction::kLoad;
+        Draw d2 = a730Whole(96, 64);
+        Draw dv = d2;
+        dv.visibility = vis.get();
+        dv.visibilityMode = 1;
+        dv.visibilityReset = true;
+        auto cb = q2->commandBuffer();
+        cb->setGmem(true);
+        cb->setGmemMinDraws(56);
+        CHECK(cb->draw(texProg, p2, d2, {}, fsb));
+        CHECK(cb->draw(flat, p2Load, dv, {}, {}));   // falls back mid-pass to sysStream, moving sysDrawState
+        CHECK(cb->draw(fbProg, p2Load, d2, {}, {}));
+        CHECK(cb->draw(flat, p2Load, d2, {}, {}));
+        finish(cb);
+        if (fake->stats().faults) std::printf("       fake(fallback): %s\n", fake->stats().lastFault.c_str());
+        CHECK_EQ(fake->stats().faults, 0u);
+        CHECK_EQ(cb->counts().gmemPasses, 0u);
+        CHECK_EQ(cb->counts().passes, 1u);
+    }
 }

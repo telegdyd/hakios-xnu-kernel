@@ -3275,14 +3275,14 @@ TEST(a_draw_with_draw_state_groups_writes_a_fraction_of_its_words) {
     std::printf("       a draw then the same draw: %zu and %zu words with their state in the stream, %zu and %zu with it in groups; %u group blocks run\n",
                 words[0][0], words[0][1], words[1][0], words[1][1], ran[1]);
     CHECK(words[1][1] * 3 < words[0][1]);   // the second draw: under a third of the words
+    CHECK(words[1][1] <= 8u);               // repeated identical draw stream words <= 8
     {
         std::lock_guard<std::mutex> g(fp.memo->lock);
         CHECK_EQ(fp.memo->groupSets.size(), size_t(1));   // one pipeline, one set
     }
-    // (the first draw: the program's five groups -- no vertex input -- and its own; the second its own and the VS and FS
-    // groups, DIRTY at every draw as turnip has them, the others skipped)
+    // (the first draw: 8 split cached groups {0,1,7,8,20,21,22,28}; the second identical draw: 0 groups run)
     CHECK_EQ(ran[0], 0u);
-    CHECK_EQ(ran[1], 9u);
+    CHECK_EQ(ran[1], 8u);
     CHECK_EQ(r.fake->stats().faults, 0u);
 }
 
@@ -4587,6 +4587,12 @@ TEST(a_command_buffer_released_in_flight_gives_its_buffers_back) {
         auto cb = r.queue->commandBuffer();
         for (int k = 0; k < 3; k++) CHECK(cb->draw(flatProgram(), pass, wholeDraw(), Bindings{}, Bindings{}));
         cb->commit();
+        if ((i + 1) % 10 == 0) {
+            auto fence = r.queue->commandBuffer();
+            fence->commit();
+            fence->waitUntilCompleted();
+            CHECK(fence->status() == CommandBuffer::kCompleted);
+        }
     }
     auto last = r.queue->commandBuffer();
     CHECK(last->draw(flatProgram(), pass, wholeDraw(), Bindings{}, Bindings{}));
@@ -6722,4 +6728,137 @@ TEST(each_profiled_pass_says_why_it_was_drawn_in_sysmem) {
         CHECK(std::string(cb->passSysmemWhy(0)).find("GMEM off") != std::string::npos);
     }
     CHECK_EQ(r.fake->stats().faults, 0u);
+}
+
+// Step 5: A5.4 once-per-pass state emission (and re-emission when numRt changes), split dynamic group caching
+// (CONSTS/FS_TEX/RAST/VIEWPORT/ZSA), DISABLE transitions, and PROGRAM_CONFIG DIRTY reload under strict FakeGpu.
+TEST(split_groups_reuse_disable_dirty_and_a54_once_per_pass_state) {
+    using namespace a6xx;
+    struct StreamCapture final : Transport {
+        std::unique_ptr<FakeGpu> own;
+        FakeGpu* fake;
+        std::map<uint32_t, uint64_t> iovas;
+        std::vector<uint32_t> last;
+        explicit StreamCapture(std::unique_ptr<FakeGpu> f) : own(std::move(f)), fake(own.get()) {}
+        int call(uint32_t req, void* data, size_t size) override {
+            if (req == kGemSubmit) {
+                const auto& s = *static_cast<const MsmGemSubmit*>(data);
+                const auto* bos = reinterpret_cast<const MsmSubmitBo*>(uintptr_t(s.bos));
+                const auto* cmd = reinterpret_cast<const MsmSubmitCmd*>(uintptr_t(s.cmds));
+                const uint64_t base = iovas[bos[cmd->submit_idx].handle] + cmd->submit_offset;
+                const std::vector<uint8_t> m = fake->memory(base, cmd->size);
+                last.resize(m.size() / 4);
+                std::memcpy(last.data(), m.data(), 4 * last.size());
+            }
+            const int e = fake->call(req, data, size);
+            if (e == 0 && req == kGemInfo && static_cast<MsmGemInfo*>(data)->info == kInfoGetIova) {
+                iovas[static_cast<MsmGemInfo*>(data)->handle] = static_cast<MsmGemInfo*>(data)->value;
+            }
+            return e;
+        }
+        void* map(uint32_t h, uint64_t sz) override { return fake->map(h, sz); }
+        void unmap(uint32_t h, void* a) override { fake->unmap(h, a); }
+        int64_t nowNs() override { return fake->nowNs(); }
+    };
+    FakeGpu* fake = nullptr;
+    StreamCapture* rec = nullptr;
+    Gpu gpu([&] {
+        auto f = std::make_unique<FakeGpu>();
+        fake = f.get();
+        auto t = std::make_unique<StreamCapture>(std::move(f));
+        rec = t.get();
+        return t;
+    }());
+    std::string why;
+    auto queue = CommandQueue::make(gpu, &why);
+    CHECK(queue != nullptr);
+    if (!queue) return;
+    TextureDesc td;
+    td.width = td.height = 64;
+    td.format = PixelFormat::kRGBA8Unorm;
+    td.usage = kTextureUsageRenderTarget | kTextureUsageRead;
+    auto t0 = Texture::make(gpu, td, &why), t1 = Texture::make(gpu, td, &why), tex = Texture::make(gpu, td, &why);
+    CHECK(t0 && t1 && tex);
+    Sampler smp = nearestClamp();
+    const Program flat = flatProgram(), tp = texProgram();
+    const Program cflat{kernels::tri_flat_vs_air, kernels::tri_cflat_fs_air, Linkage{}, "tri_cflat"};
+    const Program mrt{kernels::tri_flat_vs_air, kernels::tri_mrt_fs_air, Linkage{}, "tri_mrt"};
+    auto ubo = newBuffer(gpu, 256, &why);
+    CHECK(ubo != nullptr);
+
+    auto countRegWrites = [](const std::vector<uint32_t>& words, uint32_t targetReg) {
+        uint32_t hits = 0;
+        for (size_t i = 0; i < words.size();) {
+            pm4::Header h = pm4::decode(words[i]);
+            if (h.kind == pm4::Header::kRegisters && targetReg >= h.reg && targetReg < h.reg + h.count) hits++;
+            i += 1 + h.count;
+        }
+        return hits;
+    };
+    auto hasDisableGroup = [](const std::vector<uint32_t>& words, uint32_t id) {
+        for (size_t i = 0; i < words.size();) {
+            pm4::Header h = pm4::decode(words[i]);
+            if (h.kind == pm4::Header::kCommand && h.opcode == CP_SET_DRAW_STATE) {
+                for (uint32_t j = 0; j + 3 <= h.count; j += 3) {
+                    const uint32_t w0 = words[i + 1 + j];
+                    if (((w0 >> 24) & 0x1fu) == id && (w0 & CP_SET_DRAW_STATE__0_DISABLE) != 0) return true;
+                }
+            }
+            i += 1 + h.count;
+        }
+        return false;
+    };
+
+    DirectDrawState ds(1);
+    fake->setRegroup(false);
+    RenderPass pass;
+    pass.color0 = t0.get();
+    pass.more[0].texture = t1.get();
+    render::Options sys;
+    sys.gmem = false;
+    Bindings fsTex, fsConst;
+    fsTex.textures = {tex.get()};
+    fsTex.samplers = {&smp};
+    fsConst.buffers = {Binding{ubo.get(), 0}};
+
+    // 1) A5.4 once-per-pass emission on flat draws, re-emission when numRt increases (flat -> mrt), and dynamic group reuse
+    {
+        auto cb = queue->commandBuffer();
+        Draw d0 = wholeDraw(), d1 = wholeDraw();
+        d1.viewport = Viewport{0, 0, 32, 32, 0, 1};
+        d1.blendColor[0] = 0.5f;
+        d1.cullMode = 1;
+        CHECK(cb->draw(flat, pass, d0, Bindings{}, Bindings{}, sys));
+        CHECK(cb->draw(flat, pass, d0, Bindings{}, Bindings{}, sys));   // identical: 0 new A5.4 writes, 0 groups
+        CHECK(cb->draw(flat, pass, d1, Bindings{}, Bindings{}, sys));   // alt dynamic groups
+        CHECK(cb->draw(flat, pass, d0, Bindings{}, Bindings{}, sys));   // back to slot 0: dynamic hit
+        CHECK(cb->draw(flat, pass, d1, Bindings{}, Bindings{}, sys));   // back to slot 1: dynamic hit
+        CHECK(cb->draw(mrt, pass, d0, Bindings{}, Bindings{}, sys));    // numRt 1 -> 2: A5.4 re-emits pass state
+        CHECK(cb->draw(mrt, pass, d0, Bindings{}, Bindings{}, sys));    // numRt still 2: A5.4 skipped
+        cb->commit();
+        cb->waitUntilCompleted();
+        CHECK(cb->status() == CommandBuffer::kCompleted);
+        CHECK_EQ(fake->stats().faults, 0u);
+        // RB_MRT_BUF_INFO(0) is written once by initial A5.4 and once when numRt transitions 1 -> 2.
+        CHECK_EQ(countRegWrites(rec->last, regRbMrt(REG_A6XX_RB_MRT_BUF_INFO, 0)), 2u);
+    }
+
+    // 2) DISABLE transitions & PROGRAM_CONFIG DIRTY reload: tex -> flat (disables FS_TEX group 12) -> cflat -> flat -> tex
+    {
+        auto cb = queue->commandBuffer();
+        CHECK(cb->draw(tp, pass, wholeDraw(), Bindings{}, fsTex, sys));
+        CHECK(cb->draw(flat, pass, wholeDraw(), Bindings{}, Bindings{}, sys));
+        const size_t afterFlat = cb->streamWords();
+        CHECK(cb->draw(tp, pass, wholeDraw(), Bindings{}, fsTex, sys));
+        const size_t afterTex2 = cb->streamWords();
+        CHECK(cb->draw(cflat, pass, wholeDraw(), Bindings{}, fsConst, sys));
+        CHECK(cb->draw(flat, pass, wholeDraw(), Bindings{}, Bindings{}, sys));
+        CHECK(afterTex2 > afterFlat);
+        cb->commit();
+        cb->waitUntilCompleted();
+        CHECK(cb->status() == CommandBuffer::kCompleted);
+        CHECK_EQ(fake->stats().faults, 0u);
+        CHECK(hasDisableGroup(rec->last, 12u));   // FS_TEX disabled on tp -> flat
+        CHECK(hasDisableGroup(rec->last, 11u));   // CONSTS disabled on cflat -> flat
+    }
 }

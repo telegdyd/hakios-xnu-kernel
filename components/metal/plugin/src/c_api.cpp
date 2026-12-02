@@ -1545,13 +1545,15 @@ int drawCommon(hakios_metal_cb* cb, hakios_metal_program* p, const struct hakios
     Bindings& vsb = bindingsOnce() ? tVsb : fresh;
     Bindings& fsb = bindingsOnce() ? tFsb : freshFs;
     auto table = [](Bindings& b, hakios_metal_buffer* const* buffers, const uint64_t* offsets, unsigned count) {
-        b.buffers.assign(count, Binding{});
+        b.buffers.resize(count);
         b.textures.clear();
         b.samplers.clear();
         b.privateMemory = PrivateMemory{};
         b.sharedBytes = b.levelImage = b.nullMask = 0;
         for (unsigned i = 0; i < count; i++) {
-            if (buffers != nullptr && buffers[i] != nullptr) b.buffers[i] = Binding{buffers[i]->buffer.get(), offsets != nullptr ? offsets[i] : 0};
+            b.buffers[i] = (buffers != nullptr && buffers[i] != nullptr)
+                               ? Binding{buffers[i]->buffer.get(), offsets != nullptr ? offsets[i] : 0}
+                               : Binding{};
         }
     };
     table(vsb, vsBuffers, vsOffsets, vsCount);
@@ -1579,18 +1581,20 @@ int drawCommon(hakios_metal_cb* cb, hakios_metal_program* p, const struct hakios
         fsb.samplers[index] = &sampler;
     }
     // both stages' argument-buffer members, from what the sets hold, at the indices the front end gave them
-    std::vector<std::shared_ptr<const void>>& members = tMembers;
-    members.clear();
-    std::string whyMembers;
-    if (!bindArgumentBuffers(p->program->vs->resources, &vsb, &members, &whyMembers) ||
-        !bindArgumentBuffers(p->program->fs->resources, &fsb, &members, &whyMembers)) {
+    if (p->program->vs->hasArgBuffers || p->program->fs->hasArgBuffers) {
+        std::vector<std::shared_ptr<const void>>& members = tMembers;
         members.clear();
-        failed(whyMembers);
-        cb->cb->refuse(whyMembers);
-        return -1;
+        std::string whyMembers;
+        if ((p->program->vs->hasArgBuffers && !bindArgumentBuffers(p->program->vs->resources, &vsb, &members, &whyMembers)) ||
+            (p->program->fs->hasArgBuffers && !bindArgumentBuffers(p->program->fs->resources, &fsb, &members, &whyMembers))) {
+            members.clear();
+            failed(whyMembers);
+            cb->cb->refuse(whyMembers);
+            return -1;
+        }
+        for (auto& m : members) cb->cb->keepAliveOnce(m);
+        members.clear();
     }
-    for (auto& m : members) cb->cb->keepAliveOnce(m);
-    members.clear();
     const RenderPass rp = passOf(pass);
     // what MTLRenderCommandEncoder's default viewport covers: the first attachment the pass has, colour before depth
     // (a depth-only pass's is the depth texture)
@@ -1742,6 +1746,9 @@ void hakios_metal_cb_set_vertex_textures(hakios_metal_cb* cb, hakios_metal_textu
             hakios_metal_cb_set_vertex_textures(cb, t->get(), textureCount, m->get(), samplerCount);
         });
     }
+    if (textureCount == 0 && samplerCount == 0 && cb->vsTextures.empty() && cb->vsSamplers.empty()) {
+        return;
+    }
     cb->vsTextures.assign(textureCount, nullptr);
     for (unsigned i = 0; i < textureCount; i++) {
         if (textures != nullptr && textures[i] != nullptr) cb->vsTextures[i] = textures[i]->texture;
@@ -1859,10 +1866,8 @@ int hakios_metal_cb_draw_indexed(hakios_metal_cb* cb, hakios_metal_program* p, c
         cb->cb->refuse("an indexed draw with no index buffer");
         return -1;
     }
-    int r = drawCommon(cb, p, pass, viewport, scissor, primitive, 0, indexCount, instanceCount, indexBuffer, indexType, indexOffset, baseVertex, baseInstance,
-                       vsBuffers, vsOffsets, vsCount, fsBuffers, fsOffsets, fsCount, fsTextures, fsTextureCount, fsSamplers, fsSamplerCount);
-    if (r == 0) cb->cb->keep(indexBuffer->buffer);   // the indices live until the GPU has read them, whatever the caller frees
-    return r;
+    return drawCommon(cb, p, pass, viewport, scissor, primitive, 0, indexCount, instanceCount, indexBuffer, indexType, indexOffset, baseVertex, baseInstance,
+                      vsBuffers, vsOffsets, vsCount, fsBuffers, fsOffsets, fsCount, fsTextures, fsTextureCount, fsSamplers, fsSamplerCount);
 }
 
 int hakios_metal_cb_clear(hakios_metal_cb* cb, const struct hakios_metal_render_pass* pass) {
