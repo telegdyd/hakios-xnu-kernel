@@ -223,15 +223,11 @@ void refusedThere(hakios_metal_cb* cb, int r) {
 }  // namespace
 
 namespace hakios::metal { extern std::atomic<uint32_t> gBuffersMade, gBuffersReused; extern std::atomic<uint64_t> gBytesMade;
-extern std::atomic<uint64_t> gBoCacheStats[4]; extern std::atomic<uint64_t> gBoMissStats[24]; }
+extern std::atomic<uint64_t> gBoCacheStats[4]; }
 extern "C" {
 // (looked up by name by libhakios's profile of the window server, inject.c cp_write: no header of ours there)
 __attribute__((visibility("default"))) void hakios_metal_bo_cache_stats(uint64_t out[4]) {
     for (int i = 0; i < 4; i++) out[i] = hakios::metal::gBoCacheStats[i].load(std::memory_order_relaxed);
-}
-// (diagnostic, DRAW-STATE-PLAN.md 12.2: Gpu::newBo's gBoMissStats)
-__attribute__((visibility("default"))) void hakios_metal_bo_miss_stats(uint64_t out[24]) {
-    for (int i = 0; i < 24; i++) out[i] = hakios::metal::gBoMissStats[i].load(std::memory_order_relaxed);
 }
 
 void hakios_metal_buffer_counts(unsigned* made, unsigned* reused, unsigned long long* bytes) {

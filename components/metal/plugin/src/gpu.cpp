@@ -12,10 +12,6 @@ namespace hakios::metal {
 // newBo's answers, for libhakios's profile (hakios_metal_bo_cache_stats): from the cache at its size, from the cache a
 // larger one, new because the cache's were the GPU's still, new because the cache had none
 std::atomic<uint64_t> gBoCacheStats[4];
-// (diagnostic, DRAW-STATE-PLAN.md 12.2) the "none kept" answers: 0-15 by size (16 KB << i, the last all larger), then
-// why: 16 one kept more than a quarter larger (up to twice), 17 one kept smaller (from half), 18 one kept of the size but
-// other flags, 19 nothing near, 20 larger than the cache keeps
-std::atomic<uint64_t> gBoMissStats[24];
 
 namespace {
 constexpr uint64_t kPage = 0x4000;  // Darwin's page; the driver rounds to its own (4 KB) inside it
@@ -147,20 +143,6 @@ std::unique_ptr<Bo> Gpu::newBo(uint64_t size, uint32_t flags, int* error, bool z
                 it = v.empty() ? cache_.erase(it) : std::next(it);
             }
             gBoCacheStats[again == nullptr ? (busy ? 2 : 3) : (again->size_ == n.size ? 0 : 1)]++;
-            if (again == nullptr && !busy) {
-                unsigned c = 0;
-                while (c < 15 && (kPage << c) < n.size) c++;
-                gBoMissStats[c]++;
-                unsigned why = n.size > kCacheLargest ? 20 : 19;
-                for (const auto& [key, v] : cache_) {
-                    if (why != 19 || v.empty()) break;
-                    const uint64_t at = key.first;
-                    if (at > most && at <= 2 * n.size && key.second == flags) why = 16;
-                    else if (at < n.size && at >= n.size / 2 && key.second == flags) why = 17;
-                    else if (at >= n.size && at <= most && key.second != flags) why = 18;
-                }
-                gBoMissStats[why]++;
-            }
         }
         closeCached(gone);
         if (again != nullptr) {

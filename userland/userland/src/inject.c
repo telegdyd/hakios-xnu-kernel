@@ -2192,19 +2192,8 @@ static struct {
 } cp_sys[CP_SYSCHAINS];
 /* the Metal plug-in's buffer cache at the profile's start (hakios_metal_bo_cache_stats, looked up by name): its answers
  * meanwhile are said as "PROF bo-cache" */
-static uint64_t cp_bo_began[4], cp_miss_began[24];
+static uint64_t cp_bo_began[4];
 static bool cp_bo_known;
-
-/* (diagnostic, DRAW-STATE-PLAN.md 12.2) the cache's "none kept" answers by size and why: hakios_metal_bo_miss_stats */
-static void
-cp_miss_stats(uint64_t out[24])
-{
-	void (*stats)(uint64_t *) = (void (*)(uint64_t *))dlsym(RTLD_DEFAULT, "hakios_metal_bo_miss_stats");
-
-	memset(out, 0, 24 * sizeof(uint64_t));
-	if (stats != NULL) {
-		stats(out);
-	}
 }
 
 static void
@@ -2364,23 +2353,6 @@ cp_write(double seconds)
 			    (unsigned long long)(now[3] - cp_bo_began[3]));
 		}
 	}
-	{
-		uint64_t now[24];
-		char line[512] = "";
-		int at = 0;
-
-		cp_miss_stats(now);
-		for (unsigned i = 0; i < 16; i++) {
-			if (now[i] != cp_miss_began[i]) {
-				at += snprintf(line + at, sizeof(line) - (size_t)at, " %lluK:%llu", 16ull << i,
-				    (unsigned long long)(now[i] - cp_miss_began[i]));
-			}
-		}
-		fprintf(f, "PROF bo-miss:%s; larger kept %llu, smaller kept %llu, other flags %llu, none near %llu, too large %llu\n",
-		    line, (unsigned long long)(now[16] - cp_miss_began[16]), (unsigned long long)(now[17] - cp_miss_began[17]),
-		    (unsigned long long)(now[18] - cp_miss_began[18]), (unsigned long long)(now[19] - cp_miss_began[19]),
-		    (unsigned long long)(now[20] - cp_miss_began[20]));
-	}
 	for (unsigned k = 0; k < cp_nnames; k++) {
 		unsigned best = CP_NAMES;
 
@@ -2529,7 +2501,6 @@ cp_sampler(void *unused)
 			memset(cp_sys, 0, sizeof(cp_sys));
 			cp_nnames = cp_lost = cp_ticks = cp_samples = 0;
 			cp_bo_stats(cp_bo_began);
-			cp_miss_stats(cp_miss_began);
 		}
 		if (on && cp_plugin_hi == 0 && cp_ticks % 500 == 0) {
 			cp_find_plugin();
