@@ -2336,12 +2336,13 @@ hm_m2v_missing(const char *class, const char *selector)
 /*
  * The processes shown the device besides the window server: those whose Metal was seen to work (a comma-separated
  * list): MercuryPosterExtension, which draws the Mercury posters (Celosia) in its own process, on the OnePlus 10 Pro's
- * A730 (25 November). iconservicesagent was tried: it draws icons with RenderBox (SwiftUI's renderer) and IconRendering's
- * effects, and with the device its home screen icons came out with parts of their symbols missing -- RenderBox's
- * custom effects call visible functions this plug-in does not link (custom_fn, custom_blend) -- where without one it
- * draws them whole on the processor. metal_procs=iconservicesagent shows it the device again, to work on that.
+ * A730 (25 November). iconservicesagent, which draws icons with RenderBox (SwiftUI's renderer), IconRendering's effects
+ * and CoreImage: without a device CoreUI's shared CIContext is CoreImage's software one, which refuses the 8-bit working
+ * format ("Software context does not yet support 8bit working format"), so _CUIGraphicVariantVectorGlyph gets no
+ * foreground layer and Settings' Wi-Fi, Bluetooth, Battery, Camera and Control Center rows are left empty. Its
+ * pipelines compile since the visible functions they call are linked (80ae185d).
  */
-#define HM_SHOWN        "MercuryPosterExtension"
+#define HM_SHOWN        "MercuryPosterExtension,iconservicesagent"
 
 /* whether this process is the window server, the client the CoreAnimation-only parts of this plug-in were made for */
 static bool
