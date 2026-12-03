@@ -60,6 +60,9 @@ $DYN -fblocks -dynamiclib -install_name /hakios/lib/libhakios-store.dylib -frame
 # short-circuits activation state to "Activated" (ported from 16.5; unblocked the App Store there). The
 # never-set-up device is otherwise Unactivated, which a real browsing iPhone never is. (root26 INJECT_MORE)
 $DYN -fblocks -dynamiclib -install_name /hakios/lib/libhakios-mad.dylib -framework CoreFoundation -lobjc -Wl,-undefined,dynamic_lookup -o "$O/libhakios-mad.dylib" "$RN/../components/apple-id/src/inject_mad.c"
+# profiled: the recertify gate forced YES so an OTA-profile-service profile installs (its machine info is
+# self-signed by profiled itself, no Apple device identity needed; components/apple-id/src/inject_profiled.c)
+$DYN -dynamiclib -install_name /hakios/lib/libhakios-prof.dylib -Wl,-undefined,dynamic_lookup -o "$O/libhakios-prof.dylib" "$RN/../components/apple-id/src/inject_profiled.c"
 # the layer tree of any application on the notification com.hakios.layers (rwtouch notify): inject_sb.c alone, which in a
 # program that is not SpringBoard does only that (root26-darwin.sh LAYERS="NAME ...")
 $DYN -dynamiclib -install_name /hakios/lib/libhakios-layers.dylib -framework CoreFoundation -framework IOKit -lobjc -o "$O/libhakios-layers.dylib" "$O/src/inject_sb.c"

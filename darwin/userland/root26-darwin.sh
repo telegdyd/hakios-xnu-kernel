@@ -432,6 +432,9 @@ echo "/hakios/lib/liblocationd-silo.dylib locationd" >> $T/etc/inject.conf
 # mobileactivationd: Apple's own hactivation path taken, so the phone reports Activated, which
 # profile installation and the account layer insist on (src: components/apple-id/src/inject_mad.c)
 echo "/hakios/lib/libhakios-mad.dylib mobileactivationd" >> $T/etc/inject.conf
+# profiled: the device-recertify gate forced YES, so a profile from an OTA profile service (appdb and the
+# like) installs; the posted machine info is self-signed by profiled (src: components/apple-id/src/inject_profiled.c)
+echo "/hakios/lib/libhakios-prof.dylib profiled" >> $T/etc/inject.conf
 # STOREFRONT=1: the App Store's SAP (Mescal) signature from the host's sapd, and a storefront answered, so the
 # storefront-token request is signed and amp-api returns the catalog (components/apple-id/src/inject_store.c, inject_mescal.m).
 # STORE_FROM_VAR=1 puts the store library in /var instead, with a copy of it in var.skel so it is always
