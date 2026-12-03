@@ -2956,6 +2956,13 @@ hm_own_cache_dir(const char *dir)
  * threadgroup memory (UI-PERF-PLAN.md Task 24). The tile shaders and raster order groups Metal derives from Apple4
  * are answered NO below: there is no tile memory, and no kernel needs the groups. Boot-arg metal_apple4=0 goes back to 1.
  *
+ * 5 is the window server's alone; every other process is given 1. RenderBox (SwiftUI's renderer: the widgets,
+ * IconRendering's icons) takes the highest Apple family answered as its tier (RB::Device's constructor asks Apple1 to
+ * Apple7), and from Apple3 on draws into Apple's two-plane surfaces ('_RB4', MTLPixelFormatRGB8_444_2P, IOSurface
+ * format 542, RB::ColorMode::pixel_format) and takes the other paths of Apple's own GPUs: with 5 in every process the
+ * widgets were white tiles (no texture over those surfaces) and the App Store icon came out washed (3 December). With
+ * 1 RenderBox keeps to BGRA8 and both draw as they should.
+ *
  * HAKIOS_METAL_PROFILE=N in a process's environment (0, 1 or 4 to 9; a diagnostic, UI-PERF-PLAN.md Task 24): that
  * profile in that process alone, so that metal_caps can read what each one makes Metal answer, in one boot, without
  * the window server's device changing. */
@@ -2968,7 +2975,7 @@ hm_own_cache_dir(const char *dir)
 		char *end = NULL;
 		long asked = env != NULL ? strtol(env, &end, 10) : -1;
 
-		profile = hm_boot_arg_set("metal_apple4=0") ? 1 : 5;
+		profile = hm_window_server() && !hm_boot_arg_set("metal_apple4=0") ? 5 : 1;
 		if (env != NULL && end != env && *end == '\0' && (asked == 0 || asked == 1 || (asked >= 4 && asked <= 9))) {
 			profile = asked;
 			hm_print("feature profile %ld, from HAKIOS_METAL_PROFILE\n", profile);
