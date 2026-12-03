@@ -1176,7 +1176,8 @@ hakios_sleep_wait(uint32_t seconds, uint32_t *woken_by, uint64_t *asleep_ns, uin
 		__builtin_arm_wsr64("CNTV_CTL_EL0", 1);         /* enabled, not masked */
 		__builtin_arm_isb(ISB_SY);
 		__builtin_arm_dsb(DSB_SY);
-		if (deep && next - now >= psci_idle_state_abs[PSCI_STATE_LLCC]) {
+		/* (the counter's ticks here, the timebase's in psci_idle_state_abs: machine_routines.c, ml_timebase_num) */
+		if (deep && ml_timebase_from_counter(next - now) >= psci_idle_state_abs[PSCI_STATE_LLCC]) {
 			uint64_t t0 = now;
 			int64_t rc;
 
@@ -1184,7 +1185,7 @@ hakios_sleep_wait(uint32_t seconds, uint32_t *woken_by, uint64_t *asleep_ns, uin
 			rc = sleep_deep_suspend(boot);
 			if (rc == SLEEP_DEEP_DOWN) {
 				sleep_deep.down++;
-				sleep_deep.down_abs += __builtin_arm_rsr64("CNTVCT_EL0") - t0;
+				sleep_deep.down_abs += ml_timebase_from_counter(__builtin_arm_rsr64("CNTVCT_EL0") - t0);
 			} else if (rc == 0) {
 				sleep_deep.returned++;
 			} else {

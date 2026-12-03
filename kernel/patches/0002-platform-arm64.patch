@@ -316,6 +316,23 @@ diff --git a/osfmk/arm/machine_cpuid.c b/osfmk/arm/machine_cpuid.c
  }
  
  arm_mvfp_info_t *
+diff --git a/osfmk/arm/machine_routines.h b/osfmk/arm/machine_routines.h
+--- a/osfmk/arm/machine_routines.h
++++ b/osfmk/arm/machine_routines.h
+@@ -657,6 +657,13 @@ uint32_t ml_get_decrementer(void);
+ 
+ uint64_t ml_get_hwclock(void);
+ 
++/* hakios: the counter scaled to Apple's 24 MHz timebase (osfmk/arm64/machine_routines.c) */
++extern uint32_t ml_timebase_num, ml_timebase_den;
++uint64_t ml_timebase_from_counter(uint64_t count);
++uint64_t ml_counter_from_timebase(uint64_t ticks);
++bool ml_timebase_scaled(void);
++bool ml_timebase_emulate_read(uint32_t op2, uint64_t *value);
++
+ uint64_t ml_get_hwclock_speculative(void);
+ 
+ #ifdef __arm64__
 diff --git a/osfmk/arm/model_dep.c b/osfmk/arm/model_dep.c
 --- a/osfmk/arm/model_dep.c
 +++ b/osfmk/arm/model_dep.c
@@ -1199,7 +1216,146 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  	if (!is_boot_cpu) {
  		smr_cpu_init(*processor_out);
  	}
-@@ -2708,11 +2763,19 @@ _enable_virtual_timer(void)
+@@ -2468,6 +2523,84 @@ ml_interrupt_prewarm(__unused uint64_t deadline)
+ /*
+  * Assumes fiq, irq disabled.
+  */
++/*
++ * hakios: the timebase is 24 MHz, Apple's, whatever the counter's own rate. Darwin 27's audio stack has 24 MHz compiled
++ * in (AudioGetHostClockFrequency a constant, AudioConvertHostTimeToNanos x * 125 / 3, inlined after mach_absolute_time()
++ * in some hundred places): on Qualcomm's 19.2 MHz counter its clock ran at 0.8 of the time -- video synchronised to it
++ * played slow and jumped back every few seconds -- and the HAL's I/O threads asked for real-time periods over the
++ * scheduler's cap and were refused, which stopped the sound (COMMON-PORT.md, 2026-11-27). So every read of the counter
++ * is scaled to 24 MHz: the kernel's here, user space's by a trap (EL0 is not given the counter, CNTKCTL_EL1, and
++ * sleh.c's handle_msr_trap answers its reads with ml_timebase_emulate_read()). The timer is set in the counter's own
++ * ticks (ml_set_decrementer). pe_identify_machine() sets the ratio: 1/1 for a 24 MHz counter or boot-arg timebase24=0.
++ */
++uint32_t ml_timebase_num = 1, ml_timebase_den = 1;
++
++/* The counter's ticks as the timebase's (rounded down: as monotonic as the counter) */
++static inline uint64_t
++timebase_from_counter(uint64_t count)
++{
++	uint64_t num = ml_timebase_num, den = ml_timebase_den;
++
++	if (num == den) {
++		return count;
++	}
++	return count / den * num + count % den * num / den;
++}
++
++/* The timebase's ticks as the counter's (rounded up: a deadline is never early) */
++static inline uint64_t
++counter_from_timebase(uint64_t ticks)
++{
++	uint64_t num = ml_timebase_num, den = ml_timebase_den;
++
++	if (num == den) {
++		return ticks;
++	}
++	return ticks / num * den + (ticks % num * den + num - 1) / num;
++}
++
++uint64_t
++ml_timebase_from_counter(uint64_t count)
++{
++	return timebase_from_counter(count);
++}
++
++uint64_t
++ml_counter_from_timebase(uint64_t ticks)
++{
++	return counter_from_timebase(ticks);
++}
++
++bool
++ml_timebase_scaled(void)
++{
++	return ml_timebase_num != ml_timebase_den;
++}
++
++/*
++ * EL0's read of a counter register (MRS op0 3, op1 3, CRn 14, CRm 0; op2 the register) while the timebase is scaled:
++ * what it would read on Apple's hardware. False for any other register.
++ */
++bool
++ml_timebase_emulate_read(uint32_t op2, uint64_t *value)
++{
++	switch (op2) {
++	case 0:         /* CNTFRQ_EL0 */
++		*value = gPEClockFrequencyInfo.timebase_frequency_hz;
++		return true;
++	case 1:         /* CNTPCT_EL0 */
++	case 5:         /* CNTPCTSS_EL0 */
++		*value = timebase_from_counter(__builtin_arm_rsr64("CNTPCT_EL0"));
++		return true;
++	case 2:         /* CNTVCT_EL0 */
++	case 6:         /* CNTVCTSS_EL0 */
++		*value = timebase_from_counter(__builtin_arm_rsr64(KERNEL_CNTVCT_EL0));
++		return true;
++	default:
++		return false;
++	}
++}
++
+ void
+ ml_set_decrementer(uint32_t dec_value)
+ {
+@@ -2479,7 +2612,10 @@ ml_set_decrementer(uint32_t dec_value)
+ 	if (cdp->cpu_set_decrementer_func) {
+ 		cdp->cpu_set_decrementer_func(dec_value);
+ 	} else {
+-		__builtin_arm_wsr64(KERNEL_CNTV_TVAL_EL0, (uint64_t)dec_value);
++		/* hakios: in the counter's ticks (timebase_from_counter); TVAL is 32 bits, signed */
++		uint64_t count = counter_from_timebase(dec_value);
++
++		__builtin_arm_wsr64(KERNEL_CNTV_TVAL_EL0, count > INT32_MAX ? (uint64_t)INT32_MAX : count);
+ 	}
+ }
+ 
+@@ -2490,7 +2626,7 @@ ml_set_decrementer(uint32_t dec_value)
+ static inline uint64_t
+ speculative_timebase(void)
+ {
+-	return __builtin_arm_rsr64(KERNEL_CNTVCT_EL0);
++	return timebase_from_counter(__builtin_arm_rsr64(KERNEL_CNTVCT_EL0));
+ }
+ 
+ /**
+@@ -2502,7 +2638,7 @@ static inline uint64_t
+ nonspeculative_timebase(void)
+ {
+ #if   __ARM_ARCH_8_6__
+-	return __builtin_arm_rsr64(KERNEL_CNTVCTSS_EL0);
++	return timebase_from_counter(__builtin_arm_rsr64(KERNEL_CNTVCTSS_EL0));
+ #else
+ 	// ISB required by ARMV7C.b section B8.1.2 & ARMv8 section D6.1.2
+ 	// "Reads of CNT[PV]CT[_EL0] can occur speculatively and out of order relative
+@@ -2617,6 +2753,12 @@ ml_get_decrementer(void)
+ 		wide_val = __builtin_arm_rsr64(KERNEL_CNTV_TVAL_EL0);
+ 		dec = (uint32_t)wide_val;
+ 		assert(wide_val == (uint64_t)dec);
++		/* hakios: the counter's ticks as the timebase's (ml_set_decrementer); one passed (negative) as it is */
++		if ((int32_t)dec > 0) {
++			uint64_t ticks = timebase_from_counter(dec);
++
++			dec = ticks > INT32_MAX ? (uint32_t)INT32_MAX : (uint32_t)ticks;
++		}
+ 	}
+ 
+ 	return dec;
+@@ -2684,8 +2826,9 @@ _enable_timebase_event_stream(uint32_t bit_index)
+ 	/*
+ 	 * If the SOC supports it (and it isn't broken), enable
+ 	 * EL0 access to the timebase registers.
++	 * hakios: not while the timebase is scaled (ml_timebase_num): EL0's reads trap and are answered in its ticks.
+ 	 */
+-	if (user_timebase_type() != USER_TIMEBASE_NONE) {
++	if (user_timebase_type() != USER_TIMEBASE_NONE && !ml_timebase_scaled()) {
+ 		cntkctl |= (CNTKCTL_EL1_PL0PCTEN | CNTKCTL_EL1_PL0VCTEN);
+ 	}
+ 
+@@ -2708,11 +2851,19 @@ _enable_virtual_timer(void)
  	uint64_t cntvctl = CNTV_CTL_EL0_ENABLE; /* One wants to use 32 bits, but "mrs" prefers it this way */
  
  	__builtin_arm_wsr64(KERNEL_CNTV_CTL_EL0, cntvctl);
@@ -1219,7 +1375,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  }
  
  void
-@@ -3394,6 +3457,17 @@ ml_unsafe_kernel_text_init(void)
+@@ -3394,6 +3545,17 @@ ml_unsafe_kernel_text_init(void)
  	    size == sizeof(int)) {
  		_unsafe_kernel_text_initialized = true;
  		_unsafe_kernel_text = (0 == *(const int *)value);
@@ -1546,7 +1702,81 @@ diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
  		assert(map != kernel_map);
  
  		if (!(fault_type & VM_PROT_EXECUTE)) {
-@@ -2989,7 +3028,10 @@ handle_simd_trap(arm_saved_state_t *state, uint64_t esr)
+@@ -2801,7 +2840,7 @@ handle_mach_continuous_time_trap(arm_saved_state_t *state)
+ }
+ 
+ 
+-__attribute__((noreturn))
++/* hakios: not noreturn: a counter read is answered and returns (below) */
+ static void
+ handle_msr_trap(arm_saved_state_t *state, uint64_t esr)
+ {
+@@ -2818,6 +2857,64 @@ handle_msr_trap(arm_saved_state_t *state, uint64_t esr)
+ 		panic("MSR/MRS trap (ESR 0x%llx) from kernel", esr);
+ 	}
+ 
++	/*
++	 * hakios: a read of the counter or its frequency while the timebase is scaled to 24 MHz (machine_routines.c,
++	 * ml_timebase_num): EL0 is not given the counter, its reads are answered here. ISS: direction (bit 0, 1 a read),
++	 * CRm [4:1], Rt [9:5], CRn [13:10], Op1 [16:14], Op2 [19:17], Op0 [21:20].
++	 */
++	if (ml_timebase_scaled()) {
++		uint32_t iss = (uint32_t)ESR_ISS(esr);
++		uint32_t rt = (iss >> 5) & 0x1f;
++		uint64_t value;
++
++		if ((iss & 1) != 0 && ((iss >> 20) & 3) == 3 && ((iss >> 14) & 7) == 3 && ((iss >> 10) & 0xf) == 14 &&
++		    ((iss >> 1) & 0xf) == 0 && ml_timebase_emulate_read((iss >> 17) & 7, &value)) {
++			/*
++			 * The register and the PC written here as handle_mach_absolute_time_trap() writes x0, not through
++			 * thread_status.h's setters: add_saved_state_pc() exists only with DTrace or the debug configurations
++			 * (the call went to nothing and launchd's first counter read panicked), and set_user_saved_state_reg()
++			 * compiled to its assert. x16, x17, lr and the PC are signed: changed through
++			 * MANIPULATE_SIGNED_USER_THREAD_STATE (x1 the PC, x3 lr, x4 x16, x5 x17 in it).
++			 */
++			arm_saved_state64_t *ss64 = saved_state64(state);
++
++#if HAS_APPLE_PAC
++			if (rt == 16) {
++				MANIPULATE_SIGNED_USER_THREAD_STATE(state,
++				    "mov	x4, %[value]		\n"
++				    "str	x4, [x0, %[SS64_X16]]	\n",
++				    [value] "r"(value));
++			} else if (rt == 17) {
++				MANIPULATE_SIGNED_USER_THREAD_STATE(state,
++				    "mov	x5, %[value]		\n"
++				    "str	x5, [x0, %[SS64_X17]]	\n",
++				    [value] "r"(value),
++				    [SS64_X17] "i"(ss64_offsetof(x[17])));
++			} else if (rt == 30) {
++				MANIPULATE_SIGNED_USER_THREAD_STATE(state,
++				    "mov	x3, %[value]		\n"
++				    "str	x3, [x0, %[SS64_LR]]	\n",
++				    [value] "r"(value));
++			} else
++#endif
++			if (rt == 30) {
++				ss64->lr = value;
++			} else if (rt == 29) {
++				ss64->fp = value;
++			} else if (rt != 31) {
++				ss64->x[rt] = value;
++			}
++#if HAS_APPLE_PAC
++			MANIPULATE_SIGNED_USER_THREAD_STATE(state,
++			    "add	x1, x1, #4		\n"
++			    "str	x1, [x0, %[SS64_PC]]	\n");
++#else
++			ss64->pc += 4;
++#endif
++			return;
++		}
++	}
++
+ 	COPYIN(get_saved_state_pc(state), (char *)&instr, sizeof(instr));
+ 	codes[1] = instr;
+ 
+@@ -2989,7 +3086,10 @@ handle_simd_trap(arm_saved_state_t *state, uint64_t esr)
  	uint32_t                   instr     = 0;
  
  	if (PSR64_IS_KERNEL(get_saved_state_cpsr(state))) {
@@ -1558,7 +1788,7 @@ diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
  	}
  
  	COPYIN(get_saved_state_pc(state), (char *)&instr, sizeof(instr));
-@@ -3236,12 +3278,23 @@ sleh_interrupt_handler_epilogue(void)
+@@ -3236,12 +3336,23 @@ sleh_interrupt_handler_epilogue(void)
  	recount_leave_interrupt();
  }
  
@@ -1582,7 +1812,7 @@ diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
  	sp = get_saved_state_sp(&context->ss);
  	vm_offset_t kstackptr = (vm_offset_t)thread->machine.kstackptr;
  	kernel_stack_bottom = round_page(kstackptr) - KERNEL_STACK_SIZE;
-@@ -3432,3 +3485,128 @@ sleh_panic_lockdown_should_initiate_el1_sp0_sync(uint64_t esr, uint64_t elr,
+@@ -3432,3 +3543,128 @@ sleh_panic_lockdown_should_initiate_el1_sp0_sync(uint64_t esr, uint64_t elr,
  }
  __SECURITY_STACK_DISALLOWED_POP
  #endif /* CONFIG_SPTM */
@@ -2225,6 +2455,41 @@ diff --git a/pexpert/arm/pe_fiq.c b/pexpert/arm/pe_fiq.c
  #else
  void
  pe_init_fiq()
+diff --git a/pexpert/arm/pe_identify_machine.c b/pexpert/arm/pe_identify_machine.c
+--- a/pexpert/arm/pe_identify_machine.c
++++ b/pexpert/arm/pe_identify_machine.c
+@@ -146,6 +146,31 @@ pe_identify_machine(boot_args * bootArgs)
+ 		}
+ 	}
+ 
++	/*
++	 * hakios: the timebase Darwin's user space is built for, Apple's 24 MHz, whatever the counter's rate (19.2 MHz on
++	 * Qualcomm's, 62.5 MHz in QEMU): osfmk/arm64/machine_routines.c scales the counter by this ratio.
++	 * timebase24=0: mach_absolute_time() at the counter's own rate instead of Apple's 24 MHz (on without it).
++	 */
++	{
++		uint32_t counter_hz = (uint32_t)gPEClockFrequencyInfo.timebase_frequency_hz, apple_hz = 24000000, on = 1;
++
++		PE_parse_boot_argn("timebase24", &on, sizeof(on));
++		if (on != 0 && counter_hz != 0 && counter_hz != apple_hz) {
++			uint32_t a = apple_hz, b = counter_hz;
++
++			while (b != 0) {
++				uint32_t r = a % b;
++
++				a = b;
++				b = r;
++			}
++			ml_timebase_num = apple_hz / a;
++			ml_timebase_den = counter_hz / a;
++			gPEClockFrequencyInfo.timebase_frequency_hz = apple_hz;
++			gPEClockFrequencyInfo.dec_clock_rate_hz = apple_hz;
++		}
++	}
++
+ 	/* Set the num / den pairs form the hz values. */
+ 	gPEClockFrequencyInfo.bus_clock_rate_num = gPEClockFrequencyInfo.bus_clock_rate_hz;
+ 	gPEClockFrequencyInfo.bus_clock_rate_den = 1;
 diff --git a/pexpert/arm/pe_init.c b/pexpert/arm/pe_init.c
 --- a/pexpert/arm/pe_init.c
 +++ b/pexpert/arm/pe_init.c
