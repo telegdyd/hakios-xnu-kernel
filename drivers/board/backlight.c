@@ -1079,6 +1079,29 @@ hakios_backlight_native(void)
 	return value != 0 && mode >= 2 && profile.backend != BL_NONE;
 }
 
+/*
+ * The light at `level' (0 to 1000) in 16.16 nits, for CoreBrightness's marketing table: the panel's number for the
+ * level over its highest, times bl_nits= (default 500, the panel's light at its highest number without HBM). An AMOLED's
+ * light is close to linear in its number; the backend soft's in the share of each pixel kept.
+ */
+uint32_t
+hakios_backlight_nits_q16(uint32_t level)
+{
+	uint32_t nits = 500, num, den;
+
+	(void)PE_parse_boot_argn("bl_nits", &nits, sizeof(nits));
+	nits = nits == 0 || nits > 10000 ? 500 : nits;
+	level = level > BL_LEVEL_MAX ? BL_LEVEL_MAX : level;
+	if (profile.backend == BL_DCS && profile.raw_max > 0) {
+		num = bl_level_to_raw(level, profile.raw_min, profile.raw_max);
+		den = profile.raw_max;
+	} else {
+		num = bl_level_to_dim(level, soft_floor);
+		den = 256;
+	}
+	return (uint32_t)(((uint64_t)nits << 16) * num / den);
+}
+
 void
 hakios_backlight_native_level(uint32_t level)
 {

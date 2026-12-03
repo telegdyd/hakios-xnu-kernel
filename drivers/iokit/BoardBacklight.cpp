@@ -6,7 +6,8 @@
  *
  * CoreBrightness finds it by {IOPropertyMatch: {backlight-control: true}} and a class named AppleARMBacklight.
  * Without "new-backlight-architecture" it takes its older path: it reads IODisplayParameters {brightness {min, max,
- * value}} and sets {brightness: a level in min..max, FadePeriod: seconds as 16.16, backlight-level}. The range is the
+ * value}} and sets {brightness: a level in min..max, FadePeriod: seconds as 16.16, backlight-level}; Darwin 27's also
+ * reads the light of each level, "backlight-marketing-table" (publishNits()). The range is the
  * kernel's, 0 to 1000 (hw.backlight.level), the panel's numbers are board/backlight.c's. "brightness-nits" is not
  * taken: CoreBrightness sends it as 0 right after the first level (there is no nits calibration here), and taken as a
  * level it left the panel dark on iOS 16. No "digital-dimming-min-nits": with it CoreBrightness would dim by scaling
@@ -23,6 +24,7 @@
 #include <IOKit/IOWorkLoop.h>
 #include <kern/clock.h>
 #include <libkern/c++/OSCollectionIterator.h>
+#include <libkern/c++/OSData.h>
 #include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSSymbol.h>
@@ -37,10 +39,12 @@ extern "C" void loader_log_line(const char * line);
 /* drivers/board/backlight.c */
 extern "C" bool hakios_backlight_native(void);
 extern "C" void hakios_backlight_native_level(uint32_t level);
+extern "C" uint32_t hakios_backlight_nits_q16(uint32_t level);
 
 #define BL_NATIVE_MAX           1000            /* the kernel's level (BL_LEVEL_MAX) */
 #define BL_STEP_MS              16
 #define BL_FADE_MAX_MS          5000
+#define BL_TABLE_ENTRIES        33              /* the marketing table: every 1000/32 of a level */
 
 static void bl_say(const char * format, ...) __printflike(1, 2);
 
@@ -76,6 +80,7 @@ class AppleARMBacklight : public IOService
 	static void timerFired(OSObject * owner, IOTimerEventSource * sender);
 	void step(void);
 	void publish(uint32_t level);
+	void publishNits(void);
 
 public:
 	bool startBacklight(void);
@@ -110,6 +115,34 @@ AppleARMBacklight::publish(uint32_t level)
 	OSSafeReleaseNULL(parameters);
 }
 
+/*
+ * Darwin 27's CoreBrightness (DisplayCreateWithCapabilitiesAndID, the older path) needs the panel's light per level:
+ * "backlight-marketing-table", 16.16 nits as 32-bit words (-[CBIORegistryParser loadIOFixedArray:...]), from the
+ * lowest level to the highest. Without it the table stays NULL and backboardd crashed on every start reading its
+ * first entry (24B119, 3 December). iOS 16's did without. "user-accessible-max-nits" (one 16.16 word): the top.
+ */
+void
+AppleARMBacklight::publishNits(void)
+{
+	uint32_t table[BL_TABLE_ENTRIES];
+
+	for (uint32_t i = 0; i < BL_TABLE_ENTRIES; i++) {
+		table[i] = hakios_backlight_nits_q16(i * BL_NATIVE_MAX / (BL_TABLE_ENTRIES - 1));
+	}
+	OSData * data = OSData::withBytes(table, sizeof(table));
+	if (data != NULL) {
+		setProperty("backlight-marketing-table", data);
+		data->release();
+	}
+	data = OSData::withBytes(&table[BL_TABLE_ENTRIES - 1], sizeof(table[0]));
+	if (data != NULL) {
+		setProperty("user-accessible-max-nits", data);
+		data->release();
+	}
+	bl_say("backlight: marketing table %u entries, %u.%03u to %u nits\n", (uint32_t) BL_TABLE_ENTRIES, table[0] >> 16,
+	    (uint32_t) (((uint64_t) (table[0] & 0xffff) * 1000) >> 16), table[BL_TABLE_ENTRIES - 1] >> 16);
+}
+
 bool
 AppleARMBacklight::startBacklight(void)
 {
@@ -124,6 +157,7 @@ AppleARMBacklight::startBacklight(void)
 	(void) PE_parse_boot_argn("bl_level", &level, sizeof(level));
 	fTarget = fFadeFrom = MIN(level, (uint32_t) BL_NATIVE_MAX);
 	setProperty("backlight-control", true);
+	publishNits();
 	publish(fTarget);
 	registerService();
 	bl_say("backlight: AppleARMBacklight up, 0..%u, for CoreBrightness (bl_native=0: none)\n", BL_NATIVE_MAX);
