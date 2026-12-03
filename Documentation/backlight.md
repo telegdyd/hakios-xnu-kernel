@@ -31,9 +31,22 @@ transitions; it now also looks up Darwin's own name for each mode, using the fun
 So the side button really turns the panel dark (DCS brightness 0 is black on AMOLED; on the `soft` backend
 every pixel is black), and a tap or the button lights it again at the slider's level.
 
-CoreBrightness has no panel it recognises here, so the library takes the two properties in `setProperty:forKey:`
-and answers them in `copyPropertyForKey:`. The kernel is the single source of truth: every process sees the same
-values, and the slider follows the light when brightness is automatic.
+CoreBrightness sets the panel itself, as on an iPhone: the kernel publishes `AppleARMBacklight` under the display
+(`drivers/iokit/BoardBacklight.cpp`, ported from the iOS 16 line), with what Darwin 27's CoreBrightness reads before it
+will drive a display:
+- `backlight-control` = true and `IODisplayParameters` `{brightness {min 0, max 1000, value}}`;
+- `backlight-marketing-table`: the panel's light per level, 33 words of 16.16 nits, from the board's level-to-panel
+  mapping times `bl_nits=`;
+- `backlight-calibration-parameters`: `lMax/lMid/lMinPanel` (the table's) and `lMax/lMid/lMinProduct` (the slider's
+  range, bottom 2 nits so the lowest is dim, not black). Without these two backboardd crashed on every start (a NULL
+  table read in `DisplayCreateWithCapabilitiesAndID`);
+- `user-accessible-max-nits`.
+
+CoreBrightness then sets `brightness-nits` (16.16 nits; iOS 16's set `brightness`), which goes back to a level along the
+table and on to the kernel's thread as the slider's level. Once it has set one, `hw.backlight.native` is 1 and
+`libhakios-brightness.dylib` leaves `DisplayBrightness` to it; Auto-Brightness stays the kernel's. Before that, or with
+`bl_native=0` (no service), the library takes the two properties in `setProperty:forKey:` and answers them in
+`copyPropertyForKey:`, with the kernel as the single source of truth.
 
 ## Boot arguments
 
@@ -49,6 +62,8 @@ values, and the slider follows the light when brightness is automatic.
 | `bl_floor=N` | 24 | `soft` backend: share of each pixel kept at level 0, out of 256 |
 | `bl_trace=1` | 0 | The library logs every CoreBrightness key and display mode it sees (to find the keys of a newer Darwin) |
 | `bl_idle_day=0/1` | auto | `libhakios-backlight.dylib` leaves iOS idle-timer timeouts alone when a backlight backend is active (`!= "none"`) and extends them by +24 h only when none is active; `1` forces the +24 h extension, `0` forces iOS defaults |
+| `bl_native=0` | 1 | No `AppleARMBacklight`: CoreBrightness does not drive the panel, the slider's hooks do |
+| `bl_nits=N` | 500 | The panel's light at its highest number (no HBM), for CoreBrightness's tables |
 | `display_sleep=0` | 1 (when `display-power` feature is present) | Keep the panel and MDSS hardware powered on when `hw.backlight.power=0` (brightness-0 blackout only) |
 
 ## sysctl `hw.backlight`
@@ -63,6 +78,7 @@ values, and the slider follows the light when brightness is automatic.
 | `raw` | ro | Last value sent to the panel (`dcs`) |
 | `offset` | ro | User's shift of the automatic curve |
 | `backend`, `als` | ro | `dcs`/`soft`/`none`; source of the light readings |
+| `native`, `native_sets` | ro | 1 once CoreBrightness has set a level through `AppleARMBacklight`; how many it has set |
 
 With the `display-power` feature (unless `display_sleep=0`), setting `hw.backlight.power=0` sleeps the panel (DCS `0x28`/`0x10`) and collapses the SM8450 MDSS/VBIF/DSI/PHY/PLL/dispcc clocks and GDSCs, and setting `hw.backlight.power=1` restores the clocks, PHY/PLL, DSI controller, and `kPanelOn` init sequence. Kernel sysctls `kern.hakios.display_power_cycle` (rw: wait milliseconds between sleep and wake) and `kern.hakios.display_power_stats` (ro) exercise and report sleep/wake transitions.
 

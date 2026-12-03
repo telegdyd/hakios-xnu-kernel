@@ -186,6 +186,7 @@ AppleARMBacklight::startBacklight(void)
 	if (fState == NULL || fWorkLoop == NULL || fTimer == NULL || fWorkLoop->addEventSource(fTimer) != kIOReturnSuccess) {
 		return false;
 	}
+	/* bl_level=N: the level at boot, as board/backlight.c takes it (default 600) */
 	(void) PE_parse_boot_argn("bl_level", &level, sizeof(level));
 	fTarget = fFadeFrom = MIN(level, (uint32_t) BL_NATIVE_MAX);
 	setProperty("backlight-control", true);

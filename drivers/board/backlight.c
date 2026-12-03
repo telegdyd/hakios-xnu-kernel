@@ -1063,8 +1063,9 @@ hakios_als_report(uint32_t millilux, const char *source)
 
 /*
  * AppleARMBacklight (iokit/Kernel/BoardBacklight.cpp), the service CoreBrightness sets the light through, as on
- * iOS 16 (hakios.backlight.cpp): whether there is a light for it to set (bl_native=0: no service), and the level
- * CoreBrightness sets, 0 to 1000, taken as the slider's. Once it has set one, hw.backlight.native is 1 and the
+ * iOS 16 (hakios.backlight.cpp): whether there is a light for it to set, and the level CoreBrightness sets, 0 to 1000,
+ * taken as the slider's.
+ * bl_native=0: no AppleARMBacklight, CoreBrightness does not set the light (the slider's hooks do). Once it has set one, hw.backlight.native is 1 and the
  * slider's hooks (components/brightness/inject_brightness.c) leave the level to it.
  */
 static volatile uint32_t native_sets;
@@ -1081,8 +1082,9 @@ hakios_backlight_native(void)
 
 /*
  * The light at `level' (0 to 1000) in 16.16 nits, for CoreBrightness's marketing table: the panel's number for the
- * level over its highest, times bl_nits= (default 500, the panel's light at its highest number without HBM). An AMOLED's
- * light is close to linear in its number; the backend soft's in the share of each pixel kept.
+ * level over its highest, times the panel's light at its highest. An AMOLED's light is close to linear in its number;
+ * the backend soft's in the share of each pixel kept.
+ * bl_nits=N: the panel's light at its highest number without HBM, in nits (default 500).
  */
 uint32_t
 hakios_backlight_nits_q16(uint32_t level)
