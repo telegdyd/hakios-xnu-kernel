@@ -115,26 +115,10 @@ new_should_hactivate(id self, SEL _cmd)
 }
 
 /*
- * ... and the state the daemon actually hands back to clients: wrap
- * -[MobileActivationDaemon getActivationStateWithCompletionBlock:] to say the string it reports (and, if
- * it is not already "Activated", force it), so there is no doubt what the App Store receives.
+ * (The state the daemon hands back to clients is left alone: with should_hactivate it already says
+ * "Activated". iOS 27 hands -getActivationStateWithCompletionBlock:'s block a dictionary, not a string; an
+ * earlier wrapper that read it as a string threw and took the daemon down at every client's question.)
  */
-static void (*old_get_state)(id, SEL, void (^)(id, id));
-
-static void
-new_get_state(id self, SEL _cmd, void (^block)(id, id))
-{
-	void (^wrapped)(id, id) = ^(id state, id err) {
-		char s[128] = "(nil)";
-
-		if (state != NULL) {
-			CFStringGetCString((CFStringRef)state, s, sizeof(s), kCFStringEncodingUTF8);
-		}
-		say("hakios: mad: getActivationState -> \"%s\" (err %p); forcing \"Activated\"\n", s, (void *)err);
-		block((id)CFSTR("Activated"), NULL);
-	};
-	old_get_state(self, _cmd, wrapped);
-}
 
 __attribute__((constructor))
 static void
@@ -156,20 +140,6 @@ hakios_mad_init(void)
 		} else {
 			say("hakios: mad: DeviceType/should_hactivate NOT found (class %s)\n",
 			    device_type != Nil ? "there" : "MISSING");
-		}
-		{
-			Class daemon = objc_getClass("MobileActivationDaemon");
-			Method g = daemon != Nil ? class_getInstanceMethod(daemon,
-			    sel_registerName("getActivationStateWithCompletionBlock:")) : NULL;
-
-			if (g != NULL) {
-				old_get_state = (void (*)(id, SEL, void (^)(id, id)))method_getImplementation(g);
-				method_setImplementation(g, (IMP)new_get_state);
-				say("hakios: mad: -[MobileActivationDaemon getActivationStateWithCompletionBlock:] hooked\n");
-			} else {
-				say("hakios: mad: getActivationStateWithCompletionBlock: NOT found (daemon %s)\n",
-				    daemon != Nil ? "there" : "MISSING");
-			}
 		}
 	}
 }
