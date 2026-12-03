@@ -69,7 +69,9 @@ openssl req -x509 -newkey rsa:2048 -keyout "$O/prof.key" -out "$O/prof.crt" -day
 	-subj "/CN=iPhone" -sha256 >/dev/null 2>&1
 openssl pkcs12 -export -inkey "$O/prof.key" -in "$O/prof.crt" -out "$O/prof.p12" \
 	-passout pass:hakios -name iPhone >/dev/null 2>&1
-{ echo 'static const unsigned char prof_p12[] = {'; xxd -i < "$O/prof.p12"; echo '};'
+{ echo 'static const unsigned char prof_p12[] = {'
+  od -An -v -tx1 "$O/prof.p12" | awk '{for(i=1;i<=NF;i++)printf "0x%s,",$i}'; echo
+  echo '};'
   echo 'static const unsigned int prof_p12_len = sizeof(prof_p12);'
   echo '#define PROF_P12_PW "hakios"'; } > "$O/prof_identity.h"
 rm -f "$O/prof.key" "$O/prof.crt" "$O/prof.p12"
