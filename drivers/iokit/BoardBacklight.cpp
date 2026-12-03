@@ -45,6 +45,7 @@ extern "C" uint32_t hakios_backlight_nits_q16(uint32_t level);
 #define BL_STEP_MS              16
 #define BL_FADE_MAX_MS          5000
 #define BL_TABLE_ENTRIES        33              /* the marketing table: every 1000/32 of a level */
+#define BL_PRODUCT_MIN_NITS     2               /* the slider's bottom, in nits */
 
 static void bl_say(const char * format, ...) __printflike(1, 2);
 
@@ -138,6 +139,34 @@ AppleARMBacklight::publishNits(void)
 	if (data != NULL) {
 		setProperty("user-accessible-max-nits", data);
 		data->release();
+	}
+	/*
+	 * -[CBBacklightNode getBacklightCalibrationParser:]: "backlight-calibration-parameters", numbers in 16.16 nits.
+	 * Without it CoreBrightness takes defaults that read the marketing table before it is loaded: the NULL read above.
+	 * Panel: what the panel gives at the lowest, middle and highest level; product: the range the slider spans, its
+	 * bottom at BL_PRODUCT_MIN_NITS so the lowest is dim, not black (11 November, on iOS 16: backlight_min).
+	 */
+	uint32_t mid = hakios_backlight_nits_q16(BL_NATIVE_MAX / 2);
+	uint32_t productMin = MAX(table[0], (uint32_t) BL_PRODUCT_MIN_NITS << 16);
+	const struct { const char * key; uint32_t value; } calibration[] = {
+		{ "lMaxProduct", table[BL_TABLE_ENTRIES - 1] },
+		{ "lMidProduct", MAX(mid, productMin) },
+		{ "lMinProduct", productMin },
+		{ "lMaxPanel", table[BL_TABLE_ENTRIES - 1] },
+		{ "lMidPanel", mid },
+		{ "lMinPanel", table[0] },
+	};
+	OSDictionary * parameters = OSDictionary::withCapacity(8);
+	if (parameters != NULL) {
+		for (uint32_t i = 0; i < sizeof(calibration) / sizeof(calibration[0]); i++) {
+			OSNumber * number = OSNumber::withNumber(calibration[i].value, 32);
+			if (number != NULL) {
+				parameters->setObject(calibration[i].key, number);
+				number->release();
+			}
+		}
+		setProperty("backlight-calibration-parameters", parameters);
+		parameters->release();
 	}
 	bl_say("backlight: marketing table %u entries, %u.%03u to %u nits\n", (uint32_t) BL_TABLE_ENTRIES, table[0] >> 16,
 	    (uint32_t) (((uint64_t) (table[0] & 0xffff) * 1000) >> 16), table[BL_TABLE_ENTRIES - 1] >> 16);
