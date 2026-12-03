@@ -306,9 +306,8 @@ AppleARMBacklight::setProperties(OSObject * properties)
 		int32_t v = (int32_t) b->unsigned32BitValue();
 		to = v < 0 ? 0 : MIN((uint32_t) v, (uint32_t) BL_NATIVE_MAX);
 	} else if (nits != NULL) {
-		/* 16.16 nits; a plain number of nits (below 0x10000) taken as whole nits */
-		uint64_t v = nits->unsigned64BitValue();
-		uint32_t q16 = v >= 0x10000 ? (uint32_t) MIN(v, (uint64_t) UINT32_MAX) : (uint32_t) (v << 16);
+		/* 16.16 nits, always: below 0x10000 is under one nit (the slider's bottom, the dim before sleep), not whole nits */
+		uint32_t q16 = (uint32_t) MIN(nits->unsigned64BitValue(), (uint64_t) UINT32_MAX);
 		if (q16 == 0) {
 			/* (iOS 16 sent 0 after its first level, and the panel went dark; the display's off is RequestPowerChange) */
 			return kIOReturnSuccess;
