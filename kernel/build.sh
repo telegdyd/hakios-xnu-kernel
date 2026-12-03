@@ -62,6 +62,35 @@ if [ ! -f "$FW" ]; then
 	log "stub $FW (no FocalTech firmware)"
 	focaltech_stub > "$FW"
 fi
+# Sources that are mirrors of another checkout (a git origin), as the build-only trees under WSL are: a kernel is
+# never built from one that is behind its origin. The repository itself behind its upstream stops the build; a device
+# package of HAKIOS_DEVICES with nothing of its own is brought up to its upstream (fetch, fast-forward), and one that
+# has (changes, or commits its upstream has not got) stops the build. HAKIOS_SYNC=0 leaves them as they are.
+in_step() {
+	local dir=$1 what=$2 up behind ahead
+	git -C "$dir" rev-parse -q --verify '@{u}' > /dev/null 2>&1 || return 0
+	git -C "$dir" fetch -q || die "$what: its origin could not be fetched"
+	up=$(git -C "$dir" rev-parse --abbrev-ref '@{u}')
+	behind=$(git -C "$dir" rev-list --count 'HEAD..@{u}')
+	ahead=$(git -C "$dir" rev-list --count '@{u}..HEAD')
+	[ "$behind" = 0 ] && return 0
+	if [ "$what" = repository ]; then
+		die "the repository is $behind commits behind $up: bring it up to date first (git reset --hard $up in a mirror)"
+	fi
+	[ "$ahead" = 0 ] && [ -z "$(git -C "$dir" status --porcelain --untracked-files=no)" ] ||
+		die "$what is $behind commits behind $up and has its own changes or commits: settle them first"
+	git -C "$dir" merge -q --ff-only '@{u}' || die "$what could not be brought up to $up"
+	log "$what: brought up to $up ($behind commits: $(git -C "$dir" log --oneline -1 | cut -c1-70))"
+}
+if [ "${HAKIOS_SYNC:-1}" != 0 ]; then
+	in_step "$HAKIOS" repository
+	IFS=: read -r -a device_dirs <<< "${HAKIOS_DEVICES:-}"
+	for dd in "${device_dirs[@]}"; do
+		for pkg in "$dd"/*/; do
+			[ -e "$pkg/.git" ] && in_step "${pkg%/}" "device package $(basename "$pkg")"
+		done
+	done
+fi
 # the board table: a row for every device package that is there now (arch/arm64/boot/dts/ of the repository and
 # HAKIOS_DEVICES). Made anew each build and put in the tree only when it differs, so that a build with
 # the same boards recompiles nothing for it.
@@ -205,6 +234,11 @@ update $SL/include/kernel/os/firehose_types.defs < libdispatch/src/firehose/fire
 # The Wi-Fi driver (Linux's ath11k on kernel/lx), when kernel/lx/build.sh has made it: an object linked into
 # the kernel. Without it the kernel has no radio, and wifi=1 says so.
 WIFI_OBJECT=$XNUDEPS/build/ath11k/out/ath11k.o
+# (one made before kernel/lx last changed is made again: the kernel is never linked with an older driver than its sources)
+if [ -f "$WIFI_OBJECT" ] && [ -n "$(find "$HAKIOS/kernel/lx" -type f -newer "$WIFI_OBJECT" -print -quit)" ]; then
+	log "kernel/lx is newer than $WIFI_OBJECT: the Wi-Fi driver is made again"
+	"$HAKIOS/kernel/lx/build.sh" > "$XNUDEPS/lx-build.log" 2>&1 || { tail -30 "$XNUDEPS/lx-build.log"; die "kernel/lx/build.sh failed"; }
+fi
 [ -f "$WIFI_OBJECT" ] || WIFI_OBJECT=
 # (make does not know the kernel depends on it: an ath11k.o newer than the linked kernel would not be in it, the old
 # driver linked again from the link's leftovers. Those go, and the kernel is linked anew with it.)
