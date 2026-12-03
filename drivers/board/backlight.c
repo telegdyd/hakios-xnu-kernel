@@ -1061,6 +1061,36 @@ hakios_als_report(uint32_t millilux, const char *source)
 	}
 }
 
+/*
+ * AppleARMBacklight (iokit/Kernel/BoardBacklight.cpp), the service CoreBrightness sets the light through, as on
+ * iOS 16 (hakios.backlight.cpp): whether there is a light for it to set (bl_native=0: no service), and the level
+ * CoreBrightness sets, 0 to 1000, taken as the slider's. Once it has set one, hw.backlight.native is 1 and the
+ * slider's hooks (components/brightness/inject_brightness.c) leave the level to it.
+ */
+static volatile uint32_t native_sets;
+
+bool
+hakios_backlight_native(void)
+{
+	uint32_t value = 1;
+
+	bl_choose();
+	(void)PE_parse_boot_argn("bl_native", &value, sizeof(value));
+	return value != 0 && mode >= 2 && profile.backend != BL_NONE;
+}
+
+void
+hakios_backlight_native_level(uint32_t level)
+{
+	level = level > BL_LEVEL_MAX ? BL_LEVEL_MAX : level;
+	user_level = level;
+	if (automatic) {
+		auto_offset = (int32_t)level - (int32_t)bl_auto_level(ambient_mlx);
+	}
+	native_sets++;
+	bl_poke();
+}
+
 /* the display driver: RequestPowerChange (0 off, 1 on; preserves dimmed=2 when already on) */
 void
 hakios_backlight_display(bool on)
@@ -1172,6 +1202,20 @@ SYSCTL_UINT(_hw_backlight, OID_AUTO, cap, CTLFLAG_RD | CTLFLAG_LOCKED, __DEVOLAT
     "the most the panel may show while the phone is hot");
 SYSCTL_INT(_hw_backlight, OID_AUTO, offset, CTLFLAG_RD | CTLFLAG_LOCKED, __DEVOLATILE(int32_t *, &auto_offset), 0,
     "the user's move of the automatic curve");
+
+static int
+sysctl_native SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	uint32_t value = native_sets != 0;
+
+	return sysctl_io_number(req, value, sizeof(value), NULL, NULL);
+}
+
+SYSCTL_PROC(_hw_backlight, OID_AUTO, native, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, sysctl_native, "IU",
+    "1 once CoreBrightness has set the light through AppleARMBacklight");
+SYSCTL_UINT(_hw_backlight, OID_AUTO, native_sets, CTLFLAG_RD | CTLFLAG_LOCKED, __DEVOLATILE(uint32_t *, &native_sets), 0,
+    "levels CoreBrightness has set through AppleARMBacklight");
 
 static int
 sysctl_names SYSCTL_HANDLER_ARGS

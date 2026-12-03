@@ -16,6 +16,9 @@
  *   copy DisplayBrightness         the light on the panel now (it moves when the brightness is automatic)
  *   copy DisplayBrightnessAuto     the kernel's switch
  *
+ * Once CoreBrightness has set a level through the kernel's AppleARMBacklight (hw.backlight.native), the slider's
+ * two are left to it: it sets the panel itself, as on an iPhone.
+ *
  * so the kernel decides, and every process sees the same values. Nothing else is touched. A method that is
  * not there, or whose types are not the expected ones, is left alone and said so on standard error. A class
  * whose framework is loaded later (a Control Center module's) is looked for again once an image is loaded, on the
@@ -109,6 +112,18 @@ trace_key(const char *what, int which, CFTypeRef key, CFTypeRef value)
 	say(line);
 }
 
+/*
+ * CoreBrightness sets the light itself (the kernel's AppleARMBacklight, drivers/iokit/BoardBacklight.cpp, once it has
+ * set a level there): then the slider's value is CoreBrightness's own, and only Auto-Brightness is the kernel's.
+ */
+static bool
+native(void)
+{
+	int value = 0;
+
+	return read_value("hw.backlight.native", &value) && value != 0;
+}
+
 /* What the kernel is told, for a property of ours (any other is not looked at). */
 static void
 to_kernel(CFTypeRef key, CFTypeRef value)
@@ -119,6 +134,9 @@ to_kernel(CFTypeRef key, CFTypeRef value)
 		return;
 	}
 	if (key_is(key, CFSTR("DisplayBrightness"))) {
+		if (native()) {
+			return;
+		}
 		/*
 		 * (kept to 0..1 as a double, before it is made an integer: one out of an int's range does not convert,
 		 * and a NaN, which no comparison keeps out, became level 0 -- a dark panel -- on this processor)
@@ -143,6 +161,9 @@ from_kernel(CFTypeRef key)
 		int automatic = 0;
 		float level;
 
+		if (native()) {
+			return NULL;
+		}
 		if (!read_value(read_value("hw.backlight.auto", &automatic) && automatic ? "hw.backlight.shown" : "hw.backlight.level",
 		    &value)) {
 			return NULL;

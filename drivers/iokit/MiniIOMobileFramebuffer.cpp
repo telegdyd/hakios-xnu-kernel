@@ -43,6 +43,7 @@ void loader_log_line(const char *line); /* osfmk/arm64/loader_return.c: the log 
 #include <IOKit/IOBufferMemoryDescriptor.h>
 
 #include "MiniIOSurface.h"
+#include "MiniDrivers.h"
 
 extern "C" void hakios_tl(const char * format, ...) __printflike(1, 2);
 /* hakios: once user space owns the console the kernel's IOLog reaches no log we can read: say it in the loader's */
@@ -4360,6 +4361,7 @@ MiniIOMobileFramebufferStart(IOService * provider)
 	if (fb->start(provider)) {
 		publishDisplayNode();
 		publishAccelerator(provider);
+		BoardBacklightStart(fb);        /* AppleARMBacklight, for CoreBrightness (BoardBacklight.cpp) */
 	} else {
 		fb->detach(provider);
 	}
