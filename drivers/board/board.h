@@ -75,6 +75,9 @@ enum {
 	HAKIOS_HAS_TOUCH_FT3658U   = 1ull << 6,   /* FocalTech FT3658U on SPI, wired as touch { } says (board/fts.c) */
 	HAKIOS_HAS_SPEAKER_AW88261 = 1ull << 7,   /* two Awinic AW88261 amplifiers on I2C (board/speaker.c, board/sound.c) */
 	HAKIOS_HAS_HAPTIC_AW86927  = 1ull << 8,   /* an Awinic AW86927 vibration motor driver (board/haptic.c) */
+	HAKIOS_HAS_HAPTIC_PM8350B  = 1ull << 33,  /* ... or the vibration motor on a PM8350B's haptics block, through the
+	                                         * SPMI arbiter, as the board's haptic-pmic { } says (board/haptic.c,
+	                                         * board/haptic_pmic.h); a board lists one of the two */
 	HAKIOS_HAS_TORCH_PM8350C   = 1ull << 9,   /* the flash LED module of a PM8350C (board/torch.c) */
 	HAKIOS_HAS_CAMERA_SM7325   = 1ull << 10,  /* cameras on an SM7325's camera blocks, powered by a PM8008, wired as
 	                                         * the board's camera { } says (board/camera.c) */
@@ -320,6 +323,21 @@ struct hakios_board {
 		uint8_t interrupt;              /* low when the chip has something to say (only looked at) */
 		uint8_t f0_calibration;         /* what Android's driver found for this motor's resonance (its trim register) */
 	} haptic;
+
+	/*
+	 * ... or the motor on a PMIC's haptics block (board: haptic-pmic { }), from Android's device tree (qcom,hv-haptics):
+	 * where the block is, and Android's numbers for this motor.
+	 */
+	struct {
+		uint16_t base;                  /* HAPTICS_CFG: SPMI slave << 8 | peripheral (0x3f0); PATTERN and HBOOST follow it */
+		uint16_t sdam;                  /* the SDAM through which PBS is asked for the boost (nvmem hap_cfg_sdam: 0x09d) */
+		uint16_t lra_period_us;         /* qcom,lra-period-us: the motor's resonance period */
+		uint16_t vmax_mv;               /* qcom,vmax-mv: a vibration's (the constant effect's) VMAX */
+		uint16_t effect_period_us;      /* effect 0's qcom,wf-pattern-period-us: a sample's period */
+		uint16_t effect_vmax_mv;        /* effect 0's qcom,wf-vmax-mv: a tap's VMAX at full strength */
+		uint16_t tap_pattern[8];        /* effect 0's qcom,wf-pattern-data: the eight samples' amplitudes (0..0x1ff) */
+		uint8_t brake_pattern[8];       /* qcom,brake-pattern: a vibration's closed-loop brake, zeros after */
+	} haptic_pmic;
 
 	/*
 	 * The motion sensor (board: imu { }): an ST LSM6DSO or a Bosch BMI160 (the board's feature says which) on two

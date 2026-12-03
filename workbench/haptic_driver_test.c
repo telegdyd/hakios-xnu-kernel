@@ -171,6 +171,9 @@ make_waveforms(unsigned count, unsigned each)
 }
 void hakios_haptic_init(void);
 void hakios_haptic_quiesce(void);
+/* (the PMIC's block, board/haptic_pmic.h, takes the arbiter with the other PMIC drivers: no board here has it) */
+void hakios_spmi_lock(void) { }
+void hakios_spmi_unlock(void) { }
 
 #pragma GCC diagnostic ignored "-Wformat"
 #define KERNEL 1

@@ -38,7 +38,7 @@
 	// gpu-slumber     with gpu-a730: deeper idle collapse after 1 s without work (gpu=1; gpu_slumber=0 keeps it awake)
 	// and these, each a driver of one part wired the way one phone has it -- list one only if your phone
 	// has that part on the same pins and bus (drivers/board/board.h, Documentation/drivers.md):
-	// touch-goodix, touch-ft3658u, touch-ft5x06, touch-s3908, speaker-aw88261, speaker-tfa9874, haptic-aw86927, imu-lsm6dso, imu-bmi160, torch-pm8350c,
+	// touch-goodix, touch-ft3658u, touch-ft5x06, touch-s3908, speaker-aw88261, speaker-tfa9874, haptic-aw86927, haptic-pm8350b, imu-lsm6dso, imu-bmi160, torch-pm8350c,
 	// camera-sm7325, wifi-wcn6750, wifi-qca6490, mic-wcd938x, modem-sm7325, bluetooth-wcn-uart
 	// Documentation/features.md has what each needs written down first; tools/boards.py status NAME says it for
 	// this board.
@@ -233,6 +233,19 @@
 		// reset = <35>;                // the chip's node: reset-gpio
 		// interrupt = <18>;            // ... and irq-gpio
 		// f0-calibration = <0x0d>;     // Android's log at boot: "f0_cali_data = 0x0D" (per motor: read it on your phone)
+	// };
+
+	// ... or, for the feature "haptic-pm8350b" (one of the two), the motor on the PM8350B's own haptics block: the node
+	// qcom,hv-haptics@f000 (compatible "qcom,hv-haptics") under the PMIC, and what it says of the motor.
+	// haptic-pmic {
+		// base = <0x3f0>;              // SPMI slave << 8 | the high byte of its first reg (pm8350b@3, 0xf000)
+		// sdam = <0x09d>;              // the SDAM its nvmem hap_cfg_sdam points at (sdam@9d00 under pmk8350@0)
+		// lra-period-us = <5882>;      // qcom,lra-period-us
+		// vmax-mv = <1680>;            // qcom,vmax-mv
+		// effect-period-us = <6667>;   // effect_0's qcom,wf-pattern-period-us
+		// effect-vmax-mv = <3600>;     // effect_0's qcom,wf-vmax-mv
+		// tap-pattern = <0x1f 0x3f 0x5f 0x7f 0x17f 0x15f 0x13f 0x11f>;   // effect_0's qcom,wf-pattern-data, each first of three
+		// brake-pattern = <0xff 0x3f 0x1f>;                               // qcom,brake-pattern
 	// };
 
 	// The motion sensor, for the feature "imu-lsm6dso": an ST LSM6DSO (or LSM6DSOX) accelerometer and gyroscope on

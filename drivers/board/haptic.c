@@ -86,6 +86,7 @@ static uint32_t level;
 static bool broken, released, leaving;
 static uint32_t tap_gain;                       /* haptic_tap_gain=: every tap's gain, 0 for gain_for()'s */
 static unsigned tap_waveform = 1;               /* the waveform a tap plays: 1, or with tap_gain the shortest */
+static bool pmic;                               /* the motor is a PMIC's haptics block (haptic_pmic.h), not the AW86927 */
 
 /* every line to the loader's log as well (and to the console when that may be written) */
 HAKIOS_DEFINE_SAY(!leaving && ml_get_interrupts_enabled())
@@ -581,6 +582,11 @@ play_effect(unsigned effect)
 	return healthy("after playing");
 }
 
+/* ---- the other motor: a PMIC's haptics block (a PM8350B's), for a board with "haptic-pm8350b" ---------------- */
+
+#include "spmi.h"
+#include "haptic_pmic.h"
+
 /* ---- haptic=5: the motor for Darwin ------------------------------------------------------------------- */
 
 #define ACTIVE_US               30000           /* a write that was not silence counts for this long */
@@ -715,6 +721,57 @@ chip_state(void)
 }
 
 /*
+ * What the service below does with the motor, whichever it is: the AW86927 plays Android's RAM waveforms (a tap
+ * the short one, a vibration 11 over and over, the gain 0..0x80), the PMIC's block Android's effect 0 for a tap and
+ * its constant effect for a vibration (the gain 0..255).
+ */
+static uint8_t
+motor_top(void)
+{
+	return pmic ? PM_TOP : android_regs[AW_PLAYCFG2];
+}
+
+static bool
+motor_tap(uint8_t gain)
+{
+	return pmic ? pm_play(true, gain) : start_waveform(tap_waveform, false, gain);
+}
+
+static bool
+motor_vibrate(uint8_t gain)
+{
+	return pmic ? pm_play(false, gain) : start_waveform(11, true, gain);
+}
+
+static bool
+motor_gain(uint8_t gain)
+{
+	if (pmic && pm_gain_said++ < 40) {
+		say("haptic: the amplitude to 0x%02x\n", gain);
+	}
+	return pmic ? pm_put(&pm_ptn, PM_PTN_DIRECT_PLAY, gain) : put(AW_PLAYCFG2, gain);
+}
+
+/* nothing playing (one look) */
+static bool
+motor_idle(void)
+{
+	return pmic ? pm_playing == 0 : wait_standby(0);
+}
+
+static bool
+motor_stop(void)
+{
+	return pmic ? pm_stop() : stop_waveform();
+}
+
+static bool
+motor_healthy(const char *when)
+{
+	return pmic ? pm_healthy(when) : healthy(when);
+}
+
+/*
  * How strong to play what Darwin plays. Darwin drives its Taptic Engine with waveforms far under full
  * scale for most feedbacks (a tap's peak anywhere from 1000 to 33000 of 32768, a vibration's
  * about 17000), and followed in proportion (gain = Android's * peak / full scale) most of them came
@@ -725,7 +782,7 @@ chip_state(void)
 static uint8_t
 gain_for(uint32_t peak)
 {
-	uint32_t top = android_regs[AW_PLAYCFG2], low = top * 5 / 8, third = 32767 / 3;
+	uint32_t top = motor_top(), low = top * 5 / 8, third = 32767 / 3;
 
 	return (uint8_t)(peak >= third ? top : low + (top - low) * peak / third);
 }
@@ -753,6 +810,9 @@ serve(void)
 		uint8_t tap = tap_gain != 0 ? (uint8_t)tap_gain : gain ? gain : 1;
 		uint64_t settle = tap_gain != 0 ? 0 : SETTLE_US;        /* (a fixed gain needs no loudness heard first) */
 
+		if (pmic) {
+			pm_tick(now);
+		}
 		switch (state) {
 		case IDLE:
 		case TAP:
@@ -764,11 +824,11 @@ serve(void)
 			if (active && onset_us != tap_onset && now - onset_us >= settle) {
 				uint64_t began = onset_us;
 
-				if (state == TAP && !wait_standby(0) && !stop_waveform()) {
+				if (state == TAP && !motor_idle() && !motor_stop()) {
 					break;
 				}
 				/* (a fault the chip latched in the last tap, after the last look below, is found here, not once the next plays) */
-				if (!healthy("before a tap") || !start_waveform(tap_waveform, false, tap)) {
+				if (!motor_healthy("before a tap") || !motor_tap(tap)) {
 					break;
 				}
 				state = TAP;
@@ -777,8 +837,9 @@ serve(void)
 				taps++;
 				if (taps + loops <= TOLD_EVENTS) {
 					wait_ms(4);
-					say("haptic: tap %u: Darwin's waveform peaks at %u of 32768: Android's waveform %u at gain 0x%02x; the "
-					    "chip's state %u\n", taps, peak, tap_waveform, tap, chip_state());
+					say("haptic: tap %u: Darwin's waveform peaks at %u of 32768: %s %u at gain 0x%02x; the "
+					    "chip's state %u\n", taps, peak, pmic ? "Android's effect" : "Android's waveform", pmic ? 0 : tap_waveform,
+					    tap, pmic ? pm_playing : chip_state());
 				}
 				break;
 			}
@@ -786,7 +847,7 @@ serve(void)
 				break;
 			}
 			if (active && quiet_us < tap_onset && now - since > TAP_US) {
-				if (stop_waveform() && healthy("before a vibration") && start_waveform(11, true, gain ? gain : 1)) {
+				if (motor_stop() && motor_healthy("before a vibration") && motor_vibrate(gain ? gain : 1)) {
 					state = LOOP;
 					since = followed = now;
 					playing_gain = gain ? gain : 1;
@@ -795,13 +856,13 @@ serve(void)
 					heard_peak = 0;
 					if (taps + loops <= TOLD_EVENTS) {
 						wait_ms(4);
-						say("haptic: vibration %u: Darwin goes on playing (peak %u): Android's waveform 11 over and over at "
-						    "gain 0x%02x, %u ms at most; the chip's state %u\n", loops, peak, gain ? gain : 1,
-						    HAPTIC_MAX_MS, chip_state());
+						say("haptic: vibration %u: Darwin goes on playing (peak %u): %s at "
+						    "gain 0x%02x, %u ms at most; the chip's state %u\n", loops, peak, pmic ? "Android's constant effect" :
+						    "Android's waveform 11 over and over", gain ? gain : 1, HAPTIC_MAX_MS, pmic ? pm_playing : chip_state());
 					}
 				}
 			} else if (!active && now - since > TAP_US) {
-				state = wait_standby(0) || stop_waveform() ? IDLE : state;
+				state = motor_idle() || motor_stop() ? IDLE : state;
 			}
 			break;
 		case LOOP:
@@ -809,8 +870,8 @@ serve(void)
 			if (active && now - followed >= FOLLOW_US) {
 				followed = now;
 				heard_peak = 0;
-				if (peak != 0 && (gain > playing_gain + 8 || gain + 8 < playing_gain)) {
-					if (!put(AW_PLAYCFG2, gain)) {
+				if (peak != 0 && (gain > playing_gain + motor_top() / 16 || gain + motor_top() / 16 < playing_gain)) {
+					if (!motor_gain(gain)) {
 						break;
 					}
 					playing_gain = gain;
@@ -824,7 +885,7 @@ serve(void)
 					capped++;
 					rest_until = now + HAPTIC_MAX_MS * 1000ull;
 				}
-				if (stop_waveform()) {
+				if (motor_stop()) {
 					state = rest_until > now ? REST : IDLE;
 					if (taps + loops <= TOLD_EVENTS + 1) {
 						say("haptic: vibration %u: %s after %llu ms (its strength changed %u times, last to gain 0x%02x); "
@@ -842,7 +903,7 @@ serve(void)
 		}
 		if (!broken && state != IDLE && state != REST && now - last_look > 50000) {
 			last_look = now;
-			if (!healthy("while playing")) {
+			if (!motor_healthy("while playing")) {
 				break;
 			}
 		}
@@ -855,6 +916,26 @@ serve(void)
 	if (!leaving) {
 		HakiosHapticsGone();
 	}
+}
+
+/* the PMIC's block: its levels as the AW86927's (haptic_pmic.h) */
+static void
+haptic_pmic_thread(__unused void *parameter, __unused wait_result_t result)
+{
+	say("haptic: level %u on the PMIC's haptics block (%#x): %s\n", level, PM_BOARD.base, level <= 2 ? "a look, reading only" :
+	    level == 3 ? "configured, nothing played" : level == 4 ? "one tap played" : "the motor for Darwin");
+	if (pm_look() && level >= 3 && pm_configure() && pm_healthy("after the configuration")) {
+		if (level == 4) {
+			pm_one_tap();
+		} else if (level == 5) {
+			serve();
+		}
+	}
+	if (level >= 3) {
+		pm_quiesce();
+	}
+	say("haptic: done\n");
+	thread_terminate(current_thread());
 }
 
 static void
@@ -919,9 +1000,27 @@ hakios_haptic_init(void)
 	if (!PE_parse_boot_argn("haptic", &level, sizeof(level)) || level == 0) {
 		return;
 	}
+	if (level > 5) {
+		level = 5;
+	}
+	if (hakios_board_has(HAKIOS_HAS_HAPTIC_PM8350B)) {
+		if (hakios_board()->spmi.core == 0 || hakios_board()->spmi.channels == 0 || PM_BOARD.base == 0 || PM_BOARD.sdam == 0) {
+			say("haptic: disabled: the SoC file's spmi { } or the board's haptic-pmic { } does not say where the block is\n");
+			level = 0;
+			return;
+		}
+		pmic = true;
+		if (PE_parse_boot_argn("haptic_tap_gain", &tap_gain, sizeof(tap_gain)) && tap_gain > PM_TOP) {
+			tap_gain = PM_TOP;
+		}
+		if (kernel_thread_start(haptic_pmic_thread, NULL, &thread) == KERN_SUCCESS) {
+			thread_deallocate(thread);
+		}
+		return;
+	}
 	if (!hakios_board_has(HAKIOS_HAS_HAPTIC_AW86927)) {
 		/* every address below is one phone's: not on a board that does not say it is wired the same */
-		say("haptic: disabled: this board's board.dts lists no \"haptic-aw86927\"\n");
+		say("haptic: disabled: this board's board.dts lists no \"haptic-aw86927\" or \"haptic-pm8350b\"\n");
 		level = 0;
 		return;
 	}
@@ -949,10 +1048,20 @@ hakios_haptic_init(void)
 	}
 }
 
-/* At the run's end and on a panic's way out: the chip back into reset, if it was let out. */
+/* At the run's end and on a panic's way out: the chip back into reset, if it was let out (the PMIC's block: stopped). */
 void
 hakios_haptic_quiesce(void)
 {
+	if (pmic && level >= 3) {
+		leaving = true;
+		pm_quiesce();
+		if (level == 5) {
+			say("haptic: at the run's end: %u taps and %u vibrations played (%u cut at %u ms, %u not made: the boost not "
+			    "ready), from %llu frames Darwin wrote; the play stopped and the boost let go\n", taps, loops, capped,
+			    HAPTIC_MAX_MS, pm_skipped, written_frames);
+		}
+		return;
+	}
 	if (released && tlmm != 0) {
 		leaving = true;
 		reset_pin(false);

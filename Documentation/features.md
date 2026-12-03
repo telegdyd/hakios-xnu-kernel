@@ -35,7 +35,7 @@ the two the same. What each key means is in `arch/arm64/boot/dts/_template/soc.d
 | `touch-ft5x06` | `pins { }` | `touch-i2c { }`: `sda`, `scl`, `interrupt`, `reset`, `address`, `contacts`, `coordinates` | `touchscreen=-1 looks; touchscreen=1` |
 | `touch-s3908` | `pins { }` | `touch-i2c { }`: `sda`, `scl`, `interrupt`, `reset`, `address`, `contacts`, `coordinates` | `touchscreen=-1 looks; touchscreen=1` |
 | `gpu-a730` | `adreno { }`; `clocks { }`: `gcc-disp-ahb-cbcr`; `rpmh { }` | `gpu { }`: `model`, `chip-id`, `firmware`, `gmem-kb`, `primitive-fifo`, `hang-cycles`, `speed-fuse`, `gaming-fuse`, `highest-bank-bit`, `gcc-debug-gpucc`, `speeds-khz`, `speed-levels`, `default-speed` | `gpu=1 or adreno=22; gpu_irq=1 for completion interrupts` |
-| `display-flip` | `display { }`: `intf1`, `mdss` | `display { }`: `splash-size`; `flip-memory`, `flip-memory-size` (a third buffer below 4 GB) | `fb_flip=1, the default, with the GPU putting frames on the panel (gpu=1; fb_gpu=1, the default)` |
+| `display-flip` | `display { }`: `intf1`, `mdss` | `display { }`: `splash-size` | `fb_flip=1, the default, with the GPU putting frames on the panel (gpu=1; fb_gpu=1, the default)` |
 | `gpu-dcvs` | `adreno { }`: `tsens` | `gpu { }`: `model`, `chip-id`, `firmware`, `gmem-kb`, `primitive-fifo`, `hang-cycles`, `speed-fuse`, `gaming-fuse`, `highest-bank-bit`, `gcc-debug-gpucc`, `speeds-khz`, `speed-levels`, `default-speed` | `gpu=1, on by itself; gpu_dcvs=0 keeps the default speed (the GPU's sensors still cap it)` |
 | `gpu-ifpc` | `adreno { }` | `gpu { }`: `model`, `chip-id`, `firmware`, `gmem-kb`, `primitive-fifo`, `hang-cycles`, `speed-fuse`, `gaming-fuse`, `highest-bank-bit`, `gcc-debug-gpucc`, `speeds-khz`, `speed-levels`, `default-speed` | `gpu=1, on by itself; gpu_ifpc=0 keeps the core up between frames` |
 | `gpu-slumber` | `adreno { }` | `gpu { }`: `model`, `chip-id`, `firmware`, `gmem-kb`, `primitive-fifo`, `hang-cycles`, `speed-fuse`, `gaming-fuse`, `highest-bank-bit`, `gcc-debug-gpucc`, `speeds-khz`, `speed-levels`, `default-speed` | `gpu=1, on by itself; gpu_slumber=0 keeps the GPU awake` |
@@ -44,6 +44,7 @@ the two the same. What each key means is in `arch/arm64/boot/dts/_template/soc.d
 | `soc-sleep` | `rpmh { }`; `clocks { }` | nothing | `cpufreq=1 ddr=2, on by itself; rpmh_sleep=0 disables sleep sets, rpmh_cx_collapse=0 keeps CX up` |
 | `wifi-qca6490` | `rpmh { }`; `pins { }`; `smmu { }`; `clocks { }`; `pcie { }` | `wifi { }`: `radio-model` | `wifi=1; wifi_join=1 with wifi_ssid and wifi_psk joins at the start` |
 | `speaker-tfa9874` | `pins { }`; `smmu { }`: `audio-stream` | `speaker { }`: `sda`, `scl`, `addresses`, `sound-pins`, `sound-function`, `resets` | `speaker_probe=N looks; sound=N with adsp=1` |
+| `haptic-pm8350b` | `spmi { }`: `channels` | `haptic-pmic { }`: `base`, `sdam`, `lra-period-us`, `vmax-mv`, `effect-period-us`, `effect-vmax-mv`, `tap-pattern`, `brake-pattern` | `haptic=1 looks; haptic=4 one tap; haptic=5 is the motor for Darwin` |
 
 The brightness (`backlight { }`), the thermal floors (`thermal { }`), the PMIC's clock (`rtc { }`, which
 needs `spmi { }` in the SoC file) and the partition that may be written (`storage { }`) are not
