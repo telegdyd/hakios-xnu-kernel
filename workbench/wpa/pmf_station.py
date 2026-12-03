@@ -25,6 +25,8 @@ prefix = r"""
 #include "lx_wpa.c"
 #define ETH_ALEN 6
 #define ELEMENTS_MOST 256
+#define IEEE80211_STA_NONE 1
+#define IEEE80211_STA_AUTH 2
 #define IEEE80211_STA_ASSOC 3
 #define HAKIOS_STA_LOSS_DEAUTH 3
 #define HAKIOS_STA_LOSS_DISASSOC 4
@@ -142,6 +144,12 @@ int main(void) {
     /* Legacy WPA2 still accepts an unprotected deauth. */
     r.wpa.pmf=0; r.joined=1; request(f,3); f[0]=0xc0; f[1]=0; f[24]=3; f[25]=0;
     management_received(&r,f,26,&rx); assert(!r.joined && downs==3);
+    /* Stale auth response while waiting for association must not abort assoc wait. */
+    r.answer=ANSWER_NONE; r.reached=IEEE80211_STA_AUTH;
+    memset(f,0,30); f[0]=0xb0; memset(f+4,2,6); memset(f+10,4,12); f[26]=2;
+    management_received(&r,f,30,&rx); assert(r.answer==ANSWER_NONE);
+    r.reached=IEEE80211_STA_NONE;
+    management_received(&r,f,30,&rx); assert(r.answer==ANSWER_AUTHENTICATED);
     free(r.vif);
     puts("PMF station: protected SA Query TX, spoof/replay drops, authenticated deauth, legacy deauth and PN exhaustion pass");
 }

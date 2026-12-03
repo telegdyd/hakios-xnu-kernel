@@ -19,7 +19,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-#define HAKIOS_STA_ELEMENTS_MOST       1024
+#define HAKIOS_STA_ELEMENTS_MOST       2048
 
 /* One access point, as a scan heard it. */
 struct hakios_sta_bss {
@@ -37,8 +37,12 @@ struct hakios_sta_bss {
 /* What to scan for. All zero: every channel, the radio's own way. */
 struct hakios_sta_scan {
 	uint8_t ssid[32], ssid_length;          /* ask for this network by name (a hidden one answers only then) */
-	uint16_t frequencies[64], frequency_count;      /* only these channels */
+	uint8_t extra_ssids[10][32];
+	uint8_t extra_ssid_lengths[10];
+	uint8_t extra_ssid_count;
+	uint16_t frequencies[128], frequency_count;     /* only these channels */
 	bool passive;                           /* only listen */
+	bool fast;                              /* fast/low-latency active dwell when permitted */
 	uint16_t dwell_ms;                      /* on each channel; 0: the radio's own */
 };
 
@@ -102,6 +106,8 @@ struct hakios_sta_ops {
 	/* the network joined: how strongly it is heard now, in dBm, as the radio measures it (may be NULL; may sleep, on
 	 * the one thread like the rest). 0, or an errno: then whoever asks goes by state()'s, the last beacon's */
 	int (*signal)(int *dbm);
+	void (*cancel_scan)(void);              /* wake an in-flight scan() from any thread; must not sleep */
+	void (*clear_cache)(void);              /* clear the driver's BSS cache */
 	uint8_t address[6];
 };
 
@@ -125,6 +131,8 @@ void     hakios_sta_lost(int error);                                   /* the ne
 bool     hakios_sta_present(void);
 int      hakios_sta_ask_power(bool on);
 int      hakios_sta_ask_scan(const struct hakios_sta_scan *what);
+int      hakios_sta_abort_scan(void);
+int      hakios_sta_clear_cache(void);
 int      hakios_sta_ask_join(const struct hakios_sta_join *what);     /* Darwin's (Apple80211) */
 /* ... and joined again whenever the radio is turned on, until some other network is asked for (the kernel's) */
 int      hakios_sta_ask_join_standing(const struct hakios_sta_join *what);

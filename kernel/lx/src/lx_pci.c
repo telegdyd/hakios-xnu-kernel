@@ -28,7 +28,7 @@ static struct {
  struct pci_driver *driver;
  struct hakios_pcie_link link;
  struct msi_desc msi;
- unsigned pcie_cap, vectors, msi_control, msi_mask_off, msi_mask_original;
+ unsigned pcie_cap, vectors, handler_high, msi_control, msi_mask_off, msi_mask_original;
  unsigned depth[VECTORS], status[VECTORS];
  bool enabled, region, linked, stop, polling, its;
  void *poll_owner;
@@ -192,22 +192,25 @@ static void poll(void *arg)
  while (!endpoint.stop) {
   net_pass = want==~0u;
   lx_os_pcie_pm_sample();
-  for (unsigned i=0;i<HANDLERS;i++) {
-   irq_handler_t handler,thread; void *data; unsigned irq, bit;
-   lx_os_lock();
-   irq=endpoint.handlers[i].irq;
-   handler=endpoint.handlers[i].handler;
-   thread=endpoint.handlers[i].thread;
-   data=endpoint.handlers[i].arg;
+  lx_os_lock();
+  for (unsigned i=0;i<endpoint.handler_high;i++) {
+   irq_handler_t handler=endpoint.handlers[i].handler;
+   irq_handler_t thread=endpoint.handlers[i].thread;
+   void *data=endpoint.handlers[i].arg;
+   unsigned irq=endpoint.handlers[i].irq;
+   unsigned bit;
+   if (!handler) continue;
    bit=1u<<((irq-IRQ_BASE)&31);
-   if (!handler || !(want & bit)) { lx_os_unlock(); continue; }
-   if (endpoint.depth[irq-IRQ_BASE]) { owed|=bit; lx_os_unlock(); continue; }
+   if (!(want & bit)) continue;
+   if (endpoint.depth[irq-IRQ_BASE]) { owed|=bit; continue; }
    endpoint.handlers[i].active++;
    lx_os_unlock();
    irqreturn_t result=handler(irq,data);
    if (result==IRQ_WAKE_THREAD && thread) thread(irq,data);
-   lx_os_lock(); endpoint.handlers[i].active--; lx_os_unlock();
+   lx_os_lock();
+   endpoint.handlers[i].active--;
   }
+  lx_os_unlock();
   deferred_poll();
   lx_timer_poll();
   if (!endpoint.its) { lx_pause_ms(1); continue; }
@@ -324,6 +327,7 @@ void lx_pci_free_irq_vectors(struct pci_dev *p)
  while (endpoint.polling) lx_pause_ms(1);
  if (endpoint.its) { msi_counts("when MSI was switched off"); lx_os_pci_msi_off(); endpoint.its=false; }
  memset(endpoint.handlers,0,sizeof(endpoint.handlers));
+ endpoint.handler_high=0;
  memset(endpoint.depth,0,sizeof(endpoint.depth));
  memset(endpoint.status,0,sizeof(endpoint.status));
  endpoint.vectors=0; p->msi_enabled=false;
@@ -346,6 +350,7 @@ int lkpi_request_irq(struct device *dev,unsigned irq,irq_handler_t handler,irq_h
  endpoint.handlers[slot].irq=irq; endpoint.handlers[slot].arg=arg;
  endpoint.handlers[slot].thread=thread; endpoint.handlers[slot].flags=flags;
  endpoint.handlers[slot].handler=handler;
+ if (slot+1>endpoint.handler_high) endpoint.handler_high=slot+1;
  lx_os_unlock(); return 0;
 }
 int lkpi_enable_irq(unsigned irq)
@@ -364,7 +369,7 @@ void lx_synchronize_irq(unsigned irq)
  for (;;) {
   unsigned active=0;
   lx_os_lock();
-  for (unsigned i=0;i<HANDLERS;i++) if (endpoint.handlers[i].irq==irq) active+=endpoint.handlers[i].active;
+  for (unsigned i=0;i<endpoint.handler_high;i++) if (endpoint.handlers[i].irq==irq) active+=endpoint.handlers[i].active;
   lx_os_unlock(); if (!active) return; lx_pause_ms(1);
  }
 }
@@ -375,7 +380,15 @@ void lkpi_free_irq(unsigned irq,void *arg)
   bool match=endpoint.handlers[i].irq==irq && endpoint.handlers[i].arg==arg;
   if (match) { endpoint.handlers[i].retiring=true; endpoint.handlers[i].handler=NULL; }
   lx_os_unlock();
-  if (match) { lx_synchronize_irq(irq); lx_os_lock(); memset(&endpoint.handlers[i],0,sizeof(endpoint.handlers[i])); lx_os_unlock(); }
+  if (match) {
+   lx_synchronize_irq(irq);
+   lx_os_lock();
+   memset(&endpoint.handlers[i],0,sizeof(endpoint.handlers[i]));
+   while (endpoint.handler_high>0 && !endpoint.handlers[endpoint.handler_high-1].handler &&
+          !endpoint.handlers[endpoint.handler_high-1].retiring)
+    endpoint.handler_high--;
+   lx_os_unlock();
+  }
  }
 }
 void lkpi_devm_free_irq(struct device *d,unsigned irq,void *arg) { lkpi_free_irq(irq,arg); }
@@ -429,17 +442,24 @@ void *lx_pci_base(void) { return endpoint.driver ? pci_get_drvdata(&endpoint.dev
 #define DEFERRED_MAX 64
 static struct { struct tasklet_struct *task; bool pending, running; } tasks[DEFERRED_MAX];
 static struct { struct napi_struct *napi; bool enabled, pending, running; } napis[DEFERRED_MAX];
+static unsigned task_high, napi_high;
 void tasklet_setup(struct tasklet_struct *task,tasklet_callback_t *fn)
 {
  memset(task,0,sizeof(*task)); task->callback=fn; task->use_callback=true;
  lx_os_lock();
- for (unsigned i=0;i<DEFERRED_MAX;i++) if (!tasks[i].task || tasks[i].task==task) { tasks[i].task=task; lx_os_unlock(); return; }
+ for (unsigned i=0;i<DEFERRED_MAX;i++) {
+  if (!tasks[i].task || tasks[i].task==task) {
+   tasks[i].task=task;
+   if (i+1>task_high) task_high=i+1;
+   lx_os_unlock(); return;
+  }
+ }
  lx_os_unlock(); lx_os_panic("pci: tasklet table full");
 }
 void tasklet_schedule(struct tasklet_struct *task)
 {
  lx_os_lock();
- for (unsigned i=0;i<DEFERRED_MAX;i++) if (tasks[i].task==task) tasks[i].pending=true;
+ for (unsigned i=0;i<task_high;i++) if (tasks[i].task==task) tasks[i].pending=true;
  lx_os_unlock();
 }
 void tasklet_kill(struct tasklet_struct *task)
@@ -464,7 +484,13 @@ void linuxkpi_netif_napi_add(struct net_device *dev,struct napi_struct *n,int (*
 {
  memset(n,0,sizeof(*n)); n->dev=dev; n->poll=fn; n->budget=64;
  lx_os_lock();
- for (unsigned i=0;i<DEFERRED_MAX;i++) if (!napis[i].napi) { napis[i].napi=n; lx_os_unlock(); return; }
+ for (unsigned i=0;i<DEFERRED_MAX;i++) {
+  if (!napis[i].napi) {
+   napis[i].napi=n;
+   if (i+1>napi_high) napi_high=i+1;
+   lx_os_unlock(); return;
+  }
+ }
  lx_os_unlock(); lx_os_panic("pci: NAPI table full");
 }
 void linuxkpi_napi_synchronize(struct napi_struct *n)
@@ -472,59 +498,75 @@ void linuxkpi_napi_synchronize(struct napi_struct *n)
  if (endpoint.poll_owner==lx_os_thread_self()) return;
  for (;;) {
   bool active=false; lx_os_lock();
-  for (unsigned i=0;i<DEFERRED_MAX;i++) if (napis[i].napi==n) active=napis[i].running;
+  for (unsigned i=0;i<napi_high;i++) if (napis[i].napi==n) active=napis[i].running;
   lx_os_unlock(); if (!active) return; lx_pause_ms(1);
  }
 }
 void linuxkpi_napi_disable(struct napi_struct *n)
 {
  lx_os_lock();
- for (unsigned i=0;i<DEFERRED_MAX;i++) if (napis[i].napi==n) { napis[i].enabled=false; napis[i].pending=false; }
+ for (unsigned i=0;i<napi_high;i++) if (napis[i].napi==n) { napis[i].enabled=false; napis[i].pending=false; }
  lx_os_unlock(); linuxkpi_napi_synchronize(n);
 }
 void linuxkpi_napi_enable(struct napi_struct *n)
 {
- lx_os_lock(); for (unsigned i=0;i<DEFERRED_MAX;i++) if (napis[i].napi==n) napis[i].enabled=true; lx_os_unlock();
+ lx_os_lock(); for (unsigned i=0;i<napi_high;i++) if (napis[i].napi==n) napis[i].enabled=true; lx_os_unlock();
 }
 bool linuxkpi_napi_schedule(struct napi_struct *n)
 {
  bool queued=false; lx_os_lock();
- for (unsigned i=0;i<DEFERRED_MAX;i++) if (napis[i].napi==n && napis[i].enabled) { queued=!napis[i].pending; napis[i].pending=true; }
+ for (unsigned i=0;i<napi_high;i++) if (napis[i].napi==n && napis[i].enabled) { queued=!napis[i].pending; napis[i].pending=true; }
  lx_os_unlock(); return queued;
 }
 bool linuxkpi_napi_complete_done(struct napi_struct *n,int count)
 {
- lx_os_lock(); for (unsigned i=0;i<DEFERRED_MAX;i++) if (napis[i].napi==n) napis[i].pending=false; lx_os_unlock(); return true;
+ lx_os_lock(); for (unsigned i=0;i<napi_high;i++) if (napis[i].napi==n) napis[i].pending=false; lx_os_unlock(); return true;
 }
 void linuxkpi_netif_napi_del(struct napi_struct *n)
 {
  linuxkpi_napi_disable(n); lx_os_lock();
  for (unsigned i=0;i<DEFERRED_MAX;i++) if (napis[i].napi==n) memset(&napis[i],0,sizeof(napis[i]));
+ while (napi_high>0 && !napis[napi_high-1].napi) napi_high--;
  lx_os_unlock();
 }
 static void deferred_poll(void)
 {
- for (unsigned i=0;i<DEFERRED_MAX;i++) {
-  lx_os_lock(); struct tasklet_struct *t=tasks[i].pending ? tasks[i].task : NULL;
-  if (t) { tasks[i].pending=false; tasks[i].running=true; }
-  lx_os_unlock();
-  if (t) { t->callback(t); lx_os_lock(); tasks[i].running=false; lx_os_unlock(); }
-  lx_os_lock(); struct napi_struct *n=napis[i].pending && napis[i].enabled ? napis[i].napi : NULL;
-  if (n) napis[i].running=true;
-  lx_os_unlock();
-  if (n) { n->poll(n,n->budget); lx_os_lock(); napis[i].running=false; lx_os_unlock(); }
+ lx_os_lock();
+ for (unsigned i=0;i<task_high;i++) {
+  struct tasklet_struct *t=tasks[i].pending ? tasks[i].task : NULL;
+  if (t) {
+   tasks[i].pending=false; tasks[i].running=true;
+   lx_os_unlock();
+   t->callback(t);
+   lx_os_lock();
+   tasks[i].running=false;
+  }
  }
+ for (unsigned i=0;i<napi_high;i++) {
+  struct napi_struct *n=napis[i].pending && napis[i].enabled ? napis[i].napi : NULL;
+  if (n) {
+   napis[i].running=true;
+   lx_os_unlock();
+   n->poll(n,n->budget);
+   lx_os_lock();
+   napis[i].running=false;
+  }
+ }
+ lx_os_unlock();
 }
 /* (lx_os_lock held) */
 static bool deferred_queued(void)
 {
- for (unsigned i=0;i<DEFERRED_MAX;i++)
-  if ((tasks[i].task && tasks[i].pending) || (napis[i].napi && napis[i].pending && napis[i].enabled)) return true;
+ for (unsigned i=0;i<task_high;i++)
+  if (tasks[i].task && tasks[i].pending) return true;
+ for (unsigned i=0;i<napi_high;i++)
+  if (napis[i].napi && napis[i].pending && napis[i].enabled) return true;
  return false;
 }
 static void deferred_clear(void)
 {
  memset(tasks,0,sizeof(tasks)); memset(napis,0,sizeof(napis));
+ task_high=napi_high=0;
 }
 void lx_disable_irq_sync(unsigned irq)
 {

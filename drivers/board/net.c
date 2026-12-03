@@ -424,6 +424,16 @@ hakios_net_link_state(bool up)
 	hakios_net_link_state_unit(0, up);
 }
 
+void
+hakios_net_set_baudrate(uint64_t bps)
+{
+	struct net_if *n = net_if_unit(0);
+
+	if (n != NULL) {
+		ifnet_set_baudrate(n->ifp, bps);
+	}
+}
+
 /* The minute's line in the log, if anything has moved since the last one. */
 static void
 net_say(struct net_if *n, uint64_t *said)

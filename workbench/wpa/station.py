@@ -106,7 +106,8 @@ int main(void) {
     rsn[7]=4; rsn[20]=0xc0;
     assert(protection(&target,&cipher,&pmf,&sae)==NULL && pmf==1);
     rsn[20]=0x80; assert(protection(&target,&cipher,&pmf,&sae)==NULL && pmf==1);
-    rsn[7]=2; assert(protection(&target,&cipher,&pmf,&sae)!=NULL); rsn[20]=0;
+    rsn[7]=2; assert(protection(&target,&cipher,&pmf,&sae)==NULL && pmf==0);
+    rsn[20]=0xc0; assert(protection(&target,&cipher,&pmf,&sae)!=NULL); rsn[20]=0;
     uint8_t full[28]; memcpy(full,rsn,22); full[1]=26; full[7]=4; full[20]=0xc0;
     memcpy(full+22,"\x00\x00\x00\x0f\xac\x06",6);
     target.elements=full; target.elements_length=sizeof(full);
@@ -128,6 +129,9 @@ int main(void) {
         target.elements_length=n;
         assert(protection(&target,&cipher,&pmf,&sae)!=NULL);
     }
+    target.elements_length = 0; target.capability = 0;
+    assert(protection(&target,&cipher,&pmf,&sae)==NULL && pmf==0 && sae==0);
+    target.capability = 0x10;
     target.elements_length=sizeof(rsn);
     /* Try every possible declared length, including truncated cipher/AKM lists. */
     for (unsigned n=0; n<256; n++) { rsn[1]=n; (void)protection(&target,&cipher,&pmf,&sae); }

@@ -20,7 +20,8 @@ static unsigned heard_n;
 static struct hakios_sta_state state = { .phase = HAKIOS_STA_IDLE };
 static struct hakios_sta_join asked_join;
 static struct hakios_sta_scan asked_scan;
-static unsigned joins, scans, leaves;
+static unsigned joins, scans, leaves, scan_aborts, cache_clears;
+static uint64_t baudrate_bps;
 
 bool hakios_sta_present(void) { return true; }
 static bool powered = true;
@@ -28,6 +29,9 @@ bool hakios_sta_powered(void) { return powered; }
 static int power_asked = -1;              /* (what the last power request asked for: 1 on, 0 off) */
 int hakios_sta_ask_power(bool on) { power_asked = on; return 0; }
 int hakios_sta_ask_leave(void) { leaves++; return 0; }
+int hakios_sta_abort_scan(void) { scan_aborts++; return 0; }
+int hakios_sta_clear_cache(void) { cache_clears++; return 0; }
+void hakios_net_set_baudrate(uint64_t bps) { baudrate_bps = bps; }
 static bool join_by_darwin = true;         /* (whether the join told over is one Darwin asked for) */
 bool hakios_sta_join_by_darwin(void) { return join_by_darwin; }
 void hakios_sta_state(struct hakios_sta_state *out) { *out = state; }
@@ -184,13 +188,18 @@ scan_results(void)
 		CHECK(result.elements_length == 6 && result.elements[0] == 1, "the elements as heard: %u", result.elements_length);
 		CHECK(result.rssi == -55 && result.bssid[5] == 12, "how strongly and from where");
 	}
+	/* 36 + 1 + 52 (MFP) + 75 (SAE) + fast scan + >64 channels + Darwin 27 ASSOC */
 	CHECK(request(false, 11, &result, sizeof(result), NULL) == EIO, "that was all");
-	/* a scan that is over starts the list again, and Darwin is told */
+	/* Reading after EIO wraps to index 0, and SCAN_DONE also resets both result_next and cache_next */
+	CHECK(request(false, 11, &result, sizeof(result), NULL) == 0 && memcmp(result.ssid, "home", 4) == 0, "wraps after EIO");
+	CHECK(request(false, 390, &result, sizeof(result), NULL) == 0 && memcmp(result.ssid, "home", 4) == 0, "cache read 0");
+	/* a scan that is over starts both lists again, and Darwin is told */
 	hakios_apple80211_event(HAKIOS_STA_SCAN_DONE, 0);
 	CHECK(fake_events == 1 && fake_last_event.kev_class == KEV_IEEE80211_CLASS && fake_last_event.kev_subclass == 1 &&
 	    fake_last_event.event_code == EVENT_SCAN_DONE && fake_last_event.dv[0].data_length == 16,
 	    "a scan's end said as Apple80211's event 10: %u events, code %u", fake_events, fake_last_event.event_code);
 	CHECK(request(false, 11, &result, sizeof(result), NULL) == 0 && memcmp(result.ssid, "home", 4) == 0, "from the first again");
+	CHECK(request(false, 390, &result, sizeof(result), NULL) == 0 && memcmp(result.ssid, "home", 4) == 0, "cache reset by SCAN_DONE");
 }
 
 /* a record that says more than there is room for: the name and the elements held to the layout's room */
@@ -309,10 +318,16 @@ join(void)
 	/* how it went, in Apple80211's numbers */
 	static const struct { int status; int32_t result; } outcomes[] = { { 0, 1 }, { EAUTH, 21 }, { ETIMEDOUT, 9 }, { EIO, 2 } };
 	for (unsigned i = 0; i < 4; i++) {
+		struct apple80211_assoc_event ev;
+
 		hakios_apple80211_event(HAKIOS_STA_JOIN_DONE, outcomes[i].status);
 		CHECK(request(false, 21, NULL, 0, &answered) == 0 && answered.req_val == outcomes[i].result, "%d: %d, not %d",
 		    outcomes[i].status, answered.req_val, outcomes[i].result);
-		CHECK(fake_last_event.event_code == EVENT_ASSOC_DONE, "event 9 posted");
+		CHECK(fake_last_event.event_code == EVENT_ASSOC_DONE && fake_last_event_length == 16 + sizeof(ev),
+		    "event 9 posted (%u bytes)", fake_last_event_length);
+		memcpy(&ev, fake_last_event_data + 16, sizeof(ev));
+		CHECK(ev.result == (uint32_t)outcomes[i].result && ev.has_result == 1,
+		    "event 9 payload: result %u has_result %u", ev.result, ev.has_result);
 	}
 }
 
@@ -356,7 +371,7 @@ link_changes(void)
 	CHECK(fake_last_event.event_code == EVENT_SCAN_DONE && fake_last_event_length == 16, "an event without data: the name alone");
 }
 
-/* a scan asked for: the channels named, or every channel when more are named than there is room for */
+/* a scan asked for: the channels named (deduplicated up to 128), fast scan flag, abort, cache clear, multi-SSID */
 static void
 scan_request(void)
 {
@@ -370,17 +385,29 @@ scan_request(void)
 	scan.ssid_length = 4;
 	memcpy(scan.ssid, "home", 4);
 	CHECK(request(true, 10, &scan, sizeof(scan), NULL) == 0, "asked");
-	CHECK(asked_scan.passive && asked_scan.frequency_count == 2 && asked_scan.frequencies[0] == 2412 &&
+	CHECK(asked_scan.passive && !asked_scan.fast && asked_scan.frequency_count == 2 && asked_scan.frequencies[0] == 2412 &&
 	    asked_scan.frequencies[1] == 5180, "listening, on 2412 and 5180: %u", asked_scan.frequency_count);
 	CHECK(asked_scan.ssid_length == 4, "for the network named");
 
-	scan.ssid_length = 33;
-	scan.channel_count = 65;
-	CHECK(request(true, 10, &scan, sizeof(scan), NULL) == 0, "asked");
-	CHECK(asked_scan.frequency_count == 0 && asked_scan.ssid_length == 0, "every channel, for any name: %u",
-	    asked_scan.frequency_count);
+	/* >64 channels with duplicates are deduplicated and kept (not silently discarded to 0) */
+	memset(&scan, 0, sizeof(scan));
+	scan.scan_type = 3;
+	scan.channel_count = 85;
+	for (unsigned i = 0; i < 85; i++) {
+		scan.channels[i] = (struct apple80211_channel) { 1, 1 + (i % 11), CHANNEL_2GHZ };
+	}
+	scan.name_count = 1;
+	*(uint32_t *)(scan.names[0] + 0) = 1;
+	*(uint32_t *)(scan.names[0] + 4) = 5;
+	memcpy(scan.names[0] + 8, "extra", 5);
+	CHECK(request(true, 10, &scan, sizeof(scan), NULL) == 0, "asked 85 channels");
+	CHECK(asked_scan.fast && asked_scan.frequency_count == 11 && asked_scan.ssid_length == 0,
+	    "fast scan deduplicated to 11 channels: fast=%u n=%u", asked_scan.fast, asked_scan.frequency_count);
+	CHECK(asked_scan.extra_ssid_count == 1 && asked_scan.extra_ssid_lengths[0] == 5 &&
+	    memcmp(asked_scan.extra_ssids[0], "extra", 5) == 0, "extra SSID copied");
 
-	/* as many as there is room for, and the longest name: each taken */
+	/* as many as 64 with duplicates, and the longest name: unique taken */
+	memset(&scan, 0, sizeof(scan));
 	scan.ssid_length = 32;
 	memset(scan.ssid, 'n', 32);
 	scan.channel_count = 64;
@@ -390,7 +417,7 @@ scan_request(void)
 	}
 	scan.channels[63] = (struct apple80211_channel) { 1, 0, 0 };    /* (and one the radio has not, at the end) */
 	CHECK(request(true, 10, &scan, sizeof(scan), NULL) == 0, "asked");
-	CHECK(asked_scan.frequency_count == 63 && asked_scan.ssid_length == 32, "64 channels, one not the radio's: 63 (%u); a name of 32",
+	CHECK(asked_scan.frequency_count == 54 && asked_scan.ssid_length == 32, "64 channels deduplicated to 54 (%u); a name of 32",
 	    asked_scan.frequency_count);
 
 	scan.channel_count = 1;
@@ -398,6 +425,9 @@ scan_request(void)
 	CHECK(request(true, 10, &scan, sizeof(scan), NULL) == EINVAL, "only a channel the radio has not");
 	CHECK(request(true, 10, &scan, sizeof(scan) - 1, NULL) == EINVAL, "a request cut short");
 	CHECK(scans == 3, "nothing refused reached the station: %u", scans);
+
+	CHECK(request(true, 382, NULL, 0, NULL) == 0 && scan_aborts == 1, "ABORT_SCAN wired");
+	CHECK(request(true, 90, NULL, 0, NULL) == 0 && cache_clears == 1, "SCANCACHE_CLEAR wired");
 }
 
 /* channels by number alone, with no band said: 1 to 14 are 2.4 GHz (14 is 2484 MHz), the rest 5 GHz up to 196; 6 GHz none */
@@ -664,16 +694,14 @@ join_not_darwins(void)
 }
 
 /*
- * a join of a kind the station does not do -- WPA3's SAE, PSK-SHA256, an enterprise network -- is refused at once, the kind
- * named in the log and nothing of the passphrase; asked together with WPA2 and a passphrase it is joined that way
+ * a join of a kind the station does not do -- PSK-SHA256, an enterprise network -- is refused at once, while
+ * WPA3-SAE (0x1000) is accepted as HAKIOS_STA_WPA3_SAE; asked together with WPA2 and a passphrase it chooses WPA2
  */
 static void
 join_kinds_not_built(void)
 {
 	static const struct { uint16_t upper; const char *said; } refused[] = {
-		{ 0x1000, "A JOIN OF WPA3 Personal (SAE) IS REFUSED (authentication 0x1000)" },
 		{ 0x0400, "A JOIN OF WPA2 with a passphrase and SHA-256 (PSK-SHA256) IS REFUSED (authentication 0x400)" },
-		{ 0x1400, "A JOIN OF WPA3 Personal (SAE) IS REFUSED (authentication 0x1400)" },
 		{ 0x0004, "A JOIN OF an enterprise network (802.1X) IS REFUSED (authentication 0x4)" },
 		{ 0x0800, "A JOIN OF an enterprise network (802.1X) IS REFUSED (authentication 0x800)" },
 	};
@@ -703,37 +731,95 @@ join_kinds_not_built(void)
 	CHECK(request(false, 21, NULL, 0, &answered) == 0 && answered.req_val == 1, "the join before stays as it went: %d",
 	    answered.req_val);
 
-	/* a network that takes both: Darwin may ask for either, and the station joins it with the passphrase */
+	/* SAE (0x1000) is accepted now; transition (0x1000 | 8) picks WPA2 */
 	assoc.key_length = 12;
+	assoc.auth_upper = 0x1000;
+	CHECK(request(true, 20, &assoc, sizeof(assoc), NULL) == 0 && joins == 2 && asked_join.security == HAKIOS_STA_WPA3_SAE &&
+	    asked_join.passphrase_length == 12, "SAE accepted");
+	assoc.auth_upper = 0x1400;
+	CHECK(request(true, 20, &assoc, sizeof(assoc), NULL) == 0 && joins == 3 && asked_join.security == HAKIOS_STA_WPA3_SAE,
+	    "SAE + PSK-SHA256 picks SAE");
 	assoc.auth_upper = 0x1000 | 0x8;
-	CHECK(request(true, 20, &assoc, sizeof(assoc), NULL) == 0 && joins == 2 && asked_join.security == HAKIOS_STA_WPA2_PSK &&
+	CHECK(request(true, 20, &assoc, sizeof(assoc), NULL) == 0 && joins == 4 && asked_join.security == HAKIOS_STA_WPA2_PSK &&
 	    asked_join.passphrase_length == 12, "SAE or WPA2: WPA2");
 	assoc.auth_upper = 0x0400 | 0x8;
-	CHECK(request(true, 20, &assoc, sizeof(assoc), NULL) == 0 && joins == 3, "PSK-SHA256 or WPA2: WPA2");
+	CHECK(request(true, 20, &assoc, sizeof(assoc), NULL) == 0 && joins == 5, "PSK-SHA256 or WPA2: WPA2");
 	/* a kind whose number is not known is left to the station, as before */
 	assoc.auth_upper = 0x2000;
-	CHECK(request(true, 20, &assoc, sizeof(assoc), NULL) == 0 && joins == 4, "a kind not known");
+	CHECK(request(true, 20, &assoc, sizeof(assoc), NULL) == 0 && joins == 6, "a kind not known");
 
 	/* a key of a kind the station does not take (WEP's 104 bits): refused, and said */
 	assoc.auth_upper = 0;
 	assoc.key_cipher = 2;
 	assoc.key_length = 13;
-	CHECK(request(true, 20, &assoc, sizeof(assoc), NULL) == EINVAL && joins == 4, "WEP");
+	CHECK(request(true, 20, &assoc, sizeof(assoc), NULL) == EINVAL && joins == 6, "WEP");
 	CHECK(strstr(log_text, "A JOIN WITH A KEY OF KIND 2 (13 bytes) IS REFUSED") != NULL, "and said: %s", log_text);
 }
 
-/* what the card says it can do: WPA2 among it, and neither protected management frames (52) nor SAE (75), not done */
+/* Darwin 27 656-byte ASSOCIATE layout (32-bit auth_lower/auth_upper) */
+static void
+join_darwin27(void)
+{
+	struct apple80211_assoc_v2 assoc;
+
+	memset(&assoc, 0, sizeof(assoc));
+	assoc.version = 1;
+	assoc.mode = 1;
+	assoc.auth_lower = 1;
+	assoc.auth_upper = 8;
+	assoc.ssid_length = 6;
+	memcpy(assoc.ssid, "cafe27", 6);
+	assoc.bssid[0] = 0x02;
+	assoc.bssid[5] = 0x99;
+	assoc.key_version = 1;
+	assoc.key_cipher = CIPHER_PASSPHRASE;
+	assoc.key_length = 11;
+	memcpy(assoc.key, "secret27key", 11);
+	CHECK(request(true, 20, &assoc, sizeof(assoc), NULL) == 0 && joins == 1, "Darwin 27 WPA2 join");
+	CHECK(asked_join.ssid_length == 6 && memcmp(asked_join.ssid, "cafe27", 6) == 0 &&
+	    asked_join.security == HAKIOS_STA_WPA2_PSK && asked_join.passphrase_length == 11 &&
+	    memcmp(asked_join.passphrase, "secret27key", 11) == 0 && asked_join.bssid[5] == 0x99, "Darwin 27 fields decoded");
+
+	assoc.auth_upper = 0x1000;
+	CHECK(request(true, 20, &assoc, sizeof(assoc), NULL) == 0 && joins == 2 &&
+	    asked_join.security == HAKIOS_STA_WPA3_SAE, "Darwin 27 SAE join");
+
+	assoc.auth_upper = 0x1008;
+	assoc.key_cipher = CIPHER_PMK;
+	assoc.key_length = sizeof(asked_join.pmk);
+	memset(assoc.key, 0x42, assoc.key_length);
+	CHECK(request(true, 20, &assoc, sizeof(assoc), NULL) == 0 && joins == 3 &&
+	    asked_join.security == HAKIOS_STA_WPA2_PSK && asked_join.pmk[0] == 0x42,
+	    "Darwin 27 transition AP PMK uses WPA2-PSK");
+
+	assoc.auth_upper = 0x1000;
+	CHECK(request(true, 20, &assoc, sizeof(assoc), NULL) == EINVAL && joins == 3,
+	    "Darwin 27 pure SAE rejects WPA2 PMK");
+
+	assoc.auth_upper = 0;
+	assoc.key_length = 0;
+	assoc.key_cipher = 0;
+	CHECK(request(true, 20, &assoc, sizeof(assoc), NULL) == 0 && joins == 4 &&
+	    asked_join.security == HAKIOS_STA_OPEN, "Darwin 27 open join");
+
+	assoc.key_cipher = CIPHER_PASSPHRASE;
+	assoc.key_length = 64;
+	CHECK(request(true, 20, &assoc, sizeof(assoc), NULL) == EINVAL && joins == 4, "Darwin 27 bad key length refused");
+	CHECK(request(true, 20, &assoc, 100, NULL) == EINVAL && joins == 4, "truncated request refused");
+}
+
+/* what the card says it can do: 23 bytes, WPA2, PMF (52) and SAE (75) */
 static void
 capabilities(void)
 {
-	uint8_t bits[16];
+	uint8_t bits[26];
 	struct apple80211req answered;
 
 	memset(bits, FILL, sizeof(bits));
 	CHECK(request(false, 12, bits, sizeof(bits), &answered) == 0, "answered");
-	CHECK(untouched(bits, 13, sizeof(bits)), "13 bytes, no more");
+	CHECK(untouched(bits, 23, sizeof(bits)), "23 bytes, no more");
 	CHECK((bits[3 / 8] & 1u << 3 % 8) != 0, "WPA2 (3)");
-	CHECK((bits[52 / 8] & 1u << 52 % 8) == 0 && (bits[75 / 8] & 1u << 75 % 8) == 0, "not 52 (MFP) nor 75 (SAE): %#x %#x",
+	CHECK((bits[52 / 8] & 1u << 52 % 8) != 0 && (bits[75 / 8] & 1u << 75 % 8) != 0, "52 (MFP) and 75 (SAE) set: %#x %#x",
 	    bits[52 / 8], bits[75 / 8]);
 }
 
@@ -746,7 +832,8 @@ main(int argc, char **argv)
 		{ "rates_in_two_elements", rates_in_two_elements }, { "a_cut_off_element", a_cut_off_element }, { "refusals", refusals },
 		{ "power_and_state", power_and_state }, { "channels_marked", channels_marked }, { "rssi_bounds", rssi_bounds }, { "link_changes", link_changes }, { "the_most_rates", the_most_rates },
 		{ "sets_by_root_alone", sets_by_root_alone }, { "scan_asked_while_read", scan_asked_while_read },
-		{ "join_not_darwins", join_not_darwins }, { "join_kinds_not_built", join_kinds_not_built }, { "capabilities", capabilities },
+		{ "join_not_darwins", join_not_darwins }, { "join_kinds_not_built", join_kinds_not_built },
+		{ "join_darwin27", join_darwin27 }, { "capabilities", capabilities },
 	};
 
 	if (argc < 2) {

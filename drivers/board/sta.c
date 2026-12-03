@@ -49,7 +49,8 @@ static LCK_MTX_DECLARE(sta_lock, &sta_lock_group);
 static const struct hakios_sta_ops *sta_ops;   /* the station side, while there is one */
 static bool sta_thread_made;
 static bool sta_calls;                          /* the thread is in a call of the station side's */
-static unsigned sta_reads;                      /* ... and so many others are in its state() */
+static bool sta_scanning;                       /* the thread is currently inside ops->scan() */
+static unsigned sta_reads;                      /* ... and so many others are in its state()/cancel/clear */
 static bool sta_power_change;                  /* power may free/recreate the driver's radio */
 static bool sta_on;                             /* the radio's power, as last asked for */
 static bool sta_joined;                         /* a network is joined (as the events have said) */
@@ -301,8 +302,12 @@ sta_runs(__unused void *parameter, __unused wait_result_t result)
 				    "again later\n", error);
 			}
 		} else if (do_scan) {
+			lck_mtx_lock(&sta_lock);
+			sta_scanning = true;
+			lck_mtx_unlock(&sta_lock);
 			error = ops->scan(&scan);
 			lck_mtx_lock(&sta_lock);
+			sta_scanning = false;
 			heard_count = 0;
 			lck_mtx_unlock(&sta_lock);
 			ops->heard(heard_one, NULL);
@@ -454,9 +459,36 @@ hakios_sta_busy(void)
 	return busy;
 }
 
+static void
+call_cancel_scan(void (*cancel)(void))
+{
+	if (cancel == NULL) {
+		return;
+	}
+	cancel();
+	lck_mtx_lock(&sta_lock);
+	sta_reads--;
+	lck_mtx_unlock(&sta_lock);
+	thread_wakeup((event_t)&sta_calls);
+}
+
+static void (*
+take_cancel_scan_locked(void))(void)
+{
+	void (*cancel)(void) = NULL;
+
+	if (sta_scanning && !sta_power_change && sta_ops != NULL && sta_ops->cancel_scan != NULL) {
+		cancel = sta_ops->cancel_scan;
+		sta_reads++;
+	}
+	return cancel;
+}
+
 int
 hakios_sta_ask_power(bool on)
 {
+	void (*cancel)(void) = NULL;
+
 	lck_mtx_lock(&sta_lock);
 	if (sta_ops == NULL) {
 		lck_mtx_unlock(&sta_lock);
@@ -468,9 +500,11 @@ hakios_sta_ask_power(bool on)
 	if (!on) {
 		asked_scan = asked_join = asked_leave = false;
 		rejoin_at = 0;
+		cancel = take_cancel_scan_locked();
 	}
 	lck_mtx_unlock(&sta_lock);
 	thread_wakeup((event_t)&sta_ops);
+	call_cancel_scan(cancel);
 	return 0;
 }
 
@@ -486,6 +520,49 @@ hakios_sta_ask_scan(const struct hakios_sta_scan *what)
 	asked_scan = true;
 	lck_mtx_unlock(&sta_lock);
 	thread_wakeup((event_t)&sta_ops);
+	return 0;
+}
+
+int
+hakios_sta_abort_scan(void)
+{
+	void (*cancel)(void);
+
+	lck_mtx_lock(&sta_lock);
+	if (sta_ops == NULL) {
+		lck_mtx_unlock(&sta_lock);
+		return ENXIO;
+	}
+	asked_scan = false;
+	cancel = take_cancel_scan_locked();
+	lck_mtx_unlock(&sta_lock);
+	call_cancel_scan(cancel);
+	return 0;
+}
+
+int
+hakios_sta_clear_cache(void)
+{
+	void (*clear)(void) = NULL;
+
+	lck_mtx_lock(&sta_lock);
+	if (sta_ops == NULL) {
+		lck_mtx_unlock(&sta_lock);
+		return ENXIO;
+	}
+	heard_count = 0;
+	if (!sta_power_change && sta_ops->clear_cache != NULL) {
+		clear = sta_ops->clear_cache;
+		sta_reads++;
+	}
+	lck_mtx_unlock(&sta_lock);
+	if (clear != NULL) {
+		clear();
+		lck_mtx_lock(&sta_lock);
+		sta_reads--;
+		lck_mtx_unlock(&sta_lock);
+		thread_wakeup((event_t)&sta_calls);
+	}
 	return 0;
 }
 
@@ -511,6 +588,7 @@ ask_join(const struct hakios_sta_join *what, bool by_darwin)
 int
 hakios_sta_ask_join_standing(const struct hakios_sta_join *what)
 {
+	void (*cancel)(void) = NULL;
 	int error;
 
 	/*
@@ -521,10 +599,12 @@ hakios_sta_ask_join_standing(const struct hakios_sta_join *what)
 	lck_mtx_lock(&sta_lock);
 	if ((error = ask_join(what, false)) == 0) {
 		standing = *what;
+		cancel = take_cancel_scan_locked();
 	}
 	lck_mtx_unlock(&sta_lock);
 	if (error == 0) {
 		thread_wakeup((event_t)&sta_ops);
+		call_cancel_scan(cancel);
 	}
 	return error;
 }
@@ -532,13 +612,17 @@ hakios_sta_ask_join_standing(const struct hakios_sta_join *what)
 int
 hakios_sta_ask_join(const struct hakios_sta_join *what)
 {
+	void (*cancel)(void) = NULL;
 	int error;
 
 	lck_mtx_lock(&sta_lock);
-	error = ask_join(what, true);
+	if ((error = ask_join(what, true)) == 0) {
+		cancel = take_cancel_scan_locked();
+	}
 	lck_mtx_unlock(&sta_lock);
 	if (error == 0) {
 		thread_wakeup((event_t)&sta_ops);
+		call_cancel_scan(cancel);
 	}
 	return error;
 }
@@ -552,6 +636,8 @@ hakios_sta_join_by_darwin(void)
 int
 hakios_sta_ask_leave(void)
 {
+	void (*cancel)(void);
+
 	lck_mtx_lock(&sta_lock);
 	if (sta_ops == NULL) {
 		lck_mtx_unlock(&sta_lock);
@@ -562,8 +648,10 @@ hakios_sta_ask_leave(void)
 	rejoin_at = 0;
 	bzero(&asked_join_what, sizeof(asked_join_what));
 	bzero(&fallback, sizeof(fallback));
+	cancel = take_cancel_scan_locked();
 	lck_mtx_unlock(&sta_lock);
 	thread_wakeup((event_t)&sta_ops);
+	call_cancel_scan(cancel);
 	return 0;
 }
 

@@ -67,7 +67,7 @@ call(const char *what)
 
 static volatile int power_error;
 static volatile unsigned scan_takes_ms, state_takes_ms;        /* a call that takes a while */
-static volatile bool scan_returned, state_returned;
+static volatile bool scan_returned, state_returned, scan_cancelled;
 
 static int
 radio_power(bool on)
@@ -84,9 +84,17 @@ radio_scan(const struct hakios_sta_scan *what)
 {
 	(void)what;
 	call("scan ");
-	usleep(scan_takes_ms * 1000);
+	for (unsigned elapsed = 0; elapsed < scan_takes_ms && !scan_cancelled; elapsed += 5) {
+		usleep(5000);
+	}
 	scan_returned = true;
-	return 0;
+	return scan_cancelled ? ECANCELED : 0;
+}
+
+static void
+radio_cancel_scan(void)
+{
+	scan_cancelled = true;
 }
 
 static int radio_leave(void) { call("leave "); phase = HAKIOS_STA_IDLE; return 0; }
@@ -138,7 +146,7 @@ radio_channels_of(struct hakios_sta_channel *out, unsigned most)
 
 static const struct hakios_sta_ops radio = {
 	.power = radio_power, .scan = radio_scan, .heard = radio_heard, .join = radio_join, .leave = radio_leave,
-	.state = radio_state, .channels = radio_channels_of, .address = { 2, 0, 0, 0, 0, 1 },
+	.state = radio_state, .channels = radio_channels_of, .cancel_scan = radio_cancel_scan, .address = { 2, 0, 0, 0, 0, 1 },
 };
 
 /*
@@ -509,6 +517,33 @@ standing_set_with_its_join(void)
 	CHECK(strstr(calls, "on join:home ") != NULL, "home is the one joined: %s", calls);
 }
 
+/* aborting an in-flight scan wakes cancel_scan; a join arriving mid-scan preempts it immediately */
+static void
+scan_abort_and_preempt(void)
+{
+	struct hakios_sta_scan what = { 0 };
+	struct hakios_sta_join home = network("home");
+
+	hakios_sta_attach(&radio);
+	scan_takes_ms = 2000;
+	scan_cancelled = false;
+	CHECK(hakios_sta_ask_scan(&what) == 0, "scan started");
+	WAIT_FOR(called("scan "), 1000);
+	CHECK(hakios_sta_abort_scan() == 0, "abort requested");
+	WAIT_FOR(scan_returned && had(HAKIOS_STA_SCAN_DONE, ECANCELED), 1000);
+	CHECK(scan_cancelled && had(HAKIOS_STA_SCAN_DONE, ECANCELED), "scan cancelled promptly");
+
+	scan_returned = false;
+	scan_cancelled = false;
+	events_n = 0;
+	CHECK(hakios_sta_ask_scan(&what) == 0, "second scan started");
+	WAIT_FOR(scan_cancelled == false && !scan_returned, 100);
+	usleep(20000);
+	CHECK(hakios_sta_ask_join(&home) == 0, "join asked mid-scan");
+	WAIT_FOR(had(HAKIOS_STA_LINK, 1), 1000);
+	CHECK(scan_cancelled && called("join:home "), "join cancelled scan and ran: %s", calls);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -519,6 +554,7 @@ main(int argc, char **argv)
 		{ "lost_without_a_standing_network", lost_without_a_standing_network }, { "radio_goes", radio_goes }, { "off_while_joined", off_while_joined }, { "power_refused", power_refused },
 		{ "another_standing_network", another_standing_network }, { "goes_during_a_call", goes_during_a_call }, { "address", address },
 		{ "rejoin_survives_detach", rejoin_survives_detach }, { "standing_set_with_its_join", standing_set_with_its_join },
+		{ "scan_abort_and_preempt", scan_abort_and_preempt },
 	};
 
 	if (argc < 2) {

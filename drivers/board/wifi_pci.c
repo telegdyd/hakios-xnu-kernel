@@ -845,7 +845,6 @@ op_scan(__unused void *ctx, unsigned *bss)
 	int error;
 
 	bzero(&what, sizeof(what));
-	what.passive = true;
 	if (!hakios_sta_present()) {
 		return ENXIO;
 	}
