@@ -82,6 +82,9 @@ class AppleARMBacklight : public IOService
 	void step(void);
 	void publish(uint32_t level);
 	void publishNits(void);
+	uint32_t levelOfNits(uint32_t nits);
+
+	uint32_t                fTable[BL_TABLE_ENTRIES];      /* the marketing table, 16.16 nits */
 
 public:
 	bool startBacklight(void);
@@ -125,12 +128,12 @@ AppleARMBacklight::publish(uint32_t level)
 void
 AppleARMBacklight::publishNits(void)
 {
-	uint32_t table[BL_TABLE_ENTRIES];
+	uint32_t * table = fTable;
 
 	for (uint32_t i = 0; i < BL_TABLE_ENTRIES; i++) {
 		table[i] = hakios_backlight_nits_q16(i * BL_NATIVE_MAX / (BL_TABLE_ENTRIES - 1));
 	}
-	OSData * data = OSData::withBytes(table, sizeof(table));
+	OSData * data = OSData::withBytes(table, sizeof(fTable));
 	if (data != NULL) {
 		setProperty("backlight-marketing-table", data);
 		data->release();
@@ -221,6 +224,52 @@ AppleARMBacklight::timerFired(OSObject * owner, __unused IOTimerEventSource * se
 	((AppleARMBacklight *) owner)->step();
 }
 
+/* one value as text, for the trace of what CoreBrightness sets */
+static void
+describe(OSObject * o, char * out, size_t size)
+{
+	OSNumber * n;
+	OSData * data;
+	OSDictionary * dict;
+	OSBoolean * b;
+
+	if ((n = OSDynamicCast(OSNumber, o)) != NULL) {
+		snprintf(out, size, "%llu/%u", n->unsigned64BitValue(), n->numberOfBits());
+	} else if ((b = OSDynamicCast(OSBoolean, o)) != NULL) {
+		snprintf(out, size, "%s", b->isTrue() ? "true" : "false");
+	} else if ((data = OSDynamicCast(OSData, o)) != NULL) {
+		const uint8_t * p = (const uint8_t *) data->getBytesNoCopy();
+		unsigned len = data->getLength();
+		snprintf(out, size, "data[%u]", len);
+		for (unsigned i = 0; p != NULL && i < len && i < 8; i++) {
+			char hex[4];
+			snprintf(hex, sizeof(hex), "%s%02x", i ? "" : " ", p[i]);
+			strlcat(out, hex, size);
+		}
+	} else if ((dict = OSDynamicCast(OSDictionary, o)) != NULL) {
+		snprintf(out, size, "dict[%u]", dict->getCount());
+	} else {
+		snprintf(out, size, "%s", o != NULL ? o->getMetaClass()->getClassName() : "null");
+	}
+}
+
+/* nits in 16.16 to a level, along the marketing table (rising) */
+uint32_t
+AppleARMBacklight::levelOfNits(uint32_t nits)
+{
+	if (nits <= fTable[0]) {
+		return 0;
+	}
+	for (uint32_t i = 1; i < BL_TABLE_ENTRIES; i++) {
+		if (nits <= fTable[i]) {
+			uint32_t lo = (i - 1) * BL_NATIVE_MAX / (BL_TABLE_ENTRIES - 1), hi = i * BL_NATIVE_MAX / (BL_TABLE_ENTRIES - 1);
+			uint32_t span = fTable[i] - fTable[i - 1];
+			return lo + (span != 0 ? (uint32_t) ((uint64_t) (hi - lo) * (nits - fTable[i - 1]) / span) : 0);
+		}
+	}
+	return BL_NATIVE_MAX;
+}
+
 IOReturn
 AppleARMBacklight::setProperties(OSObject * properties)
 {
@@ -228,37 +277,45 @@ AppleARMBacklight::setProperties(OSObject * properties)
 	if (d == NULL) {
 		return kIOReturnBadArgument;
 	}
-	OSNumber * b = OSDynamicCast(OSNumber, d->getObject("brightness"));
-	OSNumber * f = OSDynamicCast(OSNumber, d->getObject("FadePeriod"));
-	if (b == NULL) {
-		/* nothing of the light: which keys, a few times (the rest is CoreBrightness's own business) */
-		if (fSetLines < 24) {
-			char name[32], keys[120] = "";
-			OSCollectionIterator * it = OSCollectionIterator::withCollection(d);
-			const OSSymbol * key;
-
-			fSetLines++;
-			proc_selfname(name, sizeof(name));
-			while (it != NULL && (key = OSDynamicCast(OSSymbol, it->getNextObject())) != NULL) {
-				strlcat(keys, " ", sizeof(keys));
-				strlcat(keys, key->getCStringNoCopy(), sizeof(keys));
-			}
-			OSSafeReleaseNULL(it);
-			bl_say("backlight: %s sets%s (no level)\n", name, keys);
-		}
-		return kIOReturnSuccess;
-	}
-	if (fSetLines < 24) {
-		char name[32];
-		OSNumber * l = OSDynamicCast(OSNumber, d->getObject("backlight-level"));
+	char name[32];
+	proc_selfname(name, sizeof(name));
+	if (fSetLines < 40) {
+		/* what is set, each key with its value (Darwin 27 sends brightness-nits; iOS 16 brightness) */
+		char line[200] = "", value[48];
+		OSCollectionIterator * it = OSCollectionIterator::withCollection(d);
+		const OSSymbol * key;
 
 		fSetLines++;
-		proc_selfname(name, sizeof(name));
-		bl_say("backlight: %s sets %u keys: brightness %d FadePeriod %#x backlight-level %d\n", name, d->getCount(),
-		    (int) b->unsigned32BitValue(), f ? f->unsigned32BitValue() : 0, l ? (int) l->unsigned32BitValue() : -1);
+		while (it != NULL && (key = OSDynamicCast(OSSymbol, it->getNextObject())) != NULL) {
+			describe(d->getObject(key), value, sizeof(value));
+			strlcat(line, " ", sizeof(line));
+			strlcat(line, key->getCStringNoCopy(), sizeof(line));
+			strlcat(line, "=", sizeof(line));
+			strlcat(line, value, sizeof(line));
+		}
+		OSSafeReleaseNULL(it);
+		bl_say("backlight: %s sets%s\n", name, line);
 	}
-	int32_t v = (int32_t) b->unsigned32BitValue();
-	uint32_t to = v < 0 ? 0 : MIN((uint32_t) v, (uint32_t) BL_NATIVE_MAX);
+	OSNumber * b = OSDynamicCast(OSNumber, d->getObject("brightness"));
+	OSNumber * nits = OSDynamicCast(OSNumber, d->getObject("brightness-nits"));
+	OSNumber * f = OSDynamicCast(OSNumber, d->getObject("FadePeriod"));
+	uint32_t to;
+
+	if (b != NULL) {
+		int32_t v = (int32_t) b->unsigned32BitValue();
+		to = v < 0 ? 0 : MIN((uint32_t) v, (uint32_t) BL_NATIVE_MAX);
+	} else if (nits != NULL) {
+		/* 16.16 nits; a plain number of nits (below 0x10000) taken as whole nits */
+		uint64_t v = nits->unsigned64BitValue();
+		uint32_t q16 = v >= 0x10000 ? (uint32_t) MIN(v, (uint64_t) UINT32_MAX) : (uint32_t) (v << 16);
+		if (q16 == 0) {
+			/* (iOS 16 sent 0 after its first level, and the panel went dark; the display's off is RequestPowerChange) */
+			return kIOReturnSuccess;
+		}
+		to = levelOfNits(q16);
+	} else {
+		return kIOReturnSuccess;
+	}
 	uint64_t ms = f != NULL ? ((uint64_t) f->unsigned32BitValue() * 1000) >> 16 : 0, period;
 	nanoseconds_to_absolutetime(MIN(ms, (uint64_t) BL_FADE_MAX_MS) * NSEC_PER_MSEC, &period);
 	uint64_t now = mach_absolute_time();
