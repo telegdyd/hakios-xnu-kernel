@@ -81,6 +81,12 @@ hs_find_LSRegisterURL(void)
 - (BOOL)registerApplicationForRebuildWithInstallInfo:(id)info
     requestContext:(id)ctx
     registrationError:(NSError **)err;
+- (BOOL)unregisterContainerizedApplicationWithBundleIdentifier:(id)bid
+    operationUUID:(id)uuid
+    unregistrationOperation:(unsigned int)op
+    requestContext:(id)ctx
+    saveObserver:(id)obs
+    unregistrationError:(NSError **)err;
 @end
 
 @interface LSOperationRequestContext : NSObject
@@ -305,10 +311,176 @@ hs_register_containerized(LSApplicationWorkspace *ws, NSString *appPath,
 	return (err == nil && installed) ? 0 : 1;
 }
 
+/*
+ * The bundle container, from the container manager as installd gets it (-[MIInstaller ...
+ * appBundleContainerWithIdentifier:createIfNeeded:created:error:]). containermanagerd owns everything in
+ * /private/var/containers: a directory made there by hand, without its metadata and records, is gone at
+ * the next boot (a sideloaded app vanished across a restart that way), while one it made is kept.
+ */
+@interface MCMContainer : NSObject
++ (id)containerWithIdentifier:(id)identifier createIfNecessary:(BOOL)create existed:(BOOL *)existed error:(NSError **)err;
++ (id)containerWithIdentifier:(id)identifier error:(NSError **)err;
+- (NSURL *)url;
+- (id)destroyContainerWithCompletion:(void (^)(id))completion;
+@end
+
+static Class
+hs_mcm_class(NSString *name)
+{
+	if (NSClassFromString(name) == Nil) {
+		dlopen("/System/Library/PrivateFrameworks/MobileContainerManager.framework/MobileContainerManager", RTLD_NOW);
+	}
+	return NSClassFromString(name);
+}
+
+/* -B: the bundle container's path on stdout ("CONTAINER <path> <existed>"), made if there is none */
+static int
+hs_bundle_container(NSString *bid)
+{
+	Class cls = hs_mcm_class(@"MCMAppContainer");
+	BOOL existed = NO;
+	NSError *err = nil;
+	MCMContainer *c = [cls containerWithIdentifier:bid createIfNecessary:YES existed:&existed error:&err];
+
+	if (c == nil || [c url] == nil) {
+		fprintf(stderr, "hsreg: no bundle container for %s: %s\n", [bid UTF8String],
+		    err ? [[err description] UTF8String] : "(no error)");
+		return 1;
+	}
+	printf("CONTAINER\t%s\t%d\n", [[[c url] path] UTF8String], (int)existed);
+	fflush(stdout);
+	return 0;
+}
+
+/* destroy the container manager's container of one class for bid, if there is one */
+static void
+hs_destroy_container(NSString *clsName, NSString *bid)
+{
+	Class cls = hs_mcm_class(clsName);
+	NSError *err = nil;
+	MCMContainer *c = [cls containerWithIdentifier:bid error:&err];
+	__block int done = 0;
+
+	if (c == nil) {
+		fprintf(stderr, "hsreg: %s %s: none\n", [clsName UTF8String], [bid UTF8String]);
+		return;
+	}
+	NSString *path = [[c url] path];
+	[c destroyContainerWithCompletion:^(id e) {
+		done = 1;
+		if (e != nil) {
+			fprintf(stderr, "hsreg: %s destroy: %s\n", [clsName UTF8String], [[e description] UTF8String]);
+		}
+	}];
+	for (int i = 0; i < 50 && !done; i++) {
+		[[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.1]];
+	}
+	fprintf(stderr, "hsreg: %s %s destroyed (%s): %s\n", [clsName UTF8String], [bid UTF8String],
+	    [path UTF8String], [[NSFileManager defaultManager] fileExistsAtPath:path] ? "STILL THERE" : "gone");
+}
+
+/*
+ * Containerized unregister, as installd's -[MILaunchServicesOperationManager
+ * _onQueue_unregisterAppForBundleID:domain:operationType:...] calls it (operation 0: an uninstall),
+ * then the app's bundle and data containers go, as an uninstall on iOS takes them.
+ */
+static int
+hs_unregister_containerized(LSApplicationWorkspace *ws, NSString *bid, unsigned int uid)
+{
+	Class ctxCls = NSClassFromString(@"LSOperationRequestContext");
+	LSOperationRequestContext *ctx = ctxCls ? [[ctxCls alloc] init] : nil;
+	[ctx setTargetUserID:@(uid)];
+	HSSaveObserver *obs = [[HSSaveObserver alloc] init];
+	NSError *err = nil;
+	BOOL ok = [ws unregisterContainerizedApplicationWithBundleIdentifier:bid operationUUID:[NSUUID UUID]
+	    unregistrationOperation:0 requestContext:ctx saveObserver:obs unregistrationError:&err];
+	hs_describe_err("unregisterContainerizedApplicationWithBundleIdentifier:", ok ? @"YES" : nil, err);
+	[[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:3.0]];
+	BOOL installed = [ws applicationIsInstalled:bid];
+	fprintf(stderr, "hsreg: applicationIsInstalled:%s -> %s\n", [bid UTF8String], installed ? "YES" : "NO");
+	if (!installed) {
+		hs_destroy_container(@"MCMAppContainer", bid);
+		hs_destroy_container(@"MCMAppDataContainer", bid);
+	}
+	return installed ? 1 : 0;
+}
+
+/*
+ * The user applications' home, as installd keeps it: ROOT/<UUID>/<Name>.app, one bundle container each,
+ * on the data volume (/private/var/containers/Bundle/Application). -L lists every bundle there with
+ * whether LaunchServices has it; -A also registers each one it does not have -- what a rebuilt database
+ * (a new system, a reset LaunchServices store) leaves out, since no installd here remembers them.
+ * List lines on stdout, tab separated: APP <installed 0|1> <bundle id> <version> <name> <path>.
+ */
+static int
+hs_scan(LSApplicationWorkspace *ws, NSString *root, int repair, unsigned int uid)
+{
+	NSFileManager *fm = [NSFileManager defaultManager];
+	NSArray *containers = [fm contentsOfDirectoryAtPath:root error:NULL];
+	int rc = 0, found = 0, fixed = 0;
+
+	for (NSString *c in [containers sortedArrayUsingSelector:@selector(compare:)]) {
+		NSString *cdir = [root stringByAppendingPathComponent:c];
+		for (NSString *e in [fm contentsOfDirectoryAtPath:cdir error:NULL]) {
+			if (![[e pathExtension] isEqualToString:@"app"]) {
+				continue;
+			}
+			NSString *app = [cdir stringByAppendingPathComponent:e];
+			NSDictionary *info = [NSDictionary dictionaryWithContentsOfFile:
+			    [app stringByAppendingPathComponent:@"Info.plist"]];
+			NSString *bid = info[@"CFBundleIdentifier"];
+			if (bid == nil) {
+				continue;
+			}
+			NSString *name = info[@"CFBundleDisplayName"] ?: info[@"CFBundleName"] ?:
+			    [e stringByDeletingPathExtension];
+			NSString *ver = info[@"CFBundleShortVersionString"] ?: info[@"CFBundleVersion"] ?: @"";
+			BOOL installed = [ws applicationIsInstalled:bid];
+			found++;
+			if (!installed && repair) {
+				fprintf(stderr, "hsreg: %s not registered: registering %s\n", [bid UTF8String], [app UTF8String]);
+				if (hs_register_containerized(ws, app, 0, YES, nil, uid, "array") == 0) {
+					installed = YES;
+					fixed++;
+				} else {
+					rc = 1;
+				}
+			}
+			printf("APP\t%d\t%s\t%s\t%s\t%s\n", (int)installed, [bid UTF8String], [ver UTF8String],
+			    [name UTF8String], [app UTF8String]);
+		}
+	}
+	fflush(stdout);
+	fprintf(stderr, "hsreg: %d applications in %s%s", found, [root UTF8String], repair ? "" : "\n");
+	if (repair) {
+		fprintf(stderr, ", %d registered now\n", fixed);
+	}
+	return rc;
+}
+
 int
 main(int argc, char **argv)
 {
 	@autoreleasepool {
+		/* -L [root] / -A [root]: list / repair the user applications (see hs_scan) */
+		if (argc >= 2 && (strcmp(argv[1], "-L") == 0 || strcmp(argv[1], "-A") == 0)) {
+			NSString *root = argc >= 3 ? [NSString stringWithUTF8String:argv[2]] :
+			    @"/private/var/containers/Bundle/Application";
+			return hs_scan([NSClassFromString(@"LSApplicationWorkspace") defaultWorkspace], root,
+			    strcmp(argv[1], "-A") == 0, 501);
+		}
+
+		/* -B <bundleid>: the app's bundle container, from the container manager */
+		if (argc >= 3 && strcmp(argv[1], "-B") == 0) {
+			return hs_bundle_container([NSString stringWithUTF8String:argv[2]]);
+		}
+
+		/* -X <bundleid>: uninstall a containerized (user) application */
+		if (argc >= 3 && strcmp(argv[1], "-X") == 0) {
+			return hs_unregister_containerized([NSClassFromString(@"LSApplicationWorkspace") defaultWorkspace],
+			    [NSString stringWithUTF8String:argv[2]], 501);
+		}
+
 		/* -Q <bundleid>: dump the LSApplicationProxy state for an app (why FrontBoard may refuse it). */
 		if (argc >= 3 && strcmp(argv[1], "-Q") == 0) {
 			NSString *bid = [NSString stringWithUTF8String:argv[2]];
@@ -342,7 +514,7 @@ main(int argc, char **argv)
 		unsigned long long appType = 0;
 		BOOL isContainerized = YES;
 		unsigned int uid = 501;
-		const char *method = "dict"; /* dict | array | infodicts */
+		const char *method = "array"; /* array | dict | infodicts | rebuild | rebuild-ii */
 		NSString *dataContainer = nil;
 
 		while (argi < argc && argv[argi][0] == '-') {
@@ -373,7 +545,12 @@ main(int argc, char **argv)
 			    "       hsreg -c [-t appType] [-U uid] [-n] [-m dict|array|infodicts] [-D dataContainerPath] /path/App.app\n"
 			    "  default: register (or -u unregister) via -[LSApplicationWorkspace registerApplication:]\n"
 			    "  -c: containerized register via registerContainerizedApplicationWithInstallInfo:\n"
-			    "      -t appType (default 0)  -U uid (default 501)  -n not-containerized  -D dataContainerURL\n");
+			    "      -t appType (default 0)  -U uid (default 501)  -n not-containerized  -D dataContainerURL\n"
+			    "       hsreg -L|-A [root]   list | register-missing user apps in root/<UUID>/*.app\n"
+			    "                            (default /private/var/containers/Bundle/Application)\n"
+			    "       hsreg -B bundleid    the app's bundle container (made by the container manager)\n"
+			    "       hsreg -X bundleid    uninstall a user app: unregister, remove its bundle + data containers\n"
+			    "       hsreg -Q bundleid    show LaunchServices' record   hsreg -O bundleid  open it\n");
 			return 2;
 		}
 
