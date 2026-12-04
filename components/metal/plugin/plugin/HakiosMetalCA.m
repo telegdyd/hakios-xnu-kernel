@@ -590,7 +590,7 @@ _Static_assert(sizeof(struct MTLTargetDeviceArch) == 24 && __builtin_offsetof(st
 	int _ycbcr;                         /* a two-plane surface read as RGBA8 converted from it: 0 not, 1 BT.601, 2 BT.709 */
 	BOOL _ycbcrFull;                    /* ... '420f' (full range) rather than '420v' (video range) */
 	MTLPixelFormat _ycbcrFormat;        /* ... and the private format it was asked as (500, 540), which it answers */
-	OSType _xr;                         /* an XR surface's layout ('w30r', 'w40a', 'b3a8') read through this XR texture, 0 not */
+	OSType _xr;                         /* a surface read as XR through this texture, in that layout ('w30r', 'w40a', 'b3a8'), 0 not */
 	void *_deallocBytes;
 	NSUInteger _deallocLength;
 }
@@ -618,9 +618,9 @@ static BOOL hm_gmem_on(void);                         /* metal_gmem=1: tiled ren
 static BOOL hm_binning_on(void);                      /* metal_gmem_binning=1: the hardware's binning in GMEM passes */
 static unsigned hm_gmem_off(void);                    /* metal_gmem_off=N: GMEM's refinements off, by bit */
 - (void)hakiosShadowYCbCr:(IOSurfaceRef)surface format:(MTLPixelFormat)format;
-- (void)hakiosShadowXR:(IOSurfaceRef)surface;
+- (void)hakiosShadowXR:(IOSurfaceRef)surface layout:(OSType)layout;
 static BOOL hm_xr_format(MTLPixelFormat f);   /* 550 to 555 */
-static BOOL hm_xr_layout(OSType t);           /* an XR surface's FourCC: 'w30r', 'w40a', 'b3a8' */
+static OSType hm_xr_layout(IOSurfaceRef s, MTLPixelFormat f);   /* how an XR texture of F reads S's bytes, 0 not at all */
 - (void)hakiosRefreshShadow;
 - (void)hakiosSetDeallocator:(void (^)(void *, NSUInteger))deallocator bytes:(void *)bytes length:(NSUInteger)length;
 - (unsigned)hakiosStorageKind;   /* metal_fps=timeline: 0 a surface's, else 1 + its storage mode */
@@ -4641,7 +4641,9 @@ hm_memoryless_give(hakios_metal_texture *t, unsigned type, unsigned format, unsi
 	 * so it is a copy of them refreshed when the surface changes and written back when drawn into (-hakiosShadowXR:,
 	 * hm_shadow_targets); a render target and shader writes are given whatever was asked, as for the copies below.
 	 */
-	if (hm_xr_format([descriptor pixelFormat]) && plane == 0 && hm_xr_layout(IOSurfaceGetPixelFormat(surface))) {
+	const OSType xrLayout = hm_xr_format([descriptor pixelFormat]) && plane == 0 ? hm_xr_layout(surface, [descriptor pixelFormat]) : 0;
+
+	if (xrLayout != 0) {
 		const MTLTextureUsage copyUsage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget | (usage & MTLTextureUsageShaderWrite);
 		hakios_metal_texture *copy = hakios_metal_texture_new_levels(_gpu, 2, (unsigned)[descriptor pixelFormat], (unsigned)[descriptor width],
 									     (unsigned)[descriptor height], 1, (unsigned)copyUsage);
@@ -4652,11 +4654,11 @@ hm_memoryless_give(hakios_metal_texture *t, unsigned type, unsigned format, unsi
 								    (unsigned long)[descriptor width], (unsigned long)[descriptor height],
 								    IOSurfaceGetID(surface), (unsigned long)[descriptor pixelFormat], hakios_metal_error()]);
 		}
-		HM_ONCE("an XR surface ('%c%c%c%c') as pixel format %lu is a copy of its rows, refreshed when it changes and written back "
-			"when drawn into\n", (char)(fourcc >> 24), (char)(fourcc >> 16), (char)(fourcc >> 8), (char)fourcc,
-			(unsigned long)[descriptor pixelFormat]);
+		HM_ONCE("an XR surface ('%c%c%c%c', read as '%c%c%c%c') as pixel format %lu is a copy of its rows, refreshed when it changes "
+			"and written back when drawn into\n", (char)(fourcc >> 24), (char)(fourcc >> 16), (char)(fourcc >> 8), (char)fourcc,
+			(char)(xrLayout >> 24), (char)(xrLayout >> 16), (char)(xrLayout >> 8), (char)xrLayout, (unsigned long)[descriptor pixelFormat]);
 		t = [[HakiosMetalTexture alloc] initWithHakiosDevice:self texture:copy descriptor:descriptor usage:copyUsage];
-		[t hakiosShadowXR:surface];
+		[t hakiosShadowXR:surface layout:xrLayout];
 		return t;
 	}
 	/*
@@ -5447,7 +5449,29 @@ static uint8_t hm_clamp8(float v) { return v <= 0 ? 0 : v >= 255 ? 255 : (uint8_
 #define HM_XR_B3A8 0x62336138u   /* 'b3a8': a 'w30r' plane and an A8 plane (RGB10A8_2P_XR10) */
 
 static BOOL hm_xr_format(MTLPixelFormat f) { return f >= 550 && f <= 555; }
-static BOOL hm_xr_layout(OSType t) { return t == HM_XR_W30R || t == HM_XR_W40A || t == HM_XR_B3A8; }
+/*
+ * How an XR texture of format F reads surface S. Metal takes a surface's bytes as the texture's format wherever a pixel
+ * is as many bytes, whatever the surface's FourCC says: Weather's astronomy view draws BGR10_XR_sRGB into 'BGRA'
+ * surfaces of its own (4 bytes a pixel) and samples them the same way. So the XR FourCCs are their own layouts, and
+ * otherwise one plane of 4-byte pixels is BGR10_XR's word ('w30r') and of 8-byte pixels BGRA10_XR's channels ('w40a').
+ */
+static OSType
+hm_xr_layout(IOSurfaceRef s, MTLPixelFormat f)
+{
+	const OSType fourcc = IOSurfaceGetPixelFormat(s);
+
+	if (fourcc == HM_XR_W30R || fourcc == HM_XR_W40A || fourcc == HM_XR_B3A8) {
+		return fourcc;
+	}
+	if (IOSurfaceGetPlaneCount(s) > 1) {
+		return 0;
+	}
+	const size_t element = IOSurfaceGetBytesPerElement(s);
+
+	if (element == 4 && (f == 554 || f == 555)) return HM_XR_W30R;
+	if (element == 8 && (f == 552 || f == 553)) return HM_XR_W40A;
+	return 0;
+}
 /* the texture's CPU pixel, Metal's layout for its format: 4 bytes for BGR10_XR (554, 555), 8 for the rest */
 static size_t hm_xr_texel(MTLPixelFormat f) { return f == 554 || f == 555 ? 4 : 8; }
 
@@ -5544,9 +5568,9 @@ hm_xr_to_surface(OSType layout, const uint8_t *in, size_t texel, uint8_t *p0, ui
 	}
 }
 
-- (void)hakiosShadowXR:(IOSurfaceRef)surface
+- (void)hakiosShadowXR:(IOSurfaceRef)surface layout:(OSType)layout
 {
-	_xr = IOSurfaceGetPixelFormat(surface);
+	_xr = layout;
 	[self hakiosShadow:surface];
 }
 
