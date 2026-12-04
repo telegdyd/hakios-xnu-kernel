@@ -1305,6 +1305,39 @@ TEST(a_1d_texture_views_as_a_one_slice_1d_array) {
     CHECK_EQ((s.dword[5] & A6XX_TEX_CONST_5_DEPTH__MASK) >> A6XX_TEX_CONST_5_DEPTH__SHIFT, 1u);
 }
 
+// A slice of a 1D array as 1D (Weather's astronomy view reads its R32Float and RGBA16Float tables so): every slice
+// there is to ask for, each one row a slice apart; a run of slices as a 1D array; past the last slice refused.
+TEST(a_1d_arrays_slice_views_as_1d) {
+    Rig r;
+    std::string why;
+    TextureDesc d;
+    d.type = TextureType::k1DArray;
+    d.format = PixelFormat::kR32Float;
+    d.width = 128;
+    d.height = 1;
+    d.depth = 3;
+    auto t = Texture::make(r.gpu, d, &why);
+    CHECK(t != nullptr);
+    if (t == nullptr) return;
+    for (uint32_t s = 0; s < 3; s++) {
+        auto v = Texture::view(t, PixelFormat::kR32Float, TextureType::k1D, 0, 1, s, 1, &why);
+        CHECK(v != nullptr);
+        if (v == nullptr) return;
+        CHECK(v->type() == TextureType::k1D);
+        CHECK_EQ(v->width(), 128u);
+        CHECK_EQ(v->height(), 1u);
+        CHECK_EQ(v->gpuAddress(), t->gpuAddress() + s * t->sliceBytes());
+    }
+    auto run = Texture::view(t, PixelFormat::kR32Float, TextureType::k1DArray, 0, 1, 1, 2, &why);
+    CHECK(run != nullptr);
+    if (run != nullptr) {
+        CHECK(run->type() == TextureType::k1DArray);
+        CHECK_EQ(run->depth(), 2u);
+        CHECK_EQ(run->gpuAddress(), t->gpuAddress() + t->sliceBytes());
+    }
+    CHECK(Texture::view(t, PixelFormat::kR32Float, TextureType::k1D, 0, 1, 3, 1, &why) == nullptr);
+}
+
 // The stencil plane of a Depth32Float_Stencil8 texture as an X32_Stencil8 view: FMT6_8_UINT at the S8 plane's address
 // (past the depth plane), its 128-aligned pitch, tiled, PITCHALIGN 1. Of a Depth32Float texture without one, refused.
 TEST(a_stencil_view_reads_the_s8_plane) {

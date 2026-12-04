@@ -1233,6 +1233,7 @@ std::shared_ptr<Texture> Texture::wrapSurface(Gpu& gpu, uint32_t surfaceId, cons
         {0x52474241u, 4},   // 'RGBA'
         {0x4c413038u, 2},   // 'LA08'
         {0x4c303038u, 1},   // 'L008'
+        {0x41303038u, 1},   // 'A008': alpha alone (Weather's sky masks, which backboardd reads as A8Unorm)
         {0x4c303068u, 2},   // 'L00h': one half
         {0x4c303066u, 4},   // 'L00f': one float
         {0x32433068u, 4},   // '2C0h': two halves
@@ -1251,7 +1252,7 @@ std::shared_ptr<Texture> Texture::wrapSurface(Gpu& gpu, uint32_t surfaceId, cons
     const bool rowFits = uint64_t(desc.width) * info->bytesPerPixel <= uint64_t(s.width) * surfaceBytes;
     if (s.pixelFormat != 0 && !(surfaceBytes != 0 && plainColour && (info->bytesPerPixel == surfaceBytes || (info->bytesPerPixel > surfaceBytes && rowFits)))) {
         refuse(why, name + "'s pixel format " + n(s.pixelFormat) + " is not " + info->name + "'s: a surface is read in a colour format of the bytes a "
-                        "pixel its FourCC names ('BGRA' and 'RGBA' 4, 'LA08' and 'L00h' 2, 'L008' 1, 'L00f' 4, 'RGhA' 8, 'RGfA' 16 ...)");
+                        "pixel its FourCC names ('BGRA' and 'RGBA' 4, 'LA08' and 'L00h' 2, 'L008' and 'A008' 1, 'L00f' 4, 'RGhA' 8, 'RGfA' 16 ...)");
         return nullptr;
     }
     // the rows: RB_MRT_PITCH and TEX_CONST_2's pitch are in 64-byte units and the RB/TP want the start 64-aligned
@@ -1368,7 +1369,8 @@ std::shared_ptr<Texture> Texture::view(const std::shared_ptr<Texture>& parent, P
         return t;
     }
     const FormatInfo* info = formatInfo(format);
-    const bool layered = p.type() == TextureType::k2DArray || p.type() == TextureType::kCube || p.type() == TextureType::kCubeArray;
+    const bool layered = p.type() == TextureType::k2DArray || p.type() == TextureType::kCube || p.type() == TextureType::kCubeArray ||
+                         p.type() == TextureType::k1DArray;
     const uint32_t parentSlices = layered ? p.depth() : 1;
     const std::string asked = "a view in pixel format " + n(uint32_t(format)) + ", type " + n(uint32_t(type)) + ", levels " + n(baseLevel) + "+" + n(levels) +
                               ", slices " + n(baseSlice) + "+" + n(slices) + " of a " + p.info().name + " texture of type " + n(uint32_t(p.type())) + " with " +
@@ -1430,8 +1432,10 @@ std::shared_ptr<Texture> Texture::view(const std::shared_ptr<Texture>& parent, P
         return t;
     }
     // one level as a 2D texture: level L's rows, at its pitch, are a one-level 2D layout of their own (the TP reads a
-    // single level by PITCH alone); of a layered parent that has the one level, slice BASE_SLICE's rows
-    if (type == TextureType::k2D && levels == 1 && slices == 1 && !p.info().depth && (p.type() == TextureType::k2D || layered)) {
+    // single level by PITCH alone); of a layered parent that has the one level, slice BASE_SLICE's rows -- and one slice
+    // of a 1D array as 1D, its one row (Weather's astronomy view reads its 1D-array tables a slice at a time)
+    if (levels == 1 && slices == 1 && !p.info().depth &&
+        ((type == TextureType::k2D && (p.type() == TextureType::k2D || layered)) || (type == TextureType::k1D && p.type() == TextureType::k1DArray))) {
         const TextureLevel L = p.level(baseLevel);
         d.width = L.width;
         d.height = L.height;
@@ -1479,7 +1483,8 @@ std::shared_ptr<Texture> Texture::view(const std::shared_ptr<Texture>& parent, P
     // the parent's are (sliceBytes holds every level of a layer)
     const bool square = p.width() == p.height();
     if (layered && ((baseLevel == 0 && levels == p.levels()) || levels == 1) &&
-        (type == TextureType::k2DArray || (type == TextureType::kCube && slices == 6 && square) ||
+        ((type == TextureType::k2DArray && p.type() != TextureType::k1DArray) || (type == TextureType::k1DArray && p.type() == TextureType::k1DArray) ||
+         (type == TextureType::kCube && slices == 6 && square) ||
          (type == TextureType::kCubeArray && slices % 6 == 0 && square))) {
         const TextureLevel L = p.level(baseLevel);
         d.depth = slices;

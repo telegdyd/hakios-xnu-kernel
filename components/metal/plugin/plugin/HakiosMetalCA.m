@@ -961,6 +961,7 @@ hm_layout_rows(HakiosMetalTextureLayout *l, unsigned bw, unsigned bh, unsigned b
 	NSString *_label;
 	NSUInteger _count;
 	NSUInteger *_ids, *_offsets, *_lengths;   /* by position, sorted by id: the member's id, byte offset, array length */
+	NSUInteger *_sizes;                       /* ... and the bytes of one element: 8 for a resource, an inline constant's own */
 	NSUInteger _length;
 	id _buffer;
 	NSUInteger _base;
@@ -970,6 +971,35 @@ hm_layout_rows(HakiosMetalTextureLayout *l, unsigned bw, unsigned bh, unsigned b
 - (void)hakiosSetSource:(const char *)source;
 - (instancetype)initWithDevice:(id)device ids:(const unsigned *)ids offsets:(const unsigned *)offsets count:(NSUInteger)count;
 @end
+
+/* the bytes and alignment of one element of an argument buffer member of type T, as MSL lays a struct out (a 3-vector
+ * as large as a 4-vector, a matrix its columns): an inline constant's own; 8 for a resource and whatever else */
+static NSUInteger
+hm_arg_size(MTLDataType t, NSUInteger *align)
+{
+	NSUInteger scalar = 0, n = 0, columns = 1;
+
+	if (t >= MTLDataTypeFloat && t <= MTLDataTypeFloat4) { scalar = 4; n = t - MTLDataTypeFloat + 1; }
+	else if (t >= MTLDataTypeFloat2x2 && t <= MTLDataTypeFloat4x4) { scalar = 4; columns = 2 + (t - MTLDataTypeFloat2x2) / 3; n = 2 + (t - MTLDataTypeFloat2x2) % 3; }
+	else if (t >= MTLDataTypeHalf && t <= MTLDataTypeHalf4) { scalar = 2; n = t - MTLDataTypeHalf + 1; }
+	else if (t >= MTLDataTypeHalf2x2 && t <= MTLDataTypeHalf4x4) { scalar = 2; columns = 2 + (t - MTLDataTypeHalf2x2) / 3; n = 2 + (t - MTLDataTypeHalf2x2) % 3; }
+	else if (t >= MTLDataTypeInt && t <= MTLDataTypeInt4) { scalar = 4; n = t - MTLDataTypeInt + 1; }
+	else if (t >= MTLDataTypeUInt && t <= MTLDataTypeUInt4) { scalar = 4; n = t - MTLDataTypeUInt + 1; }
+	else if (t >= MTLDataTypeShort && t <= MTLDataTypeShort4) { scalar = 2; n = t - MTLDataTypeShort + 1; }
+	else if (t >= MTLDataTypeUShort && t <= MTLDataTypeUShort4) { scalar = 2; n = t - MTLDataTypeUShort + 1; }
+	else if (t >= MTLDataTypeChar && t <= MTLDataTypeChar4) { scalar = 1; n = t - MTLDataTypeChar + 1; }
+	else if (t >= MTLDataTypeUChar && t <= MTLDataTypeUChar4) { scalar = 1; n = t - MTLDataTypeUChar + 1; }
+	else if (t >= MTLDataTypeBool && t <= MTLDataTypeBool4) { scalar = 1; n = t - MTLDataTypeBool + 1; }
+	else if (t >= MTLDataTypeLong && t <= MTLDataTypeLong4) { scalar = 8; n = t - MTLDataTypeLong + 1; }
+	else if (t >= MTLDataTypeULong && t <= MTLDataTypeULong4) { scalar = 8; n = t - MTLDataTypeULong + 1; }
+	if (scalar == 0) {
+		*align = 8;
+		return 8;
+	}
+	const NSUInteger vector = scalar * (n == 3 ? 4 : n);
+	*align = vector;
+	return vector * columns;
+}
 
 @implementation HakiosMetalArgumentEncoder
 HM_REFUSES_OUT_LOUD
@@ -991,13 +1021,20 @@ HM_REFUSES_OUT_LOUD
 	_ids = calloc(_count + 1, sizeof(NSUInteger));
 	_offsets = calloc(_count + 1, sizeof(NSUInteger));
 	_lengths = calloc(_count + 1, sizeof(NSUInteger));
+	_sizes = calloc(_count + 1, sizeof(NSUInteger));
+	NSUInteger structAlign = 8;
 	for (NSUInteger i = 0; i < _count; i++) {
 		MTLArgumentDescriptor *d = sorted[i];
+		NSUInteger align = 8;
 		_ids[i] = [d index];
+		_sizes[i] = hm_arg_size([d dataType], &align);
+		_length = (_length + align - 1) / align * align;
+		structAlign = MAX(structAlign, align);
 		_offsets[i] = _length;
 		_lengths[i] = [d arrayLength] != 0 ? [d arrayLength] : 1;
-		_length += 8 * _lengths[i];
+		_length += _sizes[i] * _lengths[i];
 	}
+	_length = (_length + structAlign - 1) / structAlign * structAlign;
 	return self;
 }
 
@@ -1012,10 +1049,12 @@ HM_REFUSES_OUT_LOUD
 	_ids = calloc(_count + 1, sizeof(NSUInteger));
 	_offsets = calloc(_count + 1, sizeof(NSUInteger));
 	_lengths = calloc(_count + 1, sizeof(NSUInteger));
+	_sizes = calloc(_count + 1, sizeof(NSUInteger));
 	for (NSUInteger i = 0; i < _count; i++) {
 		_ids[i] = ids[i];
 		_offsets[i] = offsets[i];
 		_lengths[i] = 1;
+		_sizes[i] = 8;
 		_length = MAX(_length, (NSUInteger)offsets[i] + 8);
 	}
 	return self;
@@ -1026,6 +1065,7 @@ HM_REFUSES_OUT_LOUD
 	free(_ids);
 	free(_offsets);
 	free(_lengths);
+	free(_sizes);
 	[_buffer release];
 	[_label release];
 	[_device release];
@@ -1061,8 +1101,8 @@ HM_REFUSES_OUT_LOUD
 	}
 	for (NSUInteger i = 0; i < _count; i++) {
 		if (index >= _ids[i] && index < _ids[i] + _lengths[i]) {
-			const NSUInteger at = _base + _offsets[i] + 8 * (index - _ids[i] + element);
-			if (at + 8 > [(id<MTLBuffer>)_buffer length]) return NULL;
+			const NSUInteger at = _base + _offsets[i] + _sizes[i] * (index - _ids[i] + element);
+			if (at + _sizes[i] > [(id<MTLBuffer>)_buffer length]) return NULL;
 			return (uint64_t *)((uint8_t *)[(id<MTLBuffer>)_buffer contents] + at);
 		}
 	}
@@ -1114,11 +1154,11 @@ HM_REFUSES_OUT_LOUD
 	for (NSUInteger i = 0; i < range.length; i++) [self setSamplerState:samplers[i] atIndex:range.location + i];
 }
 
+/* an inline constant's bytes in the buffer set above: a descriptor array's encoder gives each constant member its own
+ * size and alignment (hm_arg_size), as the shader's struct has it */
 - (void *)constantDataAtIndex:(NSUInteger)index
 {
-	hm_print("refused: -[MTLArgumentEncoder constantDataAtIndex:%lu]: inlined constant data has no place in the eight-bytes-a-member "
-		 "layout; it returns NULL\n", (unsigned long)index);
-	return NULL;
+	return [self hakiosSlot:index element:0];
 }
 
 - (id)newArgumentEncoderForBufferAtIndex:(NSUInteger)index
