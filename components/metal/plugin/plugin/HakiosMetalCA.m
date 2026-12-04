@@ -590,6 +590,7 @@ _Static_assert(sizeof(struct MTLTargetDeviceArch) == 24 && __builtin_offsetof(st
 	int _ycbcr;                         /* a two-plane surface read as RGBA8 converted from it: 0 not, 1 BT.601, 2 BT.709 */
 	BOOL _ycbcrFull;                    /* ... '420f' (full range) rather than '420v' (video range) */
 	MTLPixelFormat _ycbcrFormat;        /* ... and the private format it was asked as (500, 540), which it answers */
+	OSType _xr;                         /* an XR surface's layout ('w30r', 'w40a', 'b3a8') read through this XR texture, 0 not */
 	void *_deallocBytes;
 	NSUInteger _deallocLength;
 }
@@ -617,6 +618,9 @@ static BOOL hm_gmem_on(void);                         /* metal_gmem=1: tiled ren
 static BOOL hm_binning_on(void);                      /* metal_gmem_binning=1: the hardware's binning in GMEM passes */
 static unsigned hm_gmem_off(void);                    /* metal_gmem_off=N: GMEM's refinements off, by bit */
 - (void)hakiosShadowYCbCr:(IOSurfaceRef)surface format:(MTLPixelFormat)format;
+- (void)hakiosShadowXR:(IOSurfaceRef)surface;
+static BOOL hm_xr_format(MTLPixelFormat f);   /* 550 to 555 */
+static BOOL hm_xr_layout(OSType t);           /* an XR surface's FourCC: 'w30r', 'w40a', 'b3a8' */
 - (void)hakiosRefreshShadow;
 - (void)hakiosSetDeallocator:(void (^)(void *, NSUInteger))deallocator bytes:(void *)bytes length:(NSUInteger)length;
 - (unsigned)hakiosStorageKind;   /* metal_fps=timeline: 0 a surface's, else 1 + its storage mode */
@@ -3005,6 +3009,14 @@ hm_own_cache_dir(const char *dir)
  * does ask, not what keeps backboardd going. */
 - (BOOL)supportsRenderTargetTextureRotation { return NO; }
 
+/* The XR formats (550 to 555): what CAMetalLayer asks before it takes one as its pixel format
+ * (layer_private_check_pixel_format), raising CAMetalLayerInvalid "unsupported extended range format" on NO -- which
+ * _MTLDevice's default answered, and Weather's sky (WeatherUI's astronomy view) died of at every start. They are served:
+ * an XR texture is RGBA16Float underneath (hakios-metal's texture.hpp), its CPU rows converted, and one over an XR
+ * surface ('w30r', 'w40a', 'b3a8': a drawable's, or a layer's contents in backboardd) is a copy refreshed from the
+ * surface and written back into it (-hakiosShadowXR:). */
+- (BOOL)supportsExtendedXR10Formats { return YES; }
+
 /* where a texture over a buffer's bytes may start, and its rows' pitch: what the texture processor takes from memory as
  * it lies (-[HakiosMetalBuffer newTextureWithDescriptor:offset:bytesPerRow:]). IconRendering lays its textures out by
  * these; the zeros a missing method returned told it any offset would do. */
@@ -4624,6 +4636,30 @@ hm_memoryless_give(hakios_metal_texture *t, unsigned type, unsigned format, unsi
 	}
 	usage &= MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget;
 	/*
+	 * An XR surface as an XR texture: a CAMetalLayer's drawable of an XR pixel format (Weather's sky), or such a layer's
+	 * contents composited by backboardd. The texture is RGBA16Float underneath and cannot lie over the surface's rows,
+	 * so it is a copy of them refreshed when the surface changes and written back when drawn into (-hakiosShadowXR:,
+	 * hm_shadow_targets); a render target and shader writes are given whatever was asked, as for the copies below.
+	 */
+	if (hm_xr_format([descriptor pixelFormat]) && plane == 0 && hm_xr_layout(IOSurfaceGetPixelFormat(surface))) {
+		const MTLTextureUsage copyUsage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget | (usage & MTLTextureUsageShaderWrite);
+		hakios_metal_texture *copy = hakios_metal_texture_new_levels(_gpu, 2, (unsigned)[descriptor pixelFormat], (unsigned)[descriptor width],
+									     (unsigned)[descriptor height], 1, (unsigned)copyUsage);
+		const OSType fourcc = IOSurfaceGetPixelFormat(surface);
+
+		if (copy == NULL) {
+			return hm_refuse_texture([NSString stringWithFormat:@"a %lux%lu copy of XR surface %u, pixel format %lu: %s",
+								    (unsigned long)[descriptor width], (unsigned long)[descriptor height],
+								    IOSurfaceGetID(surface), (unsigned long)[descriptor pixelFormat], hakios_metal_error()]);
+		}
+		HM_ONCE("an XR surface ('%c%c%c%c') as pixel format %lu is a copy of its rows, refreshed when it changes and written back "
+			"when drawn into\n", (char)(fourcc >> 24), (char)(fourcc >> 16), (char)(fourcc >> 8), (char)fourcc,
+			(unsigned long)[descriptor pixelFormat]);
+		t = [[HakiosMetalTexture alloc] initWithHakiosDevice:self texture:copy descriptor:descriptor usage:copyUsage];
+		[t hakiosShadowXR:surface];
+		return t;
+	}
+	/*
 	 * A framebuffer with a rotation (MTLTextureDescriptor's private -rotation, 1 to 3 quarter turns): backboardd makes
 	 * one when an application turns the screen, a 2436 x 1125 texture over the 1125 x 2436 display surface, and draws
 	 * it landscape whatever the device answers for render target rotation. The RB writes rows as they lie, so it draws
@@ -5281,6 +5317,10 @@ HM_REFUSES_OUT_LOUD
 	if (!_shadow || _iosurface == NULL || (_usage & (MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget)) == 0) {
 		return;
 	}
+	if (_xr != 0) {
+		[self hakiosEncodeXR];   /* (the same merge, through the XR layouts) */
+		return;
+	}
 	/* Only the bytes the GPU changed from the base go back. CoreAnimation draws one surface (the App Library's
 	 * snapshot) in several passes through several textures, each a copy of its own, and the next pass's copy is taken
 	 * when it is encoded -- before the last one's command buffer has written back when the GPU is busy. Writing a
@@ -5394,6 +5434,237 @@ static uint8_t hm_clamp8(float v) { return v <= 0 ? 0 : v >= 255 ? 255 : (uint8_
 	free(rows);
 }
 
+/*
+ * An XR surface read and drawn through an XR texture (550 to 555). The A730 has no XR format: hakios-metal keeps the
+ * texture as RGBA16Float and converts Metal's XR rows on the way in and out (its texture.hpp), so the texture cannot lie
+ * over the surface's memory. It is a copy, made again from the surface when its seed moves and written back when a pass
+ * or kernel has drawn into it, as the copies above are. Between the surface's layout and the texture's, only the
+ * packing differs, code for code: a 'w30r' surface sampled as BGRA10_XR gains alpha 1.0 (code 894); a 'b3a8' surface's
+ * A8 plane is the alpha code 384 + 2a, exact both ways.
+ */
+#define HM_XR_W30R 0x77333072u   /* 'w30r': B, G, R codes in bits 0-9, 10-19, 20-29 of a 32-bit word (BGR10_XR) */
+#define HM_XR_W40A 0x77343061u   /* 'w40a': B, G, R, A codes in the top 10 bits of 16-bit channels (BGRA10_XR) */
+#define HM_XR_B3A8 0x62336138u   /* 'b3a8': a 'w30r' plane and an A8 plane (RGB10A8_2P_XR10) */
+
+static BOOL hm_xr_format(MTLPixelFormat f) { return f >= 550 && f <= 555; }
+static BOOL hm_xr_layout(OSType t) { return t == HM_XR_W30R || t == HM_XR_W40A || t == HM_XR_B3A8; }
+/* the texture's CPU pixel, Metal's layout for its format: 4 bytes for BGR10_XR (554, 555), 8 for the rest */
+static size_t hm_xr_texel(MTLPixelFormat f) { return f == 554 || f == 555 ? 4 : 8; }
+
+/* plane I's memory and row pitch (a surface of one plane counts as plane 0) */
+static uint8_t *
+hm_xr_plane(IOSurfaceRef s, size_t i, size_t *rowBytes, size_t *rows)
+{
+	if (IOSurfaceGetPlaneCount(s) == 0) {
+		*rowBytes = IOSurfaceGetBytesPerRow(s);
+		*rows = IOSurfaceGetHeight(s);
+		return i == 0 ? IOSurfaceGetBaseAddress(s) : NULL;
+	}
+	*rowBytes = IOSurfaceGetBytesPerRowOfPlane(s, i);
+	*rows = IOSurfaceGetHeightOfPlane(s, i);
+	return IOSurfaceGetBaseAddressOfPlane(s, i);
+}
+
+/* every byte of the surface, its planes one after another: what -hakiosWriteBackShadow compares against */
+static size_t
+hm_xr_bytes(IOSurfaceRef s, OSType layout)
+{
+	size_t row, rows, total;
+
+	(void)hm_xr_plane(s, 0, &row, &rows);
+	total = row * rows;
+	if (layout == HM_XR_B3A8) {
+		(void)hm_xr_plane(s, 1, &row, &rows);
+		total += row * rows;
+	}
+	return total;
+}
+
+/* N pixels of the surface's layout (P0, and P1 the A8 plane's row) as the texture's */
+static void
+hm_xr_from_surface(OSType layout, const uint8_t *p0, const uint8_t *p1, uint8_t *out, size_t texel, size_t n)
+{
+	for (size_t i = 0; i < n; i++) {
+		uint32_t b, g, r, a;
+
+		if (layout == HM_XR_W40A) {
+			uint16_t c[4];
+
+			memcpy(c, p0 + 8 * i, 8);
+			b = c[0] >> 6, g = c[1] >> 6, r = c[2] >> 6, a = c[3] >> 6;
+		} else {
+			uint32_t w;
+
+			memcpy(&w, p0 + 4 * i, 4);
+			b = w & 0x3ff, g = (w >> 10) & 0x3ff, r = (w >> 20) & 0x3ff;
+			a = layout == HM_XR_B3A8 ? 384 + 2u * p1[i] : 894;
+		}
+		if (texel == 4) {
+			const uint32_t w = b | g << 10 | r << 20;
+
+			memcpy(out + 4 * i, &w, 4);
+		} else {
+			const uint16_t c[4] = {(uint16_t)(b << 6), (uint16_t)(g << 6), (uint16_t)(r << 6), (uint16_t)(a << 6)};
+
+			memcpy(out + 8 * i, c, 8);
+		}
+	}
+}
+
+/* ... and back: N pixels of the texture's into the surface's layout (P1: the A8 plane's row, for 'b3a8') */
+static void
+hm_xr_to_surface(OSType layout, const uint8_t *in, size_t texel, uint8_t *p0, uint8_t *p1, size_t n)
+{
+	for (size_t i = 0; i < n; i++) {
+		uint32_t b, g, r, a;
+
+		if (texel == 4) {
+			uint32_t w;
+
+			memcpy(&w, in + 4 * i, 4);
+			b = w & 0x3ff, g = (w >> 10) & 0x3ff, r = (w >> 20) & 0x3ff, a = 894;
+		} else {
+			uint16_t c[4];
+
+			memcpy(c, in + 8 * i, 8);
+			b = c[0] >> 6, g = c[1] >> 6, r = c[2] >> 6, a = c[3] >> 6;
+		}
+		if (layout == HM_XR_W40A) {
+			const uint16_t c[4] = {(uint16_t)(b << 6), (uint16_t)(g << 6), (uint16_t)(r << 6), (uint16_t)(a << 6)};
+
+			memcpy(p0 + 8 * i, c, 8);
+		} else {
+			const uint32_t w = b | g << 10 | r << 20;
+
+			memcpy(p0 + 4 * i, &w, 4);
+			if (layout == HM_XR_B3A8) {
+				p1[i] = a <= 384 ? 0 : a >= 894 ? 255 : (uint8_t)((a - 384 + 1) / 2);
+			}
+		}
+	}
+}
+
+- (void)hakiosShadowXR:(IOSurfaceRef)surface
+{
+	_xr = IOSurfaceGetPixelFormat(surface);
+	[self hakiosShadow:surface];
+}
+
+/* the surface (locked by the caller) into the texture, and its bytes kept as the base a write-back compares with */
+- (void)hakiosDecodeXR
+{
+	const size_t w = hakios_metal_texture_width(_texture), h = hakios_metal_texture_height(_texture);
+	const size_t texel = hm_xr_texel([self pixelFormat]);
+	size_t row0, rows0, row1 = 0, rows1 = 0;
+	const uint8_t *p0 = hm_xr_plane(_iosurface, 0, &row0, &rows0);
+	const uint8_t *p1 = _xr == HM_XR_B3A8 ? hm_xr_plane(_iosurface, 1, &row1, &rows1) : NULL;
+
+	if (p0 == NULL || (_xr == HM_XR_B3A8 && p1 == NULL) || rows0 < h || (p1 != NULL && rows1 < h)) {
+		HM_ONCE("refused: an XR surface's rows (%zu of %zu bytes) do not hold a %zux%zu texture\n", rows0, row0, w, h);
+		return;
+	}
+	if ((_xr == HM_XR_W30R && texel == 4) || (_xr == HM_XR_W40A && texel == 8)) {
+		/* the same layout: the surface's rows are Metal's for the texture's format, converted by the core as they are */
+		(void)hakios_metal_texture_replace(_texture, 0, 0, (unsigned)w, (unsigned)h, p0, (uint64_t)row0);
+	} else {
+		uint8_t *rows = malloc(w * texel * h);
+
+		if (rows == NULL) {
+			return;
+		}
+		for (size_t j = 0; j < h; j++) {
+			hm_xr_from_surface(_xr, p0 + j * row0, p1 != NULL ? p1 + j * row1 : NULL, rows + j * w * texel, texel, w);
+		}
+		(void)hakios_metal_texture_replace(_texture, 0, 0, (unsigned)w, (unsigned)h, rows, (uint64_t)(w * texel));
+		free(rows);
+	}
+	if ((_usage & (MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget)) != 0) {
+		const size_t bytes = hm_xr_bytes(_iosurface, _xr);
+
+		if (_shadowBase == NULL) {
+			_shadowBase = malloc(bytes);
+		}
+		if (_shadowBase != NULL) {
+			memcpy(_shadowBase, p0, row0 * rows0);
+			if (p1 != NULL) {
+				memcpy(_shadowBase + row0 * rows0, p1, row1 * rows1);
+			}
+		}
+	}
+}
+
+/* what was drawn into the texture back into the surface: only the bytes that differ from the base, as for the copies
+ * above (passes into different parts of one surface through different textures merge) */
+- (void)hakiosEncodeXR
+{
+	const size_t w = hakios_metal_texture_width(_texture), h = hakios_metal_texture_height(_texture);
+	const size_t texel = hm_xr_texel([self pixelFormat]);
+	const double began = hm_now();
+
+	if (IOSurfaceLock(_iosurface, 0, NULL) != kIOReturnSuccess) {
+		return;
+	}
+	size_t row0, rows0, row1 = 0, rows1 = 0;
+	uint8_t *p0 = hm_xr_plane(_iosurface, 0, &row0, &rows0);
+	uint8_t *p1 = _xr == HM_XR_B3A8 ? hm_xr_plane(_iosurface, 1, &row1, &rows1) : NULL;
+	const size_t size0 = row0 * rows0, bytes = size0 + row1 * rows1;
+	uint8_t *now = malloc(bytes), *drawn = malloc(w * texel * h);
+
+	if (now == NULL || drawn == NULL || p0 == NULL || (_xr == HM_XR_B3A8 && p1 == NULL) || rows0 < h || (p1 != NULL && rows1 < h) ||
+	    hakios_metal_texture_read(_texture, 0, 0, (unsigned)w, (unsigned)h, drawn, (uint64_t)(w * texel)) != 0) {
+		IOSurfaceUnlock(_iosurface, 0, NULL);
+		free(now);
+		free(drawn);
+		return;
+	}
+	/* (the base, or the surface itself: the rows' padding and anything right of or below the texture stay as they were) */
+	if (_shadowBase != NULL) {
+		memcpy(now, _shadowBase, bytes);
+	} else {
+		memcpy(now, p0, size0);
+		if (p1 != NULL) {
+			memcpy(now + size0, p1, row1 * rows1);
+		}
+	}
+	for (size_t j = 0; j < h; j++) {
+		hm_xr_to_surface(_xr, drawn + j * w * texel, texel, now + j * row0, p1 != NULL ? now + size0 + j * row1 : NULL, w);
+	}
+	free(drawn);
+	if (_shadowBase == NULL) {
+		memcpy(p0, now, size0);
+		if (p1 != NULL) {
+			memcpy(p1, now + size0, row1 * rows1);
+		}
+	} else {
+		/* eight bytes at a time, then the tail */
+		for (size_t plane = 0; plane < (p1 != NULL ? 2u : 1u); plane++) {
+			const size_t off = plane == 0 ? 0 : size0, len = plane == 0 ? size0 : row1 * rows1;
+			uint8_t *dst = plane == 0 ? p0 : p1;
+			size_t i = 0;
+
+			for (; i + 8 <= len; i += 8) {
+				uint64_t a, b;
+
+				memcpy(&a, now + off + i, 8);
+				memcpy(&b, _shadowBase + off + i, 8);
+				if (a != b) {
+					memcpy(dst + i, now + off + i, 8);
+				}
+			}
+			for (; i < len; i++) {
+				if (now[off + i] != _shadowBase[off + i]) {
+					dst[i] = now[off + i];
+				}
+			}
+		}
+	}
+	IOSurfaceUnlock(_iosurface, 0, NULL);
+	free(_shadowBase);
+	_shadowBase = now;
+	_shadowSeed = IOSurfaceGetSeed(_iosurface);
+	hm_fps_shadow(NO, hm_now() - began);
+}
+
 - (void)hakiosRefreshShadow
 {
 	if (_parent != nil) {
@@ -5411,6 +5682,8 @@ static uint8_t hm_clamp8(float v) { return v <= 0 ? 0 : v >= 255 ? 255 : (uint8_
 	const double began = hm_now();
 	if (_ycbcr != 0) {
 		[self hakiosConvertYCbCr];
+	} else if (_xr != 0) {
+		[self hakiosDecodeXR];
 	} else {
 		(void)hakios_metal_texture_replace(_texture, 0, 0, hakios_metal_texture_width(_texture), hakios_metal_texture_height(_texture),
 						   IOSurfaceGetBaseAddress(_iosurface), (uint64_t)IOSurfaceGetBytesPerRow(_iosurface));

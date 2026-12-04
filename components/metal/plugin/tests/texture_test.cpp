@@ -1337,21 +1337,23 @@ TEST(a_stencil_view_reads_the_s8_plane) {
     CHECK(depthOnly != nullptr && Texture::view(depthOnly, PixelFormat::kX32Stencil8, TextureType::k2D, 0, 1, 0, 1, &why) == nullptr);
 }
 
-// The XR formats CoreAnimation's Apple4 path draws into (550, 552, 554): RGBA16Float underneath, which every XR value
-// fits exactly. A render target, sampled and stored as that; 554 reads alpha as one. CPU rows, a buffer under one and
-// a view as another format are refused by name, since the bytes are not Metal's layout.
-TEST(an_xr_texture_is_rgba16float_underneath_and_the_gpus_alone) {
+// The XR formats (550 to 555): RGBA16Float underneath, which every XR value fits exactly. A render target, sampled and
+// stored as that; 554 and 555 read alpha as one. A view as another format is refused by name, since the bytes are not
+// Metal's layout; CPU rows are converted (the next test).
+TEST(an_xr_texture_is_rgba16float_underneath) {
     using namespace a6xx;
     Rig r;
     std::string why;
-    for (PixelFormat pf : {PixelFormat::kRGB10A8_2P_XR10, PixelFormat::kBGRA10_XR, PixelFormat::kBGR10_XR}) {
+    for (PixelFormat pf : {PixelFormat::kRGB10A8_2P_XR10, PixelFormat::kRGB10A8_2P_XR10_sRGB, PixelFormat::kBGRA10_XR, PixelFormat::kBGRA10_XR_sRGB,
+                           PixelFormat::kBGR10_XR, PixelFormat::kBGR10_XR_sRGB}) {
         const FormatInfo* f = formatInfo(pf);
         CHECK(f != nullptr);
         if (f == nullptr) continue;
         CHECK(f->extendedRange);
         CHECK_EQ(uint32_t(f->fmt6), uint32_t(FMT6_16_16_16_16_FLOAT));
         CHECK_EQ(f->bytesPerPixel, 8u);
-        CHECK_EQ(f->hasAlpha, pf != PixelFormat::kBGR10_XR);
+        CHECK_EQ(f->hasAlpha, pf != PixelFormat::kBGR10_XR && pf != PixelFormat::kBGR10_XR_sRGB);
+        CHECK(!f->srgb);   // (stored linear: no SRGB bit)
         TextureDesc d;
         d.format = pf;
         d.width = 16;
@@ -1362,16 +1364,77 @@ TEST(an_xr_texture_is_rgba16float_underneath_and_the_gpus_alone) {
         if (t == nullptr) continue;
         const TexConst c = t->sampledDescriptor();
         CHECK_EQ((c.dword[0] & A6XX_TEX_CONST_0_FMT__MASK) >> A6XX_TEX_CONST_0_FMT__SHIFT, uint32_t(FMT6_16_16_16_16_FLOAT));
+        // (a row shorter than Metal's XR row of 16 pixels is refused: 4 bytes a pixel for 554 and 555, 8 for the rest)
         uint8_t px[8 * 16] = {};
         why.clear();
-        CHECK(!t->replace(0, 0, 0, 16, 1, px, sizeof px, &why));
-        CHECK(why.find("RGBA16Float") != std::string::npos);
-        why.clear();
-        CHECK(!t->read(0, 0, 0, 16, 1, px, sizeof px, &why));
-        CHECK(why.find(f->name) != std::string::npos);
+        CHECK(!t->replace(0, 0, 0, 16, 2, px, uint64_t(xrRowBytes(pf)) * 16 - 1, &why));
+        CHECK(why.find("bytesPerRow") != std::string::npos);
+        CHECK(t->replace(0, 0, 0, 16, 1, px, sizeof px, &why));
         CHECK(Texture::view(t, PixelFormat::kRGBA16Float, TextureType::k2D, 0, 1, 0, 1, &why) == nullptr);
         CHECK(Texture::view(t, pf, TextureType::k2D, 0, 1, 0, 1, &why) != nullptr);
     }
-    CHECK(formatInfo(PixelFormat(551)) == nullptr);   // the _sRGB forms are not served
-    CHECK(formatInfo(PixelFormat(553)) == nullptr);
+}
+
+// XR CPU rows: Metal's codes through the RGBA16Float and back unchanged, every code of every channel, in both layouts
+// and both encodings; the values where they are fixed (384 is 0.0, 894 is 1.0, the _sRGB forms linear underneath with
+// alpha left linear); 554's missing alpha read as one; and a half out of range clamped to the end codes.
+TEST(an_xr_textures_cpu_rows_are_metals_layout_converted) {
+    Rig r;
+    std::string why;
+    for (PixelFormat pf : {PixelFormat::kBGRA10_XR, PixelFormat::kBGRA10_XR_sRGB, PixelFormat::kBGR10_XR, PixelFormat::kBGR10_XR_sRGB,
+                           PixelFormat::kRGB10A8_2P_XR10}) {
+        const bool packed = pf == PixelFormat::kBGR10_XR || pf == PixelFormat::kBGR10_XR_sRGB;
+        CHECK_EQ(xrRowBytes(pf), packed ? 4u : 8u);
+        TextureDesc d;
+        d.format = pf;
+        d.width = 1024;
+        d.height = 2;
+        d.usage = kTextureUsageRead | kTextureUsageRenderTarget;
+        auto t = Texture::make(r.gpu, d, &why);
+        CHECK(t != nullptr);
+        if (t == nullptr) continue;
+        // row 0: pixel i has B = i, G = 1023 - i, R = (i * 7) % 1024, A = (i * 13) % 1024
+        std::vector<uint8_t> in(2 * 1024 * 8), out(2 * 1024 * 8, 0xee);
+        for (uint32_t i = 0; i < 1024; i++) {
+            const uint32_t b = i, g = 1023 - i, rr = (i * 7) % 1024, a = (i * 13) % 1024;
+            if (packed) {
+                const uint32_t w = b | g << 10 | rr << 20;
+                memcpy(&in[4 * i], &w, 4);
+            } else {
+                const uint16_t c[4] = {uint16_t(b << 6), uint16_t(g << 6), uint16_t(rr << 6), uint16_t(a << 6)};
+                memcpy(&in[8 * i], c, 8);
+            }
+        }
+        const uint64_t bpr = uint64_t(xrRowBytes(pf)) * 1024;
+        CHECK(t->replace(0, 0, 0, 1024, 1, in.data(), bpr, &why));
+        CHECK(t->read(0, 0, 0, 1024, 1, out.data(), bpr, &why));
+        CHECK(memcmp(in.data(), out.data(), bpr) == 0);
+        // what is underneath: R, G, B, A halves
+        const auto* under = static_cast<const uint16_t*>(t->contents());
+        const bool srgb = pf == PixelFormat::kBGRA10_XR_sRGB || pf == PixelFormat::kBGR10_XR_sRGB;
+        CHECK_EQ(under[4 * 384 + 2], 0u);                      // B code 384: 0.0
+        CHECK_EQ(under[4 * 894 + 2], 0x3c00u);                 // B code 894: 1.0, sRGB or not
+        CHECK_EQ(under[4 * 0 + 2], srgb ? 0xb838u : 0xba06u);  // B code 0: -384/510 = -0.7529 (sRGB: -0.5271 linear)
+        if (packed) {
+            CHECK_EQ(under[4 * 5 + 3], 0x3c00u);               // no alpha: one
+        } else {
+            CHECK_EQ(under[4 * 1014 + 3], 0x3c00u);            // A code (1014 * 13) % 1024 = 894: 1.0, linear in every form
+        }
+        // a half beyond the range clamps: write RGBA16Float 4.0 and -4.0 straight underneath, read the end codes
+        auto* row1 = static_cast<uint16_t*>(t->contents()) + t->level(0).pitch / 2;
+        row1[0] = 0x4400; row1[1] = 0xc400; row1[2] = 0x7e00; row1[3] = 0x4400;   // R 4.0, G -4.0, B NaN, A 4.0
+        CHECK(t->read(0, 0, 1, 1, 1, out.data(), bpr, &why));
+        if (packed) {
+            uint32_t w;
+            memcpy(&w, out.data(), 4);
+            CHECK_EQ(w, 384u | 0u << 10 | 1023u << 20);
+        } else {
+            uint16_t c[4];
+            memcpy(c, out.data(), 8);
+            CHECK_EQ(c[0], uint16_t(384 << 6));
+            CHECK_EQ(c[1], 0u);
+            CHECK_EQ(c[2], uint16_t(1023 << 6));
+            CHECK_EQ(c[3], uint16_t(1023 << 6));
+        }
+    }
 }

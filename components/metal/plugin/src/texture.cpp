@@ -80,10 +80,14 @@ constexpr FormatInfo kFormats[] = {
     {PixelFormat::kRG11B10Float, FMT6_11_11_10_FLOAT, 4, WZYX, false, false, kElemFloat, "RG11B10Float"},
     {PixelFormat::kRGB10A2Unorm, FMT6_10_10_10_2_UNORM, 4, WZYX, true, false, kElemFloat, "RGB10A2Unorm", false, false, false, 1, 1, FMT6_10_10_10_2_UNORM_DEST},
     {PixelFormat::kBGR10A2Unorm, FMT6_10_10_10_2_UNORM, 4, WXYZ, true, false, kElemFloat, "BGR10A2Unorm", false, false, false, 1, 1, FMT6_10_10_10_2_UNORM_DEST},
-    // XR: RGBA16Float storage (FormatInfo::extendedRange); 554 has no alpha
+    // XR: RGBA16Float storage (FormatInfo::extendedRange); 554 has no alpha. The _sRGB forms are stored linear, so no
+    // SRGB bit: the conversion is the CPU rows' (xrToHalf, xrFromHalf)
     {PixelFormat::kRGB10A8_2P_XR10, FMT6_16_16_16_16_FLOAT, 8, WZYX, true, false, kElemFloat, "RGB10A8_2P_XR10", false, false, false, 1, 1, FMT6_NONE, 0, true},
+    {PixelFormat::kRGB10A8_2P_XR10_sRGB, FMT6_16_16_16_16_FLOAT, 8, WZYX, true, false, kElemFloat, "RGB10A8_2P_XR10_sRGB", false, false, false, 1, 1, FMT6_NONE, 0, true},
     {PixelFormat::kBGRA10_XR, FMT6_16_16_16_16_FLOAT, 8, WZYX, true, false, kElemFloat, "BGRA10_XR", false, false, false, 1, 1, FMT6_NONE, 0, true},
+    {PixelFormat::kBGRA10_XR_sRGB, FMT6_16_16_16_16_FLOAT, 8, WZYX, true, false, kElemFloat, "BGRA10_XR_sRGB", false, false, false, 1, 1, FMT6_NONE, 0, true},
     {PixelFormat::kBGR10_XR, FMT6_16_16_16_16_FLOAT, 8, WZYX, false, false, kElemFloat, "BGR10_XR", false, false, false, 1, 1, FMT6_NONE, 0, true},
+    {PixelFormat::kBGR10_XR_sRGB, FMT6_16_16_16_16_FLOAT, 8, WZYX, false, false, kElemFloat, "BGR10_XR_sRGB", false, false, false, 1, 1, FMT6_NONE, 0, true},
     {PixelFormat::kRGBA32Uint, FMT6_32_32_32_32_UINT, 16, WZYX, true, false, kElemUint, "RGBA32Uint"},
     {PixelFormat::kRGBA32Float, FMT6_32_32_32_32_FLOAT, 16, WZYX, true, false, kElemFloat, "RGBA32Float"},
     {PixelFormat::kDepth16Unorm, FMT6_16_UNORM, 2, WZYX, false, false, kElemFloat, "Depth16Unorm", true},
@@ -528,13 +532,153 @@ std::shared_ptr<Texture> Texture::make(Gpu& gpu, const TextureDesc& desc, std::s
     return adopt(new Texture(std::move(buffer), desc, info, pitch));
 }
 
+// The XR formats' CPU rows. A 10-bit code c stands for (c - 384) / 510, -0.752 to 1.253 (Metal's extended range); the
+// _sRGB forms' codes are sRGB-encoded with the curve mirrored below zero, alpha linear. Two tables per form do the work,
+// so a row costs a lookup a channel: code to half (1024 entries) and half to code (65536, every half, rounded to the
+// nearest code and clamped to 0..1023; a NaN is 0.0's code).
+namespace {
+
+float halfToFloat(uint16_t h) {
+    const uint32_t sign = uint32_t(h & 0x8000) << 16, exp = (h >> 10) & 31, man = h & 0x3ff;
+    uint32_t bits;
+    if (exp == 0) {
+        if (man == 0) {
+            bits = sign;
+        } else {   // subnormal: normalise
+            int e = -1;
+            uint32_t m = man;
+            do { e++; m <<= 1; } while ((m & 0x400) == 0);
+            bits = sign | uint32_t(127 - 15 - e) << 23 | (m & 0x3ff) << 13;
+        }
+    } else if (exp == 31) {
+        bits = sign | 0x7f800000u | man << 13;
+    } else {
+        bits = sign | (exp + 127 - 15) << 23 | man << 13;
+    }
+    float f;
+    memcpy(&f, &bits, 4);
+    return f;
+}
+
+// round to nearest even, as a GPU's conversion does; overflow to infinity
+uint16_t floatToHalf(float f) {
+    uint32_t x;
+    memcpy(&x, &f, 4);
+    const uint16_t sign = uint16_t((x >> 16) & 0x8000);
+    const uint32_t ax = x & 0x7fffffffu;
+    if (ax >= 0x7f800000u) return uint16_t(sign | 0x7c00 | (ax > 0x7f800000u ? 0x200 : 0));
+    if (ax >= 0x477ff000u) return uint16_t(sign | 0x7c00);   // rounds past 65504
+    if (ax < 0x38800000u) {                                  // below the smallest normal half: subnormal or zero
+        if (ax < 0x33000000u) return sign;
+        const uint32_t e = ax >> 23, m = (ax & 0x7fffff) | 0x800000;
+        const uint32_t shift = 126 - e;                      // 14 + (127 - 15 - e) ... the subnormal's place
+        uint32_t h = m >> shift;
+        const uint32_t rest = m & ((1u << shift) - 1), halfway = 1u << (shift - 1);
+        if (rest > halfway || (rest == halfway && (h & 1))) h++;
+        return uint16_t(sign | h);
+    }
+    uint32_t h = ((ax >> 13) - ((127 - 15) << 10));
+    const uint32_t rest = ax & 0x1fff;
+    if (rest > 0x1000 || (rest == 0x1000 && (h & 1))) h++;
+    return uint16_t(sign | h);
+}
+
+float srgbToLinear(float v) {
+    const float a = std::fabs(v), l = a <= 0.04045f ? a / 12.92f : std::pow((a + 0.055f) / 1.055f, 2.4f);
+    return v < 0 ? -l : l;
+}
+
+float linearToSrgb(float v) {
+    const float a = std::fabs(v), s = a <= 0.0031308f ? a * 12.92f : 1.055f * std::pow(a, 1.0f / 2.4f) - 0.055f;
+    return v < 0 ? -s : s;
+}
+
+struct XrTables {
+    uint16_t toHalf[2][1024];      // [srgb][code]
+    uint16_t toCode[2][65536];     // [srgb][half]
+    XrTables() {
+        for (int s = 0; s < 2; s++) {
+            for (uint32_t c = 0; c < 1024; c++) {
+                const float v = (float(c) - 384.0f) / 510.0f;
+                toHalf[s][c] = floatToHalf(s ? srgbToLinear(v) : v);
+            }
+            for (uint32_t h = 0; h < 65536; h++) {
+                float v = halfToFloat(uint16_t(h));
+                if (std::isnan(v)) v = 0;
+                if (s) v = linearToSrgb(std::max(-2.0f, std::min(2.0f, v)));
+                const float c = std::round(v * 510.0f + 384.0f);
+                toCode[s][h] = uint16_t(c <= 0 ? 0 : c >= 1023 ? 1023 : c);
+            }
+        }
+    }
+};
+
+const XrTables& xrTables() {
+    static const XrTables* t = new XrTables;   // (built on first use, never freed: 260 KiB)
+    return *t;
+}
+
+bool xrSrgb(PixelFormat f) { return f == PixelFormat::kRGB10A8_2P_XR10_sRGB || f == PixelFormat::kBGRA10_XR_sRGB || f == PixelFormat::kBGR10_XR_sRGB; }
+bool xrPacked(PixelFormat f) { return f == PixelFormat::kBGR10_XR || f == PixelFormat::kBGR10_XR_sRGB; }
+
+}  // namespace
+
+uint32_t xrRowBytes(PixelFormat format) {
+    const FormatInfo* f = formatInfo(format);
+    if (f == nullptr || !f->extendedRange) return 0;
+    return xrPacked(format) ? 4 : 8;
+}
+
+void xrToHalf(PixelFormat format, const void* metal, uint16_t* half, uint32_t n) {
+    const XrTables& t = xrTables();
+    const uint16_t* colour = t.toHalf[xrSrgb(format) ? 1 : 0];
+    const uint16_t* alpha = t.toHalf[0];
+    if (xrPacked(format)) {
+        const auto* p = static_cast<const uint8_t*>(metal);
+        for (uint32_t i = 0; i < n; i++, half += 4) {
+            uint32_t w;
+            memcpy(&w, p + 4 * i, 4);
+            half[0] = colour[(w >> 20) & 0x3ff];
+            half[1] = colour[(w >> 10) & 0x3ff];
+            half[2] = colour[w & 0x3ff];
+            half[3] = 0x3c00;   // (1.0: no alpha)
+        }
+        return;
+    }
+    const auto* p = static_cast<const uint8_t*>(metal);
+    for (uint32_t i = 0; i < n; i++, half += 4) {
+        uint16_t c[4];   // B, G, R, A
+        memcpy(c, p + 8 * i, 8);
+        half[0] = colour[c[2] >> 6];
+        half[1] = colour[c[1] >> 6];
+        half[2] = colour[c[0] >> 6];
+        half[3] = alpha[c[3] >> 6];
+    }
+}
+
+void xrFromHalf(PixelFormat format, const uint16_t* half, void* metal, uint32_t n) {
+    const XrTables& t = xrTables();
+    const uint16_t* colour = t.toCode[xrSrgb(format) ? 1 : 0];
+    const uint16_t* alpha = t.toCode[0];
+    auto* p = static_cast<uint8_t*>(metal);
+    if (xrPacked(format)) {
+        for (uint32_t i = 0; i < n; i++, half += 4) {
+            const uint32_t w = uint32_t(colour[half[2]]) | uint32_t(colour[half[1]]) << 10 | uint32_t(colour[half[0]]) << 20;
+            memcpy(p + 4 * i, &w, 4);
+        }
+        return;
+    }
+    for (uint32_t i = 0; i < n; i++, half += 4) {
+        const uint16_t c[4] = {uint16_t(colour[half[2]] << 6), uint16_t(colour[half[1]] << 6), uint16_t(colour[half[0]] << 6),
+                               uint16_t(alpha[half[3]] << 6)};
+        memcpy(p + 8 * i, c, 8);
+    }
+}
+
 namespace {
 // the region check both directions share: W x H pixels at (X, Y) inside the texture, and the caller's rows at least a
 // row of W pixels apart (Metal's -replaceRegion: asks the same of bytesPerRow)
 bool regionFits(const Texture& t, uint32_t level, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint64_t bytesPerRow, std::string* why) {
-    if (t.info().extendedRange) {
-        return refuse(why, std::string("CPU rows of a ") + t.info().name + " texture: it is stored as RGBA16Float, not in Metal's layout (the GPU's alone)");
-    }
     if (level >= t.levels()) {
         return refuse(why, "mip level " + n(level) + " of a texture of " + n(t.levels()));
     }
@@ -548,7 +692,8 @@ bool regionFits(const Texture& t, uint32_t level, uint32_t x, uint32_t y, uint32
         return refuse(why, "region " + n(w) + " x " + n(h) + " at (" + n(x) + ", " + n(y) + ") of a " + f.name + " texture: whole " + n(f.blockW) + " x " +
                                n(f.blockH) + " blocks (or up to the edge)");
     }
-    uint64_t row = uint64_t(blocksAcross(f, w)) * f.bytesPerPixel;
+    // (an XR format's rows are Metal's layout, converted: their own pixel size, not the RGBA16Float's)
+    uint64_t row = uint64_t(blocksAcross(f, w)) * (f.extendedRange ? xrRowBytes(f.format) : f.bytesPerPixel);
     if (blocksDown(f, h) > 1 && bytesPerRow < row) {
         return refuse(why, "bytesPerRow " + n(bytesPerRow) + " is shorter than a row of " + n(w) + " pixels (" + n(row) + " bytes)");
     }
@@ -720,6 +865,16 @@ bool Texture::replace(uint32_t level, uint32_t x, uint32_t y, uint32_t w, uint32
     uint64_t row = uint64_t(blocksAcross(*info_, w)) * info_->bytesPerPixel;
     auto* dst = static_cast<uint8_t*>(contents()) + L.offset + uint64_t(y / info_->blockH) * L.pitch + uint64_t(x / info_->blockW) * info_->bytesPerPixel;
     auto* src = static_cast<const uint8_t*>(bytes);
+    if (info_->extendedRange) {
+        // Metal's XR rows into the RGBA16Float underneath, a row at a time through a staging row (the mapping is
+        // write-combined: written once, in order)
+        std::vector<uint16_t> halves(uint64_t(w) * 4);
+        for (uint32_t r = 0; r < h; r++) {
+            xrToHalf(info_->format, src + uint64_t(r) * bytesPerRow, halves.data(), w);
+            memcpy(dst + uint64_t(r) * L.pitch, halves.data(), row);
+        }
+        return true;
+    }
     // one row at a time, in order: the mapping is write-combined, and a row is the longest run that is contiguous in both
     for (uint32_t r = 0; r < blocksDown(*info_, h); r++) {
         memcpy(dst + uint64_t(r) * L.pitch, src + uint64_t(r) * bytesPerRow, row);
@@ -749,6 +904,16 @@ bool Texture::read(uint32_t level, uint32_t x, uint32_t y, uint32_t w, uint32_t 
     uint64_t row = uint64_t(blocksAcross(*info_, w)) * info_->bytesPerPixel;
     auto* src = static_cast<const uint8_t*>(contents()) + L.offset + uint64_t(y / info_->blockH) * L.pitch + uint64_t(x / info_->blockW) * info_->bytesPerPixel;
     auto* dst = static_cast<uint8_t*>(bytes);
+    if (info_->extendedRange) {
+        // the RGBA16Float underneath as Metal's XR rows; read into a row of our own first (the mapping is uncached:
+        // one pass over it, in order)
+        std::vector<uint16_t> halves(uint64_t(w) * 4);
+        for (uint32_t r = 0; r < h; r++) {
+            memcpy(halves.data(), src + uint64_t(r) * L.pitch, row);
+            xrFromHalf(info_->format, halves.data(), dst + uint64_t(r) * bytesPerRow, w);
+        }
+        return true;
+    }
     for (uint32_t r = 0; r < blocksDown(*info_, h); r++) {
         memcpy(dst + uint64_t(r) * bytesPerRow, src + uint64_t(r) * L.pitch, row);
     }
@@ -794,6 +959,14 @@ bool Texture::replaceSlices(uint32_t level, uint32_t x, uint32_t y, uint32_t z, 
     for (uint32_t s = 0; s < d; s++) {
         auto* dst = static_cast<uint8_t*>(contents()) + L.offset + (uint64_t(z) + s) * sliceBytes() + uint64_t(y) * L.pitch + uint64_t(x) * info_->bytesPerPixel;
         auto* src = static_cast<const uint8_t*>(bytes) + uint64_t(s) * bytesPerImage;
+        if (info_->extendedRange) {   // (converted, as Texture::replace converts)
+            std::vector<uint16_t> halves(uint64_t(w) * 4);
+            for (uint32_t r = 0; r < h; r++) {
+                xrToHalf(info_->format, src + uint64_t(r) * bytesPerRow, halves.data(), w);
+                memcpy(dst + uint64_t(r) * L.pitch, halves.data(), row);
+            }
+            continue;
+        }
         for (uint32_t r = 0; r < h; r++) memcpy(dst + uint64_t(r) * L.pitch, src + uint64_t(r) * bytesPerRow, row);
     }
     return true;
@@ -831,6 +1004,14 @@ bool Texture::readSlices(uint32_t level, uint32_t x, uint32_t y, uint32_t z, uin
         const auto* src = static_cast<const uint8_t*>(contents()) + L.offset + (uint64_t(z) + s) * sliceBytes() + uint64_t(y) * L.pitch +
                           uint64_t(x) * info_->bytesPerPixel;
         auto* dst = static_cast<uint8_t*>(bytes) + uint64_t(s) * bytesPerImage;
+        if (info_->extendedRange) {   // (converted, as Texture::read converts)
+            std::vector<uint16_t> halves(uint64_t(w) * 4);
+            for (uint32_t r = 0; r < h; r++) {
+                memcpy(halves.data(), src + uint64_t(r) * L.pitch, row);
+                xrFromHalf(info_->format, halves.data(), dst + uint64_t(r) * bytesPerRow, w);
+            }
+            continue;
+        }
         for (uint32_t r = 0; r < h; r++) memcpy(dst + uint64_t(r) * bytesPerRow, src + uint64_t(r) * L.pitch, row);
     }
     return true;

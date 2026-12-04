@@ -93,9 +93,17 @@ enum class PixelFormat : uint32_t {
     // 'b3a8'). The A730 has no such format. Stored as RGBA16Float, which holds every XR value exactly, samples, filters,
     // blends and is written as one, so no shader knows the difference (FormatInfo::extendedRange). CoreAnimation's
     // Apple4 path makes them as its own render targets (create_surface_with_properties: 554 becomes 550).
+    // CPU rows (replace, read) are Metal's layout and converted to and from the RGBA16Float underneath: 552 and 553 as
+    // four 16-bit channels B, G, R, A, the code in the top 10 bits; 554 and 555 as one 32-bit word, B in bits 0-9, G
+    // 10-19, R 20-29; 550 and 551 (two planes in an IOSurface) as 552's rows, the A8 plane's alpha a code like the rest.
+    // The _sRGB forms hold sRGB-encoded codes (the curve mirrored below zero, alpha linear) and are kept LINEAR in the
+    // RGBA16Float, so the GPU samples and writes them as it does any float target, with no sRGB step of its own.
     kRGB10A8_2P_XR10 = 550,   // XR10 colour and an A8 alpha plane: one RGBA16Float texture here
+    kRGB10A8_2P_XR10_sRGB = 551,
     kBGRA10_XR = 552,         // 10 bits in the top of each of four 16-bit channels, alpha XR too
+    kBGRA10_XR_sRGB = 553,
     kBGR10_XR = 554,          // 10:10:10 packed in 32 bits, no alpha (w reads one)
+    kBGR10_XR_sRGB = 555,
     // ASTC, 128 bits a block of W x H texels: what an asset catalogue's images are on Apple's GPUs (ImageIO stages them
     // through -newTextureLayoutWithDescriptor:). Sampled alone; written by -replaceRegion: in whole blocks.
     // ETC2 and EAC, 4 x 4 blocks of 8 bytes (one or three channels, a 1-bit alpha) or 16 (two channels, or RGBA): sampled
@@ -194,8 +202,9 @@ struct FormatInfo {
     // PVRTC1 at 2 or 4 bits a texel: stored as the RGBA8 it decodes to, the processor decoding a whole level when it is
     // written (decodePvrtc), since no A6xx unit reads it; 0 for every other format
     uint32_t pvrtcBpp = 0;
-    // an extended-range format stored as RGBA16Float (PixelFormat::kBGRA10_XR says why): the GPU's alone. Its bytes are
-    // not Metal's layout, so CPU rows, an IOSurface or a buffer under it, and a view as another format are refused
+    // an extended-range format stored as RGBA16Float (PixelFormat::kBGRA10_XR says why). Its bytes are not Metal's
+    // layout, so an IOSurface or a buffer under it and a view as another format are refused; CPU rows are converted
+    // (xrRowBytes, Texture::replace and read)
     bool extendedRange = false;
 };
 // PVRTC1 data of a W x H level (BPP 2 or 4) into W x H RGBA8 texels, row after row
@@ -206,6 +215,11 @@ inline uint32_t blocksAcross(const FormatInfo& f, uint32_t width) { return (widt
 inline uint32_t blocksDown(const FormatInfo& f, uint32_t height) { return (height + f.blockH - 1) / f.blockH; }
 // nullptr when the format is not served
 const FormatInfo* formatInfo(PixelFormat format);
+// An XR format's CPU pixel in Metal's layout: 4 bytes for BGR10_XR (554, 555), 8 for the others; 0 for a format that is not XR
+uint32_t xrRowBytes(PixelFormat format);
+// One row of N pixels between Metal's XR layout and the RGBA16Float (R, G, B, A halves) an XR texture is stored as
+void xrToHalf(PixelFormat format, const void* metal, uint16_t* half, uint32_t n);
+void xrFromHalf(PixelFormat format, const uint16_t* half, void* metal, uint32_t n);
 
 // the layout rule in one place, for the tests and for the plug-in's bufferBytesPerRow
 uint64_t texturePitch(const FormatInfo& format, uint32_t width);                    // align(width * cpp, 64 * cpp)
