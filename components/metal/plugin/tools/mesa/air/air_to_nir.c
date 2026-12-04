@@ -2023,10 +2023,8 @@ argbuf_members_in(struct air_ctx *c, const struct air_md *sti, const struct air_
       ab->num_members++;
    }
 
-   if (st && n != st->num_members)
-      return air_error(c, "interface: the argument buffer %s declares %u members and its "
-                          "struct type has %u", ab->name ? ab->name : "unnamed", n,
-                       st->num_members);
+   /* (no count check: members are matched to the type by offset, above, and
+    * the two need not list the same number -- Weather's material_params) */
    return true;
 }
 
