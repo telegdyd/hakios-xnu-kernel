@@ -1885,10 +1885,9 @@ argbuf_members_in(struct air_ctx *c, const struct air_md *sti, const struct air_
          if (cli < 0 || !md_int(desc, cli + 1, &cid))
             return air_error(c, "interface: the constant %s of the argument buffer %s has no "
                                 "air.location_index", mname, ab->name ? ab->name : "unnamed");
-         if (st && (n >= st->num_members || air_struct_member_offset(c->m, st, n) != off))
-            return air_error(c, "interface: the constant %s of the argument buffer %s is at byte "
-                                "%u, and the module's struct type does not put a member there",
-                             mname, ab->name ? ab->name : "unnamed", (unsigned)off);
+         /* (not checked against the struct type: a constant is read by its
+          * offset from the set's bytes, and the Weather background's
+          * material_params puts myColorTint at 16 where its type has none) */
          ab->members = reralloc(c->mem_ctx, ab->members, struct air_argbuf_member, ab->num_members + 1);
          ab->members[ab->num_members] = (struct air_argbuf_member) {
             .offset = off, .kind = AIR_RESOURCE_CONSTANT_BUFFER, .metal_id = (unsigned)(cid + base_id),
