@@ -110,6 +110,9 @@ const char *hakios_metal_kernel_name(hakios_metal_kernel *kernel);
  * most MAX of them). Returns how many members the set has -- more than MAX means the arrays were too short -- or -1 with
  * hakios_metal_error(): the front end refused the function, or there is no set at that index. Only the front end runs. */
 int hakios_metal_argument_buffer_layout(const void *bitcode, size_t size, unsigned set, unsigned *ids, unsigned *offsets, unsigned max);
+/* ...and each member's bytes in SIZES: 8 for a resource, an inline constant's own (air.indirect_constant) */
+int hakios_metal_argument_buffer_layout_sizes(const void *bitcode, size_t size, unsigned set, unsigned *ids, unsigned *offsets, unsigned *sizes,
+                                             unsigned max);
 /* the bytes of GPU memory DEVICE has allocated and not given back: buffers, textures and the driver's own (command
  * streams, tables); not an IOSurface's, which is its owner's. MTLDevice's currentAllocatedSize. */
 uint64_t hakios_metal_device_allocated_bytes(hakios_metal_device *device);

@@ -358,18 +358,25 @@ unsigned hakios_metal_kernel_resource_count(hakios_metal_kernel* k) { return uns
 
 uint64_t hakios_metal_device_allocated_bytes(hakios_metal_device* d) { return d != nullptr && d->gpu ? d->gpu->allocatedBytes() : 0; }
 
-int hakios_metal_argument_buffer_layout(const void* bitcode, size_t size, unsigned set, unsigned* ids, unsigned* offsets, unsigned max) {
+int hakios_metal_argument_buffer_layout_sizes(const void* bitcode, size_t size, unsigned set, unsigned* ids, unsigned* offsets, unsigned* sizes,
+                                             unsigned max) {
     std::vector<std::pair<uint32_t, uint32_t>> members;
+    std::vector<uint32_t> bytes;
     std::string why;
-    if (!argumentBufferLayout(bitcode, size, set, &members, &why)) {
+    if (!argumentBufferLayout(bitcode, size, set, &members, &why, &bytes)) {
         failed(why);
         return -1;
     }
     for (unsigned i = 0; i < members.size() && i < max; i++) {
         if (ids) ids[i] = members[i].first;
         if (offsets) offsets[i] = members[i].second;
+        if (sizes) sizes[i] = bytes[i];
     }
     return int(members.size());
+}
+
+int hakios_metal_argument_buffer_layout(const void* bitcode, size_t size, unsigned set, unsigned* ids, unsigned* offsets, unsigned max) {
+    return hakios_metal_argument_buffer_layout_sizes(bitcode, size, set, ids, offsets, nullptr, max);
 }
 
 int hakios_metal_kernel_resource(hakios_metal_kernel* k, unsigned i, unsigned* kind, unsigned* index, unsigned* sizeBytes) {

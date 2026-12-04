@@ -1,6 +1,7 @@
 #include "hakios-metal/compiler.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstdio>
 #include <cstdlib>
 #include <chrono>
@@ -54,7 +55,7 @@ std::unique_ptr<CompiledProgram> linkProgram(std::shared_ptr<CompiledStage>, std
     return nullptr;
 }
 
-bool argumentBufferLayout(const void*, size_t, uint32_t, std::vector<std::pair<uint32_t, uint32_t>>*, std::string* why) {
+bool argumentBufferLayout(const void*, size_t, uint32_t, std::vector<std::pair<uint32_t, uint32_t>>*, std::string* why, std::vector<uint32_t>*) {
     *why = "no compiler in this build: it is linked in with MESA_BUILD= (tools/compiler.mk), and was not";
     return false;
 }
@@ -2093,7 +2094,8 @@ std::unique_ptr<CompiledProgram> linkProgram(std::shared_ptr<CompiledStage> vs, 
     return out;
 }
 
-bool argumentBufferLayout(const void* bitcode, size_t size, uint32_t set, std::vector<std::pair<uint32_t, uint32_t>>* members, std::string* why) {
+bool argumentBufferLayout(const void* bitcode, size_t size, uint32_t set, std::vector<std::pair<uint32_t, uint32_t>>* members, std::string* why,
+                          std::vector<uint32_t>* sizes) {
     // (Resident Evil 4 asks for encoders on one thread while it compiles on others: with one compiler for the process and
     // no lock around this, the same function's layout came back with 23 members, then 12, its set numbers garbage, and
     // the encoders built from it wrote nothing; each thread has its own compiler now)
@@ -2107,9 +2109,21 @@ bool argumentBufferLayout(const void* bitcode, size_t size, uint32_t set, std::v
     t.nir = air_to_nir(t.mem, bitcode, size, nullptr, &options, ir3_get_compiler_options(theCompiler()), &t.info, &error);
     if (t.nir == nullptr) return refuse(why, std::string("the front end refused its interface: ") + (error ? error : "no reason given"));
     members->clear();
+    // (id, offset, bytes): a resource member is eight bytes of the set, an inline constant its own (VFX's `globals`)
+    std::vector<std::array<uint32_t, 3>> all;
     for (unsigned i = 0; i < t.info.num_resources; i++) {
         const air_resource& r = t.info.resources[i];
-        if (r.argbuf_set == set) members->emplace_back(r.argbuf_id, r.argbuf_offset);
+        if (r.argbuf_set == set) all.push_back({r.argbuf_id, r.argbuf_offset, 8u});
+    }
+    for (unsigned i = 0; i < t.info.num_argbuf_constants; i++) {
+        const air_argbuf_constant& k = t.info.argbuf_constants[i];
+        if (k.set == set) all.push_back({k.id, k.offset, k.size});
+    }
+    std::sort(all.begin(), all.end());
+    for (const auto& m : all) members->emplace_back(m[0], m[1]);
+    if (sizes) {
+        sizes->clear();
+        for (const auto& m : all) sizes->push_back(m[2]);
     }
     if (members->empty()) {
         // which sets it has, to tell an index asked wrong from a set the metadata does not describe
@@ -2121,7 +2135,6 @@ bool argumentBufferLayout(const void* bitcode, size_t size, uint32_t set, std::v
         return refuse(why, std::string(t.name()) + " has no argument buffer at buffer index " + std::to_string(set) + " (its sets: " +
                                (sets.empty() ? "none" : sets) + "; " + std::to_string(t.info.num_resources) + " resources read)");
     }
-    std::sort(members->begin(), members->end());
     return true;
 }
 

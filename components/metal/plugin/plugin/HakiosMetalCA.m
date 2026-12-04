@@ -969,7 +969,7 @@ hm_layout_rows(HakiosMetalTextureLayout *l, unsigned bw, unsigned bh, unsigned b
 }
 - (instancetype)initWithDevice:(id)device arguments:(NSArray *)arguments;
 - (void)hakiosSetSource:(const char *)source;
-- (instancetype)initWithDevice:(id)device ids:(const unsigned *)ids offsets:(const unsigned *)offsets count:(NSUInteger)count;
+- (instancetype)initWithDevice:(id)device ids:(const unsigned *)ids offsets:(const unsigned *)offsets sizes:(const unsigned *)sizes count:(NSUInteger)count;
 @end
 
 /* the bytes and alignment of one element of an argument buffer member of type T, as MSL lays a struct out (a 3-vector
@@ -1040,7 +1040,7 @@ HM_REFUSES_OUT_LOUD
 
 /* a function's set as its metadata lays it out (hakios_metal_argument_buffer_layout): each member at its own offset,
  * one element each -- the front end reads an array member as members of their own -- and the set eight bytes a member */
-- (instancetype)initWithDevice:(id)device ids:(const unsigned *)ids offsets:(const unsigned *)offsets count:(NSUInteger)count
+- (instancetype)initWithDevice:(id)device ids:(const unsigned *)ids offsets:(const unsigned *)offsets sizes:(const unsigned *)sizes count:(NSUInteger)count
 {
 	self = [super init];
 	if (self == nil) return nil;
@@ -1054,8 +1054,8 @@ HM_REFUSES_OUT_LOUD
 		_ids[i] = ids[i];
 		_offsets[i] = offsets[i];
 		_lengths[i] = 1;
-		_sizes[i] = 8;
-		_length = MAX(_length, (NSUInteger)offsets[i] + 8);
+		_sizes[i] = sizes != NULL ? sizes[i] : 8;   /* (an inline constant its own bytes) */
+		_length = MAX(_length, (NSUInteger)offsets[i] + _sizes[i]);
 	}
 	return self;
 }
@@ -2068,7 +2068,7 @@ hm_function_argument_encoder(id function, NSUInteger index)
 {
 	NSData *air = hm_bitcode_for(function, nil, NO);
 	NSString *name = [(id<MTLFunction>)function name];
-	unsigned *ids, *offsets;
+	unsigned *ids, *offsets, *sizes;
 	int n;
 
 	n = air != nil ? hakios_metal_argument_buffer_layout([air bytes], [air length], (unsigned)index, NULL, NULL, 0) : -1;
@@ -2079,25 +2079,28 @@ hm_function_argument_encoder(id function, NSUInteger index)
 	}
 	ids = calloc((size_t)n, sizeof(unsigned));
 	offsets = calloc((size_t)n, sizeof(unsigned));
+	sizes = calloc((size_t)n, sizeof(unsigned));
 	{
-		const int filled = hakios_metal_argument_buffer_layout([air bytes], [air length], (unsigned)index, ids, offsets, (unsigned)n);
+		const int filled = hakios_metal_argument_buffer_layout_sizes([air bytes], [air length], (unsigned)index, ids, offsets, sizes, (unsigned)n);
 
 		if (filled != n) {
 			hm_print("refused: an argument encoder for buffer %lu of %s: its layout read %d members, then %d: %s; it returns nil\n",
 				 (unsigned long)index, name != nil ? [name UTF8String] : "a function", n, filled, filled < 0 ? hakios_metal_error() : "");
 			free(ids);
 			free(offsets);
+			free(sizes);
 			return nil;
 		}
 	}
 	id encoder = [[HakiosMetalArgumentEncoder alloc] initWithDevice:[(id<MTLFunction>)function device] ids:ids offsets:offsets
-								     count:(NSUInteger)n];
+								     sizes:sizes count:(NSUInteger)n];
 	char source[96];
 
 	snprintf(source, sizeof(source), "buffer %lu of %s", (unsigned long)index, name != nil ? [name UTF8String] : "a function");
 	[encoder hakiosSetSource:source];
 	free(ids);
 	free(offsets);
+	free(sizes);
 	return encoder;
 }
 

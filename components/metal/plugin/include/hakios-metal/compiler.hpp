@@ -60,7 +60,8 @@ bool bindArgumentBuffers(const std::vector<Resource>& resources, Bindings* b, st
 // offset in the set), in id order. Metal's own answer comes from the reflection Apple's compiler writes, which no
 // function here has; the front end reads the same members off the metadata (one air_resource each, whatever reads
 // them), and only the front end runs. False with *why: the front end refused the function, or it has no set there.
-bool argumentBufferLayout(const void* bitcode, size_t size, uint32_t set, std::vector<std::pair<uint32_t, uint32_t>>* members, std::string* why);
+bool argumentBufferLayout(const void* bitcode, size_t size, uint32_t set, std::vector<std::pair<uint32_t, uint32_t>>* members, std::string* why,
+                          std::vector<uint32_t>* sizes = nullptr);   // each member's bytes: 8 for a resource, an inline constant's own
 
 // a kernel compiled here, owning what its Kernel points into
 struct CompiledKernel {

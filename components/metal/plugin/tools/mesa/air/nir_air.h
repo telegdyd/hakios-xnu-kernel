@@ -126,6 +126,11 @@ struct air_sampler_state {
  */
 #define AIR_MAX_TEXTURES 16
 
+/* an argument buffer's inline constant: its set's Metal index, its [[id(n)]], where it lies and its bytes (air_shader_info) */
+struct air_argbuf_constant {
+   unsigned set, id, offset, size;
+};
+
 struct air_resource {
    enum air_resource_kind kind;
    unsigned index;   /* Metal's [[buffer(n)]], [[texture(n)]], [[sampler(n)]] --
@@ -336,6 +341,15 @@ struct air_shader_info {
    const char *entry_point;
    unsigned num_resources;
    struct air_resource *resources;
+
+   /* An argument buffer's inline constants (`air.indirect_constant`: data in
+    * the set's own bytes, which the shader reads from the set's buffer as a
+    * constant buffer at the set's Metal index): where each lies, so that an
+    * encoder built from the function lays them out as the shader reads them
+    * and -constantDataAtIndex: has bytes to answer with.
+    */
+   unsigned num_argbuf_constants;
+   struct air_argbuf_constant *argbuf_constants;
    unsigned num_varyings;     /* vertex outputs or fragment inputs */
    struct air_varying *varyings;
 

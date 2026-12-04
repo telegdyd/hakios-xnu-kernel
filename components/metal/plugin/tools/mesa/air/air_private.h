@@ -121,6 +121,12 @@ struct air_argbuf_member {
    bool read, write;
    const char *name, *type_name;
    const struct air_md *node;   /* the member's own air.indirect_argument descriptor */
+
+   /* An inline constant (`air.indirect_constant`): bytes of the set itself,
+    * SIZE of them at OFFSET, read through the set's own buffer as a constant
+    * buffer (argbuf_load); it takes no binding of its own */
+   bool constant;
+   uint64_t size;
 };
 
 struct air_argbuf {
@@ -130,6 +136,7 @@ struct air_argbuf {
    const char *name, *type_name;
    unsigned num_members;
    struct air_argbuf_member *members;
+   bool has_constants;     /* a member is an inline constant: the set is read as a constant buffer too */
 };
 
 struct linked_fn;   /* air_to_nir.c: a linked function's module, read and planned */
@@ -261,6 +268,10 @@ struct air_ctx {
    /* the argument buffers the entry point declares, in the order its input
     * metadata lists them, which is the order their members are numbered in */
    unsigned num_argbufs;
+   /* the next buffer and texture binding a set's member takes when the body first
+    * reads it (argbuf_load); 0 until allocate_argbuf_indices sets them */
+   bool argbuf_lazy;
+   unsigned argbuf_next_buffer, argbuf_next_texture;
    struct air_argbuf *argbufs;
 
    /* outputs, in the order of the returned struct's fields */

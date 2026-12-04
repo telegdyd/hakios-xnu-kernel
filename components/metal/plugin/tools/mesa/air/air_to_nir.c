@@ -1801,12 +1801,31 @@ descriptor_kind_key(const struct air_md *desc)
  * this feature records descriptors against (buffer, offset) and has no bytes
  * to record for a member that is not one.
  */
+/* BASE_OFF and BASE_ID: a struct held inline in the set (below) has members of
+ * its own, at offsets and [[id(n)]]s counted from the struct's; 0 at the top */
 static bool
-argbuf_members(struct air_ctx *c, const struct air_md *sti, const struct air_type *st,
-               struct air_argbuf *ab)
+argbuf_members_in(struct air_ctx *c, const struct air_md *sti, const struct air_type *st,
+                  struct air_argbuf *ab, uint64_t base_off, uint64_t base_id)
 {
    unsigned n = 0;
    for (unsigned i = 0; i < sti->num_ops; n++) {
+      /* A struct held inline: its own air.struct_type_info first, then the five
+       * fields, then air.indirect_argument with its [[id(n)]] as a bare number
+       * where a descriptor would be. Its members are the set's own, at the
+       * struct's offset and id on: VFX's entityConstants.clipping_index_slice
+       * (two ushort constants) and material.texture (a texture2d_wrapper, whose
+       * texture is a resource member like any other).
+       */
+      const struct air_md *nested = NULL;
+      {
+         const char *pre = md_str(sti, i);
+         if (pre && !strcmp(pre, "air.struct_type_info") && i + 2 < sti->num_ops &&
+             sti->ops[i + 1] && sti->ops[i + 1]->kind == AIR_MD_NODE) {
+            nested = sti->ops[i + 1];
+            i += 2;
+         }
+      }
+      const bool inline_struct = nested != NULL;
       uint64_t off = 0, msize = 0, flag = 0;
       const char *mtype = md_str(sti, i + 3), *mname = md_str(sti, i + 4);
       if (!md_int(sti, i, &off) || !md_int(sti, i + 1, &msize) ||
@@ -1818,7 +1837,26 @@ argbuf_members(struct air_ctx *c, const struct air_md *sti, const struct air_typ
                           key ? key : "something this translator cannot read");
       }
 
+      off += base_off;   // (a nested struct's member: from the set's start)
       const char *key = md_str(sti, i + 5);
+      uint64_t struct_id = 0;
+      if (inline_struct) {
+         if (!key || strcmp(key, "air.indirect_argument") || !md_int(sti, i + 6, &struct_id))
+            return air_error(c, "interface: the inline struct %s of the argument buffer %s is "
+                                "followed by %s and not by air.indirect_argument and its id",
+                             mname, ab->name ? ab->name : "unnamed", key ? key : "nothing");
+         i += 7;
+         if (st && (n >= st->num_members || air_struct_member_offset(c->m, st, n) != off))
+            return air_error(c, "interface: the inline struct %s of the argument buffer %s is "
+                                "at byte %u, and the module's struct type does not put a "
+                                "member there", mname, ab->name ? ab->name : "unnamed",
+                             (unsigned)off);
+         /* (no struct type below the top: the nested members' layout is their
+          * metadata's, as a set's is without one) */
+         if (!argbuf_members_in(c, nested, NULL, ab, off, base_id + struct_id))
+            return false;
+         continue;
+      }
       const struct air_md *desc = NULL;
       if (key && !strcmp(key, "air.indirect_argument") && i + 6 < sti->num_ops &&
           sti->ops[i + 6] && sti->ops[i + 6]->kind == AIR_MD_NODE)
@@ -1836,6 +1874,31 @@ argbuf_members(struct air_ctx *c, const struct air_md *sti, const struct air_typ
       if (md_key(desc, "air.indirect_buffer") >= 0)
          return air_error(c, "interface: member %s of the argument buffer %s is itself an "
                              "argument buffer", mname, ab->name ? ab->name : "unnamed");
+
+      /* An inline constant: bytes of the set itself (Metal's constantDataAtIndex:),
+       * read through the set's own buffer (argbuf_load). VFX's `globals` opens
+       * with two: `dt` and `time`, four bytes each.
+       */
+      if (md_key(desc, "air.indirect_constant") >= 0) {
+         int cli = md_key(desc, "air.location_index");
+         uint64_t cid = 0;
+         if (cli < 0 || !md_int(desc, cli + 1, &cid))
+            return air_error(c, "interface: the constant %s of the argument buffer %s has no "
+                                "air.location_index", mname, ab->name ? ab->name : "unnamed");
+         if (st && (n >= st->num_members || air_struct_member_offset(c->m, st, n) != off))
+            return air_error(c, "interface: the constant %s of the argument buffer %s is at byte "
+                                "%u, and the module's struct type does not put a member there",
+                             mname, ab->name ? ab->name : "unnamed", (unsigned)off);
+         ab->members = reralloc(c->mem_ctx, ab->members, struct air_argbuf_member, ab->num_members + 1);
+         ab->members[ab->num_members] = (struct air_argbuf_member) {
+            .offset = off, .kind = AIR_RESOURCE_CONSTANT_BUFFER, .metal_id = (unsigned)(cid + base_id),
+            .index = ~0u, .addrspace = 2, .read = true, .name = mname, .type_name = mtype,
+            .node = desc, .constant = true, .size = msize,
+         };
+         ab->num_members++;
+         ab->has_constants = true;
+         continue;
+      }
 
       bool is_buffer = md_key(desc, "air.buffer") >= 0;
       bool is_texture = md_key(desc, "air.texture") >= 0;
@@ -1866,14 +1929,17 @@ argbuf_members(struct air_ctx *c, const struct air_md *sti, const struct air_typ
                              "descriptor indices", mname,
                           ab->name ? ab->name : "unnamed", (unsigned)mspan);
 
-      /* against the module's own struct type */
-      if (n >= st->num_members)
+      /* against the module's own struct type, when it has one: a module of
+       * opaque pointers that only ever offsets into the set (VFX's) declares
+       * none, and the metadata's offsets and the descriptors' own keys are then
+       * the whole statement of the layout */
+      if (st && n >= st->num_members)
          return air_error(c, "interface: the argument buffer %s declares more members "
                              "than the %u its struct type has",
                           ab->name ? ab->name : "unnamed", st->num_members);
-      const struct air_type *mt = st->members[n];
-      uint64_t tyoff = air_struct_member_offset(c->m, st, n);
-      uint64_t tysize = air_type_alloc_size(c->m, mt);
+      const struct air_type *mt = st ? st->members[n] : NULL;
+      uint64_t tyoff = st ? air_struct_member_offset(c->m, st, n) : off;
+      uint64_t tysize = st ? air_type_alloc_size(c->m, mt) : msize;
       if (tyoff != off || tysize != msize)
          return air_error(c, "interface: member %s of the argument buffer %s is %u bytes "
                              "at byte %u, and the module's struct type puts %u bytes "
@@ -1887,7 +1953,25 @@ argbuf_members(struct air_ctx *c, const struct air_md *sti, const struct air_typ
                   md_key(desc, "air.sample") >= 0;
       bool write = md_key(desc, "air.write") >= 0 || md_key(desc, "air.read_write") >= 0;
 
-      if (is_buffer) {
+      if (is_buffer && !st) {
+         /* no struct type: the descriptor's own air.address_space (VFX's sets
+          * carry it) is the statement, and a load through the member is still
+          * checked against it */
+         uint64_t as = 0;
+         if (!md_key_int(desc, "air.address_space", &as) || (as != 1 && as != 2))
+            return air_error(c, "interface: the buffer member %s of the argument buffer %s "
+                                "names no device or constant address space, and the module "
+                                "declares no struct type to read one from", mname,
+                             ab->name ? ab->name : "unnamed");
+         addrspace = (unsigned)as;
+         rk = as == 1 ? AIR_RESOURCE_DEVICE_BUFFER : AIR_RESOURCE_CONSTANT_BUFFER;
+      } else if (!st) {
+         /* a texture or a sampler: its kind is the descriptor's; the address
+          * space of the handle the shader loads is not checked (~0u) */
+         addrspace = ~0u;
+         rk = is_sampler ? AIR_RESOURCE_SAMPLER
+                         : write ? AIR_RESOURCE_IMAGE : AIR_RESOURCE_TEXTURE;
+      } else if (is_buffer) {
          /* The member IS the pointer, and its address space is the only thing
           * that says whether the descriptor is a constant buffer or a device
           * one. A frontend that reused the direct-argument path unchanged
@@ -1921,20 +2005,27 @@ argbuf_members(struct air_ctx *c, const struct air_md *sti, const struct air_typ
                          : write ? AIR_RESOURCE_IMAGE : AIR_RESOURCE_TEXTURE;
       }
 
-      ab->members = reralloc(c->mem_ctx, ab->members, struct air_argbuf_member, n + 1);
-      ab->members[n] = (struct air_argbuf_member) {
-         .offset = off, .kind = rk, .metal_id = (unsigned)mid, .index = ~0u,
+      ab->members = reralloc(c->mem_ctx, ab->members, struct air_argbuf_member, ab->num_members + 1);
+      ab->members[ab->num_members] = (struct air_argbuf_member) {
+         .offset = off, .kind = rk, .metal_id = (unsigned)(mid + base_id), .index = ~0u,
          .addrspace = addrspace, .read = read, .write = write,
-         .name = mname, .type_name = mtype, .node = desc,
+         .name = mname, .type_name = mtype, .node = desc, .size = msize,
       };
-      ab->num_members = n + 1;
+      ab->num_members++;
    }
 
-   if (n != st->num_members)
+   if (st && n != st->num_members)
       return air_error(c, "interface: the argument buffer %s declares %u members and its "
                           "struct type has %u", ab->name ? ab->name : "unnamed", n,
                        st->num_members);
    return true;
+}
+
+static bool
+argbuf_members(struct air_ctx *c, const struct air_md *sti, const struct air_type *st,
+               struct air_argbuf *ab)
+{
+   return argbuf_members_in(c, sti, st, ab, 0, 0);
 }
 
 /* Metal's argument buffer: `air.indirect_buffer`, one struct of descriptors
@@ -1977,10 +2068,8 @@ translate_argument_buffer(struct air_ctx *c, const struct air_md *node, unsigned
       char *sname = ralloc_asprintf(c->mem_ctx, "struct.%s", tn);
       st = named_struct(c->m, sname);
    }
-   if (!st)
-      return air_error(c, "interface: an argument buffer (%s) whose struct type %s the "
-                          "module does not declare, so its members' address spaces "
-                          "cannot be read", name ? name : "unnamed", tn ? tn : "(unnamed)");
+   /* (no struct type -- a module of opaque pointers, VFX's -- leaves st NULL:
+    * argbuf_members then reads the layout from the metadata alone) */
 
    /* Two sets at one Metal buffer index would have one record at draw time and
     * two sets of members wanting it. */
@@ -1999,14 +2088,18 @@ translate_argument_buffer(struct air_ctx *c, const struct air_md *node, unsigned
    };
    if (!argbuf_members(c, sti, st, ab))
       return false;
-   /* eight bytes per member is what MTLArgumentEncoder writes and what the
-    * runtime's encodedLength has to answer; a set whose declared size is not
-    * that is a layout this frontend has not seen */
-   if (size != 8ull * ab->num_members)
-      return air_error(c, "interface: the argument buffer %s is %u bytes with %u members, "
-                          "and this frontend knows the eight-bytes-per-member layout "
-                          "only", name ? name : "unnamed", (unsigned)size,
-                       ab->num_members);
+   /* a resource is eight bytes of the set (what MTLArgumentEncoder writes and
+    * the runtime reads) and an inline constant its own size: every member
+    * inside the set's declared size, each resource member's eight bytes whole */
+   for (unsigned i = 0; i < ab->num_members; i++) {
+      const struct air_argbuf_member *m = &ab->members[i];
+      if ((!m->constant && m->size != 8) || m->offset + m->size > size)
+         return air_error(c, "interface: the argument buffer %s is %u bytes, and its member "
+                             "%s is %u bytes at byte %u: a resource is eight bytes, and every "
+                             "member lies inside the set", name ? name : "unnamed",
+                          (unsigned)size, m->name ? m->name : "unnamed",
+                          (unsigned)m->size, (unsigned)m->offset);
+   }
 
    struct air_ptr p = { .class = AIR_PTR_ARGBUF, .binding = c->num_argbufs++ };
    c->params[param] = air_val_ptr(c, p);
@@ -2038,6 +2131,34 @@ translate_argument_buffer(struct air_ctx *c, const struct air_md *node, unsigned
 static void
 allocate_argbuf_indices(struct air_ctx *c)
 {
+   /* A set holding inline constants is read as what it is underneath: a
+    * constant buffer bound at its own Metal index, which a load of a constant
+    * member reads at the member's offset (argbuf_load). Added first, so that
+    * the members' counters start above it as they do above every direct
+    * argument; and each constant's place told to the runtime's encoder.
+    */
+   for (unsigned s = 0; s < c->num_argbufs; s++) {
+      struct air_argbuf *ab = &c->argbufs[s];
+      if (!ab->has_constants)
+         continue;
+      if (!add_resource(c, AIR_RESOURCE_CONSTANT_BUFFER, ab->metal_index, ab->size, true, false,
+                        ab->param, NULL))
+         return;   /* add_resource has said why */
+      for (unsigned k = 0; k < ab->num_members; k++) {
+         const struct air_argbuf_member *m = &ab->members[k];
+         if (!m->constant)
+            continue;
+         struct air_shader_info *info = c->info;
+         info->argbuf_constants = reralloc(c->mem_ctx, info->argbuf_constants,
+                                           struct air_argbuf_constant,
+                                           info->num_argbuf_constants + 1);
+         info->argbuf_constants[info->num_argbuf_constants++] = (struct air_argbuf_constant) {
+            .set = ab->metal_index, .id = m->metal_id, .offset = (unsigned)m->offset,
+            .size = (unsigned)m->size,
+         };
+      }
+   }
+
    unsigned next_buffer = 0, next_texture = 0, next_sampler = 0;
    for (unsigned i = 0; i < c->info->num_resources; i++) {
       const struct air_resource *r = &c->info->resources[i];
@@ -2062,6 +2183,15 @@ allocate_argbuf_indices(struct air_ctx *c)
       struct air_argbuf *ab = &c->argbufs[s];
       for (unsigned k = 0; k < ab->num_members; k++) {
          struct air_argbuf_member *m = &ab->members[k];
+         if (m->constant)
+            continue;   /* bytes of the set, no binding (above) */
+         /* A buffer or texture member takes its binding when the body first
+          * reads it (argbuf_member_binding), in a translation of the body: VFX's
+          * sets declare 42 textures between them where one shader reads a
+          * handful, and NSAMP counts up to the highest index used. The
+          * interface alone (an encoder's layout) still lists every member. */
+         if (c->argbuf_lazy && m->kind != AIR_RESOURCE_SAMPLER)
+            continue;
          switch (m->kind) {
          case AIR_RESOURCE_CONSTANT_BUFFER:
          case AIR_RESOURCE_DEVICE_BUFFER:
@@ -2084,6 +2214,25 @@ allocate_argbuf_indices(struct air_ctx *c)
          r->argbuf_offset = (unsigned)m->offset;
       }
    }
+   c->argbuf_next_buffer = next_buffer;
+   c->argbuf_next_texture = next_texture;
+}
+
+/* a member's binding, taken now if the body had not read it before (above) */
+static bool
+argbuf_member_binding(struct air_ctx *c, const struct air_argbuf *ab, struct air_argbuf_member *m)
+{
+   if (m->index != ~0u)
+      return true;
+   const bool buffer = m->kind == AIR_RESOURCE_CONSTANT_BUFFER || m->kind == AIR_RESOURCE_DEVICE_BUFFER;
+   m->index = buffer ? c->argbuf_next_buffer++ : c->argbuf_next_texture++;
+   struct air_resource *r = add_resource(c, m->kind, m->index, 0, m->read, m->write, ab->param, m->node);
+   if (!r)
+      return false;   /* add_resource has said why */
+   r->argbuf_set = ab->metal_index;
+   r->argbuf_id = m->metal_id;
+   r->argbuf_offset = (unsigned)m->offset;
+   return true;
 }
 
 /* A load through an argument-buffer pointer RESOLVES instead of loading: the
@@ -2097,10 +2246,31 @@ allocate_argbuf_indices(struct air_ctx *c)
  * it and no second path to keep right.
  */
 static struct air_val *
-argbuf_load(struct air_ctx *c, struct air_ptr ptr, const struct air_type *type)
+argbuf_load(struct air_ctx *c, struct air_ptr ptr, const struct air_type *type, unsigned align)
 {
    const struct air_argbuf *ab = &c->argbufs[ptr.binding];
    const char *abname = ab->name ? ab->name : "unnamed";
+
+   /* A value (not a pointer) out of a set that holds inline constants: the
+    * set's own bytes, read as the constant buffer it is at its Metal index
+    * (allocate_argbuf_indices bound it so) -- VFX's `globals.time`. At a byte
+    * a constant covers, or at one computed at run time (an array in a
+    * constant), which no resource member could be read at as a value either.
+    */
+   if (ab->has_constants && type->kind != AIR_TYPE_POINTER) {
+      bool covered = ptr.offset && !nir_src_is_const(nir_src_for_ssa(ptr.offset));
+      const uint64_t at = ptr.offset && !covered ? nir_src_as_uint(nir_src_for_ssa(ptr.offset)) : 0;
+      for (unsigned i = 0; !covered && i < ab->num_members; i++) {
+         const struct air_argbuf_member *m = &ab->members[i];
+         covered = m->constant && at >= m->offset && at + air_type_alloc_size(c->m, type) <= m->offset + m->size;
+      }
+      if (covered) {
+         struct air_ptr u = { .class = AIR_PTR_UBO, .binding = ab->metal_index, .offset = ptr.offset,
+                              .pointee = type };
+         nir_def *v = air_load_ptr(c, u, type, align);
+         return v ? air_val_ssa(c, v) : NULL;
+      }
+   }
 
    uint64_t off = 0;
    if (ptr.offset) {
@@ -2142,7 +2312,7 @@ argbuf_load(struct air_ctx *c, struct air_ptr ptr, const struct air_type *type)
     * module's type table -- and either one alone would bind a constant buffer
     * as a device buffer without a word if it were wrong.
     */
-   if (type->addrspace != m->addrspace) {
+   if (m->addrspace != ~0u && type->addrspace != m->addrspace) {
       air_error(c, "instruction: a pointer in address space %u loaded from member %s of "
                    "the argument buffer %s, which the module's struct type puts in "
                    "address space %u", type->addrspace, m->name ? m->name : "unnamed",
@@ -2150,6 +2320,8 @@ argbuf_load(struct air_ctx *c, struct air_ptr ptr, const struct air_type *type)
       return NULL;
    }
 
+   if (!argbuf_member_binding(c, ab, (struct air_argbuf_member *)m))
+      return NULL;
    struct air_ptr p = { .binding = m->index, .pointee = type->elem };
    switch (m->kind) {
    case AIR_RESOURCE_CONSTANT_BUFFER: p.class = AIR_PTR_UBO; break;
@@ -2493,6 +2665,25 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
       return true;
    }
 
+   /* The layer and the viewport a fragment was rasterised into, read as inputs
+    * (VFX's particle_quad_frag takes both as uchar): the flat varyings the
+    * vertex stage wrote at VARYING_SLOT_LAYER / VARYING_SLOT_VIEWPORT, 32-bit
+    * int variables as their outputs are, narrowed to the type asked for. */
+   if (c->nir->info.stage == MESA_SHADER_FRAGMENT &&
+       (md_key(node, "air.render_target_array_index") >= 0 || md_key(node, "air.viewport_array_index") >= 0)) {
+      const bool layer = md_key(node, "air.render_target_array_index") >= 0;
+      const char *name = md_key_str(node, "air.arg_name");
+      nir_variable *var = make_io_var(c, nir_var_shader_in, t, layer ? VARYING_SLOT_LAYER : VARYING_SLOT_VIEWPORT, name);
+      var->data.driver_location = c->nir->num_inputs++;
+      var->data.interpolation = INTERP_MODE_FLAT;
+      nir_def *loaded = nir_load_var(&c->b, var);
+      const unsigned bits = air_nir_bit_size(c, t);
+      if (loaded->bit_size != bits)
+         loaded = nir_u2uN(&c->b, loaded, bits);
+      c->params[param] = air_val_ssa(c, loaded);
+      return true;
+   }
+
    if (md_key(node, "air.fragment_input") >= 0 || md_key(node, "air.vertex_input") >= 0 ||
        md_key(node, "air.stage_in") >= 0) {
       /* A vertex attribute and an interpolated varying are two different things
@@ -2521,6 +2712,17 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
       if (io_is_boolean(t))
          loaded = nir_ine_imm(&c->b, loaded, 0);   /* see io_is_boolean */
       c->params[param] = air_val_ssa(c, loaded);
+      return true;
+   }
+
+   /* [[amplification_id]] and [[amplification_count]]: the device amplifies
+    * nothing (supportsVertexAmplificationCount: answers YES for 1 alone, and a
+    * pipeline asking for more is refused), so every vertex is amplification 0
+    * of 1 -- VFX's custom_mesh_vert, which Weather's backgrounds draw through,
+    * takes the id to pick a view */
+   if (md_key(node, "air.amplification_id") >= 0 || md_key(node, "air.amplification_count") >= 0) {
+      const bool count = md_key(node, "air.amplification_count") >= 0;
+      c->params[param] = air_val_ssa(c, nir_imm_intN_t(&c->b, count ? 1 : 0, air_nir_bit_size(c, t)));
       return true;
    }
 
@@ -2954,6 +3156,28 @@ translate_cast(struct air_ctx *c, const struct air_inst *in)
 static bool
 translate_cmp(struct air_ctx *c, const struct air_inst *in)
 {
+   /* A BUFFER ARGUMENT AGAINST null: VFX's custom_mesh_vert reads its colors
+    * buffer only `if (colors != nullptr)`. An unbound buffer slot holds the
+    * null descriptor, whose size is 0, so the buffer is null exactly when its
+    * size is 0. Any other pointer comparison is still refused.
+    */
+   if ((in->sub == AIR_ICMP_EQ || in->sub == AIR_ICMP_NE) && in->num_operands == 2) {
+      struct air_val *pa = air_get(c, in->operands[0]);
+      struct air_val *pb = air_get(c, in->operands[1]);
+      if (pa && pb && (pa->kind == AIR_VAL_PTR || pb->kind == AIR_VAL_PTR)) {
+         struct air_val *p = pa->kind == AIR_VAL_PTR && pa->ptr.class != AIR_PTR_NONE ? pa : pb;
+         struct air_val *n = p == pa ? pb : pa;
+         if (p->kind != AIR_VAL_PTR || p->ptr.class != AIR_PTR_SSBO || p->ptr.is_image ||
+             n->kind != AIR_VAL_PTR || n->ptr.class != AIR_PTR_NONE)
+            return air_error(c, "instruction: a comparison of pointers other than a "
+                                "device buffer against null");
+         nir_def *size = nir_get_ssbo_size(&c->b, nir_imm_int(&c->b, p->ptr.binding));
+         nir_def *res = in->sub == AIR_ICMP_EQ ? nir_ieq_imm(&c->b, size, 0)
+                                               : nir_ine_imm(&c->b, size, 0);
+         air_set(c, &in->base, air_val_ssa(c, res));
+         return true;
+      }
+   }
    nir_def *x = air_get_ssa(c, in->operands[0]);
    nir_def *y = air_get_ssa(c, in->operands[1]);
    if (!x || !y)
@@ -3627,7 +3851,7 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
        * becomes a pointer and not an instruction.
        */
       if (p->ptr.class == AIR_PTR_ARGBUF) {
-         struct air_val *res = argbuf_load(c, p->ptr, in->base.type);
+         struct air_val *res = argbuf_load(c, p->ptr, in->base.type, in->align);
          if (!res)
             return false;
          air_set(c, &in->base, res);
@@ -3813,6 +4037,12 @@ emit_return(struct air_ctx *c, const struct air_inst *in)
          nir_def *d = v->elems[i]->def;
          if (io_is_boolean(rt->members[i]) && d->bit_size == 1)
             d = nir_b2iN(&c->b, d, 32);   /* see io_is_boolean */
+         /* an output narrower than its variable: VFX writes its layer and its
+          * viewport as uchar, and those slots are 32-bit int variables */
+         const unsigned vbits = glsl_get_bit_size(glsl_without_array(c->outputs[i].var->type));
+         if (d->bit_size != vbits && d->bit_size < vbits && glsl_base_type_is_integer(
+                glsl_get_base_type(glsl_without_array(c->outputs[i].var->type))))
+            d = nir_u2uN(&c->b, d, vbits);
          nir_store_var(&c->b, c->outputs[i].var, d,
                        BITFIELD_MASK(d->num_components));
       }
@@ -7010,6 +7240,7 @@ air_to_nir(void *mem_ctx, const void *bitcode, size_t size, const char *entry_po
     * and before plan_globals, so that a shader's own `constexpr sampler` still
     * comes after every sampler the API binds.
     */
+   c.argbuf_lazy = !(options && options->interface_only);
    if (!c.error[0] && c.num_argbufs)
       allocate_argbuf_indices(&c);
    if (!c.error[0] && options && options->interface_only)
