@@ -1932,13 +1932,23 @@ argbuf_members_in(struct air_ctx *c, const struct air_md *sti, const struct air_
        * opaque pointers that only ever offsets into the set (VFX's) declares
        * none, and the metadata's offsets and the descriptors' own keys are then
        * the whole statement of the layout */
-      if (st && n >= st->num_members)
-         return air_error(c, "interface: the argument buffer %s declares more members "
-                             "than the %u its struct type has",
-                          ab->name ? ab->name : "unnamed", st->num_members);
-      const struct air_type *mt = st ? st->members[n] : NULL;
-      uint64_t tyoff = st ? air_struct_member_offset(c->m, st, n) : off;
-      uint64_t tysize = st ? air_type_alloc_size(c->m, mt) : msize;
+      /* found by its offset and not by its number: the metadata and the type
+       * need not list the same members (Weather's background material_params
+       * has constants the type does not count one for one) */
+      uint64_t tyoff = off, tysize = msize;
+      const struct air_type *mt = NULL;
+      if (st) {
+         unsigned k = 0;
+         while (k < st->num_members && air_struct_member_offset(c->m, st, k) < off)
+            k++;
+         if (k >= st->num_members)
+            return air_error(c, "interface: member %s of the argument buffer %s is at byte "
+                                "%u, past every member of its struct type", mname,
+                             ab->name ? ab->name : "unnamed", (unsigned)off);
+         mt = st->members[k];
+         tyoff = air_struct_member_offset(c->m, st, k);
+         tysize = air_type_alloc_size(c->m, mt);
+      }
       if (tyoff != off || tysize != msize)
          return air_error(c, "interface: member %s of the argument buffer %s is %u bytes "
                              "at byte %u, and the module's struct type puts %u bytes "
