@@ -5349,6 +5349,53 @@ TEST(a_multisample_pass_draws_under_its_count) {
     expectRefusal(m.error, "colour attachment 1 has 1 sample(s) beside another attachment's 4: a pass's attachments share one sample count");
 }
 
+// A 4x Depth32Float_Stencil8 texture (MapKit's snapshots draw into a 684 x 684 one): its depth plane at cpp 16, then an
+// S8 plane at cpp 4 -- each pixel's four samples side by side, the pitch to 256, the rows to 32 -- which RB_STENCIL_INFO
+// names; a pass with a stencil Clear and a stencil test is served and completes.
+TEST(a_multisample_depth_stencil_texture_has_an_s8_plane_of_samples) {
+    using namespace a6xx;
+    Rig r;
+    TextureDesc dd;
+    dd.type = TextureType::k2DMultisample;
+    dd.format = PixelFormat::kDepth32FloatStencil8;
+    dd.samples = 4;
+    dd.width = dd.height = 64;
+    dd.usage = kTextureUsageRenderTarget;
+    std::string why;
+    auto ds = Texture::make(*r.gpu, dd, &why);
+    CHECK(ds != nullptr);
+    if (ds == nullptr) { std::printf("       %s\n", why.c_str()); return; }
+    CHECK_EQ(ds->bytesPerRow(), 1024u);           // 64 pixels of 16 bytes
+    CHECK_EQ(ds->depthPlaneBytes(), 65536u);      // 64 rows of 1024
+    CHECK_EQ(ds->stencilOffset(), 65536u);
+    CHECK_EQ(ds->stencilPitch(), 256u);           // 64 pixels of 4 samples
+    CHECK_EQ(ds->stencilPlaneBytes(), 16384u);    // 64 rows of 256
+    CHECK(ds->stencilOffset() + ds->stencilPlaneBytes() <= ds->buffer()->length());
+    auto ms = msTarget(r);
+    RenderPass pass;
+    pass.color0 = ms.get();
+    pass.depth = ds.get();
+    pass.depthLoad = LoadAction::kClear;
+    pass.stencil = ds.get();
+    pass.stencilLoad = LoadAction::kClear;
+    pass.clearStencil = 3;
+    Program p = flatProgram();
+    p.samples = 4;
+    Draw d = wholeDraw(6);
+    d.stencil.enabled = true;
+    d.stencil.front = StencilFace{3, 0, 0, 2, 0xff, 0xff};
+    d.stencil.back = d.stencil.front;
+    Encoded e(r, p, pass, d);
+    CHECK(e.ok);
+    if (!e.ok) std::printf("       %s\n", e.error.c_str());
+    CHECK_EQ(e.reg(REG_A6XX_RB_STENCIL_INFO + 1), 256u >> 6);
+    CHECK_EQ(e.reg(REG_A6XX_RB_STENCIL_INFO + 2), 16384u >> 6);
+    CHECK_EQ(uint64_t(e.reg(REG_A6XX_RB_STENCIL_INFO + 3)) | uint64_t(e.reg(REG_A6XX_RB_STENCIL_INFO + 4)) << 32, ds->gpuAddress() + 65536);
+    auto cb = drawOnce(r, p, pass, d);
+    CHECK(cb->status() == CommandBuffer::kCompleted);
+    if (cb->status() != CommandBuffer::kCompleted) std::printf("       %s | %s\n", cb->error().c_str(), r.fake->stats().lastFault.c_str());
+}
+
 TEST(a_multisample_texture_is_cleared_whole_and_resolved_to_the_mean) {
     Rig r;
     auto ms = msTarget(r);

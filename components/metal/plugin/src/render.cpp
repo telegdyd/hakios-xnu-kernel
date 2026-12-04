@@ -1064,7 +1064,11 @@ void depthClearStream(pm4::Stream& stream, const Texture& depth, double clearDep
 // SOLID_C0, FMT6_8_UINT through R2D_INT8, TILE6_3 as the plane is laid out), then the colour CCU and the depth CCU
 // cleaned -- the depth CCU holds stencil -- and the depth one invalidated, as depthClearStream does
 void stencilClearStream(pm4::Stream& stream, const Texture& t, uint32_t value, uint64_t table, uint32_t level) {
-    const uint32_t W = t.level(level).width, H = t.level(level).height;
+    // (a multisample plane is filled whole, as fillStream fills a multisample depth: every byte of its pitch and its rows
+    // to 32, which its layout counts, the one value covering every sample however the tiles order them)
+    const bool whole = t.samples() > 1;
+    const uint32_t W = whole ? uint32_t(t.stencilPitch(level)) : t.level(level).width;
+    const uint32_t H = whole ? (t.height() + 31) / 32 * 32 : t.level(level).height;
     const uint32_t blit = rb2dBlitCntlClear(FMT6_8_UINT, R2D_INT8);
     const uint64_t at = t.gpuAddress() + t.stencilOffset(level);
     reg(stream, REG_A6XX_RB_2D_UNKNOWN_8C01, 0);

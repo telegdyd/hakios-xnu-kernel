@@ -251,6 +251,16 @@ TextureLevel depthLevel(const FormatInfo& format, uint32_t width, uint32_t heigh
 
 namespace {
 uint64_t s8Bytes(uint32_t width, uint32_t height) { return ((uint64_t(height) + 31) / 32 * 32 * s8Pitch(width) + 4095) / 4096 * 4096; }
+// a multisample S8 plane: fdl6's tiled layout at cpp SAMPLES (each pixel's samples side by side), its pitch aligned to
+// 64 << pitchalign bytes -- pitchalign 2 at cpp 2 (fdl6_tile_alignment), log2(cpp) above -- and its rows to 16; the
+// rows are counted to 32 here, so that the stencil Clear's cpp-1 fill of whole tiles stays inside the plane
+uint64_t s8MsaaPitch(uint32_t width, uint32_t samples) {
+    const uint64_t align = 64u << (samples <= 2 ? 2 : samples == 4 ? 2 : 3);
+    return (uint64_t(width) * samples + align - 1) / align * align;
+}
+uint64_t s8MsaaBytes(uint32_t width, uint32_t height, uint32_t samples) {
+    return ((uint64_t(height) + 31) / 32 * 32 * s8MsaaPitch(width, samples) + 4095) / 4096 * 4096;
+}
 // every depth level's plane, one after another (depthLevel)
 uint64_t depthLevelsBytes(const FormatInfo& format, uint32_t width, uint32_t height, uint32_t levels) {
     const TextureLevel last = depthLevel(format, width, height, levels - 1);
@@ -384,10 +394,9 @@ bool Texture::plan(const TextureDesc& desc, const FormatInfo** infoOut, uint64_t
     }
     // (shader read is taken beside render target -- sokol asks for both on every attachment; a shader sampling one as a
     // 2D texture is refused at its draw by the type, a texture2d_ms read is served as such)
-    if (multisample && (info->stencil || info->blockW > 1 || desc.mipLevels != 1 || (desc.usage & ~kTextureUsageRead) != kTextureUsageRenderTarget)) {
+    if (multisample && (info->blockW > 1 || desc.mipLevels != 1 || (desc.usage & ~kTextureUsageRead) != kTextureUsageRenderTarget)) {
         refuse(why, std::string("a multisample ") + info->name + " texture of " + n(desc.mipLevels) + " levels with usage " + n(desc.usage) +
-                        ": one level of an uncompressed colour format or Depth32Float, a render target (4) alone, is served (a stencil plane is "
-                        "laid out apart and not for samples here)");
+                        ": one level of an uncompressed colour format, Depth32Float or Depth32Float_Stencil8, a render target (4) alone, is served");
         return false;
     }
     // (a slice texture is sampled or stored by a kernel, and may be drawn into a slice at a time: the slices are 2D layouts
@@ -419,6 +428,8 @@ bool Texture::plan(const TextureDesc& desc, const FormatInfo** infoOut, uint64_t
         const uint64_t cpp = uint64_t(info->bytesPerPixel) * desc.samples;
         pitch = (uint64_t(desc.width) * cpp + 64 * cpp - 1) / (64 * cpp) * (64 * cpp);
         bytes = ((uint64_t(desc.height) + 15) / 16 * 16 * pitch + 4095) / 4096 * 4096;
+        // ...and a stencil plane after it, at cpp SAMPLES (MapKit's snapshots draw into a 4x Depth32Float_Stencil8 one)
+        if (info->stencil) bytes += s8MsaaBytes(desc.width, desc.height, desc.samples);
     }
     *infoOut = info;
     *pitchOut = pitch;
@@ -714,7 +725,9 @@ bool regionFits(const Texture& t, uint32_t level, uint32_t x, uint32_t y, uint32
 }  // namespace
 
 uint64_t Texture::depthPlaneBytes() const {
-    if (!info_->depth || desc_.samples > 1) return buffer_->length();
+    if (!info_->depth) return buffer_->length();
+    // (a multisample one's tiled plane at its own pitch, rows to 16; a stencil plane follows it)
+    if (desc_.samples > 1) return ((uint64_t(desc_.height) + 15) / 16 * 16 * pitch_ + 4095) / 4096 * 4096;
     return depthBytes(*info_, desc_.width, desc_.height);
 }
 // level L's S8 plane: past every depth level, and past the stencil levels before it
@@ -724,9 +737,15 @@ uint64_t Texture::stencilOffset(uint32_t l) const {
     l = std::min(l, desc_.mipLevels - 1);
     return depthLevelsBytes(*info_, desc_.width, desc_.height, desc_.mipLevels) + s8LevelsBytes(desc_.width, desc_.height, l);
 }
-uint64_t Texture::stencilPitch(uint32_t l) const { return info_->stencil ? s8Pitch(std::max<uint32_t>(1, desc_.width >> l)) : 0; }
+uint64_t Texture::stencilPitch(uint32_t l) const {
+    if (!info_->stencil) return 0;
+    if (desc_.samples > 1) return s8MsaaPitch(desc_.width, desc_.samples);
+    return s8Pitch(std::max<uint32_t>(1, desc_.width >> l));
+}
 uint64_t Texture::stencilPlaneBytes(uint32_t l) const {
-    return info_->stencil ? s8Bytes(std::max<uint32_t>(1, desc_.width >> l), std::max<uint32_t>(1, desc_.height >> l)) : 0;
+    if (!info_->stencil) return 0;
+    if (desc_.samples > 1) return s8MsaaBytes(desc_.width, desc_.height, desc_.samples);
+    return s8Bytes(std::max<uint32_t>(1, desc_.width >> l), std::max<uint32_t>(1, desc_.height >> l));
 }
 
 TextureLevel Texture::level(uint32_t l) const {

@@ -828,11 +828,14 @@ TEST(a_multisample_depth_is_tiled_at_its_samples_cpp) {
     CHECK_EQ(a->bytesPerRow(), 512u);    // 100 * 4 to 256
     CHECK_EQ(m->bytesPerRow(), 2048u);   // 100 * 16 to 1024
     CHECK_EQ(m->buffer()->length(), 32u * 2048);   // 20 rows to 32, 64 KiB
-    // a stencil plane is not served multisampled, nor a multisample depth that is stored into
+    // a stencil plane is served multisampled (its own plane at cpp 4, rows to 32: 512 bytes a row, 4096 to the page),
+    // a multisample depth that is stored into is not
+    TextureDesc ds = four;
+    ds.format = PixelFormat::kDepth32FloatStencil8;
+    auto s = Texture::make(r.gpu, ds, &why);
+    CHECK(s != nullptr);
+    if (s != nullptr) CHECK_EQ(s->buffer()->length(), 32u * 2048 + 32u * 512);
     TextureDesc bad = four;
-    bad.format = PixelFormat::kDepth32FloatStencil8;
-    CHECK(has(refusedMake(r, bad), "a multisample Depth32Float_Stencil8 texture"));
-    bad = four;
     bad.usage = kTextureUsageRenderTarget | kTextureUsageWrite;   // (read beside render target is taken, as sokol asks)
     CHECK(has(refusedMake(r, bad), "sampled too (5), not stored"));
     TextureDesc readToo = four;
