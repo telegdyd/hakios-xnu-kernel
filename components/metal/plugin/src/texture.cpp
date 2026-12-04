@@ -251,12 +251,24 @@ TextureLevel depthLevel(const FormatInfo& format, uint32_t width, uint32_t heigh
 
 namespace {
 uint64_t s8Bytes(uint32_t width, uint32_t height) { return ((uint64_t(height) + 31) / 32 * 32 * s8Pitch(width) + 4095) / 4096 * 4096; }
+// every depth level's plane, one after another (depthLevel)
+uint64_t depthLevelsBytes(const FormatInfo& format, uint32_t width, uint32_t height, uint32_t levels) {
+    const TextureLevel last = depthLevel(format, width, height, levels - 1);
+    return last.offset + depthBytes(format, last.width, last.height);
+}
+// the S8 planes of the levels before LEVEL: each level's stencil its own tiled plane, as its depth is
+uint64_t s8LevelsBytes(uint32_t width, uint32_t height, uint32_t level) {
+    uint64_t at = 0;
+    for (uint32_t l = 0; l < level; l++) at += s8Bytes(std::max<uint32_t>(1, width >> l), std::max<uint32_t>(1, height >> l));
+    return at;
+}
 }  // namespace
 
 uint64_t textureBytes(const FormatInfo& format, uint32_t width, uint32_t height, uint32_t levels) {
+    // (a Depth32Float_Stencil8 texture of several levels: the depth levels, then the stencil levels -- Weather's
+    // astronomy view makes a 16 x 16 one of 4)
     if (format.depth && levels > 1) {
-        const TextureLevel last = depthLevel(format, width, height, levels - 1);
-        return last.offset + depthBytes(format, last.width, last.height);
+        return depthLevelsBytes(format, width, height, levels) + (format.stencil ? s8LevelsBytes(width, height, levels) : 0);
     }
     if (format.stencil) {
         return depthBytes(format, width, height) + s8Bytes(width, height);
@@ -358,9 +370,9 @@ bool Texture::plan(const TextureDesc& desc, const FormatInfo** infoOut, uint64_t
         refuse(why, std::string("a ") + info->name + " texture with usage " + n(desc.usage) + ": a compressed format is sampled alone (1), not stored or drawn into");
         return false;
     }
-    if (info->depth && desc.mipLevels != 1 && (info->stencil || desc.samples != 1)) {
-        refuse(why, std::string("a ") + info->name + " texture of " + n(desc.mipLevels) + " mip levels: mip levels of a depth texture with a stencil plane or "
-                        "samples are not served");
+    if (info->depth && desc.mipLevels != 1 && desc.samples != 1) {
+        refuse(why, std::string("a ") + info->name + " texture of " + n(desc.mipLevels) + " mip levels: mip levels of a multisample depth texture "
+                        "are not served");
         return false;
     }
     if (info->depth && (desc.usage & ~kTextureUsageRead) != kTextureUsageRenderTarget) {
@@ -705,9 +717,17 @@ uint64_t Texture::depthPlaneBytes() const {
     if (!info_->depth || desc_.samples > 1) return buffer_->length();
     return depthBytes(*info_, desc_.width, desc_.height);
 }
-uint64_t Texture::stencilOffset() const { return info_->stencil ? depthPlaneBytes() : 0; }
-uint64_t Texture::stencilPitch() const { return info_->stencil ? s8Pitch(desc_.width) : 0; }
-uint64_t Texture::stencilPlaneBytes() const { return info_->stencil ? s8Bytes(desc_.width, desc_.height) : 0; }
+// level L's S8 plane: past every depth level, and past the stencil levels before it
+uint64_t Texture::stencilOffset(uint32_t l) const {
+    if (!info_->stencil) return 0;
+    if (desc_.mipLevels <= 1) return depthPlaneBytes();
+    l = std::min(l, desc_.mipLevels - 1);
+    return depthLevelsBytes(*info_, desc_.width, desc_.height, desc_.mipLevels) + s8LevelsBytes(desc_.width, desc_.height, l);
+}
+uint64_t Texture::stencilPitch(uint32_t l) const { return info_->stencil ? s8Pitch(std::max<uint32_t>(1, desc_.width >> l)) : 0; }
+uint64_t Texture::stencilPlaneBytes(uint32_t l) const {
+    return info_->stencil ? s8Bytes(std::max<uint32_t>(1, desc_.width >> l), std::max<uint32_t>(1, desc_.height >> l)) : 0;
+}
 
 TextureLevel Texture::level(uint32_t l) const {
     if (surface_ != 0 || desc_.mipLevels <= 1) return TextureLevel{0, pitch_, desc_.width, desc_.height};
@@ -1392,8 +1412,10 @@ std::shared_ptr<Texture> Texture::view(const std::shared_ptr<Texture>& parent, P
         d.type = type;
         d.depth = 1;
         d.mipLevels = 1;
-        std::shared_ptr<Texture> t = adopt(new Texture(p.buffer_, d, info, p.stencilPitch(), p.offset_ + p.stencilOffset(), 1));
-        t->layerPitch_ = p.stencilPlaneBytes();
+        d.width = p.level(baseLevel).width;   // (level BASE_LEVEL's plane, of a texture of several)
+        d.height = p.level(baseLevel).height;
+        std::shared_ptr<Texture> t = adopt(new Texture(p.buffer_, d, info, p.stencilPitch(baseLevel), p.offset_ + p.stencilOffset(baseLevel), 1));
+        t->layerPitch_ = p.stencilPlaneBytes(baseLevel);
         return t;
     }
     // another format reads the same bytes otherwise: the same size a pixel and a plain colour layout on both sides, as

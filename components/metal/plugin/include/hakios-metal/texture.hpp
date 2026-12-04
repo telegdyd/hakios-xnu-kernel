@@ -309,9 +309,9 @@ public:
     // a depth format's planes: the depth plane's bytes (its layer), and for Depth32Float_Stencil8 the S8 plane after it,
     // TILE6_3 as the depth one: fdl6_tile_alignment for cpp 1 (pitch to 128 bytes, rows to 32), 4096-aligned
     uint64_t depthPlaneBytes() const;
-    uint64_t stencilOffset() const;
-    uint64_t stencilPitch() const;
-    uint64_t stencilPlaneBytes() const;
+    uint64_t stencilOffset(uint32_t level = 0) const;   // level LEVEL's S8 plane, its pitch and its bytes
+    uint64_t stencilPitch(uint32_t level = 0) const;
+    uint64_t stencilPlaneBytes(uint32_t level = 0) const;
     PixelFormat format() const { return desc_.format; }
     TextureType type() const { return desc_.type; }
     uint32_t samples() const { return desc_.samples; }   // 1, or a multisample texture's 2 or 4 (each pixel's samples side by side)

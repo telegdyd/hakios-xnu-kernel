@@ -5083,6 +5083,49 @@ TEST(a_draw_that_writes_only_color_1_leaves_attachment_0_unwritten) {
     CHECK_EQ(none.reg(REG_A6XX_SP_FS_RENDER_COMPONENTS), 0u);
 }
 
+// A Depth32Float_Stencil8 texture of several levels (Weather's astronomy view makes a 16 x 16 one of 4): every depth
+// level, then every stencil level, each its own tiled plane; a pass on level 2 points RB_STENCIL_INFO at level 2's
+// plane, its pitch and bytes, and its stencil Clear is served.
+TEST(a_depth_stencil_texture_of_levels_has_a_stencil_plane_a_level) {
+    using namespace a6xx;
+    Rig r;
+    TextureDesc dd;
+    dd.format = PixelFormat::kDepth32FloatStencil8;
+    dd.width = dd.height = 64;
+    dd.mipLevels = 4;
+    dd.usage = kTextureUsageRenderTarget | kTextureUsageRead;
+    std::string why;
+    auto ds = Texture::make(*r.gpu, dd, &why);
+    CHECK(ds != nullptr);
+    if (ds == nullptr) { std::printf("       %s\n", why.c_str()); return; }
+    const uint64_t depthEnd = ds->level(3).offset + 4096;   // an 8 x 8 level is one 4096-byte plane
+    CHECK_EQ(ds->stencilOffset(0), depthEnd);
+    CHECK_EQ(ds->stencilOffset(1), depthEnd + 8192);          // 64 rows of 128
+    CHECK_EQ(ds->stencilOffset(2), depthEnd + 8192 + 4096);   // 32 rows of 128
+    CHECK_EQ(ds->stencilPitch(2), 128u);
+    CHECK_EQ(ds->stencilPlaneBytes(2), 4096u);
+    CHECK(ds->stencilOffset(3) + ds->stencilPlaneBytes(3) <= ds->buffer()->length());
+    auto t = target(r, 16, 16);
+    RenderPass pass;
+    pass.color0 = t.get();
+    pass.depth = ds.get();
+    pass.depthLevel = 2;
+    pass.stencil = ds.get();
+    pass.stencilLoad = LoadAction::kClear;
+    pass.clearStencil = 1;
+    Draw d = wholeDraw(6);
+    d.stencil.enabled = true;
+    d.stencil.front = StencilFace{3, 0, 0, 2, 0xff, 0xff};
+    d.stencil.back = d.stencil.front;
+    Encoded e(r, flatProgram(), pass, d);
+    CHECK(e.ok);
+    if (!e.ok) std::printf("       %s\n", e.error.c_str());
+    const uint64_t plane = ds->gpuAddress() + depthEnd + 8192 + 4096;
+    CHECK_EQ(e.reg(REG_A6XX_RB_STENCIL_INFO + 1), 128u >> 6);
+    CHECK_EQ(e.reg(REG_A6XX_RB_STENCIL_INFO + 2), 4096u >> 6);
+    CHECK_EQ(uint64_t(e.reg(REG_A6XX_RB_STENCIL_INFO + 3)) | uint64_t(e.reg(REG_A6XX_RB_STENCIL_INFO + 4)) << 32, plane);
+}
+
 // A stencil attachment: the S8 plane of a Depth32Float_Stencil8 texture after its depth plane, in RB_STENCIL_INFO's
 // six registers (SEPARATE_STENCIL, the plane's pitch and layer, its base); a stencil Clear is a TILE6_3 fill of the
 // plane (FMT6_8_UINT through R2D_INT8); a draw's stencil state in RB_STENCIL_CONTROL and the three mask registers.
