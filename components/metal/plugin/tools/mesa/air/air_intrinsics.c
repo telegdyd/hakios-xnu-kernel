@@ -588,6 +588,20 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n, 
       else
          r = lo ? nir_umin(&c->b, nir_umin(&c->b, a[0], a[1]), a[2])
                 : nir_umax(&c->b, nir_umax(&c->b, a[0], a[1]), a[2]);
+   } else if (!strcmp(op, "fast_fmedian3") || !strcmp(op, "fmedian3") || !strcmp(op, "median3")) {
+      /* The middle one of THREE (Metal's median3; VectorKit's map tiles blend
+       * through air.fmedian3.f16): max(min(a,b), min(max(a,b),c)), exact over
+       * the same total order as min3/max3 above.
+       */
+      if (is_float)
+         r = nir_fmax(&c->b, nir_fmin(&c->b, a[0], a[1]),
+                      nir_fmin(&c->b, nir_fmax(&c->b, a[0], a[1]), a[2]));
+      else if (is_signed)
+         r = nir_imax(&c->b, nir_imin(&c->b, a[0], a[1]),
+                      nir_imin(&c->b, nir_imax(&c->b, a[0], a[1]), a[2]));
+      else
+         r = nir_umax(&c->b, nir_umin(&c->b, a[0], a[1]),
+                      nir_umin(&c->b, nir_umax(&c->b, a[0], a[1]), a[2]));
    } else if (!strcmp(op, "fast_clamp") || !strcmp(op, "clamp")) {
       if (is_float)
          r = nir_fmin(&c->b, nir_fmax(&c->b, a[0], a[1]), a[2]);

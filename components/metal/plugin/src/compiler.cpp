@@ -613,11 +613,13 @@ bool inlineSamplersOf(const Translation& t, std::vector<std::pair<uint32_t, Samp
         d.normalizedCoordinates = !st.pixel_coord;
         // AIR keeps MSL's compare_func numbering (none 0, less .. always 1 to 7, never 8 -- CoreAnimation's constexpr
         // samplers all carry 8): none and never are a sampler that does not compare, which is what an ordinary sample()
-        // reads it as; a real comparison sampler is not served
-        if (st.compare_func != 0 && st.compare_func != 8) {
-            return refuse(why, what + " compares (compare_func " + std::to_string(st.compare_func) + " in MSL's numbering): comparison samplers are not served yet");
+        // reads it as; the others are MTLCompareFunction's (Never 0, Less 1, Equal 2, LessEqual 3, Greater 4, NotEqual
+        // 5, GreaterEqual 6, Always 7) in another order -- VFX's shadow samplers are greater (3)
+        static const uint32_t kCompare[9] = {0, 1, 3, 4, 6, 2, 5, 7, 0};
+        if (unsigned(st.compare_func) > 8) {
+            return refuse(why, what + " has compare_func " + std::to_string(unsigned(st.compare_func)) + ", which MSL does not have");
         }
-        d.compareFunction = 0;
+        d.compareFunction = kCompare[st.compare_func];
         d.maxAnisotropy = st.max_anisotropy == 0 ? 1 : st.max_anisotropy;
         d.lodMinClamp = floatOfHalf(st.lod_min);
         d.lodMaxClamp = floatOfHalf(st.lod_max);
