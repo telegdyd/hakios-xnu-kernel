@@ -216,6 +216,50 @@ hook_layout(void)
 	}
 }
 
+/*
+ * One camera each side, not the iPhone 11's: the identity's capabilities (CameraUI's CAMCaptureCapabilities) said a
+ * back ultra wide and a wide-dual device. Camera.app asked for BackWideDual, fell back to the back camera ("Failed to
+ * find device BackWideDual for mode Photo. Falling back to BackWide") and kept the dual device's zoom, where 1x on the
+ * screen is zoom factor 2 (the wide camera within the ultra wide's picture): the preview and every photo were the
+ * middle half of the sensor (FinalCropRect 0.25, 0.25, 0.5 x 0.5). No ultra wide and no dual: 1x is the whole sensor.
+ */
+static BOOL
+not_here(__unused id self, __unused SEL selector)
+{
+	return NO;
+}
+
+static void
+one_camera_each_side(void)
+{
+	static const char *const answers[] = {
+		"isBackSuperWideSupported", "isFrontSuperWideSupported", "isSuperWideSupported",
+		"isSuperWideSupportedForDevicePosition:", "isSuperWideSupportedForMode:devicePosition:videoConfiguration:",
+		"_isSuperWideZoomSupportedForMode:devicePosition:videoConfiguration:", "isBackQuadraSuperWideSupported",
+		"isBackWideDualSupported", "isFrontWideDualSupported", "isWideDualSupported", "isWideDualSupportedForDevicePosition:",
+		"isBackDualSupported", "isFrontDualSupported", "isDualSupported", "isDualSupportedForDevicePosition:",
+		"isDualSupportedForMode:devicePosition:videoConfiguration:videoStabilizationStrength:",
+	};
+	Class capabilities = objc_getClass("CAMCaptureCapabilities");
+	unsigned done = 0;
+
+	if (capabilities == Nil) {
+		say("hakios: Camera: no CAMCaptureCapabilities: its cameras are the identity's\n");
+		return;
+	}
+	for (unsigned i = 0; i < sizeof(answers) / sizeof(answers[0]); i++) {
+		Method m = class_getInstanceMethod(capabilities, sel_registerName(answers[i]));
+		const char *types = m != NULL ? method_getTypeEncoding(m) : NULL;
+
+		if (types != NULL && (types[0] == 'B' || types[0] == 'c')) {
+			method_setImplementation(m, (IMP)not_here);
+			done++;
+		}
+	}
+	say("hakios: Camera: one camera each side, no ultra wide or dual device (%u of %zu answers)\n", done,
+	    sizeof(answers) / sizeof(answers[0]));
+}
+
 __attribute__((constructor))
 static void
 camera_app_init(void)
@@ -227,6 +271,7 @@ camera_app_init(void)
 	if (name == NULL || strcmp(name, "Camera") != 0 || layer == Nil) {
 		return;
 	}
+	one_camera_each_side();
 	preview_class = objc_getClass("AVCaptureVideoPreviewLayer");
 	bounds = class_getInstanceMethod(layer, sel_registerName("setBounds:"));
 	frame = class_getInstanceMethod(layer, sel_registerName("setFrame:"));

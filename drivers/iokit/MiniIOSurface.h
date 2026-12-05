@@ -255,6 +255,7 @@ struct MiniIOSurfacePresentVideo {
 	uint32_t        lumaPitch, chromaPitch;
 	bool            hole;
 	uint32_t        hx, hy, hw, hh;
+	unsigned        below;          /* the layers under the video (drawn before the hole); the rest go over it */
 };
 /* (black: the whole target cleared first, the swap's black background layer under the others) */
 uint32_t        MiniIOSurfacePresent(const struct MiniIOSurfacePresentLayer * layers, unsigned count, uint64_t panelPhys,

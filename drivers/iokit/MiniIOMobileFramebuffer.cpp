@@ -2255,6 +2255,7 @@ bool
 IOMobileFramebuffer::showOnGPU(const uint8_t * swap, MiniIOSurface ** surfaces, int * target)
 {
 	bool full = false, black = false;
+	unsigned videoBelow = 0;
 	struct MiniIOSurfacePresentLayer layers[SWAP_LAYERS];
 	uint32_t set = swapWord(swap, SWAP_LAYERS_SET);
 	unsigned count = 0;
@@ -2303,6 +2304,7 @@ IOMobileFramebuffer::showOnGPU(const uint8_t * swap, MiniIOSurface ** surfaces, 
 				return false;
 			}
 			video = s;
+			videoBelow = count;     /* (the layers so far are under it, in the swap's order) */
 			memcpy(videoSrc, vs, sizeof(vs));
 			vq[0] = (int64_t) vd[0] * fPanelWidth / fWidth;
 			vq[1] = (int64_t) vd[1] * fPanelHeight / fHeight;
@@ -2424,6 +2426,19 @@ IOMobileFramebuffer::showOnGPU(const uint8_t * swap, MiniIOSurface ** surfaces, 
 		v.hy = VIDEO_TEST_Y;
 		v.hw = VIDEO_TEST_W;
 		v.hh = VIDEO_TEST_H;
+		v.below = count;
+	} else if (video != NULL) {
+		/*
+		 * The video over the layers before it in the swap (Camera.app's preview over its UI): the controller shows it
+		 * under the frame, so the frame is transparent where it is, after those layers and before the ones over it.
+		 * (Without the hole, the UI's own pixels there covered the preview in some frames and not others: it flashed.)
+		 */
+		v.hole = true;
+		v.hx = (uint32_t) vq[0];
+		v.hy = (uint32_t) vq[1];
+		v.hw = (uint32_t) (vq[2] - vq[0]);
+		v.hh = (uint32_t) (vq[3] - vq[1]);
+		v.below = videoBelow;
 	}
 	uint64_t phys = *target >= 0 ? fFlipPhys[*target] : fPanelPhys;
 	uint32_t rowBytes = *target >= 0 ? fFlipRowBytes : fRowBytes;
