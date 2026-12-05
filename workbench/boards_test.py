@@ -914,8 +914,8 @@ class Generate(Sandbox):
         for line in ('.pmic_sda = 4, .pmic_scl = 5, .pmic_reset = 0x28a, .sensor_count = 2,', '.test_sensor = 0, .darwin_sensor = 0, .darwin_front = 0xff,',
                      '{ .name = "wide", .chip = "S5KHM2SD", .cci = 0, .cci_master = 1, .sda = 71, .scl = 72, .reset = 21,',
                      '.mclk = 1, .mclk_pin = 65, .csiphy = 1, .focus_motor = 1, .upside_down = 0, .focus_supply = "ldoc9", .focus_mv = 2800,',
-                     '.vana = { 2, 0, 2800, 106, 135 }, .vdig = { 1, 1, 1000, 0, 0 }, .vio = { 0, 0, 0, 0, 0 } },',
-                     '.vana = { 1, 3, 2800, 0, 0 }, .vdig = { 0, 0, 0, 0, 0 }, .vio = { 0, 0, 0, 0, 0 } },'):
+                     '.vana = { 2, 0, 2800, 106, 135, "" }, .vdig = { 1, 1, 1000, 0, 0, "" }, .vio = { 0, 0, 0, 0, 0, "" },',
+                     '.vana = { 1, 3, 2800, 0, 0, "" }, .vdig = { 0, 0, 0, 0, 0, "" }, .vio = { 0, 0, 0, 0, 0, "" },'):
             self.assertIn(line, table)
         # what a sensor's node may not say, each with the reason
         for wrong, said in ((wide.replace('"S5KHM2SD"', '"IMX766"'), 'chip = \'IMX766\': one of OV02B10'),
@@ -959,6 +959,9 @@ class Generate(Sandbox):
     def test_the_chips_a_board_may_name_are_the_camera_drivers(self):
         driver = (ROOT / 'drivers/board/camera.c').read_text()
         listed = re.findall(r'^\t\{ "(\w+)", "camera-[\w-]+\.tab"', driver, re.M)
+        # (and the one chip of camera-sm8450, whose driver reads that chip's tables only)
+        sm8450 = (ROOT / 'drivers/board/camera_sm8450.c').read_text()
+        listed += [c.upper() for c in re.findall(r'^#define CAM_TABLES_FILE +"camera-(\w+)\.tab"', sm8450, re.M)]
         self.assertEqual(tuple(listed), boards.CAMERA_CHIPS)
 
     def test_part_drivers_need_the_pins_and_the_table_carries_them(self):
@@ -2204,9 +2207,9 @@ class Repository(unittest.TestCase):
                     kept = part.pop(section)
                     self.assertNotEqual(boards.feature_needs(feature, board, soc), [], f'{feature} without [{section}]')
                     part[section] = kept
-                    for key in keys if part is soc or section in ('touch', 'speaker', 'wifi') else ():
+                    for key in keys if part is soc or section in ('touch', 'speaker', 'wifi', 'camera') else ():
                         if section == 'wifi' and key == 'radio_model' or section == 'touch' and key not in boards.TOUCH_NEEDS[feature] or \
-                                section == 'speaker' and key not in boards.SPEAKER_NEEDS[feature]:
+                                section == 'speaker' and key not in boards.SPEAKER_NEEDS[feature] or                                 section == 'camera' and key not in boards.CAMERA_NEEDS[feature]:
                             continue        # (the schema's, for every board with the section)
                         value = part[section].pop(key)
                         self.assertNotEqual(boards.feature_needs(feature, board, soc), [], f'{feature} without {key} in [{section}]')

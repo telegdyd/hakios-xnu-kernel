@@ -569,7 +569,7 @@ two_switched_supplies(void)
 
 	board = "phone-video";
 	b = board_to_change();
-	b->cameras.sensors[3].vana = (struct hakios_camera_supply){ HAKIOS_SUPPLY_GPIO, 0, 2800, 107, 135 };
+	b->cameras.sensors[3].vana = (struct hakios_camera_supply){ HAKIOS_SUPPLY_GPIO, 0, 2800, 107, 135, "" };
 	CHECK(sensors_from_board(), "the board's sensors");
 	select_sensor(3);               /* (the ultra-wide one: its VDIG is GPIO 108's, its VANA now GPIO 107's) */
 	pins();

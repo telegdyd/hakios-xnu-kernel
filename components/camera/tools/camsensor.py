@@ -1,10 +1,19 @@
 #!/usr/bin/env python3
 """Make the register tables of a camera sensor, as the kernel's camera driver reads them
-(bsd/dev/board/camera.c, boot-arg cam=2 and up), out of the sensor's module file of Android's camera
+(bsd/dev/board/camera.c and camera_sm8450.c, boot-arg cam=), out of the sensor's module file of Android's camera
 stack (/vendor/lib64/camera/com.qti.sensormodule.<name>.bin of the phone: the vendor's, kept in
 fw-camera/ and never in the repository; so is what this makes of it).
 
 usage: camsensor.py MODULE.bin OUT.tab     (camsensor.py MODULE.bin -   lists the tables only)
+V3.5.1 files (SM8450 phones, e.g. the OnePlus 10 Pro's /odm/lib64/camera/) have 60-byte symbols
+(the same fields, 4 more bytes after them), a 304-byte resolution element and the sensor driver's
+words at other places: slave [11], address/data bytes [12]/[13], id address [14], id [15], id mask
+[17]; the power sequences are the first two "powerSetting" symbols ({kind, value, delay ms} words);
+a resolution element has colorFilterArrangement [0], streamConfiguration symbol [7], line length
+[10], frame length [11], output pixel clock [14], frames a second (double at byte 68), lanes [21],
+settle [24], C-PHY [25] and its register setting as (count [28], symbol [29]); a stream is
+{ ?, vc symbol, data type, x, y, width, height, ... }. The positions were found by matching the
+chip ID, the modes and the register tables against the NE2213's module file; treat them as such.
 
 The module file is a "QTI Chromatix Header" / "Parameter Parser V3.0.1" file: after the header a
 table of entry points (offset, size) -- the first is a table of symbols, the second the data the
@@ -36,18 +45,18 @@ import struct
 import sys
 
 
-def symbols(data):
+def symbols(data, stride):
     count = struct.unpack_from('<I', data, 0xa4)[0]
     entries = [struct.unpack_from('<3I', data, 0xa8 + 12 * i) for i in range(count)]
     table, pool = entries[0][1], entries[1][1]
     syms, order, at = {}, [], table
-    while at + 0x38 <= pool:
+    while at + stride <= pool:
         sid = struct.unpack_from('<I', data, at)[0]
         name = data[at + 4:at + 0x24].split(b'\0')[0].decode('latin1')
         _, _, _, ref, size = struct.unpack_from('<5i', data, at + 0x24)
         syms[sid] = (name, ref, size)
         order.append(sid)
-        at += 0x38
+        at += stride
     return syms, order, pool
 
 
@@ -55,9 +64,10 @@ def main():
     if len(sys.argv) < 3:
         sys.exit(__doc__)
     data = open(sys.argv[1], 'rb').read()
-    if not data.startswith(b'QTI Chromatix Header') or b'Parameter Parser V3.0.1' not in data[:0x60]:
+    v35 = b'Parameter Parser V3.5.' in data[:0x60]
+    if not data.startswith(b'QTI Chromatix Header') or not (v35 or b'Parameter Parser V3.0.1' in data[:0x60]):
         sys.exit('camsensor.py: not a module file of the kind known here')
-    syms, order, pool = symbols(data)
+    syms, order, pool = symbols(data, 0x3c if v35 else 0x38)
 
     def value(sid):
         _, ref, size = syms[sid]
@@ -69,23 +79,40 @@ def main():
 
     # the sensor driver's structure: slave address, address/data bytes of the id read, id address, id, mask, power sequences
     driver = struct.unpack_from('<20I', data, pool)
-    slave, address_bytes, data_bytes, id_address, chip_id, id_mask = driver[7], driver[8], driver[9], driver[10], driver[11], \
-        driver[12]
     power = {}
-    for name, (count, sid) in (('pwrup', driver[14:16]), ('pwrdn', driver[16:18])):
-        w = words(sid)
-        power[name] = [w[i:i + 3] for i in range(0, min(len(w), 3 * count), 3)]
-    # the resolutions: a 196-byte element each
+    if v35:
+        slave, address_bytes, data_bytes, id_address, chip_id, id_mask = driver[11], driver[12], driver[13], driver[14], \
+            driver[15], driver[17]
+        sequences = [s for s in order if syms[s][0] == 'powerSetting'][:2]
+        for name, sid in zip(('pwrup', 'pwrdn'), sequences):
+            w = words(sid)
+            power[name] = [w[i:i + 3] for i in range(0, len(w) - 2, 3)]
+    else:
+        slave, address_bytes, data_bytes, id_address, chip_id, id_mask = driver[7], driver[8], driver[9], driver[10], \
+            driver[11], driver[12]
+        for name, (count, sid) in (('pwrup', driver[14:16]), ('pwrdn', driver[16:18])):
+            w = words(sid)
+            power[name] = [w[i:i + 3] for i in range(0, min(len(w), 3 * count), 3)]
+    # the resolutions: a 196-byte element each (304 in V3.5)
     res_sid = next(s for s in order if syms[s][0] == 'resolutionData')
     raw = value(res_sid)
-    modes, mode_tables, cfa = [], [], []
-    for k in range(len(raw) // 196):
-        w = struct.unpack_from('<49I', raw, 196 * k)
-        fps = struct.unpack_from('<d', raw, 196 * k + 40)[0]
-        stream = struct.unpack_from('<8I', value(w[2]))
-        data_type, x, y, width, height = stream[1:6]
-        lanes, settle, cphy, writes_sid = w[14], w[17], w[18], w[24]
-        modes.append((width, height, x, y, lanes, cphy, settle, w[7], w[3], w[4], int(fps * 1000), data_type))
+    modes, mode_tables, cfa, mode_sids = [], [], [], set()
+    element = 304 if v35 else 196
+    for k in range(len(raw) // element):
+        w = struct.unpack_from('<%dI' % (element // 4), raw, element * k)
+        if v35:
+            fps = struct.unpack_from('<d', raw, element * k + 68)[0]
+            stream = struct.unpack_from('<7I', value(w[7]))
+            data_type, x, y, width, height = stream[2:7]
+            lanes, settle, cphy, writes_sid = w[21], w[24], w[25], w[29]
+            modes.append((width, height, x, y, lanes, cphy, settle, w[14], w[10], w[11], int(fps * 1000), data_type))
+        else:
+            fps = struct.unpack_from('<d', raw, element * k + 40)[0]
+            stream = struct.unpack_from('<8I', value(w[2]))
+            data_type, x, y, width, height = stream[1:6]
+            lanes, settle, cphy, writes_sid = w[14], w[17], w[18], w[24]
+            modes.append((width, height, x, y, lanes, cphy, settle, w[7], w[3], w[4], int(fps * 1000), data_type))
+        mode_sids.add(writes_sid)
         cfa.append(CFA.get(w[0], str(w[0])))
         mode_tables.append(('res%d' % k, regsetting(data, pool, syms, value, writes_sid)))
     lane_sid = next((s for s in order if syms[s][0] == 'laneAssign'), None)
@@ -93,7 +120,6 @@ def main():
 
     roles = {'regToRealGain': ['on', 'off', 'holdon', 'holdoff'], 'initSettings': ['init'], 'testPatternData': ['tpgoff', 'tpgon']}
     tables, after, used = [], '', {}
-    mode_sids = {struct.unpack_from('<49I', raw, 196 * k)[24] for k in range(len(raw) // 196)}
     for sid in order:
         name = syms[sid][0]
         if name != 'regSetting':

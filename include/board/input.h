@@ -155,6 +155,9 @@ enum hakios_rpmh_client {
 	HAKIOS_RPMH_DISPLAY,
 	HAKIOS_RPMH_USB,
 	HAKIOS_RPMH_PCIE,
+	HAKIOS_RPMH_CAMERA,             /* a camera session: the multimedia rails and the camera's bandwidth */
+	HAKIOS_RPMH_IRIS,               /* the video codec while it encodes */
+	HAKIOS_RPMH_ICP,                /* the camera ICP's still service, beside a camera session */
 	HAKIOS_RPMH_CLIENTS
 };
 
@@ -171,6 +174,23 @@ void hakios_soc_sleep_follow(const uint32_t *khz, uint32_t groups);
 bool hakios_soc_sleep_quiesce(void);
 void hakios_buttons_quiesce(void);
 bool hakios_ufs_power_down(void);
+/* the cameras of an SM8450 (bsd/dev/board/camera_sm8450.c, camera_icp.c, iris.c) */
+void hakios_cam_probe_init(void);      /* boot-arg cam=5 (or cam_probe=N): the camera, its ICP (icp=) and the codec (iris=) */
+void hakios_iris_probe_init(uint32_t level);
+void hakios_icp_probe_init(uint32_t level);
+void hakios_icp_service_init(void);    /* icp=1 with cam=5: /dev/hakios-icp, Camera.app's stills through BPS and IPE */
+/* ... and what they ask of RPMh (board/soc_sleep.c) */
+bool hakios_cam_rails_ready(void);
+struct hakios_cam_rail {
+	uint32_t address, voltage, enable, mode;
+	bool changed;
+};
+int hakios_cam_rail_vote(const char *name, uint32_t mv, int mode, struct hakios_cam_rail *saved, bool on);
+struct hakios_cam_power {
+	bool claimed;
+	bool bandwidth_attempted;
+};
+bool hakios_cam_power_vote(struct hakios_cam_power *saved, unsigned client, bool on);
 #endif
 
 #endif /* _SYS_HAKIOS_INPUT_H_ */

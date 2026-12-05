@@ -40,6 +40,7 @@
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <mach-o/dyld.h>
+#include <mach/mach_time.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
 #include <pthread.h>
@@ -48,12 +49,16 @@
 #include <stdio.h>
 #include <stdint.h>
 #include <string.h>
+#include <sys/sysctl.h>
 #include <unistd.h>
 
 static int torch = -1;                  /* /dev/hakios-torch */
 static Class device_class, stream_class;
 static Ivar device_ivar, stream_ivar;
 static unsigned level_said;
+/* where the lines go: the console (the kernel's log, read with the loader's), as inject_sb.c does for processes other
+ * than SpringBoard: a daemon's standard error is nowhere on Darwin 27 */
+int hakios_camera_fd = 2;
 
 static void
 say(const char *format, ...) __printflike(1, 2);
@@ -73,7 +78,7 @@ say(const char *format, ...)
 		n = (int)sizeof(line) - 1;
 	}
 	if (n > 0) {
-		write(2, line, (size_t)n);
+		write(hakios_camera_fd, line, (size_t)n);
 	}
 }
 
@@ -452,8 +457,61 @@ no_prewarm(__unused id self, __unused SEL selector, __unused unsigned version, _
 /*
  * The photograph's encoder: HEIC is HEVC, and VideoToolbox here has only the iPhone's hardware HEVC encoders.
  * Apple's software codec (VCPHEVC.videocodec) has an encoder its own registration leaves out; it is
- * registered here, as the codec registers its decoder.
+ * registered here, as the codec registers its decoder. Where the kernel has the phone's video encoder
+ * (/dev/hakios-iris, video-iris2), each encoder it makes has Iris2 in front of its HEIC tiles (iris_tiles.c),
+ * the software one answering whatever Iris2 does not.
  */
+bool hakios_save_trace;                 /* cam_save_trace=1: each line "[t=...] " on mach_absolute_time's clock */
+
+int
+hakios_trace_stamp(char *line, size_t size)
+{
+	static mach_timebase_info_data_t base;
+	static int read;
+
+	if (!read) {
+		char args[1024] = "";
+		size_t n = sizeof(args) - 1;
+
+		read = 1;
+		hakios_save_trace = sysctlbyname("kern.bootargs", args, &n, NULL, 0) == 0 && strstr(args, "cam_save_trace=1") != NULL;
+	}
+	if (!hakios_save_trace) {
+		return 0;
+	}
+	if (base.denom == 0) {
+		mach_timebase_info(&base);
+	}
+	uint64_t us = mach_absolute_time() * base.numer / base.denom / 1000;
+	return snprintf(line, size, "[t=%llu.%03llu] ", (unsigned long long)(us / 1000), (unsigned long long)(us % 1000));
+}
+typedef OSStatus (*hevc_create_fn)(const void *, CFAllocatorRef, void **);
+extern void hakios_iris_wrap_encoder(void *encoder, void (*log)(const char *, ...));
+static hevc_create_fn software_hevc_create;
+
+static void
+iris_say(const char *format, ...)
+{
+	char line[320];
+	va_list ap;
+
+	va_start(ap, format);
+	vsnprintf(line, sizeof(line), format, ap);
+	va_end(ap);
+	say("%s", line);
+}
+
+static OSStatus
+iris_hevc_create(const void *specification, CFAllocatorRef allocator, void **encoder)
+{
+	OSStatus status = software_hevc_create(specification, allocator, encoder);
+
+	if (status == noErr && encoder != NULL && *encoder != NULL) {
+		hakios_iris_wrap_encoder(*encoder, iris_say);
+	}
+	return status;
+}
+
 static void
 register_hevc_encoder(void)
 {
@@ -474,8 +532,14 @@ register_hevc_encoder(void)
 		kCFBooleanFalse };
 	CFDictionaryRef info = CFDictionaryCreate(NULL, keys, values, 3, &kCFTypeDictionaryKeyCallBacks,
 	    &kCFTypeDictionaryValueCallBacks);
-	int status = register_encoder('hvc1', info, create);
+	bool iris = access("/dev/hakios-iris", F_OK) == 0;
 
+	software_hevc_create = (hevc_create_fn)create;
+	int status = register_encoder('hvc1', info, iris ? (void *)iris_hevc_create : create);
+
+	if (iris) {
+		say("hakios: cameracaptured: HEIC tiles on Iris2 (/dev/hakios-iris), the software encoder behind it\n");
+	}
 	CFRelease(info);
 	say("hakios: cameracaptured: the software HEVC encoder registered for 'hvc1' (%d)\n", status);
 }
@@ -631,6 +695,9 @@ capture_init(void)
 	camera = access("/dev/hakios-camera", F_OK) == 0;
 	if (torch < 0 && !camera) {
 		return;                 /* neither a flashlight (torch=3) nor a camera (cam=5) in the kernel: Apple's code */
+	}
+	if ((hakios_camera_fd = open("/dev/console", O_WRONLY | O_NOCTTY)) < 0) {
+		hakios_camera_fd = 2;
 	}
 	_dyld_register_func_for_add_image(image_added);
 }

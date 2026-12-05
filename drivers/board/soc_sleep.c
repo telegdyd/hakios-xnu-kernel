@@ -1997,3 +1997,222 @@ hakios_soc_sleep_init(void)
 		ss_start();
 	}
 }
+
+/* ---- the cameras' votes (camera-sm8450, video-iris2: board/camera_sm8450.c, camera_icp.c, iris.c) ---------- */
+
+static LCK_MTX_DECLARE(cam_power_lock, &soc_sleep_lck_grp);
+static unsigned cam_power_clients;
+static bool cam_power_ready;
+static struct cam_arc_vote {
+	uint32_t address, saved;
+	bool changed;
+} cam_mmcx, cam_mxc;
+
+bool
+hakios_cam_rails_ready(void)
+{
+	return rsc_base != 0;
+}
+
+/* the shared BCM slots, so a camera client's release keeps the display's and DDR's votes */
+static bool
+cam_bandwidth(unsigned client, bool on)
+{
+	static const struct {
+		const char *name;
+		uint32_t buswidth, channels;
+	} paths[] = {
+		{ "CN0", 0, 0 }, { "MM1", 0, 0 }, { "MM0", 32, 2 },
+		{ "SH0", 16, 4 }, { "MC0", 4, 4 },
+	};
+	bool ok = true;
+
+	lck_mtx_lock(&keep_lock);
+	for (unsigned i = 0; i < sizeof(paths) / sizeof(paths[0]); i++) {
+		int slot = keep_slot(paths[i].name);
+		uint32_t ab = 0, ib = 0;
+
+		if (slot < 0 || (on && paths[i].buswidth && (!keep[slot].unit || !keep[slot].width))) {
+			ok = false;
+			break;
+		}
+		if (on && paths[i].buswidth) {
+			/* bytes a second, scaled by the node's width and the command database's units */
+			uint64_t unit = (uint64_t)paths[i].buswidth * keep[slot].unit;
+
+			ab = (uint32_t)MIN(1000000000ull * keep[slot].width / (unit * paths[i].channels), 0x3fffull);
+			ib = (uint32_t)MIN(3000000000ull * keep[slot].width / unit, 0x3fffull);
+		} else if (on) {
+			ib = 1;
+		}
+		keep[slot].ab[client] = ab;
+		keep[slot].ib[client] = ib;
+	}
+	ok = keep_flush() && ok;
+	lck_mtx_unlock(&keep_lock);
+	return ok;
+}
+
+/* An ARC resource raised to NOM (level 256) or more, never lowered; given back as it was read. */
+static bool
+cam_arc(const char *name, struct cam_arc_vote *saved, bool on)
+{
+	bool ok = false;
+	uint32_t vote = saved->saved;
+
+	if (!on && !saved->changed) {
+		return true;
+	}
+	rsc_lock();
+	if (on) {
+		uint16_t levels[16];
+		unsigned count = 0, kind = 0, level = 0;
+		uint32_t status;
+
+		saved->address = rpmh_db_find(name, levels, &count, &kind);
+		while (level < count && levels[level] < 256) {
+			level++;
+		}
+		if (!saved->address || kind != CMD_DB_ARC || level == count ||
+		    !rpmh_read(saved->address, &saved->saved, &status) || saved->saved >= count) {
+			goto out;
+		}
+		vote = MAX(level, saved->saved);
+	}
+	saved->changed = true;          /* (a command that timed out is still given back) */
+	ok = hakios_rpmh_send_rsc(rsc_base, rsc_tcs_off, &saved->address, &vote, 1) == NULL;
+	if (ok) {
+		hakios_rpmh_arc_active(saved->address, vote);
+		saved->changed = on;
+	}
+out:
+	rsc_unlock();
+	return ok;
+}
+
+/*
+ * MMCX feeds the Titan GDSCs, MXC the camera clock controller's PLLs (camcc-waipio.c has cam_cc_pll0 at
+ * 1200 MHz above VDD_LOW's 1066 MHz: SVS_L1 or more). The first client takes them, the last gives them back.
+ */
+bool
+hakios_cam_power_vote(struct hakios_cam_power *saved, unsigned client, bool on)
+{
+	const unsigned bit = 1u << client;
+	bool ok = true;
+
+	if (client != HAKIOS_RPMH_CAMERA && client != HAKIOS_RPMH_IRIS && client != HAKIOS_RPMH_ICP) {
+		return false;
+	}
+	lck_mtx_lock(&cam_power_lock);
+	if (on) {
+		if ((cam_power_clients & bit) || (cam_power_clients && !cam_power_ready)) {
+			ok = false;
+			goto out;
+		}
+		saved->claimed = true;
+		if (cam_power_clients == 0) {
+			cam_power_ready = cam_arc("mmcx.lvl", &cam_mmcx, true) && cam_arc("mxc.lvl", &cam_mxc, true);
+		}
+		cam_power_clients |= bit;
+		ok = cam_power_ready;
+		if (ok) {
+			saved->bandwidth_attempted = true;
+			ok = cam_bandwidth(client, true);
+		}
+	} else if (saved->claimed) {
+		ok = !saved->bandwidth_attempted || cam_bandwidth(client, false);
+		saved->bandwidth_attempted = !ok;
+		if (cam_power_clients == bit) {
+			/* no new client after a restore that did not finish, until a cleanup retries it */
+			bool mxc_ok;
+
+			cam_power_ready = false;
+			mxc_ok = cam_arc("mxc.lvl", &cam_mxc, false);
+			ok = cam_arc("mmcx.lvl", &cam_mmcx, false) && mxc_ok && ok;
+		}
+		if (ok) {
+			cam_power_clients &= ~bit;
+			saved->claimed = false;
+		}
+	}
+out:
+	lck_mtx_unlock(&cam_power_lock);
+	return ok;
+}
+
+/* A VRM's active request: voltage, enable and mode at +0, +4 and +8 (the reply words carry other bits too). */
+static bool
+cam_rail_read(uint32_t address, int mode, struct hakios_cam_rail *rail)
+{
+	uint32_t status;
+	bool ok = rpmh_read(address, &rail->voltage, &status) && rpmh_read(address + 4, &rail->enable, &status) &&
+	    (mode < 0 || rpmh_read(address + 8, &rail->mode, &status));
+
+	rail->voltage &= 0x1fffu;
+	rail->enable &= 1u;
+	rail->mode &= 7u;
+	return ok;
+}
+
+/* A sensor supply switched on at mv (and mode, unless < 0), or given back as it was read: 0 or an errno. */
+int
+hakios_cam_rail_vote(const char *name, uint32_t mv, int mode, struct hakios_cam_rail *saved, bool on)
+{
+	struct hakios_cam_rail actual = { 0 };
+	int error = EIO;
+
+	if (!hakios_cam_rails_ready()) {
+		return ENODEV;
+	}
+	if (!on && !saved->changed) {
+		return 0;
+	}
+	rsc_lock();
+	if (on) {
+		uint16_t levels[16];
+		unsigned count = 0, kind = 0;
+
+		saved->address = rpmh_db_find(name, levels, &count, &kind);
+		if (kind != CMD_DB_VRM || saved->address == 0 || (saved->address & 15)) {
+			error = ENODEV;
+			goto out;
+		}
+		if (!cam_rail_read(saved->address, mode, saved) || saved->voltage > 6000) {
+			goto out;
+		}
+		if (saved->enable) {
+			/* switched on already: kept, with what it was set to */
+			error = saved->voltage == mv && (mode < 0 || saved->mode == (uint32_t)mode) ? 0 : EBUSY;
+			goto out;
+		}
+	}
+	{
+		uint32_t address = saved->address;
+		uint32_t settings[] = { address, address + 8 };
+		uint32_t values[] = { on ? mv : saved->voltage, on ? (uint32_t)mode : saved->mode };
+		uint32_t enable_address = address + 4, enable = on ? 1 : saved->enable;
+		unsigned settings_count = mode < 0 ? 1 : 2;
+		bool written;
+
+		if (on) {
+			saved->changed = true;  /* (a request that timed out may still have been taken) */
+			written = hakios_rpmh_send_rsc(rsc_base, rsc_tcs_off, settings, values, settings_count) == NULL &&
+			    hakios_rpmh_send_rsc(rsc_base, rsc_tcs_off, &enable_address, &enable, 1) == NULL;
+		} else {
+			written = hakios_rpmh_send_rsc(rsc_base, rsc_tcs_off, &enable_address, &enable, 1) == NULL &&
+			    hakios_rpmh_send_rsc(rsc_base, rsc_tcs_off, settings, values, settings_count) == NULL;
+		}
+		/* a VRM switched off may still report its last settings: the enable read back has to agree */
+		if (written && cam_rail_read(address, mode, &actual) && actual.enable == enable &&
+		    (!on || (actual.voltage == mv && (mode < 0 || actual.mode == (uint32_t)mode)))) {
+			saved->changed = on;
+			error = 0;
+		} else {
+			tell("cam: RPMh %s %s failed (read %u mV, enable %u, mode %u)\n", name, on ? "acquire" : "restore",
+			    actual.voltage, actual.enable, actual.mode);
+		}
+	}
+out:
+	rsc_unlock();
+	return error;
+}

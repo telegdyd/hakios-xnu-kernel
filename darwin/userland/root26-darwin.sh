@@ -70,6 +70,9 @@ fi
 # the flashlight as an application reaches it, through AVFlashlight (rc.jobs.torch; darwin/userland/torch_test.c)
 $DYN -framework CoreFoundation -lobjc -o "$OBJ/torch_test" "$RN/userland/torch_test.c"
 pac_strip "$OBJ/torch_test"
+# the camera without an application: /dev/hakios-camera's frames, cadence, exposure and focus (components/camera/src/camera_test.c)
+$DYN -O2 -o "$OBJ/camera_test" "$RN/../components/camera/src/camera_test.c" "$RN/../components/camera/src/camera_isp.c"
+pac_strip "$OBJ/camera_test"
 # the microphone as an application records from it, through AVAudioRecorder (components/audio/record_test.c: SECONDS; no
 # sound is played), with the entitlement TCC asks of a recorder
 $DYN -framework CoreFoundation -framework Foundation -framework AVFAudio -lobjc -o "$OBJ/record_test" "$RN/../components/audio/record_test.c"
@@ -120,6 +123,7 @@ if [ -f "$OBJ/sweetd" ] && [ "${SWEETD-1}" != 0 ]; then
 	fi
 fi
 cp "$OBJ/torch_test" "$T/bin/torch_test"
+cp "$OBJ/camera_test" "$T/bin/camera_test"
 cp "$OBJ/record_test" "$T/bin/record_test"
 cp "$OBJ/sound_test" "$T/bin/sound_test"
 # the SSH server and its shell, when darwin/userland/ssh.sh has built them (rc.jobs.ssh starts the server); the keys of

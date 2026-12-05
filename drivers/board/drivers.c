@@ -150,6 +150,9 @@ hakios_drivers_init(void)
 	if (CONFIG_CAMERA_SM7325) {
 		hakios_camera_init();  /* boot-arg cam=N: the cameras */
 	}
+	if (CONFIG_CAMERA_SM8450) {
+		hakios_cam_probe_init();  /* boot-arg cam=5: the rear camera, its ICP (icp=1) and the video codec (iris=1) */
+	}
 	if (CONFIG_BT_WCN_UART) {
 		hakios_bt_uart_init();  /* boot-arg bt=1: Bluetooth UART identification, after RPMh/SPMI users */
 	}

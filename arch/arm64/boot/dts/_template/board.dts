@@ -39,7 +39,7 @@
 	// and these, each a driver of one part wired the way one phone has it -- list one only if your phone
 	// has that part on the same pins and bus (drivers/board/board.h, Documentation/drivers.md):
 	// touch-goodix, touch-ft3658u, touch-ft5x06, touch-s3908, speaker-aw88261, speaker-tfa9874, haptic-aw86927, haptic-pm8350b, imu-lsm6dso, imu-bmi160, torch-pm8350c,
-	// camera-sm7325, wifi-wcn6750, wifi-qca6490, mic-wcd938x, modem-sm7325, bluetooth-wcn-uart
+	// camera-sm7325, camera-sm8450, video-iris2, wifi-wcn6750, wifi-qca6490, mic-wcd938x, modem-sm7325, bluetooth-wcn-uart
 	// Documentation/features.md has what each needs written down first; tools/boards.py status NAME says it for
 	// this board.
 	features = <>;
@@ -203,6 +203,8 @@
 		// test-sensor = "macro";       // optional: the one cam=1 to cam=4 work on (the first, if not said)
 		// darwin-sensor = "wide";         // optional: Darwin's back camera, whose frames it gets with cam=5 (the first, if not said)
 		// darwin-front = "front";         // optional: Darwin's front camera (none, if not said)
+		// icp-memory = <0x9f500000>;  // camera-sm8450: the carveout the ICP's firmware goes into (camera_region:
+		// icp-memory-size = <0x800000>; // the reserved-memory node's reg)
 		//
 		// sensor@0 {
 			// name = "wide";       // what cam_sensor= picks it by: lower-case letters, digits and dashes
@@ -217,12 +219,23 @@
 			// vdig = "ldo1 1000mV"; // PM8008's LDO N at that set point (cam_vana-supply and the like name it, its
 			// vio = "ldo5 1800mV"; // rgltr-min-voltage the set point), or "gpioN MVmV USus", a fixed regulator a
 			//                      // pin switches (its gpio, its voltage, its startup-delay-us); left out: not switched
-			// focus-motor = "dw9800"; // optional: a DW9800 moves the lens (an actuator node with compatible dw9800)
+			// vaux = "ldoi5 1800mV hpm"; // optional: a further supply the module switches with the others (cam_v_custom1);
+			//                      // with camera-sm8450 all of them are RPMh's: "NAME MVmV", " hpm" for high power mode
+			// focus-motor = "dw9800"; // optional: a DW9800 (or with camera-sm8450 an "ak7377") moves the lens (an
+			//                      // actuator node with that compatible)
 			// focus-supply = "ldoc9 2800mV"; // optional: its supply, when it is switched (the actuator's
 			//                      // cam_vaf-supply: its RPMh name, and the node's rgltr-min-voltage)
 			// upside-down;         // optional: its pictures come out turned half round from the way Darwin has that
 			//                      // camera's -- seen on the phone: add it when Darwin shows that camera upside down
 		// };
+	// };
+
+	// The video codec, for the feature "video-iris2": its firmware in fw/ of the small image and the carveout it is
+	// loaded into (the reserved-memory node video_region).
+	// video {
+		// firmware = "vpu20_4v.mbn";   // /vendor/firmware/ of the phone
+		// memory = <0x9fd00000>;
+		// memory-size = <0x700000>;
 	// };
 
 	// The vibration motor's chip, for the feature "haptic-aw86927": an Awinic AW86927 on two of the SoC's

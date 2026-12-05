@@ -99,6 +99,11 @@ enum {
 	                                         * (board/s3908.c) */
 	HAKIOS_HAS_CPUFREQ_SCMI    = 1ull << 16,  /* CPU performance queries via SCMI */
 	HAKIOS_HAS_SPEAKER_TFA9874 = 1ull << 32,  /* two NXP TFA9874 amplifiers on I2C over AudioReach/GPR (board/tfa.c, board/sound.c) */
+	HAKIOS_HAS_CAMERA_SM8450   = 1ull << 34,  /* cameras on an SM8450's camera blocks (Titan 680: CSIPHY, CSID, IFE and its
+	                                           * CDM, the ICP's BPS and IPE for stills), their supplies RPMh's, wired as
+	                                           * camera { } says (board/camera_sm8450.c, board/camera_icp.c) */
+	HAKIOS_HAS_VIDEO_IRIS2     = 1ull << 35,  /* the video codec of an SM8450 (Iris2): HEVC still encoding for the camera
+	                                           * (board/iris.c) */
 };
 
 /* how the panel's light is set (bsd/dev/board/backlight.c) */
@@ -113,6 +118,14 @@ enum {
 	HAKIOS_SUPPLY_NONE = 0,                 /* not switched: always on, or not there */
 	HAKIOS_SUPPLY_LDO  = 1,                 /* "ldoN MVmV": a regulator of the sensors' PMIC (a PM8008's LDO1 to LDO7), at a set point */
 	HAKIOS_SUPPLY_GPIO = 2,                 /* "gpioN MVmV USus": a fixed regulator that a pin of the SoC switches */
+	HAKIOS_SUPPLY_RPMH = 3,                 /* "ldoi3 MVmV [hpm]": a regulator RPMh switches, by its name in the command database */
+};
+
+/* which motor moves a camera's lens (board: sensor@N { } focus-motor) */
+enum {
+	HAKIOS_FOCUS_NONE   = 0,
+	HAKIOS_FOCUS_DW9800 = 1,                /* a Dongwoon DW9800 */
+	HAKIOS_FOCUS_AK7377 = 2,                /* an AKM AK7377 (I2C address 0x18) */
 };
 
 #define HAKIOS_CPU_GROUPS       4               /* groups of cores with a clock of their own, at most */
@@ -264,7 +277,17 @@ struct hakios_board {
 		uint32_t cpas_ahb_branch, camnoc_axi_branch, ife_csid_branch, ife_cphy_rx_branch, ife_branch;
 		/* ... and in the global clock controller (clocks { } gcc): the camera's bus and crystal clocks */
 		uint32_t gcc_ahb_branch, gcc_xo_branch, gcc_hf_axi_branch, gcc_sf_axi_branch;
+		/* (SM8450's Titan 680, for camera-sm8450; 0: not given) its CCI, CPAS, CAMNOC, CSID top (the CSIDs' routing),
+		 * test pattern generator, real-time CDM, the ICP's LX7 and the QDSS memory the ICP's firmware traces to;
+		 * IFE 0's GDSC (an offset in camcc), and the GIC interrupt of CSID 0 */
+		uint32_t cci, cpas, camnoc, csid_top, tpg, cdm, icp, qdss;
+		uint32_t ife_gdsc, csid_interrupt;
 	} camera;
+
+	/* the video codec's blocks (soc: video { }): its clock controller and its registers */
+	struct {
+		uint32_t videocc, iris;
+	} video;
 
 	/* the low-power audio subsystem's blocks the microphones' path goes through (soc: lpass { }) */
 	struct {
@@ -479,6 +502,7 @@ struct hakios_board {
 		uint8_t sensor_count;           /* 0: the board says nothing of its cameras */
 		uint8_t test_sensor;            /* which the driver works on by itself (cam=1..4) */
 		uint8_t darwin_sensor, darwin_front;  /* Darwin's back camera (cam=5) and its front one (0xff: none) */
+		uint32_t icp_memory, icp_memory_size;   /* (camera-sm8450) the carveout the ICP's firmware is loaded into; 0: none */
 		struct hakios_camera_sensor {
 			const char *name;               /* "macro", "wide", ...: what cam_sensor= picks it by */
 			const char *chip;               /* one of the camera driver's chips */
@@ -487,18 +511,25 @@ struct hakios_board {
 			uint8_t reset;                  /* the sensor's reset pin */
 			uint8_t mclk, mclk_pin;         /* which of camcc's MCLKs it runs on, and that clock's pin */
 			uint8_t csiphy;                 /* the CSI receiver its lanes go to */
-			uint8_t focus_motor;            /* 1: a DW9800 moves its lens */
+			uint8_t focus_motor;            /* HAKIOS_FOCUS_*: what moves its lens */
 			uint8_t upside_down;            /* 1: its pictures are turned half round from the way Darwin has that camera's */
 			char focus_supply[8];           /* the motor's supply, by its RPMh name, when it has to be switched on; "": none */
 			uint16_t focus_mv;              /* ... and its voltage */
 			struct hakios_camera_supply {
-				uint8_t kind;           /* HAKIOS_SUPPLY_NONE, _LDO (one of the PMIC's), _GPIO (a pin switches it) */
-				uint8_t ldo;            /* _LDO: which */
+				uint8_t kind;           /* HAKIOS_SUPPLY_NONE, _LDO (one of the PMIC's), _GPIO (a pin switches it), _RPMH */
+				uint8_t ldo;            /* _LDO: which; _RPMH: the regulator's mode (7 high power), 0xff: left as it is */
 				uint16_t mv;            /* the set point (for _GPIO: what the switched regulator gives) */
 				uint16_t gpio, ramp_us; /* _GPIO: the pin, active high, and how long the regulator takes */
-			} vana, vdig, vio;
+				char rpmh[8];           /* _RPMH: its name in the command database ("ldoi3") */
+			} vana, vdig, vio, vaux;        /* vaux: a further one the module's power-up switches with the others */
 		} sensors[4];
 	} cameras;
+
+	/* the video codec as the phone has it (board: video { }, for video-iris2) */
+	struct {
+		const char *firmware;           /* its firmware, in fw/ of the small image */
+		uint32_t memory, memory_size;   /* the carveout it is loaded into */
+	} video_codec;
 
 	/* CPU frequency (soc: cpufreq { }) */
 	struct {

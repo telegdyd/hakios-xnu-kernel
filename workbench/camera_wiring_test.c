@@ -162,13 +162,13 @@ static const struct {
 	bool focus_motor, exposure;
 } before[] = {
 	{ "macro (OV02B10)", "camera-ov02b10.tab", "CCI 1 master 0", "OV02B10", 73, 74, 77, 66, 2, 0xe038, 0xe050, 0xe110, 0xe0f4,
-	  0xe10c, REGS_OV_PAGED, 3, 2, 16, 0xf8, { 1, 7, 2800, 0, 0 }, { 1, 6, 1800, 0, 0 }, { 0, 0, 0, 0, 0 }, false, true },
+	  0xe10c, REGS_OV_PAGED, 3, 2, 16, 0xf8, { 1, 7, 2800, 0, 0, "" }, { 1, 6, 1800, 0, 0, "" }, { 0, 0, 0, 0, 0, "" }, false, true },
 	{ "wide (S5KHM2SD)", "camera-s5khm2sd.tab", "CCI 0 master 1", "S5KHM2SD", 71, 72, 21, 65, 1, 0xe01c, 0xe034, 0xe0ec, 0xe0d0,
-	  0xe0e8, REGS_SMIA, 1, 2, 32, 0x800, { 2, 0, 2800, 106, 135 }, { 1, 1, 1000, 0, 0 }, { 1, 5, 1800, 0, 0 }, true, true },
+	  0xe0e8, REGS_SMIA, 1, 2, 32, 0x800, { 2, 0, 2800, 106, 135, "" }, { 1, 1, 1000, 0, 0, "" }, { 1, 5, 1800, 0, 0, "" }, true, true },
 	{ "front (OV16A1Q)", "camera-ov16a1q.tab", "CCI 0 master 0", "OV16A1Q", 69, 70, 20, 64, 0, 0xe000, 0xe018, 0xe0c8, 0xe0ac,
-	  0xe0c4, REGS_OV16, 3, 0, 0x100, 0xf80, { 1, 3, 2800, 0, 0 }, { 1, 2, 1200, 0, 0 }, { 1, 5, 1800, 0, 0 }, false, false },
+	  0xe0c4, REGS_OV16, 3, 0, 0x100, 0xf80, { 1, 3, 2800, 0, 0, "" }, { 1, 2, 1200, 0, 0, "" }, { 1, 5, 1800, 0, 0, "" }, false, false },
 	{ "ultra-wide (S5K4H7)", "camera-s5k4h7.tab", "CCI 1 master 1", "S5K4H7", 75, 76, 78, 67, 3, 0xe054, 0xe06c, 0xe138, 0xe11c,
-	  0xe134, REGS_SMIA, 1, 2, 32, 0x200, { 1, 4, 2800, 0, 0 }, { 2, 0, 1200, 108, 135 }, { 1, 5, 1800, 0, 0 }, false, false },
+	  0xe134, REGS_SMIA, 1, 2, 32, 0x200, { 1, 4, 2800, 0, 0, "" }, { 2, 0, 1200, 108, 135, "" }, { 1, 5, 1800, 0, 0, "" }, false, false },
 };
 
 static bool
@@ -584,8 +584,8 @@ ldo_past_seventh(void)
 	struct hakios_board *board = board_to_change();
 	unsigned before;
 
-	board->cameras.sensors[2].vana = (struct hakios_camera_supply){ HAKIOS_SUPPLY_LDO, 8, 2800, 0, 0 };
-	board->cameras.sensors[2].vdig = (struct hakios_camera_supply){ HAKIOS_SUPPLY_LDO, 9, 1200, 0, 0 };
+	board->cameras.sensors[2].vana = (struct hakios_camera_supply){ HAKIOS_SUPPLY_LDO, 8, 2800, 0, 0, "" };
+	board->cameras.sensors[2].vdig = (struct hakios_camera_supply){ HAKIOS_SUPPLY_LDO, 9, 1200, 0, 0, "" };
 	CHECK(sensors_from_board(), "the board's sensors");
 	select_sensor(2);
 	before = accesses;

@@ -2681,7 +2681,7 @@ IOMobileFramebuffer::videoTake(MiniIOSurface * s, const int32_t * src, int64_t q
 	int64_t sx = src[0], sy = src[1], sw = src[2], sh = src[3];
 
 	bzero(&f, sizeof(f));
-	if (target < 0 || target > 1 || !videoSetUp() || s->info.planeCount != 2 ||
+	if (target < 0 || target >= (int) fFlipBuffers || !videoSetUp() || s->info.planeCount != 2 ||
 	    (s->info.pixelFormat != FOURCC('4', '2', '0', 'v') && s->info.pixelFormat != FOURCC('4', '2', '0', 'f')) ||
 	    luma->width < 2 || luma->height < 2 || chroma->width != (luma->width + 1) / 2 || chroma->height != (luma->height + 1) / 2) {
 		return false;
@@ -3434,9 +3434,11 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 
 			MiniIOSurfacePresentCost(&presents, &submitting, &gpu, &timed, &mapped);
 			IOLog("MiniIOMobileFramebuffer: present: %u frames by the processors; %u by the GPU, %llu us each to hand over, "
-			    "%llu us of the GPU's (%u timed); %u surfaces entered into its address space; not by the GPU: %u no panel "
-			    "address, %u black, %u off the panel, %u drawn by a processor, %u nothing to draw, %u a video, %u refused "
-			    "by it\n", fStatCPUFrames, fStatGPUFrames, submitting, gpu, timed, mapped, fStatRefused[kRefusedNoPanel],
+			    "%llu us of the GPU's (%u timed); %u surfaces entered into its address space\n", fStatCPUFrames,
+			    fStatGPUFrames, submitting, gpu, timed, mapped);
+			/* (a line of its own: the loader's log keeps a line's first 256 bytes) */
+			IOLog("MiniIOMobileFramebuffer: not by the GPU: %u no panel address, %u black, %u off the panel, %u drawn by "
+			    "a processor, %u nothing to draw, %u a video, %u refused by it\n", fStatRefused[kRefusedNoPanel],
 			    fStatRefused[kRefusedBlack], fStatRefused[kRefusedOffPanel], fStatRefused[kRefusedNotGPUDrawn],
 			    fStatRefused[kRefusedNothing], fStatRefused[kRefusedVideo], fStatRefused[kRefusedByGPU]);
 			fStatCPUFrames = fStatGPUFrames = 0;

@@ -141,6 +141,24 @@
 		gcc-xo-branch = <0x26028>;      // gcc_camera_xo_clk
 		gcc-hf-axi-branch = <0x26010>;  // gcc_camera_hf_axi_clk
 		gcc-sf-axi-branch = <0x2601c>;  // gcc_camera_sf_axi_clk
+		// for the feature "camera-sm8450" only (Titan 680), its further blocks; leave them out for any other
+		// (the values here are an SM8450's: its -camera.dtsi and the camera kernel's cpas and lx7 nodes)
+		cci = <0x0ac15000>;             // cci0 (qcom,cci)
+		cpas = <0x0ac13000>;            // cam-cpas: cam_cpas_top
+		camnoc = <0x0ac19000>;          // cam-cpas: cam_camnoc
+		csid-top = <0x0acb6000>;        // the CSIDs' routing to the IFEs
+		tpg = <0x0acf6000>;             // the test pattern generator (tpg13)
+		cdm = <0x0ac25000>;             // the real-time CDM (rt-cdm0)
+		icp = <0x0ac01000>;             // the ICP (qcom,lx7: lx7_csr)
+		qdss = <0x16790000>;            // the 1 MiB the ICP's firmware traces to
+		ife-gdsc = <0x11004>;           // IFE 0's GDSC, in camcc
+		csid-interrupt = <496>;         // CSID 0's GIC interrupt (SPI + 32)
+	};
+
+	// The video codec's blocks, for the feature "video-iris2" (an SM8450's Iris2): its clock controller and the core.
+	video {
+		videocc = <0x0aaf0000>;         // clock-controller@aaf0000 (qcom,sm8450-videocc)
+		iris = <0x0aa00000>;            // qcom,vidc (its reg)
 	};
 
 	// The low-power audio subsystem's blocks on the microphones' path, for the feature "mic-wcd938x". From the

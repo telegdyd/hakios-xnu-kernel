@@ -293,6 +293,25 @@ config CAMERA_SM7325
 	  The camera clock controller, CSIPHY, CSID and IFE, the sensors the board's camera { } wires, frames for Darwin
 	  (board/camera.c, the board's "camera-sm7325", cam=).
 
+config CAMERA_SM8450
+	bool "The cameras on SM8450's Titan 680 camera blocks"
+	default y
+	select QCOM_GCC
+	select QCOM_SMMU
+	select QCOM_TLMM
+	help
+	  The IMX789 through CSIPHY, CSID 680 and IFE 0 (NV12 preview and RAW10), its lens motor, and the camera ICP's
+	  BPS and IPE for stills (board/camera_sm8450.c and board/camera_icp.c, the board's "camera-sm8450", cam=, icp=).
+
+config VIDEO_IRIS2
+	bool "The Iris2 video codec, for HEIC stills"
+	default y
+	select QCOM_GCC
+	select QCOM_SMMU
+	help
+	  The video core's firmware started and its HEVC encoder used for Camera.app's stills, /dev/hakios-iris
+	  (board/iris.c, the board's "video-iris2", iris=).
+
 config BT_WCN_UART
 	bool "Qualcomm Bluetooth on a UART, and Darwin's side of it"
 	default y

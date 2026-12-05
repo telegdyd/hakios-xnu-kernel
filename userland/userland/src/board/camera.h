@@ -46,6 +46,10 @@ struct hakios_camera_frame {
 	uint8_t         darwin_back;       /* which sensors are Darwin's back camera ... */
 	uint8_t         darwin_front;      /* ... and its front one (HAKIOS_CAMERA_NONE: the phone gives it none) */
 	uint8_t         unused;
+	uint32_t        exposure_lines_min; /* the shortest exposure it takes (0: not said) */
+	/* (camera-sm8450) a full-range NV12 picture after the RAW10 bytes, Y then UV with the same stride; 0 x 0: none.
+	 * The rest of the header is true of both. */
+	uint32_t        preview_width, preview_height, preview_stride;
 	uint32_t        reserved;
 };
 
@@ -68,7 +72,7 @@ struct hakios_camera_command {
 };
 
 /* (the kernel and the Darwin side are built apart: what they exchange keeps its size, or both change together) */
-_Static_assert(sizeof(struct hakios_camera_frame) == 120, "a frame's header is 120 bytes");
+_Static_assert(sizeof(struct hakios_camera_frame) == 136, "a frame's header is 136 bytes");
 _Static_assert(sizeof(struct hakios_camera_command) == 24, "a command is 24 bytes");
 
 #endif /* _SYS_HAKIOS_CAMERA_H_ */
