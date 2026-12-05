@@ -89,6 +89,7 @@ enum {
 	kSurfaceTrapRelease             = 5,
 	kSurfaceTrapEventWait           = 6,    /* the event's port, the value, a timeout in ms */
 	kSurfaceTrapEventSignal         = 7,    /* the event's port, the value */
+	kSurfaceTrapRemoveBulkAttachments = 9,  /* Darwin 27: the surface, a mask of bulk attachment fields to clear */
 	kSurfaceTrapCount
 };
 
@@ -369,7 +370,7 @@ MiniIOSurface::updateValuesState(void)
 		OSSerialize * s = OSSerialize::binaryWithCapacity(4096);
 		if (s != NULL) {
 			if (values->serialize(s)) {
-				size = s->getLength() + 8;
+				size = s->getLength() + 12;     /* the reply's head and the value (methodCopyValue) */
 			}
 			s->release();
 		}
@@ -1116,6 +1117,7 @@ class IOSurfaceRootUserClient : public IOUserClient
 
 	task_t                          fTask;          /* held (initWithTask): a call may come after its program is gone */
 	bool                            fClosed;        /* clientClose(): no call is served after (set under gSurfaceLock) */
+	bool                            fWideValues;    /* value requests have a 12-byte head (methodInit: Darwin 26 on) */
 	struct minisurf_client_ref *    fRefs;
 	uint32_t                        fRefCount;
 	uint32_t                        fRefCapacity;
@@ -1159,6 +1161,7 @@ class IOSurfaceRootUserClient : public IOUserClient
 	IOReturn trapRelease(void * p1, void * p2, void * p3, void * p4, void * p5, void * p6);
 	IOReturn trapEventWait(void * p1, void * p2, void * p3, void * p4, void * p5, void * p6);
 	IOReturn trapEventSignal(void * p1, void * p2, void * p3, void * p4, void * p5, void * p6);
+	IOReturn trapRemoveBulkAttachments(void * p1, void * p2, void * p3, void * p4, void * p5, void * p6);
 	MiniSharedEvent * copyEvent(mach_port_name_t name);
 	IOReturn mapEvent(MiniSharedEvent * event, uint64_t * address);
 	IOReturn methodEventCreate(IOExternalMethodArguments * args);
@@ -1219,6 +1222,7 @@ IOSurfaceRootUserClient::start(IOService * provider)
 	fTraps[kSurfaceTrapRelease].func = (IOTrap) & IOSurfaceRootUserClient::trapRelease;
 	fTraps[kSurfaceTrapEventWait].func = (IOTrap) & IOSurfaceRootUserClient::trapEventWait;
 	fTraps[kSurfaceTrapEventSignal].func = (IOTrap) & IOSurfaceRootUserClient::trapEventSignal;
+	fTraps[kSurfaceTrapRemoveBulkAttachments].func = (IOTrap) & IOSurfaceRootUserClient::trapRemoveBulkAttachments;
 	for (unsigned i = 0; i < kSurfaceTrapCount; i++) {
 		fTraps[i].object = this;
 	}
@@ -1463,6 +1467,7 @@ IOSurfaceRootUserClient::methodInit(IOExternalMethodArguments * args)
 	static_assert(sizeof(reply) == 0x18, "init reply");
 	static_assert(sizeof(reply26) == 0x28, "init reply (Darwin 26)");
 	if (args->structureOutput != NULL && args->structureOutputSize >= sizeof(reply26)) {
+		fWideValues = true;
 		bzero(&reply26, sizeof(reply26));
 		reply26.allocAlignMask = (uint32_t) PAGE_MASK;
 		reply26.rowAlignMask = MINISURF_ROW_ALIGN - 1;
@@ -1859,7 +1864,13 @@ IOSurfaceRootUserClient::methodCreatePort(IOExternalMethodArguments * args)
 	return name != 0 ? kIOReturnSuccess : kIOReturnNoMemory;
 }
 
-/* Requests about values start with the surface number in 8 bytes; the reply to a change is the new seed. */
+/*
+ * Requests about values start with the surface number in 8 bytes; the reply to a change is the new seed. Darwin 27's
+ * IOSurface.framework (IOSurfaceClientSetValue, ...RemoveValue, ...UpdateNonBulkValueCache) puts 12 bytes ahead of the
+ * serialized value or key: the number, 4 bytes, and a word (to CopyValue: whether its client swaps IOKit types). Read
+ * at 8, every value it set was refused and every key it removed was the empty one -- all the surface's values.
+ */
+#define VALUES_HEAD(wide)       ((wide) ? 12u : 8u)
 static IOReturn
 returnSeed(IOExternalMethodArguments * args, uint32_t seed)
 {
@@ -1879,11 +1890,13 @@ IOSurfaceRootUserClient::methodSetValue(IOExternalMethodArguments * args, const 
 	struct minisurf_client_ref * ref;
 	IOReturn ret = kIOReturnBadArgument;
 
-	if (inSize < 12) {
+	const size_t head = VALUES_HEAD(fWideValues);
+
+	if (inSize < head + 4) {
 		return kIOReturnBadArgument;
 	}
 	memcpy(&sid, in, sizeof(sid));
-	obj = unserialize(in + 8, inSize - 8);
+	obj = unserialize(in + head, inSize - head);
 	array = OSDynamicCast(OSArray, obj);
 	if (array == NULL) {
 		OSSafeReleaseNULL(obj);
@@ -1921,8 +1934,9 @@ IOSurfaceRootUserClient::methodRemoveValue(IOExternalMethodArguments * args, con
 	uint32_t sid, seed = 0;
 	struct minisurf_client_ref * ref;
 	IOReturn ret = kIOReturnNotFound;
+	const size_t head = VALUES_HEAD(fWideValues);
 
-	if (inSize < 9 || in[inSize - 1] != 0) {
+	if (inSize < head + 1 || in[inSize - 1] != 0) {
 		return kIOReturnBadArgument;
 	}
 	memcpy(&sid, in, sizeof(sid));
@@ -1930,7 +1944,7 @@ IOSurfaceRootUserClient::methodRemoveValue(IOExternalMethodArguments * args, con
 	ref = findRef(sid, false);
 	if (ref != NULL && ref->surface->values != NULL) {
 		MiniIOSurface * s = ref->surface;
-		const char * key = (const char *) in + 8;
+		const char * key = (const char *) in + head;
 
 		if (key[0] == 0) {
 			s->values->flushCollection();
@@ -1945,24 +1959,29 @@ IOSurfaceRootUserClient::methodRemoveValue(IOExternalMethodArguments * args, con
 	return ret == kIOReturnSuccess ? returnSeed(args, seed) : ret;
 }
 
-/* The reply: 4 bytes unused, the seed, then the serialized value (a dictionary when all were asked for). */
+/*
+ * The reply: 4 bytes unused, the seed, then the serialized value (a dictionary when all were asked for); Darwin 27's
+ * has 4 bytes more ahead of the value (it reads the seed at 4 and unserializes from 12).
+ */
 IOReturn
 IOSurfaceRootUserClient::methodCopyValue(IOExternalMethodArguments * args, const uint8_t * in, size_t inSize)
 {
-	uint32_t sid, header[2] = { 0, 0 };
+	uint32_t sid, header[3] = { 0, 0, 0 };
 	struct minisurf_client_ref * ref;
 	OSSerialize * s = NULL;
 	IOReturn ret = kIOReturnNotFound;
 	uint32_t length = 0, total;
+	const size_t head = VALUES_HEAD(fWideValues);
+	const uint32_t headerSize = (uint32_t) head;
 
-	if (inSize < 9 || in[inSize - 1] != 0) {
+	if (inSize < head + 1 || in[inSize - 1] != 0) {
 		return kIOReturnBadArgument;
 	}
 	memcpy(&sid, in, sizeof(sid));
 	IOLockLock(gSurfaceLock);
 	ref = findRef(sid, false);
 	if (ref != NULL && ref->surface->values != NULL) {
-		const char * key = (const char *) in + 8;
+		const char * key = (const char *) in + head;
 		OSObject * value = key[0] ? ref->surface->values->getObject(key) : ref->surface->values;
 
 		header[1] = ref->surface->shared()->valuesSeed;
@@ -1978,7 +1997,7 @@ IOSurfaceRootUserClient::methodCopyValue(IOExternalMethodArguments * args, const
 	}
 	IOLockUnlock(gSurfaceLock);
 
-	total = (uint32_t) sizeof(header) + length;
+	total = headerSize + length;
 	if (ret == kIOReturnSuccess) {
 		if (args->structureOutputDescriptor != NULL) {
 			IOMemoryDescriptor * out = args->structureOutputDescriptor;
@@ -1986,9 +2005,9 @@ IOSurfaceRootUserClient::methodCopyValue(IOExternalMethodArguments * args, const
 			if (out->getLength() < total) {
 				ret = kIOReturnNoSpace;
 			} else if ((ret = out->prepare()) == kIOReturnSuccess) {
-				out->writeBytes(0, header, sizeof(header));
+				out->writeBytes(0, header, headerSize);
 				if (length != 0) {
-					out->writeBytes(sizeof(header), s->text(), length);
+					out->writeBytes(headerSize, s->text(), length);
 				}
 				out->complete();
 				args->structureOutputDescriptorSize = total;
@@ -1996,9 +2015,9 @@ IOSurfaceRootUserClient::methodCopyValue(IOExternalMethodArguments * args, const
 		} else if (args->structureOutput == NULL || args->structureOutputSize < total) {
 			ret = kIOReturnNoSpace;
 		} else {
-			memcpy(args->structureOutput, header, sizeof(header));
+			memcpy(args->structureOutput, header, headerSize);
 			if (length != 0) {
-				memcpy((uint8_t *) args->structureOutput + sizeof(header), s->text(), length);
+				memcpy((uint8_t *) args->structureOutput + headerSize, s->text(), length);
 			}
 			args->structureOutputSize = total;
 		}
@@ -2016,18 +2035,20 @@ IOSurfaceRootUserClient::methodCopyValue(IOExternalMethodArguments * args, const
  * structure bytes and its number was not a surface's: every one was refused, and colour tags such as the alpha
  * mode -- a CAMetalLayer that is not premultiplied -- never reached the window server.
  */
+static const struct {
+	uint8_t from, to;
+} gBulkFields[22] = {
+	{ 0x00, 0x20 }, { 0x20, 0x30 }, { 0x30, 0x38 }, { 0x38, 0x39 }, { 0x39, 0x3a }, { 0x3a, 0x3b }, { 0x3b, 0x3c },
+	{ 0x3c, 0x3d }, { 0x3d, 0x3e }, { 0x3e, 0x3f }, { 0x3f, 0x40 }, { 0x40, 0x58 }, { 0x58, 0x5c }, { 0x5c, 0x64 },
+	{ 0x64, 0x65 },
+	/* Darwin 26 */
+	{ 0x68, 0x70 }, { 0x70, 0x74 }, { 0x65, 0x66 }, { 0x66, 0x67 }, { 0x74, 0x80 }, { 0x80, 0x82 }, { 0x82, 0x84 },
+};
+
 IOReturn
 IOSurfaceRootUserClient::methodSetBulkAttachments(const uint8_t * in, size_t inSize)
 {
-	static const struct {
-		uint8_t from, to;
-	} fields[22] = {
-		{ 0x00, 0x20 }, { 0x20, 0x30 }, { 0x30, 0x38 }, { 0x38, 0x39 }, { 0x39, 0x3a }, { 0x3a, 0x3b }, { 0x3b, 0x3c },
-		{ 0x3c, 0x3d }, { 0x3d, 0x3e }, { 0x3e, 0x3f }, { 0x3f, 0x40 }, { 0x40, 0x58 }, { 0x58, 0x5c }, { 0x5c, 0x64 },
-		{ 0x64, 0x65 },
-		/* Darwin 26 */
-		{ 0x68, 0x70 }, { 0x70, 0x74 }, { 0x65, 0x66 }, { 0x66, 0x67 }, { 0x74, 0x80 }, { 0x80, 0x82 }, { 0x82, 0x84 },
-	};
+	const auto & fields = gBulkFields;
 	const bool darwin26 = inSize >= 0xa0;
 	const size_t trailer = darwin26 ? 0x88 : 0x70, room = darwin26 ? MINISURF_ATTACHMENTS26_SIZE : 0x70;
 	const unsigned count = darwin26 ? 22 : 15;
@@ -2633,10 +2654,40 @@ IOSurfaceRootUserClient::trapEventWait(void * p1, void * p2, void * p3, void * p
 	return ret;
 }
 
+/*
+ * Darwin 27 takes bulk attachments off with a trap (IOSurfaceClientRemoveBulkAttachments: IOConnectTrap2, index 9,
+ * the surface and a mask of the fields that are set; IOSurfaceRemoveValue of a key kept there, such as the clean
+ * aperture, comes here). The fields are cleared in the shared page, where the client reads them back. Refused, a clean
+ * aperture once set stayed for good: CMPhoto's HEIC canvas kept its first tile's, and every later tile was out of it.
+ */
+IOReturn
+IOSurfaceRootUserClient::trapRemoveBulkAttachments(void * p1, void * p2, void * p3, void * p4, void * p5, void * p6)
+{
+	uint32_t sid = (uint32_t) (uintptr_t) p1;
+	uint64_t mask = (uint64_t) (uintptr_t) p2;
+	struct minisurf_client_ref * ref;
+	IOReturn ret = kIOReturnNotFound;
+
+	IOLockLock(gSurfaceLock);
+	ref = findRef(sid, false);
+	if (ref != NULL) {
+		uint8_t * attachments = (uint8_t *) ref->surface->shared() + MINISURF_ATTACHMENTS26_OFFSET;
+
+		for (unsigned i = 0; i < 22; i++) {
+			if (mask & (1ULL << i)) {
+				bzero(attachments + gBulkFields[i].from, gBulkFields[i].to - gBulkFields[i].from);
+			}
+		}
+		ret = kIOReturnSuccess;
+	}
+	IOLockUnlock(gSurfaceLock);
+	return ret;
+}
+
 IOExternalTrap *
 IOSurfaceRootUserClient::getTargetAndTrapForIndex(IOService ** targetP, UInt32 index)
 {
-	if (index >= kSurfaceTrapCount || fClosed) {    /* (closed: as externalMethod) */
+	if (index >= kSurfaceTrapCount || fTraps[index].func == NULL || fClosed) {    /* (closed: as externalMethod) */
 		return NULL;
 	}
 	*targetP = this;
