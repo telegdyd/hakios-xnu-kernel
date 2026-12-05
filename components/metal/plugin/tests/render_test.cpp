@@ -4038,6 +4038,56 @@ TEST(a_two_plane_surface_is_one_ycbcr_texture) {
     CHECK(has(why, "two planes of different sizes"));
 }
 
+// Photos' grid (Tungsten) reads each plane of a '420f' thumbnail surface as its own texture: plane 0 as R8Uint, or as
+// R32Uint four luma bytes a texel, plane 1 as RG8. Each is a plain linear texture at the plane's offset and pitch;
+// refused when its rows run past the plane's or out of the surface.
+TEST(a_plane_of_a_two_plane_surface_is_a_texture_of_its_own) {
+    Rig r;
+    const uint32_t k420f = 0x34323066u, kBGRA = 0x42475241u;
+    r.fake->addSurface(31, 64, 64, 128, k420f, 0, 2);
+    r.fake->addSurface(32, 64, 64, 256, kBGRA);
+    const Texture::SurfacePlane luma{0, 128}, chroma{128 * 64, 128};
+    TextureDesc y;
+    y.format = PixelFormat::kR8Uint;
+    y.width = y.height = 64;
+    y.usage = kTextureUsageRead;
+    std::string why;
+    auto t = Texture::wrapSurfacePlane(*r.gpu, 31, y, luma, 64, 64, &why);
+    CHECK(t != nullptr);
+    if (t == nullptr) std::fprintf(stderr, "  %s\n", why.c_str());
+    TextureDesc y4 = y;
+    y4.format = PixelFormat::kR32Uint;
+    y4.width = 16;
+    auto t4 = Texture::wrapSurfacePlane(*r.gpu, 31, y4, luma, 64, 64, &why);
+    CHECK(t4 != nullptr);
+    TextureDesc c = y;
+    c.format = PixelFormat::kRG8Unorm;
+    c.width = c.height = 32;
+    auto tc = Texture::wrapSurfacePlane(*r.gpu, 31, c, chroma, 64, 32, &why);
+    CHECK(tc != nullptr);
+    if (t != nullptr && tc != nullptr) {
+        CHECK_EQ(t->gpuAddress(), t->buffer()->gpuAddress());
+        CHECK_EQ(tc->gpuAddress(), tc->buffer()->gpuAddress() + 128 * 64);
+    }
+    auto refusedWith = [&](uint32_t id, const TextureDesc& desc, const Texture::SurfacePlane& p, uint32_t used, uint32_t rows, const char* want) {
+        std::string w;
+        CHECK(Texture::wrapSurfacePlane(*r.gpu, id, desc, p, used, rows, &w) == nullptr);
+        CHECK(has(w, want));
+        if (!has(w, want)) std::fprintf(stderr, "  got \"%s\"\n", w.c_str());
+    };
+    refusedWith(32, y, luma, 64, 64, "rows of the 1-plane IOSurface 32");
+    refusedWith(31, c, chroma, 64, 16, "the texture's rows within the plane's");
+    TextureDesc wide = c;
+    wide.width = 33;
+    refusedWith(31, wide, chroma, 64, 32, "the texture's rows within the plane's");
+    const Texture::SurfacePlane off{128 * 64 + 32, 128}, past{128 * 64 * 2, 128};
+    refusedWith(31, c, off, 64, 32, "multiples of 64 bytes");
+    refusedWith(31, c, past, 64, 32, "the rows inside the surface");
+    TextureDesc mips = y;
+    mips.mipLevels = 2;
+    refusedWith(31, mips, luma, 64, 64, "is what a plane takes");
+}
+
 TEST(a_texture_over_an_iosurface_refuses_what_the_gpu_cannot_take) {
     Rig r;
     const uint32_t kBGRA = 0x42475241u, kRGBA = 0x52474241u;

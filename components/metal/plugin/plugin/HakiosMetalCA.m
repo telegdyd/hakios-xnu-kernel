@@ -4775,6 +4775,22 @@ hm_memoryless_give(hakios_metal_texture *t, unsigned type, unsigned format, unsi
 		t = [[HakiosMetalTexture alloc] initWithHakiosDevice:self texture:copy descriptor:descriptor usage:MTLTextureUsageShaderRead];
 		[t hakiosShadowYCbCr:surface format:[descriptor pixelFormat]];
 		return t;
+	} else if (IOSurfaceGetPlaneCount(surface) > 1 && plane < IOSurfaceGetPlaneCount(surface)) {
+		/* One plane of a multi-plane surface in a plain colour format, its bytes as they are: Photos' grid (Tungsten)
+		 * reads a '420f' thumbnail's luma as R8Uint, or R32Uint four pixels a texel, and converts it in its own shader.
+		 * Refused, every thumbnail of the grid was black (only the backdrops, which read backboardd's copy, showed them). */
+		const uint64_t at = (uint64_t)((const uint8_t *)IOSurfaceGetBaseAddressOfPlane(surface, plane) -
+					       (const uint8_t *)IOSurfaceGetBaseAddress(surface));
+		const unsigned used = (unsigned)(IOSurfaceGetWidthOfPlane(surface, plane) * IOSurfaceGetBytesPerElementOfPlane(surface, plane));
+
+		HM_ONCE("a plane of a multi-plane surface read in a plain colour format (pixel format %lu over '%c%c%c%c' plane %lu) is that "
+			"plane's rows as they lie\n", (unsigned long)[descriptor pixelFormat], (char)(IOSurfaceGetPixelFormat(surface) >> 24),
+			(char)(IOSurfaceGetPixelFormat(surface) >> 16), (char)(IOSurfaceGetPixelFormat(surface) >> 8), (char)IOSurfaceGetPixelFormat(surface),
+			(unsigned long)plane);
+		texture = hakios_metal_texture_new_iosurface_plane(_gpu, IOSurfaceGetID(surface), (unsigned)[descriptor pixelFormat],
+								  (unsigned)[descriptor width], (unsigned)[descriptor height], (unsigned)usage, at,
+								  (unsigned)IOSurfaceGetBytesPerRowOfPlane(surface, plane), used,
+								  (unsigned)IOSurfaceGetHeightOfPlane(surface, plane));
 	} else {
 		/* A surface is drawn into whatever usage its texture was asked with: CoreAnimation renders a material's
 		 * snapshot (the App Library's blurred wallpaper) into a texture it made with ShaderRead alone, and Apple's

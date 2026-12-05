@@ -1309,6 +1309,57 @@ std::shared_ptr<Texture> Texture::wrapSurface(Gpu& gpu, uint32_t surfaceId, cons
     return adopt(new Texture(std::move(buffer), desc, info, s.rowBytes, s.offset, pitchAlign, surfaceId));
 }
 
+// One plane of a multi-plane surface read in a plain colour format (-newTextureWithDescriptor:iosurface:plane:): the
+// plane's rows where they lie in the surface's memory, as wrapSurface's are for a single-plane surface. Photos' grid
+// (Tungsten) samples a '420f' thumbnail's planes so, the luma as R8Uint or R32Uint and converts them itself; refused,
+// every thumbnail of the grid drew black.
+std::shared_ptr<Texture> Texture::wrapSurfacePlane(Gpu& gpu, uint32_t surfaceId, const TextureDesc& desc, const SurfacePlane& plane,
+                                                   uint32_t rowBytesUsed, uint32_t planeHeight, std::string* why) {
+    const FormatInfo* info = formatInfo(desc.format);
+    const std::string name = "IOSurface " + n(surfaceId);
+    if (info == nullptr || desc.type != TextureType::k2D || info->depth || info->blockW > 1 || info->twoPlane || info->extendedRange ||
+        desc.mipLevels != 1 || desc.compressed) {
+        refuse(why, "a texture over a plane of " + name + " of type " + n(uint32_t(desc.type)) + " and pixel format " + n(uint32_t(desc.format)) +
+                        ", " + n(desc.mipLevels) + " level(s)" + (desc.compressed ? ", compressed" : "") +
+                        ": a linear one-level 2D texture of a plain colour format (no depth, block, two-plane or XR format) is what a plane takes");
+        return nullptr;
+    }
+    if ((desc.usage & ~(kTextureUsageRead | kTextureUsageWrite | kTextureUsageRenderTarget)) != 0) {
+        refuse(why, "texture usage " + n(desc.usage) + " has bits other than shader read (1), shader write (2) and render target (4): not served");
+        return nullptr;
+    }
+    SurfaceInfo s;
+    std::shared_ptr<Buffer> buffer = surfaceBuffer(gpu, surfaceId, &s, why);
+    if (buffer == nullptr) {
+        return nullptr;
+    }
+    struct KeptIfWrapped {
+        Gpu& gpu;
+        std::shared_ptr<Buffer> buffer;
+        bool wrapped = false;
+        ~KeptIfWrapped() {
+            if (!wrapped) forgetSurfaceBuffer(&gpu, buffer);
+        }
+    } kept{gpu, buffer};
+    uint64_t end = 0;
+    const bool wraps = __builtin_add_overflow(plane.offset, uint64_t(plane.rowBytes) * desc.height, &end);
+    if (s.planes < 2 || desc.width == 0 || desc.height == 0 || desc.height > planeHeight || uint64_t(desc.width) * info->bytesPerPixel > rowBytesUsed ||
+        rowBytesUsed > plane.rowBytes) {
+        refuse(why, "a " + n(desc.width) + " x " + n(desc.height) + " " + info->name + " texture over a plane of " + n(rowBytesUsed) + " bytes a row and " +
+                        n(planeHeight) + " rows of the " + n(s.planes) + "-plane " + name + ": the texture's rows within the plane's");
+        return nullptr;
+    }
+    if (plane.rowBytes % 64 != 0 || plane.offset % 64 != 0 || wraps || end > s.size) {
+        refuse(why, name + "'s plane of rows of " + n(plane.rowBytes) + " bytes from offset " + n(plane.offset) + " in its " + n(s.size) +
+                        " bytes: the GPU wants a pitch and a start that are multiples of 64 bytes, and the rows inside the surface");
+        return nullptr;
+    }
+    uint32_t pitchAlign = 0;
+    while (pitchAlign < log2u(info->bytesPerPixel) && plane.rowBytes % (64u << (pitchAlign + 1)) == 0) pitchAlign++;
+    kept.wrapped = true;
+    return adopt(new Texture(std::move(buffer), desc, info, plane.rowBytes, plane.offset, pitchAlign, surfaceId));
+}
+
 // A '420f' or '420v' surface as one YCbCr8_420_2P texture: plane 0 the luma rows the kernel describes, plane 1 the
 // interleaved CbCr rows at half the size the caller read off the surface. Both must be rows the TP takes from their
 // own addresses (64-byte pitches and starts, as for any linear texture here) and lie inside the surface's memory.
