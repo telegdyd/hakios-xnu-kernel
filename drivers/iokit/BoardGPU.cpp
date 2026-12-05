@@ -1211,14 +1211,15 @@ presentSurface(MiniIOSurface * s, uint64_t now)
 
 uint32_t
 MiniIOSurfacePresent(const struct MiniIOSurfacePresentLayer * layers, unsigned count, uint64_t panelPhys, uint32_t panelRowBytes,
-    uint32_t panelWidth, uint32_t panelHeight, const struct MiniIOSurfacePresentVideo * video)
+    uint32_t panelWidth, uint32_t panelHeight, const struct MiniIOSurfacePresentVideo * video, bool black)
 {
 	uint64_t began = mach_absolute_time(), sources[4], videoSource = 0;
 	uint32_t fence = 0, words;
 	static uint32_t said;
 
 	/* (why not, for kern.hakios.fb_gpu_state while nothing has been set up: 10 the arguments, 11 no GPU, 12 the GPU reported) */
-	if (gGPULock == NULL || (count == 0 && (video == NULL || !video->hole)) || count > 4 || panelPhys == 0 || (panelPhys & 63)) {
+	if (gGPULock == NULL || (count == 0 && !black && (video == NULL || !video->hole)) || count > 4 || panelPhys == 0 ||
+	    (panelPhys & 63)) {
 		gPresentState = gPresentState == 0 ? 10 : gPresentState;
 		return 0;
 	}
@@ -1301,6 +1302,10 @@ MiniIOSurfacePresent(const struct MiniIOSurfacePresentLayer * layers, unsigned c
 	uint64_t target = staged ? gPresent.stagingAddress : gPresent.panelAddress;
 	uint32_t targetPitch = staged ? gPresent.stagingPitch : panelRowBytes;
 
+	if (black) {
+		pm4Clear(&st, target, targetPitch, 0, 0, panelWidth, panelHeight);
+		pm4BlitBarrier(&st);            /* (the layers' blits over the cleared target, not under it) */
+	}
 	for (unsigned i = 0; i < count; i++) {
 		const struct MiniIOSurfacePresentLayer * l = &layers[i];
 		const MiniIOSurface * s = l->surface;
@@ -1325,7 +1330,10 @@ MiniIOSurfacePresent(const struct MiniIOSurfacePresentLayer * layers, unsigned c
 	}
 	pm4BlitBarrier(&st);
 	/* ... and from the copy onto the panel, each layer's rectangle, by rows of two */
-	if (staged) {
+	if (staged && black) {
+		pm4PanelRows(&st, 0, 0, panelWidth, panelHeight, panelRowBytes, panelHeight);
+		pm4BlitBarrier(&st);
+	} else if (staged) {
 		for (unsigned i = 0; i < count; i++) {
 			pm4PanelRows(&st, layers[i].dx, layers[i].dy, layers[i].dw, layers[i].dh, panelRowBytes, panelHeight);
 		}

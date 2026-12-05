@@ -345,7 +345,7 @@ struct fmt {
 	bool            sifr;
 	int             fes_width, fes_height, crop_width, crop_height;
 };
-#define FORMATS 3
+#define FORMATS 4
 
 /* ---- the formats ----------------------------------------------------------------------------------- */
 
@@ -490,11 +490,13 @@ static const struct camera {
 	 * 30 and the High preset), "Video-60" (back) or "Video-30" (front: UHD). None of D22's would match.
 	 */
 	{ false, "Back Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:0", 4.25, 1.8, 1.4, 68.0,
-	  { { 4224, 3168, 60, true, 0, 0, 4032, 3024 }, { 4224, 3168, 30, true, 2304, 1728, 4224, 2376 },
-	    { 4224, 2384, 60, true, 0, 0, 4224, 2376 } }, 0x0503 },       /* N104's DefaultSensorIDs */
+	/* ("Photo" and its FES companion first: Camera.app's 12MP format takes the companion, whose still is 4032x3024) */
+	  { { 4224, 3168, 60, true, 0, 0, 4032, 3024 }, { 4224, 3168, 30, true, 2304, 1728, 4032, 3024 },
+	    { 4224, 3168, 30, true, 2304, 1728, 4224, 2376 }, { 4224, 2384, 60, true, 0, 0, 4224, 2376 } },
+	  0x0503 },       /* N104's DefaultSensorIDs */
 	{ true, "Front Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:1", 2.71, 2.2, 1.0, 70.0,
-	  { { 4032, 3024, 30, true, 0, 0, 4032, 3024 }, { 4032, 3024, 30, true, 2112, 1584, 4032, 2268 },
-	    { 4032, 2272, 30, true, 0, 0, 4032, 2268 } }, 0x0514 },
+	  { { 4032, 3024, 30, true, 0, 0, 4032, 3024 }, { 4032, 3024, 30, true, 2304, 1648, 4032, 3024 },
+	    { 4032, 3024, 30, true, 2112, 1584, 4032, 2268 }, { 4032, 2272, 30, true, 0, 0, 4032, 2268 } }, 0x0514 },
 #else
 	{ false, "Back Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:0", 4.0, 1.8, 1.22, 65.0,
 	  { { 4032, 3024, 30 }, { 4224, 2376, 60 } } },        /* "Photo", "Video-60" */

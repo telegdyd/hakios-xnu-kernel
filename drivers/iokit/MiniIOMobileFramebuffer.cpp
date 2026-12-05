@@ -2254,7 +2254,7 @@ surfaceHolds(const MiniIOSurface * s, uint64_t rows, uint64_t columns)
 bool
 IOMobileFramebuffer::showOnGPU(const uint8_t * swap, MiniIOSurface ** surfaces, int * target)
 {
-	bool full = false;
+	bool full = false, black = false;
 	struct MiniIOSurfacePresentLayer layers[SWAP_LAYERS];
 	uint32_t set = swapWord(swap, SWAP_LAYERS_SET);
 	unsigned count = 0;
@@ -2278,10 +2278,13 @@ IOMobileFramebuffer::showOnGPU(const uint8_t * swap, MiniIOSurface ** surfaces, 
 		int32_t src[4], dst[4];
 
 		if (sid == 0) {
-			if (layer == 0 && (set & 1)) {
-				fStatRefused[kRefusedBlack]++;
-				return false;           /* (the screen made black: the processors' bzero()) */
-			}
+			/*
+			 * Layer 0 set with no surface: a black background under the other layers (Camera.app's UI and its
+			 * preview over it), or the whole screen made black. The GPU clears the target first. (Handed to the
+			 * processors, these frames went to the panel's memory between the GPU's flip buffers: the screen
+			 * flashed black.)
+			 */
+			black = black || (layer == 0 && (set & 1));
 			continue;
 		}
 		if (s != NULL && s->info.planeCount == 2 && gYUV != 0) {
@@ -2362,11 +2365,14 @@ IOMobileFramebuffer::showOnGPU(const uint8_t * swap, MiniIOSurface ** surfaces, 
 		full = full || (qx0 == 0 && qy0 == 0 && qx1 == fPanelWidth && qy1 == fPanelHeight);
 		count++;
 	}
-	if (count == 0 && video == NULL) {
+	if (count == 0 && video == NULL && !black) {
 		fStatRefused[kRefusedNothing]++;
 		return false;
 	}
-	if (count == 0 && video != NULL) {
+	if (black) {
+		full = true;            /* (the whole buffer cleared, then the layers) */
+	}
+	if (count == 0 && (video != NULL || black)) {
 		if (!fGraphics) {
 			fGraphics = true;
 			PE_initialize_console(NULL, kPEGraphicsMode);
@@ -2422,7 +2428,7 @@ IOMobileFramebuffer::showOnGPU(const uint8_t * swap, MiniIOSurface ** surfaces, 
 	uint64_t phys = *target >= 0 ? fFlipPhys[*target] : fPanelPhys;
 	uint32_t rowBytes = *target >= 0 ? fFlipRowBytes : fRowBytes;
 
-	fence = MiniIOSurfacePresent(layers, count, phys, rowBytes, fPanelWidth, fPanelHeight, video != NULL ? &v : NULL);
+	fence = MiniIOSurfacePresent(layers, count, phys, rowBytes, fPanelWidth, fPanelHeight, video != NULL ? &v : NULL, black);
 	if (held != NULL) {
 		MiniIOSurfaceDrop(held);        /* (the present holds it while the GPU reads it) */
 	}

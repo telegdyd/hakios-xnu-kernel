@@ -256,8 +256,10 @@ struct MiniIOSurfacePresentVideo {
 	bool            hole;
 	uint32_t        hx, hy, hw, hh;
 };
+/* (black: the whole target cleared first, the swap's black background layer under the others) */
 uint32_t        MiniIOSurfacePresent(const struct MiniIOSurfacePresentLayer * layers, unsigned count, uint64_t panelPhys,
-    uint32_t panelRowBytes, uint32_t panelWidth, uint32_t panelHeight, const struct MiniIOSurfacePresentVideo * video);
+    uint32_t panelRowBytes, uint32_t panelWidth, uint32_t panelHeight, const struct MiniIOSurfacePresentVideo * video,
+    bool black);
 /* Whether the GPU is done with that submission, waiting so long at most. */
 bool            MiniIOSurfacePresentDone(uint32_t fence, uint64_t milliseconds);
 /* What the presents cost since this was last asked: how many, us each to hand over, us of the GPU's each (timed of them), surfaces entered. */

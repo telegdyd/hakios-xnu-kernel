@@ -425,6 +425,61 @@ no_hdr(__unused id self, __unused SEL selector)
 	return NO;
 }
 
+/*
+ * No Live Photo (Iris): N104's 12MP format says IrisSupported, and there is no Live Photo video queue here, so
+ * Live Photo's staging node never became ready: every photograph's captureSession_captureStillImageNow waited out
+ * -[BWIrisStagingNode waitUntilReadyToReceiveRequestsWithTimeout:], a second ("Timed out after 1.0s waiting for the
+ * staging node to become ready"), and no movie was written. The format's dictionary says no before the format
+ * keeps it: Camera.app's copies come from it (by XPC), so it offers no Live Photo and asks for none.
+ */
+typedef id (*format_init_fn)(id, SEL, CFDictionaryRef);
+typedef id (*format_init_override_fn)(id, SEL, CFDictionaryRef, uint32_t);
+static format_init_fn original_format_init;
+static format_init_override_fn original_format_init_override;
+
+static CFDictionaryRef
+without_iris(CFDictionaryRef dictionary)
+{
+	static bool said;
+
+	if (dictionary == NULL || CFGetTypeID(dictionary) != CFDictionaryGetTypeID() ||
+	    CFDictionaryGetValue(dictionary, CFSTR("IrisSupported")) != kCFBooleanTrue) {
+		return dictionary != NULL ? CFRetain(dictionary) : NULL;
+	}
+	CFMutableDictionaryRef copy = CFDictionaryCreateMutableCopy(NULL, 0, dictionary);
+	CFDictionarySetValue(copy, CFSTR("IrisSupported"), kCFBooleanFalse);
+	CFDictionarySetValue(copy, CFSTR("IrisVideoStabilizationSupported"), kCFBooleanFalse);
+	if (!said) {
+		said = true;
+		say("hakios: cameracaptured: no Live Photo (no Live Photo video here)\n");
+	}
+	return copy;
+}
+
+static id
+format_init(id self, SEL selector, CFDictionaryRef dictionary)
+{
+	CFDictionaryRef changed = without_iris(dictionary);
+	id format = original_format_init(self, selector, changed);
+
+	if (changed != NULL) {
+		CFRelease(changed);
+	}
+	return format;
+}
+
+static id
+format_init_override(id self, SEL selector, CFDictionaryRef dictionary, uint32_t pixel_format)
+{
+	CFDictionaryRef changed = without_iris(dictionary);
+	id format = original_format_init_override(self, selector, changed, pixel_format);
+
+	if (changed != NULL) {
+		CFRelease(changed);
+	}
+	return format;
+}
+
 /* A photograph's noise reduction (BWGNRNode) is the iPhone's and never hands the picture back: passed by */
 static void
 gnr_render(id self, __unused SEL selector, void *sample_buffer, __unused id input)
@@ -586,6 +641,17 @@ camera_init(void)
 	replace("FigCaptureSourceVideoFormat", "usesPacked10BitFirmwareStillImageOutputPixelFormat", "B@:",
 	    (IMP)no_packed_stills, NULL);
 	replace("FigCaptureSourceVideoFormat", "isHDRSupported", "B@:", (IMP)no_hdr, NULL);
+	/* (the dictionary an object or a CFDictionaryRef in the method's types) */
+	if (replace("FigCaptureSourceVideoFormat", "initWithFigCaptureStreamFormatDictionary:", "@@:@", (IMP)format_init, &was) ||
+	    replace("FigCaptureSourceVideoFormat", "initWithFigCaptureStreamFormatDictionary:", "@@:^{}", (IMP)format_init, &was)) {
+		original_format_init = (format_init_fn)was;
+	}
+	if (replace("FigCaptureSourceVideoFormat", "initWithFigCaptureStreamFormatDictionary:pixelFormatOverride:", "@@:@I",
+	    (IMP)format_init_override, &was) ||
+	    replace("FigCaptureSourceVideoFormat", "initWithFigCaptureStreamFormatDictionary:pixelFormatOverride:", "@@:^{}I",
+	    (IMP)format_init_override, &was)) {
+		original_format_init_override = (format_init_override_fn)was;
+	}
 	replace("BWGNRNode", "renderSampleBuffer:forInput:", "v@:^{}@", (IMP)gnr_render, NULL);
 	/*
 	 * The preview stitcher joins the wide camera's preview with the ultra wide's (the frame's outside); there is
