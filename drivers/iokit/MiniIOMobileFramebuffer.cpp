@@ -1423,6 +1423,13 @@ IOMobileFramebuffer::start(IOService * provider)
 	setProperty(kIOUserClientClassKey, "IOMobileFramebufferUserClient");
 	/* for who draws with the GPU (userland/src/eagl.c): a frame need not be waited for before it is handed over */
 	setProperty("HakiosWaitsForGPU", kOSBooleanTrue);
+	/*
+	 * Four-byte layers are not blended over one another here: the GPU's 2D engine only copies, and the display
+	 * controller blends only a video's planes under the frame (fb_video). CoreAnimation reads this key and composites
+	 * itself what would need it -- a program's Metal surface under its frame of everything else (Photos' grid) -- on the
+	 * GPU, rather than handing the surface to the display as a layer of its own.
+	 */
+	setProperty("IOMFBBlendDisabledKey", kOSBooleanTrue);
 	publishModes();
 	setName("disp0");
 	registerService();
