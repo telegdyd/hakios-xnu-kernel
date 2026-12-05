@@ -388,7 +388,7 @@ extern "C" vm_offset_t ml_vtophys(vm_offset_t vaddr);
 extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 /* why frames went to the processors under fb_gpu, counted for the 5-second line */
 enum { kRefusedNoPanel, kRefusedBlack, kRefusedOffPanel, kRefusedNotGPUDrawn, kRefusedNothing, kRefusedByGPU, kRefusedVideo,
-       kRefusedKinds };
+       kRefusedStacked, kRefusedKinds };
 
 /*
  * The display controller, for fb_flip (the board's feature display-flip: its SoC file's display { } mdss and intf1, its
@@ -2424,6 +2424,18 @@ IOMobileFramebuffer::showOnGPU(const uint8_t * swap, MiniIOSurface ** surfaces, 
 		fStatRefused[kRefusedNothing]++;
 		return false;
 	}
+	/*
+	 * Four-byte layers over one another: each one above the first goes over what is under it by its alpha
+	 * (premultiplied, as CoreAnimation renders them), and the 2D engine only copies. The window server hands a program's
+	 * own full-screen Metal surface to the display as the bottom layer and its own frame of everything else, with a
+	 * transparent hole where that surface shows, above it (Photos' grid: surface 828x1792 under backboardd's frame);
+	 * copied, the hole was black over the grid and only the frame's blurs, sampled from the surface, showed it. The
+	 * processors lay such a frame's layers by their alpha (show()).
+	 */
+	if (count > 1) {
+		fStatRefused[kRefusedStacked]++;
+		return false;
+	}
 	if (black) {
 		full = true;            /* (the whole buffer cleared, then the layers) */
 	}
@@ -3391,6 +3403,8 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 				OSIncrementAtomic((volatile SInt32 *) &s->shownReading);
 				drawLayer(s, src, dst);
 				OSDecrementAtomic((volatile SInt32 *) &s->shownReading);
+				/* (the layers after it go over it by their alpha: CoreAnimation's frame over a program's own surface) */
+				fOver = true;
 			}
 			if (layer == 0) {
 				recorded = s;   /* (recorded once the frame is in the panel's memory: see below) */
@@ -3499,9 +3513,10 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 			    fStatGPUFrames, submitting, gpu, timed, mapped);
 			/* (a line of its own: the loader's log keeps a line's first 256 bytes) */
 			IOLog("MiniIOMobileFramebuffer: not by the GPU: %u no panel address, %u black, %u off the panel, %u drawn by "
-			    "a processor, %u nothing to draw, %u a video, %u refused by it\n", fStatRefused[kRefusedNoPanel],
-			    fStatRefused[kRefusedBlack], fStatRefused[kRefusedOffPanel], fStatRefused[kRefusedNotGPUDrawn],
-			    fStatRefused[kRefusedNothing], fStatRefused[kRefusedVideo], fStatRefused[kRefusedByGPU]);
+			    "a processor, %u nothing to draw, %u a video, %u refused by it, %u layers over layers\n",
+			    fStatRefused[kRefusedNoPanel], fStatRefused[kRefusedBlack], fStatRefused[kRefusedOffPanel],
+			    fStatRefused[kRefusedNotGPUDrawn], fStatRefused[kRefusedNothing], fStatRefused[kRefusedVideo],
+			    fStatRefused[kRefusedByGPU], fStatRefused[kRefusedStacked]);
 			fStatCPUFrames = fStatGPUFrames = 0;
 			bzero(fStatRefused, sizeof(fStatRefused));
 			if (fFlipTried && (gFlipState == 1 || fStatFlips != 0)) {
