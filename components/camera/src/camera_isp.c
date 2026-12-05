@@ -490,6 +490,13 @@ crop(const struct isp *isp, const struct hakios_camera_frame *f, uint32_t width,
 		*ch = h;
 		*cw = (uint32_t)((uint64_t)h * width / height);
 	}
+	if (width < 3000 && width > height) {
+		/* Preview Scaler (cropMode 0) rotates 90 deg and stretches 4:3 into 828x1792 (1080x2412 panel). */
+		uint32_t match_h = (uint32_t)((uint64_t)*cw * 1080 / 2412);
+		if (match_h < *ch) {
+			*ch = match_h;
+		}
+	}
 	*cw = (uint32_t)(*cw / zoom) < 2 ? 2 : (uint32_t)(*cw / zoom);
 	*ch = (uint32_t)(*ch / zoom) < 2 ? 2 : (uint32_t)(*ch / zoom);
 	*x0 = (w - *cw) / 2;

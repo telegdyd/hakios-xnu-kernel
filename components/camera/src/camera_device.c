@@ -1076,6 +1076,17 @@ render_preview(const struct render_job *j, const uint8_t *preview, uint32_t firs
 	} else {
 		cw = (uint32_t)((uint64_t)sh * j->width / j->height);
 	}
+	if (!j->still && j->width > j->height) {
+		/*
+		 * The Preview Scaler (cropMode 0) rotates PrimaryScaler's 4:3 buffer 90 deg and stretches it into the
+		 * 828x1792 portrait image queue (1080x2412 panel). Pre-crop the sensor's short axis to match 1080/2412
+		 * so the preview has square pixels without stretching.
+		 */
+		uint32_t match_h = (uint32_t)((uint64_t)cw * 1080 / 2412);
+		if (match_h < ch) {
+			ch = match_h;
+		}
+	}
 	float zoom = fmaxf(1.0f, j->isp->zoom);
 	cw = (uint32_t)fmaxf(2.0f, cw / zoom) & ~1u;
 	ch = (uint32_t)fmaxf(2.0f, ch / zoom) & ~1u;

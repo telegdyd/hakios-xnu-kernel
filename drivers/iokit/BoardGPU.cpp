@@ -1306,26 +1306,16 @@ MiniIOSurfacePresent(const struct MiniIOSurfacePresentLayer * layers, unsigned c
 		pm4Clear(&st, target, targetPitch, 0, 0, panelWidth, panelHeight);
 		pm4BlitBarrier(&st);            /* (the layers' blits over the cleared target, not under it) */
 	}
-	/*
-	 * fb_video: the controller's video pipes are under the frame. The layers under the video, then a transparent hole
-	 * where the video is (what was drawn there is under it), then the layers over it.
-	 */
-	unsigned below = video != NULL && video->hole && video->below < count ? video->below : count;
-
 	for (unsigned i = 0; i < count; i++) {
 		const struct MiniIOSurfacePresentLayer * l = &layers[i];
 		const MiniIOSurface * s = l->surface;
 
-		if (i == below) {
-			pm4BlitBarrier(&st);
-			pm4Clear(&st, target, targetPitch, video->hx, video->hy, video->hw, video->hh);
-			pm4BlitBarrier(&st);
-		}
 		pm4Blit(&st, sources[i], s->info.bytesPerRow, s->info.width, s->info.height, l->sx, l->sy, l->sw, l->sh, target,
 		    targetPitch, l->dx, l->dy, l->dw, l->dh);
 	}
+	/* fb_video: the test's hole over the video, and the video's planes for the display controller */
 	if (video != NULL) {
-		if (below == count && video->hole && video->hw != 0 && video->hh != 0 && video->hx + video->hw <= panelWidth &&
+		if (video->hole && video->hw != 0 && video->hh != 0 && video->hx + video->hw <= panelWidth &&
 		    video->hy + video->hh <= panelHeight) {
 			pm4BlitBarrier(&st);
 			pm4Clear(&st, target, targetPitch, video->hx, video->hy, video->hw, video->hh);
@@ -1345,9 +1335,6 @@ MiniIOSurfacePresent(const struct MiniIOSurfacePresentLayer * layers, unsigned c
 		pm4PanelRows(&st, 0, 0, panelWidth, panelHeight, panelRowBytes, panelHeight);
 		pm4BlitBarrier(&st);
 	} else if (staged) {
-		if (video != NULL && video->hole && video->hw != 0 && video->hh != 0) {
-			pm4PanelRows(&st, video->hx, video->hy, video->hw, video->hh, panelRowBytes, panelHeight);
-		}
 		for (unsigned i = 0; i < count; i++) {
 			pm4PanelRows(&st, layers[i].dx, layers[i].dy, layers[i].dw, layers[i].dh, panelRowBytes, panelHeight);
 		}

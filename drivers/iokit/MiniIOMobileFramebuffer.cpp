@@ -996,6 +996,18 @@ public:
 	MiniIOSurface * fSwapSurfaces[SWAP_QUEUE][SWAP_LAYERS]; /* ... their surfaces, held from SwapEnd on: their maker may let go of them */
 	unsigned        fSwapFirst, fSwapsWaiting;
 	/*
+	 * Incremental swaps: WindowServer only populates layers in SWAP_LAYERS_SET and removes those in SWAP_LAYERS_CLEARED;
+	 * any layer in neither stays active from the previous swap (e.g. a 30 fps camera preview layer across 120 Hz UI swaps).
+	 * Owned solely by the presenter thread.
+	 */
+	struct {
+		MiniIOSurface * surface;
+		uint32_t        sid;
+		int32_t         src[4];
+		int32_t         dst[4];
+		uint32_t        enabled;
+	}               fActiveLayer[SWAP_LAYERS];
+	/*
 	 * ... and not whenever the GPU happens to be done, but on a beat of the refresh rate
 	 * (boot-arg fb_beat=0: at once): frames then follow each other at an even pace whatever
 	 * each took to draw, as long as there is one for every beat. The beat is this driver's own.
@@ -2223,12 +2235,55 @@ IOMobileFramebuffer::presenter(void)
 			bound = true;           /* (at the first frame: every core is up by then) */
 			bindDrawer(0, "the presenter");
 		}
-		show(swap, surfaces);
+		uint32_t set = swapWord(swap, SWAP_LAYERS_SET);
+		uint32_t cleared = swapWord(swap, SWAP_LAYERS_CLEARED);
+
 		for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
-			if (surfaces[layer] != NULL) {
-				MiniIOSurfaceDrop(surfaces[layer]);
+			uint32_t bit = 1u << layer;
+			uint32_t sid = swapWord(swap, SWAP_SURFACE(layer));
+
+			if ((cleared & bit) != 0) {
+				uint32_t zero = 0;
+
+				if (fActiveLayer[layer].surface != NULL) {
+					MiniIOSurfaceDrop(fActiveLayer[layer].surface);
+				}
+				bzero(&fActiveLayer[layer], sizeof(fActiveLayer[layer]));
+				if (surfaces[layer] != NULL) {
+					MiniIOSurfaceDrop(surfaces[layer]);
+				}
+				memcpy(swap + SWAP_SURFACE(layer), &zero, sizeof(zero));
+				bzero(swap + SWAP_SOURCE(layer), sizeof(fActiveLayer[layer].src));
+				bzero(swap + SWAP_DEST(layer), sizeof(fActiveLayer[layer].dst));
+				memcpy(swap + SWAP_ENABLED(layer), &zero, sizeof(zero));
+			} else if ((set & bit) != 0 || (set == 0 && cleared == 0 && sid != 0)) {
+				if (fActiveLayer[layer].surface != NULL) {
+					MiniIOSurfaceDrop(fActiveLayer[layer].surface);
+				}
+				if (sid != 0) {
+					fActiveLayer[layer].surface = surfaces[layer];
+					fActiveLayer[layer].sid = sid;
+					memcpy(fActiveLayer[layer].src, swap + SWAP_SOURCE(layer), sizeof(fActiveLayer[layer].src));
+					memcpy(fActiveLayer[layer].dst, swap + SWAP_DEST(layer), sizeof(fActiveLayer[layer].dst));
+					fActiveLayer[layer].enabled = swapWord(swap, SWAP_ENABLED(layer));
+				} else {
+					bzero(&fActiveLayer[layer], sizeof(fActiveLayer[layer]));
+					if (surfaces[layer] != NULL) {
+						MiniIOSurfaceDrop(surfaces[layer]);
+					}
+				}
+			} else {
+				if (surfaces[layer] != NULL) {
+					MiniIOSurfaceDrop(surfaces[layer]);
+				}
+				memcpy(swap + SWAP_SURFACE(layer), &fActiveLayer[layer].sid, sizeof(fActiveLayer[layer].sid));
+				memcpy(swap + SWAP_SOURCE(layer), fActiveLayer[layer].src, sizeof(fActiveLayer[layer].src));
+				memcpy(swap + SWAP_DEST(layer), fActiveLayer[layer].dst, sizeof(fActiveLayer[layer].dst));
+				memcpy(swap + SWAP_ENABLED(layer), &fActiveLayer[layer].enabled, sizeof(fActiveLayer[layer].enabled));
 			}
+			surfaces[layer] = fActiveLayer[layer].surface;
 		}
+		show(swap, surfaces);
 		MiniIOSurfaceClearKept();               /* (the next frame is some milliseconds away) */
 	}
 }
@@ -2255,7 +2310,6 @@ bool
 IOMobileFramebuffer::showOnGPU(const uint8_t * swap, MiniIOSurface ** surfaces, int * target)
 {
 	bool full = false, black = false;
-	unsigned videoBelow = 0;
 	struct MiniIOSurfacePresentLayer layers[SWAP_LAYERS];
 	uint32_t set = swapWord(swap, SWAP_LAYERS_SET);
 	unsigned count = 0;
@@ -2304,7 +2358,6 @@ IOMobileFramebuffer::showOnGPU(const uint8_t * swap, MiniIOSurface ** surfaces, 
 				return false;
 			}
 			video = s;
-			videoBelow = count;     /* (the layers so far are under it, in the swap's order) */
 			memcpy(videoSrc, vs, sizeof(vs));
 			vq[0] = (int64_t) vd[0] * fPanelWidth / fWidth;
 			vq[1] = (int64_t) vd[1] * fPanelHeight / fHeight;
@@ -2426,19 +2479,6 @@ IOMobileFramebuffer::showOnGPU(const uint8_t * swap, MiniIOSurface ** surfaces, 
 		v.hy = VIDEO_TEST_Y;
 		v.hw = VIDEO_TEST_W;
 		v.hh = VIDEO_TEST_H;
-		v.below = count;
-	} else if (video != NULL) {
-		/*
-		 * The video over the layers before it in the swap (Camera.app's preview over its UI): the controller shows it
-		 * under the frame, so the frame is transparent where it is, after those layers and before the ones over it.
-		 * (Without the hole, the UI's own pixels there covered the preview in some frames and not others: it flashed.)
-		 */
-		v.hole = true;
-		v.hx = (uint32_t) vq[0];
-		v.hy = (uint32_t) vq[1];
-		v.hw = (uint32_t) (vq[2] - vq[0]);
-		v.hh = (uint32_t) (vq[3] - vq[1]);
-		v.below = videoBelow;
 	}
 	uint64_t phys = *target >= 0 ? fFlipPhys[*target] : fPanelPhys;
 	uint32_t rowBytes = *target >= 0 ? fFlipRowBytes : fRowBytes;
@@ -3095,7 +3135,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 		MiniIOSurface * s = surfaces[layer];
 		unsigned slot;
 
-		if (s == NULL) {
+		if (s == NULL || (set != 0 && !(set & (1u << layer)))) {
 			continue;
 		}
 		for (slot = 0; slot < SHOWN_SLOTS && fShown[slot].sid != s->sid; slot++) {

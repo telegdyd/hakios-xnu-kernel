@@ -689,13 +689,27 @@ static crop_mode_fn original_set_crop_mode;
  */
 typedef void (*rotation_fn)(id, SEL, int);
 static rotation_fn original_stitcher_rotation;
+static rotation_fn original_transfer_rotation;
 static int stitcher_rotation = -1;
+static id preview_scaler;
 
 static void
 stitcher_set_rotation(id self, SEL sel, int degrees)
 {
 	stitcher_rotation = degrees;
 	original_stitcher_rotation(self, sel, degrees);
+}
+
+static void
+transfer_set_rotation(id self, SEL sel, int degrees)
+{
+	if (self == preview_scaler && degrees == 0) {
+		int want = stitcher_rotation >= 0 ? stitcher_rotation : 90;
+
+		say("hakios: cameracaptured: the Preview Scaler asked for rotation 0: keeping %d instead\n", want);
+		degrees = want;
+	}
+	original_transfer_rotation(self, sel, degrees);
 }
 
 static void
@@ -712,6 +726,7 @@ set_crop_mode(id self, SEL sel, int mode)
 		SEL rotate = sel_registerName("setRotationDegrees:");
 		int degrees = stitcher_rotation >= 0 ? stitcher_rotation : 90;
 
+		preview_scaler = self;
 		if (class_respondsToSelector(object_getClass(self), rotate)) {
 			((void (*)(id, SEL, int))objc_msgSend)(self, rotate, degrees);
 			say("hakios: cameracaptured: the Preview Scaler turns the camera's buffer by %d degrees (the stitcher's, which is "
@@ -725,12 +740,14 @@ set_crop_mode(id self, SEL sel, int mode)
 static void
 preview_path(void)
 {
-	IMP crop, rotation;
+	IMP crop, rotation, transfer_rot;
 
 	if (replace("BWPreviewStitcherNode", "setRotationDegrees:", "v@:i", (IMP)stitcher_set_rotation, &rotation)) {
 		original_stitcher_rotation = (rotation_fn)rotation;
 	}
-
+	if (replace("BWPixelTransferNode", "setRotationDegrees:", "v@:i", (IMP)transfer_set_rotation, &transfer_rot)) {
+		original_transfer_rotation = (rotation_fn)transfer_rot;
+	}
 	if (replace("BWPixelTransferNode", "setCropMode:", "v@:i", (IMP)set_crop_mode, &crop)) {
 		original_set_crop_mode = (crop_mode_fn)crop;
 	}
