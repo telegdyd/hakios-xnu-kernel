@@ -734,6 +734,11 @@ static TUNABLE(uint32_t, gFlipBuffers, "fb_flip_buffers", FLIP_BUFFERS);
 static uint32_t gFlipState;
 static const uint8_t * volatile gScreenBase;   /* the fb_flip buffer the controller reads (NULL: the panel's own memory) */
 static volatile uint32_t gScreenRowBytes;
+/* ... and the underlay the controller shows under it (underTake), for kern.hakios.screen to lay the frame over */
+static struct {
+	const uint8_t * pixels;         /* NULL: none */
+	uint32_t        pitch, sw, sh, dx, dy, dw, dh;
+} volatile gScreenUnder;
 SYSCTL_UINT(_kern_hakios, OID_AUTO, fb_flip_state, CTLFLAG_RD | CTLFLAG_LOCKED, &gFlipState, 0,
     "fb_flip: 0 not tried, 1 ready, 2 no display-flip, 3 the controller not as expected, 4 no room, 5 not mapped, 6 a flush not taken");
 /* the scan position: the tear check's read pointer, from INTF_TEAR_START_POS at the TE on */
@@ -963,9 +968,15 @@ public:
 		uint32_t        dx, dy, dw, dh;         /* on the panel */
 		uint32_t        lumaPitch, chromaPitch;
 		uint32_t        chromaOffset;           /* from the buffer's start */
-	}               fVideoNext;             /* the frame of the next flip's, put into the target's video buffer */
+		bool            rgb;                    /* an underlay: a four-byte surface's rectangle at phys (underTake) */
+		uint64_t        phys;
+	}               fVideoNext;
+	unsigned        fUnderNext;             /* the half of the video memory the next underlay goes to */
+	IOMemoryDescriptor * fVideoRegionMemory;
+	IOMemoryMap *   fVideoRegionMap;        /* the video memory for the processors (kern.hakios.screen's underlay) */             /* the frame of the next flip's, put into the target's video buffer */
 	uint64_t        fVideoRegionPhys, fVideoRegionSize, fVideoPhys[FLIP_BUFFERS], fVideoBufferSize;
 	bool            fVideoOn, fVideoFull;   /* the controller shows a video now, and its range ('420f' vs '420v') */
+	bool            fVideoRGB;              /* ... an underlay (underTake) */
 	unsigned        fVideoLMs;              /* the mixers CTL0 drives (the boot loader's: 2) */
 	uint32_t        fVideoUIStage;          /* the frame's stage in them (the boot loader's VIG0's) */
 	uint32_t        fVideoHomeLayer[5], fVideoHomeFetch, fVideoHomeLMOp[5], fVideoHomeBlend[5][2], fVideoHomeBlend1[5][2];
@@ -1073,6 +1084,7 @@ public:
 	bool videoSetUp(void);
 	bool videoTake(MiniIOSurface * s, const int32_t * src, int64_t qx0, int64_t qy0, int64_t qx1, int64_t qy1, int target,
 	    struct MiniIOSurfacePresentVideo * v);
+	bool underTake(const struct MiniIOSurfacePresentLayer * l, int target, struct MiniIOSurfacePresentVideo * v);
 	uint32_t videoProgram(int buffer);
 	void presenter(void);
 	static void presenterMain(void * self, wait_result_t result);
@@ -2432,7 +2444,27 @@ IOMobileFramebuffer::showOnGPU(const uint8_t * swap, MiniIOSurface ** surfaces, 
 	 * copied, the hole was black over the grid and only the frame's blurs, sampled from the surface, showed it. The
 	 * processors lay such a frame's layers by their alpha (show()).
 	 */
-	if (count > 1) {
+	/*
+	 * Two of them: the bottom one (the program's surface) is an underlay of the display controller's -- copied by the
+	 * GPU into its video memory, scaled by a VIG pipe under the frame -- and the frame over it is blended by the mixers by
+	 * its alpha, as a video under it is (underTake()). Otherwise, or when that cannot be, the processors lay them.
+	 */
+	bool under = false;
+
+	if (count == 2 && video == NULL && *target >= 0 && gVideo && underTake(&layers[0], *target, &v)) {
+		under = true;
+		video = layers[0].surface;
+		layers[0] = layers[1];
+		count = 1;
+		full = layers[0].dx == 0 && layers[0].dy == 0 && layers[0].dw == fPanelWidth && layers[0].dh == fPanelHeight;
+		black = black || !full;         /* (the frame transparent wherever the layer over the underlay is not) */
+		/* the half of the video memory the GPU is to write is the one the frame before last showed: that flip taken */
+		if (!flipTaken(FLIP_TAKEN_MS, false)) {
+			fVideoNext.valid = false;
+			fStatRefused[kRefusedStacked]++;
+			return false;
+		}
+	} else if (count > 1) {
 		fStatRefused[kRefusedStacked]++;
 		return false;
 	}
@@ -2461,7 +2493,7 @@ IOMobileFramebuffer::showOnGPU(const uint8_t * swap, MiniIOSurface ** surfaces, 
 		vq[2] = VIDEO_TEST_X + VIDEO_TEST_W;
 		vq[3] = VIDEO_TEST_Y + VIDEO_TEST_H;
 	}
-	if (video != NULL && (*target < 0 || !videoTake(video, videoSrc, vq[0], vq[1], vq[2], vq[3], *target, &v))) {
+	if (video != NULL && !under && (*target < 0 || !videoTake(video, videoSrc, vq[0], vq[1], vq[2], vq[3], *target, &v))) {
 		if (fStatVideoRefused++ < 4) {
 			IOLog("MiniIOMobileFramebuffer: fb_video: surface %u (%ux%u, %u planes) from %d,%d %dx%d onto %lld,%lld .. "
 			    "%lld,%lld of the panel is not one the controller takes%s: the processors draw it\n", video->sid,
@@ -2804,6 +2836,64 @@ IOMobileFramebuffer::videoTake(MiniIOSurface * s, const int32_t * src, int64_t q
 	return true;
 }
 
+/*
+ * An underlay for the controller: the four-byte layer L (a program's own Metal surface, under the window server's frame)
+ * copied by the GPU as it is into one half of the video memory, the halves in turn, and scaled onto its rectangle of the
+ * panel by VIG2/VIG3 as XRGB8888, the frame blended over it by its alpha as over a video. Into fVideoNext and V. The half
+ * written is the one the frame before last showed (the caller waits for the last flip to be taken). False: not one it
+ * can take (then the processors lay the layers).
+ */
+bool
+IOMobileFramebuffer::underTake(const struct MiniIOSurfacePresentLayer * l, int target, struct MiniIOSurfacePresentVideo * v)
+{
+	const MiniIOSurface * s = l->surface;
+	struct VideoFrame f;
+
+	if (target < 0 || target >= (int) fFlipBuffers || !videoSetUp() || s->info.bytesPerElement != 4 || s->info.planeCount != 0 ||
+	    (s->info.pixelFormat != FOURCC('B', 'G', 'R', 'A') && s->info.pixelFormat != 0)) {
+		return false;
+	}
+	uint64_t half = (fVideoRegionSize / 2) & ~0xfffULL;
+	uint32_t sw = l->sw & ~1u, sh = l->sh & ~1u;
+	uint32_t pitch = (sw * 4 + 63) & ~63u;
+
+	if (sw < 2 || sh < 2 || sw > 4096 || sh > 4096 || (uint64_t) pitch * sh > half || l->dw < 2 || l->dh < 2 ||
+	    sw > 4 * l->dw || sh > 4 * l->dh) {
+		return false;
+	}
+	if (fVideoRegionMap == NULL && fVideoRegionMemory == NULL) {
+		fVideoRegionMemory = IOMemoryDescriptor::withAddressRange(fVideoRegionPhys, fVideoRegionSize,
+		    kIODirectionInOut | kIOMemoryMapperNone, NULL);
+		fVideoRegionMap = fVideoRegionMemory != NULL ? fVideoRegionMemory->createMappingInTask(kernel_task, 0,
+		    kIOMapAnywhere | kIOMapWriteCombineCache) : NULL;
+	}
+	bzero(&f, sizeof(f));
+	f.valid = true;
+	f.rgb = true;
+	f.phys = fVideoRegionPhys + (fUnderNext & 1) * half;
+	f.sw = sw;
+	f.sh = sh;
+	f.dx = l->dx;
+	f.dy = l->dy;
+	f.dw = l->dw;
+	f.dh = l->dh;
+	f.lumaPitch = pitch;
+	bzero(v, sizeof(*v));
+	v->surface = l->surface;
+	v->regionPhys = fVideoRegionPhys;
+	v->regionSize = fVideoRegionSize;
+	v->lumaPhys = f.phys;
+	v->lumaPitch = pitch;
+	v->rgb = true;
+	v->sx = l->sx;
+	v->sy = l->sy;
+	v->sw = sw;
+	v->sh = sh;
+	fVideoNext = f;
+	fUnderNext ^= 1;
+	return true;
+}
+
 /* the 10-bit CSC's matrix, clamps and biases (dpu_hw_util.c dpu_hw_csc_setup; Linux's dpu_csc10_YUV2RGB_601L for '420v') */
 static void
 videoCSC(uint32_t pipe, bool full)
@@ -2861,7 +2951,7 @@ IOMobileFramebuffer::videoProgram(int buffer)
 			uint32_t ax = edges[k], bx = edges[k + 1], ow = bx - ax;
 			uint32_t x0 = f->sx + (uint32_t) ((uint64_t) (ax - f->dx) * f->sw / f->dw);
 			uint32_t x1 = f->sx + (uint32_t) (((uint64_t) (bx - f->dx) * f->sw + f->dw - 1) / f->dw);
-			uint64_t luma = fVideoPhys[buffer], chroma = luma + f->chromaOffset;
+			uint64_t luma = f->rgb ? f->phys : fVideoPhys[buffer], chroma = f->rgb ? 0 : luma + f->chromaOffset;
 
 			x0 &= ~1u;
 			x1 = (x1 + 1) & ~1u;
@@ -2887,14 +2977,23 @@ IOMobileFramebuffer::videoProgram(int buffer)
 			mdssWrite(pipe + SSPP_SRC3_ADDR, 0);
 			mdssWrite(pipe + SSPP_SRC_YSTRIDE0, f->chromaPitch << 16 | f->lumaPitch);
 			mdssWrite(pipe + SSPP_SRC_YSTRIDE1, 0);
-			/* NV12 (dpu_formats.c, setup_format): 4:2:0, pseudo-planar, 8 bits, Cb then Cr, two a fetch, YUV */
-			mdssWrite(pipe + SSPP_SRC_FORMAT, 3u << 23 | 2u << 19 | 0x3f | 1u << 12 | 1u << 17 | 1u << 9 | 1u << 15);
-			mdssWrite(pipe + SSPP_SRC_UNPACK, 2u << 8 | 1u);
+			if (f->rgb) {
+				/*
+				 * XRGB8888 (dpu_formats.c, setup_format): interleaved, 8 bits each, four bytes a pixel unpacked tight,
+				 * the bytes B, G, R, X as a 'BGRA' surface has them (elements C1, C0, C2, C3); its alpha not used
+				 */
+				mdssWrite(pipe + SSPP_SRC_FORMAT, 0xffu | 3u << 9 | 3u << 12 | 1u << 17);
+				mdssWrite(pipe + SSPP_SRC_UNPACK, 3u << 24 | 2u << 16 | 0u << 8 | 1u);
+			} else {
+				/* NV12 (dpu_formats.c, setup_format): 4:2:0, pseudo-planar, 8 bits, Cb then Cr, two a fetch, YUV */
+				mdssWrite(pipe + SSPP_SRC_FORMAT, 3u << 23 | 2u << 19 | 0x3f | 1u << 12 | 1u << 17 | 1u << 9 | 1u << 15);
+				mdssWrite(pipe + SSPP_SRC_UNPACK, 2u << 8 | 1u);
+			}
 			mdssWrite(pipe + SSPP_SRC_OP_MODE, 0x80000000u);        /* PE_OVERRIDE: the pixel extension below */
 			mdssWrite(pipe + SSPP_UBWC_ERROR_STATUS, 1u << 31);
 			/* pixel extension: none; what the scaler is fed, of luma, chroma (half each way) and alpha */
 			for (unsigned c = 0; c < 3; c++) {
-				uint32_t w = c == 1 ? sw / 2 : sw, h = c == 1 ? sh / 2 : sh;
+				uint32_t w = c == 1 && !f->rgb ? sw / 2 : sw, h = c == 1 && !f->rgb ? sh / 2 : sh;
 
 				mdssWrite(pipe + SSPP_PE_C0_LR + 0x10 * c, 0);
 				mdssWrite(pipe + SSPP_PE_C0_LR + 0x10 * c + 4, 0);
@@ -2910,14 +3009,21 @@ IOMobileFramebuffer::videoProgram(int buffer)
 			mdssWrite(sc + QSEED3_PHASE_INIT_Y_H + 12, 0);
 			mdssWrite(sc + QSEED3_PHASE_STEP_Y_H, stepX & 0xffffff);
 			mdssWrite(sc + QSEED3_PHASE_STEP_Y_V, stepY & 0xffffff);
-			mdssWrite(sc + QSEED3_PHASE_STEP_UV_H, (stepX / 2) & 0xffffff);
-			mdssWrite(sc + QSEED3_PHASE_STEP_UV_V, (stepY / 2) & 0xffffff);
+			/* (an underlay's planes 1 and 2 are its red and blue, at the full size: steps as the first's) */
+			mdssWrite(sc + QSEED3_PHASE_STEP_UV_H, (f->rgb ? stepX : stepX / 2) & 0xffffff);
+			mdssWrite(sc + QSEED3_PHASE_STEP_UV_V, (f->rgb ? stepY : stepY / 2) & 0xffffff);
 			mdssWrite(sc + QSEED3_PRELOAD, 4u | 2u << 8 | 4u << 16 | 2u << 24);
 			mdssWrite(sc + QSEED3_SRC_SIZE_Y_RGB_A, sh << 16 | sw);
-			mdssWrite(sc + QSEED3_SRC_SIZE_UV, (sh / 2) << 16 | sw / 2);
+			mdssWrite(sc + QSEED3_SRC_SIZE_UV, f->rgb ? sh << 16 | sw : (sh / 2) << 16 | sw / 2);
 			mdssWrite(sc + QSEED3_DST_SIZE, f->dh << 16 | ow);
-			mdssWrite(sc + QSEED3_OP_MODE, 1u | 3u << 16 | 1u << 12 | 3u << 24 | 1u << 31 | 1u << 14);
-			videoCSC(pipe, f->full);
+			if (f->rgb) {
+				/* (dpu_hw_setup_scaler3 for an RGB format: no YUV bit nor chroma filter; and no colour conversion) */
+				mdssWrite(sc + QSEED3_OP_MODE, 1u | 3u << 16 | 1u << 31 | 1u << 14);
+				mdssWrite(pipe + VIG_CSC10, mdssRead(pipe + VIG_CSC10) & ~(CSC10_EN | CSC10_SRC_YUV));
+			} else {
+				mdssWrite(sc + QSEED3_OP_MODE, 1u | 3u << 16 | 1u << 12 | 3u << 24 | 1u << 31 | 1u << 14);
+				videoCSC(pipe, f->full);
+			}
 			used |= 1u << k;
 			flush |= 1u << kDPUPipes[kPipes[k]].flush;
 		}
@@ -2951,15 +3057,28 @@ IOMobileFramebuffer::videoProgram(int buffer)
 			flush |= 1u << kDPUPipes[kPipes[k]].flush;
 		}
 	}
-	if (used != 0 && (!fVideoOn || fVideoFull != f->full)) {
-		IOLog("MiniIOMobileFramebuffer: fb_video: on: %ux%u at %u,%u of the luma onto %ux%u at %u,%u by %s ('420%c')\n",
+	if (used != 0 && (!fVideoOn || fVideoFull != f->full || fVideoRGB != f->rgb)) {
+		IOLog("MiniIOMobileFramebuffer: fb_video: on: %ux%u at %u,%u of the luma onto %ux%u at %u,%u by %s (%s)\n",
 		    f->sw, f->sh, f->sx, f->sy, f->dw, f->dh, f->dx, f->dy, used == 3 ? "VIG2 and VIG3" : used == 1 ? "VIG2" : "VIG3",
-		    f->full ? 'f' : 'v');
+		    f->rgb ? "an underlay, XRGB8888" : f->full ? "'420f'" : "'420v'");
 	} else if (used == 0 && fVideoOn) {
 		IOLog("MiniIOMobileFramebuffer: fb_video: off (%u frames with one)\n", gVideoFrames);
 	}
 	fVideoOn = used != 0;
 	fVideoFull = used != 0 && f->full;
+	fVideoRGB = used != 0 && f->rgb;
+	if (fVideoRGB && fVideoRegionMap != NULL) {
+		gScreenUnder.pitch = f->lumaPitch;
+		gScreenUnder.sw = f->sw;
+		gScreenUnder.sh = f->sh;
+		gScreenUnder.dx = f->dx;
+		gScreenUnder.dy = f->dy;
+		gScreenUnder.dw = f->dw;
+		gScreenUnder.dh = f->dh;
+		gScreenUnder.pixels = (const uint8_t *) fVideoRegionMap->getVirtualAddress() + (f->phys - fVideoRegionPhys);
+	} else {
+		gScreenUnder.pixels = NULL;
+	}
 	fVideoPipesOn = used;
 	gVideoFrames += used != 0;
 	return flush;
@@ -4417,8 +4536,31 @@ screenSysctl(struct sysctl_oid * oidp __unused, void * arg1 __unused, int arg2 _
 	const uint8_t * base = gScreenBase != NULL ? gScreenBase : (const uint8_t *) vinfo.v_baseaddr;
 	size_t rowBytes = gScreenBase != NULL ? gScreenRowBytes : vinfo.v_rowbytes;
 	int error = SYSCTL_OUT(req, &h, sizeof(h));
+	/* an underlay under the frame (underTake): the frame laid over it by its alpha, as the mixers do, nearest pixel */
+	const uint8_t * under = gScreenBase != NULL ? gScreenUnder.pixels : NULL;
+	uint32_t upitch = gScreenUnder.pitch, usw = gScreenUnder.sw, ush = gScreenUnder.sh, udx = gScreenUnder.dx;
+	uint32_t udy = gScreenUnder.dy, udw = gScreenUnder.dw, udh = gScreenUnder.dh;
+	uint32_t * row = under != NULL && udw != 0 && udh != 0 ? (uint32_t *) IOMalloc(h.rowBytes) : NULL;
+
 	for (uint32_t y = 0; error == 0 && y < h.height; y++) {
-		error = SYSCTL_OUT(req, (const void *) (base + (size_t) y * rowBytes), h.rowBytes);
+		const uint32_t * frame = (const uint32_t *) (base + (size_t) y * rowBytes);
+
+		if (row == NULL || y < udy || y >= udy + udh) {
+			error = SYSCTL_OUT(req, (const void *) frame, h.rowBytes);
+			continue;
+		}
+		const uint32_t * u = (const uint32_t *) (under + (size_t) ((uint64_t) (y - udy) * ush / udh) * upitch);
+
+		for (uint32_t x = 0; x < h.width; x++) {
+			uint32_t p = frame[x];
+
+			row[x] = x >= udx && x < udx + udw && (p >> 24) != 255 ?
+			    over(p, u[(uint64_t) (x - udx) * usw / udw] | 0xff000000u) : p;
+		}
+		error = SYSCTL_OUT(req, (const void *) row, h.rowBytes);
+	}
+	if (row != NULL) {
+		IOFree(row, h.rowBytes);
 	}
 	return error;
 }

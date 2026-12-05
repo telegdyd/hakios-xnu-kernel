@@ -1075,7 +1075,7 @@ presentVideoPlanes(struct present_stream * st, const struct MiniIOSurfacePresent
 	const uint64_t dst[2] = { v->lumaPhys, v->chromaPhys };
 	const uint32_t pitch[2] = { v->lumaPitch, v->chromaPitch };
 
-	if (s->info.planeCount != 2 || v->regionSize == 0 || (v->regionPhys & 0xfff) || (v->regionSize & 0xfff)) {
+	if ((!v->rgb && s->info.planeCount != 2) || v->regionSize == 0 || (v->regionPhys & 0xfff) || (v->regionSize & 0xfff)) {
 		return false;
 	}
 	if (gPresent.video.phys != v->regionPhys || gPresent.video.size != v->regionSize) {
@@ -1092,6 +1092,21 @@ presentVideoPlanes(struct present_stream * st, const struct MiniIOSurfacePresent
 		gPresent.video.size = v->regionSize;
 		IOLog("HakiosGPU: fb_video: the display controller's video memory %#llx (%llu bytes) at %#llx\n", v->regionPhys,
 		    v->regionSize, gPresent.video.address);
+	}
+	if (v->rgb) {
+		/*
+		 * An underlay (a program's own Metal surface under the frame): its rectangle as it is, for the controller's
+		 * scaler. Drawn by the GPU, so nothing of a processor's to put in memory first.
+		 */
+		if (s->info.bytesPerElement != 4 || s->info.planeCount != 0 || v->sw == 0 || v->sh == 0 || v->sw > 8192 ||
+		    v->sh > 8192 || v->sx + v->sw > s->info.width || v->sy + v->sh > s->info.height || (v->lumaPitch & 63) ||
+		    v->sw * 4 > v->lumaPitch || v->lumaPhys < v->regionPhys ||
+		    v->lumaPhys + (uint64_t) v->lumaPitch * v->sh > v->regionPhys + v->regionSize) {
+			return false;
+		}
+		pm4Blit(st, gpu, s->info.bytesPerRow, s->info.width, s->info.height, v->sx, v->sy, v->sw, v->sh,
+		    gPresent.video.address + (v->lumaPhys - v->regionPhys), v->lumaPitch, 0, 0, v->sw, v->sh);
+		return true;
 	}
 	for (unsigned p = 0; p < 2; p++) {
 		const struct minisurf_plane * plane = &s->planes[p];

@@ -255,6 +255,9 @@ struct MiniIOSurfacePresentVideo {
 	uint32_t        lumaPitch, chromaPitch;
 	bool            hole;
 	uint32_t        hx, hy, hw, hh;
+	/* an underlay: a four-byte surface's rectangle SX, SY, SW, SH copied as it is to lumaPhys (rows of lumaPitch) */
+	bool            rgb;
+	uint32_t        sx, sy, sw, sh;
 };
 /* (black: the whole target cleared first, the swap's black background layer under the others) */
 uint32_t        MiniIOSurfacePresent(const struct MiniIOSurfacePresentLayer * layers, unsigned count, uint64_t panelPhys,
