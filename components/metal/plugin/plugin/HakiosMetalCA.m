@@ -4747,6 +4747,34 @@ hm_memoryless_give(hakios_metal_texture *t, unsigned type, unsigned format, unsi
 			}
 		}
 	}
+	if ([descriptor pixelFormat] == 540 && IOSurfaceGetPlaneCount(surface) == 2 && plane == 0 &&
+	    (usage & ~(MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView)) == 0) {
+		/* RGB8_420_2P (540) is the planes' own values, R Cr, G Y, B Cb, with no conversion: the texture unit's NV12
+		 * format (YCbCr8_420_2P's, FMT6_R8_G8B8_2PLANE_420_UNORM) returns (Y, Cb, Cr), so 540 is that texture over
+		 * the surface's two planes read through the swizzle (blue, red, green, one). It reads the memory as it is when
+		 * the GPU samples it: a copy made at encode time missed what a kernel had written into the surface's planes
+		 * since (VideoToolbox's transfer in Photos writes its '420f' thumbnails through R8Uint and R32Uint textures
+		 * over plane 0, which moves no seed), and the grid sampled the black it was made from. */
+		const uint64_t chromaAt = (uint64_t)((const uint8_t *)IOSurfaceGetBaseAddressOfPlane(surface, 1) -
+						     (const uint8_t *)IOSurfaceGetBaseAddress(surface));
+		hakios_metal_texture *planes = hakios_metal_texture_new_iosurface2(_gpu, IOSurfaceGetID(surface), 0, 500, (unsigned)[descriptor width],
+										    (unsigned)[descriptor height], (unsigned)MTLTextureUsageShaderRead, chromaAt,
+										    (unsigned)IOSurfaceGetBytesPerRowOfPlane(surface, 1));
+		hakios_metal_texture *swizzled = planes == NULL ? NULL : hakios_metal_texture_new_swizzled(planes, 4, 2, 3, 1);
+
+		if (planes != NULL) {
+			hakios_metal_texture_free(planes);   /* (the swizzled texture keeps the memory) */
+		}
+		if (swizzled != NULL) {
+			HM_ONCE("a two-plane YCbCr surface sampled as format 540 is the surface's two planes as one texture, read through "
+				"the swizzle (blue, red, green, one): live, no copy\n");
+			t = [[HakiosMetalTexture alloc] initWithHakiosDevice:self texture:swizzled descriptor:descriptor usage:MTLTextureUsageShaderRead];
+			[t hakiosSetIOSurface:surface plane:0];
+			return t;
+		}
+		HM_ONCE("a two-plane YCbCr surface sampled as format 540 could not be its planes as they lie (%s): it is read through an "
+			"RGBA8 copy\n", hakios_metal_error());
+	}
 	if (([descriptor pixelFormat] == 500 || [descriptor pixelFormat] == 540) && IOSurfaceGetPlaneCount(surface) == 2 && plane == 0) {
 		/* the private two-plane formats a decoded picture is sampled through, read and never drawn into: 500,
 		 * CoreAnimation's for a photo, sampled as RGB; and 540 (MTLPixelFormatRGB8_420_2P by the descriptor's own

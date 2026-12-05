@@ -4016,6 +4016,25 @@ TEST(a_two_plane_surface_is_one_ycbcr_texture) {
     CHECK_EQ(c.dword[6], 128u << 8);
     CHECK_EQ(c.dword[7], uint32_t(t->buffer()->gpuAddress() + 128 * 64));
     CHECK_EQ(c.dword[8], uint32_t((t->buffer()->gpuAddress() + 128 * 64) >> 32));
+    // RGB8_420_2P (540), the planes' own values R Cr, G Y, B Cb: the same texture through (blue, red, green, one), the
+    // NV12 format's (Y, Cb, Cr) put in Metal's order, both planes' addresses as they were
+    {
+        const uint8_t crYCb[4] = {4, 2, 3, 1};
+        std::string w;
+        auto s = Texture::swizzled(t, crYCb, &w);
+        CHECK(s != nullptr);
+        if (s != nullptr) {
+            const TexConst sc = s->sampledDescriptor();
+            CHECK_EQ(sc.dword[0] & (A6XX_TEX_CONST_0_SWIZ_X__MASK | A6XX_TEX_CONST_0_SWIZ_Y__MASK | A6XX_TEX_CONST_0_SWIZ_Z__MASK |
+                                    A6XX_TEX_CONST_0_SWIZ_W__MASK),
+                     A6XX_TEX_CONST_0_SWIZ_X(A6XX_TEX_Z) | A6XX_TEX_CONST_0_SWIZ_Y(A6XX_TEX_X) | A6XX_TEX_CONST_0_SWIZ_Z(A6XX_TEX_Y) |
+                         A6XX_TEX_CONST_0_SWIZ_W(A6XX_TEX_ONE));
+            CHECK_EQ(sc.dword[4], c.dword[4]);
+            CHECK_EQ(sc.dword[6], c.dword[6]);
+            CHECK_EQ(sc.dword[7], c.dword[7]);
+            CHECK_EQ(sc.dword[0] & A6XX_TEX_CONST_0_FMT__MASK, c.dword[0] & A6XX_TEX_CONST_0_FMT__MASK);
+        }
+    }
     // refused: no second plane, a one-plane surface, a usage it does not serve, a chroma plane off the end, a texture
     // of its own memory, and a CPU write
     auto refusedWith = [&](uint32_t id, const TextureDesc& desc, const Texture::SurfacePlane* p, const char* want) {
