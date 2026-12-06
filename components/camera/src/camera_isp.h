@@ -76,6 +76,7 @@ struct isp {
 	float           digital;        /* more gain, for what AE cannot reach with the sensor's */
 	float           zoom;           /* the picture is the middle 1/zoom of the sensor each way (1: the whole of it) */
 	bool            turned;         /* the picture turned half round (a sensor mounted the other way up) */
+	bool            fit_preview;    /* preserve the sensor's aspect before the display scaler */
 	float           ccm[3][3];      /* the colour matrix, camera RGB (white balanced) to linear sRGB; rows sum to 1 */
 	struct isp_lsc  lsc;
 	uint16_t        preview_linear[256]; /* full-range preview luma converted to the meter's linear scale */

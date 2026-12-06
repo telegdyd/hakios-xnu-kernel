@@ -1080,6 +1080,7 @@ struct render_job {
 	CVPixelBufferRef pb;
 	uint32_t format, width, height, pieces;
 	bool still;                     /* the photograph: every pixel of the sensor (isp_render_still_nv12) */
+	bool letterbox;
 	volatile uint32_t done;         /* pieces finished (see the wait after dispatch_apply_f) */
 	const uint8_t *preview;
 	const uint8_t *preview_luma;
@@ -1097,7 +1098,7 @@ render_preview(const struct render_job *j, const uint8_t *preview, uint32_t firs
 	} else {
 		cw = (uint32_t)((uint64_t)sh * j->width / j->height);
 	}
-	if (!j->still && j->width > j->height) {
+	if (!j->isp->fit_preview && !j->still && j->width > j->height) {
 		/*
 		 * The Preview Scaler (cropMode 0) rotates PrimaryScaler's 4:3 buffer 90 deg and stretches it into the
 		 * 828x1792 portrait image queue (1080x2412 panel). Pre-crop the sensor's short axis to match 1080/2412
@@ -1152,6 +1153,42 @@ render_preview(const struct render_job *j, const uint8_t *preview, uint32_t firs
 }
 
 static void
+letterbox_preview(const struct render_job *j, uint32_t first, uint32_t end)
+{
+	uint8_t source[8192];
+	/* After the 90-degree rotation, Photo's visible window is between panel rows 360 and 1847. */
+	const uint32_t panel_width = 1080, panel_height = 2412, top = 360, bottom = 1847;
+	uint32_t picture = (uint32_t)((uint64_t)j->width * j->width * panel_width / ((uint64_t)j->height * panel_height)) & ~3u;
+	uint32_t window = (j->width * (bottom - top) / panel_height) & ~3u;
+	if (picture > window) {
+		picture = window;
+	}
+	if (picture < 4 || picture >= j->width) {
+		return;
+	}
+	uint32_t center = j->width * (top + bottom) / (2 * panel_height);
+	uint32_t left = (center - picture / 2) & ~1u;
+	uint32_t right = j->width - left - picture;
+	for (unsigned plane = 0; plane < 2; plane++) {
+		uint32_t group = 1u << plane;
+		uint32_t step = (j->width << 16) / picture;
+		uint8_t black = plane ? 128 : j->format == PF_420V ? 16 : 0;
+		uint8_t *base = CVPixelBufferGetBaseAddressOfPlane(j->pb, plane);
+		size_t stride = CVPixelBufferGetBytesPerRowOfPlane(j->pb, plane);
+		for (uint32_t y = first / group; y < end / group; y++) {
+			uint8_t *row = base + (size_t)y * stride;
+			memcpy(source, row, j->width);
+			memset(row, black, left);
+			memset(row + left + picture, black, right);
+			for (uint32_t x = 0, pos = step / 2; x < picture; x += group, pos += step) {
+				uint32_t from = (pos >> 16) * group;
+				memcpy(row + left + x, source + from, group);
+			}
+		}
+	}
+}
+
+static void
 render_piece(void *context, size_t i)
 {
 	struct render_job *j = context;
@@ -1172,6 +1209,9 @@ render_piece(void *context, size_t i)
 		isp_render_nv12(j->isp, j->f, j->raw, CVPixelBufferGetBaseAddressOfPlane(j->pb, 0), CVPixelBufferGetBytesPerRowOfPlane(j->pb, 0),
 		    CVPixelBufferGetBaseAddressOfPlane(j->pb, 1), CVPixelBufferGetBytesPerRowOfPlane(j->pb, 1), j->width, j->height, first, end,
 		    j->format == PF_420V);
+	}
+	if (j->letterbox) {
+		letterbox_preview(j, first, end);
 	}
 	__atomic_fetch_add(&j->done, 1, __ATOMIC_RELEASE);
 }
@@ -1356,6 +1396,8 @@ deliver(struct stream *s, struct output *out, const struct isp *isp, const struc
 
 	const bool still = strcmp(out->name, "StillImage") == 0;
 	const bool use_preview = preview && pf != PF_BGRA && width >= 2 && height >= 2 && !(width & 1) && !(height & 1);
+	const bool letterbox = isp->fit_preview && out == &s->out[0] && pf != PF_BGRA && width > height &&
+	    width <= 8192 && height >= 2 && !(width & 1) && !(height & 1);
 	uint8_t luma[256];
 	bool remap = use_preview && (isp->digital != 1 || pf == PF_420V);
 	if (remap) {
@@ -1373,7 +1415,8 @@ deliver(struct stream *s, struct output *out, const struct isp *isp, const struc
 		}
 	}
 	struct render_job job = { .isp = isp, .f = f, .raw = raw, .pb = pb, .format = pf, .width = width, .height = height,
-	    .pieces = 8, .still = still && pf != PF_BGRA, .preview = use_preview ? preview : NULL, .preview_luma = remap ? luma : NULL };
+	    .pieces = 8, .still = still && pf != PF_BGRA, .letterbox = letterbox,
+	    .preview = use_preview ? preview : NULL, .preview_luma = remap ? luma : NULL };
 	uint64_t began = mach_absolute_time();
 
 	dispatch_apply_f(job.pieces, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), &job, render_piece);
@@ -1833,6 +1876,11 @@ worker(void *context)
 		(void)notify_check(tap_token, &tap_changed); /* drain the initial notification */
 	}
 	isp_init(&isp);
+#ifdef HAKIOS_IOS27
+	char board[32] = { 0 };
+	size_t board_size = sizeof(board);
+	isp.fit_preview = sysctlbyname("hw.board.name", board, &board_size, NULL, 0) == 0 && strcmp(board, "negroni") == 0;
+#endif
 	while (__atomic_load_n(&s->running, __ATOMIC_ACQUIRE) && failures < 5) {
 		ssize_t n;
 
