@@ -1625,15 +1625,23 @@ cci_dev_read(vm_offset_t cci, uint8_t slave, uint16_t reg, unsigned reg_bytes, u
  * kern.hakios.cam_eeprom (from 0x04, the PDAF gain map's 17 x 13), for the colour work to come.
  */
 #define AF_SLAVE        0x0c
+#define AF_OIS_SLAVE    0x24
 #define AF_EEPROM       0x50
 #define AF_START_CODE   400u
 #define AF_STEP         48u
 
 static bool af_eeprom_read;
 static char af_eeprom_hex[2 * 0x100 + 1] = "";
+static char af_ois_eeprom_hex[2 * 0x100 + 1] = "";
+static char af_cal_str[128] = "";
+static uint32_t af_start_code = AF_START_CODE;
 SYSCTL_DECL(_kern_hakios);
 SYSCTL_STRING(_kern_hakios, OID_AUTO, cam_eeprom, CTLFLAG_RD | CTLFLAG_LOCKED, af_eeprom_hex, 0,
     "the rear module EEPROM's first 256 bytes, hex");
+SYSCTL_STRING(_kern_hakios, OID_AUTO, cam_ois_eeprom, CTLFLAG_RD | CTLFLAG_LOCKED, af_ois_eeprom_hex, 0,
+    "the rear LC898128 OIS flash 0x1c00 first 256 bytes, hex");
+SYSCTL_STRING(_kern_hakios, OID_AUTO, cam_af_cal, CTLFLAG_RD | CTLFLAG_LOCKED, af_cal_str, 0,
+    "calibrated rear AF travel bounds and factory codes from LC898128 flash");
 static uint32_t af_code = HAKIOS_CAMERA_NO_FOCUS; /* the lens's code and place: HAKIOS_CAMERA_NO_FOCUS while it is not driven */
 
 static bool
@@ -1664,6 +1672,133 @@ af_walk(vm_offset_t cci, uint32_t code, uint32_t pause_us)
 	return true;
 }
 
+static bool
+ois_ram_write32(vm_offset_t cci, uint16_t reg, uint32_t val)
+{
+	uint8_t out[6] = {
+		(uint8_t)(reg >> 8), (uint8_t)reg,
+		(uint8_t)(val >> 24), (uint8_t)(val >> 16), (uint8_t)(val >> 8), (uint8_t)val,
+	};
+	return cci_dev_write(cci, AF_OIS_SLAVE, out, 6);
+}
+
+static bool
+ois_ram_read32(vm_offset_t cci, uint16_t reg, uint32_t *val)
+{
+	uint8_t in[4];
+	if (!cci_dev_read(cci, AF_OIS_SLAVE, reg, 2, in, 4)) {
+		return false;
+	}
+	*val = ((uint32_t)in[0] << 24) | ((uint32_t)in[1] << 16) | ((uint32_t)in[2] << 8) | in[3];
+	return true;
+}
+
+static bool
+ois_io_write32(vm_offset_t cci, uint32_t io_addr, uint32_t io_data)
+{
+	return ois_ram_write32(cci, 0xC000, io_addr) && ois_ram_write32(cci, 0xD000, io_data);
+}
+
+static bool
+ois_io_read32(vm_offset_t cci, uint32_t io_addr, uint32_t *io_data)
+{
+	return ois_ram_write32(cci, 0xC000, io_addr) && ois_ram_read32(cci, 0xD000, io_data);
+}
+
+static bool
+ois_flash_multi_read(vm_offset_t cci, uint32_t word_addr, uint32_t *out, unsigned count)
+{
+	if (count == 0 || count > 32 || word_addr > 0x3FFF) {
+		return false;
+	}
+	if (!ois_io_write32(cci, 0xE07008, count - 1) ||
+	    !ois_io_write32(cci, 0xE0700C, word_addr & 0x3FFF) ||
+	    !ois_io_write32(cci, 0xE0701C, 0x00000000) ||
+	    !ois_io_write32(cci, 0xE07010, 0x00000001)) {
+		return false;
+	}
+	for (unsigned i = 0; i < count; i++) {
+		if (!ois_io_read32(cci, 0xE07000, &out[i])) {
+			return false;
+		}
+	}
+	(void)ois_io_write32(cci, 0xE0701C, 0x00000002);
+	return true;
+}
+
+/*
+ * Read the first 256 bytes (64 x 32-bit words from USER_MAT 0x1c00) of the LC898128 OIS flash
+ * (OnePlus oplus_cam_eeprom_core.c: EEPROM_FlashMultiRead over 0xC000/0xD000 on 7-bit 0x24).
+ * Powers ldoi6 (cam_v_custom2, 2.8 V) only for this one-time read and restores it immediately.
+ */
+static void
+af_read_ois_eeprom(vm_offset_t cci)
+{
+	struct hakios_cam_rail ois_rail = { 0 };
+	int err = hakios_cam_rail_vote("ldoi6", 2800, -1, &ois_rail, true);
+	if (err) {
+		cam_log("cam_probe: focus: ldoi6 acquire failed (%d); skipping LC898128 flash read\n", err);
+		return;
+	}
+	uint32_t probe = 0;
+	unsigned waited_ms = 0;
+	bool ready = false;
+	for (unsigned i = 0; i < 30; i++) {
+		delay_for_interval(10, NSEC_PER_MSEC);
+		waited_ms += 10;
+		if (ois_ram_read32(cci, 0xD000, &probe)) {
+			ready = true;
+			break;
+		}
+	}
+	if (!ready) {
+		cam_log("cam_probe: focus: LC898128 (0x24) did not answer after %u ms\n", waited_ms);
+		goto out;
+	}
+	uint32_t words[64];
+	if (!ois_flash_multi_read(cci, 0x1c00, words, 32) ||
+	    !ois_flash_multi_read(cci, 0x1c20, words + 32, 32)) {
+		cam_log("cam_probe: focus: LC898128 flash read failed after %u ms (probe %#x)\n", waited_ms, probe);
+		goto out;
+	}
+	uint8_t buf[0x100];
+	for (unsigned i = 0; i < 64; i++) {
+		buf[4 * i + 0] = (uint8_t)(words[i] & 0xffu);
+		buf[4 * i + 1] = (uint8_t)((words[i] >> 8) & 0xffu);
+		buf[4 * i + 2] = (uint8_t)((words[i] >> 16) & 0xffu);
+		buf[4 * i + 3] = (uint8_t)((words[i] >> 24) & 0xffu);
+	}
+	for (unsigned i = 0; i < sizeof(buf); i++) {
+		snprintf(af_ois_eeprom_hex + 2 * i, 3, "%02x", buf[i]);
+	}
+	uint16_t macro_code = (uint16_t)(buf[0x92] | (buf[0x93] << 8));
+	uint16_t inf1_code = (uint16_t)(buf[0x94] | (buf[0x95] << 8));
+	uint16_t mid_code = (uint16_t)(buf[0x96] | (buf[0x97] << 8));
+	uint16_t inf2_code = (uint16_t)(buf[0x98] | (buf[0x99] << 8));
+	uint8_t valid = buf[0x9a], csum = buf[0x9b];
+	uint32_t sum = 0;
+	for (unsigned i = 0x92; i <= 0x99; i++) {
+		sum += buf[i];
+	}
+	uint16_t inf_min = MIN(inf1_code, inf2_code);
+	if (valid == 0x01 && (sum % 255u) == csum &&
+	    inf_min > 0 && inf_min < mid_code && mid_code < macro_code && macro_code < 1024) {
+		uint32_t min_code = inf_min > 32 ? inf_min - 32 : 0;
+		uint32_t max_code = MIN((uint32_t)macro_code + 48u, 1023u);
+		af_start_code = mid_code;
+		snprintf(af_cal_str, sizeof(af_cal_str),
+		    "min=%u max=%u start=%u inf=%u inf2=%u mid=%u macro=%u",
+		    min_code, max_code, af_start_code, inf1_code, inf2_code, mid_code, macro_code);
+		cam_log("cam_probe: focus: LC898128 AF cal OK in %u ms: %s\n", waited_ms, af_cal_str);
+	} else {
+		cam_log("cam_probe: focus: LC898128 flash read OK in %u ms but AF cal invalid (valid=%#x csum=%#x/%#x codes=%u/%u/%u/%u)\n",
+		    waited_ms, valid, csum, sum % 255u, inf1_code, inf2_code, mid_code, macro_code);
+	}
+out:
+	err = hakios_cam_rail_vote("ldoi6", 2800, -1, &ois_rail, false);
+	cam_log("cam_probe: focus: rail ldoi6 restore %d\n", err);
+}
+
 static void
 af_read_eeprom(vm_offset_t cci)
 {
@@ -1675,12 +1810,13 @@ af_read_eeprom(vm_offset_t cci)
 	for (unsigned at = 0; at < sizeof(data); at += 8) {
 		if (!cci_dev_read(cci, AF_EEPROM, (uint16_t)at, 2, &data[at], 8)) {
 			cam_log("cam_probe: focus: the EEPROM does not answer at %#x\n", at);
-			return;
+			break;
 		}
 	}
 	for (unsigned i = 0; i < sizeof(data); i++) {
 		snprintf(af_eeprom_hex + 2 * i, 3, "%02x", data[i]);
 	}
+	af_read_ois_eeprom(cci);
 }
 
 /* With the sensor up: the AK7377 out of standby and the lens at its starting code. */
@@ -1701,8 +1837,8 @@ af_up(vm_offset_t cci)
 	}
 	spin_us(1000);
 	af_code = 0; /* (at rest) */
-	if (!af_walk(cci, AF_START_CODE, 2000)) {
-		cam_log("cam_probe: focus: the AK7377 stopped answering on the way to code %u\n", AF_START_CODE);
+	if (!af_walk(cci, af_start_code, 2000)) {
+		cam_log("cam_probe: focus: the AK7377 stopped answering on the way to code %u\n", af_start_code);
 		af_code = HAKIOS_CAMERA_NO_FOCUS;
 		return;
 	}

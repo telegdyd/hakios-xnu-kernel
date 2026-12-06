@@ -1668,13 +1668,26 @@ af_frame(int device, struct af *af, const struct hakios_camera_frame *f, const u
 	{
 		const char *name = f->chip;
 		bool full = strncmp(f->chip, "S5KHM2SD", sizeof(f->chip)) != 0;
-		static int said_travel = -1;
+		static uint32_t said_sensor = ~0u;
 
-		AF_NEAR = full ? 0 : 16;
-		AF_FAR = full ? 1023 : 768;
-		if (said_travel != (int)full) {
-			said_travel = full;
-			say("focus: the %.12s lens (sensor %u): travel %d..%d", name[0] ? name : "unnamed", f->sensor, AF_NEAR, AF_FAR);
+		if (said_sensor != f->sensor) {
+			char cal[128] = "";
+			size_t cal_len = sizeof(cal) - 1;
+			unsigned cmin = 0, cmax = 0;
+
+			AF_NEAR = full ? 0 : 16;
+			AF_FAR = full ? 1023 : 768;
+			if (full && sysctlbyname("kern.hakios.cam_af_cal", cal, &cal_len, NULL, 0) == 0 &&
+			    sscanf(cal, "min=%u max=%u", &cmin, &cmax) == 2 && cmin < cmax && cmax <= 1023) {
+				AF_NEAR = (int)cmin;
+				AF_FAR = (int)cmax;
+				say("focus: the %.12s lens (sensor %u): travel %d..%d (%s)", name[0] ? name : "unnamed",
+				    f->sensor, AF_NEAR, AF_FAR, cal);
+			} else {
+				say("focus: the %.12s lens (sensor %u): travel %d..%d", name[0] ? name : "unnamed",
+				    f->sensor, AF_NEAR, AF_FAR);
+			}
+			said_sensor = f->sensor;
 		}
 	}
 	af->at = f->focus;
