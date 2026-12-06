@@ -992,24 +992,39 @@ struct isp_params {
 	uint32_t analog_gain, gain_unity;
 	float digital_gain;
 	float wb[3];
+	float cct;
+	float ccm[3][3];
 };
+
+static float colour_temperature(const struct isp *isp);
 
 /*
  * The photograph through the camera ISP's BPS and IPE (/dev/hakios-icp, CONFIG_ICP): the shutter frame's RAW10 in,
- * the IPE's 4000 x 3008 NV12 back, with stock's processing settings (stock's white balance too, for now). NULL
- * when the kernel has no such service or this one failed: the IFE's own still is given then.
+ * the IPE's 4000 x 3008 NV12 back, with live digital gain, AWB gains, and (when tuned) interpolated CCM patched into
+ * BPS's CDM list. NULL when the kernel has no such service or this one failed: the IFE's own still is given then.
  */
 struct icp_raw_header {
 	char magic[8];
 	uint32_t width, height, stride, flags;
 	uint32_t digital_gain_q12, wb_r_q12, wb_g_q12, wb_b_q12;
+	int16_t ccm_q7[9];
+	int16_t pad;
 };
 #define ICP_IQ_GAINS        (1u << 0)
+#define ICP_IQ_CCM          (1u << 1)
 struct icp_nv12_header {
 	char magic[8];
 	uint32_t width, height, stride, luma, chroma, reserved[3];
 };
 static bool icp_absent, still_from_icp;
+
+static int16_t
+ccm_to_q7(float v)
+{
+	float s = v * 128.0f;
+	int32_t q = (int32_t)(s >= 0.0f ? s + 0.5f : s - 0.5f);
+	return (int16_t)(q < -2048 ? -2048 : q > 2047 ? 2047 : q);
+}
 
 static const uint8_t *
 icp_still(const struct isp *isp, const struct hakios_camera_frame *f, const uint8_t *raw,
@@ -1026,28 +1041,38 @@ icp_still(const struct isp *isp, const struct hakios_camera_frame *f, const uint
 		say("the photograph: no ICP (%s), the IFE's still instead", strerror(errno));
 		return NULL;
 	}
-	const struct isp_params params = {
+	struct isp_params params = {
 		.sequence = f->sequence,
 		.exposure_lines = f->exposure_lines,
 		.analog_gain = f->gain,
 		.gain_unity = f->gain_unity,
 		.digital_gain = isp->digital,
 		.wb = { isp->wb[0], isp->wb[1], isp->wb[2] },
+		.cct = colour_temperature(isp),
 	};
-	say("the photograph: ICP frame %llu, exposure %u lines, analog gain %u/%u, digital gain %.3f, WB RGB %.3f/%.3f/%.3f",
+	memcpy(params.ccm, isp->ccm, sizeof(params.ccm));
+	say("the photograph: ICP frame %llu, exposure %u lines, analog gain %u/%u, digital gain %.3f, WB RGB %.3f/%.3f/%.3f, CCT %.0fK%s",
 	    (unsigned long long)params.sequence, params.exposure_lines, params.analog_gain, params.gain_unity,
-	    params.digital_gain, params.wb[0], params.wb[1], params.wb[2]);
+	    params.digital_gain, params.wb[0], params.wb[1], params.wb[2], params.cct,
+	    isp->tuning != NULL ? " (tuned CCM)" : "");
 	uint64_t began = mach_absolute_time();
 	float dg = params.digital_gain > 0.25f ? (params.digital_gain < 15.999f ? params.digital_gain : 15.999f) : 0.25f;
 	float wr = params.wb[0] > 0.5f ? (params.wb[0] < 7.999f ? params.wb[0] : 7.999f) : 0.5f;
 	float wg = params.wb[1] > 0.5f ? (params.wb[1] < 7.999f ? params.wb[1] : 7.999f) : 0.5f;
 	float wb = params.wb[2] > 0.5f ? (params.wb[2] < 7.999f ? params.wb[2] : 7.999f) : 0.5f;
 	struct icp_raw_header h = {
-		"ICPRAW11", f->width, f->height, f->stride, ICP_IQ_GAINS,
+		"ICPRAW11", f->width, f->height, f->stride,
+		ICP_IQ_GAINS | (isp->tuning != NULL ? ICP_IQ_CCM : 0u),
 		(uint32_t)(dg * 4096.0f + 0.5f),
 		(uint32_t)(wr * 4096.0f + 0.5f),
 		(uint32_t)(wg * 4096.0f + 0.5f),
 		(uint32_t)(wb * 4096.0f + 0.5f),
+		{
+			ccm_to_q7(params.ccm[0][0]), ccm_to_q7(params.ccm[0][1]), ccm_to_q7(params.ccm[0][2]),
+			ccm_to_q7(params.ccm[1][0]), ccm_to_q7(params.ccm[1][1]), ccm_to_q7(params.ccm[1][2]),
+			ccm_to_q7(params.ccm[2][0]), ccm_to_q7(params.ccm[2][1]), ccm_to_q7(params.ccm[2][2]),
+		},
+		0,
 	};
 	struct iovec iov[2] = { { &h, sizeof(h) }, { (void *)raw, (size_t)f->stride * f->height } };
 	ssize_t wrote = writev(fd, iov, 2);

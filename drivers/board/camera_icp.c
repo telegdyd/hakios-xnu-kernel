@@ -557,7 +557,7 @@ static bool
 scm(const char *name, uint32_t op, uint32_t arginfo, uint64_t a, uint64_t b, uint64_t c)
 {
 	uint64_t token = 0;
-	for (unsigned i = 0; i < 100; ++i) {
+	for (unsigned i = 0; i < 1000; ++i) {
 		register uint64_t x0 __asm__("x0") = i ? 1 : 0x42000000u | op;
 		register uint64_t x1 __asm__("x1") = arginfo;
 		register uint64_t x2 __asm__("x2") = a;
@@ -2198,11 +2198,14 @@ struct icp_raw_header {
 	uint32_t width, height, stride, flags;
 };
 #define ICP_IQ_GAINS        (1u << 0)
+#define ICP_IQ_CCM          (1u << 1)
 struct icp_iq_params {
 	uint32_t digital_gain_q12; /* 4096 = 1.0x (clamped 0.25x..16x) */
 	uint32_t wb_r_q12;         /* 4096 = 1.0x (clamped 0.5x..8x) */
 	uint32_t wb_g_q12;         /* 4096 = 1.0x (clamped 0.5x..8x) */
 	uint32_t wb_b_q12;         /* 4096 = 1.0x (clamped 0.5x..8x) */
+	int16_t  ccm_q7[9];        /* row-major R,G,B -> R,G,B in signed Q7 (128 = 1.0) */
+	int16_t  pad;
 };
 #define ICP_BPS_CDM_IOVA    0xfe758000u
 #define ICP_RAW_WIDTH       4000u
@@ -2247,8 +2250,15 @@ clamp_u32(uint32_t v, uint32_t lo, uint32_t hi)
 	return v < lo ? lo : v > hi ? hi : v;
 }
 
+static uint32_t
+ccm_q7_field(int16_t v)
+{
+	int32_t c = v < -2048 ? -2048 : v > 2047 ? 2047 : v;
+	return (uint32_t)c & 0xfffu;
+}
+
 static void
-svc_patch_iq(const struct icp_iq_params *iq)
+svc_patch_iq(const struct icp_iq_params *iq, uint32_t iq_flags)
 {
 	vm_offset_t kva = replay_kva(ICP_BPS_CDM_IOVA, 4096);
 	if (!kva) {
@@ -2256,34 +2266,57 @@ svc_patch_iq(const struct icp_iq_params *iq)
 		return;
 	}
 	uint32_t *w = (uint32_t *)kva;
-	if (w[8] != 0x0300000cu || w[9] != 0x00002e68u ||
-	    w[28] != 0x03000006u || w[29] != 0x00003078u ||
-	    w[59] != 0x0300000cu || w[60] != 0x00003868u) {
-		icp_log("icp: IQ patch skipped (unexpected BPS CDM layout)\n");
-		return;
+	bool patched = false;
+	if (iq_flags & ICP_IQ_GAINS) {
+		if (w[8] != 0x0300000cu || w[9] != 0x00002e68u ||
+		    w[28] != 0x03000006u || w[29] != 0x00003078u ||
+		    w[59] != 0x0300000cu || w[60] != 0x00003868u) {
+			icp_log("icp: IQ gains patch skipped (unexpected BPS CDM layout)\n");
+		} else {
+			uint32_t dg = clamp_u32(iq->digital_gain_q12, 0x0400u, 0xffffu);
+			uint32_t wr = clamp_u32(iq->wb_r_q12, 0x0800u, 0x7fffu);
+			uint32_t wg = clamp_u32(iq->wb_g_q12, 0x0800u, 0x7fffu);
+			uint32_t wb = clamp_u32(iq->wb_b_q12, 0x0800u, 0x7fffu);
+			uint32_t dg_word = dg << 16;
+			w[14] = dg_word;
+			w[15] = dg_word;
+			w[16] = dg_word;
+			w[17] = dg_word;
+			w[30] = wr;
+			w[31] = wb;
+			w[32] = ((1u << 24) + wr / 2u) / wr;
+			w[33] = ((1u << 24) + wb / 2u) / wb;
+			w[61] = (wg >> 1) << 16;
+			w[62] = (wb >> 1) << 16;
+			w[63] = (wr >> 1) << 16;
+			patched = true;
+			icp_log("icp: patched BPS IQ: dg=%#x wb_r=%#x wb_g=%#x wb_b=%#x\n", dg, wr, wg, wb);
+		}
 	}
-	uint32_t dg = clamp_u32(iq->digital_gain_q12, 0x0400u, 0xffffu);
-	uint32_t wr = clamp_u32(iq->wb_r_q12, 0x0800u, 0x7fffu);
-	uint32_t wg = clamp_u32(iq->wb_g_q12, 0x0800u, 0x7fffu);
-	uint32_t wb = clamp_u32(iq->wb_b_q12, 0x0800u, 0x7fffu);
-	uint32_t dg_word = dg << 16;
-	w[14] = dg_word;
-	w[15] = dg_word;
-	w[16] = dg_word;
-	w[17] = dg_word;
-	w[30] = wr;
-	w[31] = wb;
-	w[32] = ((1u << 24) + wr / 2u) / wr;
-	w[33] = ((1u << 24) + wb / 2u) / wb;
-	w[61] = (wg >> 1) << 16;
-	w[62] = (wb >> 1) << 16;
-	w[63] = (wr >> 1) << 16;
-	flush_dcache64((addr64_t)kva, 4096, FALSE);
-	icp_log("icp: patched BPS IQ: dg=%#x wb_r=%#x wb_g=%#x wb_b=%#x\n", dg, wr, wg, wb);
+	if (iq_flags & ICP_IQ_CCM) {
+		if (w[135] != 0x0300000au || w[136] != 0x00004b68u) {
+			icp_log("icp: IQ CCM patch skipped (unexpected BPS CDM layout)\n");
+		} else {
+			const int16_t *m = iq->ccm_q7;
+			/* BPS 0x4b68..0x4b7c: input columns R, B, G; even regs pack (R_out, B_out), odd regs hold G_out. */
+			w[137] = ccm_q7_field(m[0]) | (ccm_q7_field(m[6]) << 16);
+			w[138] = ccm_q7_field(m[3]);
+			w[139] = ccm_q7_field(m[2]) | (ccm_q7_field(m[8]) << 16);
+			w[140] = ccm_q7_field(m[5]);
+			w[141] = ccm_q7_field(m[1]) | (ccm_q7_field(m[7]) << 16);
+			w[142] = ccm_q7_field(m[4]);
+			patched = true;
+			icp_log("icp: patched BPS CCM: [%d,%d,%d; %d,%d,%d; %d,%d,%d]\n",
+			    m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7], m[8]);
+		}
+	}
+	if (patched) {
+		flush_dcache64((addr64_t)kva, 4096, FALSE);
+	}
 }
 
 static bool
-svc_photo(const char **step, const struct icp_iq_params *iq)
+svc_photo(const char **step, const struct icp_iq_params *iq, uint32_t iq_flags)
 {
 	struct icp_probe *p = &svc;
 	p->count = 0;
@@ -2297,8 +2330,8 @@ svc_photo(const char **step, const struct icp_iq_params *iq)
 	}
 	if (ok) {
 		replay_reset();
-		if (iq) {
-			svc_patch_iq(iq);
+		if (iq && iq_flags) {
+			svc_patch_iq(iq, iq_flags);
 		}
 		ok = replay_run(p, step);
 	}
@@ -2356,7 +2389,7 @@ svc_write(__unused dev_t dev, struct uio *uio, __unused int flags)
 {
 	struct icp_raw_header h;
 	struct icp_iq_params iq = { 0 };
-	bool has_iq = false;
+	uint32_t iq_flags = 0;
 	if (uio_resid(uio) < (user_ssize_t)sizeof(h)) {
 		return EINVAL;
 	}
@@ -2372,7 +2405,7 @@ svc_write(__unused dev_t dev, struct uio *uio, __unused int flags)
 		if (error) {
 			return error;
 		}
-		has_iq = (h.flags & ICP_IQ_GAINS) != 0;
+		iq_flags = h.flags & (ICP_IQ_GAINS | ICP_IQ_CCM);
 	} else if (memcmp(h.magic, "ICPRAW10", 8) != 0) {
 		return EINVAL;
 	}
@@ -2422,7 +2455,7 @@ svc_write(__unused dev_t dev, struct uio *uio, __unused int flags)
 	}
 	if (ok) {
 		flush_dcache64((addr64_t)raw, replay.raw_size, FALSE);
-		ok = svc_photo(&step, has_iq ? &iq : NULL);
+		ok = svc_photo(&step, iq_flags ? &iq : NULL, iq_flags);
 	}
 	absolutetime_to_nanoseconds(mach_absolute_time() - started, &ns);
 	++svc_photos;

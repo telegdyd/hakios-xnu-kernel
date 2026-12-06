@@ -70,6 +70,64 @@ def module(syms, name, floats):
     return out
 
 
+def symbols_v35(data):
+    """Parameter Parser V3.5.1 symbol table: 60-byte records { sid, name[32], f1, f2, f3, ref, size, parent }."""
+    count = struct.unpack_from('<I', data, 0xa4)[0]
+    entries = [struct.unpack_from('<3I', data, 0xa8 + 12 * i) for i in range(count)]
+    table, pool = entries[0][1], entries[1][1]
+    # Walk the first symbol table section (sid 0..N before repeated sections)
+    pos = data.find(b'cc13_bps_v2\0', table, pool)
+    if pos < 4:
+        sys.exit('camtuning.py: no cc13_bps_v2 in V3.5.1 tuning file')
+    at = pos - 4
+    while at >= table:
+        if struct.unpack_from('<I', data, at)[0] == 0:
+            break
+        at -= 0x3c
+    syms = {}
+    while at + 0x3c <= pool:
+        sid = struct.unpack_from('<I', data, at)[0]
+        if sid in syms:
+            break
+        name = data[at + 4:at + 0x24].split(b'\0')[0].decode('latin1', errors='replace')
+        _, _, _, ref, size, _ = struct.unpack_from('<6I', data, at + 0x24)
+        syms[sid] = (name, data[pool + ref:pool + ref + size])
+        at += 0x3c
+    return syms
+
+
+def _v35_walk_to_lux(syms, root_sid, depth):
+    """Descend fixed-index trigger levels (always picking the first/no-flash branch) to reach the lux trigger."""
+    sid = root_sid
+    for _ in range(depth):
+        buf = syms[sid][1]
+        _, _, _, child, _, _ = struct.unpack_from('<2f4I', buf, 0)
+        sid = child
+    return sid
+
+
+def module_v35(syms, mod_name, depth_to_lux, floats, grb_to_rgb=False):
+    """[(lux from, lux to, [(cct from, cct to, values)])] from a V3.5.1 module trigger tree."""
+    buf = next(v for n, v in syms.values() if n == mod_name)
+    root_sid = struct.unpack_from('<I', buf, len(buf) - 4)[0]
+    lux_sid = _v35_walk_to_lux(syms, root_sid, depth_to_lux)
+    lux_buf = syms[lux_sid][1]
+    out = []
+    for i in range(len(lux_buf) // 24):
+        lux_from, lux_to, cnt, child, _, _ = struct.unpack_from('<2f4I', lux_buf, i * 24)
+        cct_buf = syms[child][1]
+        ranges = []
+        for j in range(cnt):
+            cct_from, cct_to, _, _, _, rsid = struct.unpack_from('<2f4I', cct_buf, j * 24)
+            v = struct.unpack_from('<%df' % floats, syms[rsid][1], 0)
+            if grb_to_rgb:
+                # Qualcomm cc13_bps_v2 stores 3x3 CCM in (G, R, B) order; permute to standard (R, G, B) row-major.
+                v = (v[4], v[3], v[5], v[1], v[0], v[2], v[7], v[6], v[8])
+            ranges.append((cct_from, cct_to, v))
+        out.append((lux_from, lux_to, ranges))
+    return out
+
+
 # the colour temperature each of the ten reference lights picks the tables by (see above)
 REFERENCE_CCTS = (10000, 7500, 6500, 5000, 4150, 4000, 3800, 2850, 2300, 1900)
 
@@ -90,11 +148,18 @@ def main():
     if len(sys.argv) < 3:
         sys.exit(__doc__)
     data = open(sys.argv[1], 'rb').read()
-    if not data.startswith(b'QTI Chromatix Header') or b'Parameter Parser V3.0.1' not in data[:0x60]:
+    if not data.startswith(b'QTI Chromatix Header'):
         sys.exit('camtuning.py: not a tuning file of the kind known here')
-    syms = symbols(data)
-    ccm = module(syms, 'cc13', 9)
-    lsc = module(syms, 'lsc34', 4 * GRID)
+    if b'Parameter Parser V3.0.1' in data[:0x60]:
+        syms = symbols(data)
+        ccm = module(syms, 'cc13', 9)
+        lsc = module(syms, 'lsc34', 4 * GRID)
+    elif b'Parameter Parser V3.5.1' in data[:0x60]:
+        syms = symbols_v35(data)
+        ccm = module_v35(syms, 'cc13_bps_v2', 3, 9, grb_to_rgb=True)
+        lsc = module_v35(syms, 'lsc41_bps_v2', 4, 4 * GRID)
+    else:
+        sys.exit('camtuning.py: not a tuning file of the kind known here')
     refs = references(syms)
 
     for what, tree in (('colour matrix', ccm), ('lens shading', lsc)):
