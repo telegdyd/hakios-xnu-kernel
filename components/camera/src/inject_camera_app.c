@@ -20,6 +20,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/sysctl.h>
 #include <unistd.h>
 
 typedef struct { double x, y, w, h; } rect;
@@ -260,6 +261,121 @@ one_camera_each_side(void)
 	    sizeof(answers) / sizeof(answers[0]));
 }
 
+/* The iOS 27 mode dial places an adaptive-luminance backdrop below its titles and the liquid lens. On negroni
+ * that backdrop sometimes turns white. Give its existing masked container a fixed color instead. */
+static Class loupe_backdrop_class;
+static layout_fn original_loupe_layout;
+
+static bool
+is_loupe_backdrop(id layer)
+{
+	if (object_getClass(layer) != loupe_backdrop_class) {
+		return false;
+	}
+	id filters = ((id (*)(id, SEL))objc_msgSend)(layer, sel_registerName("filters"));
+	unsigned long count = ((unsigned long (*)(id, SEL))objc_msgSend)(filters, sel_registerName("count"));
+	for (unsigned long i = 0; i < count; ++i) {
+		id filter = ((id (*)(id, SEL, unsigned long))objc_msgSend)(filters, sel_registerName("objectAtIndex:"), i);
+		SEL type_selector = sel_registerName("type");
+		if (!class_respondsToSelector(object_getClass(filter), type_selector)) {
+			continue;
+		}
+		id type = ((id (*)(id, SEL))objc_msgSend)(filter, type_selector);
+		const char *name = ((const char *(*)(id, SEL))objc_msgSend)(type, sel_registerName("UTF8String"));
+		if (name != NULL && strcmp(name, "limitAveragePixelLuminance") == 0) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static void
+layout_mode_loupe(id self, SEL selector)
+{
+	original_loupe_layout(self, selector);
+	SEL superlayer = sel_registerName("superlayer"), sublayers = sel_registerName("sublayers");
+	SEL frame = sel_registerName("frame"), count = sel_registerName("count"), at = sel_registerName("objectAtIndex:");
+	id wrapper = ((id (*)(id, SEL))objc_msgSend)(self, superlayer);
+	id parent = ((id (*)(id, SEL))objc_msgSend)(wrapper, superlayer);
+	if (parent == nil) {
+		return;
+	}
+	rect target = ((rect (*)(id, SEL))objc_msgSend)(wrapper, frame);
+	id siblings = ((id (*)(id, SEL))objc_msgSend)(parent, sublayers);
+	unsigned long n = ((unsigned long (*)(id, SEL))objc_msgSend)(siblings, count);
+	for (unsigned long i = 0; i < n; ++i) {
+		id sibling = ((id (*)(id, SEL, unsigned long))objc_msgSend)(siblings, at, i);
+		if (sibling == wrapper) {
+			break;
+		}
+		rect candidate = ((rect (*)(id, SEL))objc_msgSend)(sibling, frame);
+		id mask = ((id (*)(id, SEL))objc_msgSend)(sibling, sel_registerName("mask"));
+		if (mask == nil || candidate.x != target.x || candidate.y != target.y || candidate.w != target.w || candidate.h != target.h) {
+			continue;
+		}
+		id children = ((id (*)(id, SEL))objc_msgSend)(sibling, sublayers);
+		if (((unsigned long (*)(id, SEL))objc_msgSend)(children, count) != 1) {
+			continue;
+		}
+		id backdrop = ((id (*)(id, SEL, unsigned long))objc_msgSend)(children, at, 0);
+		if (!is_loupe_backdrop(backdrop)) {
+			continue;
+		}
+		id color = ((id (*)(id, SEL, double, double))objc_msgSend)((id)objc_getClass("UIColor"),
+		    sel_registerName("colorWithWhite:alpha:"), 0.13, 1);
+		const void *fill = ((const void *(*)(id, SEL))objc_msgSend)(color, sel_registerName("CGColor"));
+		if (fill == NULL) {
+			return;
+		}
+		SEL hidden = sel_registerName("isHidden");
+		bool was_hidden = ((BOOL (*)(id, SEL))objc_msgSend)(backdrop, hidden);
+		id transaction = (id)objc_getClass("CATransaction");
+		((void (*)(id, SEL))objc_msgSend)(transaction, sel_registerName("begin"));
+		((void (*)(id, SEL, BOOL))objc_msgSend)(transaction, sel_registerName("setDisableActions:"), YES);
+		((void (*)(id, SEL, const void *))objc_msgSend)(sibling, sel_registerName("setBackgroundColor:"), fill);
+		((void (*)(id, SEL, BOOL))objc_msgSend)(backdrop, sel_registerName("setHidden:"), YES);
+		((void (*)(id, SEL))objc_msgSend)(transaction, sel_registerName("commit"));
+		if (!was_hidden) {
+			say("hakios: Camera: the mode loupe uses a steady fill on negroni\n");
+		}
+		return;
+	}
+}
+
+static void
+hook_mode_loupe(Class layer)
+{
+	char board[32] = {0};
+	size_t length = sizeof(board);
+	if (sysctlbyname("hw.board.name", board, &length, NULL, 0) != 0 || strcmp(board, "negroni") != 0) {
+		return;
+	}
+	loupe_backdrop_class = objc_getClass("CABackdropLayer");
+	if (loupe_backdrop_class == Nil) {
+		return;
+	}
+	SEL layout = sel_registerName("layoutSublayers");
+	const char *image = "/System/Library/PrivateFrameworks/CameraUI.framework/CameraUI";
+	const char suffix[] = "ModeLoupeLayer";
+	unsigned count = 0;
+	const char **names = objc_copyClassNamesForImage(image, &count);
+	for (unsigned i = 0; i < count; ++i) {
+		const char *name = names[i];
+		size_t size = strlen(name), suffix_size = sizeof(suffix) - 1;
+		if (size < suffix_size || strcmp(name + size - suffix_size, suffix) != 0) {
+			continue;
+		}
+		Class loupe = objc_getClass(name);
+		Method method = class_getInstanceMethod(loupe, layout);
+		if (class_getSuperclass(loupe) == layer && method != NULL && method != class_getInstanceMethod(layer, layout)) {
+			original_loupe_layout = (layout_fn)method_getImplementation(method);
+			method_setImplementation(method, (IMP)layout_mode_loupe);
+			break;
+		}
+	}
+	free(names);
+}
+
 __attribute__((constructor))
 static void
 camera_app_init(void)
@@ -272,6 +388,7 @@ camera_app_init(void)
 		return;
 	}
 	one_camera_each_side();
+	hook_mode_loupe(layer);
 	preview_class = objc_getClass("AVCaptureVideoPreviewLayer");
 	bounds = class_getInstanceMethod(layer, sel_registerName("setBounds:"));
 	frame = class_getInstanceMethod(layer, sel_registerName("setFrame:"));
