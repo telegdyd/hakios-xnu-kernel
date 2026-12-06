@@ -985,6 +985,15 @@ torch_set(struct stream *s, CFTypeRef value)
 
 /* ---- the frames ------------------------------------------------------------------------------------- */
 
+/* Applied sensor settings and the live ISP gains for the same RAW10 frame. */
+struct isp_params {
+	uint64_t sequence;
+	uint32_t exposure_lines;
+	uint32_t analog_gain, gain_unity;
+	float digital_gain;
+	float wb[3];
+};
+
 /*
  * The photograph through the camera ISP's BPS and IPE (/dev/hakios-icp, CONFIG_ICP): the shutter frame's RAW10 in,
  * the IPE's 4000 x 3008 NV12 back, with stock's processing settings (stock's white balance too, for now). NULL
@@ -1001,7 +1010,8 @@ struct icp_nv12_header {
 static bool icp_absent, still_from_icp;
 
 static const uint8_t *
-icp_still(const struct hakios_camera_frame *f, const uint8_t *raw, struct hakios_camera_frame *icp_f)
+icp_still(const struct isp *isp, const struct hakios_camera_frame *f, const uint8_t *raw,
+    struct hakios_camera_frame *icp_f)
 {
 	static uint8_t *image;
 	static size_t capacity;
@@ -1014,6 +1024,17 @@ icp_still(const struct hakios_camera_frame *f, const uint8_t *raw, struct hakios
 		say("the photograph: no ICP (%s), the IFE's still instead", strerror(errno));
 		return NULL;
 	}
+	const struct isp_params params = {
+		.sequence = f->sequence,
+		.exposure_lines = f->exposure_lines,
+		.analog_gain = f->gain,
+		.gain_unity = f->gain_unity,
+		.digital_gain = isp->digital,
+		.wb = { isp->wb[0], isp->wb[1], isp->wb[2] },
+	};
+	say("the photograph: ICP frame %llu, exposure %u lines, analog gain %u/%u, digital gain %.3f, WB RGB %.3f/%.3f/%.3f",
+	    (unsigned long long)params.sequence, params.exposure_lines, params.analog_gain, params.gain_unity,
+	    params.digital_gain, params.wb[0], params.wb[1], params.wb[2]);
 	uint64_t began = mach_absolute_time();
 	struct icp_raw_header h = { "ICPRAW10", f->width, f->height, f->stride, 0 };
 	struct iovec iov[2] = { { &h, sizeof(h) }, { (void *)raw, (size_t)f->stride * f->height } };
@@ -2002,7 +2023,7 @@ worker(void *context)
 		}
 		/* The photograph's BPS and IPE pass, before the stream lock: it takes a few hundred milliseconds. */
 		struct hakios_camera_frame icp_f;
-		const uint8_t *icp = s->graph_running && s->stills_wanted > 0 ? icp_still(f, raw, &icp_f) : NULL;
+		const uint8_t *icp = s->graph_running && s->stills_wanted > 0 ? icp_still(&isp, f, raw, &icp_f) : NULL;
 		pthread_mutex_lock(&s->lock);
 		if (s->graph_running) {
 			if (s->graph_first_seq == 0) {
