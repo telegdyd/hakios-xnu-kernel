@@ -3644,10 +3644,88 @@ static struct {
 	uint32_t focus;
 	bool focus_pending;
 } stream_ask = { 0, STREAM_START_GAIN, 0, false, 0, false };  /* lines: cam_tables_load() */
+struct stream_iq {
+	uint32_t flags;
+	uint32_t dg_q12, wb_r_q12, wb_g_q12, wb_b_q12;
+	int16_t ccm_q7[9];
+	bool has_ccm;
+	bool pending;
+};
+static struct stream_iq stream_iq_ask = {
+	.dg_q12 = 0x1000u,
+	.wb_r_q12 = 0x20b1u, /* req0-op0 daylight baseline */
+	.wb_g_q12 = 0x1000u,
+	.wb_b_q12 = 0x17e7u,
+};
 static struct {
 	uint32_t lines, gain, frame_lines;
 	uint64_t from;
 } stream_now, stream_next;
+
+static uint32_t
+ife_clamp_u32(uint32_t v, uint32_t lo, uint32_t hi)
+{
+	return v < lo ? lo : v > hi ? hi : v;
+}
+
+static uint32_t
+ife_ccm_q7_field(int16_t v)
+{
+	int32_t c = v < -2048 ? -2048 : v > 2047 ? 2047 : v;
+	return (uint32_t)c & 0xfffu;
+}
+
+/*
+ * Push live 3A parameters into IFE0's shadow CLC registers. They latch atomically on the next
+ * IPP_RUP_AUP (at ipp_configure() before frame 1, or stream_arm() on every subsequent frame).
+ *
+ * Register map (verified against Android snap-20261119-013855 req0-op0/req270-op1 and BPS):
+ *   0x3b70..0x3b74: 4-ch pre-gain Q10 (req270-op1 set 0x181e181e = 6.03x; neutral baseline 0x04040404)
+ *   0x3b78..0x3b84: 4-ch digital gain, Q12 in upper 16 bits (twin of BPS 0x2e78..0x2e84)
+ *   0x3d78..0x3d84: WB R/B gains (Q12) and round(2^24 / g) reciprocals (twin of BPS 0x3078..0x3084)
+ *   0x4568..0x4570: Demosaic/ABF G/B/R gains, Q11 in upper 16 bits (twin of BPS 0x3868..0x3870)
+ *   0x5868..0x587c: 3x3 CCM, signed 12-bit Q7, input columns R, B, G (twin of BPS 0x4b68..0x4b7c)
+ */
+static void
+ife_apply_iq(vm_offset_t ife, const struct stream_iq *iq, bool reset_baseline)
+{
+	if (reset_baseline) {
+		write_reg(ife + 0x3b70, 0x04040404u);
+		write_reg(ife + 0x3b74, 0x04040404u);
+		write_reg(ife + 0x3d70, 0x00006020u);
+	}
+	if (reset_baseline || (iq->flags & HAKIOS_CAMERA_IQ_GAINS)) {
+		uint32_t dg = ife_clamp_u32(iq->dg_q12, 0x0400u, 0xffffu);
+		uint32_t wr = ife_clamp_u32(iq->wb_r_q12, 0x0800u, 0x7fffu);
+		uint32_t wg = ife_clamp_u32(iq->wb_g_q12, 0x0800u, 0x7fffu);
+		uint32_t wb = ife_clamp_u32(iq->wb_b_q12, 0x0800u, 0x7fffu);
+		uint32_t dg_word = dg << 16;
+
+		write_reg(ife + 0x3b78, dg_word);
+		write_reg(ife + 0x3b7c, dg_word);
+		write_reg(ife + 0x3b80, dg_word);
+		write_reg(ife + 0x3b84, dg_word);
+
+		write_reg(ife + 0x3d78, wr);
+		write_reg(ife + 0x3d7c, wb);
+		write_reg(ife + 0x3d80, ((1u << 24) + wr / 2u) / wr);
+		write_reg(ife + 0x3d84, ((1u << 24) + wb / 2u) / wb);
+
+		write_reg(ife + 0x4568, (wg >> 1) << 16);
+		write_reg(ife + 0x456c, (wb >> 1) << 16);
+		write_reg(ife + 0x4570, (wr >> 1) << 16);
+	}
+	if ((iq->flags & HAKIOS_CAMERA_IQ_CCM) || (reset_baseline && iq->has_ccm)) {
+		const int16_t *m = iq->ccm_q7;
+
+		write_reg(ife + 0x5868, ife_ccm_q7_field(m[0]) | (ife_ccm_q7_field(m[6]) << 16));
+		write_reg(ife + 0x586c, ife_ccm_q7_field(m[3]));
+		write_reg(ife + 0x5870, ife_ccm_q7_field(m[2]) | (ife_ccm_q7_field(m[8]) << 16));
+		write_reg(ife + 0x5874, ife_ccm_q7_field(m[5]));
+		write_reg(ife + 0x5878, ife_ccm_q7_field(m[1]) | (ife_ccm_q7_field(m[7]) << 16));
+		write_reg(ife + 0x587c, ife_ccm_q7_field(m[4]));
+	}
+}
 static uint32_t stream_fail_after;
 
 static uint64_t
@@ -3906,7 +3984,7 @@ stream_frames(const struct sensor_hw *hw, struct hakios_smmu_context *ctx, bool 
 	uint32_t pending = 0;
 	int writing = 0;
 	uint64_t last_abs = mach_absolute_time(), started_ms = stream_ms(), last_ms = started_ms;
-	uint32_t crc_seen = read_reg(hw->csid + 0x248), reported = 0, exposure_logs = 0, late_wakes = 0, irq_seen = 0;
+	uint32_t crc_seen = read_reg(hw->csid + 0x248), reported = 0, exposure_logs = 0, iq_logs = 0, late_wakes = 0, irq_seen = 0;
 	uint64_t worst_late_us = 0, spin_ns = 0, worst_irq_us = 0;
 	for (;;) {
 		lck_mtx_lock(&stream_lock);
@@ -4082,8 +4160,21 @@ stream_frames(const struct sensor_hw *hw, struct hakios_smmu_context *ctx, bool 
 		bool focus = stream_ask.focus_pending;
 		uint32_t position = stream_ask.focus;
 		stream_ask.focus_pending = false;
+		bool iq_pending = stream_ife && stream_iq_ask.pending;
+		struct stream_iq iq = stream_iq_ask;
+		if (iq_pending) {
+			stream_iq_ask.flags = 0;
+			stream_iq_ask.pending = false;
+		}
 		lck_mtx_unlock(&stream_lock);
 		wakeup(&stream_sequence);
+		if (iq_pending) {
+			ife_apply_iq(hw->ife, &iq, false);
+			if (iq_logs++ < 6) {
+				cam_log("cam_probe: stream: IFE0 IQ updated (flags %#x, dg %#x, wb %#x/%#x/%#x)\n",
+				    iq.flags, iq.dg_q12, iq.wb_r_q12, iq.wb_g_q12, iq.wb_b_q12);
+			}
+		}
 		if (focus) {
 			af_move(hw->cci, position);
 		}
@@ -4230,6 +4321,12 @@ stream_session(void)
 		if (stream_full.native) {
 			ife_native_size(p.hw.ife);
 		}
+		lck_mtx_lock(&stream_lock);
+		struct stream_iq iq_init = stream_iq_ask;
+		stream_iq_ask.flags = 0;
+		stream_iq_ask.pending = false;
+		lck_mtx_unlock(&stream_lock);
+		ife_apply_iq(p.hw.ife, &iq_init, true);
 		uint32_t full = stream_full_iova(0);
 		uint32_t fd = stream_full_iova(STREAM_SLOTS);
 		write_reg(p.hw.ife + IFE_WM_FULL_Y + 0x48, 0);
@@ -4556,6 +4653,38 @@ stream_write_dev(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 		stream_ask.focus_pending = true;
 		lck_mtx_unlock(&stream_lock);
 		return 0;
+	case HAKIOS_CAMERA_IQ: {
+		if (!stream_ife) {
+			return ENOTSUP;
+		}
+		if ((c.a & ~(HAKIOS_CAMERA_IQ_GAINS | HAKIOS_CAMERA_IQ_CCM)) || c.a == 0) {
+			return EINVAL;
+		}
+		int16_t ccm[9];
+		if (c.a & HAKIOS_CAMERA_IQ_CCM) {
+			if (c.bytes != sizeof(ccm) || uio_resid(uio) < (user_ssize_t)sizeof(ccm) ||
+			    uiomove((caddr_t)ccm, sizeof(ccm), uio) != 0) {
+				return EINVAL;
+			}
+		} else if (c.bytes != 0) {
+			return EINVAL;
+		}
+		lck_mtx_lock(&stream_lock);
+		if (c.a & HAKIOS_CAMERA_IQ_GAINS) {
+			stream_iq_ask.dg_q12 = c.b;
+			stream_iq_ask.wb_r_q12 = c.c & 0xffffu;
+			stream_iq_ask.wb_b_q12 = c.c >> 16;
+			stream_iq_ask.wb_g_q12 = c.d ? c.d : 0x1000u;
+		}
+		if (c.a & HAKIOS_CAMERA_IQ_CCM) {
+			memcpy(stream_iq_ask.ccm_q7, ccm, sizeof(ccm));
+			stream_iq_ask.has_ccm = true;
+		}
+		stream_iq_ask.flags |= c.a;
+		stream_iq_ask.pending = true;
+		lck_mtx_unlock(&stream_lock);
+		return 0;
+	}
 	default:
 		return EINVAL;
 	}

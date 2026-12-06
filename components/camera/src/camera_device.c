@@ -1016,7 +1016,7 @@ struct icp_nv12_header {
 	char magic[8];
 	uint32_t width, height, stride, luma, chroma, reserved[3];
 };
-static bool icp_absent, still_from_icp;
+static bool icp_absent, still_from_icp, preview_hw_iq;
 
 static int16_t
 ccm_to_q7(float v)
@@ -1435,13 +1435,14 @@ deliver(struct stream *s, struct output *out, const struct isp *isp, const struc
 	const bool use_preview = preview && pf != PF_BGRA && width >= 2 && height >= 2 && !(width & 1) && !(height & 1);
 	const bool letterbox = isp->fit_preview && out == &s->out[0] && pf != PF_BGRA && width > height &&
 	    width <= 8192 && height >= 2 && !(width & 1) && !(height & 1);
+	const bool sw_digital = !still_from_icp && !preview_hw_iq && isp->digital != 1;
 	uint8_t luma[256];
-	bool remap = use_preview && (isp->digital != 1 || pf == PF_420V);
+	bool remap = use_preview && (sw_digital || pf == PF_420V);
 	if (remap) {
 		/* the IFE's luma is gamma encoded already: the digital gain approximated in linear light */
 		for (unsigned i = 0; i < sizeof(luma); i++) {
 			unsigned v = i;
-			if (isp->digital != 1) {
+			if (sw_digital) {
 				float y = i / 255.0f;
 				float linear = y <= 0.04045f ? y / 12.92f : powf((y + 0.055f) / 1.055f, 2.4f);
 				linear = fminf(1, linear * isp->digital);
@@ -1891,6 +1892,88 @@ same_shape(const struct hakios_camera_frame *f, const struct hakios_camera_frame
  */
 static bool kernel_fault;
 
+struct ife_iq_state {
+	bool unsupported;
+	bool sent;
+	uint32_t dg_q12, wb_r_q12, wb_g_q12, wb_b_q12;
+	bool has_ccm;
+	int16_t ccm_q7[9];
+};
+
+static bool
+ife_push_iq(int device, struct ife_iq_state *q, const struct isp *isp)
+{
+	if (q->unsupported) {
+		return false;
+	}
+	float dg = isp->digital > 0.25f ? (isp->digital < 15.999f ? isp->digital : 15.999f) : 0.25f;
+	float wr = isp->wb[0] > 0.5f ? (isp->wb[0] < 7.999f ? isp->wb[0] : 7.999f) : 0.5f;
+	float wg = isp->wb[1] > 0.5f ? (isp->wb[1] < 7.999f ? isp->wb[1] : 7.999f) : 0.5f;
+	float wb = isp->wb[2] > 0.5f ? (isp->wb[2] < 7.999f ? isp->wb[2] : 7.999f) : 0.5f;
+	uint32_t dg_q12 = (uint32_t)(dg * 4096.0f + 0.5f);
+	uint32_t wb_r_q12 = (uint32_t)(wr * 4096.0f + 0.5f);
+	uint32_t wb_g_q12 = (uint32_t)(wg * 4096.0f + 0.5f);
+	uint32_t wb_b_q12 = (uint32_t)(wb * 4096.0f + 0.5f);
+	bool want_ccm = isp->tuning != NULL;
+	int16_t ccm_q7[9];
+	if (want_ccm) {
+		for (int i = 0; i < 9; i++) {
+			ccm_q7[i] = ccm_to_q7(isp->ccm[i / 3][i % 3]);
+		}
+	}
+	uint32_t flags = 0;
+	if (!q->sent || dg_q12 != q->dg_q12 || wb_r_q12 != q->wb_r_q12 ||
+	    wb_g_q12 != q->wb_g_q12 || wb_b_q12 != q->wb_b_q12) {
+		flags |= HAKIOS_CAMERA_IQ_GAINS;
+	}
+	if (want_ccm && (!q->has_ccm || memcmp(ccm_q7, q->ccm_q7, sizeof(ccm_q7)) != 0)) {
+		flags |= HAKIOS_CAMERA_IQ_CCM;
+	}
+	if (flags == 0) {
+		return q->sent;
+	}
+	struct {
+		struct hakios_camera_command c;
+		int16_t ccm[9];
+	} __attribute__((packed)) pkt;
+	pkt.c = (struct hakios_camera_command){
+		.command = HAKIOS_CAMERA_IQ,
+		.bytes = (flags & HAKIOS_CAMERA_IQ_CCM) ? (uint32_t)sizeof(ccm_q7) : 0u,
+		.a = flags,
+		.b = dg_q12,
+		.c = (wb_r_q12 & 0xffffu) | (wb_b_q12 << 16),
+		.d = wb_g_q12,
+	};
+	size_t len = sizeof(pkt.c);
+	if (flags & HAKIOS_CAMERA_IQ_CCM) {
+		memcpy(pkt.ccm, ccm_q7, sizeof(ccm_q7));
+		len += sizeof(ccm_q7);
+	}
+	if (write(device, &pkt, len) != (ssize_t)len) {
+		if (!q->sent) {
+			q->unsupported = true;
+			say("IFE0 live IQ unavailable (%s); keeping preview fallback", strerror(errno));
+		}
+		return q->sent;
+	}
+	if (!q->sent) {
+		say("IFE0 live IQ active (dg %.2fx, WB %.2f/%.2f/%.2f%s)",
+		    dg, wr, wg, wb, want_ccm ? ", tuned CCM" : "");
+	}
+	q->sent = true;
+	if (flags & HAKIOS_CAMERA_IQ_GAINS) {
+		q->dg_q12 = dg_q12;
+		q->wb_r_q12 = wb_r_q12;
+		q->wb_g_q12 = wb_g_q12;
+		q->wb_b_q12 = wb_b_q12;
+	}
+	if (flags & HAKIOS_CAMERA_IQ_CCM) {
+		memcpy(q->ccm_q7, ccm_q7, sizeof(ccm_q7));
+		q->has_ccm = true;
+	}
+	return true;
+}
+
 static void *
 worker(void *context)
 {
@@ -1903,6 +1986,7 @@ worker(void *context)
 	size_t bytes = 0;
 	uint32_t tuned_for = ~0u;
 	bool switched = false, has_preview = false, preview_using_raw = false;
+	struct ife_iq_state ife_iq = { 0 };
 	float lux = -1, cct = -1;
 	struct af af = { 0 };
 	struct exposure_bias current_bias = { .gain = 256 }, applied_bias = current_bias;
@@ -2045,12 +2129,16 @@ worker(void *context)
 		struct isp_stats preview_stats = { 0 };
 		if (preview != NULL) {
 			isp_measure_preview(&isp, f, preview, ae_spot ? window : NULL, &preview_stats);
-			bool overbright = isp_preview_overbright(&st, &preview_stats, preview_using_raw);
-			if (overbright != preview_using_raw) {
-				say("preview: switching to %s (IFE/RAW10 mean %.0f/%.0f, near white %.1f%%/%.1f%%)",
-				    overbright ? "RAW10" : "IFE", preview_stats.mean[1], st.mean[1], 100 * preview_stats.near_white,
-				    100 * st.near_white);
-				preview_using_raw = overbright;
+			if (ife_iq.sent) {
+				preview_using_raw = false;
+			} else {
+				bool overbright = isp_preview_overbright(&st, &preview_stats, preview_using_raw);
+				if (overbright != preview_using_raw) {
+					say("preview: switching to %s (IFE/RAW10 mean %.0f/%.0f, near white %.1f%%/%.1f%%)",
+					    overbright ? "RAW10" : "IFE", preview_stats.mean[1], st.mean[1], 100 * preview_stats.near_white,
+					    100 * st.near_white);
+					preview_using_raw = overbright;
+				}
 			}
 		}
 		isp_awb(&isp, &st);
@@ -2098,6 +2186,11 @@ worker(void *context)
 		if (ae_locked) {
 			/* A slider movement can trim the locked exposure without re-metering the scene. */
 			isp.digital = fminf(16, fmaxf(1.0f / 16, auto_digital * exp2f(bias - locked_base_bias)));
+		}
+		if (preview != NULL) {
+			preview_hw_iq = ife_push_iq(device, &ife_iq, &isp);
+		} else {
+			preview_hw_iq = false;
 		}
 		af_frame(device, &af, f, raw, window, af_locked, af_now);
 		s->frames++;

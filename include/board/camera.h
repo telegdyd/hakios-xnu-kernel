@@ -55,6 +55,9 @@ struct hakios_camera_frame {
 #define HAKIOS_CAMERA_NO_FOCUS 0xffffffffu
 #define HAKIOS_CAMERA_NONE     0xff
 
+#define HAKIOS_CAMERA_IQ_GAINS (1u << 0)
+#define HAKIOS_CAMERA_IQ_CCM   (1u << 1)
+
 enum {
 	HAKIOS_CAMERA_EXPOSURE = 1,    /* a: lines, b: gain, c: frame lines (0: the shortest that holds the exposure) */
 	HAKIOS_CAMERA_KEEP = 2,        /* a picture for the host: a width, b height, c stride, d format (1 the frame's RAW10, 2 NV12,
@@ -62,6 +65,9 @@ enum {
 	HAKIOS_CAMERA_SENSOR = 3,      /* another sensor: a which (as in the frames' header), b its mode (~0: the usual one);
 	                                 * the frames stop, everything goes down, and the next read starts the other one */
 	HAKIOS_CAMERA_FOCUS = 4,       /* the lens to a: 0 (the furthest) to 1023, from the next frame or so */
+	HAKIOS_CAMERA_IQ = 5,          /* live IFE0 IQ: a: flags (HAKIOS_CAMERA_IQ_*), b: digital_gain_q12,
+	                                 * c: (wb_r_q12 & 0xffff) | (wb_b_q12 << 16), d: wb_g_q12;
+	                                 * optional 18-byte int16_t ccm_q7[9] follows when HAKIOS_CAMERA_IQ_CCM is set */
 };
 
 struct hakios_camera_command {
