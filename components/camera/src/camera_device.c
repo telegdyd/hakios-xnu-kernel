@@ -1001,8 +1001,10 @@ struct isp_params {
  */
 struct icp_raw_header {
 	char magic[8];
-	uint32_t width, height, stride, reserved;
+	uint32_t width, height, stride, flags;
+	uint32_t digital_gain_q12, wb_r_q12, wb_g_q12, wb_b_q12;
 };
+#define ICP_IQ_GAINS        (1u << 0)
 struct icp_nv12_header {
 	char magic[8];
 	uint32_t width, height, stride, luma, chroma, reserved[3];
@@ -1036,7 +1038,17 @@ icp_still(const struct isp *isp, const struct hakios_camera_frame *f, const uint
 	    (unsigned long long)params.sequence, params.exposure_lines, params.analog_gain, params.gain_unity,
 	    params.digital_gain, params.wb[0], params.wb[1], params.wb[2]);
 	uint64_t began = mach_absolute_time();
-	struct icp_raw_header h = { "ICPRAW10", f->width, f->height, f->stride, 0 };
+	float dg = params.digital_gain > 0.25f ? (params.digital_gain < 15.999f ? params.digital_gain : 15.999f) : 0.25f;
+	float wr = params.wb[0] > 0.5f ? (params.wb[0] < 7.999f ? params.wb[0] : 7.999f) : 0.5f;
+	float wg = params.wb[1] > 0.5f ? (params.wb[1] < 7.999f ? params.wb[1] : 7.999f) : 0.5f;
+	float wb = params.wb[2] > 0.5f ? (params.wb[2] < 7.999f ? params.wb[2] : 7.999f) : 0.5f;
+	struct icp_raw_header h = {
+		"ICPRAW11", f->width, f->height, f->stride, ICP_IQ_GAINS,
+		(uint32_t)(dg * 4096.0f + 0.5f),
+		(uint32_t)(wr * 4096.0f + 0.5f),
+		(uint32_t)(wg * 4096.0f + 0.5f),
+		(uint32_t)(wb * 4096.0f + 0.5f),
+	};
 	struct iovec iov[2] = { { &h, sizeof(h) }, { (void *)raw, (size_t)f->stride * f->height } };
 	ssize_t wrote = writev(fd, iov, 2);
 	const uint8_t *planes = NULL;
