@@ -376,6 +376,63 @@ hook_mode_loupe(Class layer)
 	free(names);
 }
 
+/*
+ * When the board also has a 3x telephoto sensor (e.g. negroni's OV08A10), insert a 3.0x CAMZoomPoint
+ * into BackWideDual's continuous zoom platter (0.5x, 1.0x, 5.0x max -> 0.5x, 1.0x, 3.0x, 5.0x max)
+ * so Camera.app renders a native ".5 | 1x | 3" pill bar that taps straight into optical 3x handoff.
+ */
+static BOOL (*original_zc_config)(id, SEL, double, id, BOOL, BOOL, BOOL);
+
+static BOOL
+zoom_control_config(id self, SEL sel, double z, id pts, BOOL create_max, BOOL compact, BOOL animated)
+{
+	id use_pts = pts;
+
+	if (pts != nil && ((unsigned long (*)(id, SEL))objc_msgSend)(pts, sel_registerName("count")) == 3) {
+		SEL at = sel_registerName("objectAtIndex:");
+		SEL disp = sel_registerName("displayZoomFactor");
+		SEL zf = sel_registerName("zoomFactor");
+		id p0 = ((id (*)(id, SEL, unsigned long))objc_msgSend)(pts, at, 0);
+		id p1 = ((id (*)(id, SEL, unsigned long))objc_msgSend)(pts, at, 1);
+		id p2 = ((id (*)(id, SEL, unsigned long))objc_msgSend)(pts, at, 2);
+		double d0 = ((double (*)(id, SEL))objc_msgSend)(p0, disp);
+		double d1 = ((double (*)(id, SEL))objc_msgSend)(p1, disp);
+		double d2 = ((double (*)(id, SEL))objc_msgSend)(p2, disp);
+		double f1 = ((double (*)(id, SEL))objc_msgSend)(p1, zf);
+		double f2 = ((double (*)(id, SEL))objc_msgSend)(p2, zf);
+
+		if (fabs(d0 - 0.5) < 0.05 && fabs(d1 - 1.0) < 0.05 && d2 >= 3.05 && f1 * 3.0 <= f2) {
+			Class zp = objc_getClass("CAMZoomPoint");
+			id p3 = zp != Nil ? ((id (*)(id, SEL, double, double))objc_msgSend)((id)zp,
+			    sel_registerName("zoomPointWithFactor:displayed:"), f1 * 3.0, 3.0) : nil;
+			if (p3 != nil) {
+				id marr = ((id (*)(id, SEL))objc_msgSend)(pts, sel_registerName("mutableCopy"));
+				((void (*)(id, SEL, id, unsigned long))objc_msgSend)(marr,
+				    sel_registerName("insertObject:atIndex:"), p3, 2);
+				use_pts = marr;
+			}
+		}
+	}
+	BOOL ret = original_zc_config(self, sel, z, use_pts, create_max, compact, animated);
+	if (use_pts != pts) {
+		((void (*)(id, SEL))objc_msgSend)(use_pts, sel_registerName("release"));
+	}
+	return ret;
+}
+
+static void
+hook_tele_zoom_pill(void)
+{
+	Class zc = objc_getClass("CAMZoomControl");
+	SEL sel = sel_registerName("configureForContinuousZoomWithZoomFactor:zoomPoints:createButtonForMaxZoomFactor:compactPlatterLayout:animated:");
+	Method m = zc != Nil ? class_getInstanceMethod(zc, sel) : NULL;
+
+	if (m != NULL) {
+		original_zc_config = (BOOL (*)(id, SEL, double, id, BOOL, BOOL, BOOL))method_setImplementation(m, (IMP)zoom_control_config);
+		say("hakios: Camera: 3x telephoto zoom pill enabled (.5 | 1x | 3)\n");
+	}
+}
+
 __attribute__((constructor))
 static void
 camera_app_init(void)
@@ -399,6 +456,9 @@ camera_app_init(void)
 			one_camera_each_side();
 		} else {
 			say("hakios: Camera: BackWideDual enabled (0.5x ultra-wide + 1x wide)\n");
+			if (strstr(cams, "ov08a10") != NULL) {
+				hook_tele_zoom_pill();
+			}
 		}
 	}
 	hook_mode_loupe(layer);

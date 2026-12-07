@@ -618,8 +618,15 @@ stream_of(CMBaseObjectRef o)
 static float
 effective_zoom(const struct stream *active, bool co_running)
 {
+	/*
+	 * In BackWideDual (N104), CMCapture sets Back Camera's stream ZoomFactor to total / 1.10
+	 * (1.929 / 1.10 = 1.7536x at 1x display zoom) and multiplies the stream's reported metadata
+	 * ZoomFactor by BaseZoomFactor (1.929) to feed BWZoomCommandHandler. Dividing out 1.7536f
+	 * yields both the true 1x-relative sensor zoom and the exact metadata ZoomFactor so
+	 * BWZoomCommandHandler tracks total zoom cleanly without snapping the UI zoom pill back.
+	 */
 	return (!active->camera->front && !active->camera->super_wide && co_running) ?
-	    fmaxf(1.0f, active->zoom / 1.75f) : active->zoom;
+	    fmaxf(1.0f, active->zoom / 1.7536f) : active->zoom;
 }
 
 static int
@@ -654,7 +661,7 @@ stream_copy_property(CMBaseObjectRef o, CFStringRef key, CFAllocatorRef allocato
 		 * (a fixed focus) on the front one.
 		 */
 		put(info, "ModuleLensID", number_i(1));
-		put(info, "ModuleActuatorID", number_i(port_front != NULL && CFEqual(s->port, port_front) ? 0 : 1));
+		put(info, "ModuleActuatorID", number_i((s->camera->front || s->camera->super_wide) ? 0 : 1));
 		put(info, "ModuleIntegratorID", number_i(1));
 		value = info;
 	} else if (key_is(key, "UniqueID") || key_is(key, "ModelID")) {
@@ -2303,7 +2310,7 @@ worker(void *context)
 		lux = lux < 0 ? lux_index(&isp, f) : lux * 0.9f + lux_index(&isp, f) * 0.1f;
 		cct = cct < 0 ? colour_temperature(&isp) : cct * 0.97f + colour_temperature(&isp) * 0.03f;
 		isp_tune(&isp, lux, cct);
-		isp.zoom = (f->sensor == sensor_tele && sensor_tele != HAKIOS_CAMERA_NONE) ? fmaxf(1.0f, eff_zoom / 3.0f) : eff_zoom;
+		isp.zoom = (f->sensor == sensor_tele && sensor_tele != HAKIOS_CAMERA_NONE) ? fmaxf(1.0f, eff_zoom / 3.11f) : eff_zoom;
 		isp.turned = f->upside_down;
 		float bias = log2f(requested_bias.gain / 256.0f);
 		if (ae_locked && !was_ae_locked) {
@@ -2345,7 +2352,7 @@ worker(void *context)
 		af_frame(device, &af, f, raw, window, af_locked, af_now);
 		s->frames++;
 
-		CFDictionaryRef metadata = frame_metadata(&isp, f, &st, active->port, ae_locked, af_locked, af.state >= AF_CLIMB, applied_bias, active->zoom);
+		CFDictionaryRef metadata = frame_metadata(&isp, f, &st, active->port, ae_locked, af_locked, af.state >= AF_CLIMB, applied_bias, eff_zoom);
 
 		/*
 		 * Only once the graph has started the stream. Its PixelBufferHandler blocks hand the buffer
