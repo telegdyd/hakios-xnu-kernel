@@ -562,8 +562,10 @@ sensor_of(const struct camera *camera, const struct hakios_camera_frame *head, f
 	if (camera->super_wide && sensor_uw != HAKIOS_CAMERA_NONE) {
 		return sensor_uw;
 	}
-	if (!camera->front && !camera->super_wide && sensor_tele != HAKIOS_CAMERA_NONE && zoom >= 3.0f) {
-		return sensor_tele;
+	if (!camera->front && !camera->super_wide && sensor_tele != HAKIOS_CAMERA_NONE) {
+		if (head->sensor == sensor_tele ? zoom >= 2.85f : zoom >= 3.0f) {
+			return sensor_tele;
+		}
 	}
 	return head->darwin_back;
 }
@@ -611,6 +613,13 @@ static struct stream *
 stream_of(CMBaseObjectRef o)
 {
 	return derived_storage(o);
+}
+
+static float
+effective_zoom(const struct stream *active, bool co_running)
+{
+	return (!active->camera->front && !active->camera->super_wide && co_running) ?
+	    fmaxf(1.0f, active->zoom / 1.75f) : active->zoom;
 }
 
 static int
@@ -1533,8 +1542,13 @@ deliver(struct stream *s, struct output *out, const struct isp *isp, const struc
 
 	const bool still = strcmp(out->name, "StillImage") == 0;
 	const bool use_preview = preview && pf != PF_BGRA && width >= 2 && height >= 2 && !(width & 1) && !(height & 1);
-	const bool letterbox = isp->fit_preview && out == &s->out[0] && pf != PF_BGRA && width > height &&
-	    width <= 8192 && height >= 2 && !(width & 1) && !(height & 1);
+	/*
+	 * Native BWPreviewStitcherNode now handles 4:3 portrait framing (dr=0,268 828x1106 inside 828x1792)
+	 * and rotation; keep isp->fit_preview=true so we don't pre-crop to 1080/2412, and skip manual
+	 * letterboxing so the image isn't double-squished vertically.
+	 */
+	const bool letterbox = false;
+	(void)letterbox_preview;
 	const bool sw_digital = !still_from_icp && !preview_hw_iq && isp->digital != 1;
 	uint8_t luma[256];
 	bool remap = use_preview && (sw_digital || pf == PF_420V);
@@ -2085,7 +2099,8 @@ worker(void *context)
 	uint8_t *buffer = NULL;
 	size_t bytes = 0;
 	uint32_t tuned_for = ~0u;
-	bool switched = false, has_preview = false, preview_using_raw = false;
+	uint32_t switched_to = HAKIOS_CAMERA_NONE;
+	bool has_preview = false, preview_using_raw = false;
 	struct ife_iq_state ife_iq = { 0 };
 	float lux = -1, cct = -1;
 	struct af af = { 0 };
@@ -2138,19 +2153,20 @@ worker(void *context)
 				}
 				continue;
 			}
-			uint32_t want = sensor_of(active->camera, &head, active->zoom);
+			float eff_zoom = effective_zoom(active, co_running);
+			uint32_t want = sensor_of(active->camera, &head, eff_zoom);
 			if (head.sensor != want) {
 				/* another camera's frames (the kernel's last sensor): changed, and the next ones are this one's */
-				if (!switched) {
+				if (switched_to != want) {
 					struct hakios_camera_command c = { .command = HAKIOS_CAMERA_SENSOR, .a = want, .b = ~0u };
 
-					switched = true;
+					switched_to = want;
 					say("the kernel's frames are camera %u's: to %u, the %s", head.sensor, c.a, active->camera->name);
 					(void)write(device, &c, sizeof(c));
 				}
 				continue;
 			}
-			switched = false;
+			switched_to = HAKIOS_CAMERA_NONE;
 			/*
 			 * (a header that no buffer is to be sized from, or whose frame the ISP would read past the end of: anything
 			 * but RAW10, too small, or lines too short for their pixels -- any stride of at least the width was taken
@@ -2253,16 +2269,23 @@ worker(void *context)
 			}
 		}
 		isp_awb(&isp, &st);
-		uint32_t want = sensor_of(active->camera, f, active->zoom);
+		/*
+		 * In BackWideDual (N104), CMCapture applies the FES-to-output scale (4032 / 2304 = 1.75x)
+		 * to Back Camera's ZoomFactor at 1x because Apple's ISP runs PrimaryScaler on the overscanned
+		 * FES buffer. Our pipeline renders directly from the full sensor, so divide out 1.75x for
+		 * sensor selection and ISP digital crop while still echoing raw active->zoom in metadata.
+		 */
+		float eff_zoom = effective_zoom(active, co_running);
+		uint32_t want = sensor_of(active->camera, f, eff_zoom);
 		if (f->sensor != want) {
 			struct hakios_camera_command c = { .command = HAKIOS_CAMERA_SENSOR, .a = want, .b = ~0u };
-			say("stream: %s zoom %.2fx switching sensor %u -> %u", active->camera->name, active->zoom, f->sensor, want);
+			say("stream: %s zoom %.2fx (eff %.2fx) switching sensor %u -> %u", active->camera->name, active->zoom, eff_zoom, f->sensor, want);
 			(void)write(device, &c, sizeof(c));
 			free(buffer);
 			buffer = NULL;
 			has_preview = false;
 			memset(&ife_iq, 0, sizeof(ife_iq));
-			switched = true;
+			switched_to = want;
 			continue;
 		}
 		if (f->sensor != tuned_for) {
@@ -2280,7 +2303,7 @@ worker(void *context)
 		lux = lux < 0 ? lux_index(&isp, f) : lux * 0.9f + lux_index(&isp, f) * 0.1f;
 		cct = cct < 0 ? colour_temperature(&isp) : cct * 0.97f + colour_temperature(&isp) * 0.03f;
 		isp_tune(&isp, lux, cct);
-		isp.zoom = (f->sensor == sensor_tele && sensor_tele != HAKIOS_CAMERA_NONE) ? fmaxf(1.0f, active->zoom / 3.0f) : active->zoom;
+		isp.zoom = (f->sensor == sensor_tele && sensor_tele != HAKIOS_CAMERA_NONE) ? fmaxf(1.0f, eff_zoom / 3.0f) : eff_zoom;
 		isp.turned = f->upside_down;
 		float bias = log2f(requested_bias.gain / 256.0f);
 		if (ae_locked && !was_ae_locked) {

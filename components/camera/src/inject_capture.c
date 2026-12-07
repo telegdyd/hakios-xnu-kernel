@@ -41,6 +41,7 @@
 #include <fcntl.h>
 #include <mach-o/dyld.h>
 #include <mach/mach_time.h>
+#include <math.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
 #include <pthread.h>
@@ -590,6 +591,46 @@ gnr_render(id self, __unused SEL selector, void *sample_buffer, __unused id inpu
 	}
 }
 
+typedef struct { double x, y, w, h; } ci_rect;
+typedef int (*do_rot_fn)(id, SEL, void *, CVPixelBufferRef, ci_rect, CVPixelBufferRef, ci_rect, BOOL);
+static do_rot_fn orig_do_rot;
+
+/*
+ * BWPreviewStitcherRenderer's _wideCameraInfo/_superWideCameraInfo are not populated on our synthetic
+ * capture device, so it passes an empty 0x0 sourceRect into doPixelRotationTransferWithSession: while
+ * computing a valid 4:3 portrait destinationRect (e.g. 0,268 828x1106 inside 828x1792). Substitute
+ * the full source buffer when sourceRect is empty/NaN so BWPreviewStitcherNode renders natively.
+ */
+static int
+stitcher_do_rot(id self, SEL sel, void *session, CVPixelBufferRef src, ci_rect sr, CVPixelBufferRef dst, ci_rect dr, BOOL black_fill)
+{
+	if (src && (!isfinite(sr.w) || !isfinite(sr.h) || sr.w <= 1.0 || sr.h <= 1.0)) {
+		sr = (ci_rect){ 0, 0, (double)CVPixelBufferGetWidth(src), (double)CVPixelBufferGetHeight(src) };
+	}
+	return orig_do_rot(self, sel, session, src, sr, dst, dr, black_fill);
+}
+
+/*
+ * In BackWideDual, BWCrossoverNode joins the Wide and SuperWide inputs before BWFanOutNode /
+ * BWPreviewStitcherNode. Because our single-sensor worker only streams the active lens at a time,
+ * BWCrossoverNode's default implementation holds/drops frames waiting on the inactive stream; pass
+ * each incoming buffer straight through to its output.
+ */
+static void
+crossover_render(id self, __unused SEL selector, void *sample_buffer, __unused id input)
+{
+	id output = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("output"));
+	if (output == nil) {
+		id outputs = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("outputs"));
+		if (outputs != nil && ((unsigned long (*)(id, SEL))objc_msgSend)(outputs, sel_registerName("count")) > 0) {
+			output = ((id (*)(id, SEL, unsigned long))objc_msgSend)(outputs, sel_registerName("objectAtIndex:"), 0);
+		}
+	}
+	if (output != nil) {
+		((void (*)(id, SEL, void *))objc_msgSend)(output, sel_registerName("emitSampleBuffer:"), sample_buffer);
+	}
+}
+
 /* No sample buffer at all (the silent audio source's) is not passed on: nodes take it into arrays and abort */
 typedef void (*emit_fn)(id, SEL, void *);
 static emit_fn original_emit;
@@ -771,7 +812,12 @@ camera_init(void)
 	 * 8 a second) and every one of them was black, green where the zoom button's glass took its colour. The wide
 	 * camera's buffer is passed on as it is; the Preview Scaler after it makes it the preview's size.
 	 */
-	replace("BWPreviewStitcherNode", "renderSampleBuffer:forInput:", "v@:^{}@", (IMP)gnr_render, NULL);
+	replace("BWCrossoverNode", "renderSampleBuffer:forInput:", "v@:^{}@", (IMP)crossover_render, NULL);
+	if (replace("BWPixelBufferTransferRenderer",
+	    "doPixelRotationTransferWithSession:sourceBuffer:sourceRect:destinationBuffer:destinationRect:blackFillUnalignedEdges:",
+	    "i@:^{}^{}{}^{}{}B", (IMP)stitcher_do_rot, &was)) {
+		orig_do_rot = (do_rot_fn)was;
+	}
 	if (replace("BWNodeOutput", "emitSampleBuffer:", "v@:^{}", (IMP)emit_sample_buffer, &was)) {
 		original_emit = (emit_fn)was;
 	}
@@ -830,22 +876,9 @@ set_crop_mode(id self, SEL sel, int mode)
 
 	if (mode == 1 && !told) {
 		told = 1;
-		say("hakios: cameracaptured: a pixel transfer's crop mode 1 (the buffer's FinalCropRect) taken as 0\n");
+		say("hakios: cameracaptured: a pixel transfer's crop mode 1 (FinalCropRect) taken as 0\n");
 	}
 	original_set_crop_mode(self, sel, mode == 1 ? 0 : mode);
-	if (mode == 1) {
-		SEL rotate = sel_registerName("setRotationDegrees:");
-		int degrees = stitcher_rotation >= 0 ? stitcher_rotation : 90;
-
-		preview_scaler = self;
-		if (class_respondsToSelector(object_getClass(self), rotate)) {
-			((void (*)(id, SEL, int))objc_msgSend)(self, rotate, degrees);
-			say("hakios: cameracaptured: the Preview Scaler turns the camera's buffer by %d degrees (the stitcher's, which is "
-			    "passed by%s)\n", degrees, stitcher_rotation >= 0 ? "" : "; none given yet: 90");
-		} else {
-			say("hakios: cameracaptured: the Preview Scaler has no setRotationDegrees: the preview stays unturned\n");
-		}
-	}
 }
 
 typedef BOOL (*graph_connect_fn)(id, SEL, id, id, id);
@@ -959,17 +992,12 @@ clean_css_flags(id self, SEL sel)
 static void
 preview_path(void)
 {
-	IMP crop, rotation, transfer_rot, gconn, imp;
+	IMP crop, gconn, imp;
 
-	if (replace("BWPreviewStitcherNode", "setRotationDegrees:", "v@:i", (IMP)stitcher_set_rotation, &rotation)) {
-		original_stitcher_rotation = (rotation_fn)rotation;
-	}
-	if (replace("BWPixelTransferNode", "setRotationDegrees:", "v@:i", (IMP)transfer_set_rotation, &transfer_rot)) {
-		original_transfer_rotation = (rotation_fn)transfer_rot;
-	}
 	if (replace("BWPixelTransferNode", "setCropMode:", "v@:i", (IMP)set_crop_mode, &crop)) {
 		original_set_crop_mode = (crop_mode_fn)crop;
 	}
+
 	if (replace("BWGraph", "connectOutput:toInput:pipelineStage:", "B@:@@@", (IMP)graph_connect, &gconn)) {
 		original_graph_connect = (graph_connect_fn)gconn;
 	}
