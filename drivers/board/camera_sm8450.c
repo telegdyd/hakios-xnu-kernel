@@ -241,8 +241,15 @@ struct cam_probe {
 
 struct cam_reg {
 	uint16_t addr;
-	uint8_t data;
+	uint16_t data;
+	uint8_t data_bytes;
 	uint32_t delay_us;
+};
+
+enum cam_exp_kind {
+	EXP_SONY = 0, /* 0x0340/0x0202/0x0204 8-bit writes, code = scale - scale*unity/gain */
+	EXP_S5K,      /* 0x0340/0x0202/0x0204 16-bit writes, linear gain * 32 */
+	EXP_OV16,     /* 0x380e/0x3501/0x3508 8-bit writes, linear gain * 256 */
 };
 
 struct cam_sensor_tab {
@@ -254,9 +261,11 @@ struct cam_sensor_tab {
 	uint32_t width, height, stride, frame_bytes;
 	uint32_t lanes, cphy, settle, frame_length, fps_milli;
 	uint32_t gain_scale;
+	enum cam_exp_kind exp_kind;
+	uint32_t mclk_delay_us;
 	bool mclk_before_reset;
-	const struct cam_reg *init_regs, *mode_regs, *holdon_regs, *holdoff_regs;
-	unsigned init_count, mode_count, holdon_count, holdoff_count;
+	const struct cam_reg *init_regs, *mode_regs, *on_regs, *off_regs, *holdon_regs, *holdoff_regs;
+	unsigned init_count, mode_count, on_count, off_count, holdon_count, holdoff_count;
 };
 static struct cam_sensor_tab sensor_tabs[4];
 static struct cam_sensor_tab *cam_cur = &sensor_tabs[0];
@@ -495,7 +504,7 @@ static bool
 cci_chip_id(vm_offset_t cci)
 {
 	uint8_t slave7 = cam_cur->slave7 ? cam_cur->slave7 : 0x1au;
-	uint16_t id_addr = cam_cur->id_addr ? cam_cur->id_addr : 0x0016u;
+	uint16_t id_addr = cam_cur->id_addr;
 	uint16_t want_id = cam_cur->chip_id ? cam_cur->chip_id : 0x0789u;
 	const uint32_t commands[] = {
 		1u | (uint32_t)slave7 << 4, /* SET_PARAM, 7-bit slave address */
@@ -609,7 +618,7 @@ sensor_probe(struct cam_probe *cam)
 		spin_us(1000);
 		write_reg(pin_reg(cam, RESET_PIN) + 4, GPIO_IO_OUT);
 		cam->reset_high = true;
-		spin_us(1000);
+		spin_us(cam_cur->mclk_delay_us ? cam_cur->mclk_delay_us : 1000u);
 	} else {
 		write_reg(pin_reg(cam, RESET_PIN) + 4, GPIO_IO_OUT);
 		cam->reset_high = true;
@@ -618,7 +627,7 @@ sensor_probe(struct cam_probe *cam)
 		    !gate_acquire(cam->camcc + MCLK_BRANCH, true, &cam->mclk_owned)) {
 			return false;
 		}
-		spin_us(1000);
+		spin_us(cam_cur->mclk_delay_us ? cam_cur->mclk_delay_us : 1000u);
 	}
 	pin_acquire(cam, SDA_PIN, 1u << 2 | 3u); /* cci_i2c, pull-up, 2 mA */
 	pin_acquire(cam, SCL_PIN, 1u << 2 | 3u);
@@ -1221,7 +1230,7 @@ cam_tpg_capture(void)
  * Mode 1 is the one this driver streams: 4000 x 3008 RAW10 over three C-PHY trios.
  */
 #define CAM_TABLES_MODE    1u
-static struct cam_reg cam_regs_pool[2048];
+static struct cam_reg cam_regs_pool[4096];
 static unsigned cam_regs_used;
 #define cam_init_regs           (cam_cur->init_regs)
 #define cam_mode_regs           (cam_cur->mode_regs)
@@ -1249,7 +1258,8 @@ static unsigned cam_regs_used;
 #define CSIPHY1_PA         ((vm_offset_t)CAMERA.csiphy + 0x2000UL * SENSOR->csiphy)
 #define CSIPHY_SIZE        0x2000UL
 #define CPHY_LANE_ENABLE   0x2au /* CPHY_LANE_0 | CPHY_LANE_1 | CPHY_LANE_2 (cam_csiphy_dev.h) for lane assign 0x210 */
-#define DPHY_LANE_ENABLE   0xd5u /* DPHY_LANE_0..3 | DPHY_CLK_LN (cam_csiphy_dev.h) for 4-lane D-PHY 0x3210 */
+#define DPHY_LANE_ENABLE_4 0xd5u /* DPHY_LANE_0..3 | DPHY_CLK_LN (cam_csiphy_dev.h) for 4-lane D-PHY 0x3210 */
+#define DPHY_LANE_ENABLE_2 0x85u /* DPHY_LANE_0..1 | DPHY_CLK_LN (bit 7 = 0xe00) for 2-lane D-PHY 0x10 */
 /* CSID 680 RX cfg0: (lanes - 1), lane map, phy_num = CSIPHY index + 1, bit 24 = C-PHY. */
 #define SENSOR_RX_CFG0     ((cam_cur->lanes - 1u) | (cam_cur->lane_assign << 4) | ((SENSOR->csiphy + 1u) << 20) | (cam_cur->cphy ? (1u << 24) : 0u))
 
@@ -1467,17 +1477,19 @@ static const struct {
 static void
 csiphy_start_dphy(vm_offset_t phy, unsigned settle)
 {
+	uint32_t lanes = cam_cur->lanes == 2 ? 2u : 4u;
+	uint32_t lane_en = lanes == 2 ? DPHY_LANE_ENABLE_2 : DPHY_LANE_ENABLE_4;
 	write_reg(phy + 0x1014, 0);
 	write_reg(phy + 0x1000, 1);
 	spin_us(1);
 	write_reg(phy + 0x1084, 0x00);
 	write_reg(phy + 0x1018, 0x01);
 	write_reg(phy + 0x101c, 0x7a);
-	write_reg(phy + 0x1014, DPHY_LANE_ENABLE);
+	write_reg(phy + 0x1014, lane_en);
 	write_reg(phy + 0x1084, 0x00);
 	write_reg(phy + 0x1018, 0x01);
 	write_reg(phy + 0x101c, 0x7a);
-	for (uint32_t lane = 0; lane < 4; lane++) {
+	for (uint32_t lane = 0; lane < lanes; lane++) {
 		for (unsigned i = 0; i < sizeof(dphy_data_lane) / sizeof(dphy_data_lane[0]); i++) {
 			uint32_t v = dphy_data_lane[i].data == PHY_SETTLE_LO ? (settle & 0xffu) : dphy_data_lane[i].data;
 			write_reg(phy + 0x400u * lane + dphy_data_lane[i].addr, v);
@@ -1499,7 +1511,7 @@ csiphy_start_dphy(vm_offset_t phy, unsigned settle)
 	spin_us(100);
 	write_reg(phy + 0x1000, 0x02); /* CSIPHY_2PH_REGS reset exit */
 	spin_us(100);
-	cam_log("cam_probe: CSIPHY%u D-PHY settle %u, lanes %#x\n", (unsigned)SENSOR->csiphy, settle, read_reg(phy + 0x1014));
+	cam_log("cam_probe: CSIPHY%u %u-lane D-PHY settle %u, lanes %#x\n", (unsigned)SENSOR->csiphy, lanes, settle, read_reg(phy + 0x1014));
 }
 
 static __unused void
@@ -1634,13 +1646,33 @@ cci_read8(vm_offset_t cci, uint16_t reg, uint8_t *value)
 	return false;
 }
 
+static bool cci_dev_write(vm_offset_t cci, uint8_t slave, const uint8_t *bytes, unsigned n);
+
+static bool
+cci_write16(vm_offset_t cci, uint16_t reg, uint16_t value)
+{
+	uint8_t slave7 = cam_cur->slave7 ? cam_cur->slave7 : 0x1au;
+	const uint8_t bytes[4] = {
+		(uint8_t)(reg >> 8), (uint8_t)(reg & 0xffu),
+		(uint8_t)(value >> 8), (uint8_t)(value & 0xffu),
+	};
+	if (cci_dev_write(cci, slave7, bytes, 4)) {
+		return true;
+	}
+	cam_log("cam_probe: CCI%u M%u write16 %#06x = %#06x failed\n",
+	    (unsigned)SENSOR->cci, CCI_M, reg, value);
+	return false;
+}
+
 static __unused bool
 cci_table(vm_offset_t cci, const struct cam_reg *regs, unsigned count, const char *name)
 {
 	for (unsigned i = 0; i < count; i++) {
-		if (!cci_write8(cci, regs[i].addr, regs[i].data)) {
-			cam_log("cam_probe: %s %s write %u/%u (%#06x = %#04x) failed\n", SENSOR->chip, name, i + 1, count,
-			    regs[i].addr, regs[i].data);
+		bool ok = regs[i].data_bytes == 2 ? cci_write16(cci, regs[i].addr, regs[i].data) :
+		    cci_write8(cci, regs[i].addr, (uint8_t)regs[i].data);
+		if (!ok) {
+			cam_log("cam_probe: %s %s write %u/%u (%#06x = %#06x, %ub) failed\n", SENSOR->chip, name, i + 1, count,
+			    regs[i].addr, regs[i].data, (unsigned)regs[i].data_bytes);
 			return false;
 		}
 		if (regs[i].delay_us) {
@@ -1648,6 +1680,17 @@ cci_table(vm_offset_t cci, const struct cam_reg *regs, unsigned count, const cha
 		}
 	}
 	return true;
+}
+
+static bool
+sensor_stream_set(vm_offset_t cci, bool on)
+{
+	const struct cam_reg *regs = on ? cam_cur->on_regs : cam_cur->off_regs;
+	unsigned count = on ? cam_cur->on_count : cam_cur->off_count;
+	if (regs && count > 0) {
+		return cci_table(cci, regs, count, on ? "stream on" : "stream off");
+	}
+	return cci_write8(cci, IMX789_MODE_SELECT, on ? 1u : 0u);
 }
 
 /*
@@ -1729,7 +1772,7 @@ cci_dev_read(vm_offset_t cci, uint8_t slave, uint16_t reg, unsigned reg_bytes, u
  * The module's P24C128E EEPROM (0xa0, 7-bit 0x50) is read once: its first 256 bytes are in
  * kern.hakios.cam_eeprom (from 0x04, the PDAF gain map's 17 x 13), for the colour work to come.
  */
-#define AF_SLAVE        0x0c
+#define AF_SLAVE        ((uint8_t)(strcmp(SENSOR->chip, "OV08A10") == 0 ? 0x0fu : 0x0cu))
 #define AF_OIS_SLAVE    0x24
 #define AF_EEPROM       0x50
 #define AF_START_CODE   400u
@@ -2166,7 +2209,7 @@ find_reg(const struct cam_reg *regs, unsigned count, uint16_t addr, uint8_t *val
 {
 	for (unsigned i = count; i-- > 0;) {
 		if (regs[i].addr == addr) {
-			*value = regs[i].data;
+			*value = (uint8_t)regs[i].data;
 			return true;
 		}
 	}
@@ -3890,13 +3933,30 @@ stream_limits(uint32_t *lines, uint32_t *gain, uint32_t *frame_lines)
 static bool
 stream_exposure(vm_offset_t cci, uint32_t lines, uint32_t gain, uint32_t frame_lines)
 {
-	uint32_t scale = cam_cur->gain_scale ? cam_cur->gain_scale : 16384u;
-	uint32_t code = scale - (uint32_t)(((uint64_t)scale * STREAM_GAIN_UNITY + gain / 2) / gain);
-	return cci_table(cci, cam_holdon_regs, cam_holdon_count, "group hold") &&
-	       cci_write8(cci, 0x0340, (uint8_t)(frame_lines >> 8)) && cci_write8(cci, 0x0341, (uint8_t)frame_lines) &&
-	       cci_write8(cci, 0x0202, (uint8_t)(lines >> 8)) && cci_write8(cci, 0x0203, (uint8_t)lines) &&
-	       cci_write8(cci, 0x0204, (uint8_t)(code >> 8)) && cci_write8(cci, 0x0205, (uint8_t)code) &&
-	       cci_table(cci, cam_holdoff_regs, cam_holdoff_count, "group release");
+	if (!cci_table(cci, cam_holdon_regs, cam_holdon_count, "group hold")) {
+		return false;
+	}
+	bool ok;
+	if (cam_cur->exp_kind == EXP_S5K) {
+		uint32_t code = (uint32_t)(((uint64_t)gain * 32u + STREAM_GAIN_UNITY / 2u) / STREAM_GAIN_UNITY);
+		code = MIN(MAX(code, 32u), 2048u);
+		ok = cci_write16(cci, 0x0340, (uint16_t)frame_lines) &&
+		     cci_write16(cci, 0x0202, (uint16_t)lines) &&
+		     cci_write16(cci, 0x0204, (uint16_t)code);
+	} else if (cam_cur->exp_kind == EXP_OV16) {
+		uint32_t code = (uint32_t)(((uint64_t)gain * 256u + STREAM_GAIN_UNITY / 2u) / STREAM_GAIN_UNITY);
+		code = MIN(MAX(code, 256u), 0x0f80u);
+		ok = cci_write8(cci, 0x380e, (uint8_t)(frame_lines >> 8)) && cci_write8(cci, 0x380f, (uint8_t)frame_lines) &&
+		     cci_write8(cci, 0x3501, (uint8_t)(lines >> 8)) && cci_write8(cci, 0x3502, (uint8_t)lines) &&
+		     cci_write8(cci, 0x3508, (uint8_t)(code >> 8)) && cci_write8(cci, 0x3509, (uint8_t)code);
+	} else {
+		uint32_t scale = cam_cur->gain_scale ? cam_cur->gain_scale : 16384u;
+		uint32_t code = scale - (uint32_t)(((uint64_t)scale * STREAM_GAIN_UNITY + gain / 2) / gain);
+		ok = cci_write8(cci, 0x0340, (uint8_t)(frame_lines >> 8)) && cci_write8(cci, 0x0341, (uint8_t)frame_lines) &&
+		     cci_write8(cci, 0x0202, (uint8_t)(lines >> 8)) && cci_write8(cci, 0x0203, (uint8_t)lines) &&
+		     cci_write8(cci, 0x0204, (uint8_t)(code >> 8)) && cci_write8(cci, 0x0205, (uint8_t)code);
+	}
+	return ok && cci_table(cci, cam_holdoff_regs, cam_holdoff_count, "group release");
 }
 
 /* The oldest slot that is neither being read nor the one just written; -1 if none. Under stream_lock. */
@@ -4459,7 +4519,7 @@ stream_session(void)
 	bool irq = stream_irq_start(&p.hw);
 	step = "stream on";
 	streaming = true;
-	if (!cci_write8(p.hw.cci, IMX789_MODE_SELECT, 1)) {
+	if (!sensor_stream_set(p.hw.cci, true)) {
 		goto out;
 	}
 	lck_mtx_lock(&stream_lock);
@@ -4501,7 +4561,7 @@ out:
 			write_reg(p.hw.csid + CSID_IPP_CTRL, 0);
 		}
 		if (streaming) {
-			streaming = !cci_write8(p.hw.cci, IMX789_MODE_SELECT, 0);
+			streaming = !sensor_stream_set(p.hw.cci, false);
 		}
 		delay(40000);
 		write_reg(wm + WM_CFG, 0);
@@ -4981,7 +5041,9 @@ cam_wiring_sensor(unsigned idx)
 	const struct hakios_camera_sensor *w = &b->cameras.sensors[idx];
 	bool is_imx789 = strcmp(w->chip, "IMX789") == 0;
 	bool is_imx615 = strcmp(w->chip, "IMX615") == 0;
-	if ((!is_imx789 && !is_imx615) || w->cci > 1 || w->cci_master > 1 ||
+	bool is_s5kjn1 = strcmp(w->chip, "S5KJN1SQ03") == 0;
+	bool is_ov08a10 = strcmp(w->chip, "OV08A10") == 0;
+	if ((!is_imx789 && !is_imx615 && !is_s5kjn1 && !is_ov08a10) || w->cci > 1 || w->cci_master > 1 ||
 	    w->vana.kind != HAKIOS_SUPPLY_RPMH || w->vdig.kind != HAKIOS_SUPPLY_RPMH || w->vio.kind != HAKIOS_SUPPLY_RPMH ||
 	    (is_imx789 && (w->vaux.kind != HAKIOS_SUPPLY_RPMH || w->focus_motor != HAKIOS_FOCUS_AK7377 || w->focus_supply[0] == 0)) ||
 	    w->mclk >= CAMERA.mclk_count || w->csiphy >= CAMERA.csiphy_count) {
@@ -4998,10 +5060,11 @@ cam_wiring_sensor(unsigned idx)
 	active_sensor = idx;
 	cam_cur = &sensor_tabs[idx];
 	if (!cam_cur->loaded) {
-		cam_cur->slave7 = is_imx615 ? 0x10u : 0x1au;
-		cam_cur->id_addr = 0x0016u;
-		cam_cur->chip_id = is_imx615 ? 0x0615u : 0x0789u;
-		cam_cur->mclk_before_reset = is_imx615;
+		cam_cur->slave7 = is_imx789 ? 0x1au : is_ov08a10 ? 0x36u : 0x10u;
+		cam_cur->id_addr = is_s5kjn1 ? 0x0000u : is_ov08a10 ? 0x300bu : 0x0016u;
+		cam_cur->chip_id = is_imx789 ? 0x0789u : is_imx615 ? 0x0615u : is_s5kjn1 ? 0x38e1u : 0x0841u;
+		cam_cur->mclk_before_reset = is_imx615 || is_ov08a10;
+		cam_cur->mclk_delay_us = is_s5kjn1 ? 10000u : 1000u;
 	}
 	const struct hakios_camera_supply *supply[] = { &w->vana, &w->vdig, &w->vio, NULL, &w->vaux };
 	for (unsigned i = 0; i < 5; i++) {
@@ -5077,11 +5140,13 @@ ctab_table(const char *file, const uint8_t *at, const uint8_t *end, const char *
 				return false;
 			}
 			for (uint32_t i = 0; i < n; i++) {
-				if (e[i].address_bytes != 2 || e[i].data_bytes != 1 || e[i].operation != 0 || e[i].data > 0xff) {
-					cam_log("cam_probe: %s: %s has a write that is not a word-address byte write\n", file, name);
+				if (e[i].address_bytes != 2 || (e[i].data_bytes != 1 && e[i].data_bytes != 2) || e[i].operation != 0 ||
+				    (e[i].data_bytes == 1 && e[i].data > 0xff)) {
+					cam_log("cam_probe: %s: %s has unsupported write (ab=%u db=%u op=%u)\n",
+					    file, name, e[i].address_bytes, e[i].data_bytes, e[i].operation);
 					return false;
 				}
-				cam_regs_pool[cam_regs_used + i] = (struct cam_reg){ e[i].address, (uint8_t)e[i].data, e[i].delay_us };
+				cam_regs_pool[cam_regs_used + i] = (struct cam_reg){ e[i].address, e[i].data, e[i].data_bytes, e[i].delay_us };
 			}
 			*regs = &cam_regs_pool[cam_regs_used];
 			*count = n;
@@ -5104,18 +5169,22 @@ cam_tables_load_sensor(unsigned idx)
 	const struct hakios_camera_sensor *w = &b->cameras.sensors[idx];
 	bool is_imx789 = strcmp(w->chip, "IMX789") == 0;
 	bool is_imx615 = strcmp(w->chip, "IMX615") == 0;
-	if (!is_imx789 && !is_imx615) {
+	bool is_s5kjn1 = strcmp(w->chip, "S5KJN1SQ03") == 0;
+	bool is_ov08a10 = strcmp(w->chip, "OV08A10") == 0;
+	if (!is_imx789 && !is_imx615 && !is_s5kjn1 && !is_ov08a10) {
 		return false;
 	}
-	const char *file = is_imx789 ? "camera-imx789.tab" : "camera-imx615.tab";
+	const char *file = is_imx789 ? "camera-imx789.tab" : is_imx615 ? "camera-imx615.tab" :
+	    is_s5kjn1 ? "camera-s5kjn1sq03.tab" : "camera-ov08a10.tab";
+	uint32_t mode_idx = is_ov08a10 ? 0u : CAM_TABLES_MODE;
 	uint64_t size = 0;
 	const struct ctab_head *h = (const struct ctab_head *)hakios_wifi_file(file, &size);
-	if (h == NULL || size < sizeof(*h) || memcmp(h->magic, "RWCTAB02", 8) != 0 || h->modes <= CAM_TABLES_MODE || h->modes > 64 ||
+	if (h == NULL || size < sizeof(*h) || memcmp(h->magic, "RWCTAB02", 8) != 0 || h->modes <= mode_idx || h->modes > 64 ||
 	    size < sizeof(*h) + h->modes * sizeof(struct ctab_mode)) {
 		cam_log("cam_probe: no %s (RWCTAB02) in fw/ of the small image\n", file);
 		return false;
 	}
-	const struct ctab_mode *m = (const struct ctab_mode *)(h + 1) + CAM_TABLES_MODE;
+	const struct ctab_mode *m = (const struct ctab_mode *)(h + 1) + mode_idx;
 	uint32_t line = m->width * 10u / 8u;
 	uint32_t stride = (line + 15u) & ~15u;
 	uint32_t frame_bytes = stride * m->height;
@@ -5123,9 +5192,11 @@ cam_tables_load_sensor(unsigned idx)
 	    (frame_bytes % 256u) != 0 ||
 	    m->frame_length <= STREAM_MARGIN + STREAM_LINES_MIN || m->frame_length > STREAM_FRAME_LINES_MAX ||
 	    (is_imx789 && (h->slave != 0x34 || h->id != 0x789 || m->lanes != 3 || m->cphy != 1)) ||
-	    (is_imx615 && (h->slave != 0x20 || h->id != 0x615 || m->lanes != 4 || m->cphy != 0))) {
+	    (is_imx615 && (h->slave != 0x20 || h->id != 0x615 || m->lanes != 4 || m->cphy != 0)) ||
+	    (is_s5kjn1 && (h->slave != 0x20 || h->id != 0x38e1 || m->lanes != 4 || m->cphy != 0)) ||
+	    (is_ov08a10 && (h->slave != 0x6c || h->id != 0x841 || m->lanes != 2 || m->cphy != 0))) {
 		cam_log("cam_probe: %s mode %u does not match %s (%ux%u, lanes=%u cphy=%u dt=%#x)\n",
-		    file, CAM_TABLES_MODE, w->chip, m->width, m->height, m->lanes, m->cphy, m->data_type);
+		    file, mode_idx, w->chip, m->width, m->height, m->lanes, m->cphy, m->data_type);
 		return false;
 	}
 	const uint8_t *end = (const uint8_t *)h + size;
@@ -5141,13 +5212,15 @@ cam_tables_load_sensor(unsigned idx)
 	}
 	struct cam_sensor_tab *t = &sensor_tabs[idx];
 	char mode_name[8];
-	snprintf(mode_name, sizeof(mode_name), "res%u", CAM_TABLES_MODE);
+	snprintf(mode_name, sizeof(mode_name), "res%u", mode_idx);
 	if (!ctab_table(file, at, end, "init", &t->init_regs, &t->init_count) ||
 	    !ctab_table(file, at, end, mode_name, &t->mode_regs, &t->mode_count) ||
 	    !ctab_table(file, at, end, "holdon", &t->holdon_regs, &t->holdon_count) ||
 	    !ctab_table(file, at, end, "holdoff", &t->holdoff_regs, &t->holdoff_count)) {
 		return false;
 	}
+	(void)ctab_table(file, at, end, "on", &t->on_regs, &t->on_count);
+	(void)ctab_table(file, at, end, "off", &t->off_regs, &t->off_count);
 	t->file = file;
 	t->slave7 = (uint8_t)(h->slave >> 1);
 	t->id_addr = (uint16_t)h->id_address;
@@ -5163,10 +5236,12 @@ cam_tables_load_sensor(unsigned idx)
 	t->frame_length = m->frame_length;
 	t->fps_milli = m->fps_milli;
 	t->gain_scale = is_imx789 ? 16384u : 1024u;
-	t->mclk_before_reset = is_imx615;
+	t->exp_kind = is_s5kjn1 ? EXP_S5K : is_ov08a10 ? EXP_OV16 : EXP_SONY;
+	t->mclk_before_reset = is_imx615 || is_ov08a10;
+	t->mclk_delay_us = is_s5kjn1 ? 10000u : 1000u;
 	t->loaded = true;
-	cam_log("cam_probe: %s mode %u (%s %ux%u stride %u %s): init %u, mode %u writes, settle %u, frame %u lines at %u.%03u fps\n",
-	    file, CAM_TABLES_MODE, w->chip, m->width, m->height, stride, m->cphy ? "C-PHY" : "D-PHY",
+	cam_log("cam_probe: %s mode %u (%s %ux%u stride %u %u-%s): init %u, mode %u writes, settle %u, frame %u lines at %u.%03u fps\n",
+	    file, mode_idx, w->chip, m->width, m->height, stride, m->lanes, m->cphy ? "C-PHY" : "D-PHY",
 	    t->init_count, t->mode_count, m->settle, m->frame_length, m->fps_milli / 1000, m->fps_milli % 1000);
 	return true;
 }
@@ -5277,8 +5352,7 @@ hakios_cam_probe_init(void)
 		return;
 	}
 	unsigned back_idx = hakios_board()->cameras.darwin_sensor;
-	unsigned front_idx = hakios_board()->cameras.darwin_front;
-	bool has_front = false;
+	unsigned sensor_count = hakios_board()->cameras.sensor_count;
 	if (!cam_wiring_sensor(back_idx)) {
 		return;
 	}
@@ -5286,16 +5360,22 @@ hakios_cam_probe_init(void)
 		if (!cam_tables_load_sensor(back_idx)) {
 			return;
 		}
-		if (front_idx != HAKIOS_CAMERA_NONE && front_idx < hakios_board()->cameras.sensor_count) {
-			has_front = cam_tables_load_sensor(front_idx);
+		for (unsigned i = 0; i < sensor_count && i < 4; i++) {
+			if (i != back_idx) {
+				(void)cam_tables_load_sensor(i);
+			}
 		}
 	}
-	/* Optional cam_sensor=front for cam_probe=1..3 hardware testing of IMX615. */
+	/* Optional cam_sensor=<name> for cam_probe=1..3 hardware testing of any configured sensor. */
 	char sensor_arg[16] = "";
 	unsigned start_idx = back_idx;
-	if (PE_parse_boot_argn("cam_sensor", sensor_arg, sizeof(sensor_arg)) &&
-	    strcmp(sensor_arg, "front") == 0 && front_idx != HAKIOS_CAMERA_NONE) {
-		start_idx = front_idx;
+	if (PE_parse_boot_argn("cam_sensor", sensor_arg, sizeof(sensor_arg))) {
+		for (unsigned i = 0; i < sensor_count && i < 4; i++) {
+			if (strcmp(sensor_arg, hakios_board()->cameras.sensors[i].name) == 0) {
+				start_idx = i;
+				break;
+			}
+		}
 	}
 	uint32_t preview = 0;
 	PE_parse_boot_argn("cam_ife_preview", &preview, sizeof(preview));
@@ -5319,7 +5399,25 @@ hakios_cam_probe_init(void)
 			cam_log("cam_probe: %s FAIL (cannot make /dev/hakios-camera)\n", level ? "level 4" : "cam=5");
 			return;
 		}
-		strlcpy(cam_probe_cameras, has_front ? "1:imx789,2:imx615" : "1:imx789", sizeof(cam_probe_cameras));
+		cam_probe_cameras[0] = '\0';
+		size_t pos = 0;
+		for (unsigned i = 0; i < sensor_count && i < 4; i++) {
+			if (!sensor_tabs[i].loaded) {
+				continue;
+			}
+			const char *chip = hakios_board()->cameras.sensors[i].chip;
+			char lower[16];
+			size_t k = 0;
+			for (; chip[k] && k < sizeof(lower) - 1; k++) {
+				lower[k] = (chip[k] >= 'A' && chip[k] <= 'Z') ? (char)(chip[k] - 'A' + 'a') : chip[k];
+			}
+			lower[k] = '\0';
+			int n = snprintf(cam_probe_cameras + pos, sizeof(cam_probe_cameras) - pos, "%s%u:%s",
+			    pos ? "," : "", i + 1u, lower);
+			if (n > 0 && (size_t)n < sizeof(cam_probe_cameras) - pos) {
+				pos += (size_t)n;
+			}
+		}
 	}
 	if (level == 0) {
 		cam_log("cam_probe: cam=5 scheduled\n");

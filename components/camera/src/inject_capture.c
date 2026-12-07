@@ -374,18 +374,98 @@ quality_prioritization(id self, SEL selector)
  */
 static int_getter original_scheme;
 
-static int
-fusion_scheme(id self, SEL selector)
+static void
+ub_prepare(id self, SEL sel)
 {
-	int asked = original_scheme(self, selector);
-	static bool said;
+	struct objc_super sup = { self, class_getSuperclass(object_getClass(self)) };
+	((void (*)(struct objc_super *, SEL))objc_msgSendSuper)(&sup, sel);
+}
 
-	if (asked > 2 && !said) {
-		said = true;
-		say("hakios: cameracaptured: a photograph's noise reduction and fusion scheme %d taken as 2 (GNR, as on 16.5)\n",
-		    asked);
+static void
+ub_prewarm(__unused id self, __unused SEL sel, __unused id settings, __unused id config, __unused id input)
+{
+}
+
+static BOOL
+ub_capture_type_supported(__unused id self, __unused SEL sel, int type, __unused id port)
+{
+	return type == 1;
+}
+
+static BOOL
+ub_capture_type_supported_hr(__unused id self, __unused SEL sel, int type, __unused id port, __unused int flavor, __unused BOOL qsub)
+{
+	return type == 1;
+}
+
+static id ub_output;
+
+static void
+frame_coord_render(id self, __unused SEL sel, void *sample_buffer, id input)
+{
+	static uint64_t last_emit_ns;
+	static mach_timebase_info_data_t tb;
+	if (tb.denom == 0) {
+		mach_timebase_info(&tb);
 	}
-	return asked > 2 ? 2 : asked;
+	uint64_t now_ns = mach_absolute_time() * tb.numer / tb.denom;
+	if (last_emit_ns != 0 && now_ns - last_emit_ns < 500000000ULL) {
+		say("hakios: cameracaptured: FrameCoord dropping extra bracket frame\n");
+		return;
+	}
+	last_emit_ns = now_ns;
+	if (ub_output != nil) {
+		say("hakios: cameracaptured: FrameCoord -> ub_output=%p (direct to StillImageScaler/PhotoEncoder)\n", (void *)ub_output);
+		((void (*)(id, SEL, void *))objc_msgSend)(ub_output, sel_registerName("emitSampleBuffer:"), sample_buffer);
+		return;
+	}
+	id outputs = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("outputs"));
+	unsigned long n = outputs ? ((unsigned long (*)(id, SEL))objc_msgSend)(outputs, sel_registerName("count")) : 0;
+	unsigned long idx = input ? ((unsigned long (*)(id, SEL))objc_msgSend)(input, sel_registerName("index")) : 0;
+	id output = (outputs && idx < n) ? ((id (*)(id, SEL, unsigned long))objc_msgSend)(outputs, sel_registerName("objectAtIndex:"), idx) :
+	    (outputs && n > 0) ? ((id (*)(id, SEL, unsigned long))objc_msgSend)(outputs, sel_registerName("objectAtIndex:"), 0) : nil;
+	if (output != nil) {
+		((void (*)(id, SEL, void *))objc_msgSend)(output, sel_registerName("emitSampleBuffer:"), sample_buffer);
+	}
+}
+
+static void
+ub_render(id self, __unused SEL sel, void *sample_buffer, __unused id input)
+{
+	static uint64_t last_emit_ns;
+	static mach_timebase_info_data_t tb;
+	if (tb.denom == 0) {
+		mach_timebase_info(&tb);
+	}
+	uint64_t now_ns = mach_absolute_time() * tb.numer / tb.denom;
+	if (last_emit_ns != 0 && now_ns - last_emit_ns < 500000000ULL) {
+		say("hakios: cameracaptured: BWUBNode dropping extra bracket frame\n");
+		return;
+	}
+	last_emit_ns = now_ns;
+	id output = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("output"));
+	if (output == nil) {
+		id outputs = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("outputs"));
+		if (outputs != nil && ((unsigned long (*)(id, SEL))objc_msgSend)(outputs, sel_registerName("count")) > 0) {
+			output = ((id (*)(id, SEL, unsigned long))objc_msgSend)(outputs, sel_registerName("objectAtIndex:"), 0);
+		}
+	}
+	say("hakios: cameracaptured: BWUBNode emitting still -> output=%p\n", (void *)output);
+	if (output != nil) {
+		((void (*)(id, SEL, void *))objc_msgSend)(output, sel_registerName("emitSampleBuffer:"), sample_buffer);
+	}
+}
+
+static BOOL
+no_bool(__unused id self, __unused SEL selector)
+{
+	return NO;
+}
+
+static id
+no_obj(__unused id self, __unused SEL selector)
+{
+	return nil;
 }
 
 /*
@@ -442,16 +522,35 @@ without_iris(CFDictionaryRef dictionary)
 {
 	static bool said;
 
-	if (dictionary == NULL || CFGetTypeID(dictionary) != CFDictionaryGetTypeID() ||
-	    CFDictionaryGetValue(dictionary, CFSTR("IrisSupported")) != kCFBooleanTrue) {
+	if (dictionary == NULL || CFGetTypeID(dictionary) != CFDictionaryGetTypeID()) {
 		return dictionary != NULL ? CFRetain(dictionary) : NULL;
 	}
+	bool has_iris = CFDictionaryGetValue(dictionary, CFSTR("IrisSupported")) == kCFBooleanTrue;
+	bool has_overcap = CFDictionaryGetValue(dictionary, CFSTR("ConfigureForSpatialOverCaptureSupport")) == kCFBooleanTrue ||
+	    CFDictionaryGetValue(dictionary, CFSTR("SpatialOverCaptureSupported")) == kCFBooleanTrue;
+	bool has_depth = CFDictionaryGetValue(dictionary, CFSTR("SupportedDepthDataFormats")) != NULL ||
+	    CFDictionaryGetValue(dictionary, CFSTR("StagePreviewRenderingSupported")) == kCFBooleanTrue ||
+	    CFDictionaryGetValue(dictionary, CFSTR("StudioAndContourPreviewRenderingSupported")) == kCFBooleanTrue;
+	if (!has_iris && !has_overcap && !has_depth) {
+		return CFRetain(dictionary);
+	}
 	CFMutableDictionaryRef copy = CFDictionaryCreateMutableCopy(NULL, 0, dictionary);
-	CFDictionarySetValue(copy, CFSTR("IrisSupported"), kCFBooleanFalse);
-	CFDictionarySetValue(copy, CFSTR("IrisVideoStabilizationSupported"), kCFBooleanFalse);
+	if (has_iris) {
+		CFDictionarySetValue(copy, CFSTR("IrisSupported"), kCFBooleanFalse);
+		CFDictionarySetValue(copy, CFSTR("IrisVideoStabilizationSupported"), kCFBooleanFalse);
+	}
+	if (has_overcap) {
+		CFDictionarySetValue(copy, CFSTR("ConfigureForSpatialOverCaptureSupport"), kCFBooleanFalse);
+		CFDictionarySetValue(copy, CFSTR("SpatialOverCaptureSupported"), kCFBooleanFalse);
+	}
+	if (has_depth) {
+		CFDictionaryRemoveValue(copy, CFSTR("SupportedDepthDataFormats"));
+		CFDictionarySetValue(copy, CFSTR("StagePreviewRenderingSupported"), kCFBooleanFalse);
+		CFDictionarySetValue(copy, CFSTR("StudioAndContourPreviewRenderingSupported"), kCFBooleanFalse);
+	}
 	if (!said) {
 		said = true;
-		say("hakios: cameracaptured: no Live Photo (no Live Photo video here)\n");
+		say("hakios: cameracaptured: no Live Photo / spatial overcapture (single-ISP pipeline)\n");
 	}
 	return copy;
 }
@@ -635,12 +734,24 @@ camera_init(void)
 	if (replace("FigCaptureStillImageSettings", "qualityPrioritization", "i@:", (IMP)quality_prioritization, &was)) {
 		original_quality = (int_getter)was;
 	}
-	if (replace("FigCaptureSourceAttributes", "stillImageNoiseReductionAndFusionScheme", "i@:", (IMP)fusion_scheme, &was)) {
-		original_scheme = (int_getter)was;
-	}
+	replace("FigCaptureSourceAttributes", "previewQualityAdjustedPhotoFilterRenderingSupported", "B@:", (IMP)no_bool, NULL);
+	replace("BWStillImageFrameCoordinatorNode", "renderSampleBuffer:forInput:", "v@:^{}@", (IMP)frame_coord_render, NULL);
+	replace("BWUBNode", "prepareForCurrentConfigurationToBecomeLive", "v@:", (IMP)ub_prepare, NULL);
+	replace("BWUBNode", "renderSampleBuffer:forInput:", "v@:^{}@", (IMP)ub_render, NULL);
+	replace("BWUBNode", "handleStillImagePrewarmWithSettings:resourceConfig:forInput:", "v@:@@@", (IMP)ub_prewarm, NULL);
+	replace("BWUBNode", "captureType:supportedForPortType:", "B@:i@", (IMP)ub_capture_type_supported, NULL);
+	replace("BWUBNode", "captureType:supportedForPortType:highResolutionFlavor:zoomBasedQSub:", "B@:i@iB",
+	    (IMP)ub_capture_type_supported_hr, NULL);
 	replace("FigCaptureSourceVideoFormat", "usesPacked10BitFirmwareStillImageOutputPixelFormat", "B@:",
 	    (IMP)no_packed_stills, NULL);
 	replace("FigCaptureSourceVideoFormat", "isHDRSupported", "B@:", (IMP)no_hdr, NULL);
+	replace("FigCaptureSourceVideoFormat", "isSpatialOverCaptureSupported", "B@:", (IMP)no_bool, NULL);
+	replace("FigCaptureSourceVideoFormat", "configureForSpatialOverCaptureSupport", "B@:", (IMP)no_bool, NULL);
+	replace("FigCaptureSourceVideoFormat", "isStagePreviewRenderingSupported", "B@:", (IMP)no_bool, NULL);
+	replace("FigCaptureSourceVideoFormat", "isStudioAndContourPreviewRenderingSupported", "B@:", (IMP)no_bool, NULL);
+	replace("FigCaptureSourceVideoFormat", "isStillImageDepthSupported", "B@:", (IMP)no_bool, NULL);
+	replace("FigCaptureSourceVideoFormat", "isStreamingDepthSupported", "B@:", (IMP)no_bool, NULL);
+	replace("FigCaptureSourceVideoFormat", "supportedDepthDataFormats", "@@:", (IMP)no_obj, NULL);
 	/* (the dictionary an object or a CFDictionaryRef in the method's types) */
 	if (replace("FigCaptureSourceVideoFormat", "initWithFigCaptureStreamFormatDictionary:", "@@:@", (IMP)format_init, &was) ||
 	    replace("FigCaptureSourceVideoFormat", "initWithFigCaptureStreamFormatDictionary:", "@@:^{}", (IMP)format_init, &was)) {
@@ -737,10 +848,118 @@ set_crop_mode(id self, SEL sel, int mode)
 	}
 }
 
+typedef BOOL (*graph_connect_fn)(id, SEL, id, id, id);
+static graph_connect_fn original_graph_connect;
+
+static BOOL
+graph_connect(id self, SEL sel, id output, id input, id stage)
+{
+	id onode = output ? ((id (*)(id, SEL))objc_msgSend)(output, sel_registerName("node")) : nil;
+	id inode = input ? ((id (*)(id, SEL))objc_msgSend)(input, sel_registerName("node")) : nil;
+	const char *oc = onode ? class_getName(object_getClass(onode)) : "nil";
+	const char *ic = inode ? class_getName(object_getClass(inode)) : "nil";
+	if (output == nil || input == nil) {
+		say("hakios: cameracaptured: BWGraph connectOutput:toInput: %s -> %s (skipping nil)\n", oc, ic);
+		return YES;
+	}
+	if (strcmp(oc, "BWUBNode") == 0 && strcmp(ic, "BWStillImageScalerNode") == 0) {
+		ub_output = output;
+		say("hakios: cameracaptured: saved ub_output=%p (BWUBNode -> BWStillImageScalerNode)\n", (void *)ub_output);
+	}
+	return original_graph_connect(self, sel, output, input, stage);
+}
+
+typedef void (*bool_setter_fn)(id, SEL, BOOL);
+static bool_setter_fn orig_prim_seg, orig_sec_seg, orig_inf_seg;
+
+static void
+no_prim_seg(id self, SEL sel, __unused BOOL v)
+{
+	orig_prim_seg(self, sel, NO);
+}
+
+static void
+no_sec_seg(id self, SEL sel, __unused BOOL v)
+{
+	orig_sec_seg(self, sel, NO);
+}
+
+static void
+no_inf_seg(id self, SEL sel, __unused BOOL v)
+{
+	orig_inf_seg(self, sel, NO);
+}
+
+typedef BOOL (*resolve_fn)(id, SEL);
+static resolve_fn orig_resolve;
+
+static BOOL
+conn_resolve(id self, SEL sel)
+{
+	if (orig_resolve(self, sel)) {
+		return YES;
+	}
+	id out = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("output"));
+	id in = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("input"));
+	id onode = out ? ((id (*)(id, SEL))objc_msgSend)(out, sel_registerName("node")) : nil;
+	id inode = in ? ((id (*)(id, SEL))objc_msgSend)(in, sel_registerName("node")) : nil;
+	const char *oc = onode ? class_getName(object_getClass(onode)) : "";
+	const char *ic = inode ? class_getName(object_getClass(inode)) : "";
+	if (strcmp(oc, "BWInferenceNode") == 0 && strcmp(ic, "BWStreamingFilterNode") == 0) {
+		say("hakios: cameracaptured: BWNodeConnection %s -> %s resolveCommonBufferFormat bypassed\n", oc, ic);
+		return YES;
+	}
+	return NO;
+}
+
+extern void hakios_camera_trigger_uw_still(void);
+
+typedef void (*failed_still_fn)(id, SEL, int);
+typedef void (*coord_err_fn)(id, SEL, id, int);
+static failed_still_fn orig_failed_still;
+static coord_err_fn orig_coord_err;
+
+static void
+wrap_failed_still(id self, SEL sel, int err)
+{
+	if (err == -12787) {
+		say("hakios: cameracaptured: failedToCaptureStillImageFromFirmwareWithError(-12787) -> triggering BackSuperWide still\n");
+		hakios_camera_trigger_uw_still();
+		return;
+	}
+	orig_failed_still(self, sel, err);
+}
+
+static void
+wrap_coord_err(id self, SEL sel, id stream, int err)
+{
+	if (err == -12787) {
+		say("hakios: cameracaptured: captureStream:stillImageCaptureError:(-12787) -> triggering BackSuperWide still\n");
+		hakios_camera_trigger_uw_still();
+		return;
+	}
+	orig_coord_err(self, sel, stream, err);
+}
+
+typedef uint64_t (*flags_getter_fn)(id, SEL);
+static flags_getter_fn orig_cs_flags, orig_css_flags;
+
+static uint64_t
+clean_cs_flags(id self, SEL sel)
+{
+	return orig_cs_flags(self, sel) & ~0x10000000ULL;
+}
+
+static uint64_t
+clean_css_flags(id self, SEL sel)
+{
+	return orig_css_flags(self, sel) & ~0x10000000ULL;
+}
+
 static void
 preview_path(void)
 {
-	IMP crop, rotation, transfer_rot;
+	IMP crop, rotation, transfer_rot, gconn, imp;
 
 	if (replace("BWPreviewStitcherNode", "setRotationDegrees:", "v@:i", (IMP)stitcher_set_rotation, &rotation)) {
 		original_stitcher_rotation = (rotation_fn)rotation;
@@ -750,6 +969,33 @@ preview_path(void)
 	}
 	if (replace("BWPixelTransferNode", "setCropMode:", "v@:i", (IMP)set_crop_mode, &crop)) {
 		original_set_crop_mode = (crop_mode_fn)crop;
+	}
+	if (replace("BWGraph", "connectOutput:toInput:pipelineStage:", "B@:@@@", (IMP)graph_connect, &gconn)) {
+		original_graph_connect = (graph_connect_fn)gconn;
+	}
+	if (replace("BWStreamingFilterNode", "setPrimaryStreamingPersonSegmentationEnabled:", "v@:B", (IMP)no_prim_seg, &imp)) {
+		orig_prim_seg = (bool_setter_fn)imp;
+	}
+	if (replace("BWStreamingFilterNode", "setSecondaryStreamingPersonSegmentationEnabled:", "v@:B", (IMP)no_sec_seg, &imp)) {
+		orig_sec_seg = (bool_setter_fn)imp;
+	}
+	if (replace("BWStreamingFilterNode", "setStreamingSegmentationFromInferenceEngine:", "v@:B", (IMP)no_inf_seg, &imp)) {
+		orig_inf_seg = (bool_setter_fn)imp;
+	}
+	if (replace("BWNodeConnection", "resolveCommonBufferFormat", "B@:", (IMP)conn_resolve, &imp)) {
+		orig_resolve = (resolve_fn)imp;
+	}
+	if (replace("BWStillImageCaptureSettings", "captureFlags", "Q@:", (IMP)clean_cs_flags, &imp)) {
+		orig_cs_flags = (flags_getter_fn)imp;
+	}
+	if (replace("BWStillImageCaptureStreamSettings", "captureFlags", "Q@:", (IMP)clean_css_flags, &imp)) {
+		orig_css_flags = (flags_getter_fn)imp;
+	}
+	if (replace("BWFigVideoCaptureStream", "failedToCaptureStillImageFromFirmwareWithError:", "v@:i", (IMP)wrap_failed_still, &imp)) {
+		orig_failed_still = (failed_still_fn)imp;
+	}
+	if (replace("BWStillImageCoordinatorNode", "captureStream:stillImageCaptureError:", "v@:@i", (IMP)wrap_coord_err, &imp)) {
+		orig_coord_err = (coord_err_fn)imp;
 	}
 }
 

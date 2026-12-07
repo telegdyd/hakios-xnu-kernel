@@ -81,6 +81,8 @@ hakios_camera_say(const char *format, ...)
 
 typedef struct OpaqueCMBaseObject *CMBaseObjectRef;
 typedef const void *CMBaseClassID;
+static CMBaseObjectRef all_streams[3];  /* the device's: back, front, back ultra-wide */
+static int dual_selected;               /* BackWideDual: 0 = Back Wide (IMX789/OV08A10), 2 = Back Ultra-Wide (S5KJN1SQ03) */
 
 struct base_class {
 	uint64_t        version;
@@ -108,6 +110,10 @@ struct stream_class {
 	OSStatus        (*stop)(CMBaseObjectRef);
 	OSStatus        (*add_attachments)(CMBaseObjectRef, CMSampleBufferRef, CFDictionaryRef);
 };
+struct sync_group_class {
+	uint64_t        version;                /* 1 */
+	OSStatus        (*stop)(CMBaseObjectRef);
+};
 struct vtable {
 	const void *    reserved;
 	const struct base_class *base;
@@ -122,8 +128,12 @@ static OSStatus (*derived_create)(CFAllocatorRef, const struct vtable *, CMBaseC
 static void *(*derived_storage)(CMBaseObjectRef);
 static CMBaseClassID (*device_class_id)(void);
 static CMBaseClassID (*stream_class_id)(void);
+static CMBaseClassID (*sync_group_class_id)(void);
 static CFStringRef port_back;           /* kFigCapturePortType_BackFacingCamera */
 static CFStringRef port_front;          /* kFigCapturePortType_FrontFacingCamera */
+static CFStringRef port_super_wide;     /* kFigCapturePortType_BackFacingSuperWideCamera */
+static uint32_t sensor_uw = HAKIOS_CAMERA_NONE;
+static uint32_t sensor_tele = HAKIOS_CAMERA_NONE;
 
 /*
  * The frames' metadata: what H10ISP's stream attaches to every frame (a dictionary under
@@ -168,10 +178,39 @@ find_functions(void)
 	derived_storage = dlsym(RTLD_DEFAULT, "CMBaseObjectGetDerivedStorage");
 	device_class_id = dlsym(RTLD_DEFAULT, "FigCaptureDeviceGetClassID");
 	stream_class_id = dlsym(RTLD_DEFAULT, "FigCaptureStreamGetClassID");
+	sync_group_class_id = dlsym(RTLD_DEFAULT, "FigCaptureSynchronizedStreamsGroupGetClassID");
 	port = dlsym(RTLD_DEFAULT, "kFigCapturePortType_BackFacingCamera");
 	port_back = port != NULL ? *port : NULL;
 	port = dlsym(RTLD_DEFAULT, "kFigCapturePortType_FrontFacingCamera");
 	port_front = port != NULL ? *port : NULL;
+	port = dlsym(RTLD_DEFAULT, "kFigCapturePortType_BackFacingSuperWideCamera");
+	port_super_wide = port != NULL ? *port : NULL;
+	{
+		char cams[128] = "";
+		size_t cams_len = sizeof(cams);
+		if (sysctlbyname("kern.hakios.cameras", cams, &cams_len, NULL, 0) == 0) {
+			char *p = cams;
+			while (*p != '\0') {
+				unsigned long num = strtoul(p, &p, 10);
+				if (*p == ':' && num > 0) {
+					p++;
+					const char *chip = p;
+					while (*p != '\0' && *p != ',') {
+						p++;
+					}
+					size_t n = (size_t)(p - chip);
+					if (n == 10 && strncmp(chip, "s5kjn1sq03", 10) == 0) {
+						sensor_uw = (uint32_t)(num - 1);
+					} else if (n == 7 && strncmp(chip, "ov08a10", 7) == 0) {
+						sensor_tele = (uint32_t)(num - 1);
+					}
+				}
+				if (*p == ',') {
+					p++;
+				}
+			}
+		}
+	}
 	port = dlsym(RTLD_DEFAULT, "kFigCaptureSampleBufferAttachmentKey_MetadataDictionary");
 	md_attachment = port != NULL ? *port : NULL;
 	for (int i = 0; i < MD_KEYS; i++) {
@@ -293,6 +332,7 @@ static const struct prop stream_props[] = {
 	{ "SupportedFormatsArray", "Collection", "ReadOnly" }, { "FocalLength", "Number", "ReadOnly" },
 	{ "LensFNumber", "Number", "ReadOnly" }, { "PixelSize", "Number", "ReadOnly" },
 	{ "MaxZoomFactor", "Number", "ReadOnly" }, { "SupportedColorSpaces", "Collection", "ReadOnly" },
+	{ "SynchronizedStreamsSecondaryStreamConfiguration", "Collection", "ReadWrite" },
 	{ "HasAutoFocusPositionSensor", "Boolean", "ReadOnly" }, { "Clock", "Clock", "ReadOnly" },
 	{ "FormatIndex", "Number", "ReadWrite" }, { "MinimumFrameRate", "Number", "ReadWrite" }, { "MaximumFrameRate", "Number", "ReadWrite" },
 	{ "MaximumAllowedFrameRate", "Number", "ReadWrite" }, { "VideoOutputConfigurations", "Collection", "ReadWrite" },
@@ -300,7 +340,8 @@ static const struct prop stream_props[] = {
 	{ "DeferAdditionOfAttachments", "Boolean", "ReadWrite" }, { "TorchLevel", "Number", "ReadWrite" },
 	{ "HighCurrentTorchEnabled", "Boolean", "ReadWrite" }, { "ColorSpace", "Number", "ReadWrite" }, { "ZoomFactor", "Number", "ReadWrite" },
 	{ "ExposureBias", "Number", "ReadWrite" }, { "DeviceOrientation", "Number", "ReadWrite" }, { "FlashMode", "Number", "ReadWrite" },
-	{ "StillImageCaptureNow", "Collection", "WriteOnly" }, { "LockAENow", "Boolean", "WriteOnly" }, { "UnlockAENow", "Boolean", "WriteOnly" },
+	{ "StillImageCaptureNow", "Collection", "WriteOnly" }, { "TimeMachinePTSRange", "Collection", "ReadOnly" },
+	{ "LockAENow", "Boolean", "WriteOnly" }, { "UnlockAENow", "Boolean", "WriteOnly" },
 	{ "LockAWBNow", "Boolean", "WriteOnly" }, { "UnlockAWBNow", "Boolean", "WriteOnly" }, { "MaxIntegrationTime", "Number", "ReadWrite" },
 	{ "AEMaxGain", "Number", "ReadWrite" }, { "AEMinGain", "Number", "ReadWrite" }, { "FaceDetectionEnabled", "Boolean", "ReadWrite" },
 	{ "VideoRecordingInProgress", "Boolean", "ReadWrite" }, { "MemoryPoolID", "Number", "ReadWrite" },
@@ -471,6 +512,7 @@ static const char *const output_names[OUTPUTS] = { "PrimaryScaler", "SecondarySc
 
 static const struct camera {
 	bool            front;          /* the front camera (else the back one) */
+	bool            super_wide;     /* back ultra-wide camera */
 	const char      *name, *unique_id;
 	double          focal_length, f_number, pixel_size, fov;
 	struct fmt      formats[FORMATS];       /* those there are (width 0 after the last) */
@@ -482,34 +524,48 @@ static const struct camera {
 	 * Preview Scaler's picture 16x16 and every transfer -21774 (a dark preview).
 	 */
 	uint32_t        module_sensor_id;
-} cameras[2] = {
+} cameras[3] = {
 #ifdef HAKIOS_IOS27
 	/*
 	 * Darwin 26/27: the identity is an iPhone 11 (iPhone12,1), so the formats are N104's, from
 	 * CMCapture.framework/N104/AVCaptureSession.plist: "Photo", "Video-FullSensor-FES-30" (1080p and 720p at
 	 * 30 and the High preset), "Video-60" (back) or "Video-30" (front: UHD). None of D22's would match.
 	 */
-	{ false, "Back Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:0", 4.25, 1.8, 1.4, 68.0,
+	{ false, false, "Back Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:0", 4.25, 1.8, 1.4, 68.0,
 	/* ("Photo" and its FES companion first: Camera.app's 12MP format takes the companion, whose still is 4032x3024) */
 	  { { 4224, 3168, 60, true, 0, 0, 4032, 3024 }, { 4224, 3168, 30, true, 2304, 1728, 4032, 3024 },
 	    { 4224, 3168, 30, true, 2304, 1728, 4224, 2376 }, { 4224, 2384, 60, true, 0, 0, 4224, 2376 } },
 	  0x0503 },       /* N104's DefaultSensorIDs */
-	{ true, "Front Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:1", 2.71, 2.2, 1.0, 70.0,
+	{ true, false, "Front Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:1", 2.71, 2.2, 1.0, 70.0,
 	  { { 4032, 3024, 30, true, 0, 0, 4032, 3024 }, { 4032, 3024, 30, true, 2304, 1648, 4032, 3024 },
 	    { 4032, 3024, 30, true, 2112, 1584, 4032, 2268 }, { 4032, 2272, 30, true, 0, 0, 4032, 2268 } }, 0x0514 },
+	{ false, true, "Back Ultra Wide Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:5", 1.54, 2.4, 1.0, 115.0,
+	  { { 4224, 3024, 30, true, 0, 0, 4032, 3024 }, { 4224, 3024, 30, true, 2304, 1648, 4032, 3024 },
+	    { 4224, 3024, 30, true, 2304, 1648, 4224, 2376 }, { 4224, 2384, 60, true, 0, 0, 4224, 2376 } }, 0x0372 },
 #else
-	{ false, "Back Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:0", 4.0, 1.8, 1.22, 65.0,
+	{ false, false, "Back Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:0", 4.0, 1.8, 1.22, 65.0,
 	  { { 4032, 3024, 30 }, { 4224, 2376, 60 } } },        /* "Photo", "Video-60" */
-	{ true, "Front Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:1", 2.87, 2.2, 1.0, 70.0,
+	{ true, false, "Front Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:1", 2.87, 2.2, 1.0, 70.0,
 	  { { 3088, 2320, 30 }, { 3840, 2160, 30 } } },        /* "Photo", "Video-30" */
+	{ false, true, "Back Ultra Wide Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:5", 1.54, 2.4, 1.0, 115.0,
+	  { { 4032, 3024, 30 }, { 4224, 2376, 60 } } },
 #endif
 };
 
-/* the kernel's sensor whose frames a camera shows: the board's; a phone with no front camera gives the back one's */
+/* the kernel's sensor whose frames a camera shows: the board's; back wide hands off to telephoto at >= 3x zoom */
 static uint32_t
-sensor_of(const struct camera *camera, const struct hakios_camera_frame *head)
+sensor_of(const struct camera *camera, const struct hakios_camera_frame *head, float zoom)
 {
-	return camera->front && head->darwin_front != HAKIOS_CAMERA_NONE ? head->darwin_front : head->darwin_back;
+	if (camera->front && head->darwin_front != HAKIOS_CAMERA_NONE) {
+		return head->darwin_front;
+	}
+	if (camera->super_wide && sensor_uw != HAKIOS_CAMERA_NONE) {
+		return sensor_uw;
+	}
+	if (!camera->front && !camera->super_wide && sensor_tele != HAKIOS_CAMERA_NONE && zoom >= 3.0f) {
+		return sensor_tele;
+	}
+	return head->darwin_back;
 }
 
 /* ExposureBias is an unsigned 8.8 gain. The optional command ID is echoed on an applied frame. */
@@ -681,6 +737,13 @@ stream_copy_property(CMBaseObjectRef o, CFStringRef key, CFAllocatorRef allocato
 		 * (0, 100) is accepted.
 		 */
 		value = number_f(s->camera->pixel_size);
+	} else if (key_is(key, "CameraViewMatrix")) {
+		static const float eye4[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
+		value = CFDataCreate(NULL, (const UInt8 *)eye4, sizeof(eye4));
+	} else if (key_is(key, "SynchronizedStreamsSecondaryStreamConfiguration")) {
+		value = CFDictionaryCreate(NULL, NULL, NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+	} else if (key_is(key, "TimeMachinePTSRange")) {
+		value = CFDictionaryCreate(NULL, NULL, NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
 	} else if (key_is(key, "MaxZoomFactor")) {
 		value = number_f(MAX_ZOOM);
 	} else if (key_is(key, "ZoomFactor")) {
@@ -803,9 +866,15 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 		}
 		zoom = !(zoom >= 1) ? 1 : zoom > MAX_ZOOM ? MAX_ZOOM : zoom;        /* (NaN: 1, not a NaN crop) */
 		if (fabs(zoom - s->zoom) >= 0.25 || (zoom == 1) != (s->zoom == 1)) {
-			say("stream: zoom %.2fx", zoom);
+			say("stream: %s zoom %.2fx", s->camera->name, zoom);
 		}
 		s->zoom = (float)zoom;
+		if (s->camera->super_wide) {
+			int want = zoom < 1.25 ? 2 : 0;
+			if (__atomic_exchange_n(&dual_selected, want, __ATOMIC_ACQ_REL) != want) {
+				say("sync_group: zoom %.2fx -> %s", zoom, want == 2 ? "Back Ultra Wide Camera" : "Back Camera");
+			}
+		}
 		return 0;
 	}
 	if (key_is(key, "MinimumFrameRate") || key_is(key, "MaximumFrameRate")) {
@@ -877,9 +946,9 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 		 * each ask.
 		 */
 		pthread_mutex_lock(&s->lock);
-		s->stills_wanted++;
+		s->stills_wanted += 3;
 		pthread_mutex_unlock(&s->lock);
-		say_once("stream: a photograph asked for", key, value);
+		say("stream: StillImageCaptureNow (%s, stills_wanted=%u)", s->camera->name, s->stills_wanted);
 		return 0;
 	}
 	if (key_is(key, "VideoOutputsColorInfo")) {
@@ -1272,6 +1341,37 @@ output_buffer(struct output *out)
 		pool = (CVPixelBufferPoolRef)value;
 	}
 	if (pool == NULL) {
+		if (strcmp(out->name, "StillImage") == 0) {
+			int64_t w = 4032, h = 3024, pf = PF_420F;
+			if (out->config != NULL) {
+				CFTypeRef v;
+				if ((v = CFDictionaryGetValue(out->config, CFSTR("Width"))) != NULL && CFGetTypeID(v) == CFNumberGetTypeID()) {
+					CFNumberGetValue(v, kCFNumberSInt64Type, &w);
+				}
+				if ((v = CFDictionaryGetValue(out->config, CFSTR("Height"))) != NULL && CFGetTypeID(v) == CFNumberGetTypeID()) {
+					CFNumberGetValue(v, kCFNumberSInt64Type, &h);
+				}
+				if ((v = CFDictionaryGetValue(out->config, CFSTR("PixelFormat"))) != NULL && CFGetTypeID(v) == CFNumberGetTypeID()) {
+					CFNumberGetValue(v, kCFNumberSInt64Type, &pf);
+				}
+			}
+			CFDictionaryRef empty = CFDictionaryCreate(NULL, NULL, NULL, 0,
+			    &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+			const void *ak[1] = { kCVPixelBufferIOSurfacePropertiesKey };
+			const void *av[1] = { empty };
+			CFDictionaryRef attrs = CFDictionaryCreate(NULL, ak, av, 1,
+			    &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+			CVReturn rc = CVPixelBufferCreate(NULL, (size_t)w, (size_t)h, (OSType)pf, attrs, &pb);
+			CFRelease(attrs);
+			CFRelease(empty);
+			if (!out->said_shape) {
+				out->said_shape = true;
+				say("StillImage: no graph pool, allocated %lldx%lld %c%c%c%c IOSurface buffer (rc=%d)",
+				    (long long)w, (long long)h, (int)((pf >> 24) & 255), (int)((pf >> 16) & 255),
+				    (int)((pf >> 8) & 255), (int)(pf & 255), (int)rc);
+			}
+			return rc == kCVReturnSuccess ? pb : NULL;
+		}
 		if (!out->said_shape) {
 			out->said_shape = true;
 			say("%s: no pool of the graph's in the configuration: no pictures", out->name);
@@ -1332,7 +1432,7 @@ md_put(CFMutableDictionaryRef m, int key, CFTypeRef value)
 /* the frame's metadata, as H10ISP's stream gives them (see md_names) */
 static CFDictionaryRef
 frame_metadata(const struct isp *isp, const struct hakios_camera_frame *f, const struct isp_stats *st, CFStringRef port,
-    bool ae_locked, bool af_locked, bool focusing, struct exposure_bias bias)
+    bool ae_locked, bool af_locked, bool focusing, struct exposure_bias bias, float reported_zoom)
 {
 	CFMutableDictionaryRef m;
 	double exposure = f->exposure_lines * (double)f->line_ns / 1e9, analog = f->gain_unity ? (double)f->gain / f->gain_unity : 1;
@@ -1371,7 +1471,7 @@ frame_metadata(const struct isp *isp, const struct hakios_camera_frame *f, const
 	 * (-[BWMultiStreamCameraSourceNode _ispAppliedZoomFactorFromSampleBufferMetadataDictionary:outputIndex:])
 	 * and would make up the rest of what was asked for itself; without it, a zoomed preview stood still.
 	 */
-	md_put(m, MD_ZOOM, number_f(isp->zoom));
+	md_put(m, MD_ZOOM, number_f(reported_zoom));
 	return m;
 }
 
@@ -2015,8 +2115,17 @@ worker(void *context)
 	size_t board_size = sizeof(board);
 	isp.fit_preview = sysctlbyname("hw.board.name", board, &board_size, NULL, 0) == 0 && strcmp(board, "negroni") == 0;
 #endif
+	CMBaseObjectRef partner_obj = (o == all_streams[0]) ? all_streams[2] : (o == all_streams[2]) ? all_streams[0] : NULL;
+	struct stream *partner = partner_obj != NULL ? stream_of(partner_obj) : NULL;
+
 	while (__atomic_load_n(&s->running, __ATOMIC_ACQUIRE) && failures < 5) {
 		ssize_t n;
+		bool co_running = partner != NULL && __atomic_load_n(&partner->running, __ATOMIC_ACQUIRE);
+		struct stream *active = s;
+		if (co_running) {
+			int sel = __atomic_load_n(&dual_selected, __ATOMIC_ACQUIRE);
+			active = (sel == 2 && all_streams[2] != NULL) ? stream_of(all_streams[2]) : stream_of(all_streams[0]);
+		}
 
 		if (buffer == NULL) {
 			n = read(device, &head, sizeof(head));
@@ -2029,17 +2138,19 @@ worker(void *context)
 				}
 				continue;
 			}
-			if (head.sensor != sensor_of(s->camera, &head)) {
+			uint32_t want = sensor_of(active->camera, &head, active->zoom);
+			if (head.sensor != want) {
 				/* another camera's frames (the kernel's last sensor): changed, and the next ones are this one's */
 				if (!switched) {
-					struct hakios_camera_command c = { .command = HAKIOS_CAMERA_SENSOR, .a = sensor_of(s->camera, &head), .b = ~0u };
+					struct hakios_camera_command c = { .command = HAKIOS_CAMERA_SENSOR, .a = want, .b = ~0u };
 
 					switched = true;
-					say("the kernel's frames are camera %u's: to %u, the %s", head.sensor, c.a, s->camera->name);
+					say("the kernel's frames are camera %u's: to %u, the %s", head.sensor, c.a, active->camera->name);
 					(void)write(device, &c, sizeof(c));
 				}
 				continue;
 			}
+			switched = false;
 			/*
 			 * (a header that no buffer is to be sized from, or whose frame the ISP would read past the end of: anything
 			 * but RAW10, too small, or lines too short for their pixels -- any stride of at least the width was taken
@@ -2065,7 +2176,7 @@ worker(void *context)
 				say("no memory for a frame of %zu bytes", bytes);
 				break;
 			}
-			say("frames of %ux%u from the kernel (the %s)", head.width, head.height, s->camera->name);
+			say("frames of %ux%u from the kernel (the %s)", head.width, head.height, active->camera->name);
 			continue;
 		}
 		n = read(device, buffer, bytes);
@@ -2142,8 +2253,24 @@ worker(void *context)
 			}
 		}
 		isp_awb(&isp, &st);
+		uint32_t want = sensor_of(active->camera, f, active->zoom);
+		if (f->sensor != want) {
+			struct hakios_camera_command c = { .command = HAKIOS_CAMERA_SENSOR, .a = want, .b = ~0u };
+			say("stream: %s zoom %.2fx switching sensor %u -> %u", active->camera->name, active->zoom, f->sensor, want);
+			(void)write(device, &c, sizeof(c));
+			free(buffer);
+			buffer = NULL;
+			has_preview = false;
+			memset(&ife_iq, 0, sizeof(ife_iq));
+			switched = true;
+			continue;
+		}
 		if (f->sensor != tuned_for) {
 			tuned_for = f->sensor;
+			lux = -1;
+			cct = -1;
+			isp.asked = false;
+			memset(&af, 0, sizeof(af));
 			load_tuning(&isp, f);
 		}
 		/*
@@ -2153,7 +2280,7 @@ worker(void *context)
 		lux = lux < 0 ? lux_index(&isp, f) : lux * 0.9f + lux_index(&isp, f) * 0.1f;
 		cct = cct < 0 ? colour_temperature(&isp) : cct * 0.97f + colour_temperature(&isp) * 0.03f;
 		isp_tune(&isp, lux, cct);
-		isp.zoom = s->zoom;
+		isp.zoom = (f->sensor == sensor_tele && sensor_tele != HAKIOS_CAMERA_NONE) ? fmaxf(1.0f, active->zoom / 3.0f) : active->zoom;
 		isp.turned = f->upside_down;
 		float bias = log2f(requested_bias.gain / 256.0f);
 		if (ae_locked && !was_ae_locked) {
@@ -2195,7 +2322,7 @@ worker(void *context)
 		af_frame(device, &af, f, raw, window, af_locked, af_now);
 		s->frames++;
 
-		CFDictionaryRef metadata = frame_metadata(&isp, f, &st, s->port, ae_locked, af_locked, af.state >= AF_CLIMB, applied_bias);
+		CFDictionaryRef metadata = frame_metadata(&isp, f, &st, active->port, ae_locked, af_locked, af.state >= AF_CLIMB, applied_bias, active->zoom);
 
 		/*
 		 * Only once the graph has started the stream. Its PixelBufferHandler blocks hand the buffer
@@ -2205,28 +2332,31 @@ worker(void *context)
 		 * before that are read and thrown away, which is also what settles the exposure.
 		 */
 		if (metadata != NULL) {
-			pthread_mutex_lock(&s->metadata_lock);
-			if (s->metadata != NULL) {
-				CFRelease(s->metadata);
+			pthread_mutex_lock(&active->metadata_lock);
+			if (active->metadata != NULL) {
+				CFRelease(active->metadata);
 			}
-			s->metadata = CFRetain(metadata);
-			pthread_mutex_unlock(&s->metadata_lock);
+			active->metadata = CFRetain(metadata);
+			pthread_mutex_unlock(&active->metadata_lock);
 		}
+		struct stream *other = co_running ? (active == s ? partner : s) : NULL;
+		bool need_still_icp = (active->graph_running && active->stills_wanted >= 3) ||
+		    (other != NULL && other->graph_running && other->stills_wanted >= 3);
 		/* The photograph's BPS and IPE pass, before the stream lock: it takes a few hundred milliseconds. */
 		struct hakios_camera_frame icp_f;
-		const uint8_t *icp = s->graph_running && s->stills_wanted > 0 && !s->camera->front && f->width == 4000 && f->height == 3008 ?
+		const uint8_t *icp = need_still_icp && !active->camera->front && f->width == 4000 && f->height == 3008 ?
 		    icp_still(&isp, f, raw, &icp_f) : NULL;
-		pthread_mutex_lock(&s->lock);
-		if (s->graph_running) {
-			if (s->graph_first_seq == 0) {
-				s->graph_first_seq = f->sequence;
-				s->graph_started_at = mach_absolute_time();
+		pthread_mutex_lock(&active->lock);
+		if (active->graph_running) {
+			if (active->graph_first_seq == 0) {
+				active->graph_first_seq = f->sequence;
+				active->graph_started_at = mach_absolute_time();
 			}
-			s->graph_last_seq = f->sequence;
-			s->graph_frames++;
+			active->graph_last_seq = f->sequence;
+			active->graph_frames++;
 		}
-		for (int i = 0; s->graph_running && i < OUTPUTS; i++) {
-			struct output *out = &s->out[i];
+		for (int i = 0; active->graph_running && i < OUTPUTS; i++) {
+			struct output *out = &active->out[i];
 
 			/*
 			 * The scalers' outputs are the moving picture and are given every frame. The still image
@@ -2238,39 +2368,83 @@ worker(void *context)
 			if (out->handler == NULL || out->config == NULL || !(out->enabled || i == 0)) {
 				continue;
 			}
-			if (still && s->stills_wanted == 0) {
+			if (still && active->stills_wanted == 0) {
 				continue;
 			}
 			/* (a photograph is given only when it went: one asked for and dropped -- no buffer free -- is asked for still) */
 			/* the CPU's stills where the IFE would blow out the same frame's highlights */
 			const uint8_t *processed = preview_using_raw || (still && !native_ife) ? NULL : preview;
 			still_from_icp = still && icp != NULL;
-			bool delivered = still_from_icp ? deliver(s, out, &isp, &icp_f, raw, icp, metadata) :
-			    deliver(s, out, &isp, f, raw, processed, metadata);
+			bool delivered = still_from_icp ? deliver(active, out, &isp, &icp_f, raw, icp, metadata) :
+			    deliver(active, out, &isp, f, raw, processed, metadata);
 			still_from_icp = false;
 			if (still && delivered) {
-				s->stills_wanted--;
-				say("the photograph is given (%llu so far)", (unsigned long long)++s->stills_given);
+				active->stills_wanted--;
+				say("the photograph is given (%llu so far, %s)", (unsigned long long)++active->stills_given, active->camera->name);
 			}
 		}
-		if (s->graph_running && s->graph_frames > 0 && s->graph_frames % 150 == 0) {
+		if (active->graph_running && active->graph_frames > 0 && active->graph_frames % 150 == 0) {
 			static mach_timebase_info_data_t tb;
 			if (tb.denom == 0) {
 				mach_timebase_info(&tb);
 			}
-			double secs = (double)(mach_absolute_time() - s->graph_started_at) * tb.numer / tb.denom / 1e9;
-			uint64_t deliv = s->out[0].delivered - s->graph_delivered_at_start;
-			uint64_t ref = s->out[0].refused - s->graph_refused_at_start;
-			uint64_t rns = s->out[0].render_ns - s->graph_render_ns_at_start;
-			uint64_t rcnt = s->out[0].render_count - s->graph_render_count_at_start;
-			uint64_t span = s->graph_last_seq >= s->graph_first_seq ? s->graph_last_seq - s->graph_first_seq + 1 : s->graph_frames;
-			uint64_t skipped = span > s->graph_frames ? span - s->graph_frames : 0;
+			double secs = (double)(mach_absolute_time() - active->graph_started_at) * tb.numer / tb.denom / 1e9;
+			uint64_t deliv = active->out[0].delivered - active->graph_delivered_at_start;
+			uint64_t ref = active->out[0].refused - active->graph_refused_at_start;
+			uint64_t rns = active->out[0].render_ns - active->graph_render_ns_at_start;
+			uint64_t rcnt = active->out[0].render_count - active->graph_render_count_at_start;
+			uint64_t span = active->graph_last_seq >= active->graph_first_seq ? active->graph_last_seq - active->graph_first_seq + 1 : active->graph_frames;
+			uint64_t skipped = span > active->graph_frames ? span - active->graph_frames : 0;
 			say("preview: %.2f fps over %.2f s (%llu delivered, %llu skipped, %llu refused, seq %llu..%llu, render avg %.1f ms)",
 			    secs > 0 ? (double)deliv / secs : 0.0, secs, (unsigned long long)deliv, (unsigned long long)skipped,
-			    (unsigned long long)ref, (unsigned long long)s->graph_first_seq, (unsigned long long)s->graph_last_seq,
+			    (unsigned long long)ref, (unsigned long long)active->graph_first_seq, (unsigned long long)active->graph_last_seq,
 			    rcnt > 0 ? (double)rns / (double)rcnt / 1e6 : 0.0);
 		}
-		pthread_mutex_unlock(&s->lock);
+		pthread_mutex_unlock(&active->lock);
+		if (other != NULL) {
+			pthread_mutex_lock(&other->lock);
+			if (other->graph_running) {
+				bool need_prime = other->out[0].delivered == 0 && other->out[0].handler != NULL && other->out[0].config != NULL;
+				bool need_other_still = other->stills_wanted > 0;
+				if (need_prime || need_other_still) {
+					CFDictionaryRef omd = frame_metadata(&isp, f, &st, other->port, ae_locked, af_locked,
+					    af.state >= AF_CLIMB, applied_bias, other->zoom);
+					if (omd != NULL) {
+						pthread_mutex_lock(&other->metadata_lock);
+						if (other->metadata != NULL) {
+							CFRelease(other->metadata);
+						}
+						other->metadata = CFRetain(omd);
+						pthread_mutex_unlock(&other->metadata_lock);
+					}
+					if (need_prime) {
+						const uint8_t *processed = preview_using_raw ? NULL : preview;
+						(void)deliver(other, &other->out[0], &isp, f, raw, processed, omd);
+					}
+					if (need_other_still) {
+						for (int i = 0; i < OUTPUTS; i++) {
+							struct output *out = &other->out[i];
+							if (strcmp(out->name, "StillImage") != 0 || out->handler == NULL || out->config == NULL) {
+								continue;
+							}
+							const uint8_t *processed = preview_using_raw || !native_ife ? NULL : preview;
+							still_from_icp = icp != NULL;
+							bool delivered = still_from_icp ? deliver(other, out, &isp, &icp_f, raw, icp, omd) :
+							    deliver(other, out, &isp, f, raw, processed, omd);
+							still_from_icp = false;
+							if (delivered) {
+								other->stills_wanted--;
+								say("the photograph is given (%llu so far, %s)", (unsigned long long)++other->stills_given, other->camera->name);
+							}
+						}
+					}
+					if (omd != NULL) {
+						CFRelease(omd);
+					}
+				}
+			}
+			pthread_mutex_unlock(&other->lock);
+		}
 		if (metadata != NULL) {
 			CFRelease(metadata);
 		}
@@ -2307,7 +2481,7 @@ worker(void *context)
  * takes a moment to settle and the exposure longer), the second only when the graph starts the
  * stream itself (`graph` true, the FigCaptureStream start method).
  */
-static CMBaseObjectRef all_streams[2];  /* the device's, back and front */
+/* (all_streams declared above) */
 /*
  * The starts and stops of both streams, one at a time, each whole: they come from the capture graph's threads,
  * the device's RequestStreams and the streams' finalizing, and a start stops the other stream's frames. Two at
@@ -2357,14 +2531,37 @@ stream_begin(CMBaseObjectRef o, bool graph)
 		pthread_mutex_unlock(&run_lock);
 		return ERR_NOT_AVAILABLE;
 	}
+	/* BackWideDual: Back + BackSuperWide co-run on a single /dev/hakios-camera worker */
+	CMBaseObjectRef partner_obj = (o == all_streams[0]) ? all_streams[2] : (o == all_streams[2]) ? all_streams[0] : NULL;
+	struct stream *partner = partner_obj != NULL ? stream_of(partner_obj) : NULL;
+	if (graph && partner != NULL && partner->worker_started && !__atomic_load_n(&partner->worker_done, __ATOMIC_ACQUIRE)) {
+		pthread_mutex_lock(&s->lock);
+		s->graph_running = true;
+		s->graph_frames = 0;
+		s->graph_first_seq = 0;
+		s->graph_last_seq = 0;
+		s->graph_started_at = 0;
+		s->graph_delivered_at_start = s->out[0].delivered;
+		s->graph_refused_at_start = s->out[0].refused;
+		s->graph_render_ns_at_start = s->out[0].render_ns;
+		s->graph_render_count_at_start = s->out[0].render_count;
+		pthread_mutex_unlock(&s->lock);
+		__atomic_store_n(&s->running, true, __ATOMIC_RELEASE);
+		say("stream: %s co-running with %s (BackWideDual)", s->camera->name, partner->camera->name);
+		pthread_mutex_unlock(&run_lock);
+		return 0;
+	}
 	/* one camera at a time: the kernel gives one sensor's frames (the other stream's worker stopped first) */
-	for (int i = 0; i < 2; i++) {
+	for (int i = 0; i < 3; i++) {
 		struct stream *other = all_streams[i] != NULL && all_streams[i] != o ? stream_of(all_streams[i]) : NULL;
 
 		if (other != NULL && other->worker_started && !__atomic_load_n(&other->worker_done, __ATOMIC_ACQUIRE)) {
 			say("stream: the %s's frames stop for the %s's", other->camera->name, s->camera->name);
 			stream_stop_locked(all_streams[i]);
 		}
+	}
+	if (o == all_streams[0]) {
+		__atomic_store_n(&dual_selected, 0, __ATOMIC_RELEASE);
 	}
 	if (s->worker_started) {
 		/* (a worker that ended by itself: taken back before the next is made) */
@@ -2511,7 +2708,7 @@ stream_finalize(CMBaseObjectRef o)
 	/* (stopped and out of the streams' list in one go: the other stream's next start would look at it after it is freed) */
 	pthread_mutex_lock(&run_lock);
 	stream_stop_locked(o);
-	for (int i = 0; i < 2; i++) {
+	for (int i = 0; i < 3; i++) {
 		if (all_streams[i] == o) {
 			all_streams[i] = NULL;
 		}
@@ -2602,10 +2799,304 @@ stream_create(CFAllocatorRef allocator, const struct camera *camera, CFStringRef
 	return o;
 }
 
+/* ---- the synchronized streams group (BackWideDual: Back + BackSuperWide) ---------------------------- */
+
+static const struct prop sync_group_props[] = {
+	{ "SupportedStreams", "Collection", "ReadOnly" },
+	{ "ActiveStreams", "Collection", "ReadWrite" },
+	{ "BaseZoomFactorsByPortType", "Collection", "ReadWrite" },
+	{ "SynchronizationPrimaryStream", "Object", "ReadWrite" },
+	{ "PrimaryStreamConfiguration", "Collection", "ReadWrite" },
+	{ "PrimaryStreamConfigurationSupportedKeys", "Collection", "ReadOnly" },
+	{ "Extrinsics", "Collection", "ReadOnly" },
+	{ "CameraControlsMasterStream", "Object", "ReadWrite" },
+	{ "SupportedPropertiesDictionary", "Collection", "ReadOnly" },
+};
+
+struct sync_group {
+	CFArrayRef      supported_streams;
+	CFArrayRef      active_streams;
+	CFDictionaryRef base_zoom_factors;
+	CFDictionaryRef supported;
+	CMBaseObjectRef sync_master;
+	CMBaseObjectRef master_stream;
+	CFDictionaryRef master_config;
+	CFTypeRef       controls_master;
+};
+
+static OSStatus
+sync_group_copy_property(CMBaseObjectRef o, CFStringRef key, CFAllocatorRef allocator, void *out)
+{
+	struct sync_group *g = derived_storage(o);
+	CFTypeRef value = NULL;
+
+	(void)allocator;
+	if (key_is(key, "SupportedStreams")) {
+		value = CFRetain(g->supported_streams);
+	} else if (key_is(key, "ActiveStreams")) {
+		value = CFRetain(g->active_streams);
+	} else if (key_is(key, "BaseZoomFactorsByPortType")) {
+		value = CFRetain(g->base_zoom_factors);
+	} else if (key_is(key, "SynchronizationPrimaryStream")) {
+		value = g->sync_master ? CFRetain(g->sync_master) : NULL;
+		if (value == NULL) {
+			return ERR_NOT_AVAILABLE;
+		}
+	} else if (key_is(key, "PrimaryStreamConfiguration")) {
+		value = g->master_config ? CFRetain(g->master_config) : CFDictionaryCreate(NULL, NULL, NULL, 0,
+		    &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+	} else if (key_is(key, "PrimaryStreamConfigurationSupportedKeys")) {
+		const void *k[1] = { CFSTR("SecondaryStreamConfigurationByPortType") };
+		value = CFArrayCreate(NULL, k, 1, &kCFTypeArrayCallBacks);
+	} else if (key_is(key, "Extrinsics")) {
+		static const float eye4x3[12] = { 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0 };
+		CFMutableDictionaryRef ext = CFDictionaryCreateMutable(NULL, 2, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+		CFDataRef d = CFDataCreate(NULL, (const UInt8 *)eye4x3, sizeof(eye4x3));
+		if (port_back != NULL && port_super_wide != NULL && d != NULL) {
+			CFMutableDictionaryRef m_back = CFDictionaryCreateMutable(NULL, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+			CFMutableDictionaryRef m_uw = CFDictionaryCreateMutable(NULL, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+			CFDictionarySetValue(m_back, port_super_wide, d);
+			CFDictionarySetValue(m_uw, port_back, d);
+			CFDictionarySetValue(ext, port_back, m_back);
+			CFDictionarySetValue(ext, port_super_wide, m_uw);
+			CFRelease(m_back);
+			CFRelease(m_uw);
+		}
+		if (d != NULL) {
+			CFRelease(d);
+		}
+		value = ext;
+	} else if (key_is(key, "CameraControlsMasterStream")) {
+		value = g->controls_master ? CFRetain(g->controls_master) : (g->master_stream ? CFRetain(g->master_stream) : NULL);
+		if (value == NULL) {
+			return ERR_NOT_AVAILABLE;
+		}
+	} else if (key_is(key, "SupportedPropertiesDictionary")) {
+		value = CFRetain(g->supported);
+	} else {
+		say_once("sync_group: no answer for", key, NULL);
+		return ERR_NOT_AVAILABLE;
+	}
+	*(CFTypeRef *)out = value;
+	say_once("sync_group: copied", key, NULL);
+	return 0;
+}
+
+static CMBaseObjectRef
+sync_group_find_stream_in_dict(struct sync_group *g, CFDictionaryRef dict)
+{
+	if (dict == NULL || CFGetTypeID(dict) != CFDictionaryGetTypeID()) {
+		return NULL;
+	}
+	CFIndex n = CFDictionaryGetCount(dict);
+	if (n <= 0 || n > 16) {
+		return NULL;
+	}
+	const void *keys[16], *vals[16];
+	CFDictionaryGetKeysAndValues(dict, keys, vals);
+	CFIndex sn = CFArrayGetCount(g->supported_streams);
+	for (CFIndex i = 0; i < n; i++) {
+		for (CFIndex j = 0; j < sn; j++) {
+			const void *st = CFArrayGetValueAtIndex(g->supported_streams, j);
+			if (vals[i] == st) {
+				return (CMBaseObjectRef)st;
+			}
+		}
+	}
+	return NULL;
+}
+
+static OSStatus
+sync_group_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
+{
+	struct sync_group *g = derived_storage(o);
+
+	if (key_is(key, "ActiveStreams")) {
+		if (g->active_streams) {
+			CFRelease(g->active_streams);
+			g->active_streams = NULL;
+		}
+		if (value == NULL) {
+			g->active_streams = CFArrayCreate(NULL, NULL, 0, &kCFTypeArrayCallBacks);
+			say("sync_group: ActiveStreams (null -> 0)");
+			return 0;
+		}
+		CMBaseObjectRef items[4];
+		CFIndex n = 0;
+		if (CFGetTypeID(value) == CFArrayGetTypeID()) {
+			g->active_streams = CFRetain(value);
+			n = CFArrayGetCount(g->active_streams);
+			for (CFIndex i = 0; i < n && i < 4; i++) {
+				items[i] = (CMBaseObjectRef)CFArrayGetValueAtIndex(g->active_streams, i);
+			}
+		} else if (CFGetTypeID(value) == CFSetGetTypeID()) {
+			n = CFSetGetCount((CFSetRef)value);
+			if (n > 4) {
+				n = 4;
+			}
+			CFSetGetValues((CFSetRef)value, (const void **)items);
+			g->active_streams = CFArrayCreate(NULL, (const void **)items, n, &kCFTypeArrayCallBacks);
+		} else {
+			g->active_streams = CFArrayCreate(NULL, NULL, 0, &kCFTypeArrayCallBacks);
+			say_once("sync_group: ActiveStreams unexpected type", key, value);
+			return 0;
+		}
+		say("sync_group: ActiveStreams (%ld)", (long)n);
+		if (n == 1 && items[0] != NULL) {
+			g->master_stream = items[0];
+			__atomic_store_n(&dual_selected, items[0] == all_streams[2] ? 2 : 0, __ATOMIC_RELEASE);
+		}
+		return 0;
+	}
+	if (key_is(key, "BaseZoomFactorsByPortType")) {
+		if (value != NULL && CFGetTypeID(value) == CFDictionaryGetTypeID()) {
+			if (g->base_zoom_factors) {
+				CFRelease(g->base_zoom_factors);
+			}
+			g->base_zoom_factors = CFRetain(value);
+		}
+		return 0;
+	}
+	if (key_is(key, "PrimaryStreamConfiguration")) {
+		say_once("sync_group: PrimaryStreamConfiguration", key, value);
+		if (g->master_config) {
+			CFRelease(g->master_config);
+			g->master_config = NULL;
+		}
+		if (value != NULL && CFGetTypeID(value) == CFDictionaryGetTypeID()) {
+			g->master_config = CFRetain(value);
+			CMBaseObjectRef st = sync_group_find_stream_in_dict(g, g->master_config);
+			if (st != NULL && st != g->master_stream) {
+				g->master_stream = st;
+				int want = (st == all_streams[2]) ? 2 : 0;
+				__atomic_store_n(&dual_selected, want, __ATOMIC_RELEASE);
+				say("sync_group: master stream -> %s", stream_of(st)->camera->name);
+			}
+		}
+		return 0;
+	}
+	if (key_is(key, "SynchronizationPrimaryStream")) {
+		if (value != NULL) {
+			g->sync_master = (CMBaseObjectRef)value;
+		}
+		return 0;
+	}
+	if (key_is(key, "CameraControlsMasterStream")) {
+		if (g->controls_master) {
+			CFRelease(g->controls_master);
+		}
+		g->controls_master = value ? CFRetain(value) : NULL;
+		return 0;
+	}
+	say_once("sync_group: set (not used)", key, value);
+	return 0;
+}
+
+static OSStatus
+sync_group_stop(CMBaseObjectRef o)
+{
+	struct sync_group *g = derived_storage(o);
+	CFIndex n = g->supported_streams ? CFArrayGetCount(g->supported_streams) : 0;
+
+	say("sync_group: stop");
+	for (CFIndex i = 0; i < n; i++) {
+		CMBaseObjectRef st = (CMBaseObjectRef)CFArrayGetValueAtIndex(g->supported_streams, i);
+		if (st != NULL) {
+			(void)stream_stop(st);
+		}
+	}
+	return 0;
+}
+
+static OSStatus
+sync_group_invalidate(CMBaseObjectRef o)
+{
+	(void)o;
+	return 0;
+}
+
+static void
+sync_group_finalize(CMBaseObjectRef o)
+{
+	struct sync_group *g = derived_storage(o);
+
+	if (g->supported_streams) {
+		CFRelease(g->supported_streams);
+	}
+	if (g->active_streams) {
+		CFRelease(g->active_streams);
+	}
+	if (g->base_zoom_factors) {
+		CFRelease(g->base_zoom_factors);
+	}
+	if (g->supported) {
+		CFRelease(g->supported);
+	}
+	if (g->master_config) {
+		CFRelease(g->master_config);
+	}
+	if (g->controls_master) {
+		CFRelease(g->controls_master);
+	}
+}
+
+static CFStringRef
+sync_group_description(CMBaseObjectRef o)
+{
+	(void)o;
+	return CFRetain(CFSTR("<HakiosSynchronizedStreamsGroup: BackWideDual>"));
+}
+
+static const struct base_class sync_group_base = {
+	1, sizeof(struct sync_group), NULL, sync_group_invalidate, sync_group_finalize, sync_group_description,
+	sync_group_copy_property, sync_group_set_property, NULL, NULL, NULL
+};
+static const struct sync_group_class sync_group_derived = { 1, sync_group_stop };
+static const struct vtable sync_group_vtable = { NULL, &sync_group_base, &sync_group_derived };
+
+static CMBaseObjectRef
+sync_group_create(CFAllocatorRef allocator, CMBaseObjectRef wide, CMBaseObjectRef super_wide)
+{
+	CMBaseObjectRef o = NULL;
+	struct sync_group *g;
+
+	if (sync_group_class_id == NULL ||
+	    derived_create(allocator, &sync_group_vtable, sync_group_class_id(), &o) != 0 || o == NULL) {
+		return NULL;
+	}
+	g = derived_storage(o);
+	memset(g, 0, sizeof(*g));
+	const void *both[2] = { wide, super_wide };
+	g->supported_streams = CFArrayCreate(NULL, both, 2, &kCFTypeArrayCallBacks);
+	const void *initial[1] = { wide };
+	g->active_streams = CFArrayCreate(NULL, initial, 1, &kCFTypeArrayCallBacks);
+	g->sync_master = wide;
+	g->master_stream = wide;
+	CFMutableDictionaryRef zooms = CFDictionaryCreateMutable(NULL, 2, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+	CFNumberRef z1 = number_f(1.0);
+	CFNumberRef z2 = number_f(2.0);
+	if (port_super_wide != NULL && z1 != NULL) {
+		CFDictionarySetValue(zooms, port_super_wide, z1);
+	}
+	if (port_back != NULL && z2 != NULL) {
+		CFDictionarySetValue(zooms, port_back, z2);
+	}
+	if (z1) {
+		CFRelease(z1);
+	}
+	if (z2) {
+		CFRelease(z2);
+	}
+	g->base_zoom_factors = zooms;
+	g->supported = supported(sync_group_props, sizeof(sync_group_props) / sizeof(sync_group_props[0]));
+	return o;
+}
+
 /* ---- the device ------------------------------------------------------------------------------------- */
 
 struct device {
 	CFArrayRef      streams;
+	CFArrayRef      sync_groups;
 	CFDictionaryRef supported;
 };
 
@@ -2623,7 +3114,7 @@ device_copy_property(CMBaseObjectRef o, CFStringRef key, CFAllocatorRef allocato
 	} else if (key_is(key, "SupportedPropertiesDictionary")) {
 		value = CFRetain(d->supported);
 	} else if (key_is(key, "SupportedSynchronizedStreamsGroups")) {
-		value = CFArrayCreate(NULL, NULL, 0, &kCFTypeArrayCallBacks);
+		value = d->sync_groups ? CFRetain(d->sync_groups) : CFArrayCreate(NULL, NULL, 0, &kCFTypeArrayCallBacks);
 	} else if (key_is(key, "SupportedISPProcessionSessionTypes")) {
 		/*
 		 * (Apple's spelling.) iOS 26/27's -[BWFigCaptureDevice supportsISPProcessingSessionType:error:] asks,
@@ -2668,11 +3159,24 @@ device_request_streams(CMBaseObjectRef o, CFArrayRef streams, CFDictionaryRef op
 	if (streams != NULL) {
 		CFIndex n = CFArrayGetCount(streams);
 
-		for (CFIndex i = 0; i < n; i++) {
-			CMBaseObjectRef st = (CMBaseObjectRef)CFArrayGetValueAtIndex(streams, i);
+		if (n == 1) {
+			CMBaseObjectRef st = (CMBaseObjectRef)CFArrayGetValueAtIndex(streams, 0);
 
 			if (st != NULL) {
 				(void)stream_begin(st, false);
+			}
+		} else if (n > 1) {
+			/* Multi-stream request (BackWideDual): start the Wide stream initially; ActiveStreams / MasterStream switches lenses. */
+			CMBaseObjectRef pick = (CMBaseObjectRef)CFArrayGetValueAtIndex(streams, 0);
+			for (CFIndex i = 0; i < n; i++) {
+				CMBaseObjectRef st = (CMBaseObjectRef)CFArrayGetValueAtIndex(streams, i);
+				if (st != NULL && !stream_of(st)->camera->front && !stream_of(st)->camera->super_wide) {
+					pick = st;
+					break;
+				}
+			}
+			if (pick != NULL) {
+				(void)stream_begin(pick, false);
 			}
 		}
 	}
@@ -2707,6 +3211,9 @@ device_finalize(CMBaseObjectRef o)
 	if (d->streams) {
 		CFRelease(d->streams);
 	}
+	if (d->sync_groups) {
+		CFRelease(d->sync_groups);
+	}
 	if (d->supported) {
 		CFRelease(d->supported);
 	}
@@ -2733,7 +3240,8 @@ OSStatus
 hakios_camera_device_create(CFAllocatorRef allocator, CFDictionaryRef options, CMBaseObjectRef *out)
 {
 	static bool found, usable;
-	CMBaseObjectRef device = NULL, stream[2];
+	CMBaseObjectRef device = NULL, stream[3] = { NULL, NULL, NULL };
+	CFIndex stream_count = 2;
 	struct device *d;
 
 	(void)options;
@@ -2751,23 +3259,56 @@ hakios_camera_device_create(CFAllocatorRef allocator, CFDictionaryRef options, C
 		CFRelease(stream[0]);
 		return ERR_UNSUPPORTED;
 	}
+	if (port_super_wide != NULL && sensor_uw != HAKIOS_CAMERA_NONE) {
+		stream[2] = stream_create(allocator, &cameras[2], port_super_wide);
+		if (stream[2] != NULL) {
+			stream_count = 3;
+		}
+	}
 	if (derived_create(allocator, &device_vtable, device_class_id(), &device) != 0 || device == NULL) {
-		CFRelease(stream[0]);
-		CFRelease(stream[1]);
+		for (CFIndex i = 0; i < stream_count; i++) {
+			CFRelease(stream[i]);
+		}
 		say("the device cannot be made");
 		return ERR_UNSUPPORTED;
 	}
 	d = derived_storage(device);
 	memset(d, 0, sizeof(*d));
-	d->streams = CFArrayCreate(NULL, (const void **)stream, 2, &kCFTypeArrayCallBacks);
+	d->streams = CFArrayCreate(NULL, (const void **)stream, stream_count, &kCFTypeArrayCallBacks);
+	if (stream_count == 3) {
+		CMBaseObjectRef grp = sync_group_create(allocator, stream[0], stream[2]);
+		if (grp != NULL) {
+			const void *garr[1] = { grp };
+			d->sync_groups = CFArrayCreate(NULL, garr, 1, &kCFTypeArrayCallBacks);
+			CFRelease(grp);
+		}
+	}
 	pthread_mutex_lock(&run_lock);
-	all_streams[0] = stream[0];             /* (kept by the device's array) */
-	all_streams[1] = stream[1];
+	for (CFIndex i = 0; i < 3; i++) {
+		all_streams[i] = i < stream_count ? stream[i] : NULL;
+	}
 	pthread_mutex_unlock(&run_lock);
 	d->supported = supported(device_props, sizeof(device_props) / sizeof(device_props[0]));
-	CFRelease(stream[0]);
-	CFRelease(stream[1]);
+	for (CFIndex i = 0; i < stream_count; i++) {
+		CFRelease(stream[i]);
+	}
 	*out = device;
-	say("the device made: two streams, the back camera and the front one");
+	say("the device made: %ld streams (back, front%s; uw=%u tele=%u, sync_groups=%ld)", (long)stream_count,
+	    stream_count == 3 ? ", back ultra-wide" : "", sensor_uw, sensor_tele,
+	    d->sync_groups ? (long)CFArrayGetCount(d->sync_groups) : 0L);
 	return 0;
+}
+
+void
+hakios_camera_trigger_uw_still(void)
+{
+	if (all_streams[2] == NULL) {
+		return;
+	}
+	struct stream *s = stream_of(all_streams[2]);
+	pthread_mutex_lock(&s->lock);
+	s->stills_wanted += 3;
+	unsigned w = s->stills_wanted;
+	pthread_mutex_unlock(&s->lock);
+	say("stream: BackSuperWide still triggered (stills_wanted=%u)", w);
 }

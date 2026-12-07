@@ -387,7 +387,20 @@ camera_app_init(void)
 	if (name == NULL || strcmp(name, "Camera") != 0 || layer == Nil) {
 		return;
 	}
-	one_camera_each_side();
+	/*
+	 * BackWideDual (0.5x Ultra-Wide + 1x Wide) is now advertised natively via SupportedSynchronizedStreamsGroups
+	 * when the board has an ultra-wide sensor (e.g. negroni's S5KJN1SQ03). Only fall back to single-camera
+	 * capabilities on boards without an ultra-wide sensor.
+	 */
+	{
+		char cams[128] = "";
+		size_t cams_len = sizeof(cams);
+		if (sysctlbyname("kern.hakios.cameras", cams, &cams_len, NULL, 0) != 0 || strstr(cams, "s5kjn1sq03") == NULL) {
+			one_camera_each_side();
+		} else {
+			say("hakios: Camera: BackWideDual enabled (0.5x ultra-wide + 1x wide)\n");
+		}
+	}
 	hook_mode_loupe(layer);
 	preview_class = objc_getClass("AVCaptureVideoPreviewLayer");
 	bounds = class_getInstanceMethod(layer, sel_registerName("setBounds:"));
