@@ -2445,7 +2445,7 @@ struct sensor_path {
 	struct clock_source sources[sizeof(sensor_sources) / sizeof(sensor_sources[0])];
 	bool pll_ours[sizeof(cam_plls) / sizeof(cam_plls[0])], pll_tried[sizeof(cam_plls) / sizeof(cam_plls[0])];
 	uint32_t gates, gdsc, saved_route, saved_qos[sizeof(rdi_qos) / sizeof(rdi_qos[0])];
-	bool gdsc_changed, routed;
+	bool gdsc_changed, routed, power_held, keep_power;
 	vm_offset_t cpas, top;
 	struct sensor_hw hw;
 	const struct cam_pll *plls; /* cam_plls unless set */
@@ -2488,10 +2488,13 @@ sensor_path_up(struct sensor_path *p)
 	    !p->hw.ife || !p->hw.phy) {
 		return false;
 	}
-	path_step(p, "MMCX, MXC and camera NoC votes");
-	cam_log("cam_probe: requesting %s\n", p->step);
-	if (!hakios_cam_power_vote(&p->power, HAKIOS_RPMH_CAMERA, true)) {
-		return false;
+	if (!p->power_held) {
+		path_step(p, "MMCX, MXC and camera NoC votes");
+		cam_log("cam_probe: requesting %s\n", p->step);
+		if (!hakios_cam_power_vote(&p->power, HAKIOS_RPMH_CAMERA, true)) {
+			return false;
+		}
+		p->power_held = true;
 	}
 	path_step(p, "Titan camera clocks");
 	if (!cam_clocks_up(cam)) {
@@ -2609,7 +2612,10 @@ sensor_path_down(struct sensor_path *p, bool *streaming)
 	if (cam->gcc && cam->camcc && cam->cci && cam->tlmm) {
 		restored = cam_restore(cam) && restored;
 	}
-	restored = hakios_cam_power_vote(&p->power, HAKIOS_RPMH_CAMERA, false) && restored;
+	if (!p->keep_power) {
+		restored = hakios_cam_power_vote(&p->power, HAKIOS_RPMH_CAMERA, false) && restored;
+		p->power_held = false;
+	}
 	unmap_registers(p->hw.phy, CSIPHY_SIZE);
 	unmap_registers(p->hw.ife, IFE_SIZE);
 	unmap_registers(p->top, 0x1000);
@@ -4167,7 +4173,9 @@ stream_irq_wait(uint32_t seen, uint32_t ms)
 {
 	assert_wait_timeout((event_t)&stream_irq.frames, THREAD_UNINT, ms, NSEC_PER_MSEC);
 	uint32_t now = __atomic_load_n(&stream_irq.frames, __ATOMIC_ACQUIRE);
-	if (now != seen || __atomic_load_n(&stream_irq.fault, __ATOMIC_ACQUIRE)) {
+	if (now != seen || __atomic_load_n(&stream_irq.fault, __ATOMIC_ACQUIRE) ||
+	    !__atomic_load_n(&stream_open, __ATOMIC_RELAXED) ||
+	    __atomic_load_n(&stream_target_sensor, __ATOMIC_RELAXED) != active_sensor) {
 		clear_wait(current_thread(), THREAD_AWAKENED);
 		return now;
 	}
@@ -4533,42 +4541,106 @@ stream_frames(const struct sensor_hw *hw, struct hakios_smmu_context *ctx, bool 
 	}
 }
 
+/* Persistent ring, SMMU context, and RPMh camera power vote kept across fast sensor switches. */
+struct stream_persist {
+	vm_offset_t kva;
+	vm_size_t size;
+	vm_size_t mapped;
+	struct hakios_smmu_context *ctx;
+	struct hakios_cam_power power;
+	bool power_held;
+};
+
+static vm_size_t
+stream_max_ring_size(void)
+{
+	vm_size_t max_size = 0;
+	unsigned count = hakios_board()->cameras.sensor_count;
+	unsigned back_idx = hakios_board()->cameras.darwin_sensor;
+	for (unsigned i = 0; i < count && i < 4; i++) {
+		if (!sensor_tabs[i].loaded) {
+			continue;
+		}
+		vm_size_t s = round_page((vm_size_t)STREAM_SLOTS * sensor_tabs[i].frame_bytes);
+		if (stream_ife_pref && i == back_idx) {
+			s += STREAM_SLOTS * stream_full.slot_bytes + FD_SLOT_BYTES;
+		}
+		if (s > max_size) {
+			max_size = s;
+		}
+	}
+	return max_size ? max_size : round_page(STREAM_RING_BYTES);
+}
+
+static void
+stream_persist_release(struct stream_persist *ps, bool safe)
+{
+	if (ps->power_held) {
+		(void)hakios_cam_power_vote(&ps->power, HAKIOS_RPMH_CAMERA, false);
+		ps->power_held = false;
+		bzero(&ps->power, sizeof(ps->power));
+	}
+	int unmap_error = ps->mapped && safe ? hakios_smmu_unmap(ps->ctx, IFE_IOVA, ps->mapped) : ps->mapped ? EBUSY : 0;
+	int release_error = ps->ctx && !unmap_error ? hakios_smmu_release(ps->ctx) : ps->ctx ? EBUSY : 0;
+	ps->ctx = NULL;
+	ps->mapped = 0;
+	if (ps->kva && safe && !unmap_error && !release_error) {
+		kmem_free(kernel_map, ps->kva, ps->size);
+	} else if (ps->kva) {
+		cam_log("cam_probe: stream: retaining persistent ring on release (unmap %d release %d)\n",
+		    unmap_error, release_error);
+	}
+	ps->kva = 0;
+	ps->size = 0;
+}
+
 /* One session. False if the teardown could leave DMA running: the camera then stays off. */
 static bool
-stream_session(void)
+stream_session(struct stream_persist *ps)
 {
 	bool ok = false, streaming = false, wm_stopped = true, torn_down = true;
 	uint64_t frames = 0, dropped = 0, started = stream_ms();
 	const char *step = "frame ring";
-	struct sensor_path p = { .plls = stream_ife ? pixel_plls : NULL };
+	struct sensor_path p = {
+		.plls = stream_ife ? pixel_plls : NULL,
+		.power = ps->power,
+		.power_held = ps->power_held,
+	};
 	struct ife_cdm cdm = { .idle = true };
 	bool cdm_released = true;
-	vm_size_t size = round_page(STREAM_RING_BYTES);
+	vm_size_t need = round_page(STREAM_RING_BYTES);
 	if (stream_ife) {
-		size += STREAM_SLOTS * stream_full.slot_bytes + FD_SLOT_BYTES;
+		need += STREAM_SLOTS * stream_full.slot_bytes + FD_SLOT_BYTES;
 	}
-	vm_size_t mapped = 0;
-	vm_offset_t kva = 0;
+	vm_size_t size = MAX(need, stream_max_ring_size());
 	int map_error = 0, unmap_error = 0, release_error = 0;
-	struct hakios_smmu_context *ctx = NULL;
-	if (kmem_alloc(kernel_map, &kva, size, KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
-		kva = 0;
-		goto out;
+	if (ps->kva && ps->ctx && ps->mapped >= need) {
+		cam_log("cam_probe: stream: ring of %lu KiB reused (fast switch, 0 ms)\n",
+		    (unsigned long)(ps->size / 1024));
+	} else {
+		if (ps->kva || ps->ctx) {
+			stream_persist_release(ps, true);
+		}
+		if (kmem_alloc(kernel_map, &ps->kva, size, KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+			ps->kva = 0;
+			goto out;
+		}
+		ps->size = size;
+		flush_dcache(ps->kva, (unsigned)size, FALSE);
+		step = "IFE stream claim";
+		ps->ctx = hakios_smmu_claim(IFE_SID, IFE_SID_MASK, IFE_IOVA, size, "camera IFE stream");
+		if (!ps->ctx) {
+			goto out;
+		}
+		step = "IFE mapping";
+		uint64_t ring_ms = stream_ms();
+		map_error = map_buffer(ps->ctx, IFE_IOVA, ps->kva, size, &ps->mapped);
+		if (map_error) {
+			goto out;
+		}
+		cam_log("cam_probe: stream: ring of %lu KiB allocated and claimed in %llu ms, mapped in %llu ms\n",
+		    (unsigned long)(size / 1024), ring_ms - started, stream_ms() - ring_ms);
 	}
-	flush_dcache(kva, (unsigned)size, FALSE);
-	step = "IFE stream claim";
-	ctx = hakios_smmu_claim(IFE_SID, IFE_SID_MASK, IFE_IOVA, size, "camera IFE stream");
-	if (!ctx) {
-		goto out;
-	}
-	step = "IFE mapping";
-	uint64_t ring_ms = stream_ms();
-	map_error = map_buffer(ctx, IFE_IOVA, kva, size, &mapped);
-	if (map_error) {
-		goto out;
-	}
-	cam_log("cam_probe: stream: ring of %lu KiB allocated and claimed in %llu ms, mapped in %llu ms\n",
-	    (unsigned long)(size / 1024), ring_ms - started, stream_ms() - ring_ms);
 	if (!sensor_path_up(&p)) {
 		step = p.step;
 		goto out;
@@ -4588,11 +4660,11 @@ stream_session(void)
 		stream_slot[i].sequence = 0;
 	}
 	stream_slot[0].state = SLOT_WRITING;
-	stream_ring = kva;
+	stream_ring = ps->kva;
 	lck_mtx_unlock(&stream_lock);
 	stream_limits(&lines, &gain, &frame_lines);
-	cam_log("cam_probe: stream: sensor path up in %llu ms, 486 table writes in %llu ms\n", up_ms - started,
-	    stream_ms() - up_ms);
+	cam_log("cam_probe: stream: sensor path up in %llu ms, %u table writes in %llu ms\n", up_ms - started,
+	    cam_init_count + cam_mode_count, stream_ms() - up_ms);
 	step = "lens";
 	ois_up(p.hw.cci);
 	af_up(p.hw.cci);
@@ -4663,7 +4735,7 @@ stream_session(void)
 		    stream_full.width, stream_full.height, stream_full.stride);
 	}
 	step = "frames";
-	ok = stream_frames(&p.hw, ctx, irq, &frames, &dropped);
+	ok = stream_frames(&p.hw, ps->ctx, irq, &frames, &dropped);
 out:
 	lck_mtx_lock(&stream_lock);
 	stream_streaming = false;
@@ -4713,10 +4785,37 @@ out:
 		af_park(p.hw.cci);
 	}
 	ois_park(p.hw.cci && p.routed ? p.hw.cci : 0);
+	lck_mtx_lock(&stream_lock);
+	bool fast_switch = ok && stream_open && stream_target_sensor != active_sensor;
+	lck_mtx_unlock(&stream_lock);
+	bool can_keep = fast_switch && !streaming && wm_stopped && torn_down && cdm_released && p.power_held;
+	p.keep_power = can_keep;
 	bool restored = sensor_path_down(&p, &streaming) && torn_down;
-	bool clean = ctx ? hakios_smmu_faults(ctx) : true;
-	unmap_error = mapped && wm_stopped && !streaming ? hakios_smmu_unmap(ctx, IFE_IOVA, mapped) : mapped ? EBUSY : 0;
-	release_error = ctx && !unmap_error ? hakios_smmu_release(ctx) : ctx ? EBUSY : 0;
+	bool clean = ps->ctx ? hakios_smmu_faults(ps->ctx) : true;
+	if (can_keep && restored && clean) {
+		lck_mtx_lock(&stream_lock);
+		while (stream_readers) {
+			(void)msleep(&stream_readers, &stream_lock, PZERO, "hakios-camera-drain", NULL);
+		}
+		stream_ring = 0;
+		lck_mtx_unlock(&stream_lock);
+		ps->power = p.power;
+		ps->power_held = true;
+		cam_log("cam_probe: stream: session ended at %s (fast switch: ring, SMMU and power kept): %llu frames (%llu dropped) in %llu ms; "
+		    "stream stopped %u, write master stopped %u, SMMU clean; clocks restore OK\n",
+		    step, frames, dropped, stream_ms() - started, (unsigned)!streaming, (unsigned)wm_stopped);
+		return true;
+	}
+	if (p.power_held) {
+		restored = hakios_cam_power_vote(&p.power, HAKIOS_RPMH_CAMERA, false) && restored;
+		p.power_held = false;
+	}
+	ps->power_held = false;
+	bzero(&ps->power, sizeof(ps->power));
+	unmap_error = ps->mapped && wm_stopped && !streaming ? hakios_smmu_unmap(ps->ctx, IFE_IOVA, ps->mapped) : ps->mapped ? EBUSY : 0;
+	release_error = ps->ctx && !unmap_error ? hakios_smmu_release(ps->ctx) : ps->ctx ? EBUSY : 0;
+	ps->ctx = NULL;
+	ps->mapped = 0;
 	/* No read copies from the ring after this: every slot is FREE or a reader is still in it. */
 	lck_mtx_lock(&stream_lock);
 	while (stream_readers) {
@@ -4725,11 +4824,13 @@ out:
 	stream_ring = 0;
 	lck_mtx_unlock(&stream_lock);
 	bool safe = !streaming && wm_stopped && !unmap_error && !release_error && cdm_released;
-	if (kva && safe) {
-		kmem_free(kernel_map, kva, size);
-	} else if (kva) {
+	if (ps->kva && safe) {
+		kmem_free(kernel_map, ps->kva, ps->size);
+	} else if (ps->kva) {
 		cam_log("cam_probe: stream: retaining the frame ring after uncertain teardown\n");
 	}
+	ps->kva = 0;
+	ps->size = 0;
 	cam_log("cam_probe: stream: session %s at %s: %llu frames (%llu dropped) in %llu ms; stream stopped %u, write master stopped %u, "
 	    "SMMU %s map %d unmap %d release %d; clocks and power restore %s\n", ok ? "ended" : "FAILED", step, frames, dropped,
 	    stream_ms() - started, (unsigned)!streaming, (unsigned)wm_stopped, clean ? "clean" : "FAULTS", map_error, unmap_error,
@@ -4759,6 +4860,7 @@ stream_close_dev(__unused dev_t dev, __unused int flags, __unused int type, __un
 	stream_wanted = false;
 	lck_mtx_unlock(&stream_lock);
 	wakeup(&stream_open);
+	thread_wakeup((event_t)&stream_irq.frames);
 	char who[32];
 	proc_selfname(who, sizeof(who));
 	cam_log("cam_probe: stream: last close by %s\n", who);
@@ -4961,6 +5063,7 @@ stream_write_dev(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 		lck_mtx_unlock(&stream_lock);
 		wakeup(&stream_open);
 		wakeup(&stream_sequence);
+		thread_wakeup((event_t)&stream_irq.frames);
 		return 0;
 	case HAKIOS_CAMERA_FOCUS:
 		lck_mtx_lock(&stream_lock);
@@ -5067,8 +5170,15 @@ stream_serve(bool from_probe)
 	    from_probe ? "level 4" : "cam=5", RAW_WIDTH, RAW_HEIGHT,
 	    stream_fail_after ? ", the first session to fail after 3 frames" : "");
 	unsigned sessions = 0;
+	struct stream_persist ps = { 0 };
 	for (;;) {
 		lck_mtx_lock(&stream_lock);
+		if (!(stream_open && (stream_wanted || stream_target_sensor != active_sensor)) &&
+		    (ps.kva || ps.ctx || ps.power_held)) {
+			lck_mtx_unlock(&stream_lock);
+			stream_persist_release(&ps, true);
+			lck_mtx_lock(&stream_lock);
+		}
 		while (!(stream_open && (stream_wanted || stream_target_sensor != active_sensor))) {
 			(void)msleep(&stream_open, &stream_lock, PZERO, "hakios-camera-idle", NULL);
 		}
@@ -5078,10 +5188,11 @@ stream_serve(bool from_probe)
 		lck_mtx_unlock(&stream_lock);
 		if (want != active_sensor && !cam_select_sensor(want)) {
 			cam_log("cam_probe: stream: failed to select sensor %u\n", want);
+			stream_persist_release(&ps, true);
 			continue;
 		}
 		cam_log("cam_probe: stream: session %u starting (%s, sensor %u)\n", sessions, SENSOR->chip, active_sensor);
-		if (!stream_session()) {
+		if (!stream_session(&ps)) {
 			lck_mtx_lock(&stream_lock);
 			stream_broken = true;
 			lck_mtx_unlock(&stream_lock);
