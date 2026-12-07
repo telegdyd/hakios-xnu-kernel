@@ -2214,7 +2214,8 @@ worker(void *context)
 		}
 		/* The photograph's BPS and IPE pass, before the stream lock: it takes a few hundred milliseconds. */
 		struct hakios_camera_frame icp_f;
-		const uint8_t *icp = s->graph_running && s->stills_wanted > 0 ? icp_still(&isp, f, raw, &icp_f) : NULL;
+		const uint8_t *icp = s->graph_running && s->stills_wanted > 0 && !s->camera->front && f->width == 4000 && f->height == 3008 ?
+		    icp_still(&isp, f, raw, &icp_f) : NULL;
 		pthread_mutex_lock(&s->lock);
 		if (s->graph_running) {
 			if (s->graph_first_seq == 0) {

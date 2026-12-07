@@ -157,6 +157,10 @@ def main():
     elif b'Parameter Parser V3.5.1' in data[:0x60]:
         syms = symbols_v35(data)
         ccm = module_v35(syms, 'cc13_bps_v2', 3, 9, grb_to_rgb=True)
+        # Some sensors (e.g. front IMX615) leave cc13_bps_v2 as a single identity range and keep their real CCM in cc13_ipe_v2 (already RGB order).
+        if len(ccm) == 1 and len(ccm[0][2]) == 1 and all(abs(a - b) < 1e-4 for a, b in zip(ccm[0][2][0][2], (1, 0, 0, 0, 1, 0, 0, 0, 1))):
+            if any(n == 'cc13_ipe_v2' for n, _ in syms.values()):
+                ccm = module_v35(syms, 'cc13_ipe_v2', 3, 9, grb_to_rgb=False)
         lsc = module_v35(syms, 'lsc41_bps_v2', 4, 4 * GRID)
     else:
         sys.exit('camtuning.py: not a tuning file of the kind known here')
