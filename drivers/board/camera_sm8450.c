@@ -1778,10 +1778,26 @@ cci_dev_read(vm_offset_t cci, uint8_t slave, uint16_t reg, unsigned reg_bytes, u
 #define AF_START_CODE   400u
 #define AF_STEP         48u
 
+#define OIS_REG_SERVO_CTRL  0xF010u /* 0x03 = Servo ON (center), 0x00 = Servo OFF (park) */
+#define OIS_REG_OIS_CTRL    0xF012u /* 0x01 = OIS ON, 0x00 = OIS OFF */
+#define OIS_REG_MODE        0xF013u /* 0x01 = Still mode, 0x00 = Movie mode */
+#define OIS_REG_GYRO_INIT   0xF015u /* gyro vendor/type select (0 on NE2213) */
+#define OIS_REG_BOOT_DONE   0xF017u /* 0x01 = master OIS post-init (Download124Or128FW) */
+#define OIS_REG_STATUS      0xF100u /* 0x00000000 = ready */
+#define OIS_REG_FW_VER0     0x8000u
+#define OIS_REG_FW_VER1     0x8004u
+#define OIS_REG_GYRO_X      0x0220u
+#define OIS_REG_GYRO_Y      0x0224u
+
 static bool af_eeprom_read;
+static bool af_ois_eeprom_read;
+static struct hakios_cam_rail ois_rail;
+static bool ois_rail_held;
+static bool ois_active;
 static char af_eeprom_hex[2 * 0x100 + 1] = "";
 static char af_ois_eeprom_hex[2 * 0x100 + 1] = "";
 static char af_cal_str[128] = "";
+static char ois_status_str[96] = "idle";
 static uint32_t af_start_code = AF_START_CODE;
 SYSCTL_DECL(_kern_hakios);
 SYSCTL_STRING(_kern_hakios, OID_AUTO, cam_eeprom, CTLFLAG_RD | CTLFLAG_LOCKED, af_eeprom_hex, 0,
@@ -1790,6 +1806,8 @@ SYSCTL_STRING(_kern_hakios, OID_AUTO, cam_ois_eeprom, CTLFLAG_RD | CTLFLAG_LOCKE
     "the rear LC898128 OIS flash 0x1c00 first 256 bytes, hex");
 SYSCTL_STRING(_kern_hakios, OID_AUTO, cam_af_cal, CTLFLAG_RD | CTLFLAG_LOCKED, af_cal_str, 0,
     "calibrated rear AF travel bounds and factory codes from LC898128 flash");
+SYSCTL_STRING(_kern_hakios, OID_AUTO, cam_ois, CTLFLAG_RD | CTLFLAG_LOCKED, ois_status_str, 0,
+    "rear LC898128 OIS state");
 static uint32_t af_code = HAKIOS_CAMERA_NO_FOCUS; /* the lens's code and place: HAKIOS_CAMERA_NO_FOCUS while it is not driven */
 
 static bool
@@ -1877,37 +1895,20 @@ ois_flash_multi_read(vm_offset_t cci, uint32_t word_addr, uint32_t *out, unsigne
 /*
  * Read the first 256 bytes (64 x 32-bit words from USER_MAT 0x1c00) of the LC898128 OIS flash
  * (OnePlus oplus_cam_eeprom_core.c: EEPROM_FlashMultiRead over 0xC000/0xD000 on 7-bit 0x24).
- * Powers ldoi6 (cam_v_custom2, 2.8 V) only for this one-time read and restores it immediately.
+ * Caller must already hold ldoi6 (cam_v_custom2, 2.8 V) and have confirmed LC898128 answers.
  */
 static void
-af_read_ois_eeprom(vm_offset_t cci)
+af_read_ois_eeprom_powered(vm_offset_t cci, unsigned waited_ms)
 {
-	struct hakios_cam_rail ois_rail = { 0 };
-	int err = hakios_cam_rail_vote("ldoi6", 2800, -1, &ois_rail, true);
-	if (err) {
-		cam_log("cam_probe: focus: ldoi6 acquire failed (%d); skipping LC898128 flash read\n", err);
+	if (af_ois_eeprom_read) {
 		return;
 	}
-	uint32_t probe = 0;
-	unsigned waited_ms = 0;
-	bool ready = false;
-	for (unsigned i = 0; i < 30; i++) {
-		delay_for_interval(10, NSEC_PER_MSEC);
-		waited_ms += 10;
-		if (ois_ram_read32(cci, 0xD000, &probe)) {
-			ready = true;
-			break;
-		}
-	}
-	if (!ready) {
-		cam_log("cam_probe: focus: LC898128 (0x24) did not answer after %u ms\n", waited_ms);
-		goto out;
-	}
+	af_ois_eeprom_read = true;
 	uint32_t words[64];
 	if (!ois_flash_multi_read(cci, 0x1c00, words, 32) ||
 	    !ois_flash_multi_read(cci, 0x1c20, words + 32, 32)) {
-		cam_log("cam_probe: focus: LC898128 flash read failed after %u ms (probe %#x)\n", waited_ms, probe);
-		goto out;
+		cam_log("cam_probe: focus: LC898128 flash read failed after %u ms\n", waited_ms);
+		return;
 	}
 	uint8_t buf[0x100];
 	for (unsigned i = 0; i < 64; i++) {
@@ -1942,16 +1943,142 @@ af_read_ois_eeprom(vm_offset_t cci)
 		cam_log("cam_probe: focus: LC898128 flash read OK in %u ms but AF cal invalid (valid=%#x csum=%#x/%#x codes=%u/%u/%u/%u)\n",
 		    waited_ms, valid, csum, sum % 255u, inf1_code, inf2_code, mid_code, macro_code);
 	}
-out:
+}
+
+static bool
+ois_wait_ready(vm_offset_t cci, uint32_t *last_status)
+{
+	uint32_t st = 0xffffffffu;
+	for (unsigned i = 0; i < 20; i++) {
+		if (ois_ram_read32(cci, OIS_REG_STATUS, &st) && st == 0) {
+			if (last_status) {
+				*last_status = 0;
+			}
+			return true;
+		}
+		delay_for_interval(5, NSEC_PER_MSEC);
+	}
+	if (last_status) {
+		*last_status = st;
+	}
+	return false;
+}
+
+/*
+ * Power up the rear IMX789 LC898128 OIS controller (ldoi6 = 2.8 V, 7-bit CCI0 M0 slave 0x24),
+ * read the one-time AF calibration flash, then engage Servo ON (center) + Still mode + OIS ON
+ * (matches semco_imx789_MP.bin OISDriver centeringOnSettings/stillModeSettings/oisEnableSettings).
+ */
+static void
+ois_up(vm_offset_t cci)
+{
+	if (strcmp(SENSOR->chip, "IMX789") != 0) {
+		return;
+	}
+	bzero(&ois_rail, sizeof(ois_rail));
+	ois_rail_held = false;
+	ois_active = false;
+	int err = hakios_cam_rail_vote("ldoi6", 2800, -1, &ois_rail, true);
+	if (err) {
+		cam_log("cam_probe: ois: ldoi6 acquire failed (%d); continuing without OIS\n", err);
+		snprintf(ois_status_str, sizeof(ois_status_str), "rail-err=%d", err);
+		return;
+	}
+	ois_rail_held = true;
+	uint32_t fw0 = 0, fw1 = 0, st = 0;
+	unsigned waited_ms = 0;
+	bool ready = false;
+	for (unsigned i = 0; i < 30; i++) {
+		delay_for_interval(10, NSEC_PER_MSEC);
+		waited_ms += 10;
+		if (ois_ram_read32(cci, OIS_REG_FW_VER0, &fw0) && fw0 != 0 && fw0 != 0xffffffffu) {
+			ready = true;
+			break;
+		}
+	}
+	if (!ready) {
+		cam_log("cam_probe: ois: LC898128 (0x24) did not answer after %u ms\n", waited_ms);
+		snprintf(ois_status_str, sizeof(ois_status_str), "no-ack");
+		goto fail;
+	}
+	(void)ois_ram_read32(cci, OIS_REG_FW_VER1, &fw1);
+	af_read_ois_eeprom_powered(cci, waited_ms);
+	/* Stock Download124Or128FW post-boot init: gyro type 0 -> 10 ms -> master enable 0xF017=1 */
+	if (!ois_ram_write32(cci, OIS_REG_GYRO_INIT, 0x00000000u)) {
+		cam_log("cam_probe: ois: LC898128 gyro init write failed (fw=%#x/%#x)\n", fw0, fw1);
+		snprintf(ois_status_str, sizeof(ois_status_str), "gyro-init-err");
+		goto fail;
+	}
+	delay_for_interval(10, NSEC_PER_MSEC);
+	(void)ois_ram_write32(cci, OIS_REG_BOOT_DONE, 0x00000001u);
+	if (!ois_wait_ready(cci, &st)) {
+		cam_log("cam_probe: ois: LC898128 not ready after boot (fw=%#x/%#x 0xF100=%#x)\n", fw0, fw1, st);
+		snprintf(ois_status_str, sizeof(ois_status_str), "boot-busy=%#x", st);
+		goto fail;
+	}
+	/* Centering / Servo ON (X+Y) */
+	if (!ois_ram_write32(cci, OIS_REG_SERVO_CTRL, 0x00000003u)) {
+		cam_log("cam_probe: ois: LC898128 servo-on write failed\n");
+		snprintf(ois_status_str, sizeof(ois_status_str), "servo-write-err");
+		goto fail;
+	}
+	delay_for_interval(5, NSEC_PER_MSEC);
+	if (!ois_wait_ready(cci, &st)) {
+		cam_log("cam_probe: ois: LC898128 servo-on timeout (0xF100=%#x)\n", st);
+		snprintf(ois_status_str, sizeof(ois_status_str), "servo-busy=%#x", st);
+		goto fail;
+	}
+	/* Still mode + OIS stabilization ON */
+	if (!ois_ram_write32(cci, OIS_REG_MODE, 0x00000001u) || !ois_wait_ready(cci, &st) ||
+	    !ois_ram_write32(cci, OIS_REG_OIS_CTRL, 0x00000001u) || !ois_wait_ready(cci, &st)) {
+		cam_log("cam_probe: ois: LC898128 enable failed (0xF100=%#x)\n", st);
+		(void)ois_ram_write32(cci, OIS_REG_SERVO_CTRL, 0x00000000u);
+		(void)ois_wait_ready(cci, NULL);
+		snprintf(ois_status_str, sizeof(ois_status_str), "enable-err=%#x", st);
+		goto fail;
+	}
+	uint32_t servo_rd = 0, ois_rd = 0, gx = 0, gy = 0;
+	(void)ois_ram_read32(cci, OIS_REG_SERVO_CTRL, &servo_rd);
+	(void)ois_ram_read32(cci, OIS_REG_OIS_CTRL, &ois_rd);
+	(void)ois_ram_read32(cci, OIS_REG_GYRO_X, &gx);
+	(void)ois_ram_read32(cci, OIS_REG_GYRO_Y, &gy);
+	ois_active = true;
+	snprintf(ois_status_str, sizeof(ois_status_str), "active fw=%#x/%#x servo=%#x ois=%#x",
+	    fw0, fw1, servo_rd, ois_rd);
+	cam_log("cam_probe: ois: LC898128 up in %u ms (fw=%#x/%#x servo=%#x ois=%#x gyro=%#x/%#x)\n",
+	    waited_ms, fw0, fw1, servo_rd, ois_rd, gx, gy);
+	return;
+fail:
 	err = hakios_cam_rail_vote("ldoi6", 2800, -1, &ois_rail, false);
-	cam_log("cam_probe: focus: rail ldoi6 restore %d\n", err);
+	ois_rail_held = false;
+	cam_log("cam_probe: ois: ldoi6 restore after init failure %d\n", err);
+}
+
+static void
+ois_park(vm_offset_t cci)
+{
+	if (!ois_rail_held) {
+		return;
+	}
+	bool ois_off = true, servo_off = true;
+	if (ois_active && cci) {
+		ois_off = ois_ram_write32(cci, OIS_REG_OIS_CTRL, 0x00000000u) && ois_wait_ready(cci, NULL);
+		servo_off = ois_ram_write32(cci, OIS_REG_SERVO_CTRL, 0x00000000u) && ois_wait_ready(cci, NULL);
+	}
+	int err = hakios_cam_rail_vote("ldoi6", 2800, -1, &ois_rail, false);
+	ois_rail_held = false;
+	ois_active = false;
+	snprintf(ois_status_str, sizeof(ois_status_str), "%s",
+	    (ois_off && servo_off && err == 0) ? "parked" : "park-err");
+	cam_log("cam_probe: ois: LC898128 parked (ois_off=%u servo_off=%u ldoi6_restore=%d)\n",
+	    (unsigned)ois_off, (unsigned)servo_off, err);
 }
 
 static void
 af_read_eeprom(vm_offset_t cci)
 {
 	uint8_t data[0x100];
-	if (af_eeprom_read) {
+	if (af_eeprom_read || strcmp(SENSOR->chip, "IMX789") != 0) {
 		return;
 	}
 	af_eeprom_read = true;
@@ -1964,7 +2091,6 @@ af_read_eeprom(vm_offset_t cci)
 	for (unsigned i = 0; i < sizeof(data); i++) {
 		snprintf(af_eeprom_hex + 2 * i, 3, "%02x", data[i]);
 	}
-	af_read_ois_eeprom(cci);
 }
 
 /* With the sensor up: the AK7377 out of standby and the lens at its starting code. */
@@ -4468,6 +4594,7 @@ stream_session(void)
 	cam_log("cam_probe: stream: sensor path up in %llu ms, 486 table writes in %llu ms\n", up_ms - started,
 	    stream_ms() - up_ms);
 	step = "lens";
+	ois_up(p.hw.cci);
 	af_up(p.hw.cci);
 	lck_mtx_lock(&stream_lock);
 	stream_ask.focus_pending = false;
@@ -4585,6 +4712,7 @@ out:
 	if (p.hw.cci && p.routed) {
 		af_park(p.hw.cci);
 	}
+	ois_park(p.hw.cci && p.routed ? p.hw.cci : 0);
 	bool restored = sensor_path_down(&p, &streaming) && torn_down;
 	bool clean = ctx ? hakios_smmu_faults(ctx) : true;
 	unmap_error = mapped && wm_stopped && !streaming ? hakios_smmu_unmap(ctx, IFE_IOVA, mapped) : mapped ? EBUSY : 0;
