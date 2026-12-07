@@ -36,4 +36,67 @@ struct hakios_iris_still {
 
 #define HAKIOS_IRIS_ENCODE_STILL _IOWR('I', 2, struct hakios_iris_still)
 
+#define HAKIOS_IRIS_CODEC_AVC        1u
+#define HAKIOS_IRIS_CODEC_HEVC       3u
+
+#define HAKIOS_IRIS_DEC_DECODE_ORDER (1u << 0)
+
+#define HAKIOS_IRIS_DEC_FLAG_DRAIN   (1u << 0)
+
+#define HAKIOS_IRIS_DEC_OUT_FRAME    (1u << 0)
+#define HAKIOS_IRIS_DEC_OUT_EOS      (1u << 1)
+#define HAKIOS_IRIS_DEC_OUT_MORE     (1u << 2)
+
+#define HAKIOS_IRIS_DEC_MAX_DIM      4096u
+#define HAKIOS_IRIS_DEC_MAX_EXTRA    65536u
+#define HAKIOS_IRIS_DEC_MAX_INPUT    (4u * 1024u * 1024u)
+
+struct hakios_iris_dec_open {
+	uint32_t codec;
+	uint32_t width;
+	uint32_t height;
+	uint32_t flags;
+	uint64_t extradata;
+	uint32_t extradata_size;
+	uint32_t session_id;
+	uint32_t out_width;
+	uint32_t out_height;
+	uint32_t stride;
+	uint32_t scanlines;
+	uint32_t crop_left;
+	uint32_t crop_top;
+	uint32_t crop_width;
+	uint32_t crop_height;
+	uint32_t color_info;
+	uint32_t reserved;
+};
+
+struct hakios_iris_dec_frame {
+	uint32_t session_id;
+	uint32_t flags;
+	uint64_t input;
+	uint32_t input_size;
+	uint32_t reserved0;
+	uint64_t timestamp;
+	uint64_t output_y;
+	uint64_t output_uv;
+	uint32_t output_stride_y;
+	uint32_t output_stride_uv;
+	uint32_t output_max_height;
+	uint32_t out_flags;
+	uint32_t out_width;
+	uint32_t out_height;
+	uint64_t out_timestamp;
+	uint64_t elapsed_us;
+};
+
+struct hakios_iris_dec_close {
+	uint32_t session_id;
+	uint32_t reserved;
+};
+
+#define HAKIOS_IRIS_DEC_OPEN  _IOWR('I', 3, struct hakios_iris_dec_open)
+#define HAKIOS_IRIS_DEC_FRAME _IOWR('I', 4, struct hakios_iris_dec_frame)
+#define HAKIOS_IRIS_DEC_CLOSE _IOW('I', 5, struct hakios_iris_dec_close)
+
 #endif
