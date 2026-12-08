@@ -87,8 +87,13 @@ thread_call_t thread_call_allocate(thread_call_func_t func, thread_call_param_t 
 /* (with a priority and options, which change nothing here) */
 #define THREAD_CALL_PRIORITY_HIGH       0
 #define THREAD_CALL_PRIORITY_KERNEL     1
+#define THREAD_CALL_PRIORITY_KERNEL_HIGH 2
 #define thread_call_allocate_with_options(func, p0, priority, options) thread_call_allocate((func), (p0))
+#define thread_call_allocate_with_priority(func, p0, priority) thread_call_allocate((func), (p0))
 bool thread_call_enter_delayed(thread_call_t call, uint64_t deadline);
+/* (with leeway, which changes nothing here) */
+#define THREAD_CALL_DELAY_LEEWAY        0x10
+#define thread_call_enter_delayed_with_leeway(call, p1, deadline, leeway, flags) thread_call_enter_delayed((call), (deadline))
 bool thread_call_cancel(thread_call_t call);
 
 /* memory (kern/kalloc.h): the host's, zeroed */
@@ -347,6 +352,7 @@ int SecureDTGetProperty(const DTEntry entry, const char *name, void const **valu
  */
 #define MAX_CPUS                8
 typedef struct {
+	uint32_t cpu_id;                /* the kernel's number of the core, its place here */
 	uint32_t phys_id;
 	uint32_t l2_access_penalty;     /* 0 on the big cores, as the kernel's own tables say of them */
 } ml_topology_cpu_t;
