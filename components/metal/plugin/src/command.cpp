@@ -709,28 +709,6 @@ void CommandBuffer::waitUntilCompleted() {
     done_.wait(g, [this] { return finished_ || status_ <= kEnqueued; });
 }
 
-namespace {
-/*
- * The lists of buffers command buffers used (CommandBuffer::use), their memory kept for the next: a list grew from nothing
- * every frame -- CoreAnimation's some 245 draws a frame, several buffers each --, every doubling a copy and every large
- * free a madvise, the madvise 2 to 9 % of backboardd's draw calls while Control Center opened (metal_fps=sample, smp4,
- * 28.11). Any thread's, a few at most.
- */
-struct SpareUses {
-    std::mutex lock;
-    std::vector<std::vector<BoUse>> kept;
-};
-SpareUses& spareUses() {
-    static SpareUses* s = new SpareUses;   // (never destroyed: a buffer may be destroyed as the process exits)
-    return *s;
-}
-constexpr size_t kSpareUses = 4;
-}  // namespace
-
-namespace sparepass {
-void* take();
-void give(void* p, void (*destroy)(void*));
-}  // namespace sparepass
 
 CommandBuffer::~CommandBuffer() {
     // (a buffer never completed may be destroyed with the GPU still on it -- an error -- and its stamps are then not

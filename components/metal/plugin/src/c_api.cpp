@@ -1066,10 +1066,6 @@ void hakios_metal_cb_set_gmem_off(hakios_metal_cb* cb, unsigned bits) {
     if (deferring(cb)) return cb->deferrer->post(cb->pending, [cb, bits] { cb->cb->setGmemOff(bits); });
     cb->cb->setGmemOff(bits);
 }
-void hakios_metal_cb_set_statics_exclude(hakios_metal_cb* cb, uint32_t blocks) {
-    if (deferring(cb)) return cb->deferrer->post(cb->pending, [cb, blocks] { cb->cb->setStaticsExclude(blocks); });
-    cb->cb->setStaticsExclude(blocks);
-}
 
 void hakios_metal_cb_set_gmem_tuned(hakios_metal_cb* cb, int on) {
     if (deferring(cb)) return cb->deferrer->post(cb->pending, [cb, on] { cb->cb->setGmemTuned(on != 0); });

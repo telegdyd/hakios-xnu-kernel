@@ -7509,41 +7509,6 @@ struct hm_canary {
 	uint8_t stage, index;
 };
 
-/* /private/var/tmp/hakios-metal-statics-exclude: the static groups' blocks kept out of them (render.hpp's kStatics*) */
-static unsigned
-hm_statics_exclude(void)
-{
-	static double lastLook = -1;
-	static int v = 0;
-
-	if (hm_now() - lastLook >= 0.5) {
-		FILE *f = fopen("/private/var/tmp/hakios-metal-statics-exclude", "r");
-		int n = 0;
-		lastLook = hm_now();
-		if (f != NULL) {
-			if (fscanf(f, "%d", &n) != 1) n = 0;
-			fclose(f);
-		}
-		if (n != v) hm_print("statics: blocks %d kept out of the static groups\n", n);
-		v = n;
-	}
-	return (unsigned)v;
-}
-
-/* /private/var/tmp/hakios-metal-statics: the static groups on (off by default: -[HakiosMetalCommandBuffer initWithHakiosQueue:]) */
-static BOOL
-hm_statics_on(void)
-{
-	static double lastLook = -1;
-	static BOOL file;
-
-	if (hm_now() - lastLook >= 1.0) {
-		lastLook = hm_now();
-		file = access("/private/var/tmp/hakios-metal-statics", F_OK) == 0;
-	}
-	return file;
-}
-
 static BOOL
 hm_canary_on(void)
 {
@@ -7770,8 +7735,7 @@ HM_REFUSES_OUT_LOUD
 		 * one part of the static state kept out of it (hakios-metal-statics-exclude: with every part out it draws, with
 		 * any part in it does not). /private/var/tmp/hakios-metal-statics turns them on again, to go on looking.
 		 */
-		hakios_metal_cb_set_gmem_off(_cb, hm_gmem_off() | (hm_statics_on() ? 0u : 1u << 26) | (hm_canary_on() ? 1u << 27 : 0u));
-		hakios_metal_cb_set_statics_exclude(_cb, hm_statics_exclude());
+		hakios_metal_cb_set_gmem_off(_cb, hm_gmem_off());
 		hakios_metal_cb_set_gmem_tuned(_cb, (hm_gmem_off() & 8) == 0);   /* metal_gmem_off's 8: GMEM wherever a pass can have it */
 		hakios_metal_cb_set_profile_draws(_cb, hm_fps_draws());
 		hakios_metal_cb_set_name_passes(_cb, hm_sources_armed());

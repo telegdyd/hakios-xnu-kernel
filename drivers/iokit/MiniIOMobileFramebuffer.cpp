@@ -1549,8 +1549,7 @@ IOMobileFramebuffer::start(IOService * provider)
 	fColumnWeight = IONewZero(uint16_t, fPanelWidth);
 	fDiff = gDiff != 0;
 	fDiffLeft = fDiffTop = ~0u;
-	printf("MiniIOMobileFramebuffer: display %ux%u on a panel of %ux%u (%u bytes per row) at %#llx%s
-", fWidth, fHeight,
+	printf("MiniIOMobileFramebuffer: display %ux%u on a panel of %ux%u (%u bytes per row) at %#llx%s\n", fWidth, fHeight,
 	    fPanelWidth, fPanelHeight, fRowBytes, fPanelPhys, gGPUPresent ? "; frames to it by the GPU where it can (fb_gpu)" : "");
 	flipStart();
 	if (fScanCount != 0) {

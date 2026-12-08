@@ -245,7 +245,6 @@ public:
                       // after one; a new copy of the words at every switch instead of the address the pass had)
                       kGmemStaticsEveryDraw = 1u << 28, kGmemStaticsAllAfter = 1u << 29, kGmemStaticsNewCopy = 1u << 30 };
     void setGmemOff(uint32_t bits) { gmemOff_ = bits; }
-    void setStaticsExclude(uint32_t blocks) { staticsExclude_ = blocks; }   // (render::kStatics*: the bisect's)
     // GMEM or sysmem for each pass by CommandQueue::preferGmem (each pass stamped for it) rather than GMEM whenever a
     // pass can have it: what the plug-in asks; off by default, so that a test gets the mode it asks for
     void setGmemTuned(bool on) { tuning_ = on; }
@@ -315,7 +314,6 @@ private:
     void drawStamp(uint32_t slot);
     bool gmem_ = true;
     uint32_t gmemOff_ = 0;
-    uint32_t staticsExclude_ = 0;
     uint32_t gmemMinDraws_ = 0;
     bool gmemBinning_ = false;
     bool nullFsTextures_ = false;
@@ -489,43 +487,6 @@ private:
         uint32_t fetches = 0;       // its draws that read their attachments (a framebuffer fetch): gmemWeight
         uint32_t missed = 0;        // attachments a draw needed that the plan had no bin for (GmemPlan::unplanned): it ended here
         uint32_t undefined = 0;     // attachments whose memory was undefined as the pass opened (Buffer::discarded): not loaded
-        // A pass in tiles: each draw's state in draw-state groups (render.cpp: appendGrouped) rather than inline -- the
-        // command processor runs a group only for a draw it draws, so a tile reads a draw that misses it as a
-        // CP_SET_DRAW_STATE of a few words and the draw, not as its hundred-odd words of registers and loads. For each
-        // group: what each of its registers holds in the pass (sorted by register), and the words it was last set to.
-        struct DrawGroup {
-            std::vector<uint32_t> regs, values;
-            std::vector<uint32_t> last;
-            // the words the draw before wrote into this group (appendGrouped): the same again, the group's contents are
-            // the same as when last set, and it is neither built nor compared again
-            std::vector<uint32_t> lastSeg;
-            // where the register after the last one held is (appendGrouped's hold): draws write theirs in the same order
-            // each time, so the next register is most often there, without a search
-            size_t hint = 0;
-        };
-        static constexpr uint32_t kDrawGroups = 7;
-        DrawGroup groups[kDrawGroups];
-        // (appendGrouped) the encoding thread's copy of the groups' registers this pass's entries in it are marked with:
-        // a register packet whose values all stand there already is left out of the draw's words
-        const void* groupMirror = nullptr;
-        uint64_t groupGen = 0;
-        bool grouped = false;       // its draws went into groups (closePass: the groups put away after the tiles)
-        // (grouped) the state the draws' programs and the pass alone decide, each kind a draw-state group of its own, built
-        // once a pass (render::encodeInPass's STATICS): by its draws' static key (CommandBuffer::draw) and a hash of it,
-        // where its words are and how many; and the one set last (its address; 0 for none, or after a packet that made
-        // the groups be set again)
-        struct StaticGroup {
-            uint64_t hash;
-            std::vector<uint8_t> key;
-            uint64_t gpu;
-            uint32_t words;
-            std::vector<uint32_t> copy;   // (kGmemVerifyStatics alone: the words, for the comparison)
-            uintptr_t cpu = 0;            // (where the words are, write-combined: kGmemStaticsNewCopy's bisect reads them)
-            uint64_t lastCopy = 0;        // (kGmemStaticsNewCopy: the copy set last)
-        };
-        std::vector<StaticGroup> statics;
-        uint64_t staticSet = 0;
-        bool nonStatic = false;     // a draw of the pass went into the groups by register: no static group after it (render.cpp)
         bool lastFetched = false;   // the last draw read its attachments (render::encodeInPass's AFTER_FETCH for the next)
         bool grouped = false;       // the last draw's state went in draw-state groups (render::StateGroups): one that did not
                                     // wrote the groups' registers behind them, and the next grouped draw marks them DIRTY
@@ -579,42 +540,6 @@ private:
     void noteRead(const Bo* bo);
 
     void closePass();
-    // a draw's words onto a pass in tiles with its state in draw-state groups (render.cpp; OpenPass::DrawGroup)
-    // (a draw's static state for appendGrouped: the place of its group in the pass's statics, or -1 and its words to make
-    // one of, with its key and the key's hash)
-    struct StaticUse {
-        int found;
-        const pm4::Stream* words;
-        const std::vector<uint8_t>* key;
-        uint64_t hash;
-    };
-    bool appendGrouped(pm4::Stream& to, const pm4::Stream& from, const StaticUse* statics = nullptr);
-    // A pass's record, the one closed last kept with its streams' and shadows' memory for the next pass of this buffer:
-    // made anew for every pass, its streams grew from nothing to a pass's size each time, and the frees of the large ones
-    // went back to the system -- madvise was 8-13% of the window server's time inside draw calls (metal_fps=sample,
-    // logs/204443-run.log)
-    std::unique_ptr<OpenPass> takePass();
-    void retirePass();
-    std::unique_ptr<OpenPass> sparePass_;
-    void useAttachments(const RenderPass& pass);
-    std::unique_ptr<OpenPass> open_;
-    // A piece of a larger buffer, for a draw's or a dispatch's table and a program's words. A buffer of its own for each
-    // was three requests to the kernel for every draw, which on the phone cost about 200 us a draw (probe 9r) while the
-    // GPU spent 3 us on it. A piece is the command buffer's: written once, used for writing, kept until completion.
-    struct Piece {
-        std::shared_ptr<Buffer> buffer;
-        uint64_t offset = 0;
-        uint64_t gpuAddress() const { return buffer->gpuAddress() + offset; }
-        uint8_t* contents() const { return static_cast<uint8_t*>(buffer->contents()) + offset; }
-    };
-    bool piece(uint64_t bytes, Piece* out, std::string* why);
-    bool drawAlloc(uint32_t bytes, uint32_t align, uint64_t* gpuAddr, uint8_t** cpuPtr, std::string* why);
-    std::shared_ptr<Buffer> slab_;
-    // ...and the draw-state groups' own (appendGrouped): small and many, kept apart from the tables and uploads so that
-    // where those lie does not depend on whether a pass's state went into groups
-    std::shared_ptr<Buffer> groupSlab_;
-    uint64_t groupSlabUsed_ = 0;
-    bool groupPiece(uint64_t bytes, Piece* out, std::string* why);
     uint64_t slabUsed_ = 0;
     bool slabZeroed_ = false;
     std::vector<std::shared_ptr<Buffer>> slabs_;   // every slab this buffer took, given back to the queue when it is done

@@ -1049,6 +1049,9 @@ hakios_sleep_pet(void)
 {
 	hv_wdt_feed();
 	loader_live.heartbeat++;
+}
+
+/*
  * For the boot processor while the system sleeps (psci_smp_sleep_boot_cpu()), when no thread call runs: the watchdog fed
  * and the heartbeat raised (FEED), as hv_wdt_pet() does, so that neither the hypervisor nor a watching loader takes a
  * sleeping kernel for a hung one. Says whether the host has asked for the run to end: the system wakes for that.

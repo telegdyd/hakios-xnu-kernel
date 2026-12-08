@@ -819,9 +819,6 @@ get(struct apple80211req *request)
 		kfree_data(answer, sizeof(*answer));
 		return error;
 	}
-	case 5:                                 /* power save: off (APPLE80211_POWERSAVE_MODE_DISABLED); the radio's own is not told */
-		request->req_val = 0;
-		return 0;
 	case 51: {                              /* the regulatory country the radio keeps to: three bytes, the code and a NUL */
 		char code[3] = { 0 };
 
@@ -907,44 +904,6 @@ get(struct apple80211req *request)
 	case 103:                               /* all of it, as a scan's result */
 		error = state->phase != HAKIOS_STA_JOINED ? ENXIO : give_network(request, &state->bss);
 		break;
-	case 17: {                              /* the noise it is heard against: as RSSI (16), in dBm */
-		int noise = state->noise != 0 ? state->noise : NOISE_FLOOR;
-		struct {
-			uint32_t version, radios, unit;
-			int32_t each[4], all, each_ext[4], all_ext;
-		} answer = { .version = 1, .radios = 1, .each = { noise }, .all = noise, .each_ext = { noise }, .all_ext = noise };
-
-		error = state->phase != HAKIOS_STA_JOINED ? ENXIO : give(request, &answer, sizeof(answer));
-		break;
-	}
-	case 8: {                               /* the rate frames are sent at, Mbit/s, per radio */
-		struct {
-			uint32_t version, radios, rate[4];
-		} answer = { .version = 1, .radios = 1, .rate = { (state->tx_kbps + 500) / 1000 } };
-
-		error = state->phase != HAKIOS_STA_JOINED || state->tx_kbps == 0 ? ENXIO : give(request, &answer, sizeof(answer));
-		break;
-	}
-	case 57: {                              /* ... and its MCS index */
-		struct {
-			uint32_t version, index;
-		} answer = { .version = 1, .index = state->tx_mcs };
-
-		error = state->phase != HAKIOS_STA_JOINED || state->tx_kind == HAKIOS_STA_RATE_LEGACY ? ENXIO :
-		    give(request, &answer, sizeof(answer));
-		break;
-	}
-	case 14: {                              /* the PHY modes: those the radio has, the one in use (APPLE80211_MODE_*) */
-		/* 11a 0x2, 11b 0x4, 11g 0x8, 11n 0x10, 11ac 0x80, 11ax 0x100 */
-		uint32_t active = state->tx_kind == HAKIOS_STA_RATE_HE ? 0x100 : state->tx_kind == HAKIOS_STA_RATE_VHT ? 0x80 :
-		    state->tx_kind == HAKIOS_STA_RATE_HT ? 0x10 : state->bss.frequency >= 5000 ? 0x2 : 0x8;
-		struct {
-			uint32_t version, modes, active;
-		} answer = { .version = 1, .modes = 0x2 | 0x4 | 0x8 | 0x10 | 0x80 | 0x100, .active = active };
-
-		error = state->phase != HAKIOS_STA_JOINED ? ENXIO : give(request, &answer, sizeof(answer));
-		break;
-	}
 	case 2: {                               /* the negotiated Personal AKM */
 		struct {
 			uint32_t version, lower, upper, extended;

@@ -535,6 +535,9 @@ bool scratchToRegisters(nir_shader* nir) {
     nir_metadata_preserve(impl, nir_metadata_control_flow);
     nir->scratch_size = 0;
     nir_lower_vars_to_ssa(nir);
+    return true;
+}
+
 // A small scratch (the front end's allocas: load_scratch and store_scratch at offsets it computed, the whole shader's
 // SCRATCH_SIZE) as a local array of dwords instead, which ir3 keeps in registers up to 256 bytes (ir3_nir.c's
 // nir_lower_vars_to_scratch threshold, 16 * 16) and reads at an index computed at run time by relative addressing --
