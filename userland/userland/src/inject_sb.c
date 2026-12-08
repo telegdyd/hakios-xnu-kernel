@@ -1869,6 +1869,9 @@ keep_widget_icon_views(void)
 	    "(workaround; sb_keep_widgets=0 for stock)\n", list_ok ? "ok" : "NO", stack_ok ? "ok" : "NO",
 	    vis_ok ? "ok" : "NO", mode_ok ? "ok" : "NO");
 #endif
+}
+
+/*
  * UIKit's focus system in SpringBoard: its updates do nothing. With a hardware keyboard connected -- a Bluetooth
  * game pad in its keyboard mode is one -- UIKit moves focus with the keys, and while the home screen's pages scroll it
  * looks for the item to focus over and over (-[UIFocusSystem _updateFocusUpdateThrottle], updateFocusIfNeeded:
