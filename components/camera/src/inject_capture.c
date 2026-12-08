@@ -265,6 +265,8 @@ replace(const char *class_name, const char *selector, const char *types, IMP wit
 	return true;
 }
 
+static bool camera;                     /* /dev/hakios-camera is there */
+
 static void
 flashlight_init(void)
 {
@@ -277,6 +279,19 @@ flashlight_init(void)
 		say("hakios: cameracaptured: FigFlashlightLocal has no _device and _stream: the flashlight is left alone\n");
 		return;
 	}
+	replace("FigFlashlightLocal", "isOverheated", "B@:", (IMP)is_overheated, NULL);
+	replace("FigCaptureThermalMonitor", "maxTorchLevel", "f@:", (IMP)max_torch_level, NULL);
+	if (camera) {
+		/*
+		 * With our camera the flashlight is Apple's all the way to our device: -_createDeviceAndStream asks the
+		 * vendor for the back wide camera's device and its stream without control (-copyStreamWithoutControlFromDevice:,
+		 * so no stream is requested and the sensor stays off), and that stream's "TorchLevel" goes to the kernel
+		 * (camera_device.c). The vendor's priorities decide who has the light: Camera.app takes the device and the
+		 * flashlight hears it is unavailable (-_handleDeviceAvailabilityChangedNotification:), as on an iPhone.
+		 */
+		say("hakios: cameracaptured: the flashlight is the camera's stream's (TorchLevel to /dev/hakios-torch)\n");
+		return;
+	}
 	device_class = make_class("HakiosFlashlightDevice", false);
 	stream_class = make_class("HakiosFlashlightStream", true);
 	if (!replace("FigFlashlightLocal", "_createDeviceAndStream", "i@:", (IMP)create_device_and_stream, &was)) {
@@ -284,14 +299,11 @@ flashlight_init(void)
 	}
 	original_create = (int_fn)was;
 	replace("FigFlashlightLocal", "isAvailable", "B@:", (IMP)is_available, NULL);
-	replace("FigFlashlightLocal", "isOverheated", "B@:", (IMP)is_overheated, NULL);
-	replace("FigCaptureThermalMonitor", "maxTorchLevel", "f@:", (IMP)max_torch_level, NULL);
 	say("hakios: cameracaptured: the flashlight is the kernel's (/dev/hakios-torch)\n");
 }
 
 /* ---- the camera ----------------------------------------------------------------------------------- */
 
-static bool camera;                     /* /dev/hakios-camera is there */
 extern OSStatus hakios_camera_device_create(CFAllocatorRef allocator, CFDictionaryRef options, void **out);
 
 typedef id (*factory_fn)(Class, SEL, void *);

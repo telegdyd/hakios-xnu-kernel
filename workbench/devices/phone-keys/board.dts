@@ -71,6 +71,9 @@
 	torch {
 		flash = <0x3ee>;
 		alarm = <0x30a>;
+		channels = <0x3>;               // the LED on channels 0 and 1, as the OnePlus 10 Pro's
+		ires-ua = <5000>;
+		torch-ma = <100>;
 	};
 
 	buttons {

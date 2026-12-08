@@ -388,6 +388,24 @@ def from_dts(text, panel=None):
             if slave is not None and alarm is not None:
                 board['torch'] = {'flash': slave << 8 | unit_address(node) >> 8, 'alarm': slave << 8 | unit_address(alarm) >> 8}
                 uses['torch'] = node
+                # the rear camera's flash (qcom,camera-flash, cell-index 0): its torch LEDs are the module's channels
+                # (qcom,id), all of one current resolution (qcom,ires-ua); without one, the driver's defaults (channel 0)
+                rear = next((n for n in tree.walk() if 'qcom,camera-flash' in strings(n.props.get('compatible'))
+                             and cells(n.props.get('cell-index')) == [0]), None)
+                leds = referred_all(tree, rear.props.get('torch-source')) if rear is not None else []
+                ids = [cells(n.props.get('qcom,id')) for n in leds if n is not None]
+                ires = {tuple(cells(n.props.get('qcom,ires-ua'))) for n in leds if n is not None}
+                if leds and all(n is not None for n in leds) and all(len(i) == 1 and 0 <= i[0] <= 3 for i in ids) \
+                        and len(ires) == 1 and len(next(iter(ires))) == 1:
+                    board['torch']['channels'] = sum(1 << i[0] for i in ids)
+                    board['torch']['ires_ua'] = next(iter(ires))[0]
+                    # its switch with qcom,symmetry-en: Android spreads the torch LEDs' current over every channel of
+                    # the switch's qcom,led-mask (OnePlus 10 Pro: two torch LEDs at 110 mA lit as four channels at 55);
+                    # torch-ma, Android's current per channel, is not in the tree (measured on stock Android)
+                    switch = next(iter(referred_all(tree, rear.props.get('switch-source'))), None)
+                    mask = cells(switch.props.get('qcom,led-mask')) if switch is not None else []
+                    if switch is not None and 'qcom,symmetry-en' in switch.props and len(mask) == 1 and 0 < mask[0] <= 0xf:
+                        board['torch']['channels'] = mask[0]
         # the touch controller on an SPI bus: its reset and its interrupt, pins of the SoC (<&tlmm PIN FLAGS>), as the
         # vendors' drivers name them; and the bus it is on, where the tree has the controller under it
         if 'spi-max-frequency' in node.props:

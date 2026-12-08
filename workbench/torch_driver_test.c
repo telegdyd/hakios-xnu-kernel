@@ -37,11 +37,30 @@ static bool stuck;                      /* the module does not take what is writ
 static bool led_reads_otherwise;        /* the channels' register takes a write and then reads back with bit 1 set as well */
 static bool lit_too_bright;             /* lit with a resolution or a target that is not Android's */
 static bool led_read_back_fails;        /* the channel switched on, and the reads after it (its read-back's three tries) dropped, once */
+/* the board's LED (torch { }; the first phone's where it says nothing): its channels, its resolution, its most */
+static uint8_t model_chans = 0x01;
+static bool model_fine;                 /* 5 mA steps (the resolution's bits set), else 12.5 mA */
+static unsigned model_max_code = 9;
 
 static bool
 is_lit(void)
 {
-	return (flash_model.reg[REG_MODULE_EN] & 0x80) && (flash_model.reg[REG_EN_LED] & 0x01);
+	return (flash_model.reg[REG_MODULE_EN] & 0x80) && (flash_model.reg[REG_EN_LED] & model_chans);
+}
+
+/* a register of the module the driver may write: the module's own three, and the LED's channels' three each */
+static bool
+one_of_ours(uint8_t reg)
+{
+	if (reg == REG_MODULE_EN || reg == REG_IRES || reg == REG_EN_LED) {
+		return true;
+	}
+	for (unsigned ch = 0; ch < 4; ch++) {
+		if ((model_chans & (1u << ch)) && (reg == REG_TIMER0 + ch || reg == REG_ITARGET0 + ch || reg == REG_STROBE0 + ch)) {
+			return true;
+		}
+	}
+	return false;
 }
 
 static void
@@ -49,12 +68,13 @@ flash_written(struct spmi_peripheral *p, uint8_t reg, uint8_t value)
 {
 	bool was = is_lit();
 
-	if (reg != REG_TIMER0 && reg != REG_ITARGET0 && reg != REG_MODULE_EN && reg != REG_IRES && reg != REG_STROBE0 &&
-	    reg != REG_EN_LED) {
+	if (!one_of_ours(reg)) {
 		forbidden_writes++;
-		fprintf(stderr, "MODEL: a write to register 0x%02x of the flash module, which is not one of the six\n", reg);
+		fprintf(stderr, "MODEL: a write to register 0x%02x of the flash module, which is not the module's or the LED's\n", reg);
 	}
-	if (reg == REG_ITARGET0 && (value & 0x7fu) > highest_target) {
+	/* (a channel that is not the LED's switched on by the driver: lit where nothing is to be lit) */
+	lit_too_bright |= reg == REG_EN_LED && (value & 0x0f & ~model_chans) != 0;
+	if (reg >= REG_ITARGET0 && reg < REG_ITARGET0 + 4 && (value & 0x7fu) > highest_target) {
 		highest_target = value & 0x7f;
 	}
 	if (!stuck) {
@@ -71,8 +91,12 @@ flash_written(struct spmi_peripheral *p, uint8_t reg, uint8_t value)
 		if (!was) {
 			times_lit++;
 		}
-		/* (channel 0 in 12.5 mA steps, at most Android's code 9: 125 mA) */
-		lit_too_bright |= (p->reg[REG_IRES] & 0x01) || (p->reg[REG_ITARGET0] & 0x7f) > 9;
+		/* (each of the LED's channels at the board's resolution, at most Android's code; no other channel on) */
+		for (unsigned ch = 0; ch < 4; ch++) {
+			if (model_chans & (1u << ch)) {
+				lit_too_bright |= ((p->reg[REG_IRES] >> ch) & 1) != model_fine || (p->reg[REG_ITARGET0 + ch] & 0x7f) > model_max_code;
+			}
+		}
 		p->reg[REG_RT_STS] |= 0x10;     /* ramped up */
 	} else {
 		p->reg[REG_RT_STS] &= (uint8_t)~0x10;
@@ -146,6 +170,9 @@ phone(const char *name)
 	spmi.observer = b->spmi.observer + 0x10000 * spmi.ee;
 	flash_model.id = b->torch.flash;        /* the PM8350C's, where the board says that chip is on the bus */
 	alarm_model.id = b->torch.temp_alarm;
+	model_chans = b->torch.channels ? b->torch.channels : 0x01;
+	model_fine = b->torch.ires_ua == 5000;
+	model_max_code = (b->torch.torch_ma ? b->torch.torch_ma : 125) * 1000 / (model_fine ? 5000 : 12500) - 1;
 	flash_model.written = flash_written;
 	/* the module has a channel of another system's first, as real tables do; the alarm is only read */
 	spmi_channel(11, &flash_model, 3);
@@ -156,14 +183,16 @@ phone(const char *name)
 	flash_model.reg[REG_STROBE0] = 0x24;    /* as a boot loader may leave it: a hardware strobe */
 	flash_model.reg[REG_TIMER0] = 0x8f;     /* ... and the safety timer on */
 	flash_model.reg[REG_IRES] = 0x0f;       /* ... and the fine resolution on every channel */
+	flash_model.reg[REG_STROBE0 + 1] = 0x24; /* (the second channel as the first, for a board whose LED has both) */
+	flash_model.reg[REG_TIMER0 + 1] = 0x8f;
 	alarm_model.reg[0x05] = 0x09;           /* the second generation: the stage in [6:4] */
 }
 
 static void
 never(void)
 {
-	CHECK(forbidden_writes == 0, "%u writes to registers that are not the module's six", forbidden_writes);
-	CHECK(highest_target <= 9, "a current code of %u, above Android's 9 (125 mA)", highest_target);
+	CHECK(forbidden_writes == 0, "%u writes to registers that are not the module's or the LED's", forbidden_writes);
+	CHECK(highest_target <= model_max_code, "a current code of %u, above Android's %u", highest_target, model_max_code);
 	CHECK(!lit_too_bright, "lit with a resolution or a target that is not Android's");
 	CHECK(alarm_model.writes == 0, "%u writes to the temperature alarm", alarm_model.writes);
 	CHECK(spmi.elsewhere == 0, "%u accesses where nothing of the arbiter is", spmi.elsewhere);
@@ -174,9 +203,10 @@ dark_at_the_end(void)
 {
 	hakios_torch_quiesce();
 	CHECK(!lit_now(), "the light is on at the run's end");
-	CHECK(spmi_get(&flash_model, REG_MODULE_EN) == 0 && (spmi_get(&flash_model, REG_EN_LED) & 0x01) == 0 &&
-	    (spmi_get(&flash_model, REG_ITARGET0) & 0x7f) == 0, "the module is not as it was found: enable %#x, channels %#x, target %#x",
-	    spmi_get(&flash_model, REG_MODULE_EN), spmi_get(&flash_model, REG_EN_LED), spmi_get(&flash_model, REG_ITARGET0));
+	CHECK(spmi_get(&flash_model, REG_MODULE_EN) == 0 && (spmi_get(&flash_model, REG_EN_LED) & model_chans) == 0 &&
+	    (spmi_get(&flash_model, REG_ITARGET0) & 0x7f) == 0 && (spmi_get(&flash_model, REG_ITARGET0 + 1) & 0x7f) == 0,
+	    "the module is not as it was found: enable %#x, channels %#x, targets %#x %#x", spmi_get(&flash_model, REG_MODULE_EN),
+	    spmi_get(&flash_model, REG_EN_LED), spmi_get(&flash_model, REG_ITARGET0), spmi_get(&flash_model, REG_ITARGET0 + 1));
 }
 
 static void
@@ -275,7 +305,8 @@ light_once(void)
 }
 
 /* the same part on another chip: the arbiter elsewhere, this system its third. Reads and writes go where
- * the SoC file says, through the channel that is this system's. */
+ * the SoC file says, through the channel that is this system's. Its LED is the OnePlus 10 Pro's kind: two channels
+ * (0 and 1) in 5 mA steps, both lit alike at the board's current. */
 static void
 another_chip(void)
 {
@@ -285,7 +316,13 @@ another_chip(void)
 	WAIT_FOR(lit_now(), 5000);
 	CHECK(logged("channel 20 is the PM8350C's flash LED module (0x3ee00); written by system 2, which is us"),
 	    "the channel of this system, which is the arbiter's third: %s", log_text);
-	CHECK(lit_now() && spmi_get(&flash_model, REG_ITARGET0) == 9, "lit at Android's current");
+	CHECK(lit_now() && spmi_get(&flash_model, REG_ITARGET0) == 19 && spmi_get(&flash_model, REG_ITARGET0 + 1) == 19,
+	    "both channels at the board's 100 mA: codes %u %u", spmi_get(&flash_model, REG_ITARGET0), spmi_get(&flash_model, REG_ITARGET0 + 1));
+	CHECK((spmi_get(&flash_model, REG_EN_LED) & 0x0f) == 0x03 && (spmi_get(&flash_model, REG_IRES) & 0x03) == 0x03,
+	    "channels 0 and 1 on, in 5 mA steps: channels %#x, resolution %#x", spmi_get(&flash_model, REG_EN_LED),
+	    spmi_get(&flash_model, REG_IRES));
+	CHECK((spmi_get(&flash_model, REG_STROBE0 + 1) & 0x74) == 0 && (spmi_get(&flash_model, REG_TIMER0 + 1) & 0x80) == 0,
+	    "the second channel strobed by software, its safety timer off, as the first");
 	WAIT_FOR(logged("torch: done"), 5000);
 	CHECK(!lit_now() && times_lit == 1 && spmi.denied == 0, "and dark again; no write was refused (%u)", spmi.denied);
 	never();

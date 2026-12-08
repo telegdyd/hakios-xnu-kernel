@@ -1370,7 +1370,16 @@ class Generate(Sandbox):
         self.assertIn('flash = 0x200: SPMI slave << 8', self.problems())        # (a slave without a peripheral: a typo)
         path.write_text(listed + '/ {\n\ttorch {\n\t\tflash = <0x2ee>;\n\t\talarm = <0x20a>;\n\t};\n};\n')
         self.assertEqual(self.problems(), '')
-        self.assertIn('.torch = { .flash = 0x2ee, .temp_alarm = 0x20a },', boards.table_text(*boards.load()))
+        self.assertIn('.torch = { .flash = 0x2ee, .temp_alarm = 0x20a, .channels = 0x0, .ires_ua = 0, .torch_ma = 0 },',
+                      boards.table_text(*boards.load()))
+        # the rear LED's channels, resolution and current: a mask of four channels, 5 or 12.5 mA steps, whole steps
+        path.write_text(listed + '/ {\n\ttorch {\n\t\tflash = <0x2ee>;\n\t\talarm = <0x20a>;\n\t\tchannels = <0x3>;\n'
+                        '\t\tires-ua = <5000>;\n\t\ttorch-ma = <102>;\n\t};\n};\n')
+        self.assertIn('torch-ma is 5 to 500 mA per channel, a whole number of ires-ua steps', self.problems())
+        path.write_text(listed + '/ {\n\ttorch {\n\t\tflash = <0x2ee>;\n\t\talarm = <0x20a>;\n\t\tchannels = <0x3>;\n'
+                        '\t\tires-ua = <5000>;\n\t\ttorch-ma = <100>;\n\t};\n};\n')
+        self.assertEqual(self.problems(), '')
+        self.assertIn('.channels = 0x3, .ires_ua = 5000, .torch_ma = 100 },', boards.table_text(*boards.load()))
         # the module's PMIC is found by its place in the tree; the alarm is that PMIC's, not another's
         soc, board, notes = devicetree.from_dts('''/ { soc { qcom,spmi@c440000 { compatible = "qcom,spmi-pmic-arb";
             qcom,pm8350@1 { compatible = "qcom,spmi-pmic"; reg = <1 0>;

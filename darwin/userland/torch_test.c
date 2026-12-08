@@ -3,13 +3,15 @@
  * cameracaptured's flashlight server (com.apple.coremedia.flashlight) -- for a job list:
  *
  *   torch_test [SECONDS]   says whether there is a flashlight and whether it is available, lights it at
- *                          full level for SECONDS (default 2), at a quarter for as long, then off
+ *                          full level for SECONDS (default 2), at a quarter for as long, then off;
+ *                          after each, what the kernel lights (read from /dev/hakios-torch)
  *
  * Each step is said on standard error with what came back. The light itself is the kernel's
  * (boot-arg torch=3, /dev/hakios-torch; components/camera/src/inject_capture.c in cameracaptured).
  */
 #include <CoreFoundation/CoreFoundation.h>
 #include <dlfcn.h>
+#include <fcntl.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
 #include <stdbool.h>
@@ -43,6 +45,24 @@ level(id light, float value)
 	fprintf(stderr, "torch_test: level %.2f: %s (%s); the flashlight says its level is %.2f\n", value, done ? "set" : "NOT SET",
 	    text, ((float (*)(id, SEL))objc_msgSend)(light, sel_registerName("flashlightLevel")));
 	return done;
+}
+
+/* what the kernel has lit, 0 to 1000 (its /dev/hakios-torch read); -1 if it cannot be read */
+static void
+kernel_lights(void)
+{
+	uint32_t value = 0;
+	int fd = open("/dev/hakios-torch", O_RDONLY);
+	long got = fd < 0 ? -1 : (long)read(fd, &value, sizeof(value));
+
+	if (fd >= 0) {
+		close(fd);
+	}
+	if (got == (long)sizeof(value)) {
+		fprintf(stderr, "torch_test: the kernel lights %u of 1000\n", value);
+	} else {
+		fprintf(stderr, "torch_test: the kernel lights -1 of 1000 (no /dev/hakios-torch)\n");
+	}
 }
 
 int
@@ -83,12 +103,16 @@ main(int argc, char **argv)
 	fprintf(stderr, "torch_test: power on: %s (%s)\n", on ? "yes" : "NO", text);
 	if (level(light, 1.0f)) {
 		sleep(seconds);
+		kernel_lights();
 	}
 	if (level(light, 0.25f)) {
 		sleep(seconds);
+		kernel_lights();
 	}
 	level(light, 0.0f);
 	((void (*)(id, SEL))objc_msgSend)(light, sel_registerName("turnPowerOff"));
+	sleep(1);
 	fprintf(stderr, "torch_test: power off\n");
+	kernel_lights();
 	return 0;
 }
