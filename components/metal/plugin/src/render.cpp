@@ -6409,6 +6409,9 @@ void CommandBuffer::closePass() {
             }
             for (const Bo* bo : open_->readBos) noteRead(bo);
             drawsNeedEndCcu_ = true;
+            // (a depth or stencil kept in the bins alone is stored nowhere, but its draws went through the depth CCU as
+            // the colour's through the colour one: the buffer's end cleans it, as encodeEnd's tail does a pass not cheap)
+            if (open_->pass.depth != nullptr || open_->pass.stencil != nullptr) drawsNeedEndDepth_ = true;
             workNeedsEndCache_ = true;
         }
     } else if (open_->cheap) {
