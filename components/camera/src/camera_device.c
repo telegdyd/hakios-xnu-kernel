@@ -2259,23 +2259,6 @@ worker(void *context)
 		struct exposure_bias requested_bias = s->exposure_bias;
 		pthread_mutex_unlock(&s->controls_lock);
 
-		isp_measure(&isp, f, raw, ae_spot ? window : NULL, &st);
-		struct isp_stats preview_stats = { 0 };
-		if (preview != NULL) {
-			isp_measure_preview(&isp, f, preview, ae_spot ? window : NULL, &preview_stats);
-			if (ife_iq.sent) {
-				preview_using_raw = false;
-			} else {
-				bool overbright = isp_preview_overbright(&st, &preview_stats, preview_using_raw);
-				if (overbright != preview_using_raw) {
-					say("preview: switching to %s (IFE/RAW10 mean %.0f/%.0f, near white %.1f%%/%.1f%%)",
-					    overbright ? "RAW10" : "IFE", preview_stats.mean[1], st.mean[1], 100 * preview_stats.near_white,
-					    100 * st.near_white);
-					preview_using_raw = overbright;
-				}
-			}
-		}
-		isp_awb(&isp, &st);
 		/*
 		 * In BackWideDual (N104), CMCapture applies the FES-to-output scale (4032 / 2304 = 1.75x)
 		 * to Back Camera's ZoomFactor at 1x because Apple's ISP runs PrimaryScaler on the overscanned
@@ -2300,9 +2283,37 @@ worker(void *context)
 			lux = -1;
 			cct = -1;
 			isp.asked = false;
+			isp.digital = 1.0f;
 			memset(&af, 0, sizeof(af));
 			load_tuning(&isp, f);
+			if (isp.tuning != NULL && isp.tuning->refs >= 4 && isp.tuning->ref[3][0] > 0 && isp.tuning->ref[3][1] > 0) {
+				/* Start from the sensor's D50 reference light so neutral-cell AWB locks immediately on switch. */
+				float r0 = 1.0f / isp.tuning->ref[3][0], b0 = 1.0f / isp.tuning->ref[3][1];
+				isp.wb[0] = r0 < 0.5f ? 0.5f : r0 > 4.0f ? 4.0f : r0;
+				isp.wb[1] = 1.0f;
+				isp.wb[2] = b0 < 0.5f ? 0.5f : b0 > 4.0f ? 4.0f : b0;
+			} else {
+				isp.wb[0] = isp.wb[1] = isp.wb[2] = 1.0f;
+			}
 		}
+
+		isp_measure(&isp, f, raw, ae_spot ? window : NULL, &st);
+		struct isp_stats preview_stats = { 0 };
+		if (preview != NULL) {
+			isp_measure_preview(&isp, f, preview, ae_spot ? window : NULL, &preview_stats);
+			if (ife_iq.sent) {
+				preview_using_raw = false;
+			} else {
+				bool overbright = isp_preview_overbright(&st, &preview_stats, preview_using_raw);
+				if (overbright != preview_using_raw) {
+					say("preview: switching to %s (IFE/RAW10 mean %.0f/%.0f, near white %.1f%%/%.1f%%)",
+					    overbright ? "RAW10" : "IFE", preview_stats.mean[1], st.mean[1], 100 * preview_stats.near_white,
+					    100 * st.near_white);
+					preview_using_raw = overbright;
+				}
+			}
+		}
+		isp_awb(&isp, &st);
 		/*
 		 * Slowly, a second or so: the colour temperature is guessed from the white balance, the tuning it
 		 * picks changes what the white balance sees, and the colour matrix makes every swing of it plain.

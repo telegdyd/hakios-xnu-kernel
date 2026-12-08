@@ -113,7 +113,7 @@ def main():
             lanes, settle, cphy, writes_sid = w[14], w[17], w[18], w[24]
             modes.append((width, height, x, y, lanes, cphy, settle, w[7], w[3], w[4], int(fps * 1000), data_type))
         mode_sids.add(writes_sid)
-        cfa.append(CFA.get(w[0], str(w[0])))
+        cfa.append(CFA.get(w[5] if v35 else w[0], str(w[5] if v35 else w[0])))
         mode_tables.append(('res%d' % k, regsetting(data, pool, syms, value, writes_sid)))
     lane_sid = next((s for s in order if syms[s][0] == 'laneAssign'), None)
     lane_assign = struct.unpack('<H', value(lane_sid))[0] if lane_sid is not None and syms[lane_sid][2] == 2 else 0

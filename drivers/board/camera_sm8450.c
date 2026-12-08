@@ -259,6 +259,7 @@ struct cam_sensor_tab {
 	uint16_t id_addr, chip_id;
 	uint32_t lane_assign;
 	uint32_t width, height, stride, frame_bytes;
+	uint32_t bayer; /* 0 RGGB, 1 GRBG, 2 GBRG, 3 BGGR (3 - CamX colorFilterArrangement) */
 	uint32_t lanes, cphy, settle, frame_length, fps_milli;
 	uint32_t gain_scale;
 	enum cam_exp_kind exp_kind;
@@ -4931,7 +4932,7 @@ stream_read_dev(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 	f.height = RAW_HEIGHT;
 	f.stride = RAW_STRIDE;
 	f.format = 1;
-	f.bayer = 3; /* BGGR, confirmed in level 3 */
+	f.bayer = cam_cur->bayer;
 	f.black = RAW_BLACK;
 	f.sequence = stream_slot[b].sequence;
 	f.time = stream_slot[b].time;
@@ -5302,6 +5303,7 @@ cam_wiring_sensor(unsigned idx)
 		cam_cur->slave7 = is_imx789 ? 0x1au : is_ov08a10 ? 0x36u : 0x10u;
 		cam_cur->id_addr = is_s5kjn1 ? 0x0000u : is_ov08a10 ? 0x300bu : 0x0016u;
 		cam_cur->chip_id = is_imx789 ? 0x0789u : is_imx615 ? 0x0615u : is_s5kjn1 ? 0x38e1u : 0x0841u;
+		cam_cur->bayer = is_imx615 ? 0u : is_s5kjn1 ? 2u : 3u;
 		cam_cur->mclk_before_reset = is_imx615 || is_ov08a10;
 		cam_cur->mclk_delay_us = is_s5kjn1 ? 10000u : 1000u;
 	}
@@ -5476,11 +5478,14 @@ cam_tables_load_sensor(unsigned idx)
 	t->fps_milli = m->fps_milli;
 	t->gain_scale = is_imx789 ? 16384u : 1024u;
 	t->exp_kind = is_s5kjn1 ? EXP_S5K : is_ov08a10 ? EXP_OV16 : EXP_SONY;
+	/* CamX V3.5.1 colorFilterArrangement (resolutionData w[5]): IMX615=3 (RGGB), S5KJN1SQ03=1 (GBRG), IMX789/OV08A10=0 (BGGR). */
+	t->bayer = is_imx615 ? 0u : is_s5kjn1 ? 2u : 3u;
 	t->mclk_before_reset = is_imx615 || is_ov08a10;
 	t->mclk_delay_us = is_s5kjn1 ? 10000u : 1000u;
 	t->loaded = true;
-	cam_log("cam_probe: %s mode %u (%s %ux%u stride %u %u-%s): init %u, mode %u writes, settle %u, frame %u lines at %u.%03u fps\n",
-	    file, mode_idx, w->chip, m->width, m->height, stride, m->lanes, m->cphy ? "C-PHY" : "D-PHY",
+	static const char *const bayer_names[4] = { "RGGB", "GRBG", "GBRG", "BGGR" };
+	cam_log("cam_probe: %s mode %u (%s %ux%u %s stride %u %u-%s): init %u, mode %u writes, settle %u, frame %u lines at %u.%03u fps\n",
+	    file, mode_idx, w->chip, m->width, m->height, bayer_names[t->bayer & 3u], stride, m->lanes, m->cphy ? "C-PHY" : "D-PHY",
 	    t->init_count, t->mode_count, m->settle, m->frame_length, m->fps_milli / 1000, m->fps_milli % 1000);
 	return true;
 }
