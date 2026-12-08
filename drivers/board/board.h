@@ -466,6 +466,7 @@ struct hakios_board {
 		uint8_t channels;               /* the rear LED's channels of the module, a mask (0: channel 0 alone) */
 		uint16_t ires_ua;               /* their torch current resolution, 5000 or 12500 (0: 12500) */
 		uint16_t torch_ma;              /* Android's flashlight current per channel (0: 125) */
+		uint16_t flash_ma;              /* Android's photo flash current per channel, at most torch_ma (0: torch_ma) */
 	} torch;
 
 	/* the audio DSP (board: adsp { }) */

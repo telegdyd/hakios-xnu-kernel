@@ -763,11 +763,14 @@ flags_read_fails_while_lit(void)
 	dark_at_the_end();
 }
 
-/* a write of less than a level is refused, not taken as nothing; a read gives the level once, then the end */
+/*
+ * a write of less than a level is refused, not taken as nothing; a read gives the level and the photo flash's level once
+ * (without flash-ma, the flashlight's whole current), then the end; a reader of 4 bytes gets the level alone
+ */
 static void
 short_writes_and_reads(void)
 {
-	uint32_t got[2] = { 7, 7 };
+	uint32_t got[3] = { 7, 7, 7 };
 	size_t done = 0;
 
 	phone("phone-video");
@@ -775,9 +778,29 @@ short_writes_and_reads(void)
 	hakios_torch_init();
 	WAIT_FOR(logged("THE LIGHT IS DARWIN'S"), 5000);
 	CHECK(fake_dev_write("hakios-torch", got, 2) == EINVAL, "two bytes: refused");
-	CHECK(fake_dev_pread("hakios-torch", got, sizeof(got), 0, &done) == 0 && done == 4 && got[0] == 0 && got[1] == 7,
-	    "a read: the level, 4 bytes (%zu)", done);
-	CHECK(fake_dev_pread("hakios-torch", got, sizeof(got), 4, &done) == 0 && done == 0, "then the end (%zu)", done);
+	CHECK(fake_dev_pread("hakios-torch", got, sizeof(got), 0, &done) == 0 && done == 8 && got[0] == 0 && got[1] == 1000 &&
+	    got[2] == 7, "a read: the level and the flash's, 8 bytes (%zu: %u %u)", done, got[0], got[1]);
+	CHECK(fake_dev_pread("hakios-torch", got, sizeof(got), 8, &done) == 0 && done == 0, "then the end (%zu)", done);
+	got[1] = 7;
+	CHECK(fake_dev_pread("hakios-torch", got, 4, 0, &done) == 0 && done == 4 && got[0] == 0 && got[1] == 7,
+	    "4 bytes: the level alone (%zu)", done);
+	dark_at_the_end();
+	never();
+}
+
+/* the photo flash's current (flash-ma, 40 of the board's 100 mA): a read gives it as 400 thousandths */
+static void
+flash_level(void)
+{
+	uint32_t got[2] = { 7, 7 };
+	size_t done = 0;
+
+	phone("phone-keys");
+	boot_args = "torch=3";
+	hakios_torch_init();
+	WAIT_FOR(logged("THE LIGHT IS DARWIN'S"), 5000);
+	CHECK(fake_dev_pread("hakios-torch", got, sizeof(got), 0, &done) == 0 && done == 8 && got[0] == 0 && got[1] == 400,
+	    "a read: dark, and the flash at 400 of 1000 (%zu: %u %u)", done, got[0], got[1]);
 	dark_at_the_end();
 	never();
 }
@@ -859,7 +882,7 @@ main(int argc, char **argv)
 		{ "first_generation_alarm_at_a_stage", first_generation_alarm_at_a_stage }, { "hot_while_dark", hot_while_dark }, { "battery_hot", battery_hot },
 		{ "time_limit", time_limit }, { "write_does_not_stick", write_does_not_stick },
 		{ "lit_and_then_given_up", lit_and_then_given_up }, { "short_writes_and_reads", short_writes_and_reads },
-		{ "not_ours_to_write", not_ours_to_write }, { "another_part", another_part }, { "another_arbiter", another_arbiter },
+		{ "flash_level", flash_level }, { "not_ours_to_write", not_ours_to_write }, { "another_part", another_part }, { "another_arbiter", another_arbiter },
 		{ "board_without_the_part", board_without_the_part }, { "only_the_six", only_the_six },
 		{ "dropped_and_asked_again", dropped_and_asked_again }, { "second_bus", second_bus },
 		{ "light_once_read_back_fails", light_once_read_back_fails }, { "flags_read_fails_while_lit", flags_read_fails_while_lit },

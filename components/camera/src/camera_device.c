@@ -24,7 +24,9 @@
  * are scaled from the sensor's frames to whatever size is asked for.
  *
  * The shutter: StillImageCaptureNow asks for one frame of the whole sensor on the StillImage output
- * (the time machine's TimeMachineSuspendNow/ResumeNow are taken and ignored). Focus, where there is
+ * (the time machine's TimeMachineSuspendNow/ResumeNow are taken and ignored); with the flash, the rear LED
+ * lit at the board's photo flash level and the exposure let settle under it first (flash_frame()). The
+ * flashlight is the back stream's TorchLevel, both through the kernel's /dev/hakios-torch. Focus, where there is
  * a lens motor (the wide camera's): by contrast, continuous, and on the window a tap gives (af_frame()).
  *
  * Everything asked of the device and the streams that is not answered here is said in mediaserverd's
@@ -289,6 +291,28 @@ number_f(double v)
 	return CFNumberCreate(NULL, kCFNumberDoubleType, &v);
 }
 
+/*
+ * A flash mode as CMCapture writes it (FlashMode, and StillImageCaptureNow's FlashMode): CMCaptureCore's
+ * kFigCaptureFlashMode_ForceFlashOn, _ForceFlashOff or _Auto, the strings "ForceFlashOn", "ForceFlashOff", "Auto".
+ * CMCapture decides an auto flash itself (from the frames' exposure) and writes On or Off for each photograph.
+ */
+enum { FLASH_OFF, FLASH_ON, FLASH_AUTO };
+
+static int
+flash_mode_of(CFTypeRef v)
+{
+	if (v != NULL && CFGetTypeID(v) == CFStringGetTypeID()) {
+		return CFEqual(v, CFSTR("ForceFlashOn")) ? FLASH_ON : CFEqual(v, CFSTR("Auto")) ? FLASH_AUTO : FLASH_OFF;
+	}
+	return FLASH_OFF;
+}
+
+static CFStringRef
+flash_mode_name(int mode)
+{
+	return mode == FLASH_ON ? CFSTR("ForceFlashOn") : mode == FLASH_AUTO ? CFSTR("Auto") : CFSTR("ForceFlashOff");
+}
+
 static void
 put(CFMutableDictionaryRef d, const char *key, CFTypeRef value)
 {
@@ -339,7 +363,7 @@ static const struct prop stream_props[] = {
 	{ "VideoOutputsEnabled", "Collection", "ReadWrite" }, { "VideoOutputHandlers", "Collection", "WriteOnly" },
 	{ "DeferAdditionOfAttachments", "Boolean", "ReadWrite" }, { "TorchLevel", "Number", "ReadWrite" },
 	{ "HighCurrentTorchEnabled", "Boolean", "ReadWrite" }, { "ColorSpace", "Number", "ReadWrite" }, { "ZoomFactor", "Number", "ReadWrite" },
-	{ "ExposureBias", "Number", "ReadWrite" }, { "DeviceOrientation", "Number", "ReadWrite" }, { "FlashMode", "Number", "ReadWrite" },
+	{ "ExposureBias", "Number", "ReadWrite" }, { "DeviceOrientation", "Number", "ReadWrite" }, { "FlashMode", "String", "ReadWrite" },
 	{ "StillImageCaptureNow", "Collection", "WriteOnly" }, { "TimeMachinePTSRange", "Collection", "ReadOnly" },
 	{ "LockAENow", "Boolean", "WriteOnly" }, { "UnlockAENow", "Boolean", "WriteOnly" },
 	{ "LockAWBNow", "Boolean", "WriteOnly" }, { "UnlockAWBNow", "Boolean", "WriteOnly" }, { "MaxIntegrationTime", "Number", "ReadWrite" },
@@ -583,6 +607,9 @@ struct stream {
 	CFDictionaryRef metadata;       /* the last frame's (frame_metadata()), for a buffer that has none of its own */
 	pthread_mutex_t metadata_lock;  /* (not `lock': AddAttachmentsToSampleBuffer may come while a frame is given out) */
 	unsigned        stills_wanted;  /* photographs asked for by StillImageCaptureNow, not yet given */
+	unsigned        flash_stills;   /* ... asked for with the flash: held back while it lights the scene (see flash_frame()) */
+	int             flash_mode;     /* FlashMode, as the capture device sets it for a photograph: FLASH_OFF, _ON, _AUTO */
+	uint32_t        torch_level;    /* TorchLevel, in thousandths: what the LED goes back to after a photograph's flash */
 	int             format_index;
 	double          min_fps, max_fps;
 	float           zoom;           /* ZoomFactor: the picture is the middle 1/zoom of the sensor each way */
@@ -769,7 +796,11 @@ stream_copy_property(CMBaseObjectRef o, CFStringRef key, CFAllocatorRef allocato
 
 		value = CFArrayCreate(NULL, (const void **)&srgb, 1, &kCFTypeArrayCallBacks);
 		CFRelease(srgb);
-	} else if (key_is(key, "ColorSpace") || key_is(key, "DeviceOrientation") || key_is(key, "FlashMode")) {
+	} else if (key_is(key, "FlashMode")) {
+		pthread_mutex_lock(&s->lock);
+		value = CFRetain(flash_mode_name(s->flash_mode));
+		pthread_mutex_unlock(&s->lock);
+	} else if (key_is(key, "ColorSpace") || key_is(key, "DeviceOrientation")) {
 		value = number_i(0);
 	} else if (key_is(key, "HasAutoFocusPositionSensor") || key_is(key, "HighCurrentTorchEnabled") ||
 	    key_is(key, "DeferAdditionOfAttachments")) {
@@ -959,12 +990,46 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 		 * The shutter: the capture graph's still image coordinator asks for a photograph by writing
 		 * this, with what it wants of it (how many pictures, the flash, the settings' number by which
 		 * it will know the frames again). One frame of the sensor goes to the StillImage output for
-		 * each ask.
+		 * each ask. With the flash (FlashMode, which CMCapture's -[BWFigVideoCaptureDevice
+		 * _convertStillImageCaptureSettings:...] puts in for a flash capture, Camera.app's flash on, or
+		 * auto in a dark scene: it decides that itself, from the frames' exposure) they are held back
+		 * while the LED lights the scene: flash_frame().
 		 */
+		CFTypeRef flash = value != NULL && CFGetTypeID(value) == CFDictionaryGetTypeID() ?
+		    CFDictionaryGetValue(value, CFSTR("FlashMode")) : NULL;
+
 		pthread_mutex_lock(&s->lock);
-		s->stills_wanted += 3;
+		/* (without the key, the stream's FlashMode, set for this photograph just before) */
+		bool with_flash = (flash != NULL ? flash_mode_of(flash) : s->flash_mode) == FLASH_ON;
+		if (with_flash) {
+			s->flash_stills += 3;
+		} else {
+			s->stills_wanted += 3;
+		}
+		unsigned wanted = s->stills_wanted, held = s->flash_stills;
 		pthread_mutex_unlock(&s->lock);
-		say("stream: StillImageCaptureNow (%s, stills_wanted=%u)", s->camera->name, s->stills_wanted);
+		say("stream: StillImageCaptureNow (%s, stills_wanted=%u, with the flash %u)", s->camera->name, wanted, held);
+		if (flash != NULL) {
+			say_value("stream: with the flash:", key, value);
+		}
+		return 0;
+	}
+	if (key_is(key, "FlashMode")) {
+		/* (set before each photograph: what StillImageCaptureNow's FlashMode then says again) */
+		int mode = flash_mode_of(value);
+
+		pthread_mutex_lock(&s->lock);
+		bool changed = s->flash_mode != mode;
+		s->flash_mode = mode;
+		pthread_mutex_unlock(&s->lock);
+		if (changed) {
+			char name[32] = "";
+
+			if (value != NULL && CFGetTypeID(value) == CFStringGetTypeID()) {
+				CFStringGetCString(value, name, sizeof(name), kCFStringEncodingUTF8);
+			}
+			say("stream: FlashMode %s (%s)", name[0] != '\0' ? name : "not a mode", s->camera->name);
+		}
 		return 0;
 	}
 	if (key_is(key, "VideoOutputsColorInfo")) {
@@ -1058,6 +1123,7 @@ torch_set(struct stream *s, CFTypeRef value)
 	}
 	level = level < 0 ? 0 : level > 1 ? 1 : level;
 	thousandths = (uint32_t)(level * 1000 + 0.5f);
+	__atomic_store_n(&s->torch_level, thousandths, __ATOMIC_RELEASE);
 	if (s->torch < 0) {
 		s->torch = open("/dev/hakios-torch", O_WRONLY);
 	}
@@ -2108,6 +2174,132 @@ ife_push_iq(int device, struct ife_iq_state *q, const struct isp *isp)
 	return true;
 }
 
+/* ---- the photo flash ---------------------------------------------------------------------------------- */
+
+/*
+ * A photograph with the flash, as Android's camera takes one on this phone: the LED lit at one level, the board's photo
+ * flash (flash-ma: the kernel's /dev/hakios-torch gives it, after what is lit, as thousandths of the flashlight's
+ * current; bsd/dev/board/torch.c), from before the photograph until it has been given. Android lights it at the frame
+ * its capture request is for and keeps it so; there is no high-current flash on this phone. Here the photographs asked
+ * for with the flash are held back (flash_stills) while the exposure settles under the light -- at least
+ * FLASH_MIN_FRAMES frames, the one being read as it came on lit only in part, until the exposure asks nothing more --
+ * then given as any photograph, the LED still lit, and once all are given it goes back to the stream's TorchLevel
+ * (dark, but for video's torch).
+ */
+#define FLASH_MIN_FRAMES        3
+#define FLASH_MAX_FRAMES        24      /* (about 0.8 s at 30 fps: then the photograph, settled or not) */
+#define FLASH_MAX_LIT           150     /* (lit no longer, whatever: a graph that stopped taking photographs) */
+
+struct flash {
+	int             fd;             /* /dev/hakios-torch, opened at the first photograph with the flash */
+	uint32_t        level;          /* the board's photo flash, in thousandths of the flashlight's current */
+	uint64_t        lit_at;         /* the frame it was lit at; 0: not lit for a photograph */
+};
+
+/* the photographs a stream has asked for with the flash and not yet been let have (and, `all', those it has) */
+static unsigned
+flash_pending(struct stream *s, bool all)
+{
+	pthread_mutex_lock(&s->lock);
+	unsigned n = s->flash_stills + (all ? s->stills_wanted : 0);
+	pthread_mutex_unlock(&s->lock);
+	return n;
+}
+
+static void
+flash_let_go(struct stream *s)
+{
+	if (s != NULL) {
+		pthread_mutex_lock(&s->lock);
+		s->stills_wanted += s->flash_stills;
+		s->flash_stills = 0;
+		pthread_mutex_unlock(&s->lock);
+	}
+}
+
+/* /dev/hakios-torch, and the photo flash's level from it (a kernel that gives none: the flashlight's whole current) */
+static bool
+flash_open(struct flash *fl)
+{
+	if (fl->fd < 0) {
+		uint32_t levels[2] = { 0, 0 };
+
+		fl->fd = open("/dev/hakios-torch", O_RDWR);
+		fl->level = fl->fd >= 0 && read(fl->fd, levels, sizeof(levels)) == (ssize_t)sizeof(levels) && levels[1] > 0 &&
+		    levels[1] <= 1000 ? levels[1] : 1000;
+	}
+	return fl->fd >= 0;
+}
+
+static bool
+flash_write(struct flash *fl, uint32_t level)
+{
+	return flash_open(fl) && write(fl->fd, &level, sizeof(level)) == (ssize_t)sizeof(level);
+}
+
+/* back to the streams' TorchLevel */
+static void
+flash_out(struct flash *fl, struct stream *active, struct stream *other)
+{
+	uint32_t back = __atomic_load_n(&active->torch_level, __ATOMIC_ACQUIRE);
+
+	if (other != NULL && __atomic_load_n(&other->torch_level, __ATOMIC_ACQUIRE) > back) {
+		back = __atomic_load_n(&other->torch_level, __ATOMIC_ACQUIRE);
+	}
+	if (!flash_write(fl, back)) {
+		say("the photo flash: the LED could not be put back to %u of 1000", back);
+	}
+	fl->lit_at = 0;
+}
+
+/* a frame, before the photographs are given: lit for those held back, and let go once the exposure has settled under it */
+static void
+flash_frame(struct flash *fl, struct stream *active, struct stream *other, const struct hakios_camera_frame *f, bool settled)
+{
+	unsigned held = flash_pending(active, false) + (other != NULL ? flash_pending(other, false) : 0);
+
+	if (held == 0) {
+		return;
+	}
+	if (fl->lit_at == 0) {
+		if (!flash_open(fl) || !flash_write(fl, fl->level)) {
+			say("the photo flash: NOT LIT (no /dev/hakios-torch: torch=3): the photograph without it");
+			flash_let_go(active);
+			flash_let_go(other);
+			return;
+		}
+		fl->lit_at = f->sequence != 0 ? f->sequence : 1;
+		say("the photo flash: lit at %u of 1000 for %u photograph(s); the exposure settles under it", fl->level, held);
+		return;
+	}
+	uint64_t lit = f->sequence - fl->lit_at;
+	if ((settled && lit >= FLASH_MIN_FRAMES) || lit >= FLASH_MAX_FRAMES) {
+		say("the photo flash: the exposure %s after %llu frames (%.1f ms, gain %.1fx): the photograph", settled ? "settled" :
+		    "still moving", (unsigned long long)lit, f->exposure_lines * (double)f->line_ns / 1e6, (double)f->gain / f->gain_unity);
+		flash_let_go(active);
+		flash_let_go(other);
+	}
+}
+
+/* a frame, after the photographs are given: dark again once none is left */
+static void
+flash_after(struct flash *fl, struct stream *active, struct stream *other, const struct hakios_camera_frame *f)
+{
+	if (fl->lit_at == 0) {
+		return;
+	}
+	bool given = flash_pending(active, true) == 0 && (other == NULL || flash_pending(other, true) == 0);
+	if (given) {
+		flash_out(fl, active, other);
+		say("the photo flash: the photograph given, the LED out");
+	} else if (f->sequence - fl->lit_at >= FLASH_MAX_LIT) {
+		flash_out(fl, active, other);
+		flash_let_go(active);
+		flash_let_go(other);
+		say("the photo flash: lit for %d frames and the photograph not given: the LED out", FLASH_MAX_LIT);
+	}
+}
+
 static void *
 worker(void *context)
 {
@@ -2128,6 +2320,7 @@ worker(void *context)
 	uint64_t bias_sequence = 0;
 	float locked_base_bias = 0;
 	bool was_ae_locked = false;
+	struct flash flash = { .fd = -1 };
 	int device = open(HAKIOS_CAMERA_DEVICE, O_RDWR), failures = 0;
 
 	pthread_setname_np("hakios-camera");
@@ -2356,6 +2549,8 @@ worker(void *context)
 		if (!ae_locked && isp_ae(&isp, f, &st, &c) && write(device, &c, sizeof(c)) != (ssize_t)sizeof(c)) {
 			isp.asked = false;
 		}
+		/* (nothing asked of the sensor that has not arrived, and nothing more asked: this frame is the exposure it is to be) */
+		bool exposure_settled = ae_locked || !isp.asked;
 		if (ae_locked || !isp.asked || (exposure_arrived && f->sequence > bias_sequence)) {
 			if (applied_bias.gain != current_bias.gain || applied_bias.command_id != current_bias.command_id) {
 				say("exposure bias applied: %+.2f EV at frame %llu (meter level %.1f)", bias,
@@ -2394,6 +2589,7 @@ worker(void *context)
 			pthread_mutex_unlock(&active->metadata_lock);
 		}
 		struct stream *other = co_running ? (active == s ? partner : s) : NULL;
+		flash_frame(&flash, active, other, f, exposure_settled);
 		bool need_still_icp = (active->graph_running && active->stills_wanted >= 3) ||
 		    (other != NULL && other->graph_running && other->stills_wanted >= 3);
 		/* The photograph's BPS and IPE pass, before the stream lock: it takes a few hundred milliseconds. */
@@ -2499,6 +2695,7 @@ worker(void *context)
 			}
 			pthread_mutex_unlock(&other->lock);
 		}
+		flash_after(&flash, active, other, f);
 		if (metadata != NULL) {
 			CFRelease(metadata);
 		}
@@ -2515,6 +2712,13 @@ worker(void *context)
 	}
 	if (tap_token >= 0) {
 		notify_cancel(tap_token);
+	}
+	if (flash.lit_at != 0) {
+		flash_out(&flash, s, partner);
+		say("the photo flash: the frames stopped, the LED out");
+	}
+	if (flash.fd >= 0) {
+		close(flash.fd);
 	}
 	free(buffer);
 	close(device);

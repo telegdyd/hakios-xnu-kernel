@@ -74,6 +74,7 @@
 		channels = <0x3>;               // the LED on channels 0 and 1, as the OnePlus 10 Pro's
 		ires-ua = <5000>;
 		torch-ma = <100>;
+		flash-ma = <40>;                // a photograph's flash below the flashlight's current
 	};
 
 	buttons {

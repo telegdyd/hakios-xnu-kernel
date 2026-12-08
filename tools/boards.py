@@ -152,8 +152,10 @@ BOARD_SCHEMA = {
     'cpu_idle': {'screen_off_cores': (int, False)},
     # channels, ires_ua: the rear LED's channels of the module and their current resolution (Android's camera-flash torch-source);
     # torch_ma: the current per channel Android's flashlight asks (measured: Android's tree has only the most). Without them: one
-    # LED on channel 0, 12.5 mA steps, 125 mA (the first phone's).
-    'torch': {'flash': (int, True), 'alarm': (int, True), 'channels': (int, False), 'ires_ua': (int, False), 'torch_ma': (int, False)},
+    # LED on channel 0, 12.5 mA steps, 125 mA (the first phone's). flash_ma: the current per channel Android's camera lights
+    # the LED at for a photograph (measured; at most torch_ma); without it, the flashlight's.
+    'torch': {'flash': (int, True), 'alarm': (int, True), 'channels': (int, False), 'ires_ua': (int, False), 'torch_ma': (int, False),
+              'flash_ma': (int, False)},
     'haptic': {'sda': (int, True), 'scl': (int, True), 'reset': (int, True), 'interrupt': (int, True),
                'f0_calibration': (int, True)},
     # the motor on a PMIC's haptics block (board/haptic_pmic.h): Android's qcom,hv-haptics node
@@ -978,6 +980,8 @@ def load(problems=None):
                 problems.add(f'{rel} [torch]', 'ires_ua is the module\'s torch current resolution: 5000 or 12500')
             if not 5 <= torch.get('torch_ma', 125) <= 500 or torch.get('torch_ma', 125) * 1000 % torch.get('ires_ua', 12500):
                 problems.add(f'{rel} [torch]', 'torch_ma is 5 to 500 mA per channel, a whole number of ires_ua steps')
+            if 'flash_ma' in torch and not 5 <= torch['flash_ma'] <= torch.get('torch_ma', 125):
+                problems.add(f'{rel} [torch]', 'flash_ma is the photo flash\'s current per channel: 5 mA to torch_ma')
         keys = data.get('buttons')
         if keys is not None:
             for key in ('pon', 'volume_up'):
@@ -1456,7 +1460,8 @@ def table_text(socs, boards):
         torch = board.get('torch')
         if torch:
             out.append(f'\t\t.torch = {{ .flash = {torch["flash"]:#05x}, .temp_alarm = {torch["alarm"]:#05x}, '
-                       f'.channels = {torch.get("channels", 0):#x}, .ires_ua = {torch.get("ires_ua", 0)}, .torch_ma = {torch.get("torch_ma", 0)} }},')
+                       f'.channels = {torch.get("channels", 0):#x}, .ires_ua = {torch.get("ires_ua", 0)}, .torch_ma = {torch.get("torch_ma", 0)}, '
+                       f'.flash_ma = {torch.get("flash_ma", 0)} }},')
         adsp = board.get('adsp')
         if adsp:
             out.append(f'\t\t.adsp = {{ .firmware = {c_string(adsp["firmware"])}, .memory = {adsp["memory"]:#010x}, '
@@ -1904,7 +1909,7 @@ def new_board(name, soc_name, dts=None, panel=None, description=None, moved=Fals
     if 'flash' in torch and 'alarm' in torch:
         section(('The flashlight\'s part on the PMIC, for the feature "torch-pm8350c": the flash LED module and that',
                  "PMIC's temperature alarm, each as SPMI slave << 8 | the high byte of its registers."), 'torch',
-                [(key, torch[key]) for key in ('flash', 'alarm', 'channels', 'ires_ua', 'torch_ma') if key in torch])
+                [(key, torch[key]) for key in ('flash', 'alarm', 'channels', 'ires_ua', 'torch_ma', 'flash_ma') if key in torch])
     bt = board.get('bluetooth', {})
     if bt:
         section(('Bluetooth H4, feature "bluetooth-wcn-uart": only values the tree associates explicitly.',

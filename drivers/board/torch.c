@@ -1,8 +1,9 @@
 /*
  * The flashlight: the flash LED module of a PM8350C ("qcom,pm8350c-flash-led", four channels), the
  * rear flash LED on the channels the board's torch { } names (channels, a mask: the first phone's is channel 0
- * alone, the OnePlus 10 Pro's channels 0 and 1, driven alike as Android's switch does), at the current resolution
- * (ires_ua) and the current per channel (torch_ma) Android's flashlight uses. Where the module and the PMIC's
+ * alone, the OnePlus 10 Pro's all four, driven alike as Android's switch does), at the current resolution
+ * (ires_ua) and the current per channel (torch_ma) Android's flashlight uses, and Android's camera for a
+ * photograph (flash_ma). Where the module and the PMIC's
  * temperature alarm are on SPMI is torch { } too. The numbers below were found on the first phone, from Android's device tree, the vendor's
  * driver for it (drivers/leds/leds-qti-flash.c of the phone vendor's open kernel) and
  * what Android does when its own flashlight is switched on (its LED class devices read, nothing
@@ -40,7 +41,8 @@
  *   torch=3    ... no light at the start; the light for Darwin until the run ends: /dev/hakios-torch
  *              takes a level of 0 to 1000 (a 32-bit number; thousandths of Android's current, 0
  *              off) and the module is set to it -- never above the board's torch-ma; a read gives
- *              what is lit now
+ *              what is lit now, then the level a photograph's flash is lit at (the board's flash-ma:
+ *              the camera, camera_device.c, lights the LED there for a photograph with the flash)
  *
  * Limits, whatever asks: Android's current at most; with torch_max_s=N (1 to 120) the light on for N s
  * at a time at most, after which it stays off until it is asked for anew (0, then more; without it a
@@ -220,6 +222,7 @@ spmi_read_once(const struct peripheral *p, uint8_t reg, uint8_t *bytes, uint32_t
  */
 static uint8_t chans = 0x01;
 static uint32_t torch_ma = 125, ires_ua = 12500, max_code = 9;
+static uint32_t flash_ma = 125;         /* the photo flash's current per channel (flash_ma; else torch_ma) */
 
 /* the module's own (enable, resolution, channels) and the per-channel ones of the LED's channels only */
 static bool
@@ -566,15 +569,19 @@ torch_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 /* what is lit now: the level, 0 if nothing */
 static uint32_t shown;
 
+/*
+ * A read: what is lit now, and then the level of the photo flash (Android's camera's current for a photograph, flash_ma, in
+ * thousandths of the flashlight's), two 32-bit numbers; a reader of 4 bytes gets the first alone.
+ */
 static int
 torch_read(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 {
-	uint32_t value = shown;
+	uint32_t value[2] = { shown, flash_ma * 1000 / torch_ma };
 
 	if (uio_offset(uio) != 0) {
-		return 0;               /* (the level once a read: the end after it, so that a reader to the end ends) */
+		return 0;               /* (the levels once a read: the end after them, so that a reader to the end ends) */
 	}
-	return uiomove((caddr_t)&value, (int)MIN(sizeof(value), (size_t)uio_resid(uio)), uio);
+	return uiomove((caddr_t)value, (int)MIN(sizeof(value), (size_t)uio_resid(uio)), uio);
 }
 
 static int
@@ -795,6 +802,8 @@ hakios_torch_init(void)
 	if (hakios_board()->torch.torch_ma != 0) {
 		torch_ma = hakios_board()->torch.torch_ma;
 	}
+	flash_ma = hakios_board()->torch.flash_ma != 0 && hakios_board()->torch.flash_ma <= torch_ma ?
+	    hakios_board()->torch.flash_ma : torch_ma;
 	max_code = torch_ma * 1000 / ires_ua - 1;
 	if (chans == 0 || torch_ma * 1000 % ires_ua != 0 || torch_ma > 500 || max_code > 0x7f) {
 		say("torch: disabled: torch { } says channels %#x, %u mA in %u uA steps: not a current this module is set to\n", chans,

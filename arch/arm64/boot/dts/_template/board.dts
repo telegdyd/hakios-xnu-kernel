@@ -283,9 +283,17 @@
 
 	// The flashlight, for the feature "torch-pm8350c": the PM8350C's flash LED module and that PMIC's
 	// temperature alarm, each as SPMI slave << 8 | the high byte of its registers.
+	// The rear LED's channels (a mask; the camera-flash node's switch-source qcom,led-mask where it has qcom,symmetry-en,
+	// else its torch-source LEDs' qcom,id), their current resolution in uA (qcom,ires-ua: 5000 or 12500), and the
+	// currents per channel stock Android lights them at, measured: its flashlight (torch-ma) and its camera's flash for a
+	// photograph (flash-ma, at most torch-ma). Without them: channel 0, 12.5 mA steps, 125 mA for both.
 	// torch {
 		// flash = <0x2ee>;             // qcom,flash_led@ee00 (qcom,pm8350c-flash-led) under qcom,pm8350c@2
 		// alarm = <0x20a>;             // qcom,temp-alarm@a00 of the same PMIC
+		// channels = <0xf>;
+		// ires-ua = <5000>;
+		// torch-ma = <55>;
+		// flash-ma = <40>;
 	// };
 
 	// The audio DSP, for the feature "adsp".

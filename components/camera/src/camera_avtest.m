@@ -1,7 +1,8 @@
 /*
  * camera_avtest: what cameras Darwin lists for applications, as AVFoundation gives them: the video
- * devices, and every format of the default one (on this machine the device is libhakios-media.dylib's
- * in mediaserverd: camera_device.c, the kernel's /dev/hakios-camera, cam=5).
+ * devices, every format of the default one (on this machine the device is libhakios-media.dylib's
+ * in mediaserverd: camera_device.c, the kernel's /dev/hakios-camera, cam=5), and its flash: whether it
+ * has one, and the flash modes a photo output offers with it (what Camera.app's flash button shows).
  *
  * usage: camera_avtest
  *
@@ -34,6 +35,26 @@ main(void)
 			printf("camera_avtest:   format %s\n", f.description.UTF8String);
 		}
 		printf("camera_avtest: the default device's active format: %s\n", device.activeFormat.description.UTF8String);
+
+		/* the flash, as Camera.app asks for it: the device's, and the modes a photo output offers with it */
+		printf("camera_avtest: flash: hasFlash %d, flashAvailable %d, hasTorch %d, torchAvailable %d\n", device.hasFlash,
+		    device.isFlashAvailable, device.hasTorch, device.isTorchAvailable);
+		NSError *error = nil;
+		AVCaptureDeviceInput *input = [AVCaptureDeviceInput deviceInputWithDevice:device error:&error];
+		AVCaptureSession *session = [AVCaptureSession new];
+		AVCapturePhotoOutput *photo = [AVCapturePhotoOutput new];
+		if (input == nil || ![session canAddInput:input] || ![session canAddOutput:photo]) {
+			printf("camera_avtest: flash: no photo output (%s)\n", error.description.UTF8String ?: "the session refused it");
+			return 0;
+		}
+		[session addInput:input];
+		[session addOutput:photo];
+		printf("camera_avtest: flash: the photo output's modes:");
+		for (NSNumber *mode in photo.supportedFlashModes) {
+			printf(" %s", mode.integerValue == AVCaptureFlashModeOff ? "off" : mode.integerValue == AVCaptureFlashModeOn ? "on" :
+			    mode.integerValue == AVCaptureFlashModeAuto ? "auto" : "?");
+		}
+		printf("\n");
 		return 0;
 	}
 }

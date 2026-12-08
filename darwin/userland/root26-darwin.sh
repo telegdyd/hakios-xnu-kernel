@@ -70,6 +70,9 @@ fi
 # the flashlight as an application reaches it, through AVFlashlight (rc.jobs.torch; darwin/userland/torch_test.c)
 $DYN -framework CoreFoundation -lobjc -o "$OBJ/torch_test" "$RN/userland/torch_test.c"
 pac_strip "$OBJ/torch_test"
+# the cameras as applications are given them, AVFoundation's devices, formats and flash (components/camera/src/camera_avtest.m)
+$DYN -fobjc-arc -framework Foundation -framework AVFoundation -o "$OBJ/camera_avtest" "$RN/../components/camera/src/camera_avtest.m"
+pac_strip "$OBJ/camera_avtest"
 # the camera without an application: /dev/hakios-camera's frames, cadence, exposure and focus (components/camera/src/camera_test.c)
 $DYN -O2 -o "$OBJ/camera_test" "$RN/../components/camera/src/camera_test.c" "$RN/../components/camera/src/camera_isp.c"
 pac_strip "$OBJ/camera_test"
@@ -124,6 +127,7 @@ if [ -f "$OBJ/sweetd" ] && [ "${SWEETD-1}" != 0 ]; then
 fi
 cp "$OBJ/torch_test" "$T/bin/torch_test"
 cp "$OBJ/camera_test" "$T/bin/camera_test"
+cp "$OBJ/camera_avtest" "$T/bin/camera_avtest"
 cp "$OBJ/record_test" "$T/bin/record_test"
 cp "$OBJ/sound_test" "$T/bin/sound_test"
 # the SSH server and its shell, when darwin/userland/ssh.sh has built them (rc.jobs.ssh starts the server); the keys of
