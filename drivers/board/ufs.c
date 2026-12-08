@@ -1011,10 +1011,15 @@ ufs_var_strategy(buf_t bp)
 		return;
 	}
 	len = MIN(len, size - offset);
-	/* cluster I/O hands over pages with no kernel address yet: buf_map() gives them one */
-	if ((error = buf_map(bp, &mapped)) == 0) {
+	/*
+	 * cluster I/O hands over pages with no kernel address yet: buf_map_range() gives this request's own part of its
+	 * UPL one, the UPL's other requests kept out meanwhile. Not buf_map(), which maps the whole UPL with nothing held:
+	 * the cluster layer splits one UPL into several requests and ufs_workers serves them at once, so two threads mapped
+	 * and unmapped the same UPL, a kernel mapping was left behind, and the page's free panicked (pmap_assert_free)
+	 */
+	if ((error = buf_map_range(bp, &mapped)) == 0) {
 		error = ufs_var_io(!(buf_flags(bp) & B_READ), offset, (uint8_t *)mapped, len);
-		buf_unmap(bp);
+		buf_unmap_range(bp);
 	}
 	buf_setresid(bp, (uint32_t)(buf_count(bp) - (error ? 0 : len)));
 	if (error) {
