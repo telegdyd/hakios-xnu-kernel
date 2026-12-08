@@ -863,7 +863,11 @@ TEST(a730_depth_and_stencil_attachments_name_their_tile_mode) {
     d.stencil.back = d.stencil.front;
     d.stencil.frontReference = d.stencil.backReference = 7;
     auto cb = r.queue->commandBuffer();
-    const bool ok = cb->draw(p, pass, d, Bindings{}, Bindings{}, render::Options{});
+    // (in sysmem: what this names is the attachments' tile mode in memory and the 2D engine's clears of them; a GMEM plan
+    // keeps a depth and stencil it neither loads nor stores in the bins, cleared there)
+    render::Options sysmem;
+    sysmem.gmem = false;
+    const bool ok = cb->draw(p, pass, d, Bindings{}, Bindings{}, sysmem);
     if (!ok) std::printf("       %s\n", cb->error().c_str());
     CHECK(ok);
     finish(cb);

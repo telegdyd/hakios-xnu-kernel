@@ -1360,7 +1360,7 @@ std::shared_ptr<Texture> Texture::wrapSurfacePlane(Gpu& gpu, uint32_t surfaceId,
     if (s.planes < 2 || plane.rowBytes % 64 != 0 || plane.offset % 64 != 0 || uint64_t(plane.rowBytes) < uint64_t(desc.width) * info->bytesPerPixel ||
         wraps || end > s.size) {
         refuse(why, name + "'s rows of " + n(plane.rowBytes) + " bytes in its " + n(s.size) + " bytes: the GPU wants a pitch and a start that are "
-                        "multiples of 64 bytes, rows that hold the width, and the rows inside a surface of several planes");
+                        "multiples of 64 bytes, rows that hold the width, and the rows inside the surface (one of several planes)");
         return nullptr;
     }
     uint32_t pitchAlign = 0;

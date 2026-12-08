@@ -1468,9 +1468,9 @@ TEST(a_buffers_control_bytes_are_those_its_control_flow_reads) {
     unsetenv("HAKIOS_METAL_CACHE_SEED");
 }
 
-// A local array indexed by what the buffer decides is private memory in the function's own stage; specialised for the
-// index, its offsets are constants, and the array is values: no private memory, no reads of it, the loop it bounds
-// decided (tri_cscratch_fs; CoreAnimation's VfxXgh variants did this at 512 bytes a fiber, ui-perf-plan.md Task 24 step 17).
+// A local array indexed by what the buffer decides is registers read by relative addressing in the function's own stage
+// (private memory before scratchToLocal); specialised for the index, its offsets are constants, and the array is values:
+// no private memory, no reads of it, the loop it bounds decided (tri_cscratch_fs; CoreAnimation's VfxXgh variants did this at 512 bytes a fiber, ui-perf-plan.md Task 24 step 17).
 // With HAKIOS_METAL_KEEP_SCRATCH the same specialisation keeps it, so that the test is seen to reach the private memory.
 TEST(a_specialisation_makes_its_constant_indexed_arrays_values) {
     if (!hasCompiler()) {
@@ -1487,7 +1487,7 @@ TEST(a_specialisation_makes_its_constant_indexed_arrays_values) {
         std::printf("       %s\n", why.c_str());
         return;
     }
-    CHECK(own->stage.k.pvtmemSize > 0);   // (the index unknown: the array in private memory)
+    CHECK_EQ(own->stage.k.pvtmemSize, 0u);   // (the index unknown: the array in registers, read by relative addressing -- scratchToLocal)
     std::vector<uint8_t> mask;
     CHECK(knownBufferControlBytes(bc.data(), bc.size(), {}, 0, 32, &mask, &why));
     CHECK(mask.size() == 32 && mask[0] == 1);   // (the index is a control byte: an address is computed from it)
