@@ -26,6 +26,7 @@ extern int64_t          psci_smp_call(uint64_t function, uint64_t arg1, uint64_t
 extern uint32_t         psci_smp_stage_of(int cpu);
 extern uint64_t         psci_smp_loader_entry_pa(void);
 extern void             psci_smp_clean_for_reset_all(void);
+extern int              psci_smp_boot_cpu_number(void);   /* the boot processor's number (master_cpu is never set) */
 
 /* while the display is off, the processors of screen_off_cores are switched off */
 extern void             psci_smp_display(bool on);

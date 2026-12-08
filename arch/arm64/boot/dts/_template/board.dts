@@ -366,6 +366,8 @@
 	// The firmware's display memory, for "display-flip": its two buffers go after the panel's own memory in it.
 	// display {
 		// splash-size = <0x02b00000>; // the size of the reserved-memory node cont_splash_region (from fb-base on)
+		// flip-memory = <0x0>;        // memory of the firmware's below 4 GB nobody else uses, for a third flip buffer
+		// flip-memory-size = <0x0>;   // its size (0: no third buffer)
 	// };
 
 	// screen {

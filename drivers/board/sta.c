@@ -776,27 +776,6 @@ hakios_sta_channels(struct hakios_sta_channel *out, unsigned most)
 	return count;
 }
 
-/* The country whose rules the radio keeps to, as the station side says (two letters; "00", the world's, is no country). */
-bool
-hakios_sta_country(char code[3])
-{
-	struct hakios_sta_state *state = kalloc_data(sizeof(*state), Z_WAITOK | Z_ZERO);
-	bool known = false;
-
-	if (state == NULL) {
-		return false;
-	}
-	hakios_sta_state(state);
-	if (state->country[0] >= 'A' && state->country[0] <= 'Z' && state->country[1] >= 'A' && state->country[1] <= 'Z') {
-		code[0] = state->country[0];
-		code[1] = state->country[1];
-		code[2] = 0;
-		known = true;
-	}
-	kfree_data(state, sizeof(*state));
-	return known;
-}
-
 bool
 hakios_sta_address(uint8_t *address)
 {

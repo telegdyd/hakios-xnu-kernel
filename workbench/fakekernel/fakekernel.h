@@ -211,16 +211,8 @@ int fake_sysctl_in(struct sysctl_req *req, void *data, size_t size);
 #define SYSCTL_INT(parent, nbr, name, access, ptr, val, descr) FAKE_OID(parent, name, 2, (void *)(ptr), val, NULL, access)
 #define SYSCTL_QUAD(parent, nbr, name, access, ptr, descr) FAKE_OID(parent, name, 3, (void *)(ptr), 0, NULL, access)
 #define SYSCTL_DECL(name) extern int fake_unused_decl_##name
-/* a string read as it is (SYSCTL_STRING), and an int handled whole (sysctl_handle_int) */
+/* a string read as it is (SYSCTL_STRING); an int handled whole is sysctl_handle_int (fakekernel.c) */
 #define SYSCTL_STRING(parent, nbr, name, access, ptr, len, descr) FAKE_OID(parent, name, 4, (void *)(ptr), len, NULL, access)
-static inline int
-sysctl_handle_int(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
-{
-	int changed = 0;
-
-	(void)oidp; (void)arg2;
-	return sysctl_io_number(req, *(int *)arg1, sizeof(int), arg1, &changed);
-}
 
 /*
  * Character devices (sys/conf.h, sys/uio.h, miscfs/devfs/devfs.h): a driver's /dev node is kept by its
@@ -328,8 +320,6 @@ struct bdevsw {
 #define DKIOCSYNCHRONIZE        0x80206416ul
 #define DKIOCSYNCHRONIZECACHE   0x20006416ul
 #define DKIOCGETPHYSICALBLOCKSIZE 0x4004644dul
-static inline int buf_map(buf_t bp, caddr_t *io_addr) { *io_addr = (caddr_t)bp->data; return 0; }
-static inline int buf_unmap(buf_t bp __unused) { return 0; }
 int bdevsw_add(int index, const struct bdevsw *devsw);
 int bdevsw_remove(int index, const struct bdevsw *devsw);
 int cdevsw_add_with_bdev(int index, const struct cdevsw *devsw, int bdev);
