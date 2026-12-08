@@ -3564,7 +3564,9 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 	 */
 	if (mdss && onGPU && fFlipTried && target != fFlipShown) {
 		if (!MiniIOSurfacePresentDone(gLastPresent, FLIP_TAKEN_MS)) {
-			flipOff("the GPU not done with a frame in 100 ms");
+			/* Keep scanning the last completed frame. A later present is ordered after this one and can flip once ready. */
+			IOLog("MiniIOMobileFramebuffer: fb_flip: kept the last frame after a GPU timeout (target %d, %u flips)\n",
+			    target, fFlipCount);
 		} else if (fFlipPending && !flipTaken(FLIP_TAKEN_MS, true)) {
 			flipOff("a flush not taken in 100 ms");     /* (three buffers: the last flip's wait, after the copy) */
 		} else {
