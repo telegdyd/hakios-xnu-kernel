@@ -1195,10 +1195,6 @@ bool checkTarget(const RenderPass& pass, std::string* why) {
         if (pass.depthLevel >= d.levels()) {
             return refuse(why, "the depth attachment names mip level " + n(pass.depthLevel) + " of a texture of " + n(d.levels()));
         }
-        if (pass.stencil != nullptr && pass.depthLevel != 0) {
-            return refuse(why, "a stencil attachment at mip level " + n(pass.depthLevel) + ": a depth-stencil texture's S8 plane is laid out for level 0 "
-                               "alone (texture.cpp, textureBytes)");
-        }
         const TextureLevel DL = d.level(pass.depthLevel);
         // a depth larger than the colour is drawn in the colour's window (windowOf: the smallest attachment): Metal's
         // validation asks for one size, and sokol hands Apple's Metal a level-0 depth beside a smaller colour level
@@ -3094,16 +3090,16 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
     if (fs.sampleMaskRegid != kRegidNone || fs.writesSmask) {
         return refuse(why, std::string(stageName(fs)) + " writes a sample mask: no multisampling is served");
     }
-    if (fs.sampleIdRegid != kRegidNone || fs.sampleMaskInRegid != kRegidNone) {
-        return refuse(why, std::string(stageName(fs)) + " reads the sample id or the sample mask: no multisampling is served");
+    // (the sample id is served -- a stage that runs once a sample reads which; the coverage mask is not)
+    if (fs.sampleMaskInRegid != kRegidNone) {
+        return refuse(why, std::string(stageName(fs)) + " reads the sample mask: not served");
     }
     if (validReg(fs.ijRegid[IJ_PERSP_SAMPLE]) || validReg(fs.ijRegid[IJ_PERSP_CENTROID]) || validReg(fs.ijRegid[IJ_LINEAR_SAMPLE]) ||
         validReg(fs.ijRegid[IJ_LINEAR_CENTROID])) {
         return refuse(why, std::string(stageName(fs)) + " reads centroid or per-sample barycentrics: no multisampling is served");
     }
-    if (fs.perSamp) {
-        return refuse(why, std::string(stageName(fs)) + " runs per sample: no multisampling is served");
-    }
+    // (a stage that runs once a sample -- one that reads a multisample target, compiler.cpp lowerFbRead -- is drawn so:
+    // PER_SAMP_MODE, the draw's fs inputs below)
     // (a dual-source stage, [[color(0), index(1)]]: ir3 gives its second colour FRAG_RESULT_DATA1, which is not an
     // attachment but the blend's second source -- one target, two output registers, DUAL_COLOR_IN_ENABLE in the four
     // places tu6_emit_fs_outputs and tu6_emit_blend set it)

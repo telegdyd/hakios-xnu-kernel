@@ -333,9 +333,15 @@ TEST(render_refuses_what_the_first_draw_does_not_serve_by_name) {
         p.fs.k.numSamp = 32;
         refused(r, p, pass, d, "hand_fs: numSamp 32 does not fit SP_xS_CONFIG.NSAMP's 5 bits (31 at most)");
         p = handProgram();
-        p.vs.k.numSsbos = 1;   // a device buffer: the 3D IBO table, refused here for want of the buffer
-        p.vs.k.numIbos = 1;
-        refused(r, p, pass, d, "hand_vs: no buffer bound at index 0 (a device buffer it addresses)");
+        p.vs.k.numSsbos = 1;   // a device buffer left unbound: the 3D IBO table's null descriptor there, drawn (as a
+        p.vs.k.numIbos = 1;    // read the draw never makes is left unbound on an Apple GPU: VFX's prev_next)
+        {
+            Encoded e(r, p, pass, d);
+            CHECK(e.ok);
+            if (!e.ok) std::printf("       %s\n", e.error.c_str());
+            const uint32_t zeros[16] = {};
+            CHECK(memcmp(e.tableWords() + render::kTableVsAt / 4, zeros, sizeof zeros) == 0);
+        }
         p.vs.k.numIbos = 49;   // more slots than the 3D table holds
         refused(r, p, pass, d, "hand_vs has 49 IBO slots for 1 device buffer(s): the 3D IBO table holds 48");
         p = handProgram();

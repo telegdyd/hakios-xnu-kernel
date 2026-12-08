@@ -720,7 +720,7 @@ TEST(compiler_matches_the_stage_fixtures) {
     {
         std::vector<uint8_t> bc = bitcodeOf("tri_fb_fs");
         std::string why;
-        std::shared_ptr<CompiledStage> s = bc.empty() ? nullptr : compileStage(bc.data(), bc.size(), &why, {}, 0, nullptr, 4);
+        std::shared_ptr<CompiledStage> s = bc.empty() ? nullptr : compileStage(bc.data(), bc.size(), &why, {}, 0, nullptr, kChipA635.id, 4);
         CHECK(s != nullptr);
         if (s == nullptr) std::printf("       tri_fb_fs for 4 samples: %s\n", why.c_str());
         if (s) {
@@ -731,7 +731,7 @@ TEST(compiler_matches_the_stage_fixtures) {
             CHECK(s->listing.find("isamm") != std::string::npos);
             if (s->listing.find("isamm") == std::string::npos) std::printf("%s\n", s->listing.c_str());
         }
-        std::shared_ptr<CompiledStage> one = bc.empty() ? nullptr : compileStage(bc.data(), bc.size(), &why, {}, 0, nullptr, 1);
+        std::shared_ptr<CompiledStage> one = bc.empty() ? nullptr : compileStage(bc.data(), bc.size(), &why, {}, 0, nullptr, kChipA635.id, 1);
         if (one) {
             CHECK_EQ(uint32_t(one->stage.k.textures[0].dim), uint32_t(kTexDim2D));
             CHECK_EQ(uint32_t(one->stage.perSamp), 0u);
