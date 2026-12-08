@@ -4645,6 +4645,22 @@ hm_memoryless_give(hakios_metal_texture *t, unsigned type, unsigned format, unsi
 	return made;
 }
 
+static const CFStringRef hm_springboard_bgr10a2 = CFSTR("com.hakios.metal.SpringBoardBGR10A2");
+
+static void
+hm_publish_springboard_surface_format(IOSurfaceRef surface, MTLPixelFormat format)
+{
+	if (format == MTLPixelFormatBGR10A2Unorm) {
+		IOSurfaceSetValue(surface, hm_springboard_bgr10a2, kCFBooleanTrue);
+	} else {
+		CFTypeRef packing = IOSurfaceCopyValue(surface, hm_springboard_bgr10a2);
+		if (packing != NULL) {
+			IOSurfaceRemoveValue(surface, hm_springboard_bgr10a2);
+			CFRelease(packing);
+		}
+	}
+}
+
 /* An IOSurface is the window server's memory, and what CAMetalLayer makes its drawables of: the texture is the
  * surface's own pixels (hakios-metal asks the kernel for the surface's memory as a GPU buffer), so drawing into it is
  * drawing into what the compositor reads. A refusal here is LOUD and named, never a quiet nil: the earlier plug-in's
@@ -4673,7 +4689,28 @@ hm_memoryless_give(hakios_metal_texture *t, unsigned type, unsigned format, unsi
 							    (unsigned long)[descriptor mipmapLevelCount], (unsigned long)[descriptor sampleCount],
 							    (unsigned long)[descriptor arrayLength]]);
 	}
-	usage = [descriptor usage];
+	MTLPixelFormat storageFormat = [descriptor pixelFormat];
+	BOOL publishFormat = NO;
+	const MTLTextureUsage requestedUsage = [descriptor usage];
+	/* SpringBoard's glass clock renders BGR10A2 into a BGRA-tagged IOSurface. The initial composition requests
+	 * BGR10A2, but the normal composition asks for BGRA8 and reads the packed gradients through that format.
+	 * Carry the writer's packing on the surface and keep the descriptor the compositor requested. */
+	if ((storageFormat == MTLPixelFormatBGRA8Unorm || storageFormat == MTLPixelFormatBGR10A2Unorm) &&
+	    plane == 0 && IOSurfaceGetPlaneCount(surface) <= 1 && IOSurfaceGetPixelFormat(surface) == 0x42475241u &&
+	    [descriptor width] == IOSurfaceGetWidth(surface) && [descriptor height] == IOSurfaceGetHeight(surface)) {
+		const char *name = getprogname();
+		publishFormat = (requestedUsage & MTLTextureUsageRenderTarget) != 0 && name != NULL && strcmp(name, "SpringBoard") == 0;
+		if (hm_window_server() && storageFormat == MTLPixelFormatBGRA8Unorm &&
+		    (requestedUsage & (MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite)) == 0) {
+			CFTypeRef packing = IOSurfaceCopyValue(surface, hm_springboard_bgr10a2);
+			if (packing == kCFBooleanTrue) {
+				storageFormat = MTLPixelFormatBGR10A2Unorm;
+				HM_ONCE("sampling SpringBoard's packed BGR10A2 IOSurface as BGR10A2\n");
+			}
+			if (packing != NULL) CFRelease(packing);
+		}
+	}
+	usage = requestedUsage;
 	if (usage == MTLTextureUsageUnknown) {
 		usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
 	}
@@ -4826,7 +4863,7 @@ hm_memoryless_give(hakios_metal_texture *t, unsigned type, unsigned format, unsi
 		 * one is added wherever the core takes it for the format, and the usage asked for is the fallback. */
 		texture = NULL;
 		if ((usage & MTLTextureUsageRenderTarget) == 0) {
-			texture = hakios_metal_texture_new_iosurface(_gpu, IOSurfaceGetID(surface), (unsigned)plane, (unsigned)[descriptor pixelFormat],
+			texture = hakios_metal_texture_new_iosurface(_gpu, IOSurfaceGetID(surface), (unsigned)plane, (unsigned)storageFormat,
 								     (unsigned)[descriptor width], (unsigned)[descriptor height],
 								     (unsigned)(usage | MTLTextureUsageRenderTarget));
 			if (texture != NULL) {
@@ -4834,7 +4871,7 @@ hm_memoryless_give(hakios_metal_texture *t, unsigned type, unsigned format, unsi
 			}
 		}
 		if (texture == NULL) {
-			texture = hakios_metal_texture_new_iosurface(_gpu, IOSurfaceGetID(surface), (unsigned)plane, (unsigned)[descriptor pixelFormat],
+			texture = hakios_metal_texture_new_iosurface(_gpu, IOSurfaceGetID(surface), (unsigned)plane, (unsigned)storageFormat,
 								     (unsigned)[descriptor width], (unsigned)[descriptor height], (unsigned)usage);
 		}
 	}
@@ -4850,12 +4887,12 @@ hm_memoryless_give(hakios_metal_texture *t, unsigned type, unsigned format, unsi
 		 * as over an aligned surface above */
 		const MTLTextureUsage writes = [descriptor usage] & MTLTextureUsageShaderWrite;
 		MTLTextureUsage copyUsage = MTLTextureUsageShaderRead | writes | MTLTextureUsageRenderTarget;
-		hakios_metal_texture *copy = hakios_metal_texture_new_levels(_gpu, 2, (unsigned)[descriptor pixelFormat], (unsigned)[descriptor width],
+		hakios_metal_texture *copy = hakios_metal_texture_new_levels(_gpu, 2, (unsigned)storageFormat, (unsigned)[descriptor width],
 									     (unsigned)[descriptor height], 1, (unsigned)copyUsage);
 
 		if (copy == NULL) {
 			copyUsage = MTLTextureUsageShaderRead | writes;
-			copy = hakios_metal_texture_new_levels(_gpu, 2, (unsigned)[descriptor pixelFormat], (unsigned)[descriptor width],
+			copy = hakios_metal_texture_new_levels(_gpu, 2, (unsigned)storageFormat, (unsigned)[descriptor width],
 							       (unsigned)[descriptor height], 1, (unsigned)copyUsage);
 		}
 		if (copy != NULL) {
@@ -4863,6 +4900,7 @@ hm_memoryless_give(hakios_metal_texture *t, unsigned type, unsigned format, unsi
 				"surface changes\n", IOSurfaceGetBytesPerRow(surface));
 			t = [[HakiosMetalTexture alloc] initWithHakiosDevice:self texture:copy descriptor:descriptor usage:copyUsage];
 			[t hakiosShadow:surface];
+			if (publishFormat && t != nil) hm_publish_springboard_surface_format(surface, storageFormat);
 			return t;
 		}
 	}
@@ -4899,6 +4937,7 @@ hm_memoryless_give(hakios_metal_texture *t, unsigned type, unsigned format, unsi
 	}
 	t = [[HakiosMetalTexture alloc] initWithHakiosDevice:self texture:texture descriptor:descriptor usage:usage];
 	[t hakiosSetIOSurface:surface plane:plane];
+	if (publishFormat && t != nil) hm_publish_springboard_surface_format(surface, storageFormat);
 	return t;
 }
 
