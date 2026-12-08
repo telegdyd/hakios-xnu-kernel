@@ -3829,14 +3829,6 @@ hm_shared_cache_parent(const char *dir)
 - (BOOL)supportsExtendedXR { return YES; }
 - (BOOL)supportsExtendedXR10Formats { return YES; }
 
-/* The XR formats (550 to 555): what CAMetalLayer asks before it takes one as its pixel format
- * (layer_private_check_pixel_format), raising CAMetalLayerInvalid "unsupported extended range format" on NO -- which
- * _MTLDevice's default answered, and Weather's sky (WeatherUI's astronomy view) died of at every start. They are served:
- * an XR texture is RGBA16Float underneath (hakios-metal's texture.hpp), its CPU rows converted, and one over an XR
- * surface ('w30r', 'w40a', 'b3a8': a drawable's, or a layer's contents in backboardd) is a copy refreshed from the
- * surface and written back into it (-hakiosShadowXR:). */
-- (BOOL)supportsExtendedXR10Formats { return YES; }
-
 /* where a texture over a buffer's bytes may start, and its rows' pitch: what the texture processor takes from memory as
  * it lies (-[HakiosMetalBuffer newTextureWithDescriptor:offset:bytesPerRow:]). IconRendering lays its textures out by
  * these; the zeros a missing method returned told it any offset would do. */
@@ -3885,18 +3877,6 @@ hm_shared_cache_parent(const char *dir)
 			 a != nil ? "a MTLTargetDeviceArchitecture" : "NIL: Metal has no such class here");
 	}
 	return _architecture;
-}
-
-/* the sample counts the core draws and resolves (1, 2 and 4: the A730's draw suite and its 4x Depth16Unorm readbacks);
- * Mercury's posters ask for 2x or 4x and draw nothing when told no */
-- (BOOL)supportsSampleCount:(NSUInteger)count
-{
-	return count == 1 || count == 2 || count == 4;
-}
-
-- (BOOL)supportsTextureSampleCount:(NSUInteger)count
-{
-	return [self supportsSampleCount:count];
 }
 
 - (NSString *)name { return _name != nil ? _name : @"Adreno (hakios-metal; no GPU)"; }
