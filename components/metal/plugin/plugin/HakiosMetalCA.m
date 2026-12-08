@@ -7721,20 +7721,6 @@ HM_REFUSES_OUT_LOUD
 		hakios_metal_cb_set_gmem_min_draws(_cb, hm_gmem_draws());
 		hakios_metal_cb_set_gmem_binning(_cb, hm_binning_on());
 		hakios_metal_cb_set_null_fs_textures(_cb, (hm_gmem_off() & 32) != 0);   /* 32: no texture reads, to time the shaders alone */
-		/*
-		 * The static groups (the core's appendGrouped: a draw's program-and-pass state set as one draw-state group,
-		 * kept per pass) are off: on the phone's command processor they lose draws that the GPU model draws the same
-		 * with them and without (render_test's static_groups_leave_each_draw_the_registers_it_has_without_them).
-		 * In WidgetRenderer RenderBox's large text -- the weather widget's temperature and the lines under it -- was
-		 * never drawn; in the window server the first application launched after a boot zoomed in as a white shape
-		 * from the screen's corner or with a vertex at its middle (every first launch; launches after it, and the first
-		 * after SpringBoard alone restarted, were whole). NoStatics (1 << 26) brought both back, every time.
-		 * Ruled out on the phone (01.12): a found group's words differing from the draw's own (0 in 41802, kGmemVerifyStatics
-		 * with the canary), registers in both a static group and another (0), the group set again before every draw
-		 * (1 << 28), every other group set again after one (1 << 29), a new copy at every switch (1 << 30), and any
-		 * one part of the static state kept out of it (hakios-metal-statics-exclude: with every part out it draws, with
-		 * any part in it does not). /private/var/tmp/hakios-metal-statics turns them on again, to go on looking.
-		 */
 		hakios_metal_cb_set_gmem_off(_cb, hm_gmem_off());
 		hakios_metal_cb_set_gmem_tuned(_cb, (hm_gmem_off() & 8) == 0);   /* metal_gmem_off's 8: GMEM wherever a pass can have it */
 		hakios_metal_cb_set_profile_draws(_cb, hm_fps_draws());
@@ -9182,47 +9168,6 @@ hm_sample_report(void)
 			fclose(f);
 		}
 	}
-	{
-		uint64_t d[13];
-		hakios_metal_draw_stats(d);
-		if (d[0] != 0) {
-			hm_print("fps: ... tiled draws %llu: words %.0f a draw, register packets %.1f (kept %.1f), registers held %.1f (place "
-				 "missed %.1f), groups looked at %.2f (same words %.2f, same contents %.2f, built %.2f), contents %.0f words, "
-				 "to the GPU %.0f words a draw; joined %llu\n", (unsigned long long)d[0], (double)d[1] / d[0], (double)d[2] / d[0],
-				 (double)d[3] / d[0], (double)d[4] / d[0], (double)d[5] / d[0], (double)d[6] / d[0], (double)d[7] / d[0],
-				 (double)d[8] / d[0], (double)d[9] / d[0], (double)d[12] / d[0], (double)d[10] / d[0], (unsigned long long)d[11]);
-		}
-		uint64_t b[8], w[8], o[8];
-		hakios_metal_draw_group_stats(b, w, o);
-		if (d[0] != 0) {
-			char line[512];
-			size_t at = 0;
-			for (int g = 0; g < 8; g++) {
-				at += (size_t)snprintf(line + at, sizeof(line) - at, " g%d %.2f x %.0f (own %.0f)", g, (double)b[g] / d[0],
-						       b[g] ? (double)w[g] / b[g] : 0.0, b[g] ? (double)o[g] / b[g] : 0.0);
-			}
-			hm_print("fps: ... groups built a draw x their words:%s (g7: the static groups set); static registers written elsewhere %llu\n",
-				 line, (unsigned long long)hakios_metal_draw_static_overlap());
-		}
-		uint32_t regs[24], counts[24];
-		const int got = hakios_metal_draw_changed(regs, counts, 24);
-		if (d[0] != 0 && got > 0) {
-			char line[1024];
-			size_t at = 0;
-			for (int k = 0; k < got; k++) at += (size_t)snprintf(line + at, sizeof(line) - at, " %#x:%.2f", regs[k], (double)counts[k] / d[0]);
-			hm_print("fps: ... registers written anew a draw:%s\n", line);
-		}
-		uint32_t loads[256];
-		hakios_metal_draw_loads(loads);
-		if (d[0] != 0) {
-			char line[1024];
-			size_t at = 0;
-			for (int k = 0; k < 256; k++) {
-				if (loads[k] != 0) at += (size_t)snprintf(line + at, sizeof(line) - at, " %#x:%.2f", k, (double)loads[k] / d[0]);
-			}
-			hm_print("fps: ... loads a draw by kind:%s\n", line);
-		}
-	}
 	if (hm_draw_faulted_calls != 0) {
 		hm_print("fps: ... page faults across draw calls: %llu in %llu calls (%.2f a call)\n", (unsigned long long)hm_draw_faults,
 			 (unsigned long long)hm_draw_faulted_calls, (double)hm_draw_faults / (double)hm_draw_faulted_calls);
@@ -9381,27 +9326,6 @@ hm_completed(hakios_metal_cb *cb, void *context)
 		_committed = YES;
 	}
 	_committedAt = hm_now();
-	if (hm_canary_on()) {
-		/* (metal_canary: registers a draw's other words wrote that its static group holds -- appendGrouped's invariant, 0) */
-		/* (and kGmemVerifyStatics, on with the canary: draws whose static group held other words than their own) */
-		static double lastSaid;
-		static uint64_t overlap, checked, mismatched;
-		static char first[600];
-		uint64_t c = 0;
-		char f[600];
-		overlap += hakios_metal_draw_static_overlap();
-		f[0] = 0;
-		mismatched += hakios_metal_draw_static_mismatch(&c, f, sizeof(f));
-		checked += c;
-		if (first[0] == 0 && f[0] != 0) memcpy(first, f, sizeof(first));
-		if (_committedAt - lastSaid >= 5.0) {
-			lastSaid = _committedAt;
-			hm_print("statics: %llu registers written both in a static group and in the draw's other groups so far; %llu of %llu draws "
-				 "found a static group of other words than their own%s%s\n", (unsigned long long)overlap, (unsigned long long)mismatched,
-				 (unsigned long long)checked, first[0] ? ": " : "", first);
-			first[0] = 0;
-		}
-	}
 	_commitSeq = __atomic_add_fetch(&hm_commit_seq, 1, __ATOMIC_RELAXED);
 	if (_canaryCount != 0) [self hakiosCanaryCommit];
 	/* each turned framebuffer drawn into, laid into its surface by the 2D engine after everything that drew it */

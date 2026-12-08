@@ -26,17 +26,6 @@
 #include "../tests/fixtures/null_fs_bc.hpp"
 #include "hakios-metal/texture.hpp"
 
-namespace hakios::metal::drawstats {
-extern std::atomic<uint64_t> draws, wordsIn, regPackets, regPacketsKept, regsHeld, hintMisses, groupsSeen, groupsSameSeg, groupsSameContent,
-    groupsBuilt, wordsToGpu, joined, contentWords;
-extern std::atomic<uint64_t> builtBy[8], wordsBy[8], segWordsBy[8];
-extern uint32_t changed[0x10000], loads[256];
-extern std::atomic<uint64_t> staticOverlap;
-extern std::atomic<uint64_t> staticChecked, staticMismatch;
-extern std::mutex staticMismatchLock;
-extern std::string staticMismatchFirst;
-}  // namespace hakios::metal::drawstats
-
 using namespace hakios::metal;
 
 namespace {
@@ -253,22 +242,6 @@ void hakios_metal_buffer_counts(unsigned* made, unsigned* reused, unsigned long 
 
 
 const char* hakios_metal_error(void) { return lastError.c_str(); }
-
-void hakios_metal_draw_stats(uint64_t out[13]) {
-    namespace d = hakios::metal::drawstats;
-    std::atomic<uint64_t>* c[13] = {&d::draws, &d::wordsIn, &d::regPackets, &d::regPacketsKept, &d::regsHeld, &d::hintMisses, &d::groupsSeen,
-                                    &d::groupsSameSeg, &d::groupsSameContent, &d::groupsBuilt, &d::wordsToGpu, &d::joined, &d::contentWords};
-    for (int i = 0; i < 13; i++) out[i] = c[i]->exchange(0, std::memory_order_relaxed);
-}
-
-void hakios_metal_draw_group_stats(uint64_t built[8], uint64_t words[8], uint64_t own[8]) {
-    namespace d = hakios::metal::drawstats;
-    for (int g = 0; g < 8; g++) {
-        built[g] = d::builtBy[g].exchange(0, std::memory_order_relaxed);
-        words[g] = d::wordsBy[g].exchange(0, std::memory_order_relaxed);
-        own[g] = d::segWordsBy[g].exchange(0, std::memory_order_relaxed);
-    }
-}
 
 // Tiles, GMEM offsets and the shader compiler are built per chip (chip.hpp). A kernel that does not say (0) is taken at its
 // word that it is the A635: only a chip it names as one this library has no tables for is refused, so that the window
@@ -2129,35 +2102,3 @@ int64_t hakios_metal_cb_gpu_nanoseconds(hakios_metal_cb* cb) {
 
 }  // extern "C"
 
-int hakios_metal_draw_changed(uint32_t* regs, uint32_t* counts, int n) {
-    namespace d = hakios::metal::drawstats;
-    int got = 0;
-    for (int k = 0; k < n; k++) {
-        uint32_t best = 0, at = 0;
-        for (uint32_t r = 0; r < 0x10000; r++) {
-            if (d::changed[r] > best) best = d::changed[r], at = r;
-        }
-        if (best == 0) break;
-        regs[got] = at, counts[got] = best, got++;
-        d::changed[at] = 0;
-    }
-    for (uint32_t r = 0; r < 0x10000; r++) d::changed[r] = 0;
-    return got;
-}
-
-void hakios_metal_draw_loads(uint32_t out[256]) {
-    namespace d = hakios::metal::drawstats;
-    for (int i = 0; i < 256; i++) out[i] = d::loads[i], d::loads[i] = 0;
-}
-
-uint64_t hakios_metal_draw_static_overlap(void) { return hakios::metal::drawstats::staticOverlap.exchange(0, std::memory_order_relaxed); }
-uint64_t hakios_metal_draw_static_mismatch(uint64_t* checked, char* first, size_t size) {
-    namespace ds = hakios::metal::drawstats;
-    if (checked != nullptr) *checked = ds::staticChecked.exchange(0, std::memory_order_relaxed);
-    std::lock_guard<std::mutex> l(ds::staticMismatchLock);
-    if (first != nullptr && size != 0) {
-        snprintf(first, size, "%s", ds::staticMismatchFirst.c_str());
-    }
-    ds::staticMismatchFirst.clear();
-    return ds::staticMismatch.exchange(0, std::memory_order_relaxed);
-}

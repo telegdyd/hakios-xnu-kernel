@@ -59,7 +59,7 @@ void Stream::command(uint32_t opcode, uint32_t count) {
 // appendGrouped, and push_back then a range insert for each was a sixth of what encoding a draw cost)
 // a header and its words at the end: room made once, the words copied in without being zeroed first (a resize's
 // zeroes, then the copy over them, were a draw call's __bzero, smp2)
-static void appendWords(std::vector<uint32_t>& words, uint32_t header, const uint32_t* values, size_t n) {
+static void appendPacket(std::vector<uint32_t>& words, uint32_t header, const uint32_t* values, size_t n) {
     const size_t at = words.size();
     if (at + 1 + n > words.capacity()) words.reserve(std::max(2 * words.capacity(), at + 1 + n));
     words.push_back(header);
@@ -71,7 +71,7 @@ void Stream::registers(uint32_t reg, const uint32_t* values, uint32_t count) {
     ready();
     while (count > 0) {
         uint32_t n = count < kMaxType4Count ? count : kMaxType4Count;
-        appendWords(words_, type4(reg, n), values, n);
+        appendPacket(words_, type4(reg, n), values, n);
         reg += n;
         values += n;
         count -= n;
@@ -115,7 +115,7 @@ void Stream::indirect(uint64_t a, uint32_t words) {
 void Stream::packet(uint32_t opcode, const uint32_t* words, uint32_t count) {
     assert(count <= kMaxType7Count);
     ready();
-    appendWords(words_, type7(opcode, count), words, count);
+    appendPacket(words_, type7(opcode, count), words, count);
 }
 
 }  // namespace hakios::metal::pm4

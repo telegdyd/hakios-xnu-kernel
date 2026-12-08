@@ -222,28 +222,14 @@ public:
     // (render::Options::gmemCondLoadStore off)
     // kGmemByDrawsAlone: GMEM or sysmem by setGmemMinDraws' bar alone, not also by what the pass's like cost
     // (CommandQueue::likeVerdict), as before
-    // kGmemInlineState: a pass in tiles with each draw's state inline in its draws' words, deduplicated, as before -- not in
-    // draw-state groups (CommandBuffer::appendGrouped)
     enum : uint32_t { kGmemWholeArea = 1, kGmemEveryAttachment = 2, kGmemFetchBarrier = 4, kGmemFetchNoBarrier = 64, kGmemOrderAll = 128,
                       kGmemFetchWeight = 512, kGmemHeavyBarrier = 1024, kGmemNoShare = 8192, kGmemSysmemUnordered = 16384,
                       kGmemAlwaysDual = 32768, kGmemNoLikely = 65536, kGmemLoadUndefined = 262144, kGmemUncondLoadStore = 524288,
-                      kGmemByDrawsAlone = 131072, kGmemInlineState = 1048576,
-                      // (a bisect of the draw-state groups on the phone: the program in the resources' group, every group
-                      // DIRTY, no SP_FS_CTRL_REG0 0 at a tile's start)
-                      kGmemGroupsOneProgram = 1u << 21, kGmemGroupsAllDirty = 1u << 22, kGmemGroupsNoCtrlReset = 1u << 23,
+                      kGmemByDrawsAlone = 131072,
                       // (render::Options::gmemCondDraws off: a tile no primitive reaches runs its draws' words, as before)
                       kGmemUncondDraws = 1u << 24,
                       // (bins about as tall as wide rather than strips of the screen's width: GmemPlan::square)
-                      kGmemSquareBins = 1u << 25,
-                      // (a draw's static state in the groups by register, encoded for every draw, as before: no group of
-                      // its own -- CommandBuffer::OpenPass::statics)
-                      kGmemNoStatics = 1u << 26,
-                      // (a diagnostic: a draw whose static group was found by its key has its static words made anyway
-                      // and compared with the group's -- drawstats::staticMismatch; the groups keep a copy of their words)
-                      kGmemVerifyStatics = 1u << 27,
-                      // (the static groups' bisect, 01.12: set again before every draw; every other group set again
-                      // after one; a new copy of the words at every switch instead of the address the pass had)
-                      kGmemStaticsEveryDraw = 1u << 28, kGmemStaticsAllAfter = 1u << 29, kGmemStaticsNewCopy = 1u << 30 };
+                      kGmemSquareBins = 1u << 25 };
     void setGmemOff(uint32_t bits) { gmemOff_ = bits; }
     // GMEM or sysmem for each pass by CommandQueue::preferGmem (each pass stamped for it) rather than GMEM whenever a
     // pass can have it: what the plug-in asks; off by default, so that a test gets the mode it asks for
@@ -540,6 +526,27 @@ private:
     void noteRead(const Bo* bo);
 
     void closePass();
+    // A pass's record, the one closed last kept with its streams' and shadows' memory for the next pass of this buffer:
+    // made anew for every pass, its streams grew from nothing to a pass's size each time, and the frees of the large ones
+    // went back to the system -- madvise was 8-13% of the window server's time inside draw calls (metal_fps=sample,
+    // logs/204443-run.log)
+    std::unique_ptr<OpenPass> takePass();
+    void retirePass();
+    std::unique_ptr<OpenPass> sparePass_;
+    void useAttachments(const RenderPass& pass);
+    std::unique_ptr<OpenPass> open_;
+    // A piece of a larger buffer, for a draw's or a dispatch's table and a program's words. A buffer of its own for each
+    // was three requests to the kernel for every draw, which on the phone cost about 200 us a draw (probe 9r) while the
+    // GPU spent 3 us on it. A piece is the command buffer's: written once, used for writing, kept until completion.
+    struct Piece {
+        std::shared_ptr<Buffer> buffer;
+        uint64_t offset = 0;
+        uint64_t gpuAddress() const { return buffer->gpuAddress() + offset; }
+        uint8_t* contents() const { return static_cast<uint8_t*>(buffer->contents()) + offset; }
+    };
+    bool piece(uint64_t bytes, Piece* out, std::string* why);
+    bool drawAlloc(uint32_t bytes, uint32_t align, uint64_t* gpuAddr, uint8_t** cpuPtr, std::string* why);
+    std::shared_ptr<Buffer> slab_;
     uint64_t slabUsed_ = 0;
     bool slabZeroed_ = false;
     std::vector<std::shared_ptr<Buffer>> slabs_;   // every slab this buffer took, given back to the queue when it is done

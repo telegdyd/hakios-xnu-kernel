@@ -280,7 +280,6 @@ bool walkTextures(nir_shader* nir, Kernel& k, uint32_t* highestSampler, std::str
                         return refuse(why, name + " uses an image atomic: not served yet");
                     }
                     if (!load && !store && !size) continue;
-                    uint32_t index;
                     if (!nir_src_is_const(in->src[0])) {
                         // an image at a mip level known only at run time (the front end's level slots): every slot of every
                         // such binding takes this access's shape, each naming its level of the binding (KernelTexture)
@@ -314,6 +313,7 @@ bool walkTextures(nir_shader* nir, Kernel& k, uint32_t* highestSampler, std::str
                         if (levels) continue;
                         return refuse(why, name + " stores or loads through an image chosen at run time: only Metal's own [[texture(n)]] indices are served");
                     }
+                    uint32_t index = uint32_t(nir_src_as_uint(in->src[0]));
                     KernelTexture* t = nullptr;
                     if (!slot(index, "image", &t)) return false;
                     const char* dimName = nullptr;
@@ -2106,22 +2106,7 @@ std::unique_ptr<CompiledStage> compileStageCached(const void* bitcode, size_t si
                                                  const KnownBuffer* known, uint32_t chipId, uint32_t fbSamples) {
     CompilerTarget target(chipId);
     if (theCompiler() == nullptr) return nullptr;
-    const std::string name = stageCacheName(bitcode, size, constants, iboBase, known, fbSamples);
-    const std::string cached = stageCacheWritable(name);
-    if (!cached.empty()) {
-        if (std::unique_ptr<CompiledStage> s = stageCacheLoad(cached, false)) return s;
-    }
-    if (!name.empty()) {
-        const char* seed = getenv("HAKIOS_METAL_CACHE_SEED");
-        for (const char* p = seed; p != nullptr && *p != 0;) {
-            const char* colon = strchr(p, ':');
-            const std::string dir(p, colon != nullptr ? size_t(colon - p) : strlen(p));
-            p = colon != nullptr ? colon + 1 : nullptr;
-            if (dir.empty()) continue;
-            if (std::unique_ptr<CompiledStage> s = stageCacheLoad(dir + name, true)) return s;
-        }
-    }
-    return nullptr;
+    return stageCacheFind(stageCacheName(bitcode, size, constants, iboBase, known, fbSamples));
 }
 
 std::unique_ptr<CompiledStage> compileStage(const void* bitcode, size_t size, std::string* why, const FunctionConstants& constants, uint32_t iboBase,

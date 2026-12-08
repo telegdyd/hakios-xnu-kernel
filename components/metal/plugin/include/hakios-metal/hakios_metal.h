@@ -63,24 +63,6 @@ typedef struct hakios_metal_sampler hakios_metal_sampler;
 
 /* the last failure on this thread, in words */
 const char *hakios_metal_error(void);
-/* (a diagnostic) what the draws of tiled passes have cost in words since the last call, and the counts cleared: draws,
- * their words, register packets and those kept (not all already held), registers held and the held one's place
- * missed, draw-state groups looked at, the same words as last time, the same contents, built, words of them to the GPU,
- * draws joined to the last's static state, words of contents built */
-void hakios_metal_draw_stats(uint64_t out[13]);
-/* (and by draw-state group: the groups built, the words of their contents, the draw's own words among them) */
-void hakios_metal_draw_group_stats(uint64_t built[8], uint64_t words[8], uint64_t own[8]);
-/* (the N registers most often written with a new value, most first, and the counts cleared: how many found) */
-int hakios_metal_draw_changed(uint32_t *regs, uint32_t *counts, int n);
-/* (the loads of tiled draws by kind: index (opcode & 3) << 6 | STATE_BLOCK << 2 | STATE_TYPE of CP_LOAD_STATE6's word 0,
- * the counts cleared) */
-void hakios_metal_draw_loads(uint32_t out[256]);
-/* (registers a tiled draw wrote outside its static state's own group that the group holds: 0 unless something is wrong;
- * the count cleared) */
-uint64_t hakios_metal_draw_static_overlap(void);
-/* kGmemVerifyStatics (metal_gmem_off 1 << 27): draws whose static group, found by its key, held other words than the
- * draw's own -- since the last call; *checked the draws compared, first the first difference's description */
-uint64_t hakios_metal_draw_static_mismatch(uint64_t *checked, char *first, size_t size);
 
 hakios_metal_device *hakios_metal_open(void);
 /* whether this driver's tables are for a GPU of that chip ID (hakios_metal_open() refuses any other, with hakios_metal_error()) */

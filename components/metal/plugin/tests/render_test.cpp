@@ -46,10 +46,6 @@
 using namespace hakios::metal;
 namespace kernels = hakios::metal::kernels;
 
-namespace hakios::metal::drawstats {
-extern std::atomic<uint64_t> builtBy[8], staticOverlap;   // (render.cpp: the static groups set, and registers both in one and elsewhere)
-}  // namespace hakios::metal::drawstats
-
 namespace {
 // A test of the stream's own words: every draw's state written there, whatever mode the suite runs in (the equivalence
 // harness's "plugin" puts most of it in draw-state groups, DRAW-STATE-PLAN.md A1), and the mode back at the end
@@ -3319,268 +3315,6 @@ TEST(a_draw_with_draw_state_groups_writes_a_fraction_of_its_words) {
     CHECK_EQ(r.fake->stats().faults, 0u);
 }
 
-// A pass in tiles keeps each draw's state in draw-state groups (CommandBuffer::appendGrouped), which the command processor
-// runs only for a draw it does not skip -- a tile its visibility stream says the draw misses. So a group must hold all of
-// its registers, not what changed since the draw before: the draw before may not have been drawn. The fake leaves out
-// draws of each tile as the hardware would (setSkipInTiles) and hashes what every draw it draws finds -- every register,
-// both stages' loads. Each drawn draw must find what the same draw finds in the same tile when the state is inline in the
-// draws' words (kGmemInlineState) and nothing is skipped: two programs taking turns, one textured, viewports that differ,
-// and draws joined to the one before with the same static state, which write fewer registers.
-TEST(draws_in_tiles_left_out_leave_the_next_one_drawn_its_whole_state) {
-    using namespace a6xx;
-    std::vector<FakeGpu::DrawSeen> seen[2];
-    uint32_t groupsSet[2] = {}, skipped[2] = {};
-    uint64_t staticGroupsSet = 0, staticOverlaps = 0;
-    for (int mode = 0; mode < 2; mode++) {   // 0: inline, nothing skipped; 1: grouped, draws 1, 2 and 4 of each tile skipped
-        Rig r;
-        auto t = target(r, 1125, 2436, kTextureUsageRenderTarget | kTextureUsageRead, PixelFormat::kBGRA8Unorm);
-        auto tex = target(r, 64, 64, kTextureUsageRead);
-        Sampler smp = nearestClamp();
-        RenderPass a;
-        a.color0 = t.get();
-        Bindings fsb;
-        fsb.textures = {tex.get()};
-        fsb.samplers = {&smp};
-        render::Options o;
-        o.gmemBinning = true;
-        r.fake->setVscVisible(~0u);
-        if (mode == 1) r.fake->setSkipInTiles(0x16u);
-        auto cb = r.queue->commandBuffer();
-        if (mode == 0) cb->setGmemOff(CommandBuffer::kGmemInlineState);
-        const Program fp = flatProgram(), tp = texProgram();
-        for (int i = 0; i < 9; i++) {
-            const bool textured = (i % 3) == 1;
-            Draw d = wholeDraw(6, 1125, 2436);
-            if (i == 4) d.viewport = Viewport{0, 0, 500, 300, 0, 1};
-            CHECK(cb->draw(textured ? tp : fp, a, d, Bindings{}, textured ? fsb : Bindings{}, o));
-        }
-        cb->commit();
-        cb->waitUntilCompleted();
-        CHECK(cb->status() == CommandBuffer::kCompleted);
-        const auto st = r.fake->stats();
-        CHECK_EQ(st.faults, 0u);
-        if (st.faults) std::printf("       %s\n", st.lastFault.c_str());
-        CHECK_EQ(cb->counts().gmemPasses, 1u);
-        seen[mode] = r.fake->drawsSeen();
-        groupsSet[mode] = st.groupsSet;
-        skipped[mode] = st.skippedDraws;
-        if (mode == 1) {
-            staticGroupsSet = drawstats::builtBy[7].exchange(0);
-            staticOverlaps = drawstats::staticOverlap.exchange(0);
-        } else {
-            drawstats::builtBy[7].exchange(0);
-            drawstats::staticOverlap.exchange(0);
-        }
-    }
-    CHECK_EQ(groupsSet[0], 0u);
-    CHECK(groupsSet[1] > 0);
-    // (the grouped run's static state in groups of its own -- set at least once for each program -- and never a register of
-    // them among the draws' other words)
-    CHECK(staticGroupsSet >= 2);
-    CHECK_EQ(staticOverlaps, uint64_t(0));
-    CHECK_EQ(skipped[0], 0u);
-    CHECK(skipped[1] > 0);
-    CHECK(!seen[0].empty() && !seen[1].empty());
-    CHECK_EQ(seen[0].size(), seen[1].size() + skipped[1]);
-    size_t matched = 0, differ = 0;
-    for (const FakeGpu::DrawSeen& b : seen[1]) {
-        for (const FakeGpu::DrawSeen& x : seen[0]) {
-            if (x.tile != b.tile || x.draw != b.draw) continue;
-            matched++;
-            if (x.state != b.state) {
-                if (differ++ == 0) {
-                    // (the first that differs, said register by register)
-                    std::printf("       tile %u draw %u differs:", b.tile, b.draw);
-                    for (const auto& [reg, v] : x.regs) {
-                        if ((reg >= 0x0c00 && reg < 0x0d00) || reg == 0xa81c || reg == 0xa81d || reg == 0xa983 || reg == 0xa984) continue;
-                        auto it = b.regs.find(reg);
-                        if (it == b.regs.end()) std::printf(" %#x=%#x(not set)", reg, v);
-                        else if (it->second != v) std::printf(" %#x=%#x(%#x)", reg, v, it->second);
-                    }
-                    for (const auto& [reg, v] : b.regs) {
-                        if (x.regs.find(reg) == x.regs.end()) std::printf(" %#x(only grouped)=%#x", reg, v);
-                    }
-                    std::printf("\n");
-                }
-            }
-        }
-    }
-    CHECK_EQ(matched, seen[1].size());
-    CHECK_EQ(differ, size_t(0));
-}
-
-// The same, as CoreAnimation draws: several programs and blendings taking turns at random -- each its own static group
-// (CommandBuffer::OpenPass::statics), set again and again by its address -- and draws left out at random, many seeds of
-// it; against the same words with nothing left out, so that every address is the same in both. An untextured draw's
-// texture registers are whatever the last textured draw run in the tile left: not compared.
-TEST(draws_of_many_static_states_left_out_at_random_leave_each_drawn_one_its_whole_state) {
-    using namespace a6xx;
-    const Program fp = flatProgram(), tp = texProgram();
-    Program fpb = fp, tpb = tp;
-    fpb.blend.enabled = tpb.blend.enabled = true;
-    fpb.blend.srcRgb = tpb.blend.srcRgb = 1;
-    fpb.blend.dstRgb = tpb.blend.dstRgb = 7;   // (OneMinusSourceAlpha)
-    fpb.blend.srcAlpha = tpb.blend.srcAlpha = 1;
-    fpb.blend.dstAlpha = tpb.blend.dstAlpha = 7;
-    const Program* programs[4] = {&fp, &tp, &fpb, &tpb};
-    size_t failing = 0;
-    for (uint32_t seed = 1; seed <= 40 && failing == 0; seed++) {
-        std::vector<FakeGpu::DrawSeen> seen[2];
-        uint32_t skipped = 0;
-        uint32_t mask = 0;
-        bool texturedDraw[40] = {};
-        for (int mode = 0; mode < 2; mode++) {
-            uint32_t rng = seed * 2654435761u;
-            auto next = [&]() { rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5; return rng; };
-            mask = next() | 1u;
-            Rig r;
-            auto t = target(r, 828, 1792, kTextureUsageRenderTarget | kTextureUsageRead, PixelFormat::kBGRA8Unorm);
-            auto tex = target(r, 64, 64, kTextureUsageRead);
-            Sampler smp = nearestClamp();
-            RenderPass a;
-            a.color0 = t.get();
-            Bindings fsb;
-            fsb.textures = {tex.get()};
-            fsb.samplers = {&smp};
-            render::Options o;
-            o.gmemBinning = true;
-            r.fake->setVscVisible(~0u);
-            if (mode == 1) r.fake->setSkipInTiles(mask);
-            // (both grouped, the same words: only what the tiles leave out differs, so every address is the same in both)
-            auto cb = r.queue->commandBuffer();
-            for (int i = 0; i < 40; i++) {
-                const Program& pr = *programs[next() % 4];
-                const bool textured = &pr == &tp || &pr == &tpb;
-                texturedDraw[i] = textured;
-                Draw d = wholeDraw(6, 828, 1792);
-                if (next() % 5 == 0) d.viewport = Viewport{0, double(next() % 900), 828, 400, 0, 1};
-                CHECK(cb->draw(pr, a, d, Bindings{}, textured ? fsb : Bindings{}, o));
-            }
-            cb->commit();
-            cb->waitUntilCompleted();
-            CHECK(cb->status() == CommandBuffer::kCompleted);
-            const auto st = r.fake->stats();
-            CHECK_EQ(st.faults, 0u);
-            if (st.faults) std::printf("       %s\n", st.lastFault.c_str());
-            seen[mode] = r.fake->drawsSeen();
-            if (mode == 1) skipped = st.skippedDraws;
-        }
-        CHECK_EQ(seen[0].size(), seen[1].size() + skipped);
-        auto ignored = [&](uint32_t reg, uint32_t draw) {
-            return (reg >= 0x0c00 && reg < 0x0d00) || reg == 0xa81c || reg == 0xa81d || reg == 0xa983 || reg == 0xa984 ||
-                   (draw < 40 && !texturedDraw[draw] && reg >= REG_A6XX_SP_FS_TEX_SAMP && reg < REG_A6XX_SP_FS_TEX_CONST + 2);
-        };
-        auto same = [&](const FakeGpu::DrawSeen& x, const FakeGpu::DrawSeen& b) {
-            if (x.state == b.state) return true;
-            for (const auto& [reg, v] : x.regs) {
-                if (ignored(reg, x.draw)) continue;
-                auto it = b.regs.find(reg);
-                if (it == b.regs.end() || it->second != v) return false;
-            }
-            for (const auto& [reg, v] : b.regs) {
-                if (!ignored(reg, b.draw) && x.regs.find(reg) == x.regs.end()) return false;
-            }
-            return true;
-        };
-        for (const FakeGpu::DrawSeen& b : seen[1]) {
-            for (const FakeGpu::DrawSeen& x : seen[0]) {
-                if (x.tile != b.tile || x.draw != b.draw || same(x, b)) continue;
-                if (failing++ == 0) {
-                    std::printf("       seed %u mask %#x: tile %u draw %u differs:", seed, mask, b.tile, b.draw);
-                    for (const auto& [reg, v] : x.regs) {
-                        if ((reg >= 0x0c00 && reg < 0x0d00) || reg == 0xa81c || reg == 0xa81d || reg == 0xa983 || reg == 0xa984) continue;
-                        auto it = b.regs.find(reg);
-                        if (it == b.regs.end()) std::printf(" %#x=%#x(not set)", reg, v);
-                        else if (it->second != v) std::printf(" %#x=%#x(%#x)", reg, v, it->second);
-                    }
-                    for (const auto& [reg, v] : b.regs) {
-                        if (x.regs.find(reg) == x.regs.end()) std::printf(" %#x(only grouped)=%#x", reg, v);
-                    }
-                    std::printf("\n");
-                }
-            }
-        }
-    }
-    CHECK_EQ(failing, size_t(0));
-}
-
-// Static groups against none (kGmemNoStatics): the same CoreAnimation-like draws -- programs, blendings and a vertex
-// descriptor's fetch taking turns at random, viewports moved, in a binned pass of many tiles -- leave every drawn draw
-// of every tile the same registers either way, but for those holding addresses (tables, groups, uploads: each mode
-// allocates its own) and an untextured draw's texture registers.
-TEST(static_groups_leave_each_draw_the_registers_it_has_without_them) {
-    using namespace a6xx;
-    const Program fp = flatProgram(), tp = texProgram(), ap = attrProgram();
-    Program fpb = fp, tpb = tp, apb = ap;
-    fpb.blend.enabled = tpb.blend.enabled = apb.blend.enabled = true;
-    fpb.blend.srcRgb = tpb.blend.srcRgb = apb.blend.srcRgb = 1;
-    fpb.blend.dstRgb = tpb.blend.dstRgb = apb.blend.dstRgb = 7;
-    fpb.blend.srcAlpha = tpb.blend.srcAlpha = apb.blend.srcAlpha = 1;
-    fpb.blend.dstAlpha = tpb.blend.dstAlpha = apb.blend.dstAlpha = 7;
-    const Program* programs[6] = {&fp, &tp, &fpb, &tpb, &ap, &apb};
-    size_t failing = 0;
-    std::map<uint32_t, uint32_t> differ;   // register -> draws it differed in
-    for (uint32_t seed = 1; seed <= 20; seed++) {
-        std::vector<FakeGpu::DrawSeen> seen[2];
-        bool texturedDraw[60] = {};
-        for (int mode = 0; mode < 2; mode++) {
-            uint32_t rng = seed * 2654435761u;
-            auto next = [&]() { rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5; return rng; };
-            Rig r;
-            auto t = target(r, 828, 1792, kTextureUsageRenderTarget | kTextureUsageRead, PixelFormat::kBGRA8Unorm);
-            auto tex = target(r, 64, 64, kTextureUsageRead);
-            Sampler smp = nearestClamp();
-            std::string why;
-            auto vb = newBuffer(*r.gpu, 64 * 12, &why);
-            RenderPass a;
-            a.color0 = t.get();
-            Bindings fsb;
-            fsb.textures = {tex.get()};
-            fsb.samplers = {&smp};
-            Bindings vsb;
-            vsb.buffers = {Binding{vb.get(), 0}};
-            render::Options o;
-            o.gmemBinning = true;
-            r.fake->setVscVisible(~0u);
-            auto cb = r.queue->commandBuffer();
-            cb->setGmemOff(mode == 0 ? 0u : uint32_t(CommandBuffer::kGmemNoStatics));
-            for (int i = 0; i < 60; i++) {
-                const Program& pr = *programs[next() % 6];
-                const bool textured = &pr == &tp || &pr == &tpb;
-                const bool attr = &pr == &ap || &pr == &apb;
-                texturedDraw[i] = textured;
-                Draw d = wholeDraw(6, 828, 1792);
-                if (next() % 5 == 0) d.viewport = Viewport{0, double(next() % 900), 828, 400, 0, 1};
-                CHECK(cb->draw(pr, a, d, attr ? vsb : Bindings{}, textured ? fsb : Bindings{}, o));
-            }
-            cb->commit();
-            cb->waitUntilCompleted();
-            CHECK(cb->status() == CommandBuffer::kCompleted);
-            if (cb->status() != CommandBuffer::kCompleted) std::printf("       mode %d: %s | %s\n", mode, cb->error().c_str(), r.fake->stats().lastFault.c_str());
-            CHECK_EQ(r.fake->stats().faults, 0u);
-            seen[mode] = r.fake->drawsSeen();
-        }
-        CHECK_EQ(seen[0].size(), seen[1].size());
-        for (size_t k = 0; k < seen[0].size() && k < seen[1].size(); k++) {
-            const FakeGpu::DrawSeen &x = seen[0][k], &b = seen[1][k];
-            if (x.tile != b.tile || x.draw != b.draw) { failing++; continue; }
-            auto ignoredTex = [&](uint32_t reg) { return x.draw < 60 && !texturedDraw[x.draw] && reg >= REG_A6XX_SP_FS_TEX_SAMP && reg < REG_A6XX_SP_FS_TEX_CONST + 2; };
-            for (const auto& [reg, v] : x.regs) {
-                if (ignoredTex(reg)) continue;
-                auto it = b.regs.find(reg);
-                if (it == b.regs.end() || it->second != v) differ[reg]++;
-            }
-            for (const auto& [reg, v] : b.regs) {
-                if (!ignoredTex(reg) && x.regs.find(reg) == x.regs.end()) differ[reg | 0x80000000u]++;
-            }
-        }
-    }
-    std::printf("       registers that differed (count of drawn draws; 0x8... only without statics):");
-    for (const auto& [reg, n] : differ) std::printf(" %#x:%u", reg, n);
-    std::printf("\n");
-    CHECK_EQ(failing, size_t(0));
-}
-
 // (a profiler preloaded into the test samples only between these: the encoding, not the fake GPU's run of it)
 extern "C" void hakios_bench_mark(int encoding) __attribute__((weak));
 TEST(the_cost_of_a_draw_on_this_machine) {
@@ -4327,6 +4061,11 @@ TEST(a_plane_of_a_two_plane_surface_is_a_texture_of_its_own) {
     }
     CHECK_EQ(y->gpuAddress(), y->buffer()->gpuAddress());
     CHECK_EQ(y->bytesPerRow(), uint64_t(128));
+    // (Photos' grid, Tungsten: the luma read as R32Uint, four bytes a texel)
+    TextureDesc y4 = d;
+    y4.format = PixelFormat::kR32Uint;
+    y4.width = 16;
+    CHECK(Texture::wrapSurfacePlane(*r.gpu, 13, y4, luma, &why) != nullptr);
     TextureDesc c = d;
     c.format = PixelFormat::kRG8Unorm;
     c.width = c.height = 32;
@@ -4418,56 +4157,6 @@ TEST(a_two_plane_surface_is_one_ycbcr_texture) {
     uint8_t px[4] = {};
     CHECK(!t->replace(0, 0, 0, 1, 1, px, 4, &why));
     CHECK(has(why, "two planes of different sizes"));
-}
-
-// Photos' grid (Tungsten) reads each plane of a '420f' thumbnail surface as its own texture: plane 0 as R8Uint, or as
-// R32Uint four luma bytes a texel, plane 1 as RG8. Each is a plain linear texture at the plane's offset and pitch;
-// refused when its rows run past the plane's or out of the surface.
-TEST(a_plane_of_a_two_plane_surface_is_a_texture_of_its_own) {
-    Rig r;
-    const uint32_t k420f = 0x34323066u, kBGRA = 0x42475241u;
-    r.fake->addSurface(31, 64, 64, 128, k420f, 0, 2);
-    r.fake->addSurface(32, 64, 64, 256, kBGRA);
-    const Texture::SurfacePlane luma{0, 128}, chroma{128 * 64, 128};
-    TextureDesc y;
-    y.format = PixelFormat::kR8Uint;
-    y.width = y.height = 64;
-    y.usage = kTextureUsageRead;
-    std::string why;
-    auto t = Texture::wrapSurfacePlane(*r.gpu, 31, y, luma, 64, 64, &why);
-    CHECK(t != nullptr);
-    if (t == nullptr) std::fprintf(stderr, "  %s\n", why.c_str());
-    TextureDesc y4 = y;
-    y4.format = PixelFormat::kR32Uint;
-    y4.width = 16;
-    auto t4 = Texture::wrapSurfacePlane(*r.gpu, 31, y4, luma, 64, 64, &why);
-    CHECK(t4 != nullptr);
-    TextureDesc c = y;
-    c.format = PixelFormat::kRG8Unorm;
-    c.width = c.height = 32;
-    auto tc = Texture::wrapSurfacePlane(*r.gpu, 31, c, chroma, 64, 32, &why);
-    CHECK(tc != nullptr);
-    if (t != nullptr && tc != nullptr) {
-        CHECK_EQ(t->gpuAddress(), t->buffer()->gpuAddress());
-        CHECK_EQ(tc->gpuAddress(), tc->buffer()->gpuAddress() + 128 * 64);
-    }
-    auto refusedWith = [&](uint32_t id, const TextureDesc& desc, const Texture::SurfacePlane& p, uint32_t used, uint32_t rows, const char* want) {
-        std::string w;
-        CHECK(Texture::wrapSurfacePlane(*r.gpu, id, desc, p, used, rows, &w) == nullptr);
-        CHECK(has(w, want));
-        if (!has(w, want)) std::fprintf(stderr, "  got \"%s\"\n", w.c_str());
-    };
-    refusedWith(32, y, luma, 64, 64, "rows of the 1-plane IOSurface 32");
-    refusedWith(31, c, chroma, 64, 16, "the texture's rows within the plane's");
-    TextureDesc wide = c;
-    wide.width = 33;
-    refusedWith(31, wide, chroma, 64, 32, "the texture's rows within the plane's");
-    const Texture::SurfacePlane off{128 * 64 + 32, 128}, past{128 * 64 * 2, 128};
-    refusedWith(31, c, off, 64, 32, "multiples of 64 bytes");
-    refusedWith(31, c, past, 64, 32, "the rows inside the surface");
-    TextureDesc mips = y;
-    mips.mipLevels = 2;
-    refusedWith(31, mips, luma, 64, 64, "is what a plane takes");
 }
 
 TEST(a_texture_over_an_iosurface_refuses_what_the_gpu_cannot_take) {
@@ -5831,6 +5520,8 @@ TEST(a_multisample_depth_stencil_texture_has_an_s8_plane_of_samples) {
     auto cb = drawOnce(r, p, pass, d);
     CHECK(cb->status() == CommandBuffer::kCompleted);
     if (cb->status() != CommandBuffer::kCompleted) std::printf("       %s | %s\n", cb->error().c_str(), r.fake->stats().lastFault.c_str());
+}
+
 // A draw that reads a multisample target (framebuffer fetch: Maps' roads, shores and hillshade blend with what is under
 // them so) reads its own sample of it, run once a sample: the stage as lowerFbRead compiles it for 4 samples -- its
 // fetch slot a 2D multisample one (isamm), the sample id read, per_samp -- gets the target's own multisample descriptor
@@ -7258,6 +6949,8 @@ TEST(draws_in_tiles_and_both_ways_keep_their_state_in_draw_state_groups) {
         std::printf("       %s, %u draws: %zu words recorded with every draw's state there, %zu with it in groups; %u group blocks run\n", sh.name, sh.draws,
                     words[0], words[1], ran[1]);
     }
+}
+
 // Turnip's conditional loads and stores: in a binned pass a tile that no primitive reaches (its bit of VSC_STATE clear
 // after the binning pass) neither loads nor stores, its memory being what its bin would hold. The fake leaves what it
 // is told in VSC_STATE: every bin, as before -- every tile loads and stores; none -- every load and store left out and

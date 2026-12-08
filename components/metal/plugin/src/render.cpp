@@ -46,14 +46,6 @@ const char* stageName(const Stage& s) {
     return s.k.name != nullptr ? s.k.name : s.kind == kStageVertex ? "the vertex stage" : s.kind == kStageTessEval ? "the post-tessellation stage" : "the fragment stage";
 }
 
-// a stage's name at the head of a refusal's sentence, its string made only when one is (a std::string of it at the top
-// of vertexFetch and stageTextures was an allocation for each, every draw)
-struct StageNameOf {
-    const Stage& s;
-};
-std::string operator+(StageNameOf a, const char* b) { return std::string(stageName(a.s)) + b; }
-std::string operator+(const std::string& a, StageNameOf b) { return a + stageName(b.s); }
-
 // the A730 trace (render.hpp: setA730Trace): step N's number into word N, by the command processor as it gets there
 uint64_t gA730Trace = 0;
 void crumb(pm4::Stream& st, uint32_t step) {
@@ -182,7 +174,7 @@ MrtWords mrtWords(const Texture& t, uint32_t level, uint32_t slice = 0) {
 // all graphics stages", tu_pipeline.cc:180-185). It sits in the pass's kTableVsAt part (gfxIbos fills it).
 constexpr uint32_t kGfxIboAt = kTableVsAt;
 constexpr uint32_t kMaxGfxIbos = (kTableFsAt - kTableVsAt) / 64;
-static_assert(kMaxGfxIbos >= kMaxVertexBuffers + kMaxTextureSlots, "the table holds an IBO per Metal buffer index and an image per texture index");
+static_assert(kMaxGfxIbos >= kMaxVertexBuffers + kMaxDrawTextureSlots, "the table holds an IBO per Metal buffer index and an image per draw texture index");
 // a stage's IBO slots: its buffers and its images (ir3's num_ibos; a hand-built Stage may name its buffers alone)
 uint32_t gfxIboCount(const Kernel& k) { return std::max(k.numSsbos, k.numIbos); }
 
@@ -5359,21 +5351,6 @@ bool appendDeduped(pm4::Stream& to, const pm4::Stream& from, CommandBuffer::RegS
     return forgot;
 }
 
-// What the draws of tiled passes cost in words, for a diagnostic (hakios_metal_draw_stats: the plug-in prints them with
-// metal_fps=sample): relaxed counters, read and cleared by whoever asks
-namespace drawstats {
-std::atomic<uint64_t> draws{0}, wordsIn{0}, regPackets{0}, regPacketsKept{0}, regsHeld{0}, hintMisses{0}, groupsSeen{0},
-    groupsSameSeg{0}, groupsSameContent{0}, groupsBuilt{0}, wordsToGpu{0}, joined{0}, contentWords{0};
-std::atomic<uint64_t> builtBy[8], wordsBy[8], segWordsBy[8];   // (by group: built, their contents' words, the draw's own words in them)
-std::atomic<uint64_t> staticOverlap{0};   // (registers a draw's other words wrote that its static group holds: must stay 0)
-// (kGmemVerifyStatics: draws whose static group was found by the key, those whose own static words differed from the
-// group's, and the first difference since it was last read)
-std::atomic<uint64_t> staticChecked{0}, staticMismatch{0};
-std::mutex staticMismatchLock;
-std::string staticMismatchFirst;
-uint32_t changed[0x10000];   // (how often each register's packet was kept: a value it did not hold; races are of no matter here)
-uint32_t loads[256];         // (and the loads by opcode, state block and type: CP_LOAD_STATE6's word 0 bits 18-21 and 14-15)
-}  // namespace drawstats
 
 bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const Draw& d, const Bindings& vsBindings, const Bindings& fsBindings,
                          const render::Options& requested) {
