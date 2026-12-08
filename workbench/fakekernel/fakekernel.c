@@ -799,6 +799,9 @@ unsigned fake_delay_divisor = 1;
 
 unsigned fake_cores = 1, fake_core, fake_small_cores;
 
+/* the scheduler's map of the prime cores, which cpufreq sets (osfmk/kern/sched_prim.c) */
+uint64_t sched_prime_cpu_map;
+
 const ml_topology_info_t *
 ml_get_topology_info(void)
 {
