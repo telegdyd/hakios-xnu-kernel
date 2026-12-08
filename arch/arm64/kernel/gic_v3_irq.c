@@ -614,6 +614,7 @@ gic_v3_irq_cpu_unplug(void)
 	__builtin_arm_wsr64("ICC_IGRPEN1_EL1", 0);
 	__builtin_arm_isb(ISB_SY);
 	gicr_cpu_base[cpu] = 0;         /* (gic_v3_irq_cpu_init() does all of it again) */
+	gic_cpu_up[cpu] = false;        /* else it skipped that, and the core back from the display's off waited for ever for its first signal */
 }
 
 /*
