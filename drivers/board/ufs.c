@@ -268,8 +268,6 @@ SYSCTL_QUAD(_kern_hakios, OID_AUTO, ufs_writes, CTLFLAG_RD | CTLFLAG_LOCKED, &uf
     "successful writes into darwin");
 SYSCTL_INT(_kern_hakios, OID_AUTO, ufs_native_write, CTLFLAG_RD | CTLFLAG_LOCKED, &ufs_native_writes, 0,
     "1: native UFS writes and flushes into darwin are active");
-SYSCTL_QUAD(_kern_hakios, OID_AUTO, ufs_native_flushes, CTLFLAG_RD | CTLFLAG_LOCKED, &ufs_native_flushes,
-    "successful synchronous native cache flushes");
 SYSCTL_QUAD(_kern_hakios, OID_AUTO, ufs_write_bytes, CTLFLAG_RD | CTLFLAG_LOCKED, &ufs_write_bytes,
     "bytes written into darwin");
 SYSCTL_QUAD(_kern_hakios, OID_AUTO, ufs_write_errors, CTLFLAG_RD | CTLFLAG_LOCKED, &ufs_write_errors,

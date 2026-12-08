@@ -646,7 +646,7 @@ no_read_before_the_proof(void)
 	CHECK(ufshc_read(0, 0, out, sizeof(out)) == 0 && commands == 1, "rung once proven");
 }
 
-/* native writes and synchronous cache flushes: window checks, multi-chunk writes, read-back, flush */
+/* native writes and synchronous cache flushes (ufshc_set_write_window): window checks, multi-chunk writes, read-back, flush */
 static void
 write_window_and_writes(void)
 {
@@ -658,51 +658,50 @@ write_window_and_writes(void)
 	for (unsigned i = 0; i < sizeof(src); i++) {
 		src[i] = (uint8_t)(i * 29 + 3);
 	}
-	CHECK(ufshc_write(0, (uint64_t)WRITE_BASE * BLOCK, src, BLOCK) == EROFS, "writes refused before window");
-	CHECK(ufshc_flush() == EIO && commands == 0, "flush refused before window");
-	CHECK(ufshc_allow_writes(0, WRITE_BASE + 10) == EINVAL, "LBA 0 window refused");
-	CHECK(ufshc_allow_writes(WRITE_BASE + 10, WRITE_BASE + 10) == EINVAL, "empty window refused");
-	CHECK(ufshc_allow_writes(WRITE_BASE, 0x100000001ULL) == EINVAL, "past 32-bit LBA window refused");
-	CHECK(ufshc_allow_writes(WRITE_BASE, WRITE_BASE + WRITE_STORE_BLOCKS) == 0, "valid window set");
-	CHECK(ufshc_allow_writes(1, 1000) == EINVAL, "window cannot be changed once set");
+	CHECK(ufshc_write(0, (uint64_t)WRITE_BASE * BLOCK, src, BLOCK) == ENXIO, "writes refused before window");
+	CHECK(ufshc_flush(0) == ENXIO && commands == 0, "flush refused before window");
+	CHECK(ufshc_set_write_window(8, WRITE_BASE, WRITE_BASE + 10) == EINVAL, "no such logical unit refused");
+	CHECK(ufshc_set_write_window(0, WRITE_BASE + 10, WRITE_BASE + 10) == EINVAL, "empty window refused");
+	CHECK(ufshc_set_write_window(0, WRITE_BASE, 0x100000001ULL) == EINVAL, "past 32-bit LBA window refused");
+	CHECK(ufshc_set_write_window(0, WRITE_BASE, WRITE_BASE + WRITE_STORE_BLOCKS) == 0, "valid window set: %s", log_text);
+	CHECK(ufshc_set_write_window(0, WRITE_BASE, WRITE_BASE + WRITE_STORE_BLOCKS) == 0, "the same window again");
+	CHECK(ufshc_set_write_window(0, 1, 1000) == EPERM, "window cannot be changed once set");
 
-	CHECK(ufshc_write(0, (uint64_t)(WRITE_BASE - 1) * BLOCK, src, BLOCK) == EROFS, "before window refused");
-	CHECK(ufshc_write(0, (uint64_t)(WRITE_BASE + WRITE_STORE_BLOCKS - 1) * BLOCK, src, 2 * BLOCK) == EROFS,
+	CHECK(ufshc_write(0, (uint64_t)(WRITE_BASE - 1) * BLOCK, src, BLOCK) == EPERM, "before window refused");
+	CHECK(ufshc_write(0, (uint64_t)(WRITE_BASE + WRITE_STORE_BLOCKS - 1) * BLOCK, src, 2 * BLOCK) == EPERM,
 	    "spanning past window refused");
-	CHECK(ufshc_write(1, (uint64_t)WRITE_BASE * BLOCK, src, BLOCK) == EROFS, "non-zero LUN refused");
-	CHECK(ufshc_write(0, (uint64_t)WRITE_BASE * BLOCK + 512, src, BLOCK) == EROFS, "unaligned offset refused");
-	CHECK(ufshc_write(0, (uint64_t)WRITE_BASE * BLOCK, src, 512) == EROFS, "unaligned length refused");
+	CHECK(ufshc_write(1, (uint64_t)WRITE_BASE * BLOCK, src, BLOCK) == EPERM, "another LUN refused");
+	CHECK(ufshc_write(0, (uint64_t)WRITE_BASE * BLOCK + 512, src, BLOCK) == EINVAL, "unaligned offset refused");
+	CHECK(ufshc_write(0, (uint64_t)WRITE_BASE * BLOCK, src, 512) == EINVAL, "unaligned length refused");
+	CHECK(hc_free == 0x3, "refused writes gave their slots back: %#x", hc_free);
 	CHECK(commands == 0, "no refused write reached the controller: %u", commands);
 
 	CHECK(ufshc_write(0, (uint64_t)WRITE_BASE * BLOCK, src, sizeof(src)) == 0, "multi-chunk write ok: %s", log_text);
 	CHECK(commands == 3 && asked[0].op == 0x2a && asked[0].lba == WRITE_BASE && asked[0].blocks == 16 &&
 	    asked[1].lba == WRITE_BASE + 16 && asked[1].blocks == 16 &&
 	    asked[2].lba == WRITE_BASE + 32 && asked[2].blocks == 1, "3 WRITE(10) commands sent");
-	CHECK(ufshc_flush() == 0 && flushes == 1 && asked[3].op == 0x35, "SYNCHRONIZE CACHE(10) sent");
+	CHECK(ufshc_flush(0) == 0 && flushes == 1 && asked[3].op == 0x35, "SYNCHRONIZE CACHE(10) sent");
 	CHECK(ufshc_read(0, (uint64_t)WRITE_BASE * BLOCK, dst, sizeof(dst)) == 0 &&
 	    memcmp(src, dst, sizeof(src)) == 0, "written bytes read back identically");
 	CHECK(hc_free == 0x3 && hc_in_flight == 0, "slots free again: %#x", hc_free);
 }
 
-/* write/flush failures disable the path; a timed-out write quarantines its slot */
+/* a failed write or flush is refused, the path stays; a timed-out write turns the path off and quarantines its slot */
 static void
 write_errors_and_quarantine(void)
 {
 	static uint8_t src[BLOCK];
 
 	in_with(2);
-	CHECK(ufshc_allow_writes(WRITE_BASE, WRITE_BASE + WRITE_STORE_BLOCKS) == 0, "window");
+	CHECK(ufshc_set_write_window(0, WRITE_BASE, WRITE_BASE + WRITE_STORE_BLOCKS) == 0, "window");
 	residual_given = 512;
-	CHECK(ufshc_write(0, (uint64_t)WRITE_BASE * BLOCK, src, BLOCK) == EIO && hc_dead,
-	    "write underflow fails and turns path off");
+	CHECK(ufshc_write(0, (uint64_t)WRITE_BASE * BLOCK, src, BLOCK) == EIO && !hc_dead, "write underflow fails");
 	CHECK(hc_free == 0x3, "completed slot returned");
 
-	hc_dead = false;
 	residual_given = 0;
 	answer_status = 0x02;
-	CHECK(ufshc_flush() == EIO && hc_dead, "flush error fails and turns path off");
+	CHECK(ufshc_flush(0) == EIO && !hc_dead, "flush error fails");
 
-	hc_dead = false;
 	answer_status = 0;
 	fake_delay_divisor = 1000;
 	hold();
