@@ -842,17 +842,9 @@ park_thread(void *arg __unused, wait_result_t wr __unused)
 				}
 				memset(gov[d].looks_at, 0, sizeof(gov[d].looks_at));
 			}
-			/* (and how often programs read the timer themselves: each one a trap to the EL0 vector's 24 MHz answer, locore.s) */
-			extern uint64_t hakios_tb_emulated;
-			static uint64_t tb_said;
-			uint64_t tb_now = hakios_tb_emulated, tb_ns;
-
-			absolutetime_to_nanoseconds(now - said, &tb_ns);
-			hakios_tl("tl: k %u looks (%u while the interface moved), %u times the small cores taken, %u times parked again, %s now;%s; "
-			    "timer reads trapped: %llu/s\n",
+			hakios_tl("tl: k %u looks (%u while the interface moved), %u times the small cores taken, %u times parked again, %s now;%s\n",
 			    park_stat.looks, gov_hinted, park_stat.unparked, park_stat.parks, !parking ? "never parked" : parked ? "parked" : "taken",
-			    rows, tb_ns >= 1000000 ? (tb_now - tb_said) * 1000ull / (tb_ns / 1000000ull) : 0ull);
-			tb_said = tb_now;
+			    rows);
 			gov_hinted = 0;
 			memset(&park_stat, 0, sizeof(park_stat));
 			said = now;
