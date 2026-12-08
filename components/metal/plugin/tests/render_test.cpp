@@ -7379,6 +7379,9 @@ TEST(split_groups_reuse_disable_dirty_and_a54_once_per_pass_state) {
         CHECK_EQ(fake->stats().faults, 0u);
         CHECK(hasDisableGroup(rec->last, 12u));   // FS_TEX disabled on tp -> flat
         CHECK(hasDisableGroup(rec->last, 11u));   // CONSTS disabled on cflat -> flat
+    }
+}
+
 // --- a multisample pass in tiles: its samples, its depth and its stencil in the bins, resolved by the store -------------
 
 namespace {

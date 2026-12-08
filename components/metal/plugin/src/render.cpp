@@ -733,7 +733,7 @@ bool stageTextures(const Stage& fs, const Bindings& b, const RenderPass& pass, S
             // for it (compiler.cpp lowerFbRead: kTexDimMS, txf_ms of the sample the stage runs for)
             const bool msFetch = kt.dim == kTexDimMS;
             if (msFetch != (a.texture->samples() > 1)) {
-                return refuse(why, name + " reads [[color(" + n(kt.fbTarget - 1u) + ")]] through framebuffer fetch compiled for " +
+                return refuse(why, name() + " reads [[color(" + n(kt.fbTarget - 1u) + ")]] through framebuffer fetch compiled for " +
                                        (msFetch ? "a multisample" : "a single-sample") + " target, and the attachment has " + n(a.texture->samples()) +
                                        " sample(s): the program is made for the pass's count (hakios_metal_program_new_bitcode_samples)");
             }
