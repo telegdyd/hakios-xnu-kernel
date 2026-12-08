@@ -537,7 +537,7 @@ static const struct camera {
 	    { 4224, 3168, 30, true, 2304, 1728, 4224, 2376 }, { 4224, 2384, 60, true, 0, 0, 4224, 2376 } },
 	  0x0503 },       /* N104's DefaultSensorIDs */
 	{ true, false, "Front Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:1", 2.71, 2.2, 1.0, 70.0,
-	  { { 4032, 3024, 30, true, 0, 0, 4032, 3024 }, { 4032, 3024, 30, true, 2304, 1648, 4032, 3024 },
+	  { { 4032, 3024, 30, true, 0, 0, 4032, 3024 }, { 4032, 3024, 30, true, 2112, 1584, 4032, 3024 },
 	    { 4032, 3024, 30, true, 2112, 1584, 4032, 2268 }, { 4032, 2272, 30, true, 0, 0, 4032, 2268 } }, 0x0514 },
 	{ false, true, "Back Ultra Wide Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:5", 1.54, 2.4, 1.0, 115.0,
 	  { { 4224, 3024, 30, true, 0, 0, 4032, 3024 }, { 4224, 3024, 30, true, 2304, 1648, 4032, 3024 },
@@ -1573,7 +1573,20 @@ deliver(struct stream *s, struct output *out, const struct isp *isp, const struc
 			luma[i] = pf == PF_420V ? (uint8_t)(16 + (219 * v + 127) / 255) : (uint8_t)v;
 		}
 	}
-	struct render_job job = { .isp = isp, .f = f, .raw = raw, .pb = pb, .format = pf, .width = width, .height = height,
+	/*
+	 * Front Camera preview is rotated 270 deg by BWPreviewStitcherNode (making IMX615 upright),
+	 * while BWPhotoEncoderNode tags Front StillImage with irot=3 / EXIF Orientation=6 (90 deg CW).
+	 * Rotating Front StillImage pixels 180 deg (turned = !turned) aligns StillImage with 90 deg CW
+	 * so 180 + 90 CW = 270 CW (upright, unmirrored) in every device orientation.
+	 */
+	struct isp still_isp;
+	const struct isp *render_isp = isp;
+	if (still && s->camera->front) {
+		still_isp = *isp;
+		still_isp.turned = !isp->turned;
+		render_isp = &still_isp;
+	}
+	struct render_job job = { .isp = render_isp, .f = f, .raw = raw, .pb = pb, .format = pf, .width = width, .height = height,
 	    .pieces = 8, .still = still && pf != PF_BGRA, .letterbox = letterbox,
 	    .preview = use_preview ? preview : NULL, .preview_luma = remap ? luma : NULL };
 	uint64_t began = mach_absolute_time();
