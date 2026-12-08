@@ -47,10 +47,11 @@ the two the same. What each key means is in `arch/arm64/boot/dts/_template/soc.d
 | `haptic-pm8350b` | `spmi { }`: `channels` | `haptic-pmic { }`: `base`, `sdam`, `lra-period-us`, `vmax-mv`, `effect-period-us`, `effect-vmax-mv`, `tap-pattern`, `brake-pattern` | `haptic=1 looks; haptic=4 one tap; haptic=5 is the motor for Darwin` |
 | `camera-sm8450` | `pins { }`; `clocks { }`; `rpmh { }`; `smmu { }`: `camera-stream`; `camera { }`: `cci`, `cpas`, `camnoc`, `csid-top`, `tpg`, `cdm`, `icp`, `qdss`, `ife-gdsc`, `csid-interrupt` | `camera { }`: `sensors`, `icp-memory`, `icp-memory-size` | `cam_probe=1 reads the chip ID; cam=5 is the back camera for Darwin (icp=1 its stills through the ICP)` |
 | `video-iris2` | `video { }`; `clocks { }`; `rpmh { }`; `smmu { }` | `video { }`: `firmware`, `memory`, `memory-size` | `iris_probe=1 looks; iris=1 with cam=5 encodes the camera's photographs` |
+| `bluetooth-wcn6750` | `pins { }`; `clocks { }`; `rpmh { }` | `bt-wcn6750 { }`: `serial-engine`, `wrapper` | `bt=-1 looks; bt=1 identifies the controller; bt=2 is Bluetooth for Darwin` |
 
 The brightness (`backlight { }`), the thermal floors (`thermal { }`), the PMIC's clock (`rtc { }`, which
 needs `spmi { }` in the SoC file) and the partition that may be written (`storage { }`) are not
-features: a board has them by giving the section. `display-scan` is for a command-mode panel only.
+features: a board has them by giving the section. `display-scan` follows a video panel's readout as well.
 `touch-ft5x06` needs `rpmh { }` in the SoC file as well when its `touch-i2c { }` names a regulator
 (`io-supply`, `analog-supply` with `analog-millivolts`): a supply that is always on is not named.
 

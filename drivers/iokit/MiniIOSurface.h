@@ -9,6 +9,7 @@
 #define _IOKIT_MINIIOSURFACE_H
 
 #include <IOKit/IOService.h>
+#include <IOKit/IOLocks.h>
 #include <IOKit/IOUserClient.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
 
@@ -82,22 +83,23 @@ struct minisurf_shared {
 	uint8_t  reserved15[3];
 	uint64_t useCount;                      /* 0x18 two 32-bit counters, one per category */
 	uint32_t valuesSeed;                    /* 0x20 */
-	uint32_t ycbcrMatrix;                   /* 0x24 */
+	uint32_t wiringAssertions;              /* 0x24 IOSurfaceClientGetWiringAssertionCount (iOS 16.5: the YCbCr matrix) */
 	uint32_t valuesSize;                    /* 0x28 room needed to fetch the values; 0 = none */
 	uint8_t  pixelSizeCasting;              /* 0x2c */
 	uint8_t  displayable;                   /* 0x2d */
 	uint8_t  sysMemOnly;                    /* 0x2e */
-	uint8_t  reserved2f;
-	uint8_t  attachments[0x70];             /* 0x30 the "bulk attachments" (Darwin 16.5) */
+	uint8_t  dataProperties;                /* 0x2f IOSurfaceClientHasDataProperty's bits */
+	uint8_t  memoryRegionUsed;              /* 0x30 */
+	uint8_t  reserved31[3];
+	/*
+	 * 0x34 the "bulk attachments": colour primaries, transfer function, YCbCr matrix (the byte at 0x3a), chroma
+	 * siting, gamma, HDR metadata..., 22 fields in iOS 27's IOSurface (getDirtyMask), which reads them here and
+	 * nowhere else. iOS 16.5 had 15 of them in 0x70 bytes at 0x30: written there, every surface's colour read as
+	 * shifted by 4 bytes and its YCbCr matrix as another field's byte.
+	 */
+	uint8_t  attachments[0x84];             /* 0x34 */
 };
-
-/*
- * Darwin 26's bulk attachments (IOSurface.framework: IOSurfaceGetBulkAttachments copies them from offset 0x34 of the
- * shared page, IOSurfaceSetBulkAttachments2 takes at most 0x84 bytes): the 15 fields of Darwin 16.5 at the same
- * offsets, and 7 more -- bytes at 0x65 and 0x66, then 0x68-0x70, 0x70-0x74, 0x74-0x80, 0x80-0x82 and 0x82-0x84.
- */
-#define MINISURF_ATTACHMENTS26_OFFSET   0x34
-#define MINISURF_ATTACHMENTS26_SIZE     0x84
+#define MINISURF_ATTACHMENT_YCBCR_MATRIX 0x3a   /* (field 5) */
 
 struct minisurf_aux {
 	uint64_t timestamps[4];
@@ -139,9 +141,13 @@ public:
 	 */
 	IOBufferMemoryDescriptor *      snapshot;
 	uint32_t                        snapshotSeed;
+	IOLock *                        snapshotLock;   /* serializes a new write lock with the snapshot copy */
+	uint32_t                        writers;
+	bool                            refreshSnapshot(void);
 	uint32_t                        drawn;          /* the GPU's last submission that names the pixels (0: none; BoardGPU.cpp) */
 	uint32_t                        readDrawn;      /* ... as it was when the processors last read them from memory (MiniIOSurfaceForProcessors) */
 	char                            maker[17];      /* the program that made the surface (BoardGPU.cpp's account of cache pushes) */
+	uint32_t                        cpuSynced;      /* ...the one a lock last waited for and took out of the processor's cache */
 	/*
 	 * The display's driver is copying the pixels to the panel (MiniIOMobileFramebuffer show()): a submission that has the
 	 * GPU draw into them waits until it is done (BoardGPU.cpp submit). The window server draws its next frame into the
@@ -154,6 +160,9 @@ public:
 	struct minisurf_plane           planes[MINISURF_MAX_PLANES];
 	OSDictionary *                  values;
 	uint32_t                        useCount[2];
+	/* the physical address of `memory` when it is one piece below 4 GB, for the display controller to fetch the pixels
+	 * from itself (MiniIOSurfaceSetScanout); 0 otherwise */
+	uint64_t                        scanoutPhys;
 	uint32_t                        purgeable;
 	/*
 	 * Of `holders`, those of other parts of the kernel (MiniIOSurfaceCopy(): a swap the display has yet to show, a GPU
@@ -218,6 +227,10 @@ void            MiniIOSurfaceCost(uint32_t * made, uint64_t * making, uint32_t *
  * Only counted: nothing is taken from them (see the comment above it in MiniIOSurface.cpp).
  */
 extern "C" void MiniIOSurfaceVolatile(uint32_t * idle, uint64_t * idleBytes, uint32_t * marked, uint64_t * markedBytes);
+/* the surfaces there are, the bytes in them, and the memory kept for the next (BoardGPU.cpp: sysctl kern.hakios.gpu_memory) */
+void            MiniIOSurfaceReport(uint64_t * count, uint64_t * bytes, uint64_t * kept);
+/* locks that waited for the GPU's drawing (IOSurfaceLock without kIOSurfaceLockAvoidSync): taken out of the cache, waited, us */
+void            MiniIOSurfaceLockReport(uint64_t * syncs, uint64_t * waits, uint64_t * waitedUs);
 /* Clear the memory that is kept of surfaces that are gone, for the next ones: when the caller has a moment. */
 void            MiniIOSurfaceClearKept(void);
 /* Wait, for so many milliseconds at most, until the GPU is done with a surface's pixels (BoardGPU.cpp). */
@@ -269,6 +282,14 @@ bool            MiniIOSurfacePresentDone(uint32_t fence, uint64_t milliseconds);
 void            MiniIOSurfacePresentCost(uint32_t * presents, uint64_t * submitting, uint64_t * gpu, uint32_t * timed, uint32_t * mapped);
 MiniIOSurface * MiniIOSurfaceCreateSimple(uint32_t width, uint32_t height, uint32_t pixelFormat);
 void            MiniIOSurfaceDrop(MiniIOSurface * surface);
+/*
+ * The display's size (the framebuffer driver's): the window server's surfaces of that size and BGRA are made of memory
+ * in one piece below 4 GB, which the display controller can show directly, scaled to the panel (MiniIOMobileFramebuffer:
+ * scanout) -- no copy of the frame by the processor. 0 x 0: none such.
+ */
+unsigned        MiniIOSurfaceSetScanout(uint32_t width, uint32_t height);
+/* where the display controller fetches SURFACE's first pixel from, or 0 when it cannot (not such a surface) */
+uint64_t        MiniIOSurfaceScanoutAddress(MiniIOSurface * surface);
 /* A Mach send right for the surface in the task (what IOSurfaceCreateMachPort gives); 0 on failure. */
 mach_port_name_t MiniIOSurfaceMakeSendRight(task_t task, MiniIOSurface * surface);
 

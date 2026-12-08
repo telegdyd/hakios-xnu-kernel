@@ -39,6 +39,7 @@ drive hardware that is not there or do things nobody wants here.
 """
 import os
 import plistlib
+import re
 import sys
 
 # Substrings of labels -- and two things to know before adding to this list or believing anything in it.
@@ -127,7 +128,7 @@ import sys
 # absent, while launchd's "Last log repeated 2312 times" of failed lookups fills the window. So the
 # store's missing bag strings are not evidence that no bag was fetched; they are evidence of nothing.
 # What the console did carry, and what is therefore true, is the opposite of what was written here:
-# THE PHONE'S NETWORK WORKS. en0 is 192.168.9.243, mDNSResponder resolves over TCP to 192.168.9.1:53
+# THE PHONE'S NETWORK WORKS. en0 has its DHCP address, mDNSResponder resolves over TCP to the router's port 53
 # (four queries, answers of 159, 842, 200 and 107 bytes), and trustd, geod, maild, gamed, cloudd,
 # StocksWidget and nsurlsessiond all open TLS to Apple and Akamai (17.248.214.x, 17.253.39.x,
 # 2.16.56.93, 23.11.40.157, 95.100.176.233). "net_test: en0: flags 0x8802" was read 0.1 s into user
@@ -225,11 +226,15 @@ DENY = ('watchdog', 'CommCenter', 'wifi', 'WiFi', 'bluetooth', 'BTServer', 'loca
         # waits for; it now runs through a session.)
         'homed', 'routined', 'duetexpertd', 'com.apple.dmd', 'syncdefaultsd', 'photoanalysisd', 'avconferenced')
 
-# Darwin 26 (DARWIN_FW=.../darwin26): its own list, not Darwin 16.5's. Only what has no hardware here or must not run
-# (baseband, Bluetooth, NFC, biometrics, the Secure Enclave, cameras, Wi-Fi until there is a driver,
+# Darwin 26 and later (DARWIN_FW=.../darwin26, .../darwin27): its own list, not Darwin 16.5's. Only what has no hardware
+# here or must not run (baseband, Bluetooth, NFC, biometrics, the Secure Enclave, cameras, Wi-Fi until there is a driver,
 # firmware updates, restore and erase, the system watchdog); the 16.5 list's crash-loopers are let through
 # -- leaving com.apple.dmd out had appprotectiond and ScreenTimeAgent look it up 3000 times a minute each.
-if os.path.basename(os.environ.get('DARWIN_FW', '').rstrip('/')).startswith('darwin26'):
+# (A test for 26 alone gave 27, unpacked into its own directory, 16.5's list for two weeks: no dmd, so every App Intents
+# restriction check of linkd failed -- "Couldn't communicate with a helper application" --, no homed and no
+# caraccessoryd, whose App Intents linkd could not register, no ReportCrash, and the rest of those 16 jobs.)
+DARWIN_VERSION = re.match(r'(?:darwin|ios)(\d+)', os.path.basename(os.environ.get('DARWIN_FW', os.environ.get('IOS', '')).rstrip('/')))
+if DARWIN_VERSION and int(DARWIN_VERSION.group(1)) >= 26:
     # (bluetoothd is allowed: with it denied, audiomxd looked up com.apple.bluetooth.xpc and
     # com.apple.BTAudioHALPlugin.xpc some 16000 times a second, all session long, and the home screen crawled;
     # syncdefaultsd and osanalyticshelper out again: 32 and 39 crashes in four minutes)

@@ -828,13 +828,23 @@ TEST(a_multisample_depth_is_tiled_at_its_samples_cpp) {
     CHECK_EQ(a->bytesPerRow(), 512u);    // 100 * 4 to 256
     CHECK_EQ(m->bytesPerRow(), 2048u);   // 100 * 16 to 1024
     CHECK_EQ(m->buffer()->length(), 32u * 2048);   // 20 rows to 32, 64 KiB
-    // a stencil plane is served multisampled (its own plane at cpp 4, rows to 32: 512 bytes a row, 4096 to the page),
-    // a multisample depth that is stored into is not
+    // a stencil plane beside a multisample depth: fdl6's layouts at cpp 16 and cpp 4 -- the depth plane as above, then the
+    // S8 plane at a pitch of 100 * 4 to 256 = 512, its 20 rows to 32 (aligned to 16): 16384 bytes, already 4096-aligned
     TextureDesc ds = four;
     ds.format = PixelFormat::kDepth32FloatStencil8;
-    auto s = Texture::make(r.gpu, ds, &why);
-    CHECK(s != nullptr);
-    if (s != nullptr) CHECK_EQ(s->buffer()->length(), 32u * 2048 + 32u * 512);
+    {
+        auto t = Texture::make(r.gpu, ds, &why);
+        CHECK(t != nullptr);
+        if (t != nullptr) {
+            CHECK_EQ(t->bytesPerRow(), 2048u);
+            CHECK_EQ(t->depthPlaneBytes(), 32u * 2048);
+            CHECK_EQ(t->stencilOffset(), 32u * 2048);
+            CHECK_EQ(t->stencilPitch(), 512u);
+            CHECK_EQ(t->stencilPlaneBytes(), 32u * 512);
+            CHECK(t->buffer()->length() >= 32u * 2048 + 32u * 512);
+        }
+    }
+    // nor a multisample depth that is stored into
     TextureDesc bad = four;
     bad.usage = kTextureUsageRenderTarget | kTextureUsageWrite;   // (read beside render target is taken, as sokol asks)
     CHECK(has(refusedMake(r, bad), "sampled too (5), not stored"));

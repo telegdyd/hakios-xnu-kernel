@@ -105,6 +105,36 @@ exit_hold_elapsed(__unused thread_call_param_t p0, __unused thread_call_param_t 
 	loader_return();
 }
 
+/*
+ * And when there is no loader to go back to -- its USB gone while the kernel runs on, which a modem run on
+ * seven cores once did --: sysctl kern.hakios.restart_phone=1 (root) restarts the whole phone through
+ * PSCI SYSTEM_RESET, into Android, where `reboot` would hand control to a loader that no longer answers.
+ * The modem is shut down first, as at the end of a run.
+ */
+extern void psci_system_reset(void);
+extern void hakios_mpss_stop(void);
+
+static int
+sysctl_restart_phone SYSCTL_HANDLER_ARGS
+{
+	int value = 0, error;
+
+#pragma unused(oidp, arg1, arg2)
+	error = sysctl_handle_int(oidp, &value, 0, req);
+	if (error != 0 || req->newptr == USER_ADDR_NULL || value != 1) {
+		return error;
+	}
+	printf("\n--- kern.hakios.restart_phone: the whole phone restarts (PSCI SYSTEM_RESET), into Android ---\n");
+	hakios_mpss_stop();
+	hakios_adreno_stop();
+	psci_system_reset();
+	return EIO;
+}
+
+SYSCTL_DECL(_kern_hakios);
+SYSCTL_PROC(_kern_hakios, OID_AUTO, restart_phone, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
+    sysctl_restart_phone, "I", "1: restart the whole phone (PSCI SYSTEM_RESET), into Android");
+
 /* With touch_lock held. */
 static void
 count_fingers(uint32_t type, uint32_t finger)
@@ -129,12 +159,15 @@ count_fingers(uint32_t type, uint32_t finger)
 	}
 }
 
+extern void hakios_cpufreq_hint(void);         /* board/cpufreq.c */
+
 /* With touch_lock held. `when`: the sample's time (mach_absolute_time), 0 for now. */
 static void
 touch_post_locked(uint32_t type, uint32_t finger, uint32_t x, uint32_t y, bool from_driver, uint64_t when)
 {
 	struct hakios_touch *t;
 
+	hakios_cpufreq_hint();          /* (the interface is about to move: board/cpufreq.c GOV_HINT_MS) */
 	if (touch_tail - touch_head == TOUCH_QUEUE) {
 		touch_head++;                   /* nobody reads: drop the oldest */
 	}

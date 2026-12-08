@@ -1,25 +1,44 @@
+diff --git a/iokit/Kernel/IOMemoryDescriptor.cpp b/iokit/Kernel/IOMemoryDescriptor.cpp
+--- a/iokit/Kernel/IOMemoryDescriptor.cpp
++++ b/iokit/Kernel/IOMemoryDescriptor.cpp
+@@ -5978,7 +5978,9 @@ IOMemoryMap::copyCompatible(
+ 
+ 	_offset -= fOffset;
+ 
+-	if ((_offset + _length) > fLength) {
++	/* A reference lookup must return the existing view, including an existing submapping. */
++	if ((_offset + _length) > fLength ||
++	    ((_options & kIOMapReference) && (_offset != 0 || _length != fLength))) {
+ 		return NULL;
+ 	}
+ 
 diff --git a/iokit/Kernel/IOPMrootDomain.cpp b/iokit/Kernel/IOPMrootDomain.cpp
 --- a/iokit/Kernel/IOPMrootDomain.cpp
 +++ b/iokit/Kernel/IOPMrootDomain.cpp
-@@ -564,7 +564,16 @@ static uint32_t         gDarkWakeFlags = kDarkWakeFlagPromotionEarly;
+@@ -564,7 +564,22 @@ static uint32_t         gDarkWakeFlags = kDarkWakeFlagPromotionEarly;
  #endif /* !defined(XNU_TARGET_OS_OSX) */
  
  static uint32_t         gNoIdleFlag = 0;
--static uint32_t         gSleepDisabledFlag = 0;
 +/*
-+ * hakios: the system sleeps: GenericARMPE::sleepKernel() suspends to idle in place of
-+ * IOCPUSleepKernel(), which with one processor came straight back out, again and again, and
-+ * with more than one stopped for good, waiting for a processor to go that never goes. Its wake
-+ * sources: the power key, the charger, USB, Wi-Fi and powerd's scheduled wakes (dark wakes).
-+ * Boot-arg syssleep=0 refuses it: the system stays awake with its display off, and the side
-+ * button or a tap wakes the screen.
-+ * (COMMON-PORT.md "System sleep".)
++ * hakios: the system sleeps, in one of two ways (GenericARMPE::sleepKernel()), boot-arg syssleep:
++ * 1, the default: suspend to idle in place of IOCPUSleepKernel(), which with one processor came
++ * straight back out, again and again, and with more than one stopped for good, waiting for a
++ * processor to go that never goes. Its wake sources: the power key, the charger, USB, Wi-Fi and
++ * powerd's scheduled wakes (dark wakes). (COMMON-PORT.md "System sleep".)
++ * 2: Apple's way, IOCPUSleepKernel(): the other processors switch themselves off (PSCI CPU_OFF),
++ * and the boot processor waits for the power button, a wake asked for or the host
++ * (osfmk/arm64/psci_smp.c psci_smp_sleep_boot_cpu()), and then goes on as Apple's do on waking.
++ * 0 refuses it: the system stays awake with its display off, and the side button or a tap wakes
++ * the screen. Nor does it sleep while the scheduler does not know of every processor
++ * (hakios_cpus_ready).
 + */
-+static uint32_t         gSleepDisabledFlag = 0;
+ static uint32_t         gSleepDisabledFlag = 0;
++/* iokit/Kernel/GenericARMPE.cpp: the scheduler has been told every processor is up, which sleep needs (IOCPUSleepKernel()) */
++extern "C" bool         hakios_cpus_ready;
  static uint32_t         gSwdPanic = 1;
  static uint32_t         gSwdSleepTimeout = 0;
  static uint32_t         gSwdWakeTimeout = 0;
-@@ -1762,6 +1771,13 @@ IOPMrootDomain::start( IOService * nub )
+@@ -1762,6 +1777,13 @@ IOPMrootDomain::start( IOService * nub )
  #endif /* DEVELOPMENT || DEBUG */
  
  	PE_parse_boot_argn("noidle", &gNoIdleFlag, sizeof(gNoIdleFlag));
@@ -33,6 +52,15 @@ diff --git a/iokit/Kernel/IOPMrootDomain.cpp b/iokit/Kernel/IOPMrootDomain.cpp
  	PE_parse_boot_argn("swd_sleeptimeout", &gSwdSleepTimeout, sizeof(gSwdSleepTimeout));
  	PE_parse_boot_argn("swd_waketimeout", &gSwdWakeTimeout, sizeof(gSwdWakeTimeout));
  	PE_parse_boot_argn("swd_timeout", &gSwdSleepWakeTimeout, sizeof(gSwdSleepWakeTimeout));
+@@ -7809,7 +7831,7 @@ IOPMrootDomain::checkSystemSleepAllowed( IOOptionBits options,
+ 	// Conditions that prevent idle and demand system sleep.
+ 
+ 	do {
+-		if (gSleepDisabledFlag) {
++		if (gSleepDisabledFlag || !hakios_cpus_ready) {
+ 			err = kPMConfigPreventSystemSleep;
+ 			break;
+ 		}
 diff --git a/iokit/Kernel/IOPlatformExpert.cpp b/iokit/Kernel/IOPlatformExpert.cpp
 --- a/iokit/Kernel/IOPlatformExpert.cpp
 +++ b/iokit/Kernel/IOPlatformExpert.cpp
@@ -93,22 +121,6 @@ diff --git a/iokit/Kernel/IOService.cpp b/iokit/Kernel/IOService.cpp
  
  	while (root) {
  		if (root->metaCast(ioblockstoragedriverClass)) {
-diff --git a/iokit/Kernel/IOMemoryDescriptor.cpp b/iokit/Kernel/IOMemoryDescriptor.cpp
---- a/iokit/Kernel/IOMemoryDescriptor.cpp
-+++ b/iokit/Kernel/IOMemoryDescriptor.cpp
-@@ -5979,9 +5979,11 @@ IOMemoryMap::copyCompatible(
- 	_offset -= fOffset;
- 
--	if ((_offset + _length) > fLength) {
-+	/* A reference lookup must return the existing view, including an existing submapping. */
-+	if ((_offset + _length) > fLength ||
-+	    ((_options & kIOMapReference) && (_offset != 0 || _length != fLength))) {
- 		return NULL;
- 	}
- 
- 	if (!taggedTryRetain(NULL)) {
- 		return NULL;
- 	}
 diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
 --- a/iokit/Kernel/IOUserClient.cpp
 +++ b/iokit/Kernel/IOUserClient.cpp
@@ -178,7 +190,7 @@ diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
  	if (!obj) {
  		return err;
  	}
-@@ -4932,9 +4955,10 @@ is_io_connect_unmap_memory_from_task
+@@ -4932,8 +4956,9 @@ is_io_connect_unmap_memory_from_task
  	err = client->clientMemoryForType((UInt32) memory_type, &options, &memory );
  
  	if (memory && (kIOReturnSuccess == err)) {
@@ -189,7 +201,6 @@ diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
  
  		map = memory->createMappingInTask( from_task, address, options );
  		memory->release();
- 		if (map) {
 diff --git a/iokit/KernelConfigTables.cpp b/iokit/KernelConfigTables.cpp
 --- a/iokit/KernelConfigTables.cpp
 +++ b/iokit/KernelConfigTables.cpp

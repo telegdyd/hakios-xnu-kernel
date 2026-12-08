@@ -50,3 +50,6 @@ qemu-kernel.log
 /arch/arm64/boot/identity.h
 # hsreg as built for the phone (components/apple-id/tools/build-hsreg.sh)
 /components/apple-id/tools/bin/
+
+# the board lock bench takes for a run (BOARD.lock at the top)
+/*.lock

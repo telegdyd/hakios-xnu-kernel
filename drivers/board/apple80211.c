@@ -169,7 +169,7 @@ type_name(int32_t type)
 		{ 483, "EXTERNAL_POWER_STATE" }, { 485, "APP_STATE" }, { 487, "DPS_SYMPTOMS_INPUT" },
 		{ 512, "INFRA_ENUMERATED" }, { 531, "ROAM_PARAMS" }, { 552, "DEVICE_TYPE_IN_DHCP_ALLOW" },
 		{ 560, "PROTOCOL_CLEANUP_COMPLETE" }, { 563, "CONNECTION_ID" }, { 564, "FILTER_MONITOR_EVENTS" },
-		{ 572, "ACCESSORY_STATE" }, { 582, "REAL_TIME_3PARTY_APP" },
+		{ 571, "DEVICE_ORIENTATION" }, { 572, "ACCESSORY_STATE" }, { 582, "REAL_TIME_3PARTY_APP" },
 	};
 
 	for (unsigned i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
@@ -652,6 +652,9 @@ give_network(const struct apple80211req *request, const struct hakios_sta_bss *b
 	result->version = 1;
 	channel_fill(&result->channel, bss->frequency, 0);
 	result->rssi = bss->rssi;
+	result->noise_known = 1;
+	result->noise = NOISE_FLOOR;
+	result->snr = (int16_t)(bss->rssi > NOISE_FLOOR ? bss->rssi - NOISE_FLOOR : 0);
 	result->beacon_interval = bss->beacon_interval;
 	result->capability = bss->capability;
 	memcpy(result->bssid, bss->bssid, sizeof(result->bssid));
@@ -816,10 +819,16 @@ get(struct apple80211req *request)
 		kfree_data(answer, sizeof(*answer));
 		return error;
 	}
-	case 51: {                              /* the country the radio is in: its two letters and a zero */
+	case 5:                                 /* power save: off (APPLE80211_POWERSAVE_MODE_DISABLED); the radio's own is not told */
+		request->req_val = 0;
+		return 0;
+	case 51: {                              /* the regulatory country the radio keeps to: three bytes, the code and a NUL */
 		char code[3] = { 0 };
 
-		return hakios_sta_country(code) ? give(request, code, sizeof(code)) : ENXIO;
+		if (!hakios_sta_country(code) || request->req_len < 2) {
+			return ENXIO;
+		}
+		return give(request, code, sizeof(code));
 	}
 	case 21:                                /* how the last join went (0: not over yet) */
 		lck_mtx_lock(&apple80211_lock);
@@ -898,6 +907,44 @@ get(struct apple80211req *request)
 	case 103:                               /* all of it, as a scan's result */
 		error = state->phase != HAKIOS_STA_JOINED ? ENXIO : give_network(request, &state->bss);
 		break;
+	case 17: {                              /* the noise it is heard against: as RSSI (16), in dBm */
+		int noise = state->noise != 0 ? state->noise : NOISE_FLOOR;
+		struct {
+			uint32_t version, radios, unit;
+			int32_t each[4], all, each_ext[4], all_ext;
+		} answer = { .version = 1, .radios = 1, .each = { noise }, .all = noise, .each_ext = { noise }, .all_ext = noise };
+
+		error = state->phase != HAKIOS_STA_JOINED ? ENXIO : give(request, &answer, sizeof(answer));
+		break;
+	}
+	case 8: {                               /* the rate frames are sent at, Mbit/s, per radio */
+		struct {
+			uint32_t version, radios, rate[4];
+		} answer = { .version = 1, .radios = 1, .rate = { (state->tx_kbps + 500) / 1000 } };
+
+		error = state->phase != HAKIOS_STA_JOINED || state->tx_kbps == 0 ? ENXIO : give(request, &answer, sizeof(answer));
+		break;
+	}
+	case 57: {                              /* ... and its MCS index */
+		struct {
+			uint32_t version, index;
+		} answer = { .version = 1, .index = state->tx_mcs };
+
+		error = state->phase != HAKIOS_STA_JOINED || state->tx_kind == HAKIOS_STA_RATE_LEGACY ? ENXIO :
+		    give(request, &answer, sizeof(answer));
+		break;
+	}
+	case 14: {                              /* the PHY modes: those the radio has, the one in use (APPLE80211_MODE_*) */
+		/* 11a 0x2, 11b 0x4, 11g 0x8, 11n 0x10, 11ac 0x80, 11ax 0x100 */
+		uint32_t active = state->tx_kind == HAKIOS_STA_RATE_HE ? 0x100 : state->tx_kind == HAKIOS_STA_RATE_VHT ? 0x80 :
+		    state->tx_kind == HAKIOS_STA_RATE_HT ? 0x10 : state->bss.frequency >= 5000 ? 0x2 : 0x8;
+		struct {
+			uint32_t version, modes, active;
+		} answer = { .version = 1, .modes = 0x2 | 0x4 | 0x8 | 0x10 | 0x80 | 0x100, .active = active };
+
+		error = state->phase != HAKIOS_STA_JOINED ? ENXIO : give(request, &answer, sizeof(answer));
+		break;
+	}
 	case 2: {                               /* the negotiated Personal AKM */
 		struct {
 			uint32_t version, lower, upper, extended;
@@ -1237,6 +1284,17 @@ set(const struct apple80211req *request, char *said, size_t said_size)
 		snprintf(said, said_size, " (the country: version %u, \"%c%c\")", asked.version, asked.code[0] >= ' ' && asked.code[0] < 127 ?
 		    asked.code[0] : '?', asked.code[1] >= ' ' && asked.code[1] < 127 ? asked.code[1] : '?');
 		return hakios_sta_ask_country(asked.code);
+	case 471: case 473: case 564: case 571: case 572: case 582: {
+		/* (wifid's word of the phone around it -- a network that moves, the antennas, the events it wants, the
+		 * orientation, accessories, a third party's real-time application: taken, nothing for the radio to change) */
+		uint8_t first = 0;
+
+		if (request->req_len > 0 && request->req_data != USER_ADDR_NULL) {
+			(void)copyin(request->req_data, &first, 1);
+		}
+		snprintf(said, said_size, " (taken: value %d, first byte %u)", request->req_val, first);
+		return 0;
+	}
 	}
 	default:
 		return EOPNOTSUPP;
@@ -1398,8 +1456,10 @@ hakios_apple80211_event(enum hakios_sta_event event, int status)
 				link_of(&state->bss, &jlink);
 				bps = jlink.rate != 0 ? (uint64_t)jlink.rate * 1000000ull : 100000000ull;
 				link.rssi = state->bss.rssi;
-				link.snr = (uint16_t)(state->bss.rssi > NOISE_FLOOR ? state->bss.rssi - NOISE_FLOOR : 0);
-				link.noise = (uint16_t)(int16_t)NOISE_FLOOR;
+				int noise = state->noise != 0 ? state->noise : NOISE_FLOOR;
+
+				link.snr = (uint16_t)(state->bss.rssi > noise ? state->bss.rssi - noise : 0);
+				link.noise = (uint16_t)(int16_t)noise;
 			} else if (lost) {
 				link.reason = loss_reason(state);
 				door.reason = state->reason;

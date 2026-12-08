@@ -149,6 +149,7 @@
 #include "../tests/fixtures/tri_flat_fs_bc.hpp"
 #include "../tests/fixtures/tri_flat_vs_air.hpp"
 #include "../tests/fixtures/tri_flat_vs_bc.hpp"
+#include "../tests/fixtures/tri_fb_fs_bc.hpp"
 
 using namespace hakios::metal;
 

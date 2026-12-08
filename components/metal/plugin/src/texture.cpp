@@ -394,7 +394,10 @@ bool Texture::plan(const TextureDesc& desc, const FormatInfo** infoOut, uint64_t
     }
     // (shader read is taken beside render target -- sokol asks for both on every attachment; a shader sampling one as a
     // 2D texture is refused at its draw by the type, a texture2d_ms read is served as such)
-    if (multisample && (info->blockW > 1 || desc.mipLevels != 1 || (desc.usage & ~kTextureUsageRead) != kTextureUsageRenderTarget)) {
+    // (a stencil plane is served multisampled beside its depth -- Depth32Float_Stencil8, as VectorKit's maps ask for it to
+    // fill their polygons -- not alone)
+    if (multisample && ((info->stencil && !info->depth) || info->blockW > 1 || desc.mipLevels != 1 ||
+                        (desc.usage & ~kTextureUsageRead) != kTextureUsageRenderTarget)) {
         refuse(why, std::string("a multisample ") + info->name + " texture of " + n(desc.mipLevels) + " levels with usage " + n(desc.usage) +
                         ": one level of an uncompressed colour format, Depth32Float or Depth32Float_Stencil8, a render target (4) alone, is served");
         return false;
@@ -1247,6 +1250,15 @@ std::shared_ptr<Texture> Texture::wrapSurface(Gpu& gpu, uint32_t surfaceId, cons
         }
     } kept{gpu, buffer};
     const std::string name = "IOSurface " + n(surfaceId);
+    // A ten-bit BGR10A2Unorm view of a 'BGRA' surface is the 8-bit BGRA the surface holds: CoreAnimation draws a
+    // wide-gamut picture (MercuryPoster's wallpaper and its gallery snapshots, in-process) into an 'l10r' surface as
+    // BGR10A2, and the kernel makes 'l10r' surfaces 'BGRA' (MiniIOSurface.cpp: nothing here shows ten bits), which
+    // everyone else -- the window server, the display, a CGImage of it -- reads as 8-bit. Drawn as ten bits it was
+    // another picture's bytes to all of them: the gallery's iOS 27 wallpapers came out black (29.11). The texture still
+    // says BGR10A2Unorm to Metal; its storage, as the RB and the TP are told, is BGRA8Unorm.
+    if (desc.format == PixelFormat::kBGR10A2Unorm && s.pixelFormat == 0x42475241u /* 'BGRA' */) {
+        info = formatInfo(PixelFormat::kBGRA8Unorm);
+    }
     if (info->twoPlane) {
         std::shared_ptr<Texture> t = wrapTwoPlanes(std::move(buffer), s, name, desc, info, chroma, why);
         if (t != nullptr) t->surface_ = surfaceId;
@@ -1309,30 +1321,32 @@ std::shared_ptr<Texture> Texture::wrapSurface(Gpu& gpu, uint32_t surfaceId, cons
     return adopt(new Texture(std::move(buffer), desc, info, s.rowBytes, s.offset, pitchAlign, surfaceId));
 }
 
-// One plane of a multi-plane surface read in a plain colour format (-newTextureWithDescriptor:iosurface:plane:): the
-// plane's rows where they lie in the surface's memory, as wrapSurface's are for a single-plane surface. Photos' grid
-// (Tungsten) samples a '420f' thumbnail's planes so, the luma as R8Uint or R32Uint and converts them itself; refused,
-// every thumbnail of the grid drew black.
-std::shared_ptr<Texture> Texture::wrapSurfacePlane(Gpu& gpu, uint32_t surfaceId, const TextureDesc& desc, const SurfacePlane& plane,
-                                                   uint32_t rowBytesUsed, uint32_t planeHeight, std::string* why) {
+// One plane of a surface of several, as a texture of a plain colour format whose pixel is the plane's element (or a
+// wider one over the same row: the rule wrapSurface keeps for a single plane). The plane's rows as the caller read
+// them off the surface: 64-byte pitch and start, as for any linear texture here, and inside the surface's memory.
+std::shared_ptr<Texture> Texture::wrapSurfacePlane(Gpu& gpu, uint32_t surfaceId, const TextureDesc& desc, const PlaneView& plane, std::string* why) {
     const FormatInfo* info = formatInfo(desc.format);
-    const std::string name = "IOSurface " + n(surfaceId);
+    const std::string name = "plane at " + n(plane.offset) + " of IOSurface " + n(surfaceId);
     if (info == nullptr || desc.type != TextureType::k2D || info->depth || info->blockW > 1 || info->twoPlane || info->extendedRange ||
-        desc.mipLevels != 1 || desc.compressed) {
-        refuse(why, "a texture over a plane of " + name + " of type " + n(uint32_t(desc.type)) + " and pixel format " + n(uint32_t(desc.format)) +
-                        ", " + n(desc.mipLevels) + " level(s)" + (desc.compressed ? ", compressed" : "") +
-                        ": a linear one-level 2D texture of a plain colour format (no depth, block, two-plane or XR format) is what a plane takes");
+        desc.mipLevels > 1 || desc.samples > 1 || desc.compressed) {
+        refuse(why, "a texture over the " + name + " of type " + n(uint32_t(desc.type)) + " and pixel format " + n(uint32_t(desc.format)) +
+                        ": one level of a 2D texture of a plain colour format is what a plane takes");
         return nullptr;
     }
     if ((desc.usage & ~(kTextureUsageRead | kTextureUsageWrite | kTextureUsageRenderTarget)) != 0) {
         refuse(why, "texture usage " + n(desc.usage) + " has bits other than shader read (1), shader write (2) and render target (4): not served");
         return nullptr;
     }
-    SurfaceInfo s;
-    std::shared_ptr<Buffer> buffer = surfaceBuffer(gpu, surfaceId, &s, why);
-    if (buffer == nullptr) {
+    const bool rowFits = uint64_t(desc.width) * info->bytesPerPixel <= uint64_t(plane.width) * plane.elementBytes;
+    if (plane.elementBytes == 0 || !(info->bytesPerPixel == plane.elementBytes || (info->bytesPerPixel > plane.elementBytes && rowFits)) ||
+        desc.width == 0 || desc.height == 0 || !rowFits || desc.height > plane.height) {
+        refuse(why, std::string("a ") + n(desc.width) + " x " + n(desc.height) + " " + info->name + " texture over the " + name + ", " + n(plane.width) + " x " +
+                        n(plane.height) + " elements of " + n(plane.elementBytes) + " bytes: a format of the element's bytes, and the plane's size at most");
         return nullptr;
     }
+    SurfaceInfo s;
+    std::shared_ptr<Buffer> buffer = surfaceBuffer(gpu, surfaceId, &s, why);
+    if (buffer == nullptr) return nullptr;
     struct KeptIfWrapped {
         Gpu& gpu;
         std::shared_ptr<Buffer> buffer;
@@ -1343,15 +1357,10 @@ std::shared_ptr<Texture> Texture::wrapSurfacePlane(Gpu& gpu, uint32_t surfaceId,
     } kept{gpu, buffer};
     uint64_t end = 0;
     const bool wraps = __builtin_add_overflow(plane.offset, uint64_t(plane.rowBytes) * desc.height, &end);
-    if (s.planes < 2 || desc.width == 0 || desc.height == 0 || desc.height > planeHeight || uint64_t(desc.width) * info->bytesPerPixel > rowBytesUsed ||
-        rowBytesUsed > plane.rowBytes) {
-        refuse(why, "a " + n(desc.width) + " x " + n(desc.height) + " " + info->name + " texture over a plane of " + n(rowBytesUsed) + " bytes a row and " +
-                        n(planeHeight) + " rows of the " + n(s.planes) + "-plane " + name + ": the texture's rows within the plane's");
-        return nullptr;
-    }
-    if (plane.rowBytes % 64 != 0 || plane.offset % 64 != 0 || wraps || end > s.size) {
-        refuse(why, name + "'s plane of rows of " + n(plane.rowBytes) + " bytes from offset " + n(plane.offset) + " in its " + n(s.size) +
-                        " bytes: the GPU wants a pitch and a start that are multiples of 64 bytes, and the rows inside the surface");
+    if (s.planes < 2 || plane.rowBytes % 64 != 0 || plane.offset % 64 != 0 || uint64_t(plane.rowBytes) < uint64_t(desc.width) * info->bytesPerPixel ||
+        wraps || end > s.size) {
+        refuse(why, name + "'s rows of " + n(plane.rowBytes) + " bytes in its " + n(s.size) + " bytes: the GPU wants a pitch and a start that are "
+                        "multiples of 64 bytes, rows that hold the width, and the rows inside a surface of several planes");
         return nullptr;
     }
     uint32_t pitchAlign = 0;
@@ -1459,6 +1468,8 @@ std::shared_ptr<Texture> Texture::view(const std::shared_ptr<Texture>& parent, P
         return t;
     }
     const FormatInfo* info = formatInfo(format);
+    // (a 1D array is layered as a 2D array is: its layers a slice apart, each one row high -- VFX makes its noise and
+    // gradient tables so, 256x3 and 128x6, and takes each layer as a 1D texture of its own)
     const bool layered = p.type() == TextureType::k2DArray || p.type() == TextureType::kCube || p.type() == TextureType::kCubeArray ||
                          p.type() == TextureType::k1DArray;
     const uint32_t parentSlices = layered ? p.depth() : 1;
@@ -1524,10 +1535,11 @@ std::shared_ptr<Texture> Texture::view(const std::shared_ptr<Texture>& parent, P
         return t;
     }
     // one level as a 2D texture: level L's rows, at its pitch, are a one-level 2D layout of their own (the TP reads a
-    // single level by PITCH alone); of a layered parent that has the one level, slice BASE_SLICE's rows -- and one slice
-    // of a 1D array as 1D, its one row (Weather's astronomy view reads its 1D-array tables a slice at a time)
-    if (levels == 1 && slices == 1 && !p.info().depth &&
-        ((type == TextureType::k2D && (p.type() == TextureType::k2D || layered)) || (type == TextureType::k1D && p.type() == TextureType::k1DArray))) {
+    // single level by PITCH alone); of a layered parent that has the one level, slice BASE_SLICE's rows
+    // -- and one layer of a 1D array (or a level of a 1D texture) as a 1D texture, the same rows one high
+    const bool oneRow = type == TextureType::k1D && (p.type() == TextureType::k1D || p.type() == TextureType::k1DArray);
+    if (((type == TextureType::k2D && p.type() != TextureType::k1DArray && (p.type() == TextureType::k2D || layered)) || oneRow) &&
+        levels == 1 && slices == 1 && !p.info().depth) {
         const TextureLevel L = p.level(baseLevel);
         d.width = L.width;
         d.height = L.height;
@@ -1575,9 +1587,9 @@ std::shared_ptr<Texture> Texture::view(const std::shared_ptr<Texture>& parent, P
     // the parent's are (sliceBytes holds every level of a layer)
     const bool square = p.width() == p.height();
     if (layered && ((baseLevel == 0 && levels == p.levels()) || levels == 1) &&
-        ((type == TextureType::k2DArray && p.type() != TextureType::k1DArray) || (type == TextureType::k1DArray && p.type() == TextureType::k1DArray) ||
-         (type == TextureType::kCube && slices == 6 && square) ||
-         (type == TextureType::kCubeArray && slices % 6 == 0 && square))) {
+        ((type == TextureType::k2DArray && p.type() != TextureType::k1DArray) || (type == TextureType::kCube && slices == 6 && square) ||
+         (type == TextureType::kCubeArray && slices % 6 == 0 && square) ||
+         (type == TextureType::k1DArray && p.type() == TextureType::k1DArray))) {
         const TextureLevel L = p.level(baseLevel);
         d.depth = slices;
         d.mipLevels = levels;
@@ -1595,8 +1607,8 @@ std::shared_ptr<Texture> Texture::view(const std::shared_ptr<Texture>& parent, P
         return t;
     }
     refuse(why, asked + ": served are every level from 0 in the texture's own type, one level (or one slice of a one-level array or cube) as 2D, "
-                        "one level of a 2D texture as a one-slice 2D array, and a run of a one-level array's or cube's slices as a 2D array, six "
-                        "as a cube or sixes as a cube array");
+                        "one layer of a 1D array as 1D, one level of a 2D texture as a one-slice 2D array, and a run of a one-level array's "
+                        "or cube's slices as an array of their kind, six as a cube or sixes as a cube array");
     return nullptr;
 }
 

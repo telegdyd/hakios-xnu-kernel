@@ -77,7 +77,16 @@ struct hakios_sta_state {
 	enum hakios_sta_loss loss;             /* ... and if it was lost, how */
 	uint16_t reason;                        /* the 802.11 reason code the access point gave (DEAUTH, DISASSOC); else 0 */
 	int security;                          /* negotiated HAKIOS_STA_* AKM while joining/joined */
+	/* how the network joined is heard and spoken to now, as the radio last said (signal()); 0: not known */
+	int16_t noise;                          /* dBm: the noise floor the radio measures its signal against */
+	uint32_t tx_kbps;                       /* the rate frames are sent at */
+	uint8_t tx_mcs, tx_nss;                 /* ... as an MCS index and spatial streams (both 0 for a legacy rate) */
+	uint8_t tx_kind;                        /* HAKIOS_STA_RATE_* */
+	uint16_t tx_mhz;                        /* the channel width it is sent on */
+	char country[2];                        /* the regulatory domain the radio keeps to, its ISO code ("00": the world's) */
 };
+
+enum { HAKIOS_STA_RATE_LEGACY, HAKIOS_STA_RATE_HT, HAKIOS_STA_RATE_VHT, HAKIOS_STA_RATE_HE };
 
 #define HAKIOS_STA_CHANNEL_PASSIVE     1u      /* the radio may only listen there */
 #define HAKIOS_STA_CHANNEL_RADAR       2u      /* ... and has to look out for radar */
@@ -153,6 +162,7 @@ bool     hakios_sta_heard(unsigned index, struct hakios_sta_bss *bss);
 void     hakios_sta_state(struct hakios_sta_state *state);
 unsigned hakios_sta_channels(struct hakios_sta_channel *channels, unsigned most);
 bool     hakios_sta_address(uint8_t *address);
+bool     hakios_sta_country(char code[3]);                            /* the regulatory country, a NUL after it */
 
 /* ---- the listener: board/apple80211.c ---- */
 void     hakios_apple80211_event(enum hakios_sta_event event, int status);

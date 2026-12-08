@@ -163,17 +163,21 @@ this machine: `metal_air_dump=1`, `components/metal/plugin/tools/airdump.py`, `s
   of the objects that make it (`compiler.o`, `link.o`, `texture.o`) and the Mesa archives (`src/cache_build.cpp`):
   a change to the encoder's headers leaves the seeded stages good; one to the compiler or to `Stage`'s layout
   calls for a new seed.
-- **Other processes.** Every process is shown the device; with `metal_all=0` the window server,
-  MercuryPosterExtension and iconservicesagent alone (`metal_procs=NAME,NAME` adds others).
+- **Other processes.** Every process is shown the device; with `metal_all=0` the window server and `HM_SHOWN`
+  alone (iconservicesagent, Weather, Maps, PosterBoard, AegirPoster, MercuryPosterExtension, WidgetRenderer;
+  `metal_procs=NAME,NAME` adds others). Weather draws its skies with VFX on Metal and, without a device, ends at launch.
   iconservicesagent draws iOS 26's icons with RenderBox, SwiftUI's renderer, and downsamples them with CoreImage.
   Every pipeline it asks for compiles: its custom effects link the visible
   functions they call (`custom_fn`, through the pipeline's linked functions), and CoreImage's stitched kernels
   (`ci_asgDownH_affine_nearest` and its kin) build their samplers in a function that returns them. RenderBox
   accumulates a path's coverage by programmable blending, every edge of the path in one draw; in a sysmem pass
   those draws are now kept in raster order (`FLUSH_PER_OVERLAP_AND_OVERWRITE`), without which the icons lost rows
-  and had their right edges cut straight. The first look compiles its stages (some 20 s); its own stage cache keeps
-  them. Without the device CoreUI's shared CIContext is CoreImage's software one, which refuses the 8-bit working
-  format, and the Wi-Fi, Bluetooth, Battery, Camera and Control Center rows of Settings stay empty. With the device,
+  and had their right edges cut straight. The Settings rows looked at then have their icons, after some 20 s of
+  compiles on the first look. It is the default since: without the device it draws on the processor, and the
+  pictures it hands Settings for some rows (Wi-Fi, Bluetooth, Battery, Camera, Control Center in one boot) hold no
+  pixel with any alpha at all -- measured inside Preferences, on the `_image` of each row's `_SwiftUIProxyImage`;
+  the same rows on every opening, with the icon cache moved aside or the agent restarted. With the device all ten
+  rows of the first screen have their icons and the home screen's are whole.
   RenderBox needs its `default.metallib` on the system volume or it aborts: the system image is built with
   `mkimage26.py --metal`.
 - **Tile shaders** stay refused while `supportsTileShaders` is NO, as it is.

@@ -26,6 +26,17 @@
 #include "../tests/fixtures/null_fs_bc.hpp"
 #include "hakios-metal/texture.hpp"
 
+namespace hakios::metal::drawstats {
+extern std::atomic<uint64_t> draws, wordsIn, regPackets, regPacketsKept, regsHeld, hintMisses, groupsSeen, groupsSameSeg, groupsSameContent,
+    groupsBuilt, wordsToGpu, joined, contentWords;
+extern std::atomic<uint64_t> builtBy[8], wordsBy[8], segWordsBy[8];
+extern uint32_t changed[0x10000], loads[256];
+extern std::atomic<uint64_t> staticOverlap;
+extern std::atomic<uint64_t> staticChecked, staticMismatch;
+extern std::mutex staticMismatchLock;
+extern std::string staticMismatchFirst;
+}  // namespace hakios::metal::drawstats
+
 using namespace hakios::metal;
 
 namespace {
@@ -147,6 +158,7 @@ struct hakios_metal_cb {
     uint32_t threadgroupLength = 0;   // hakios_metal_cb_set_threadgroup_length's, for the dispatches that follow
     uint32_t imageblockWidth = 0;     // hakios_metal_cb_set_imageblock_size's; 0 is the threadgroup's size
     uint32_t imageblockHeight = 0;
+    uint32_t threadgroupLengths[8] = {};   // by [[threadgroup(n)]]: hakios_metal_cb_set_threadgroup_length_at's (0 is the above)
     std::shared_ptr<Buffer> indirect;  // hakios_metal_cb_set_indirect's, for the next draw alone
     std::vector<CommandBuffer::DrawTime> drawTimes;   // hakios_metal_cb_draw_time's, read at its first call (I 0)
     uint64_t indirectOffset = 0;
@@ -197,7 +209,7 @@ const T* ptrOf(const std::vector<T>& v, const T* original) { return original != 
 // a render pass and the textures and buffer it names (made in place: it points into itself)
 struct PassCopy {
     hakios_metal_render_pass pass;
-    hakios_metal_texture color0, depth, stencil, more[7];
+    hakios_metal_texture color0, depth, stencil, more[7], resolve[8];
     hakios_metal_buffer visibility;
     bool given = false;
     void take(const hakios_metal_render_pass* p) {
@@ -211,6 +223,9 @@ struct PassCopy {
             if (p->more[i].texture != nullptr) { more[i] = *p->more[i].texture; pass.more[i].texture = &more[i]; }
         }
         if (p->visibility != nullptr) { visibility = *p->visibility; pass.visibility = &visibility; }
+        for (int i = 0; i < 8; i++) {
+            if (p->resolve[i] != nullptr) { resolve[i] = *p->resolve[i]; pass.resolve[i] = &resolve[i]; }
+        }
     }
     const hakios_metal_render_pass* get() const { return given ? &pass : nullptr; }
 };
@@ -238,6 +253,22 @@ void hakios_metal_buffer_counts(unsigned* made, unsigned* reused, unsigned long 
 
 
 const char* hakios_metal_error(void) { return lastError.c_str(); }
+
+void hakios_metal_draw_stats(uint64_t out[13]) {
+    namespace d = hakios::metal::drawstats;
+    std::atomic<uint64_t>* c[13] = {&d::draws, &d::wordsIn, &d::regPackets, &d::regPacketsKept, &d::regsHeld, &d::hintMisses, &d::groupsSeen,
+                                    &d::groupsSameSeg, &d::groupsSameContent, &d::groupsBuilt, &d::wordsToGpu, &d::joined, &d::contentWords};
+    for (int i = 0; i < 13; i++) out[i] = c[i]->exchange(0, std::memory_order_relaxed);
+}
+
+void hakios_metal_draw_group_stats(uint64_t built[8], uint64_t words[8], uint64_t own[8]) {
+    namespace d = hakios::metal::drawstats;
+    for (int g = 0; g < 8; g++) {
+        built[g] = d::builtBy[g].exchange(0, std::memory_order_relaxed);
+        words[g] = d::wordsBy[g].exchange(0, std::memory_order_relaxed);
+        own[g] = d::segWordsBy[g].exchange(0, std::memory_order_relaxed);
+    }
+}
 
 // Tiles, GMEM offsets and the shader compiler are built per chip (chip.hpp). A kernel that does not say (0) is taken at its
 // word that it is the A635: only a chip it names as one this library has no tables for is refused, so that the window
@@ -312,12 +343,37 @@ int hakios_metal_library_type(hakios_metal_library* l, unsigned i) {
 
 static FunctionConstants constantsOf(const hakios_metal_constant* c, unsigned count) {
     FunctionConstants out;
-    for (unsigned i = 0; c != nullptr && i < count; i++) out.push_back(FunctionConstant{c[i].index, c[i].bits});
+    for (unsigned i = 0; c != nullptr && i < count; i++) out.push_back(FunctionConstant{c[i].index, c[i].bits, {c[i].more[0], c[i].more[1], c[i].more[2]}});
     return out;
 }
 
 hakios_metal_kernel* hakios_metal_kernel_compile_bitcode(const void* bitcode, size_t size) {
     return hakios_metal_kernel_compile_bitcode_constants(bitcode, size, nullptr, 0);
+}
+
+hakios_metal_kernel* hakios_metal_kernel_compile_bitcode_stage_in(const void* bitcode, size_t size, const hakios_metal_constant* constants, unsigned count,
+                                                                 const hakios_metal_stage_in* stageIn) {
+    return hakios_metal_kernel_compile_stage_in_for_device(nullptr, bitcode, size, constants, count, stageIn);
+}
+
+hakios_metal_kernel* hakios_metal_kernel_compile_stage_in_for_device(hakios_metal_device* d, const void* bitcode, size_t size,
+                                                                    const hakios_metal_constant* constants, unsigned count,
+                                                                    const hakios_metal_stage_in* stageIn) {
+    KernelStageInput input;
+    if (stageIn != nullptr) {
+        for (unsigned i = 0; i < stageIn->num_attributes && i < 31; i++) {
+            const auto& a = stageIn->attributes[i];
+            input.attributes.push_back(KernelStageInput::Attribute{a.location, a.format, a.offset, a.buffer_index});
+        }
+        for (unsigned i = 0; i < stageIn->num_layouts && i < 31; i++) {
+            const auto& l = stageIn->layouts[i];
+            input.layouts.push_back(KernelStageInput::Layout{l.buffer_index, l.stride, l.step_function, l.step_rate});
+        }
+        input.indexType = stageIn->index_type;
+        input.indexBufferIndex = stageIn->index_buffer_index;
+    }
+    StageInScope scope(stageIn != nullptr ? &input : nullptr);
+    return hakios_metal_kernel_compile_for_device(d, bitcode, size, constants, count);
 }
 
 hakios_metal_kernel* hakios_metal_kernel_compile_bitcode_constants(const void* bitcode, size_t size, const hakios_metal_constant* constants, unsigned count) {
@@ -377,6 +433,20 @@ int hakios_metal_argument_buffer_layout_sizes(const void* bitcode, size_t size, 
 
 int hakios_metal_argument_buffer_layout(const void* bitcode, size_t size, unsigned set, unsigned* ids, unsigned* offsets, unsigned max) {
     return hakios_metal_argument_buffer_layout_sizes(bitcode, size, set, ids, offsets, nullptr, max);
+}
+
+int hakios_metal_function_reflection(const void* bitcode, size_t size, char* out, size_t outSize) {
+    std::string text, why;
+    if (!functionReflection(bitcode, size, &text, &why)) {
+        failed(why);
+        return -1;
+    }
+    if (out != nullptr && outSize != 0) {
+        const size_t n = std::min(text.size(), outSize - 1);
+        memcpy(out, text.data(), n);
+        out[n] = 0;
+    }
+    return int(text.size());
 }
 
 int hakios_metal_kernel_resource(hakios_metal_kernel* k, unsigned i, unsigned* kind, unsigned* index, unsigned* sizeBytes) {
@@ -650,15 +720,15 @@ hakios_metal_texture* hakios_metal_texture_new_iosurface2(hakios_metal_device* d
 
 hakios_metal_texture* hakios_metal_texture_new_iosurface_plane(hakios_metal_device* d, unsigned surfaceId, unsigned pixelFormat, unsigned width,
                                                                unsigned height, unsigned usage, uint64_t planeOffset, unsigned planeRowBytes,
-                                                               unsigned rowBytesUsed, unsigned planeHeight) {
+                                                               unsigned planeWidth, unsigned planeHeight, unsigned elementBytes) {
     TextureDesc desc;
     desc.format = PixelFormat(pixelFormat);
     desc.width = width;
     desc.height = height;
     desc.usage = usage;
     std::string why;
-    const Texture::SurfacePlane plane{planeOffset, planeRowBytes};
-    std::shared_ptr<Texture> t = Texture::wrapSurfacePlane(*d->gpu, surfaceId, desc, plane, rowBytesUsed, planeHeight, &why);
+    const Texture::PlaneView plane{planeOffset, planeRowBytes, planeWidth, planeHeight, elementBytes};
+    std::shared_ptr<Texture> t = Texture::wrapSurfacePlane(*d->gpu, surfaceId, desc, plane, &why);
     if (t == nullptr) {
         failed(why);
         return nullptr;
@@ -742,6 +812,7 @@ uint64_t hakios_metal_texture_resource_id(hakios_metal_texture* t) { return t->t
 uint64_t hakios_metal_sampler_resource_id(hakios_metal_sampler* s) { return s->sampler.id; }
 
 void hakios_metal_texture_free(hakios_metal_texture* t) { delete t; }
+void hakios_metal_texture_set_gpu_only(hakios_metal_texture* t, int on) { t->texture->buffer()->setGpuOnly(on != 0); }
 void* hakios_metal_texture_contents(hakios_metal_texture* t) { return t->texture->contents(); }
 uint64_t hakios_metal_texture_bytes_per_row(hakios_metal_texture* t) { return t->texture->bytesPerRow(); }
 uint64_t hakios_metal_texture_gpu_address(hakios_metal_texture* t) { return t->texture->gpuAddress(); }
@@ -995,6 +1066,10 @@ void hakios_metal_cb_set_gmem_off(hakios_metal_cb* cb, unsigned bits) {
     if (deferring(cb)) return cb->deferrer->post(cb->pending, [cb, bits] { cb->cb->setGmemOff(bits); });
     cb->cb->setGmemOff(bits);
 }
+void hakios_metal_cb_set_statics_exclude(hakios_metal_cb* cb, uint32_t blocks) {
+    if (deferring(cb)) return cb->deferrer->post(cb->pending, [cb, blocks] { cb->cb->setStaticsExclude(blocks); });
+    cb->cb->setStaticsExclude(blocks);
+}
 
 void hakios_metal_cb_set_gmem_tuned(hakios_metal_cb* cb, int on) {
     if (deferring(cb)) return cb->deferrer->post(cb->pending, [cb, on] { cb->cb->setGmemTuned(on != 0); });
@@ -1037,6 +1112,11 @@ int hakios_metal_cb_draw_time(hakios_metal_cb* cb, unsigned i, const char** name
     if (name) *name = cb->drawTimes[i].name.c_str();
     if (us) *us = cb->drawTimes[i].us;
     return int(cb->drawTimes.size());
+}
+
+unsigned hakios_metal_cb_binned_passes(hakios_metal_cb* cb) {
+    syncOne(cb);
+    return cb->cb->counts().binnedPasses;
 }
 
 void hakios_metal_cb_gmem_counts(hakios_metal_cb* cb, unsigned* passes, unsigned* tiles) {
@@ -1134,7 +1214,18 @@ int dispatchWith(hakios_metal_cb* cb, hakios_metal_kernel* k, const uint32_t thr
         b.samplers[index] = &sampler;
     }
     // the encoder's threadgroup memory goes past the kernel's static arrays, where the front end put the argument
-    if (k->kernel->hasThreadgroupArg) b.sharedBytes = k->kernel->threadgroupArgBase + cb->threadgroupLength;
+    if (k->kernel->hasThreadgroupArg) {
+        // end to end from the base, in index order, each 16-aligned (Metal's own rule for the lengths)
+        uint32_t at = k->kernel->threadgroupArgBase;
+        const uint32_t args = std::max(k->kernel->numThreadgroupArgs, 1u);
+        for (uint32_t i = 0; i < args && i < 8; i++) {
+            if (i != 0) b.threadgroupBases.push_back(at);
+            const uint32_t length = i == 0 ? cb->threadgroupLength : cb->threadgroupLengths[i];
+            at += (length + 15) / 16 * 16;
+        }
+        b.sharedBytes = at;
+        b.threadgroupBasesUbo = k->kernel->threadgroupBasesUbo;
+    }
     // an explicit imageblock goes there too, the encoder's size (setImageblockWidth:height:) or the threadgroup's. Its
     // rows are max(32, the threadgroup's width) apart in the kernel (the front end's layout: 32 is an Apple tile's
     // width, the widest imageblock Metal sets; QuartzCore's variable blurs set 32 over threadgroups 20 wide).
@@ -1151,7 +1242,6 @@ int dispatchWith(hakios_metal_cb* cb, hakios_metal_kernel* k, const uint32_t thr
         }
         b.sharedBytes = k->kernel->imageblockBase + stride * h * k->kernel->imageblockDataSize;
     }
-    b.levelImage = k->kernel->levelImage;
     // the members of its argument buffers, from what the sets hold, at the indices the front end gave them
     std::vector<std::shared_ptr<const void>> members;
     std::string whyMembers;
@@ -1161,6 +1251,18 @@ int dispatchWith(hakios_metal_cb* cb, hakios_metal_kernel* k, const uint32_t thr
         return -1;
     }
     for (auto& m : members) cb->cb->keepAlive(std::move(m));
+    // the addresses of the buffers the kernel compares, after the sets' members are bound (one of them may be one)
+    if (!k->kernel->runtimeAddressBindings.empty()) {
+        b.threadgroupBasesUbo = k->kernel->threadgroupBasesUbo;
+        b.threadgroupBases.resize(8 + 2 * k->kernel->runtimeAddressBindings.size(), 0u);
+        for (size_t i = 0; i < k->kernel->runtimeAddressBindings.size(); i++) {
+            const uint32_t at = k->kernel->runtimeAddressBindings[i];
+            const uint64_t address = at < b.buffers.size() && b.buffers[at].buffer != nullptr
+                                         ? b.buffers[at].buffer->gpuAddress() + b.buffers[at].offset : 0;
+            b.threadgroupBases[8 + 2 * i] = uint32_t(address);
+            b.threadgroupBases[9 + 2 * i] = uint32_t(address >> 32);
+        }
+    }
     if (!dispatch(b)) {
         failed(cb->cb->error().empty() ? cb->cb->lastSkipped() : cb->cb->error());
         return -1;
@@ -1214,6 +1316,13 @@ void hakios_metal_cb_set_imageblock_size(hakios_metal_cb* cb, unsigned width, un
     cb->imageblockHeight = height;
 }
 
+void hakios_metal_cb_set_threadgroup_length_at(hakios_metal_cb* cb, unsigned index, unsigned length) {
+    if (index == 0) return hakios_metal_cb_set_threadgroup_length(cb, length);
+    if (index >= 8) return;
+    if (deferring(cb)) return cb->deferrer->post(cb->pending, [cb, index, length] { cb->threadgroupLengths[index] = length; });
+    cb->threadgroupLengths[index] = length;
+}
+
 int hakios_metal_cb_append(hakios_metal_cb* cb, hakios_metal_cb* other) {
     syncAll(cb);
     if (!cb->cb->append(*other->cb)) {
@@ -1256,6 +1365,12 @@ hakios_metal_program* hakios_metal_program_new_bitcode(const void* vsBitcode, si
     return hakios_metal_program_new_bitcode_constants(vsBitcode, vsSize, nullptr, 0, fsBitcode, fsSize, nullptr, 0, colorPixelFormat);
 }
 
+namespace {
+hakios_metal_program* newProgram(hakios_metal_device* d, const void* vsBitcode, size_t vsSize, const hakios_metal_constant* vsConstants,
+                                 unsigned vsCount, const void* fsBitcode, size_t fsSize, const hakios_metal_constant* fsConstants, unsigned fsCount,
+                                 unsigned colorPixelFormat, unsigned samples);
+}  // namespace
+
 hakios_metal_program* hakios_metal_program_new_bitcode_linked(const void* vsBitcode, size_t vsSize, const hakios_metal_constant* vsConstants, unsigned vsCount,
                                                               const void* fsBitcode, size_t fsSize, const hakios_metal_constant* fsConstants, unsigned fsCount,
                                                               const hakios_metal_linked* linked, unsigned count, unsigned colorPixelFormat) {
@@ -1274,18 +1389,58 @@ hakios_metal_program* hakios_metal_program_new_linked_for_device(hakios_metal_de
         functions.push_back(LinkedFunction{linked[i].name, std::vector<uint8_t>(b, b + linked[i].size)});
     }
     LinkedScope scope(std::move(functions));
-    return hakios_metal_program_new_for_device(d, vsBitcode, vsSize, vsConstants, vsCount, fsBitcode, fsSize, fsConstants, fsCount, colorPixelFormat);
+    return newProgram(d, vsBitcode, vsSize, vsConstants, vsCount, fsBitcode, fsSize, fsConstants, fsCount, colorPixelFormat, 1);
+}
+
+hakios_metal_program* hakios_metal_program_new_bitcode_samples(const void* vsBitcode, size_t vsSize, const hakios_metal_constant* vsConstants, unsigned vsCount,
+                                                               const void* fsBitcode, size_t fsSize, const hakios_metal_constant* fsConstants, unsigned fsCount,
+                                                               const hakios_metal_linked* linked, unsigned count, unsigned colorPixelFormat,
+                                                               unsigned samples) {
+    return hakios_metal_program_new_samples_for_device(nullptr, vsBitcode, vsSize, vsConstants, vsCount, fsBitcode, fsSize, fsConstants, fsCount, linked,
+                                                       count, colorPixelFormat, samples);
+}
+
+hakios_metal_program* hakios_metal_program_new_samples_for_device(hakios_metal_device* d, const void* vsBitcode, size_t vsSize,
+                                                                 const hakios_metal_constant* vsConstants, unsigned vsCount, const void* fsBitcode,
+                                                                 size_t fsSize, const hakios_metal_constant* fsConstants, unsigned fsCount,
+                                                                 const hakios_metal_linked* linked, unsigned count, unsigned colorPixelFormat,
+                                                                 unsigned samples) {
+    if (samples != 1 && samples != 2 && samples != 4) {
+        failed("rasterSampleCount " + std::to_string(samples) + ": 1, 2 or 4 are served");
+        return nullptr;
+    }
+    std::vector<LinkedFunction> functions;
+    for (unsigned i = 0; i < count; i++) {
+        if (linked == nullptr || linked[i].name == nullptr || linked[i].bitcode == nullptr) continue;
+        const uint8_t* b = static_cast<const uint8_t*>(linked[i].bitcode);
+        functions.push_back(LinkedFunction{linked[i].name, std::vector<uint8_t>(b, b + linked[i].size)});
+    }
+    // (an empty scope where there are none: a call of the other entry points inside one keeps that one's)
+    std::optional<LinkedScope> scope;
+    if (!functions.empty()) scope.emplace(std::move(functions));
+    hakios_metal_program* p = newProgram(d, vsBitcode, vsSize, vsConstants, vsCount, fsBitcode, fsSize, fsConstants, fsCount, colorPixelFormat, samples);
+    if (p != nullptr) p->program->program.samples = samples;
+    return p;
 }
 
 hakios_metal_program* hakios_metal_program_new_bitcode_constants(const void* vsBitcode, size_t vsSize, const hakios_metal_constant* vsConstants, unsigned vsCount,
                                                                  const void* fsBitcode, size_t fsSize, const hakios_metal_constant* fsConstants, unsigned fsCount,
                                                                  unsigned colorPixelFormat) {
-    return hakios_metal_program_new_for_device(nullptr, vsBitcode, vsSize, vsConstants, vsCount, fsBitcode, fsSize, fsConstants, fsCount, colorPixelFormat);
+    return newProgram(nullptr, vsBitcode, vsSize, vsConstants, vsCount, fsBitcode, fsSize, fsConstants, fsCount, colorPixelFormat, 1);
 }
 
 hakios_metal_program* hakios_metal_program_new_for_device(hakios_metal_device* d, const void* vsBitcode, size_t vsSize, const hakios_metal_constant* vsConstants, unsigned vsCount,
                                                         const void* fsBitcode, size_t fsSize, const hakios_metal_constant* fsConstants, unsigned fsCount,
                                                         unsigned colorPixelFormat) {
+    return newProgram(d, vsBitcode, vsSize, vsConstants, vsCount, fsBitcode, fsSize, fsConstants, fsCount, colorPixelFormat, 1);
+}
+
+namespace {
+// the two stages compiled and linked, for D's GPU (NULL: the A635); SAMPLES the targets' count a fragment function that
+// reads them is compiled for
+hakios_metal_program* newProgram(hakios_metal_device* d, const void* vsBitcode, size_t vsSize, const hakios_metal_constant* vsConstants,
+                                 unsigned vsCount, const void* fsBitcode, size_t fsSize, const hakios_metal_constant* fsConstants, unsigned fsCount,
+                                 unsigned colorPixelFormat, unsigned samples) {
     std::string why;
     uint32_t chip = d != nullptr && d->gpu->chipId() != 0 ? d->gpu->chipId() : kChipA635.id;
     std::unique_ptr<CompiledStage> vs = compileStage(vsBitcode, vsSize, &why, constantsOf(vsConstants, vsCount), 0, nullptr, chip);
@@ -1303,13 +1458,14 @@ hakios_metal_program* hakios_metal_program_new_for_device(hakios_metal_device* d
     }
     // the FS's device buffers and images past the VS's in the one IBO table the two share
     std::unique_ptr<CompiledStage> fs = compileStage(fsBitcode, fsSize, &why, constantsOf(fsConstants, fsCount), std::max(vs->stage.k.numSsbos, vs->stage.k.numIbos),
-                                                     nullptr, chip);
+                                                     nullptr, chip, samples);
     if (fs == nullptr) {
         failed(why);
         return nullptr;
     }
     return programOf(std::move(vs), std::move(fs), colorPixelFormat);
 }
+}  // namespace
 
 hakios_metal_program* hakios_metal_program_specialize(hakios_metal_program* base, const void* fsBitcode, size_t fsSize, const hakios_metal_constant* fsConstants,
                                                      unsigned fsCount, unsigned binding, const void* bytes, size_t length) {
@@ -1356,9 +1512,10 @@ static hakios_metal_program* specializeFor(hakios_metal_program* base, const voi
     known.bytes.assign(static_cast<const uint8_t*>(bytes), static_cast<const uint8_t*>(bytes) + length);
     if (fold != nullptr) known.fold.assign(fold, fold + length);
     const Program& was = base->program->program;
+    // (for the base's chip and sample count: its fetches read the base's targets)
     std::unique_ptr<CompiledStage> fs =
-        cachedOnly ? compileStageCached(fsBitcode, fsSize, constantsOf(fsConstants, fsCount), was.fsIboBase, &known, base->program->vs->chipId)
-                   : compileStage(fsBitcode, fsSize, &why, constantsOf(fsConstants, fsCount), was.fsIboBase, &known, base->program->vs->chipId);
+        cachedOnly ? compileStageCached(fsBitcode, fsSize, constantsOf(fsConstants, fsCount), was.fsIboBase, &known, base->program->vs->chipId, was.samples)
+                   : compileStage(fsBitcode, fsSize, &why, constantsOf(fsConstants, fsCount), was.fsIboBase, &known, base->program->vs->chipId, was.samples);
     if (fs == nullptr) {
         if (!cachedOnly) failed(why);
         return nullptr;
@@ -1378,6 +1535,9 @@ static hakios_metal_program* specializeFor(hakios_metal_program* base, const voi
     r->color = base->color;
     return r;
 }
+
+const char* hakios_metal_compiler_build(void) { return compilerBuild(); }
+unsigned hakios_metal_cache_prune(void) { return stageCachePrune(); }
 
 hakios_metal_program* hakios_metal_program_specialize_part(hakios_metal_program* base, const void* fsBitcode, size_t fsSize,
                                                           const hakios_metal_constant* fsConstants, unsigned fsCount, unsigned binding,
@@ -1527,6 +1687,12 @@ static RenderPass passOf(const struct hakios_metal_render_pass* pass) {
     rp.stencilLoad = LoadAction(pass->stencil_load_action);
     rp.stencilStore = StoreAction(pass->stencil_store_action);
     rp.clearStencil = pass->clear_stencil;
+    rp.resolve = pass->resolve[0] != nullptr ? pass->resolve[0]->texture.get() : nullptr;
+    rp.resolveLevel = pass->resolve_level[0];
+    for (unsigned i = 0; i < kMaxColorOutputs - 1; i++) {
+        rp.more[i].resolve = pass->resolve[i + 1] != nullptr ? pass->resolve[i + 1]->texture.get() : nullptr;
+        rp.more[i].resolveLevel = pass->resolve_level[i + 1];
+    }
     return rp;
 }
 
@@ -1538,6 +1704,9 @@ static void keepPassAlive(hakios_metal_cb* cb, const struct hakios_metal_render_
         if (m.texture != nullptr) cb->cb->keepAliveOnce(m.texture->texture);
     }
     if (pass->depth != nullptr) cb->cb->keepAliveOnce(pass->depth->texture);
+    for (const hakios_metal_texture* r : pass->resolve) {
+        if (r != nullptr) cb->cb->keepAliveOnce(r->texture);   // (the resolveTextures the pass writes as it ends)
+    }
     if (pass->visibility != nullptr) cb->cb->keepOnce(pass->visibility->buffer);   // the result words the draws write
 }
 
@@ -1576,7 +1745,7 @@ int drawCommon(hakios_metal_cb* cb, hakios_metal_program* p, const struct hakios
         b.textures.clear();
         b.samplers.clear();
         b.privateMemory = PrivateMemory{};
-        b.sharedBytes = b.levelImage = b.nullMask = 0;
+        b.sharedBytes = b.nullMask = 0;
         for (unsigned i = 0; i < count; i++) {
             b.buffers[i] = (buffers != nullptr && buffers[i] != nullptr)
                                ? Binding{buffers[i]->buffer.get(), offsets != nullptr ? offsets[i] : 0}
@@ -1935,6 +2104,19 @@ void hakios_metal_cb_wait(hakios_metal_cb* cb) {
     cb->cb->waitUntilCompleted();
 }
 
+uint32_t hakios_metal_cb_fence(hakios_metal_cb* cb) {
+    syncOne(cb);
+    return cb->cb->fenceNumber();
+}
+
+int hakios_metal_queue_fence_passed(hakios_metal_queue* q, uint32_t fence) {
+    return q != nullptr && q->queue != nullptr && q->queue->fencePassed(fence) ? 1 : 0;
+}
+
+void hakios_metal_cb_wait_scheduled(hakios_metal_cb* cb) {
+    syncOne(cb);   // the posted commit has run: CommandQueue::submit has handed the buffer to the kernel (or it failed)
+}
+
 enum hakios_metal_status hakios_metal_cb_status(hakios_metal_cb* cb) {
     syncOne(cb);
     return static_cast<enum hakios_metal_status>(cb->cb->status());
@@ -1950,3 +2132,36 @@ int64_t hakios_metal_cb_gpu_nanoseconds(hakios_metal_cb* cb) {
 }
 
 }  // extern "C"
+
+int hakios_metal_draw_changed(uint32_t* regs, uint32_t* counts, int n) {
+    namespace d = hakios::metal::drawstats;
+    int got = 0;
+    for (int k = 0; k < n; k++) {
+        uint32_t best = 0, at = 0;
+        for (uint32_t r = 0; r < 0x10000; r++) {
+            if (d::changed[r] > best) best = d::changed[r], at = r;
+        }
+        if (best == 0) break;
+        regs[got] = at, counts[got] = best, got++;
+        d::changed[at] = 0;
+    }
+    for (uint32_t r = 0; r < 0x10000; r++) d::changed[r] = 0;
+    return got;
+}
+
+void hakios_metal_draw_loads(uint32_t out[256]) {
+    namespace d = hakios::metal::drawstats;
+    for (int i = 0; i < 256; i++) out[i] = d::loads[i], d::loads[i] = 0;
+}
+
+uint64_t hakios_metal_draw_static_overlap(void) { return hakios::metal::drawstats::staticOverlap.exchange(0, std::memory_order_relaxed); }
+uint64_t hakios_metal_draw_static_mismatch(uint64_t* checked, char* first, size_t size) {
+    namespace ds = hakios::metal::drawstats;
+    if (checked != nullptr) *checked = ds::staticChecked.exchange(0, std::memory_order_relaxed);
+    std::lock_guard<std::mutex> l(ds::staticMismatchLock);
+    if (first != nullptr && size != 0) {
+        snprintf(first, size, "%s", ds::staticMismatchFirst.c_str());
+    }
+    ds::staticMismatchFirst.clear();
+    return ds::staticMismatch.exchange(0, std::memory_order_relaxed);
+}

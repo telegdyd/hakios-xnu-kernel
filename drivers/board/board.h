@@ -104,6 +104,8 @@ enum {
 	                                           * camera { } says (board/camera_sm8450.c, board/camera_icp.c) */
 	HAKIOS_HAS_VIDEO_IRIS2     = 1ull << 35,  /* the video codec of an SM8450 (Iris2): HEVC still encoding for the camera
 	                                           * (board/iris.c) */
+	HAKIOS_HAS_BLUETOOTH_WCN6750 = 1ull << 36, /* a WCN6750's Bluetooth on serial engine 7 of the first QUP, BT_EN on pin 85,
+	                                           * as redwood has it (board/bt_wcn6750.c, board/bt_host.c) */
 };
 
 /* how the panel's light is set (bsd/dev/board/backlight.c) */
@@ -167,6 +169,13 @@ struct hakios_board {
 		uint64_t splash_base;           /* board: loader { fb-base } (where cont_splash_region starts) */
 		uint32_t flip_memory;           /* board: memory of the firmware's below 4 GB nobody else uses, for a third */
 		uint32_t flip_memory_size;      /* fb_flip buffer (0: none) */
+		/* the source pipe the firmware left scanning out its framebuffer (an SSPP: its SRC0_ADDR is where the frame
+		 * is fetched from), the control path whose flush makes a new address take at the next refresh (CTL_FLUSH, the
+		 * pipe's bit), and the length of the firmware's reservation the framebuffer begins (board: screen
+		 * flip-region): room for frames shown by address. 0: not known, frames are written into the one buffer */
+		uint32_t scanout_pipe, ctl0;
+		uint32_t scanout_flush_bit;
+		uint32_t flip_region;
 	} display;
 
 	/* the panel's light (board: backlight { }; soc: display { }) */
@@ -436,6 +445,12 @@ struct hakios_board {
 		 * (NULL: none, the controller runs its ROM) */
 		const char *firmware, *rampatch, *nvm;
 	} bluetooth;
+
+	/* a WCN6750's Bluetooth wired as redwood's (board: bt-wcn6750 { }, feature "bluetooth-wcn6750"): its UART's serial
+	 * engine and that engine's QUP wrapper */
+	struct {
+		uint32_t serial_engine, wrapper;
+	} bt_wcn6750;
 
 	/* the speaker's two amplifiers (board: speaker { }): the I2C bus they share and what tells them apart */
 	struct {

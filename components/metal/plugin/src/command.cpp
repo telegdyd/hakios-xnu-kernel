@@ -10,6 +10,9 @@
 #include <map>
 #include <mutex>
 #include <cstring>
+#if defined(__APPLE__)
+#include <pthread.h>
+#endif
 
 namespace hakios::metal {
 
@@ -534,6 +537,18 @@ bool CommandQueue::preferGmem(uint64_t key) {
     return t.passes % (ratio > 1.5 ? 64 : 16) == 0 ? !better : better;
 }
 
+int CommandQueue::likeVerdict(uint64_t key) {
+    std::lock_guard<std::mutex> g(lock_);
+    Tune& t = tune_[key];
+    t.passes++;
+    // (a few sysmem times first: one heavy frame is not a heavy pass)
+    if (t.runs[0] < 4) return 0;
+    if (t.runs[1] == 0) return t.us[0] >= kHeavySysmemUs && t.passes % 16 == 4 ? 1 : 0;
+    const bool tiles = t.us[1] < 0.85 * t.us[0];
+    if (t.passes % kLikeRetry == 0) return tiles ? 0 : (t.us[0] >= kHeavySysmemUs ? 1 : 0);
+    return tiles ? 1 : 0;
+}
+
 namespace {
 uint64_t kindKey(uint64_t kind, uint32_t ordinal) { return kind * 0x100000001b3ull ^ ordinal; }
 }  // namespace
@@ -693,6 +708,29 @@ void CommandBuffer::waitUntilCompleted() {
     // (a buffer never committed is not waited for: Metal would wait forever, which helps nobody)
     done_.wait(g, [this] { return finished_ || status_ <= kEnqueued; });
 }
+
+namespace {
+/*
+ * The lists of buffers command buffers used (CommandBuffer::use), their memory kept for the next: a list grew from nothing
+ * every frame -- CoreAnimation's some 245 draws a frame, several buffers each --, every doubling a copy and every large
+ * free a madvise, the madvise 2 to 9 % of backboardd's draw calls while Control Center opened (metal_fps=sample, smp4,
+ * 28.11). Any thread's, a few at most.
+ */
+struct SpareUses {
+    std::mutex lock;
+    std::vector<std::vector<BoUse>> kept;
+};
+SpareUses& spareUses() {
+    static SpareUses* s = new SpareUses;   // (never destroyed: a buffer may be destroyed as the process exits)
+    return *s;
+}
+constexpr size_t kSpareUses = 4;
+}  // namespace
+
+namespace sparepass {
+void* take();
+void give(void* p, void (*destroy)(void*));
+}  // namespace sparepass
 
 CommandBuffer::~CommandBuffer() {
     // (a buffer never completed may be destroyed with the GPU still on it -- an error -- and its stamps are then not
@@ -1321,6 +1359,12 @@ void CommandQueue::submit(std::shared_ptr<CommandBuffer> cb) {
 }
 
 void CommandQueue::waiter(const std::shared_ptr<bool>& orphaned) {
+#if defined(__APPLE__)
+    // At the class Metal's own completion thread has. Made by std::thread it had the default one, and in the Control
+    // Center's closing, every core busy with the animation, it went without a core for some 350 ms: the window
+    // server's buffers had run in 11-18 ms each, and their completions all came at once at the end of that.
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+#endif
     std::unique_lock<std::mutex> g(lock_);
     for (;;) {
         changed_.wait(g, [this] { return quit_ || !inFlight_.empty(); });

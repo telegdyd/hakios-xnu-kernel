@@ -322,7 +322,7 @@ diff --git a/bsd/vfs/vfs_conf.c b/bsd/vfs/vfs_conf.c
  };
  
  int fstypenumstart = FT_BINDFS + 1;
-@@ -193,6 +209,79 @@ static struct vfstable vfstbllist[] = {
+@@ -193,6 +209,80 @@ static struct vfstable vfstbllist[] = {
  	},
  #endif /* BINDFS */
  
@@ -381,7 +381,8 @@ diff --git a/bsd/vfs/vfs_conf.c b/bsd/vfs/vfs_conf.c
 +		.vfc_name = "apfs",
 +		.vfc_typenum = FT_APFS,
 +		.vfc_refcount = 0,
-+		.vfc_flags = MNT_LOCAL | MNT_RDONLY,
++		/* (read only unless a mount asks for ",rw" -- apfs_mount; the data volume is then apfs_rw.c's) */
++		.vfc_flags = MNT_LOCAL,
 +		.vfc_mountroot = apfs_mountroot,
 +		.vfc_next = NULL,
 +		.vfc_reserved1 = 0,
@@ -402,7 +403,7 @@ diff --git a/bsd/vfs/vfs_conf.c b/bsd/vfs/vfs_conf.c
  #if MOCKFS
  	/* If we are configured for it, mockfs should always be the last standard entry (and thus the last FS we attempt mountroot with) */
  	{
-@@ -297,6 +386,22 @@ extern const struct vnodeopv_desc devfs_fdesc_vnodeop_opv_desc;
+@@ -297,6 +387,23 @@ extern const struct vnodeopv_desc devfs_fdesc_vnodeop_opv_desc;
  extern const struct vnodeopv_desc mockfs_vnodeop_opv_desc;
  #endif /* MOCKFS */
  
@@ -420,12 +421,13 @@ diff --git a/bsd/vfs/vfs_conf.c b/bsd/vfs/vfs_conf.c
 +
 +#if APFS
 +extern const struct vnodeopv_desc apfs_vnodeop_opv_desc;
++extern const struct vnodeopv_desc apfs_rw_vnodeop_opv_desc;
 +#endif /* APFS */
 +
  extern const struct vnodeopv_desc nullfs_vnodeop_opv_desc;
  extern const struct vnodeopv_desc bindfs_vnodeop_opv_desc;
  
-@@ -326,5 +431,21 @@ const struct vnodeopv_desc *vfs_opv_descs[] = {
+@@ -326,5 +433,22 @@ const struct vnodeopv_desc *vfs_opv_descs[] = {
  #if MOCKFS
  	&mockfs_vnodeop_opv_desc,
  #endif /* MOCKFS */
@@ -444,6 +446,7 @@ diff --git a/bsd/vfs/vfs_conf.c b/bsd/vfs/vfs_conf.c
 +#endif /* HFS */
 +#if APFS
 +	&apfs_vnodeop_opv_desc,
++	&apfs_rw_vnodeop_opv_desc,
 +#endif /* APFS */
  	NULL
  };

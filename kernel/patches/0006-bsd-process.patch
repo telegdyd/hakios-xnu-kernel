@@ -21,7 +21,15 @@ diff --git a/bsd/dev/arm/kern_machdep.c b/bsd/dev/arm/kern_machdep.c
 diff --git a/bsd/dev/arm/systemcalls.c b/bsd/dev/arm/systemcalls.c
 --- a/bsd/dev/arm/systemcalls.c
 +++ b/bsd/dev/arm/systemcalls.c
-@@ -36,6 +36,92 @@
+@@ -29,6 +29,7 @@
+ #include <sys/sysproto.h>
+ #include <sys/kauth.h>
+ #include <sys/bitstring.h>
++#include <sys/sysctl.h>
+ 
+ #include <security/audit/audit.h>
+ 
+@@ -36,6 +37,92 @@
  #include <security/mac_framework.h>
  #endif
  
@@ -114,12 +122,137 @@ diff --git a/bsd/dev/arm/systemcalls.c b/bsd/dev/arm/systemcalls.c
  #if CONFIG_DTRACE
  extern int32_t dtrace_systrace_syscall(struct proc *, void *, int *);
  extern void dtrace_systrace_syscall_return(unsigned short, int, int *);
-@@ -181,6 +267,10 @@ unix_syscall(
+@@ -86,6 +173,121 @@ extern int mach_trap_count;
+  *
+  * Outputs:	none
+  */
++/*
++ * Boot-arg errtrace=NAME:ERRNO (hakios): every system call of a process named NAME that fails with ERRNO, said with its
++ * number and first four arguments -- which call it is that a daemon dies of ("Operation not supported by device" and
++ * no word of what was asked), to be made to work rather than the daemon kept from asking. NAME "*" for every process;
++ * ERRNO 0 for every failure. errtrace=NAME:ERRNO:SYSCALL: that system call only, and with the caller's frame chain (the
++ * return addresses, and the shared cache's slide to name them by) -- which code of the process asks, when the call
++ * itself is one many libraries make (__mac_syscall for the Sandbox's container: PosterBoard, 27.11).
++ */
++extern void hakios_tl(const char *format, ...) __printflike(1, 2);
++extern uint32_t hakios_task_slide(void);
++static char hakios_errtrace_name[MAXCOMLEN + 1];
++static int hakios_errtrace_errno = -1;          /* -1: not looked up yet; -2: off */
++static int hakios_errtrace_syscall = -1;        /* -1: every call, no frames */
++
++/* (sysctl kern.hakios.errtrace="NAME:ERRNO" the same in a run; "" off) */
++static void
++hakios_errtrace_set(const char *spec)
++{
++	const char *colon = strchr(spec, ':');
++
++	if (colon == NULL || colon == spec || (size_t)(colon - spec) > MAXCOMLEN) {
++		hakios_errtrace_errno = -2;
++		return;
++	}
++	memcpy(hakios_errtrace_name, spec, (size_t)(colon - spec));
++	hakios_errtrace_name[colon - spec] = 0;
++	int e = 0, call = -1;
++	const char *c;
++	for (c = colon + 1; *c >= '0' && *c <= '9'; c++) {
++		e = e * 10 + (*c - '0');
++	}
++	if (*c == ':') {
++		call = 0;
++		for (c++; *c >= '0' && *c <= '9'; c++) {
++			call = call * 10 + (*c - '0');
++		}
++	}
++	hakios_errtrace_syscall = call;
++	hakios_errtrace_errno = e;
++}
++
++static int
++hakios_errtrace_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
++{
++	char spec[48];
++	int error;
++
++	if (hakios_errtrace_errno >= 0) {
++		if (hakios_errtrace_syscall >= 0) {
++			snprintf(spec, sizeof(spec), "%s:%d:%d", hakios_errtrace_name, hakios_errtrace_errno, hakios_errtrace_syscall);
++		} else {
++			snprintf(spec, sizeof(spec), "%s:%d", hakios_errtrace_name, hakios_errtrace_errno);
++		}
++	} else {
++		spec[0] = 0;
++	}
++	error = sysctl_io_string(req, spec, sizeof(spec), 0, NULL);
++	if (error == 0 && req->newptr != USER_ADDR_NULL) {
++		hakios_errtrace_set(spec);
++	}
++	return error;
++}
++SYSCTL_DECL(_kern_hakios);
++SYSCTL_PROC(_kern_hakios, OID_AUTO, errtrace, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, hakios_errtrace_sysctl, "A",
++    "NAME:ERRNO: the failing system calls of that process said (errtrace=)");
++
++static void
++hakios_errtrace(struct proc *p, int code, const syscall_arg_t *args, int error)
++{
++	if (__improbable(hakios_errtrace_errno == -1)) {
++		char arg[48] = "";
++
++		hakios_errtrace_errno = -2;
++		if (PE_parse_boot_arg_str("errtrace", arg, sizeof(arg))) {
++			hakios_errtrace_set(arg);
++		}
++	}
++	if (hakios_errtrace_errno < 0 || (hakios_errtrace_errno != 0 && error != hakios_errtrace_errno) || error == EJUSTRETURN ||
++	    error == ERESTART) {
++		return;
++	}
++	if (strcmp(hakios_errtrace_name, "*") != 0 && strncmp(p->p_comm, hakios_errtrace_name, MAXCOMLEN) != 0) {
++		return;
++	}
++	if (hakios_errtrace_syscall >= 0 && code != hakios_errtrace_syscall) {
++		return;
++	}
++	hakios_tl("errtrace: %s[%d] syscall %d -> %d (%#llx %#llx %#llx %#llx)\n", p->p_comm, proc_getpid(p), code, error,
++	    (unsigned long long)args[0], (unsigned long long)args[1], (unsigned long long)args[2], (unsigned long long)args[3]);
++	if (hakios_errtrace_syscall >= 0) {
++		struct arm_saved_state *ss = find_user_regs(current_thread());
++		uint64_t fp, frame[2];
++		char frames[200];
++		int n;
++
++		if (ss == NULL || !is_saved_state64(ss)) {
++			return;
++		}
++		n = snprintf(frames, sizeof(frames), "errtrace:   slide %x lr %llx:", hakios_task_slide(),
++		    get_saved_state_lr(ss) & 0x0000007fffffffffULL);
++		fp = get_saved_state_fp(ss);
++		for (int i = 0; i < 14 && fp != 0 && (fp & 7) == 0 && n < (int)sizeof(frames) - 16; i++) {
++			if (copyin((user_addr_t)fp, frame, sizeof(frame)) != 0) {
++				break;
++			}
++			n += snprintf(frames + n, sizeof(frames) - (size_t)n, " %llx", frame[1] & 0x0000007fffffffffULL);
++			if (frame[0] <= fp) {
++				break;
++			}
++			fp = frame[0];
++		}
++		hakios_tl("%s\n", frames);
++	}
++}
++
+ void
+ unix_syscall(
+ 	struct arm_saved_state * state,
+@@ -181,6 +383,13 @@ unix_syscall(
  	error = (*(callp->sy_call))(proc, &uthread->uu_arg[0], &(uthread->uu_rval[0]));
  	AUDIT_SYSCALL_EXIT(code, proc, uthread, error);
  
 +	if (__improbable(systrace_level != 0)) {
 +		systrace_report(proc, syscode, uthread, error);
++	}
++	if (__improbable(error != 0)) {
++		hakios_errtrace(proc, syscode, &uthread->uu_arg[0], error);
 +	}
 +
  #if CONFIG_MACF
@@ -192,7 +325,154 @@ diff --git a/bsd/kern/kern_credential.c b/bsd/kern/kern_credential.c
 diff --git a/bsd/kern/kern_event.c b/bsd/kern/kern_event.c
 --- a/bsd/kern/kern_event.c
 +++ b/bsd/kern/kern_event.c
-@@ -8912,7 +8912,7 @@ kev_post_msg_internal(struct kev_msg *event_msg, int wait)
+@@ -1998,6 +1998,7 @@ SECURITY_READ_ONLY_EARLY(static struct filterops) user_filtops = {
+ #pragma mark workloop_filtops
+ 
+ #define EPREEMPTDISABLED (-1)
++#define EKNOTE_HINT_DONE (-2)      /* NOTE_WL_DISCOVER_HINT went through: no knote stays */
+ 
+ static inline void
+ filt_wllock(struct kqworkloop *kqwl)
+@@ -2072,6 +2073,10 @@ filt_wlupdate(struct kqworkloop *kqwl, struct knote *kn,
+ 	uint64_t udata = 0;
+ 	struct turnstile *ts = TURNSTILE_NULL;
+ 
++	if (op == FILT_WLTOUCH && (kev->fflags & NOTE_WL_DISCOVER_HINT)) {
++		return EKNOTE_HINT_DONE;
++	}
++
+ 	filt_wllock(kqwl);
+ 
+ again:
+@@ -2152,6 +2157,18 @@ again:
+ 		new_owner = THREAD_NULL;
+ 	}
+ 
++	/*
++	 * A hint names an owner only for a workloop that has none and no servicer bound to it: it must not
++	 * take the workloop from the thread that holds it, which would then end its ownership in vain and
++	 * leave a stranger as the owner, and no servicer would ever be asked for the workloop's work.
++	 */
++	if ((kev->fflags & NOTE_WL_DISCOVER_HINT) &&
++	    (cur_owner != THREAD_NULL || kqr_thread(kqr) != THREAD_NULL || new_owner == THREAD_NULL)) {
++		/* nothing changes hands: phase 3 must not drop cur_owner's reference (the found one goes as extra) */
++		new_owner = cur_owner;
++		goto out;
++	}
++
+ 	if (error == 0) {
+ 		if ((kev->fflags & NOTE_WL_THREAD_REQUEST) && (kev->flags & EV_DELETE)) {
+ 			action = KQWL_UTQ_SET_QOS_INDEX;
+@@ -2199,6 +2216,20 @@ again:
+ 	if (new_owner == kqr_thread(kqr)) {
+ 		new_owner = THREAD_NULL;
+ 	}
++	/* a thread request that discovers no owner forgets one that was only hinted */
++	if ((kev->fflags & (NOTE_WL_THREAD_REQUEST | NOTE_WL_DISCOVER_OWNER)) == NOTE_WL_THREAD_REQUEST &&
++	    kqwl->kqwl_owner_hint) {
++		new_owner = THREAD_NULL;
++	}
++
++	if (cur_owner == new_owner) {
++		/* a discovery that is not a hint confirms the owner */
++		if ((kev->fflags & (NOTE_WL_DISCOVER_OWNER | NOTE_WL_DISCOVER_HINT)) == NOTE_WL_DISCOVER_OWNER) {
++			kqwl->kqwl_owner_hint = false;
++		}
++	} else {
++		kqwl->kqwl_owner_hint = new_owner != THREAD_NULL && (kev->fflags & NOTE_WL_DISCOVER_HINT);
++	}
+ 
+ 	if (cur_owner != new_owner) {
+ 		kqwl->kqwl_owner = new_owner;
+@@ -2317,6 +2348,9 @@ out:
+ 	if (extra_thread_ref) {
+ 		thread_deallocate_safe(extra_thread_ref);
+ 	}
++	if (error == 0 && (kev->fflags & NOTE_WL_DISCOVER_HINT)) {
++		return EKNOTE_HINT_DONE;
++	}
+ 	return error;
+ }
+ 
+@@ -2429,7 +2463,8 @@ filt_wlattach(struct knote *kn, struct kevent_qos_s *kev)
+ 	uint32_t command = (kn->kn_sfflags & NOTE_WL_COMMANDS_MASK);
+ 	switch (command) {
+ 	case NOTE_WL_THREAD_REQUEST:
+-		if (kn->kn_id != kqwl->kqwl_dynamicid) {
++		if (kn->kn_id != kqwl->kqwl_dynamicid ||
++		    (kn->kn_sfflags & NOTE_WL_DISCOVER_HINT)) {
+ 			error = EINVAL;
+ 			goto out;
+ 		}
+@@ -2461,6 +2496,11 @@ filt_wlattach(struct knote *kn, struct kevent_qos_s *kev)
+ 			error = EINVAL;
+ 			goto out;
+ 		}
++		/* a hint is a discovery */
++		if ((kn->kn_sfflags & (NOTE_WL_DISCOVER_HINT | NOTE_WL_DISCOVER_OWNER)) == NOTE_WL_DISCOVER_HINT) {
++			error = EINVAL;
++			goto out;
++		}
+ 		break;
+ 
+ 	case NOTE_WL_SYNC_IPC:
+@@ -2468,7 +2508,7 @@ filt_wlattach(struct knote *kn, struct kevent_qos_s *kev)
+ 			error = EINVAL;
+ 			goto out;
+ 		}
+-		if (kn->kn_sfflags & (NOTE_WL_UPDATE_QOS | NOTE_WL_DISCOVER_OWNER)) {
++		if (kn->kn_sfflags & (NOTE_WL_UPDATE_QOS | NOTE_WL_DISCOVER_OWNER | NOTE_WL_DISCOVER_HINT)) {
+ 			error = EINVAL;
+ 			goto out;
+ 		}
+@@ -2488,6 +2528,11 @@ filt_wlattach(struct knote *kn, struct kevent_qos_s *kev)
+ 		error = 0;
+ 		result = FILTER_THREADREQ_NODEFEER;
+ 	}
++	if (error == EKNOTE_HINT_DONE) {
++		/* the owner is known: the knote goes, with no error for userland */
++		knote_set_error(kn, 0);
++		return result;
++	}
+ out:
+ 	if (error) {
+ 		/* If userland wants ESTALE to be hidden, fail the attach anyway */
+@@ -2653,7 +2698,7 @@ filt_wlvalidate_kev_flags(struct knote *kn, struct kevent_qos_s *kev,
+ 	uint32_t new_commands = kev->fflags & NOTE_WL_COMMANDS_MASK;
+ 	uint32_t sav_commands = kn->kn_sfflags & NOTE_WL_COMMANDS_MASK;
+ 
+-	if ((kev->fflags & NOTE_WL_DISCOVER_OWNER) && (kev->flags & EV_DELETE)) {
++	if ((kev->fflags & (NOTE_WL_DISCOVER_OWNER | NOTE_WL_DISCOVER_HINT)) && (kev->flags & EV_DELETE)) {
+ 		return EINVAL;
+ 	}
+ 	if (kev->fflags & NOTE_WL_UPDATE_QOS) {
+@@ -2730,6 +2775,9 @@ filt_wltouch(struct knote *kn, struct kevent_qos_s *kev)
+ 		error = 0;
+ 		result = FILTER_THREADREQ_NODEFEER;
+ 	}
++	if (error == EKNOTE_HINT_DONE) {
++		return result;
++	}
+ 
+ out:
+ 	if (error) {
+@@ -3401,6 +3449,7 @@ kqworkloop_dealloc(struct kqworkloop *kqwl, bool hash_remove)
+ 		}
+ 		thread_deallocate(cur_owner);
+ 		kqwl->kqwl_owner = THREAD_NULL;
++		kqwl->kqwl_owner_hint = false;
+ 	}
+ 
+ 	if (kqwl->kqwl_state & KQ_HAS_TURNSTILE) {
+@@ -5645,6 +5694,7 @@ kqueue_threadreq_bind(struct proc *p, workq_threadreq_t kqr, thread_t thread,
+ 			 * owners and everything would basically go downhill from here.
+ 			 */
+ 			kqu.kqwl->kqwl_owner = THREAD_NULL;
++			kqu.kqwl->kqwl_owner_hint = false;
+ 			if (kqworkloop_override(kqu.kqwl)) {
+ 				thread_drop_kevent_override(thread);
+ 			}
+@@ -8912,7 +8962,7 @@ kev_post_msg_internal(struct kev_msg *event_msg, int wait)
  	}
  #endif /* SKYWALK && XNU_TARGET_OS_OSX */
  
@@ -201,7 +481,7 @@ diff --git a/bsd/kern/kern_event.c b/bsd/kern/kern_event.c
  	total_size = KEV_MSG_HEADER_SIZE;
  
  	for (i = 0; i < 5; i++) {
-@@ -8922,12 +8922,12 @@ kev_post_msg_internal(struct kev_msg *event_msg, int wait)
+@@ -8922,12 +8972,12 @@ kev_post_msg_internal(struct kev_msg *event_msg, int wait)
  		total_size += event_msg->dv[i].data_length;
  	}
  
@@ -466,7 +746,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  	if (px_persona->pspi_flags & POSIX_SPAWN_PERSONA_GROUPS) {
  		if (px_persona->pspi_ngroups > NGROUPS_MAX) {
  			return EINVAL;
-@@ -3981,17 +4150,57 @@ spawn_validate_persona(struct _posix_spawn_persona_info *px_persona)
+@@ -3981,17 +4150,67 @@ spawn_validate_persona(struct _posix_spawn_persona_info *px_persona)
  	}
  
  	persona = persona_lookup(px_persona->pspi_id);
@@ -474,9 +754,20 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 -		return ESRCH;
 -	}
 +	/* hakios: no personas exist in this port; a missing one is not an error (see spawn_persona_adopt) */
++
++	/*
++	 * hakios: the checks below are for a caller that is neither root nor entitled to manage personas -- the
++	 * entitlement Apple's own check (above, taken out) asked of every persona spawn. Sileo
++	 * (com.apple.private.persona-mgmt) runs mkdir, chown, chmod, mv, apt and dpkg as root this way from its own
++	 * uid 501; refused (EPERM at the start of posix_spawn), no package was ever moved into apt's archives or
++	 * installed and its queue said "Queued" for ever. miniamfi reads a process's entitlements from its
++	 * signature, so an application without this one is still refused.
++	 */
++	const bool may_manage = kauth_cred_issuser(mycred) || IOCurrentTaskHasEntitlement(PERSONA_MGMT_ENTITLEMENT);
  
  	// non-root process should not be allowed to set persona with uid/gid 0
- 	if (!kauth_cred_issuser(mycred) &&
+-	if (!kauth_cred_issuser(mycred) &&
++	if (!may_manage &&
  	    (px_persona->pspi_uid == 0 || px_persona->pspi_gid == 0)) {
  		error = EPERM;
  	}
@@ -484,7 +775,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +	 * hakios: nor with group 0 among its groups, or a group membership uid of 0: with the entitlement check gone that
 +	 * was the way left round the check above (wheel's files, root's group list)
 +	 */
-+	if (!kauth_cred_issuser(mycred) && (px_persona->pspi_flags & POSIX_SPAWN_PERSONA_GROUPS)) {
++	if (!may_manage && (px_persona->pspi_flags & POSIX_SPAWN_PERSONA_GROUPS)) {
 +		if (px_persona->pspi_gmuid == 0) {
 +			error = EPERM;
 +		}
@@ -498,10 +789,9 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +	 * hakios: and no identity it has not got, as setuid(), setgid() and setgroups() keep it: any other uid, gid,
 +	 * group or group-membership uid is somebody else's (a daemon's files, its processes to signal, operator's disks)
 +	 */
-+	if (!kauth_cred_issuser(mycred)) {
++	if (!may_manage) {
 +		posix_cred_t pcred = posix_cred_get(mycred);
- 
--	persona_put(persona);
++
 +		if ((px_persona->pspi_flags & POSIX_SPAWN_PERSONA_UID) && px_persona->pspi_uid != pcred->cr_ruid &&
 +		    px_persona->pspi_uid != pcred->cr_uid && px_persona->pspi_uid != pcred->cr_svuid) {
 +			error = EPERM;
@@ -521,14 +811,15 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +			}
 +		}
 +	}
-+
+ 
+-	persona_put(persona);
 +	if (persona) {
 +		persona_put(persona);
 +	}
  	return error;
  }
  
-@@ -4038,7 +4247,36 @@ spawn_persona_adopt(proc_t p, struct _posix_spawn_persona_info *px_persona)
+@@ -4038,7 +4257,36 @@ spawn_persona_adopt(proc_t p, struct _posix_spawn_persona_info *px_persona)
  	 */
  	persona = persona_lookup(px_persona->pspi_id);
  	if (!persona) {
@@ -566,7 +857,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  	}
  
  	return persona_proc_adopt(p, persona,
-@@ -4333,6 +4571,7 @@ int
+@@ -4333,6 +4581,7 @@ int
  posix_spawn(proc_t ap, struct posix_spawn_args *uap, int32_t *retval)
  {
  	proc_t p = ap;
@@ -574,7 +865,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  	user_addr_t pid = uap->pid;
  	int ival[2];            /* dummy retval for setpgid() */
  	char *subsystem_root_path = NULL;
-@@ -4452,6 +4691,28 @@ posix_spawn(proc_t ap, struct posix_spawn_args *uap, int32_t *retval)
+@@ -4452,6 +4701,28 @@ posix_spawn(proc_t ap, struct posix_spawn_args *uap, int32_t *retval)
  			if ((error = copyin(px_args.attrp, &px_sa, px_sa_offset)) != 0) {
  				goto bad;
  			}
@@ -603,7 +894,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  
  			imgp->ip_px_sa = &px_sa;
  		}
-@@ -4891,6 +5152,7 @@ do_fork1:
+@@ -4891,6 +5162,7 @@ do_fork1:
  		struct kaudit_record *save_uu_ar = uthread->uu_ar;
  		uthread->uu_ar = NULL;
  #endif
@@ -611,7 +902,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  		error = exec_handle_file_actions(imgp,
  		    imgp->ip_px_sa != NULL ? px_sa.psa_flags : 0);
  #if CONFIG_AUDIT
-@@ -4912,6 +5174,7 @@ do_fork1:
+@@ -4912,6 +5184,7 @@ do_fork1:
  		struct kaudit_record *save_uu_ar = uthread->uu_ar;
  		uthread->uu_ar = NULL;
  #endif
@@ -619,7 +910,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  		error = exec_handle_port_actions(imgp, &port_actions);
  #if CONFIG_AUDIT
  		/* Restore the AUE_POSIX_SPAWN audit record. */
-@@ -4953,6 +5216,7 @@ do_fork1:
+@@ -4953,6 +5226,7 @@ do_fork1:
  				goto bad;
  			}
  
@@ -627,7 +918,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  			error = spawn_posix_cred_adopt(p, imgp->ip_px_pcred_info);
  			if (error != 0) {
  				goto bad;
-@@ -4974,6 +5238,7 @@ do_fork1:
+@@ -4974,6 +5248,7 @@ do_fork1:
  			 * to ensure that the new persona has access to the image/file
  			 * being executed.
  			 */
@@ -635,7 +926,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  			error = spawn_persona_adopt(p, imgp->ip_px_persona);
  			if (error != 0) {
  				goto bad;
-@@ -5052,6 +5317,7 @@ do_fork1:
+@@ -5052,6 +5327,7 @@ do_fork1:
  
  #if MAC_SPAWN   /* XXX */
  	if (uap->mac_p != USER_ADDR_NULL) {
@@ -643,7 +934,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  		error = mac_execve_enter(uap->mac_p, imgp);
  		if (error) {
  			goto bad;
-@@ -5063,6 +5329,7 @@ do_fork1:
+@@ -5063,6 +5339,7 @@ do_fork1:
  	 * Warning: If activation failed after point of no return, it returns error
  	 * as 0 and pretends the call succeeded.
  	 */
@@ -651,7 +942,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  	error = exec_activate_image(imgp);
  #if defined(HAS_APPLE_PAC)
  	const uint8_t disable_user_jop = imgp->ip_flags & IMGPF_NOJOP ? TRUE : FALSE;
-@@ -5219,6 +5486,10 @@ bad_px_sa:
+@@ -5219,6 +5496,10 @@ bad_px_sa:
  	}
  
  bad:
@@ -662,7 +953,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  
  	if (error == 0) {
  		/* reset delay idle sleep status if set */
-@@ -5282,6 +5553,7 @@ bad:
+@@ -5282,6 +5563,7 @@ bad:
  
  		/* Set task exception ports now that we can check entitlements */
  		if (imgp->ip_px_spa != NULL) {
@@ -670,7 +961,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  			error = exec_handle_exception_port_actions(imgp, &port_actions);
  		}
  
-@@ -5325,8 +5597,11 @@ bad:
+@@ -5325,8 +5607,11 @@ bad:
  				memlimit_options &= ~MEMLIMIT_INACTIVE_FATAL;
  				memlimit_active = -1;
  			}
@@ -682,7 +973,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  		}
  
  		/* Has jetsam relaunch behavior? */
-@@ -5358,6 +5633,7 @@ bad:
+@@ -5358,6 +5643,7 @@ bad:
  			task_set_thread_limit(new_task, (uint16_t)px_sa.psa_thread_limit);
  		}
  		if (error == 0 && imgp->ip_px_sa != NULL && px_sa.psa_conclave_mem_limit > 0) {
@@ -690,7 +981,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  			error = task_set_conclave_mem_limit_internal(new_task, px_sa.psa_conclave_mem_limit);
  		}
  
-@@ -5411,6 +5687,7 @@ bad:
+@@ -5411,6 +5697,7 @@ bad:
  		 * exec_activate_image because task_bank_init checks entitlements that
  		 * aren't loaded until subsequent calls (including exec_resettextvp).
  		 */
@@ -698,7 +989,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  		error = proc_transstart(p, 0, 0);
  
  		if (error == 0) {
-@@ -5473,6 +5750,7 @@ bad:
+@@ -5473,6 +5760,7 @@ bad:
  	if (error == 0 && imgp->ip_px_sa != NULL) {
  		struct _posix_spawnattr *psa = (struct _posix_spawnattr *) imgp->ip_px_sa;
  
@@ -706,7 +997,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  		error = exec_handle_spawnattr_policy(p, imgp->ip_new_thread, psa->psa_apptype, psa->psa_qos_clamp,
  		    psa->psa_darwin_role, &port_actions);
  	}
-@@ -5537,6 +5815,7 @@ bad:
+@@ -5537,6 +5825,7 @@ bad:
  	 * fire.
  	 */
  	if (error == 0) {
@@ -714,7 +1005,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  		error = process_signature(p, imgp);
  
  		/*
-@@ -5765,6 +6044,9 @@ bad:
+@@ -5765,6 +6054,9 @@ bad:
  #endif
  
  	assert(spawn_no_exec || exec_failure_reason == NULL);
@@ -724,7 +1015,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  	return error;
  }
  
-@@ -6724,16 +7006,145 @@ bad:
+@@ -6724,16 +7016,145 @@ bad:
   * Note:	The argument and environment vectors are user space pointers
   *		to arrays of user space pointers.
   */
@@ -870,7 +1161,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  	/*
  	 * Adjust space reserved for the path name by however much padding it
  	 * needs. Doing this here since we didn't know if this would be a 32-
-@@ -6897,6 +7308,114 @@ exec_extract_strings(struct image_params *imgp)
+@@ -6897,6 +7318,114 @@ exec_extract_strings(struct image_params *imgp)
  		imgp->ip_envc++;
  	}
  
@@ -985,7 +1276,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  	/* Save space for envv[] NULL terminator */
  	if (imgp->ip_argspace < new_ptr_size) {
  		error = E2BIG;
-@@ -7789,11 +8308,33 @@ handle_mac_transition:
+@@ -7789,11 +8318,33 @@ handle_mac_transition:
  	 * Also, ensure we always see a modified identity version (rdar://129775819).
  	 */
  	int previous_pid_version = proc_get_ro(p)->p_idversion;
@@ -1024,7 +1315,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  	task_set_uniqueid(proc_task(p));
  
  	/*
-@@ -8767,6 +9308,11 @@ process_signature(proc_t p, struct image_params *imgp)
+@@ -8767,6 +9318,11 @@ process_signature(proc_t p, struct image_params *imgp)
  	}
  
  done:
@@ -1238,12 +1529,16 @@ diff --git a/bsd/kern/kern_sig.c b/bsd/kern/kern_sig.c
 diff --git a/bsd/kern/kern_sysctl.c b/bsd/kern/kern_sysctl.c
 --- a/bsd/kern/kern_sysctl.c
 +++ b/bsd/kern/kern_sysctl.c
-@@ -2361,6 +2361,27 @@ sysctl_sysctl_bootargs
+@@ -2358,10 +2358,31 @@ sysctl_sysctl_bootargs
+ (__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+ {
+ 	int error;
 -	char buf[BOOT_LINE_LENGTH];
 +	char buf[2 * BOOT_LINE_LENGTH];         /* (the line, and the board's own arguments it does not name: below) */
 +	extern void hakios_board_bootargs_complete(char *line, size_t size);
-
+ 
  	strlcpy(buf, PE_boot_args(), BOOT_LINE_LENGTH);
+-	error = sysctl_io_string(req, buf, BOOT_LINE_LENGTH, 0, NULL);
 +	/*
 +	 * hakios: the root is a RAM disk (rd=mdN), and Darwin 26's launchd takes "rd=md0" in the boot-args
 +	 * for the restore environment: it then runs only the restore boot tasks (no keybagd --init, no
@@ -1264,10 +1559,10 @@ diff --git a/bsd/kern/kern_sysctl.c b/bsd/kern/kern_sysctl.c
 +	 * if given: user space reads this line for them too (the Metal plug-in's metal_gmem=1, a runner's checks).
 +	 */
 +	hakios_board_bootargs_complete(buf, sizeof(buf));
--	error = sysctl_io_string(req, buf, BOOT_LINE_LENGTH, 0, NULL);
 +	error = sysctl_io_string(req, buf, sizeof(buf), 0, NULL);
  	return error;
  }
+ 
 diff --git a/bsd/kern/lockdown_mode.c b/bsd/kern/lockdown_mode.c
 --- a/bsd/kern/lockdown_mode.c
 +++ b/bsd/kern/lockdown_mode.c
@@ -1336,6 +1631,38 @@ diff --git a/bsd/kern/ubc_subr.c b/bsd/kern/ubc_subr.c
  	if (blob->csb_entitlements != NULL) {
  		amfi->OSEntitlements_invalidate(blob->csb_entitlements);
  		osobject_release(blob->csb_entitlements);
+diff --git a/bsd/sys/event_private.h b/bsd/sys/event_private.h
+--- a/bsd/sys/event_private.h
++++ b/bsd/sys/event_private.h
+@@ -269,7 +269,16 @@ typedef uint64_t kqueue_id_t;
+ #define NOTE_WL_END_OWNERSHIP    0x00000020
+ #define NOTE_WL_DISCOVER_OWNER   0x00000080
+ #define NOTE_WL_IGNORE_ESTALE    0x00000100
+-#define NOTE_WL_UPDATES_MASK     0x000001f0 /* Mask of all the [in] updates above */
++/*
++ * A hint (iOS 27's libdispatch, xnu-13432): a SYNC_WAKE | DISCOVER_OWNER that tells who owns the
++ * workloop -- a sync waiter's word about the owner of an inner queue held without contention -- and
++ * leaves no knote behind. On an existing knote it changes nothing. An owner known only from a hint is
++ * forgotten by the next thread request that does not discover one, and confirmed by a plain discover.
++ * Without this a hinted knote stayed armed as "woken" and that thread's next SYNC_WAIT returned at
++ * once: the waiter went on with a queue it did not own.
++ */
++#define NOTE_WL_DISCOVER_HINT    0x00000200
++#define NOTE_WL_UPDATES_MASK     0x000003f0 /* Mask of all the [in] updates above */
+ 
+ #define NOTE_WL_UPDATE_OWNER     0 /* ... compatibility define ... */
+ 
+diff --git a/bsd/sys/eventvar.h b/bsd/sys/eventvar.h
+--- a/bsd/sys/eventvar.h
++++ b/bsd/sys/eventvar.h
+@@ -356,6 +356,7 @@ struct kqworkloop {
+ 	os_ref_atomic_t     kqwl_retains;                 /* retain references */
+ 	thread_qos_t        kqwl_wakeup_qos;              /* QoS/override woke */
+ 	_Atomic uint8_t     kqwl_iotier_override;         /* iotier override */
++	bool                kqwl_owner_hint;              /* kqwl_owner known only from NOTE_WL_DISCOVER_HINT */
+ 
+ #if CONFIG_PREADOPT_TG
+ 	/* The point of the kqwl_preadopt_tg_needs_redrive bit is to be able to
 diff --git a/bsd/sys/spawn_internal.h b/bsd/sys/spawn_internal.h
 --- a/bsd/sys/spawn_internal.h
 +++ b/bsd/sys/spawn_internal.h

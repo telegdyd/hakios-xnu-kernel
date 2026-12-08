@@ -1344,7 +1344,20 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  	}
  
  	return dec;
-@@ -2684,8 +2826,9 @@ _enable_timebase_event_stream(uint32_t bit_index)
+@@ -2677,6 +2819,12 @@ _enable_timebase_event_stream(uint32_t bit_index)
+ 
+ 	uint64_t cntkctl = __builtin_arm_rsr64(KERNEL_CNTKCTL_EL1);
+ 
++	/*
++	 * hakios: the register comes from Linux, which left its own event-stream index and EL0's access
++	 * to the counter in it; OR-ing ours on top of that kept both.  Start from none of either.
++	 */
++	cntkctl &= ~(uint64_t)(CNTKCTL_EL1_EVENTI_MASK | CNTKCTL_EL1_PL0PCTEN | CNTKCTL_EL1_PL0VCTEN |
++	    CNTKCTL_EL1_PL0VTEN | CNTKCTL_EL1_PL0PTEN);
+ 	cntkctl |= (bit_index << CNTKCTL_EL1_EVENTI_SHIFT);
+ 	cntkctl |= CNTKCTL_EL1_EVNTEN;
+ 	cntkctl |= CNTKCTL_EL1_EVENTDIR; /* 1->0; why not? */
+@@ -2684,8 +2832,9 @@ _enable_timebase_event_stream(uint32_t bit_index)
  	/*
  	 * If the SOC supports it (and it isn't broken), enable
  	 * EL0 access to the timebase registers.
@@ -1355,7 +1368,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  		cntkctl |= (CNTKCTL_EL1_PL0PCTEN | CNTKCTL_EL1_PL0VCTEN);
  	}
  
-@@ -2708,11 +2851,19 @@ _enable_virtual_timer(void)
+@@ -2708,11 +2857,19 @@ _enable_virtual_timer(void)
  	uint64_t cntvctl = CNTV_CTL_EL0_ENABLE; /* One wants to use 32 bits, but "mrs" prefers it this way */
  
  	__builtin_arm_wsr64(KERNEL_CNTV_CTL_EL0, cntvctl);
@@ -1375,7 +1388,18 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  }
  
  void
-@@ -3394,6 +3545,17 @@ ml_unsafe_kernel_text_init(void)
+@@ -2762,6 +2919,10 @@ wfe_timeout_configure(void)
+ 		events_per_sec = USEC_PER_SEC;
+ 	}
+ 	ticks_per_sec = gPEClockFrequencyInfo.timebase_frequency_hz;
++	if (ml_timebase_scaled()) {
++		/* hakios: the event stream watches the counter's own bits, not the 24 MHz timebase's */
++		ticks_per_sec = ticks_per_sec / ml_timebase_num * ml_timebase_den;
++	}
+ 	ticks_per_event = ticks_per_sec / events_per_sec;
+ 
+ 	/* Bit index of next power of two greater than ticks_per_event */
+@@ -3394,6 +3555,17 @@ ml_unsafe_kernel_text_init(void)
  	    size == sizeof(int)) {
  		_unsafe_kernel_text_initialized = true;
  		_unsafe_kernel_text = (0 == *(const int *)value);
@@ -2607,7 +2631,7 @@ diff --git a/pexpert/gen/bootargs.c b/pexpert/gen/bootargs.c
 diff --git a/pexpert/pexpert/arm64/board_config.h b/pexpert/pexpert/arm64/board_config.h
 --- a/pexpert/pexpert/arm64/board_config.h
 +++ b/pexpert/pexpert/arm64/board_config.h
-@@ -304,6 +304,17 @@
+@@ -304,6 +304,19 @@
  
  
  
@@ -2616,7 +2640,9 @@ diff --git a/pexpert/pexpert/arm64/board_config.h b/pexpert/pexpert/arm64/board_
 +
 +#define MAX_L2_CLINE                   6
 +#define MAX_CPUS                       8 /* QEMU virt / standard ARMv9 bring-up */
-+#define MAX_CPU_CLUSTERS               1
++/* (two: a phone's efficiency and performance cores, "cluster-type" E and P in the loader's device tree -- what the Edge
++ * scheduler places threads by (BCM2837.h: __ARM_AMP__); one where every core is alike, QEMU's) */
++#define MAX_CPU_CLUSTERS               2
 +
 +#define CORE_NCTRS                     8 /* Placeholder; KPC is not enabled for this target */
 +#endif  /* ARM64_BOARD_CONFIG_BCM2837 */
@@ -2628,17 +2654,15 @@ diff --git a/pexpert/pexpert/arm64/board_config.h b/pexpert/pexpert/arm64/board_
 diff --git a/pexpert/pexpert/arm64/boot.h b/pexpert/pexpert/arm64/boot.h
 --- a/pexpert/pexpert/arm64/boot.h
 +++ b/pexpert/pexpert/arm64/boot.h
-@@ -15,7 +15,12 @@
+@@ -15,6 +15,11 @@
  #include <pexpert/arm/consistent_debug.h>
  #include <pexpert/arm/protos.h>
  
--#define BOOT_LINE_LENGTH 1024
 +/*
-+ * hakios: 608, as before xnu-12377: the layout the resident loader (darwin-renoir xnuloader/loader.c)
-+ * fills in. At 1024 the kernel read bootFlags and memSizeActual 416 bytes past what the loader wrote,
-+ * and sized everything from garbage (thread_max < 0, sys_ulock.c assertion).
++ * hakios: 1024, xnu-12377's own, as the loader (arch/arm64/boot/src/xnu.h) fills it in: the two must agree, or the
++ * kernel reads bootFlags and memSizeActual where the loader wrote none and sizes everything from garbage (thread_max < 0,
++ * sys_ulock.c assertion). 608 before, the older loader's layout: a run's arguments outgrew it.
 + */
-+#define BOOT_LINE_LENGTH 608
+ #define BOOT_LINE_LENGTH 1024
  
  /*
-  * Video information..

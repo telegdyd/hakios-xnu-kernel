@@ -186,6 +186,9 @@ public:
         uint32_t tileLoads = 0, tileStores = 0;   // event blits, carried out between memory and the model's GMEM
         uint32_t tileClears = 0;    // ...and clears in GMEM
         uint32_t binningPasses = 0, binnedDraws = 0, binData = 0;   // binning passes, the draws in them, tiles told their streams
+        uint32_t condSkipped = 0;   // CP_COND_REG_EXEC bodies left out, their predicate false (a tile's conditional load or store)
+        uint32_t groupsSet = 0;     // draw-state groups set (CP_SET_DRAW_STATE)
+        uint32_t skippedDraws = 0;   // draws of tiles left out (setSkipInTiles)
         uint64_t storedPixels = 0;  // pixels the stores wrote: the whole target once, granule padding included, when the tiles tile it
         uint32_t groupsRun = 0;     // draw-state group blocks run (at a draw, or at once by LOAD_IMMED)
         std::vector<std::pair<uint32_t, uint32_t>> lastSubmitBos;   // the last submission's buffers: handle and flags, in its order
@@ -255,6 +258,16 @@ public:
     void dirtyNextBuffers(uint32_t n);
     void pause();
     void resume();
+    // what each binning pass leaves in every pipe's VSC_STATE (a bit for each bin a primitive reaches; nothing is
+    // rasterized here, so the fake does not work it out): every bin by default, 0 for a pass that reaches none
+    void setVscVisible(uint32_t bits) { vscVisible_ = bits; }
+    // the draws of a tile left out as the hardware leaves out those a tile's visibility stream does not have: the Nth
+    // draw of each tile (N mod 32) is skipped when bit N of MASK is set -- neither its draw-state groups run nor the
+    // draw itself. And what each draw drawn in a tile found (DrawSeen: the tile, its place in the tile, a hash of every
+    // register and of both stages' loads), to set a stream that skips beside one that does not
+    void setSkipInTiles(uint32_t mask) { skipInTiles_ = mask; }
+    struct DrawSeen { uint32_t tile, draw; uint64_t state; std::map<uint32_t, uint32_t> regs; };
+    std::vector<DrawSeen> drawsSeen();
 
     // what the kernel says about this GPU, for the fake to say the same and for a test to check it does
     static constexpr uint64_t kChipId = 0x06030500;      // dt qcom,chipid: an A635-family part, "Adreno 7c+ Gen 3" to Mesa
@@ -427,6 +440,12 @@ private:
     bool gen7Thread_ = false, gen7ComputeDirty_ = false, gen7BlitDirty_ = false;
     bool gen7BatchReady(bool draw = false);
     bool gen7DrawReady();
+    uint32_t skipInTiles_ = 0, tileDraws_ = 0;   // setSkipInTiles; the draws met in this tile so far
+    std::vector<DrawSeen> seen_;
+    uint64_t stateHash() const;
+    bool tileDraw(int depth);   // a draw in a tile: false when it is skipped (setSkipInTiles), with its groups
+    uint32_t vscVisible_ = ~0u;   // setVscVisible
+    bool predicate_ = false, predicateSet_ = false;   // CP_REG_TEST's result, for CP_COND_REG_EXEC
     bool tileState(uint32_t* binW, uint32_t* binH, uint32_t win[4]);
     bool eventBlit();
     uint64_t alwaysOn_ = 0;     // CP_ALWAYS_ON_COUNTER as the fake keeps it: one more at each CP_REG_TO_MEM of it

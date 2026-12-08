@@ -1516,18 +1516,27 @@ bool FakeGpu::eventBlit() {
         fault(text("RB_BLIT_INFO %#llx: a load, a store or a clear is what this GPU model runs", info));
         return false;
     }
+    // the bins' samples (RB_BLIT_GMEM_MSAA_CNTL): a pixel in GMEM is that many of the format's pixels side by side
+    const uint32_t gmemMsaa = reg(REG_A6XX_RB_BLIT_GMEM_MSAA_CNTL);
+    const uint32_t gs = 1u << fieldOf(gmemMsaa, A6XX_RB_BLIT_GMEM_MSAA_CNTL_SAMPLES__MASK, A6XX_RB_BLIT_GMEM_MSAA_CNTL_SAMPLES__SHIFT);
+    if ((gmemMsaa & ~A6XX_RB_BLIT_GMEM_MSAA_CNTL_SAMPLES__MASK) != 0 || gs > 4) {
+        fault(text("RB_BLIT_GMEM_MSAA_CNTL %#llx: 1, 2 or 4 samples and nothing else", gmemMsaa));
+        return false;
+    }
     if (type == BLIT_EVENT_CLEAR) {
         // the tile's part of the blit scissor in GMEM filled with RB_BLIT_CLEAR_COLOR as the base format packs it (all
-        // four components: a partial mask is not what this driver writes)
-        const uint32_t cbpp = bytesPerPixel(fieldOf(reg(REG_A6XX_RB_BLIT_DST_INFO), A6XX_RB_BLIT_DST_INFO_COLOR_FORMAT__MASK, A6XX_RB_BLIT_DST_INFO_COLOR_FORMAT__SHIFT));
+        // four components: a partial mask is not what this driver writes), every sample
+        const uint32_t cbpp = bytesPerPixel(fieldOf(reg(REG_A6XX_RB_BLIT_DST_INFO), A6XX_RB_BLIT_DST_INFO_COLOR_FORMAT__MASK, A6XX_RB_BLIT_DST_INFO_COLOR_FORMAT__SHIFT)) * gs;
         const uint32_t cbase = reg(REG_A6XX_RB_BLIT_BASE_GMEM), stl = reg(REG_A6XX_RB_BLIT_SCISSOR_TL), sbr = reg(REG_A6XX_RB_BLIT_SCISSOR_BR);
         if (cbpp == 0 || cbpp > 16 || fieldOf(info, A6XX_RB_BLIT_INFO_CLEAR_MASK__MASK, A6XX_RB_BLIT_INFO_CLEAR_MASK__SHIFT) != 0xf ||
             uint64_t(cbase) + uint64_t(binW) * binH * cbpp > gmem_.size()) {
             fault(text("a GMEM clear of %llu-byte pixels at %#llx: a known format, mask 0xf, inside GMEM", cbpp, cbase));
             return false;
         }
-        uint32_t words[4];
+        uint32_t words[16];
+        const uint32_t fbpp = cbpp / gs;
         for (int k = 0; k < 4; k++) words[k] = reg(REG_A6XX_RB_BLIT_CLEAR_COLOR_DW0 + k);
+        for (uint32_t k = 1; k < gs; k++) memcpy(reinterpret_cast<uint8_t*>(words) + k * fbpp, words, fbpp);
         const uint32_t x1 = std::max(win[0], stl & 0x3fff), y1 = std::max(win[1], stl >> 16 & 0x3fff);
         const uint32_t x2 = std::min(win[2], sbr & 0x3fff), y2 = std::min(win[3], sbr >> 16 & 0x3fff);
         for (uint32_t y = y1; x1 <= x2 && y <= y2; y++) {
@@ -1547,9 +1556,15 @@ bool FakeGpu::eventBlit() {
     const bool ubwc = dtile == TILE6_3 && (dstInfo & A6XX_RB_BLIT_DST_INFO_FLAGS) != 0 &&
                       fieldOf(dstInfo, A6XX_RB_BLIT_DST_INFO_COLOR_FORMAT__MASK, A6XX_RB_BLIT_DST_INFO_COLOR_FORMAT__SHIFT) == FMT6_8_8_8_8_UNORM &&
                       fieldOf(dstInfo, A6XX_RB_BLIT_DST_INFO_COLOR_SWAP__MASK, A6XX_RB_BLIT_DST_INFO_COLOR_SWAP__SHIFT) == WZYX;
+    // the destination's samples: as many as the bins' (a load or a store sample for sample), or one from more (a store
+    // that resolves: each pixel's samples averaged, channel by channel -- 4-byte unorm formats, what is resolved here)
+    const uint32_t ds = 1u << fieldOf(dstInfo, A6XX_RB_BLIT_DST_INFO_SAMPLES__MASK, A6XX_RB_BLIT_DST_INFO_SAMPLES__SHIFT);
+    const bool resolving = ds == 1 && gs > 1;
     if (bpp == 0 || (dtile != TILE6_LINEAR && !ubwc) || (dtile == TILE6_LINEAR && (dstInfo & A6XX_RB_BLIT_DST_INFO_FLAGS) != 0) ||
-        reg(REG_A6XX_RB_BLIT_GMEM_MSAA_CNTL) != 0) {
-        fault(text("RB_BLIT_DST_INFO %#llx: a linear, single-sampled destination of a known format, or an RGBA8 UBWC one (TILE6_3, FLAGS, WZYX)", dstInfo));
+        (ds != gs && !resolving) || (resolving && (type != BLIT_EVENT_STORE || bpp != 4 || (info & A6XX_RB_BLIT_INFO_SAMPLE_0) != 0)) ||
+        (ubwc && gs != 1 && !resolving)) {
+        fault(text("RB_BLIT_DST_INFO %#llx: a linear destination of a known format, or an RGBA8 UBWC one (TILE6_3, FLAGS, WZYX), of the bins' ", dstInfo) +
+              text("%llu samples, or a 4-byte one of one sample stored from more (a resolve)", gs));
         return false;
     }
     Ubwc* image = nullptr;
@@ -1564,10 +1579,11 @@ bool FakeGpu::eventBlit() {
     const uint32_t x1 = std::max(win[0], stl & 0x3fff), y1 = std::max(win[1], stl >> 16 & 0x3fff);
     const uint32_t x2 = std::min(win[2], sbr & 0x3fff), y2 = std::min(win[3], sbr >> 16 & 0x3fff);
     if (x1 > x2 || y1 > y2) return true;
-    const uint64_t rowBytes = uint64_t(x2 - x1 + 1) * bpp;
+    const uint64_t rowBytes = uint64_t(x2 - x1 + 1) * bpp * ds;   // (in memory: the destination's samples)
+    const uint64_t gpix = uint64_t(bpp) * gs;                      // (a pixel in GMEM: the bins' samples)
     const bool swapBR = bpp == 4 && fieldOf(dstInfo, A6XX_RB_BLIT_DST_INFO_COLOR_SWAP__MASK, A6XX_RB_BLIT_DST_INFO_COLOR_SWAP__SHIFT) == WXYZ &&
                         fieldOf(dstInfo, A6XX_RB_BLIT_DST_INFO_COLOR_FORMAT__MASK, A6XX_RB_BLIT_DST_INFO_COLOR_FORMAT__SHIFT) == FMT6_8_8_8_8_UNORM;
-    if (uint64_t(gbase) + uint64_t(binW) * binH * bpp > gmem_.size() || pitch < rowBytes) {
+    if (uint64_t(gbase) + uint64_t(binW) * binH * gpix > gmem_.size() || pitch < rowBytes) {
         fault("an event blit past GMEM's end, or a destination pitch shorter than its rows");
         return false;
     }
@@ -1577,11 +1593,22 @@ bool FakeGpu::eventBlit() {
             fault(text("an event blit's row %llu at %#llx: outside every buffer", y, dst + uint64_t(y) * pitch));
             return false;
         }
-        uint8_t* g = gmem_.data() + gbase + (uint64_t(y - win[1]) * binW + (x1 - win[0])) * bpp;
+        uint8_t* g = gmem_.data() + gbase + (uint64_t(y - win[1]) * binW + (x1 - win[0])) * gpix;
         // (GMEM holds the components in the RB's order, RGBA: a BGRA target's swap is undone by the load and redone by
         // the store -- what a Clear in the tile, packed RGBA, needs to come out as the 2D engine's fill does)
         uint8_t* to = type == BLIT_EVENT_LOAD ? g : m;
-        memcpy(to, type == BLIT_EVENT_LOAD ? m : g, rowBytes);
+        if (resolving) {
+            // the mean of the pixel's samples, byte by byte (each a unorm channel), rounded to nearest, as the 2D engine's resolve here
+            for (uint32_t x = 0; x <= x2 - x1; x++) {
+                for (uint32_t c = 0; c < bpp; c++) {
+                    uint32_t sum = 0;
+                    for (uint32_t k = 0; k < gs; k++) sum += g[x * gpix + k * bpp + c];
+                    m[x * bpp + c] = uint8_t((sum + gs / 2) / gs);
+                }
+            }
+        } else {
+            memcpy(to, type == BLIT_EVENT_LOAD ? m : g, rowBytes);
+        }
         for (uint64_t o = 0; swapBR && o < rowBytes; o += 4) std::swap(to[o], to[o + 2]);
         // (a UBWC image's row decompressed into the bin -- zeros where nothing wrote the image -- or the bin's
         // compressed into it)
@@ -1825,7 +1852,7 @@ bool FakeGpu::execDraw(const uint32_t* p, uint32_t count) {
         // bins of the targets written apart -- gmemSpans, checked below; a sysmem draw has none)
         if (inTile_) {
             gmemSpans[t][0] = reg(regRbMrt(REG_A6XX_RB_MRT_BASE_GMEM, t));
-            gmemSpans[t][1] = gmemSpans[t][0] + uint64_t(binW) * binH * bpp;
+            gmemSpans[t][1] = gmemSpans[t][0] + uint64_t(binW) * binH * bpp * d.samples;
         } else if (reg(regRbMrt(REG_A6XX_RB_MRT_BASE_GMEM, t)) != 0) {
             fault("RB_MRT_BASE_GMEM[" + which + "] " + text("is %#llx: a sysmem draw has no GMEM base", reg(regRbMrt(REG_A6XX_RB_MRT_BASE_GMEM, t))));
             return false;
@@ -2368,6 +2395,29 @@ bool FakeGpu::execDraw(const uint32_t* p, uint32_t count) {
                 fault(text("RB_CCU_CNTL (%#llx) in a tile: not written after a WFI", ccu));
                 return false;
             }
+            // (the depth's and the separate stencil's bins likewise: below the colour cache, apart from the written targets')
+            {
+                uint32_t bw = 0, bh = 0, w4[4] = {};
+                const bool depthOn = fieldOf(reg(REG_A6XX_RB_DEPTH_BUFFER_INFO), A6XX_RB_DEPTH_BUFFER_INFO_DEPTH_FORMAT__MASK, 0) != DEPTH6_NONE;
+                const bool stencilOn = (reg(REG_A6XX_RB_STENCIL_INFO) & A6XX_RB_STENCIL_INFO_SEPARATE_STENCIL) != 0;
+                if ((depthOn || stencilOn) && tileState(&bw, &bh, w4)) {
+                    uint64_t zs[2][2] = {{reg(REG_A6XX_RB_DEPTH_BUFFER_INFO + 5), 0}, {reg(REG_A6XX_RB_STENCIL_INFO + 5), 0}};
+                    zs[0][1] = depthOn ? zs[0][0] + uint64_t(bw) * bh * 4 * d.samples : 0;
+                    zs[1][1] = stencilOn ? zs[1][0] + uint64_t(bw) * bh * d.samples : 0;
+                    for (uint32_t k = 0; k < 2; k++) {
+                        if (zs[k][1] == 0) continue;
+                        bool overlaps = zs[k][1] > at || (k == 1 && zs[0][1] != 0 && zs[0][0] < zs[1][1] && zs[1][0] < zs[0][1]);
+                        for (uint32_t t = 0; t < d.mrtCount; t++) {
+                            if (((unwrittenMask >> t) & 1) == 0 && gmemSpans[t][0] < zs[k][1] && zs[k][0] < gmemSpans[t][1]) overlaps = true;
+                        }
+                        if (overlaps) {
+                            fault(std::string(k == 0 ? "the depth's" : "the stencil's") + " bin in GMEM, " + text("%#llx to ", zs[k][0]) +
+                                  text("%#llx: into the colour cache or over another attachment's bin", zs[k][1]));
+                            return false;
+                        }
+                    }
+                }
+            }
             for (uint32_t t = 0; t < d.mrtCount; t++) {
                 if (gmemSpans[t][1] > at) {
                     fault(text("RB_MRT_BASE_GMEM[%llu]: a bin to %#llx, ", t, gmemSpans[t][1]) + text("into the CCU's colour cache at %#llx", at));
@@ -2401,6 +2451,58 @@ bool FakeGpu::execDraw(const uint32_t* p, uint32_t count) {
     vs_.consts.clear();
     fs_.consts.clear();
     return true;
+}
+
+bool FakeGpu::tileDraw(int) {
+    if (!inTile_ || binning_) return true;
+    const uint32_t n = tileDraws_++;
+    if ((skipInTiles_ >> (n % 32)) & 1) {
+        stats_.skippedDraws++;
+        return false;
+    }
+    return true;
+}
+
+// every register as it stands and both stages' loads, hashed (FNV-1a): what a draw finds
+uint64_t FakeGpu::stateHash() const {
+    using namespace a6xx;
+    uint64_t h = 0xcbf29ce484222325ull;
+    auto mix = [&](uint64_t v) {
+        for (int i = 0; i < 8; i++) h = (h ^ ((v >> (8 * i)) & 0xff)) * 0x100000001b3ull;
+    };
+    // (a program's words, not where they were put: where the queue put them depends on what it was given before)
+    auto code = [&](uint64_t a) {
+        const uint8_t* m = const_cast<FakeGpu*>(this)->at(a, 64);
+        for (int i = 0; m != nullptr && i < 64; i++) mix(m[i]);
+    };
+    auto reg64 = [&](uint32_t r) {
+        auto lo = regs_.find(r), hi = regs_.find(r + 1);
+        return (lo != regs_.end() ? uint64_t(lo->second) : 0) | (hi != regs_.end() ? uint64_t(hi->second) << 32 : 0);
+    };
+    for (const auto& [r, v] : regs_) {
+        if (r >= 0x0c00 && r < 0x0d00) continue;   // (the VSC's: the pass's visibility streams, where the queue put them)
+        if (r == REG_A6XX_SP_VS_OBJ_START || r == REG_A6XX_SP_VS_OBJ_START + 1 || r == REG_A6XX_SP_FS_OBJ_START || r == REG_A6XX_SP_FS_OBJ_START + 1) continue;
+        mix(r);
+        mix(v);
+    }
+    code(reg64(REG_A6XX_SP_VS_OBJ_START));
+    code(reg64(REG_A6XX_SP_FS_OBJ_START));
+    for (const StageLoads* st : {&vs_, &fs_}) {
+        mix(st->programLoaded), mix(st->programUnits), mix(st->sampLoaded), mix(st->texLoaded);
+        if (st->programLoaded) code(st->programFrom);
+        mix(st->sampFrom), mix(st->texFrom), mix(st->sampUnits), mix(st->texUnits);
+        for (const ConstLoad& c : st->consts) {
+            mix(c.dstOffVec4), mix(c.units), mix(c.direct);
+            for (uint32_t w : c.words) mix(w);
+        }
+        for (const UboDescriptor& u : st->ubos) mix(u.base), mix(u.vec4s);
+    }
+    return h;
+}
+
+std::vector<FakeGpu::DrawSeen> FakeGpu::drawsSeen() {
+    std::lock_guard<std::mutex> g(lock_);
+    return seen_;
 }
 
 // the packets from ADDRESS on, WORDS of them; false on a fault (the submission stops there)
@@ -2558,6 +2660,7 @@ bool FakeGpu::executeWords(const uint32_t* w, uint32_t words, int depth) {
                     }
                     binning_ = true;
                     stats_.binningPasses++;
+                    for (uint32_t pipe = 0; pipe < kNumVscPipes; pipe++) regs_[REG_A6XX_VSC_STATE_REG(pipe)] = vscVisible_;
                 }
                 // a GMEM tile: within a pass begun (the head's marker), ended by RM6_BIN_RENDER_END before the next
                 if (fieldOf(p[0], A6XX_CP_SET_MARKER_0_MODE__MASK, A6XX_CP_SET_MARKER_0_MODE__SHIFT) == RM6_BIN_RENDER_START) {
@@ -2568,6 +2671,7 @@ bool FakeGpu::executeWords(const uint32_t* w, uint32_t words, int depth) {
                     inTile_ = true;
                     binning_ = false;
                     stats_.tiles++;
+                    tileDraws_ = 0;
                     // (GMEM holds whatever the last tile left; a pattern no target here holds, so a store without its load shows)
                     std::fill(gmem_.begin(), gmem_.end(), uint8_t(0xcd));
                 }
@@ -2620,6 +2724,43 @@ bool FakeGpu::executeWords(const uint32_t* w, uint32_t words, int depth) {
                 stats_.binData++;
                 break;
             }
+            case CP_REG_TEST: {
+                // a register's bit into the predicate (the one form modelled: a VSC_STATE register, read from the
+                // register file, the predicate CP_COND_REG_EXEC's PRED_TEST reads -- tu6_emit_cond_for_load_stores)
+                const uint32_t r = p[0] & 0x3ffffu;
+                if (h.count != 1 || (p[0] & (1u << 18 | 0xfcu << 24)) != 0 || r < REG_A6XX_VSC_STATE_REG(0) || r >= REG_A6XX_VSC_STATE_REG(kNumVscPipes)) {
+                    fault("CP_REG_TEST not of 1 word, or not of a VSC_STATE register's bit into the predicate (the one form modelled)");
+                    return false;
+                }
+                predicate_ = ((regs_[r] >> ((p[0] >> 20) & 31u)) & 1u) != 0;
+                predicateSet_ = true;
+                break;
+            }
+            case CP_COND_REG_EXEC: {
+                // PRED_TEST: the next DWORDS words run only if the predicate holds; they must end on a packet's end
+                if (h.count != 2 || p[0] != kCondRegExecPredTest || !predicateSet_) {
+                    fault("CP_COND_REG_EXEC not of 2 words, not in PRED_TEST mode, or before any CP_REG_TEST");
+                    return false;
+                }
+                const uint32_t body = p[1], from = i + 1 + h.count;
+                if (body > words - from) {
+                    fault("CP_COND_REG_EXEC over more words than the stream has left");
+                    return false;
+                }
+                for (uint32_t k = from; k < from + body;) {
+                    const pm4::Header b = readHeader(w[k]);
+                    if (b.kind == pm4::Header::kBad || b.count > from + body - k - 1) {
+                        fault("CP_COND_REG_EXEC's words do not end on a packet's end");
+                        return false;
+                    }
+                    k += 1 + b.count;
+                }
+                if (!predicate_) {
+                    stats_.condSkipped++;
+                    i += body;   // (and the packet itself, below)
+                }
+                break;
+            }
             case CP_COND_WRITE5: {
                 // a register (POLL 0) or word compared with REF under MASK; the word at the write address set when true
                 if (h.count != 8 || (p[0] & 7u) != WRITE_GE || ((p[0] >> 4) & 3u) != POLL_REGISTER || (p[0] & (1u << 8)) == 0) {
@@ -2651,10 +2792,12 @@ bool FakeGpu::executeWords(const uint32_t* w, uint32_t words, int depth) {
                 if (!setDrawState(p, h.count)) return false;
                 break;
             case CP_DRAW_INDIRECT_MULTI: {
-                if (!runGroups()) return false;
                 // one draw (DRAW_COUNT 1), its words read from memory as the packet runs (tu_CmdDrawIndirect's layout:
                 // Vulkan's draw commands, Metal's indirect arguments): the CP sets VFD_INDEX_OFFSET and
                 // VFD_INSTANCE_START_OFFSET from them and the draw goes on as CP_DRAW_INDX_OFFSET's would, checked the same
+                if (!tileDraw(depth)) break;
+                if (!runGroups()) return false;
+                if (inTile_ && !binning_) seen_.push_back(DrawSeen{stats_.tiles, tileDraws_ - 1, stateHash(), regs_});
                 const uint32_t op = p[1] & 0xfu;
                 const bool indexed = op == INDIRECT_OP_INDEXED;
                 if ((op != INDIRECT_OP_NORMAL && !indexed) || h.count != (indexed ? 9u : 6u) || p[2] != 1) {
@@ -2687,9 +2830,11 @@ bool FakeGpu::executeWords(const uint32_t* w, uint32_t words, int depth) {
                 break;
             }
             case CP_DRAW_INDX_OFFSET:
+                if (!tileDraw(depth)) break;
                 if (!runGroups() || !execDraw(p, h.count)) {
                     return false;
                 }
+                if (inTile_ && !binning_) seen_.push_back(DrawSeen{stats_.tiles, tileDraws_ - 1, stateHash(), regs_});
                 break;
             case CP_BLIT:
                 if (!execBlit(p, h.count)) {
@@ -3007,6 +3152,7 @@ bool FakeGpu::setDrawState(const uint32_t* p, uint32_t count) {
             return false;
         }
         g.active = true;
+        stats_.groupsSet++;
         g.count = n;
         g.address = address;
         g.mask = mask;
@@ -3394,7 +3540,7 @@ void FakeGpu::run(const Job& job) {
     gfxIbosLoaded_ = false;
     gfxIbosFrom_ = 0;
     gfxIboUnits_ = 0;
-    passBegun_ = ccuCntlWritten_ = ccuCntlAfterWfi_ = lastWasWfi_ = inTile_ = binning_ = false;
+    passBegun_ = ccuCntlWritten_ = ccuCntlAfterWfi_ = lastWasWfi_ = inTile_ = binning_ = predicate_ = predicateSet_ = false;
     std::fill(std::begin(pseudo_), std::end(pseudo_), 0);   // (a submission sets its own: the kernel saves none across owners)
     drawsInSubmission_ = drawsWithoutCcuFlush_ = drawsWithoutCacheFlush_ = drawsWithoutDepthFlush_ = 0;
     written_.clear();

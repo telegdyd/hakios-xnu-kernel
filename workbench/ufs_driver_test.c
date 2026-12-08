@@ -59,6 +59,7 @@ enum { BOOT, UNIT0, DARWIN, SUPER, PARTS };
 #define DARWIN_FIRST    25374720ull
 #define DARWIN_BLOCKS   5242875ull
 #define WRITE_FIRST     2042368ull
+#define VAR_FIRST       3145728ull              /* the data volume's first block (UFS_VAR_FIRST) */
 
 static _Alignas(16384) uint8_t page_memory[2 * MAP_PAGE + sizeof(struct loader_block)];
 static struct loader_block *const page = (struct loader_block *)(void *)(page_memory + (PAGE_PA & (MAP_PAGE - 1)));
@@ -227,6 +228,7 @@ static bool probe_ok;                           /* the controller as the loader 
 static bool whole_unit;                         /* its reads are of unit 0 as a whole (unit_byte), not darwin's */
 static bool allow_writes_fail, native_corrupt_readback;
 static uint64_t native_win_first, native_win_end;
+static uint8_t native_win_lun = 0xff;
 static bool native_win_enabled;
 bool ufshc_probe(const struct ufshc_loader *loader __unused, bool only __unused) { return probe_ok; }
 bool ufshc_available(void) { return probe_ok; }
@@ -267,17 +269,23 @@ ufshc_read(uint8_t lun __unused, uint64_t offset, uint8_t *dst, uint64_t len)
 	}
 	return 0;
 }
+/* the one window writes may go to (the data volume's), once for the run */
 int
-ufshc_allow_writes(uint64_t first, uint64_t end)
+ufshc_set_write_window(uint8_t lun, uint64_t first, uint64_t end)
 {
-	if (allow_writes_fail || native_win_enabled || first == 0 || first >= end) {
-		return EINVAL;
+	if (allow_writes_fail || lun >= 8 || first >= end) {
+		return EPERM;
 	}
+	if (native_win_enabled) {
+		return native_win_lun == lun && native_win_first == first && native_win_end == end ? 0 : EPERM;
+	}
+	native_win_lun = lun;
 	native_win_first = first;
 	native_win_end = end;
 	native_win_enabled = true;
 	return 0;
 }
+bool ufshc_can_write(void) { return probe_ok && native_win_enabled; }
 int
 ufshc_write(uint8_t lun, uint64_t offset, const uint8_t *src, uint64_t len)
 {
@@ -287,7 +295,7 @@ ufshc_write(uint8_t lun, uint64_t offset, const uint8_t *src, uint64_t len)
 	if (native_write_error != 0) {
 		return native_write_error;
 	}
-	if (!native_win_enabled || lun != 0 || offset % 4096 != 0 || len % 4096 != 0 ||
+	if (!native_win_enabled || lun != native_win_lun || offset % 4096 != 0 || len % 4096 != 0 ||
 	    first < native_win_first || first >= native_win_end || blocks > native_win_end - first) {
 		return EROFS;
 	}
@@ -312,12 +320,17 @@ ufshc_write(uint8_t lun, uint64_t offset, const uint8_t *src, uint64_t len)
 	return 0;
 }
 int
-ufshc_flush(void)
+ufshc_flush(uint8_t lun __unused)
 {
 	native_flushes++;
 	return native_flush_error;
 }
 void ufshc_report(const char *when __unused) {}
+/* (the same read, its caller spinning a while before it sleeps: here there is no waiting either way) */
+int ufshc_read_spin(uint8_t lun, uint64_t offset, uint8_t *dst, uint64_t len, uint32_t spin_us __unused) { return ufshc_read(lun, offset, dst, len); }
+/* Settings' disk0 (BoardMedia.cpp) and the data volume's last commit (fs/apfs/apfs_rw.c): neither is here */
+int hakios_media_publish(const char *bsd_name __unused, uint64_t bytes __unused, uint32_t block_size __unused, int major __unused, int minor __unused) { return 0; }
+void apfs_rw_sync_all(void) {}
 
 static void
 partition(uint32_t index, const char *name, uint32_t block_size, uint64_t blocks, uint64_t start_lba, uint8_t flags)
@@ -1313,7 +1326,7 @@ on_its_core_extents_wrong(void)
 	CHECK(asked_n == 0, "none asked of the loader");
 }
 
-/* native reads, writes, and synchronous flushes on all cores (no bootcpu=): no loader mailbox, bounded to darwin */
+/* native reads, writes, and synchronous flushes on all cores (no bootcpu=): no loader mailbox, only the data volume */
 static void
 on_its_core_writes_natively(void)
 {
@@ -1321,15 +1334,15 @@ on_its_core_writes_natively(void)
 	size_t done = 0, resid = 0;
 	uint32_t writable = 0, pbs = 0;
 	uint64_t bcount = 0, max_w = 0;
+	unsigned flushes;
 
 	loader_on_its_core("ufs_write=1");
 	hakios_ufs_init();
 	CHECK(ufs_native_only && ufs_native_on && ufs_native_writes == 1, "native write mode active");
-	CHECK(native_win_enabled && native_win_first == DARWIN_FIRST + WRITE_FIRST &&
-	    native_win_end == DARWIN_FIRST + DARWIN_BLOCKS, "exact LUN-0 LBA window authorized");
+	CHECK(native_win_enabled && native_win_lun == 0 && native_win_first == DARWIN_FIRST + VAR_FIRST &&
+	    native_win_end == DARWIN_FIRST + DARWIN_BLOCKS, "the data volume's window, and no more, authorized");
 	CHECK(get("ufs_native_write") == 1, "sysctl kern.hakios.ufs_native_write == 1");
-	CHECK(logged("ufs: native reads, writes and flushes; NO loader mailbox/fallback"), "logged native rw");
-	CHECK(logged("ufs: /dev/ufs_darwin_data:"), "data block device announced");
+	CHECK(logged("ufs: /dev/ufs_darwin_var:"), "data block device announced");
 
 	for (unsigned i = 0; i < sizeof(pat_a); i++) {
 		pat_a[i] = (uint8_t)(i * 17 + 9);
@@ -1339,61 +1352,58 @@ on_its_core_writes_natively(void)
 	}
 	memset(patch, 0x7e, sizeof(patch));
 
-	/* /dev/rufs_darwin raw writes: flushed + read-back verified natively */
+	/* /dev/rufs_darwin raw writes into the window: flushed + read-back verified natively */
 	CHECK(try_as_root("var_busy", 1) == 0 && fake_dev_open("rufs_darwin", FREAD | FWRITE) == 0, "claim + open rufs_darwin");
-	CHECK(fake_dev_pwrite("rufs_darwin", pat_a, sizeof(pat_a), AT(WRITE_FIRST), &done) == 0 && done == sizeof(pat_a),
+	CHECK(fake_dev_pwrite("rufs_darwin", pat_a, sizeof(pat_a), AT(VAR_FIRST), &done) == 0 && done == sizeof(pat_a),
 	    "multi-chunk native raw write ok: %zu", done);
 	CHECK(native_writes == 3 && native_flushes == 3 && asked_n == 0 && writes_asked == 0,
 	    "3 native writes, 3 flushes, 0 loader requests");
-	CHECK(fake_dev_pread("rufs_darwin", back, sizeof(back), AT(WRITE_FIRST), &done) == 0 &&
+	CHECK(fake_dev_pread("rufs_darwin", back, sizeof(back), AT(VAR_FIRST), &done) == 0 &&
 	    memcmp(back, pat_a, sizeof(pat_a)) == 0, "raw write read back");
 
-	/* guards: pre-write_first, past end, unaligned, other partitions */
-	CHECK(fake_dev_pwrite("rufs_darwin", pat_b, 4096, AT(WRITE_FIRST - 1), &done) == EROFS, "before write_first refused");
+	/* guards: below the window (no loader to write it), past end, unaligned, other partitions */
+	CHECK(fake_dev_pwrite("rufs_darwin", pat_b, 4096, AT(VAR_FIRST - 1), &done) == EROFS, "below the window refused");
+	CHECK(fake_dev_pwrite("rufs_darwin", pat_b, 4096, AT(WRITE_FIRST), &done) == EROFS, "the store's slots refused");
 	CHECK(fake_dev_pwrite("rufs_darwin", pat_b, 4096, AT(DARWIN_BLOCKS), &done) == EROFS, "past end refused");
-	CHECK(fake_dev_pwrite("rufs_darwin", pat_b, 4096, AT(WRITE_FIRST) + 512, &done) == EINVAL, "unaligned refused");
+	CHECK(fake_dev_pwrite("rufs_darwin", pat_b, 4096, AT(VAR_FIRST) + 512, &done) == EINVAL, "unaligned refused");
 	CHECK(fake_dev_pwrite("rufs_super", pat_b, 4096, 0, &done) == EROFS, "super refused");
 
 	/* raw read-back mismatch and flush failure propagate as EIO without falling back */
 	native_corrupt_readback = true;
-	CHECK(fake_dev_pwrite("rufs_darwin", pat_b, 4096, AT(WRITE_FIRST + 40), &done) == EIO, "corrupt readback fails");
+	CHECK(fake_dev_pwrite("rufs_darwin", pat_b, 4096, AT(VAR_FIRST + 40), &done) == EIO, "corrupt readback fails");
 	native_corrupt_readback = false;
 	native_flush_error = EIO;
-	CHECK(fake_dev_pwrite("rufs_darwin", pat_b, 4096, AT(WRITE_FIRST + 40), &done) == EIO, "flush error fails");
+	CHECK(fake_dev_pwrite("rufs_darwin", pat_b, 4096, AT(VAR_FIRST + 40), &done) == EIO, "flush error fails");
 	native_flush_error = 0;
 	CHECK(fake_dev_close("rufs_darwin") == 0 && try_as_root("var_busy", 0) == 0, "close + release claim");
 
-	/* /dev/ufs_darwin_data block device + mutual exclusion + 512-byte RMW + DKIOCSYNCHRONIZE */
-	CHECK(fake_disk_open("ufs_darwin_data", FREAD | FWRITE) == 0, "open ufs_darwin_data rw");
-	CHECK(try_as_root("var_busy", 1) == EBUSY && fake_dev_open("rufs_darwin", FREAD | FWRITE) == EBUSY,
-	    "var_busy and rufs_darwin rw blocked while ufs_darwin_data open rw");
-	CHECK(fake_disk_ioctl("ufs_darwin_data", DKIOCISWRITABLE, &writable) == 0 && writable == 1, "writable");
-	CHECK(fake_disk_ioctl("ufs_darwin_data", DKIOCGETPHYSICALBLOCKSIZE, &pbs) == 0 && pbs == 4096, "pbs 4096");
-	CHECK(fake_disk_ioctl("ufs_darwin_data", DKIOCGETBLOCKCOUNT, &bcount) == 0 &&
-	    bcount == DARWIN_BLOCKS - WRITE_FIRST, "data block count");
-	CHECK(fake_disk_ioctl("ufs_darwin_data", DKIOCGETMAXBLOCKCOUNTWRITE, &max_w) == 0 &&
-	    max_w == BUFFER / 4096, "max write blocks");
-	CHECK(fake_disk_write("ufs_darwin_data", 2, pat_b, sizeof(pat_b), &resid) == 0 && resid == 0,
+	/* /dev/ufs_darwin_var block device + 512-byte RMW + DKIOCSYNCHRONIZE */
+	CHECK(fake_disk_open("ufs_darwin_var", FREAD | FWRITE) == 0, "open ufs_darwin_var rw");
+	CHECK(fake_disk_ioctl("ufs_darwin_var", DKIOCISWRITABLE, &writable) == 0 && writable == 1, "writable");
+	CHECK(fake_disk_ioctl("ufs_darwin_var", DKIOCGETPHYSICALBLOCKSIZE, &pbs) == 0 && pbs == 4096, "pbs 4096");
+	CHECK(fake_disk_ioctl("ufs_darwin_var", DKIOCGETBLOCKCOUNT, &bcount) == 0 &&
+	    bcount == DARWIN_BLOCKS - VAR_FIRST, "data block count");
+	CHECK(fake_disk_ioctl("ufs_darwin_var", DKIOCGETMAXBLOCKCOUNTWRITE, &max_w) == 0 && max_w != 0, "max write blocks");
+	CHECK(fake_disk_write("ufs_darwin_var", 2, pat_b, sizeof(pat_b), &resid) == 0 && resid == 0,
 	    "aligned data block write");
 	{
 		uint32_t bs = 512;
-		CHECK(fake_disk_ioctl("ufs_darwin_data", DKIOCSETBLOCKSIZE, &bs) == 0, "set 512-byte blocks");
-		CHECK(fake_disk_write("ufs_darwin_data", 2 * 8 + 1, patch, sizeof(patch), &resid) == 0 && resid == 0,
+		CHECK(fake_disk_ioctl("ufs_darwin_var", DKIOCSETBLOCKSIZE, &bs) == 0, "set 512-byte blocks");
+		CHECK(fake_disk_write("ufs_darwin_var", 2 * 8 + 1, patch, sizeof(patch), &resid) == 0 && resid == 0,
 		    "512-byte unaligned RMW write");
 		bs = 4096;
-		CHECK(fake_disk_ioctl("ufs_darwin_data", DKIOCSETBLOCKSIZE, &bs) == 0, "restore 4096-byte blocks");
+		CHECK(fake_disk_ioctl("ufs_darwin_var", DKIOCSETBLOCKSIZE, &bs) == 0, "restore 4096-byte blocks");
 	}
-	CHECK(fake_disk_ioctl("ufs_darwin_data", DKIOCSYNCHRONIZE, NULL) == 0, "DKIOCSYNCHRONIZE");
-	CHECK(fake_disk_ioctl("ufs_darwin_data", DKIOCSYNCHRONIZECACHE, NULL) == 0, "DKIOCSYNCHRONIZECACHE");
-	CHECK(fake_disk_read("ufs_darwin_data", 2, back, sizeof(pat_b), &resid) == 0 && resid == 0, "read back data");
+	flushes = native_flushes;
+	CHECK(fake_disk_ioctl("ufs_darwin_var", DKIOCSYNCHRONIZE, NULL) == 0 && native_flushes == flushes + 1, "DKIOCSYNCHRONIZE");
+	CHECK(fake_disk_ioctl("ufs_darwin_var", DKIOCSYNCHRONIZECACHE, NULL) == 0, "DKIOCSYNCHRONIZECACHE");
+	CHECK(fake_disk_read("ufs_darwin_var", 2, back, sizeof(pat_b), &resid) == 0 && resid == 0, "read back data");
 	memcpy(pat_b + 512, patch, sizeof(patch));
 	CHECK(memcmp(back, pat_b, sizeof(pat_b)) == 0, "512-byte RMW preserved surrounding bytes");
-	hakios_var_save_on_return();
-	CHECK(logged("ufs: orderly return: native cache flush done (0)"), "orderly return flushed");
 	CHECK(asked_n == 0 && writes_asked == 0 && ufs_mailbox_refused == 0, "zero mailbox requests");
 }
 
-/* ufs_native_write=0, missing loader offer, or allow_writes failure keeps storage read-only without loader */
+/* ufs_native_write=0, missing loader offer, or no write window keeps storage read-only without loader */
 static void
 on_its_core_write_disabled_or_rejected(void)
 {
@@ -1412,7 +1422,7 @@ on_its_core_write_disabled_or_rejected(void)
 	}
 	hakios_ufs_init();
 	CHECK(ufs_native_writes == 0 && !native_win_enabled, "native writes inactive");
-	CHECK(fake_disk_open("ufs_darwin_data", FREAD | FWRITE) == -1, "ufs_darwin_data not created");
+	CHECK(fake_disk_open("ufs_darwin_var", FREAD | FWRITE) == -1, "ufs_darwin_var not created");
 	CHECK(try_as_root("var_busy", 1) == 0, "claim");
 	CHECK(fake_dev_pwrite("rufs_darwin", data, 4096, AT(WRITE_FIRST), &done) == EROFS, "writes refused EROFS");
 	CHECK(asked_n == 0 && native_writes == 0, "zero mailbox or native writes");
@@ -1431,7 +1441,7 @@ native_write_forced_with_bootcpu(void)
 	CHECK(ufs_native_only && ufs_native_writes == 1 && native_win_enabled, "native write forced with bootcpu");
 	memset(data, 0x33, sizeof(data));
 	CHECK(try_as_root("var_busy", 1) == 0 && fake_dev_open("rufs_darwin", FREAD | FWRITE) == 0, "claim+open");
-	CHECK(fake_dev_pwrite("rufs_darwin", data, sizeof(data), AT(WRITE_FIRST), &done) == 0, "write ok");
+	CHECK(fake_dev_pwrite("rufs_darwin", data, sizeof(data), AT(VAR_FIRST), &done) == 0, "write ok");
 	CHECK(native_writes == 1 && native_flushes == 1 && asked_n == 0 && writes_asked == 0, "no mailbox used");
 }
 

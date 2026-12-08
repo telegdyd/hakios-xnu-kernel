@@ -122,6 +122,16 @@ host_strnstr(const char *s, const char *find, size_t slen)
 #include "board/nas.c"
 #define get mpss_get
 #include "board/mpss.c"
+
+/* the modem's GNSS client (board/loc.c): not opened here, so no session is started or stopped */
+int hakios_loc_client_open(struct hakios_loc_client *c __unused, const struct hakios_qrtr_ops *t __unused, void (*changed)(void *, const struct hakios_loc_state *) __unused, void *context __unused) { return ENODEV; }
+int hakios_loc_client_start(struct hakios_loc_client *c __unused) { return ENODEV; }
+int hakios_loc_client_hint(struct hakios_loc_client *c __unused, const struct hakios_gnss_hint *h __unused) { return ENODEV; }
+int hakios_loc_client_stop(struct hakios_loc_client *c __unused) { return ENODEV; }
+void hakios_loc_client_close(struct hakios_loc_client *c __unused) { }
+int hakios_loc_client_xtra_query(struct hakios_loc_client *c __unused) { return ENODEV; }
+int hakios_loc_client_xtra_part(struct hakios_loc_client *c __unused, uint32_t total __unused, uint16_t parts __unused,
+    uint16_t part __unused, const uint8_t *data __unused, uint16_t size __unused) { return ENODEV; }
 #undef get
 #undef printf
 

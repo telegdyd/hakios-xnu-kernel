@@ -3647,6 +3647,17 @@ hakios_wifi_stop(void)
 	for (unsigned ms = 0; whole_runs && ms < 40000; ms += 10) {
 		sleep_ms(10);
 	}
+	/*
+	 * The network left before the radio goes: the access point told (deauthentication), as Android's driver tells it when
+	 * the phone restarts. Left joined, the access point keeps our station until it times it out, and the next run's join
+	 * found it so: authenticated, then three association requests unanswered (29.11). A second at the most.
+	 */
+	if (hakios_sta_ask_leave() == 0) {
+		for (unsigned ms = 0; hakios_sta_busy() && ms < 1000; ms += 10) {
+			sleep_ms(10);
+		}
+		tell("wifi: the network is left before the radio goes off\n");
+	}
 	hakios_apple80211_summary();
 	if (hakios_wifi_pci_stop()) {
 		return;                                 /* (the board's wifi-qca6490: the radio is a PCIe chip; there is no DSP of ours to stop) */
@@ -3755,8 +3766,8 @@ join_given(uint64_t began)
 		tell("wifi: THE NETWORK OF THE FILE IS JOINED, %llu.%llu s after the kernel began on the radio\n", (now_us() - began) /
 		    1000000, (now_us() - began) / 100000 % 10);
 	} else {
-		tell("wifi: THE NETWORK OF THE FILE IS NOT JOINED (%d, %d): the radio waits to be asked. The last of what was said:\n",
-		    error, state->last_error);
+		tell("wifi: THE NETWORK OF THE FILE IS NOT JOINED (%d, %d) yet: it is tried again (board/sta.c). The last of what "
+		    "was said:\n", error, state->last_error);
 		say_kept();
 	}
 	kfree_data(state, sizeof(*state));

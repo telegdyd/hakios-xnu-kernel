@@ -37,6 +37,9 @@
 #include "lx_sae.h"
 #include "lx_owe.h"
 
+/* the noise floor ath11k measures every signal against (ATH11K_DEFAULT_NOISE_FLOOR): it reports a signal as an SNR above it */
+#define LX_NOISE_FLOOR  (-95)
+
 int linuxkpi_debug_80211;			/* (which of the headers' own remarks are printed: none) */
 
 #define HEARD_MOST	128
@@ -141,6 +144,10 @@ struct lx_radio {
 	int8_t signal;				/* dBm, of the last beacon of the network joined (or the driver's measure) */
 	unsigned long long signal_rest_until;	/* the driver's measure failed or was slow: not asked again until then */
 	unsigned signal_said;
+	/* what the driver last said of the network joined (boundary_signal): its rate, how it is sent */
+	uint32_t tx_kbps;
+	uint8_t tx_mcs, tx_nss, tx_kind;
+	uint16_t tx_mhz;
 	int last_error;
 	enum hakios_sta_loss loss;		/* how the network was lost, if it was ... */
 	uint16_t loss_reason;			/* ... and the access point's reason code */
@@ -3787,6 +3794,10 @@ boundary_state(struct hakios_sta_state *state)
 	struct lx_radio *radio = the_radio;
 
 	bzero(state, sizeof(*state));
+	if (radio != NULL && radio->regd != NULL) {
+		state->country[0] = (char)radio->regd->alpha2[0];
+		state->country[1] = (char)radio->regd->alpha2[1];
+	}
 	if (radio == NULL || radio->vif == NULL) {
 		return;
 	}
@@ -3805,6 +3816,12 @@ boundary_state(struct hakios_sta_state *state)
 		state->bss.frequency = radio->channel != NULL && radio->channel->def.chan != NULL ?
 		    radio->channel->def.chan->center_freq : radio->target.frequency;
 		state->bss.rssi = radio->joined ? radio->signal : radio->target.signal;
+		state->noise = LX_NOISE_FLOOR;
+		state->tx_kbps = radio->tx_kbps;
+		state->tx_mcs = radio->tx_mcs;
+		state->tx_nss = radio->tx_nss;
+		state->tx_kind = radio->tx_kind;
+		state->tx_mhz = radio->tx_mhz;
 		state->bss.beacon_interval = radio->target.interval;
 		state->bss.capability = radio->target.capability;
 		state->bss.elements_length = (uint16_t)radio->target.elements_length;
@@ -3813,9 +3830,46 @@ boundary_state(struct hakios_sta_state *state)
 	lx_os_unlock();
 }
 
+/* a rate in kbit/s from what mac80211 says of it (802.11n/ac/ax at 20 MHz, one stream, the long guard interval) */
+static uint32_t
+rate_kbps(const struct rate_info *rate, uint8_t *kind, uint16_t *mhz)
+{
+	static const uint16_t ht[10] = { 6500, 13000, 19500, 26000, 39000, 52000, 58500, 65000, 78000, 86700 };
+	static const uint16_t he[12] = { 8600, 17200, 25800, 34400, 51600, 68800, 77400, 86000, 103200, 114700, 129000, 143400 };
+	uint32_t base, factor100;
+	unsigned nss = rate->nss != 0 ? rate->nss : 1;
+
+	switch (rate->bw) {
+	case RATE_INFO_BW_40: *mhz = 40; factor100 = 208; break;
+	case RATE_INFO_BW_80: *mhz = 80; factor100 = 450; break;
+	case RATE_INFO_BW_160: *mhz = 160; factor100 = 900; break;
+	default: *mhz = 20; factor100 = 100; break;
+	}
+	if (rate->flags & RATE_INFO_FLAGS_HE_MCS) {
+		*kind = HAKIOS_STA_RATE_HE;
+		base = rate->mcs < 12 ? he[rate->mcs] : he[11];
+	} else if (rate->flags & (RATE_INFO_FLAGS_VHT_MCS | RATE_INFO_FLAGS_MCS)) {
+		unsigned mcs = rate->flags & RATE_INFO_FLAGS_MCS ? rate->mcs % 8 : rate->mcs;
+
+		*kind = rate->flags & RATE_INFO_FLAGS_MCS ? HAKIOS_STA_RATE_HT : HAKIOS_STA_RATE_VHT;
+		if (rate->flags & RATE_INFO_FLAGS_MCS) {
+			nss = rate->mcs / 8 + 1;
+		}
+		base = mcs < 10 ? ht[mcs] : ht[9];
+		if (rate->flags & RATE_INFO_FLAGS_SHORT_GI) {
+			base = base * 10 / 9;
+		}
+	} else {
+		*kind = HAKIOS_STA_RATE_LEGACY;
+		*mhz = 20;
+		return (uint32_t)rate->legacy * 100;    /* (units of 100 kbit/s) */
+	}
+	return base * factor100 / 100 * nss;
+}
+
 /*
- * How strongly the network joined is heard now, as the driver measures it: its sta_statistics(), as mac80211
- * asks it for station info -- the combined RSSI of the last frames, else the firmware's beacon RSSI (a
+ * How strongly the network joined is heard now, and the rate frames go to it at, as the driver measures them: its
+ * sta_statistics(), as mac80211 asks it for station info -- the combined RSSI of the last frames, else the firmware's beacon RSSI (a
  * WMI_REQUEST_VDEV_STAT round trip). On the station's thread (board/sta.c), once a second while joined. When
  * the driver has no number, or takes more than half a second for it, it is left alone for 30 s and the last
  * beacon's signal is taken instead (ENODATA).
@@ -3846,6 +3900,19 @@ boundary_signal(int *dbm)
 		radio->signal = info->signal;
 		lx_os_unlock();
 		error = 0;
+	}
+	if (info->filled & BIT_ULL(NL80211_STA_INFO_TX_BITRATE)) {
+		uint8_t kind;
+		uint16_t mhz;
+		uint32_t kbps = rate_kbps(&info->txrate, &kind, &mhz);
+
+		lx_os_lock();
+		radio->tx_kbps = kbps;
+		radio->tx_kind = kind;
+		radio->tx_mhz = mhz;
+		radio->tx_mcs = kind == HAKIOS_STA_RATE_LEGACY ? 0 : info->txrate.mcs;
+		radio->tx_nss = kind == HAKIOS_STA_RATE_LEGACY ? 0 : info->txrate.nss;
+		lx_os_unlock();
 	}
 	if (error != 0 || lx_os_nanoseconds() - began > 500000000ull) {
 		radio->signal_rest_until = lx_os_nanoseconds() + 30000000000ull;

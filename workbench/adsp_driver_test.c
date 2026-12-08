@@ -98,6 +98,13 @@ void hakios_sound_dsp_down(void) { }
 void hakios_sound_quiesce(void) { }
 void hakios_mic_dsp_up(void) { }
 void hakios_mic_dsp_down(void) { }
+/* the sensor hub's two drivers (board/ssc.c, board/fastrpc.c), with sensors=1: not under test here */
+struct hakios_qrtr_ops;
+void hakios_ssc_dsp_up(const struct hakios_qrtr_ops *transport __unused) { }
+void hakios_ssc_dsp_down(void) { }
+void hakios_fastrpc_dsp_up(void) { }
+void hakios_fastrpc_dsp_down(void) { }
+void hakios_fastrpc_input(const uint8_t *data __unused, uint32_t length __unused) { }
 void loader_return(void) { }
 /* (the doorbells' interrupt, adsp { } interrupt: none on the tests' phones, so never attached) */
 kern_return_t gic_v3_spi_attach(uint32_t intid __unused, bool edge __unused, void (*handler)(void *, uint32_t) __unused,
