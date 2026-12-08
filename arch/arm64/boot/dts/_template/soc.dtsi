@@ -244,9 +244,9 @@
 		                                // size apart (an SM8150's are not); the first is epss
 		domain-cores = <4 3 1>;         // how many cores each group has, in the cores' order (the cpu@ nodes'
 		                                // qcom,freq-domain); one to four groups, together platform { } cores
-		// l3 = <0x17d90000>;           // optional: the L3 cache's clock block (the live tree's qcom,dcvs L3 node,
+		l3 = <0x17d90000>;              // optional: the L3 cache's clock block (the live tree's qcom,dcvs L3 node,
 		                                // its table at +0x100)
-		// l3-vote = <0x90>;            // optional: where in it the L3's row is asked (default 0x320)
+		l3-vote = <0x90>;               // optional: where in it the L3's row is asked (default 0x320)
 	};
 
 	// The cores' idle states (feature cpu-idle), from the live tree's psci idle-states and the cluster's
