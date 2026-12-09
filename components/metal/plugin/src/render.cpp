@@ -4933,7 +4933,10 @@ void encodeGmem(pm4::Stream& stream, const RenderPass& pass, const GmemPlan& pla
             if (plan.samples > 1) reg(stream, REG_A6XX_RB_BLIT_GMEM_MSAA_CNTL, A6XX_RB_BLIT_GMEM_MSAA_CNTL_SAMPLES(gmemSamples));
             for (uint32_t i = 0; o.gmemLoad && i < kMaxColorOutputs; i++) {
                 if (!((load >> i) & 1)) continue;
-                if (conditional && !((clear >> i) & 1)) {
+                // (nor the load of an attachment the tile resolves: the resolve runs whatever the tile's bit says, and
+                // with the load left out it averages what GMEM held from the tile before -- turnip's cond_load_allowed
+                // has !will_be_resolved; CoreAnimation's 4x passes on the phone, every empty tile garbage)
+                if (conditional && !((clear >> i) & 1) && !((resolve >> i) & 1)) {
                     pm4::Stream body(stream.chipId());
                     blitInto(body, i, BLIT_EVENT_LOAD);
                     condExec(stream, body);

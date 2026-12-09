@@ -1309,6 +1309,49 @@ TEST(a730_conditional_tiles_encode_their_events_for_the_a730) {
     CHECK_EQ(ocLoadsFirst, size_t(1));
 }
 
+// A binned 4x pass that loads its samples and resolves them: the resolve runs in every tile whatever the tile's
+// visibility bit, so the load must too (turnip's cond_load_allowed: !will_be_resolved). With the load conditional an
+// empty tile resolved what GMEM held from the tile before -- CoreAnimation's passes on the phone, every empty tile of
+// the home screen garbage. The samples' own store (Store: StoreAndMultisampleResolve) stays conditional.
+TEST(a730_a_resolved_attachment_is_loaded_in_every_tile) {
+    Rig r;
+    TextureDesc cd;
+    cd.type = TextureType::k2DMultisample;
+    cd.samples = 4;
+    cd.format = PixelFormat::kBGRA8Unorm;
+    cd.width = 828;
+    cd.height = 1792;
+    cd.usage = kTextureUsageRenderTarget;
+    std::string why;
+    auto t = Texture::make(r.gpu, cd, &why);
+    auto out = a730Target(r, 828, 1792);
+    CHECK(t != nullptr && out != nullptr);
+    if (t == nullptr || out == nullptr) return;
+    for (int keep = 0; keep < 2; keep++) {
+        RenderPass a;
+        a.color0 = t.get();
+        a.load = LoadAction::kLoad;
+        a.store = keep ? StoreAction::kStore : StoreAction::kDontCare;
+        a.resolve = out.get();
+        render::GmemPlan p;
+        CHECK(render::gmemPlan(a, &p, nullptr, ~0u, kChipA730.id));
+        pm4::Stream s(kChipA730.id);
+        render::Options o;
+        o.gmemBinning = true;
+        o.gmemCondDraws = false;
+        render::encodeGmem(s, a, p, {{0x100000, 4}}, 0x200000, o, 1, keep ? 1u : 0u, false, 0, nullptr, 0x400000, true, true, false, 1);
+        size_t conds = 0;
+        const auto& w = s.words();
+        for (size_t i = 0; i < w.size();) {
+            const auto h = pm4::decode(w[i]);
+            if (h.kind == pm4::Header::kCommand && h.opcode == a6xx::CP_COND_REG_EXEC) conds++;
+            i += h.count + 1;
+        }
+        CHECK(p.tiles() > 1);
+        CHECK_EQ(conds, keep ? size_t(p.tiles()) : size_t(0));
+    }
+}
+
 // the stream's A7XX tile words as freedreno's FD730 writes them, and the sysmem state back after the tiles
 TEST(a730_gmem_pass_writes_the_a7xx_tile_registers) {
     Rig r;
