@@ -7591,6 +7591,49 @@ TEST(a_draw_in_a_multisample_tile_fetches_its_bin_and_tests_its_depth_there) {
     CHECK_EQ(r.fake->stats().tileLoads, cb->counts().tiles);
 }
 
+// An attachment a pass in tiles only reads (a framebuffer fetch of it, no draw into it) is not stored, nothing having
+// changed it -- and its memory still holds what it held: it stays defined, and the next pass's Load loads it.
+// CoreAnimation keeps its R32Float path mask attached to the passes that draw into the screen and read the mask; marked
+// undefined there, the next pass that loaded the mask loaded nothing, each of its tiles what GMEM held from the tile
+// before -- the home screen in bands a bin tall (the merge, 12.25).
+TEST(an_attachment_a_pass_in_tiles_only_reads_stays_defined) {
+    Rig r;
+    auto screen = target(r, 256, 512);
+    auto mask = target(r, 256, 512, kTextureUsageRenderTarget | kTextureUsageRead, PixelFormat::kR32Float);
+    if (screen == nullptr || mask == nullptr) return;
+    mask->buffer()->setGpuOnly(true);
+    screen->buffer()->setGpuOnly(true);
+    Program fb{kernels::tri_flat_vs_air, kernels::tri_fb_fs_air, Linkage{}, "tri_fb"};
+    for (uint32_t i = 0; i < kMaxTextureSlots; i++) {
+        if (fb.fs.k.textures[i].fbTarget != 0) fb.fs.k.textures[i].fbTarget = 2;   // (reads [[color(1)]], the mask; writes the screen)
+    }
+    RenderPass a;
+    a.color0 = screen.get();
+    a.load = LoadAction::kLoad;
+    a.store = StoreAction::kStore;
+    a.more[0].texture = mask.get();
+    a.more[0].load = LoadAction::kLoad;
+    a.more[0].store = StoreAction::kStore;
+    auto pass = [&]() {
+        auto cb = r.queue->commandBuffer();
+        for (int k = 0; k < 8; k++) CHECK(cb->draw(fb, a, wholeDraw(3), Bindings{}, Bindings{}));
+        cb->commit();
+        cb->waitUntilCompleted();
+        CHECK(cb->status() == CommandBuffer::kCompleted);
+        if (cb->status() != CommandBuffer::kCompleted) std::printf("       %s\n", cb->error().c_str());
+        return cb->counts();
+    };
+    const auto first = pass();
+    CHECK_EQ(first.gmemPasses, 1u);
+    CHECK(!mask->buffer()->discarded());
+    CHECK(!screen->buffer()->discarded());
+    const uint32_t before = r.fake->stats().tileLoads;
+    const auto second = pass();
+    CHECK_EQ(second.gmemPasses, 1u);
+    CHECK_EQ(r.fake->stats().tileLoads - before, 2 * second.tiles);   // (both loaded in every tile: the screen and the mask)
+    CHECK_EQ(r.fake->stats().faults, 0u);
+}
+
 // A GPU-only multisample target resolved and not stored by a pass in tiles is undefined after it (Metal's contract):
 // the next frame's pass, which loads it (Maps' main pass: Load, then MultisampleResolve), loads nothing -- 23 MB of
 // samples a frame. Memory a processor may write (not GPU-only) is loaded as asked; and any write in between (a Clear of
