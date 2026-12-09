@@ -5328,6 +5328,10 @@ static void drawSuite(Gpu& gpu, std::shared_ptr<CommandQueue>& queue, uint64_t c
             {"1080x2412 two boxes", 1080, 2412, {{0, 0, 540, 300, 0, 1}, {540, 2000, 540, 400, 0, 1}}},
             {"828x1792 whole and a small box", 828, 1792, {{0, 0, 828, 1792, 0, 1}, {100, 900, 200, 100, 0, 1}}},
             {"1080x2412 small box 700,1900 200x200", 1080, 2412, {{700, 1900, 200, 200, 0, 1}}},
+            // (more bins than pipes: each pipe several, the visibility bit a tile tests its place in its pipe)
+            {"4096x4096 whole", 4096, 4096, {{0, 0, 4096, 4096, 0, 1}}},
+            {"4096x4096 scattered boxes", 4096, 4096, {{100, 100, 300, 300, 0, 1}, {2000, 700, 900, 200, 0, 1}, {3500, 3000, 500, 1000, 0, 1}, {0, 2048, 4096, 64, 0, 1}}},
+            {"4096x4096 a column", 4096, 4096, {{1500, 0, 100, 4096, 0, 1}}},
         };
         if (cbuf != nullptr) {
             float* f = static_cast<float*>(cbuf->contents());
