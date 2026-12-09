@@ -5309,6 +5309,118 @@ static void drawSuite(Gpu& gpu, std::shared_ptr<CommandQueue>& queue, uint64_t c
     // 00 ff 00 ff and every other the clear colour: the second draw passed where the first wrote 1 and nowhere else.
     // Two controls that must come out otherwise: without the second test the whole target is 00 ff 00 ff; with the
     // first draw's stencil write mask 0 no pixel is (T1 keeps the flat colour).
+    // 9cond. Binned GMEM's conditional loads and stores (Options::gmemCondLoadStore: a tile the binning pass left no
+    // primitive in is neither loaded nor stored) against sysmem, over shapes CoreAnimation's passes take: the whole screen,
+    // a band, a box off the corner (the bins starting at the pass's area, not at 0,0), two boxes far apart; each the same
+    // with the tiles unconditional. A pass that differs only when conditional names the visibility as wrong; the rows
+    // that differ, and the VSC_STATE words the binning pass left (and the A7XX's copy for CP_MEM_TO_OC_MEM), say how.
+    if (section("9cond")) {
+        const Program over{pick(kernels::tri_flat_vs_air, kernels::a730_tri_flat_vs_air), pick(kernels::tri_cflat_fs_air, kernels::a730_tri_cflat_fs_air), Linkage{}, "tri_cflat"};
+        Program blended = over;
+        blended.blend = ColorBlend{true, 0, 0, 4, 5, 1, 5, 0xf};
+        std::string cwhy;
+        auto cbuf = newBuffer(gpu, 16, &cwhy);
+        struct Shape { const char* name; uint32_t w, h; std::vector<Viewport> vps; };
+        const Shape shapes[] = {
+            {"1080x2412 whole", 1080, 2412, {{0, 0, 1080, 2412, 0, 1}}},
+            {"1080x2412 band y 1000-1600", 1080, 2412, {{0, 1000, 1080, 600, 0, 1}}},
+            {"1080x2412 box 300,300 500x1500", 1080, 2412, {{300, 300, 500, 1500, 0, 1}}},
+            {"1080x2412 two boxes", 1080, 2412, {{0, 0, 540, 300, 0, 1}, {540, 2000, 540, 400, 0, 1}}},
+            {"828x1792 whole and a small box", 828, 1792, {{0, 0, 828, 1792, 0, 1}, {100, 900, 200, 100, 0, 1}}},
+            {"1080x2412 small box 700,1900 200x200", 1080, 2412, {{700, 1900, 200, 200, 0, 1}}},
+        };
+        if (cbuf != nullptr) {
+            float* f = static_cast<float*>(cbuf->contents());
+            f[0] = 0xcc / 255.0f, f[1] = 0x66 / 255.0f, f[2] = 0x33 / 255.0f, f[3] = 0x80 / 255.0f;
+        }
+        Bindings cfsb;
+        if (cbuf != nullptr) cfsb.buffers = {Binding{cbuf.get(), 0}};
+        for (const Shape& sh : shapes) {
+            if (cbuf == nullptr) break;
+            TextureDesc cd;
+            cd.format = PixelFormat::kBGRA8Unorm;
+            cd.width = sh.w;
+            cd.height = sh.h;
+            cd.usage = kTextureUsageRead | kTextureUsageRenderTarget;
+            auto ct = Texture::make(gpu, cd, &cwhy);
+            if (ct == nullptr) {
+                report(false, std::string("9cond ") + sh.name + ": a target: " + cwhy);
+                continue;
+            }
+            const uint64_t pitch = ct->bytesPerRow();
+            unsigned tiles = 0;
+            std::string vscLine;
+            auto run = [&](bool gm, bool cond) -> std::vector<uint8_t> {
+                auto* px = static_cast<uint8_t*>(ct->contents());
+                for (uint32_t y = 0; y < sh.h; y++)
+                    for (uint32_t x = 0; x < sh.w; x++) {
+                        const uint32_t v = (y * sh.w + x) * 2654435761u | 0xff000000u;
+                        memcpy(px + y * pitch + x * 4ull, &v, 4);
+                    }
+                std::string vw;
+                auto v = queue->vscBuffer(&vw);
+                if (gm && v != nullptr && v->contents() != nullptr) std::memset(v->contents(), 0, render::vscBytes());
+                render::Options o;
+                o.gmemBinning = gm;
+                o.gmemCondLoadStore = cond;
+                o.gmemBinningTrace = gm;
+                auto c = queue->commandBuffer();
+                c->setGmem(gm);
+                RenderPass rp;
+                rp.color0 = ct.get();
+                bool ok = true;
+                for (const Viewport& vp : sh.vps) ok = ok && c->draw(blended, rp, drawOf(0, 6, vp), Bindings{}, cfsb, o);
+                if (!ok) return {};
+                c->commit();
+                c->waitUntilCompleted();
+                if (!completed(*c)) return {};
+                tiles = c->counts().tiles;
+                if (gm && cond && v != nullptr && v->contents() != nullptr) {
+                    const uint32_t* sz = reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(v->contents()) + 32ull * render::kVscDrawPitch);
+                    char b[24];
+                    vscLine = " VSC_STATE:";
+                    for (uint32_t k = 0; k < 32; k++) { std::snprintf(b, sizeof b, " %x", sz[(render::kVscTraceAt + 0x80) / 4 + k]); vscLine += b; }
+                    vscLine += "; OC copy:";
+                    for (uint32_t k = 0; k < 32; k++) { std::snprintf(b, sizeof b, " %x", sz[render::kVscVisibilityAt / 4 + k]); vscLine += b; }
+                    std::string pt;
+                    for (const CommandBuffer::PassTime& t2 : c->passTimes()) { std::snprintf(b, sizeof b, " %ux%u/%u", t2.width, t2.height, t2.tiles); pt += b; }
+                    vscLine += "; passes" + pt;
+                }
+                return textureBo(*ct);
+            };
+            const std::vector<uint8_t> sys = run(false, false);
+            unsigned tc = 0, tu = 0;
+            const std::vector<uint8_t> gc = run(true, true);
+            tc = tiles;
+            const std::string vsc = vscLine;
+            const std::vector<uint8_t> gu = run(true, false);
+            tu = tiles;
+            auto differ = [&](const std::vector<uint8_t>& a, std::string* rows) -> uint64_t {
+                if (a.empty() || sys.empty()) return ~0ull;
+                uint64_t n = 0;
+                int64_t start = -1;
+                for (uint32_t y = 0; y <= sh.h; y++) {
+                    uint32_t bad = 0;
+                    for (uint32_t x = 0; y < sh.h && x < sh.w; x++) bad += memcmp(a.data() + y * pitch + x * 4ull, sys.data() + y * pitch + x * 4ull, 4) != 0;
+                    n += bad;
+                    if (bad != 0 && start < 0) start = y;
+                    if ((bad == 0 || y == sh.h) && start >= 0) {
+                        char b[40];
+                        std::snprintf(b, sizeof b, " %lld-%u", (long long)start, y - 1);
+                        if (rows->size() < 600) *rows += b;
+                        start = -1;
+                    }
+                }
+                return n;
+            };
+            std::string rc, ru;
+            const uint64_t dc = differ(gc, &rc), du = differ(gu, &ru);
+            report(dc == 0 && du == 0, std::string("9cond ") + sh.name + ": conditional tiles " + std::to_string(dc) + " pixels differ from sysmem (" +
+                                           std::to_string(tc) + " tiles; rows" + (rc.empty() ? " none" : rc) + "), unconditional " + std::to_string(du) +
+                                           " (" + std::to_string(tu) + " tiles; rows" + (ru.empty() ? " none" : ru) + ")");
+            std::printf("probe: (  9cond %s:%s)\n", sh.name, vsc.c_str());
+        }
+    }
     if (t && section("9x")) {
         TextureDesc dd;
         dd.format = PixelFormat::kDepth32FloatStencil8;
