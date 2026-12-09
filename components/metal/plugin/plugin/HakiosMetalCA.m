@@ -9285,8 +9285,7 @@ hm_completed(hakios_metal_cb *cb, void *context)
 	if (hakios_metal_cb_status(cb) == HAKIOS_METAL_ERROR) {
 		static unsigned said;
 
-		if (__atomic_fetch_add(&said, 1, __ATOMIC_RELAXED) < 8) hm_print("a command buffer failed: %s
-", hakios_metal_cb_error(cb));
+		if (__atomic_fetch_add(&said, 1, __ATOMIC_RELAXED) < 8) hm_print("a command buffer failed: %s\n", hakios_metal_cb_error(cb));
 	}
 	/* hakios-metal's queue thread has no autorelease pool of its own, and the NSError built here and whatever a
 	 * handler autoreleases would otherwise leak, silently, once per command buffer */
