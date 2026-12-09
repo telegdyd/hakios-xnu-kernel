@@ -2728,6 +2728,17 @@ bool FakeGpu::executeWords(const uint32_t* w, uint32_t words, int depth) {
                 // a register's bit into the predicate (the one form modelled: a VSC_STATE register, read from the
                 // register file, the predicate CP_COND_REG_EXEC's PRED_TEST reads -- tu6_emit_cond_for_load_stores)
                 const uint32_t r = p[0] & 0x3ffffu;
+                // (the A730's: SOURCE_OC_MEM, a word of the on-chip memory CP_MEM_TO_OC_MEM loaded; its VSC_STATE
+                // register form reads no visibility -- the phone stored the wrong tiles)
+                if (chipId_ == kChipA730.id) {
+                    if (h.count != 1 || (p[0] & gen7::kRegTestSourceOcMem) == 0 || (p[0] & 0xfcu << 24) != 0 || r >= 48) {
+                        fault("CP_REG_TEST on the A730 not of a word of the on-chip memory (SOURCE_OC_MEM): a VSC_STATE register reads no visibility there");
+                        return false;
+                    }
+                    predicate_ = ((ocMem_[r] >> ((p[0] >> 20) & 31u)) & 1u) != 0;
+                    predicateSet_ = true;
+                    break;
+                }
                 if (h.count != 1 || (p[0] & (1u << 18 | 0xfcu << 24)) != 0 || r < REG_A6XX_VSC_STATE_REG(0) || r >= REG_A6XX_VSC_STATE_REG(kNumVscPipes)) {
                     fault("CP_REG_TEST not of 1 word, or not of a VSC_STATE register's bit into the predicate (the one form modelled)");
                     return false;
@@ -3016,6 +3027,17 @@ bool FakeGpu::executeWords(const uint32_t* w, uint32_t words, int depth) {
                 }
                 break;
             }
+            case gen7::CP_MEM_TO_OC_MEM: {
+                const uint32_t cnt = p[0] & 63u, off = p[1] & 63u;
+                const uint64_t from = p[2] | uint64_t(p[3]) << 32;
+                const uint8_t* m = h.count == 4 ? at(from, 4ull * cnt) : nullptr;
+                if (chipId_ != kChipA730.id || m == nullptr || off + cnt > 48) {
+                    fault("CP_MEM_TO_OC_MEM off the A730, not of 4 words, from outside every buffer or past the 48 words");
+                    return false;
+                }
+                memcpy(&ocMem_[off], m, 4ull * cnt);
+                break;
+            }
             case CP_REG_TO_MEM: {
                 // what a profiled command buffer stamps: CP_ALWAYS_ON_COUNTER as one 64-bit value (CNT 2, 64B); the fake
                 // writes a count of the stamps it has carried out, so that the order of two is the order they ran in
@@ -3025,6 +3047,17 @@ bool FakeGpu::executeWords(const uint32_t* w, uint32_t words, int depth) {
                 }
                 const uint32_t reg = p[0] & CP_REG_TO_MEM_0_REG__MASK;
                 const uint64_t to = p[1] | uint64_t(p[2]) << 32;
+                // (the VSC_STATE words as the binning pass left them, 32-bit: the A7XX's copy for CP_MEM_TO_OC_MEM)
+                const uint32_t cnt = (p[0] & CP_REG_TO_MEM_0_CNT__MASK) >> CP_REG_TO_MEM_0_CNT__SHIFT;
+                if (reg == REG_A6XX_VSC_STATE_REG(0) && !(p[0] & CP_REG_TO_MEM_0_64B) && cnt >= 1 && cnt <= kNumVscPipes) {
+                    uint8_t* v = at(to, 4ull * cnt);
+                    if (v == nullptr) {
+                        fault(text("CP_REG_TO_MEM of the VSC_STATE words to %#llx: outside every buffer", to));
+                        return false;
+                    }
+                    for (uint32_t k = 0; k < cnt; k++) memcpy(v + 4 * k, &regs_[reg + k], 4);
+                    break;
+                }
                 uint8_t* d = at(to, 8);
                 if (reg != 0x0980 || !(p[0] & CP_REG_TO_MEM_0_64B) || d == nullptr || to % 8 != 0) {
                     fault(text("CP_REG_TO_MEM of register %#x to %#llx: the fake serves CP_ALWAYS_ON_COUNTER, 64-bit, into a buffer", reg, to));

@@ -686,6 +686,7 @@ constexpr uint32_t kVscDrawPitch = 0x4000, kVscPrimPitch = 0x20000;
 // fd6's, which are a buffer of their own)
 constexpr uint64_t kVscSizesBytes = 0x1000;
 constexpr uint64_t kVscOverflowAt = 0x7f0;   // (in the sizes page: nonzero once a pass's streams overran a pipe's pitch, render::encodeGmem)
+constexpr uint64_t kVscVisibilityAt = 0xa00;   // (in the sizes page: the A7XX's copy of the 32 VSC_STATE words, for CP_MEM_TO_OC_MEM)
 constexpr uint64_t kVscTraceAt = 0x800;   // (in the sizes page, past the 32 pipes' words: gmemBinningTrace's word)
 constexpr uint64_t vscBytes() { return 32ull * (kVscDrawPitch + kVscPrimPitch) + kVscSizesBytes; }
 // A Clear done in a tile by the event blit rather than by the 2D engine into memory and loaded back: the colour packed

@@ -4848,6 +4848,17 @@ void encodeGmem(pm4::Stream& stream, const RenderPass& pass, const GmemPlan& pla
             }
             stream.packet(CP_WAIT_MEM_WRITES, nullptr, 0);
         }
+        // The A7XX's tiles test their visibility in the command processor's on-chip memory (gen7::CP_MEM_TO_OC_MEM): the
+        // binning pass's VSC_STATE words copied out, the copy waited for, and loaded there
+        if (g7 && o.gmemBinningStage == 0 && o.gmemCondLoadStore) {
+            const uint64_t at = drawSizes + kVscVisibilityAt;
+            const uint32_t w[3] = {REG_A6XX_VSC_STATE_REG(0) | kNumVscPipes << CP_REG_TO_MEM_0_CNT__SHIFT, uint32_t(at), uint32_t(at >> 32)};
+            stream.packet(CP_REG_TO_MEM, w, 3);
+            stream.packet(CP_WAIT_MEM_WRITES, nullptr, 0);
+            stream.waitForMe();
+            const uint32_t oc[4] = {kNumVscPipes, 0, uint32_t(at), uint32_t(at >> 32)};
+            stream.packet(gen7::CP_MEM_TO_OC_MEM, oc, 4);
+        }
         // (and what the VSC says it wrote: VSC_STATE, VSC_PRIM_STRM_SIZE and VSC_DRAW_STRM_SIZE, 32 pipes each, after the word)
         for (uint32_t k = 0; o.gmemBinningTrace && k < 3; k++) {
             const uint64_t at = drawSizes + kVscTraceAt + 0x80 * (k + 1);
@@ -4908,7 +4919,9 @@ void encodeGmem(pm4::Stream& stream, const RenderPass& pass, const GmemPlan& pla
                 // the tile's bit of what the binning pass left in its pipe's VSC_STATE, as the predicate of the
                 // conditional loads and stores below (tu6_emit_tile_select's tu6_emit_cond_for_load_stores, after the
                 // CP_WAIT_FOR_ME above)
-                if (conditional) command1(stream, CP_REG_TEST, cpRegTest0(REG_A6XX_VSC_STATE_REG(pipe), n, true));
+                // (the A7XX's: the pipe's word in the on-chip memory CP_MEM_TO_OC_MEM loaded after the binning pass)
+                if (conditional) command1(stream, CP_REG_TEST, g7 ? cpRegTest0(pipe, n, true) | gen7::kRegTestSourceOcMem
+                                                                  : cpRegTest0(REG_A6XX_VSC_STATE_REG(pipe), n, true));
                 command1(stream, CP_SET_VISIBILITY_OVERRIDE, o.gmemBinningStage == 5 ? 1 : 0);
                 if (o.gmemBinningStage != 4) command1(stream, CP_SKIP_IB2_ENABLE_GLOBAL, 1);   // (fd6_emit_tile_prep's, with a binning pass)
                 crumb(0x200 + ty * plan.cols + tx);

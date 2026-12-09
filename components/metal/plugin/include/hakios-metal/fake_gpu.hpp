@@ -446,6 +446,7 @@ private:
     bool tileDraw(int depth);   // a draw in a tile: false when it is skipped (setSkipInTiles), with its groups
     uint32_t vscVisible_ = ~0u;   // setVscVisible
     bool predicate_ = false, predicateSet_ = false;   // CP_REG_TEST's result, for CP_COND_REG_EXEC
+    uint32_t ocMem_[48] = {};                          // the A7XX command processor's on-chip memory (CP_MEM_TO_OC_MEM)
     bool tileState(uint32_t* binW, uint32_t* binH, uint32_t win[4]);
     bool eventBlit();
     uint64_t alwaysOn_ = 0;     // CP_ALWAYS_ON_COUNTER as the fake keeps it: one more at each CP_REG_TO_MEM of it

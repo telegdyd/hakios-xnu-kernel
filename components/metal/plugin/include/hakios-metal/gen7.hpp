@@ -193,6 +193,14 @@ inline constexpr uint32_t REG_A7XX_VSC_UNKNOWN_0D08 = 0x0d08;      // a6xx.xml.h
 // three words each, the register, then its 64-bit address
 inline constexpr uint32_t CP_SET_PSEUDO_REG = 86;
 inline constexpr uint32_t kPseudoDrawStrmAddress = 8, kPseudoDrawStrmSizeAddress = 9, kPseudoPrimStrmAddress = 10;
+// The A7XX's command processor tests a tile's visibility bit in its on-chip memory, not in VSC_STATE (adreno_pm4.xml
+// CP_REG_TEST SOURCE_OC_MEM, A7XX-): CP_MEM_TO_OC_MEM (0x49; CNT, OFFSET, the 64-bit source) loads the VSC_STATE words
+// copied to memory after the binning pass, and CP_REG_TEST's REG field is then the word's offset there (turnip's
+// tu6_emit_cond_for_load_stores<A7XX> and tu6_sysmem_render_begin's tail: CP_REG_TO_MEM, CP_WAIT_MEM_WRITES,
+// CP_WAIT_FOR_ME, CP_MEM_TO_OC_MEM of num_vsc_pipes at 0). The VSC_STATE register form on the A730 reads no
+// visibility: tiles that were drawn kept GMEM unstored and empty ones stored it -- the December merge's striped screen.
+inline constexpr uint32_t CP_MEM_TO_OC_MEM = 0x49;
+inline constexpr uint32_t kRegTestSourceOcMem = 1u << 18;
 // RB_RENDER_CNTL's and GRAS_SU_RENDER_CNTL's BINNING (A7XX): the binning pass; 0 in both is a tile (TYPE_TILED) or sysmem
 inline constexpr uint32_t kRenderCntlBinning = 0x80;
 // RB_CCU_CNTL2 (A7XX: the CCU split RB_CCU_CNTL held on A6XX): in sysmem the depth caches at 0 and the colour caches
