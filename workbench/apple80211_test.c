@@ -227,7 +227,7 @@ radio_says_too_much(void)
 	CHECK(answered.req_len == 32 && untouched(name, 32, sizeof(name)), "32 bytes and no more: %u", answered.req_len);
 }
 
-/* the caller says how much room it has for elements; what does not fit is not given at all, rather than cut */
+/* the caller says how much room it has for elements; an element that does not fit whole is not given, rather than cut */
 static void
 caller_room(void)
 {

@@ -77,6 +77,8 @@ static bool join_by_darwin;                     /* the join under way, or the la
 
 static struct hakios_sta_bss *heard;           /* by the last scan that came to an end */
 static unsigned heard_count;
+static struct hakios_sta_bss *heard_next;      /* ... and by the one ending now, filled aside and put in its place whole */
+static unsigned heard_next_count;
 static uint64_t scan_generation;
 static struct hakios_sta_channel channels[CHANNELS_MOST];
 static unsigned channel_count;
@@ -84,11 +86,9 @@ static unsigned channel_count;
 static void
 heard_one(const struct hakios_sta_bss *bss, __unused void *context)
 {
-	/* (only the thread writes the list, and it reads the count without the lock) */
-	if (heard_count < HEARD_MOST) {
-		lck_mtx_lock(&sta_lock);
-		heard[heard_count++] = *bss;
-		lck_mtx_unlock(&sta_lock);
+	/* (only the thread writes the list being filled, and nobody reads it until it is put in place) */
+	if (heard_next_count < HEARD_MOST) {
+		heard_next[heard_next_count++] = *bss;
 	}
 }
 
@@ -326,10 +326,22 @@ sta_runs(__unused void *parameter, __unused wait_result_t result)
 			error = ops->scan(&scan);
 			lck_mtx_lock(&sta_lock);
 			sta_scanning = false;
-			heard_count = 0;
 			lck_mtx_unlock(&sta_lock);
+			/*
+			 * (filled aside and put in place in one hold of the lock: emptied first and filled one by one, a reader in
+			 * between -- wifid reading the list of the scan before, or asking just as this one ends -- found it short
+			 * and took the networks not yet copied for gone until the next scan)
+			 */
+			heard_next_count = 0;
 			ops->heard(heard_one, NULL);
 			lck_mtx_lock(&sta_lock);
+			{
+				struct hakios_sta_bss *was = heard;
+
+				heard = heard_next;
+				heard_count = heard_next_count;
+				heard_next = was;
+			}
 			scan_generation++;
 			lck_mtx_unlock(&sta_lock);
 			hakios_apple80211_event(HAKIOS_STA_SCAN_DONE, error);
@@ -405,7 +417,10 @@ hakios_sta_attach(const struct hakios_sta_ops *ops)
 	if (heard == NULL) {
 		heard = kalloc_data(HEARD_MOST * sizeof(*heard), Z_WAITOK | Z_ZERO);
 	}
-	if (heard == NULL) {
+	if (heard_next == NULL) {
+		heard_next = kalloc_data(HEARD_MOST * sizeof(*heard_next), Z_WAITOK | Z_ZERO);
+	}
+	if (heard == NULL || heard_next == NULL) {
 		hakios_wifi_tell("wifi: no memory for what a scan hears: nobody can ask the radio for a network\n");
 		return;
 	}

@@ -667,7 +667,28 @@ give_network(const struct apple80211req *request, const struct hakios_sta_bss *b
 		absolutetime_to_nanoseconds(mach_continuous_time(), &now_ns);
 		result->timestamp_ns = now_ns > age_ns ? now_ns - age_ns : 1;
 	}
-	result->elements_length = (uint16_t)(elements <= room ? elements : 0);
+	/*
+	 * As many whole elements as there is room for. They begin with the name, the rates and the RSN element, which is
+	 * what Darwin takes the network's security from. Given none at all, a protected network read as WEP (the privacy bit
+	 * alone): wifid could not pair it with its saved WPA2 profile, Settings listed it under Other Networks, and a tap
+	 * still joined it with the saved password.
+	 */
+	unsigned fit = elements;
+
+	if (elements > room) {
+		static unsigned said;
+
+		fit = 0;
+		while (fit + 2 <= room && fit + 2 + bss->elements[fit + 1] <= room && fit + 2 + bss->elements[fit + 1] <= elements) {
+			fit += 2 + bss->elements[fit + 1];
+		}
+		if (said < 8) {
+			said++;
+			hakios_say("apple80211: a network's elements are %u bytes, the request has room for %u: %u given\n", elements, room,
+			    fit);
+		}
+	}
+	result->elements_length = (uint16_t)fit;
 	memcpy(result->elements, bss->elements, result->elements_length);
 	/* the rates it says it has (elements 1 and 50: units of 500 kbit/s, the top bit marks the ones everybody must have) */
 	for (unsigned at = 0; at + 2 <= elements && at + 2 + bss->elements[at + 1] <= elements;

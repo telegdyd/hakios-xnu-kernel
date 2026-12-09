@@ -1480,6 +1480,84 @@ station_down(struct lx_radio *radio)
 	printf("lx: the interface is removed and the radio stopped\n");
 }
 
+#define PROBE_ELEMENTS_MOST	512		/* ath11k's WLAN_SCAN_PARAMS_MAX_IE_LEN, its wiphy's max_scan_ie_len */
+
+/*
+ * What a probe request says after the name, for each band the scan covers, in the order mac80211 hands a driver that
+ * scans every band at once (ieee80211_build_preq_ies(), SINGLE_SCAN_ON_ALL_BANDS, as ath11k is): the rates (none
+ * marked basic) and the rest of them, HT, VHT where a channel of the band can be 80 MHz wide, HE. ath11k gives the
+ * firmware these as the probe's extra elements. Without them the probe has no Supported Rates element, and an access
+ * point may let it go unanswered (hostapd's handle_probe_req() drops it): the scan then hears only the beacons that
+ * happen to fall in a channel's 50 ms, and a network shows up one scan, or several, late.
+ */
+static unsigned
+probe_elements(struct ieee80211_hw *hw, unsigned bands, uint8_t *out, unsigned room)
+{
+	uint8_t *at = out, *end = out + room;
+
+	for (unsigned b = 0; b < NUM_NL80211_BANDS; b++) {
+		struct ieee80211_supported_band *band = hw->wiphy->bands[b];
+		const struct ieee80211_sta_he_cap *he;
+		int count;
+		bool wide = false;
+
+		if (!(bands & 1u << b) || band == NULL) {
+			continue;
+		}
+		count = band->n_bitrates;
+		if (count > 0 && end - at >= 2 + count + (count > 8 ? 2 : 0)) {
+			*at++ = 1;
+			*at++ = (uint8_t)(count < 8 ? count : 8);
+			for (int r = 0; r < count; r++) {
+				if (r == 8) {
+					*at++ = 50;
+					*at++ = (uint8_t)(count - 8);
+				}
+				*at++ = (uint8_t)((band->bitrates[r].bitrate + 4) / 5);	/* (tenths of a megabit there, halves here) */
+			}
+		}
+		if (band->ht_cap.ht_supported && end - at >= 2 + 26) {
+			*at++ = 45;
+			*at++ = 26;
+			bzero(at, 26);
+			at[0] = (uint8_t)band->ht_cap.cap;
+			at[1] = (uint8_t)(band->ht_cap.cap >> 8);
+			at[2] = (uint8_t)(band->ht_cap.ampdu_factor | band->ht_cap.ampdu_density << 2);
+			memcpy(at + 3, &band->ht_cap.mcs, sizeof(band->ht_cap.mcs));
+			at += 26;
+		}
+		for (int i = 0; i < band->n_channels && !wide; i++) {
+			wide = !(band->channels[i].flags & (IEEE80211_CHAN_DISABLED | IEEE80211_CHAN_NO_80MHZ));
+		}
+		if (band->vht_cap.vht_supported && wide && end - at >= 2 + 12) {
+			*at++ = 191;
+			*at++ = 12;
+			at[0] = (uint8_t)band->vht_cap.cap;
+			at[1] = (uint8_t)(band->vht_cap.cap >> 8);
+			at[2] = (uint8_t)(band->vht_cap.cap >> 16);
+			at[3] = (uint8_t)(band->vht_cap.cap >> 24);
+			memcpy(at + 4, &band->vht_cap.vht_mcs, sizeof(band->vht_cap.vht_mcs));
+			at += 12;
+		}
+		if ((he = ieee80211_get_he_iftype_cap(band, NL80211_IFTYPE_STATION)) != NULL) {
+			unsigned mcs = he_mcs_size(he->he_cap_elem.phy_cap_info);
+			unsigned ppe = he_ppe_size(he->ppe_thres[0], he->he_cap_elem.phy_cap_info);
+
+			if (end - at >= (long)(3 + 6 + 11 + mcs + ppe)) {
+				*at++ = 255;
+				*at++ = (uint8_t)(1 + 6 + 11 + mcs + ppe);
+				*at++ = 35;
+				memcpy(at, he->he_cap_elem.mac_cap_info, 6);
+				memcpy(at + 6, he->he_cap_elem.phy_cap_info, 11);
+				memcpy(at + 17, &he->he_mcs_nss_supp, mcs);
+				memcpy(at + 17 + mcs, he->ppe_thres, ppe);
+				at += 17 + mcs + ppe;
+			}
+		}
+	}
+	return ((unsigned)(at - out));
+}
+
 /*
  * A scan of every channel the regulatory domain allows, or of those `what` names. With a name
  * the radio asks for that network on every channel where it may send (a probe request; and the
@@ -1493,6 +1571,7 @@ station_scan(struct lx_radio *radio, const uint8_t *name, unsigned name_length, 
 	struct ieee80211_scan_request *request;
 	struct cfg80211_ssid asked[11];
 	unsigned long long began;
+	unsigned bands = 0, room;
 	bool cancelled;
 	int channels = 0, ret;
 
@@ -1502,7 +1581,10 @@ station_scan(struct lx_radio *radio, const uint8_t *name, unsigned name_length, 
 		}
 		channels += hw->wiphy->bands[band] != NULL ? hw->wiphy->bands[band]->n_channels : 0;
 	}
-	request = kzalloc(sizeof(*request) + channels * sizeof(request->req.channels[0]), GFP_KERNEL);
+	room = hw->wiphy->max_scan_ie_len > 0 && hw->wiphy->max_scan_ie_len < PROBE_ELEMENTS_MOST ?
+	    (unsigned)hw->wiphy->max_scan_ie_len : PROBE_ELEMENTS_MOST;
+	/* (the probe's elements after the channels' list, in the same allocation: the request lives as long as the scan) */
+	request = kzalloc(sizeof(*request) + channels * sizeof(request->req.channels[0]) + room, GFP_KERNEL);
 	if (request == NULL) {
 		return (ENOMEM);
 	}
@@ -1521,12 +1603,24 @@ station_scan(struct lx_radio *radio, const uint8_t *name, unsigned name_length, 
 			}
 			if (wanted && !(has->channels[i].flags & IEEE80211_CHAN_DISABLED)) {
 				request->req.channels[request->req.n_channels++] = &has->channels[i];
+				bands |= 1u << band;
 			}
 		}
 	}
 	if (request->req.n_channels == 0) {
 		kfree(request);
 		return (EINVAL);
+	}
+	request->req.ie = (uint8_t *)&request->req.channels[channels];
+	request->req.ie_len = (int)probe_elements(hw, bands, request->req.ie, room);
+	{
+		static bool said;
+
+		if (!said) {
+			said = true;
+			lx_tell("lx: a scan's probe requests carry %d bytes of elements (bands %#x, room %u)\n", request->req.ie_len, bands,
+			    room);
+		}
 	}
 	if (!quiet) {				/* (a name of no length asks for every network) */
 		unsigned max_ssids = hw->wiphy->max_scan_ssids > 0 ? (unsigned)hw->wiphy->max_scan_ssids : 1;
@@ -1578,8 +1672,9 @@ station_scan(struct lx_radio *radio, const uint8_t *name, unsigned name_length, 
 	mutex_lock(&hw->wiphy->mtx);
 	ret = radio->ops->hw_scan(hw, radio->vif, request);
 	mutex_unlock(&hw->wiphy->mtx);
-	printf("lx: THE DRIVER IS ASKED TO SCAN %d channels, %s: %d\n", request->req.n_channels, quiet ? "listening only" :
-	    name_length != 0 ? "asking for one network by name where it may send" : "asking for any network where it may send", ret);
+	printf("lx: THE DRIVER IS ASKED TO SCAN %d channels, %s, %d bytes of probe elements: %d\n", request->req.n_channels,
+	    quiet ? "listening only" : name_length != 0 ? "asking for one network by name where it may send" :
+	    "asking for any network where it may send", request->req.ie_len, ret);
 	if (ret == 0) {
 		lx_os_lock();
 		while (radio->scan == 1 && !radio->scan_cancel && lx_os_nanoseconds() - began < 40000000000ull) {
@@ -3676,10 +3771,18 @@ boundary_scan(const struct hakios_sta_scan *what)
 		}
 	}
 	if (said < 24) {			/* (the first few are told: whoever asks goes on asking as long as the system runs) */
+		unsigned now_heard = 0;
+
 		said++;
+		lx_os_lock();
+		for (unsigned i = 0; i < radio->heard_count; i++) {
+			now_heard += radio->heard[i].last >= began;
+		}
+		lx_os_unlock();
 		lx_tell("lx: a scan for the kernel: %u channels named (0: all), %s, %u ms on each (0: the radio's own): %d; %u access "
-		    "points heard, %u frames, in %llu ms\n", what->frequency_count, what->passive ? "listening" : "asking",
-		    what->dwell_ms, error, radio->heard_count, radio->frames, (lx_os_nanoseconds() - began) / 1000000ull);
+		    "points heard (%u in this scan), %u frames, in %llu ms\n", what->frequency_count, what->passive ? "listening" :
+		    "asking", what->dwell_ms, error, radio->heard_count, now_heard, radio->frames,
+		    (lx_os_nanoseconds() - began) / 1000000ull);
 	}
 	return (error);
 }
