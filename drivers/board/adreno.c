@@ -4914,6 +4914,125 @@ hakios_gpu_ib(uint64_t ib[2])
 	ib[1] = rd(gpu.base + CP_IB2_REM_SIZE) != 0 ? (uint64_t)rd(gpu.base + CP_IB2_BASE + 4) << 32 | rd(gpu.base + CP_IB2_BASE) : 0;
 }
 
+/* The GPU's address to ours, through the core's tables, none made (0: nothing mapped there). */
+static uint64_t
+space_phys(struct gpu_space *space, uint64_t address)
+{
+	uint64_t *level2, *level3, entry;
+
+	if (space->root == NULL || address >> 39) {
+		return 0;
+	}
+	level2 = space_next(space, &space->root[address >> 30 & 0x1ff], false);
+	level3 = level2 != NULL ? space_next(space, &level2[address >> 21 & 0x1ff], false) : NULL;
+	if (level3 == NULL) {
+		return 0;
+	}
+	entry = level3[address >> 12 & 0x1ff];
+	return entry & 1 ? (entry & PTE_ADDRESS) | (address & 0xfff) : 0;
+}
+
+/* A word of the GPU's memory as the GPU sees it (~0 with nothing there): one page mapped at a time. */
+static struct {
+	uint64_t page;          /* the GPU's */
+	vm_offset_t at;         /* ours, uncached */
+} gpu_peek_map;
+
+static uint32_t
+gpu_peek(uint64_t address, bool *mapped)
+{
+	uint64_t phys;
+
+	if ((address & ~0xfffull) != gpu_peek_map.page || gpu_peek_map.at == 0) {
+		if (gpu_peek_map.at != 0) {
+			ml_io_unmap(gpu_peek_map.at, 4096);
+			gpu_peek_map.at = 0;
+		}
+		phys = space_phys(&core_space, address & ~0xfffull);
+		if (phys == 0) {
+			if (mapped != NULL) {
+				*mapped = false;
+			}
+			return ~0u;
+		}
+		gpu_peek_map.page = address & ~0xfffull;
+		gpu_peek_map.at = ml_io_map(phys, 4096);
+	}
+	if (mapped != NULL) {
+		*mapped = true;
+	}
+	return *(volatile uint32_t *)(gpu_peek_map.at + (address & 0xffc));
+}
+
+/*
+ * Where the command processor stopped, in words: the packets of the first-level command buffer before the place it has
+ * fetched up to (it fetches ahead of what it runs, so the one it waits in is among the last of them), and for a packet
+ * that waits for memory (CP_WAIT_REG_MEM, CP_WAIT_MEM_GTE) what that memory holds now. Its size is in the ring's
+ * CP_INDIRECT_BUFFER for it.
+ */
+#define GPU_DUMP_BEFORE         320             /* words before the fetch place */
+#define GPU_DUMP_AFTER          24
+#define CP_WAIT_MEM_GTE         0x14
+#define CP_WAIT_REG_MEM         0x3c
+
+static unsigned gpu_ib_dumps;
+
+static void
+gpu_ib_dump(uint64_t base, uint32_t rem, const char *which)
+{
+	const uint32_t *r = (const uint32_t *)core_ring.memory;
+	uint32_t at = rd(gpu.base + CP_RB_RPTR) % RING_WORDS, size = 0, pos, off, lines = 0;
+	bool mapped;
+
+	for (uint32_t n = 0; n < RING_WORDS; n++) {
+		uint32_t i = (at + 2 * RING_WORDS - 1 - n) % RING_WORDS;
+
+		if (r[i] >> 28 == 7 && (r[i] >> 16 & 0x7f) == CP_INDIRECT_BUFFER && r[(i + 1) % RING_WORDS] == (uint32_t)base &&
+		    r[(i + 2) % RING_WORDS] == (uint32_t)(base >> 32)) {
+			size = r[(i + 3) % RING_WORDS] & 0xfffff;
+			break;
+		}
+	}
+	if (size == 0 || rem > size) {
+		printf("adreno: dump: %s buffer %#llx: its size not in the ring (%u), %u to go\n", which, base, size, rem);
+		return;
+	}
+	pos = size - rem;
+	printf("adreno: dump: %s buffer %#llx: %u words, fetched up to %u\n", which, base, size, pos);
+	for (off = 0; off < size && off < pos + GPU_DUMP_AFTER && lines < 200;) {
+		uint32_t h = gpu_peek(base + 4ull * off, &mapped), len, op = 0;
+		bool t7 = h >> 28 == 7, t4 = h >> 28 == 4;
+
+		if (!mapped || (!t7 && !t4)) {
+			printf("adreno: dump:   +%u: %#x: %s; the walk stops\n", off, h, mapped ? "no packet" : "nothing mapped");
+			break;
+		}
+		len = t7 ? (h & 0x3fff) : (h & 0x7f);
+		op = t7 ? (h >> 16 & 0x7f) : (h >> 8 & 0x7ffff);
+		if (off + 1 + len + GPU_DUMP_BEFORE >= pos) {
+			uint32_t w[6] = {0};
+
+			for (uint32_t k = 0; k < len && k < 6; k++) {
+				w[k] = gpu_peek(base + 4ull * (off + 1 + k), NULL);
+			}
+			printf("adreno: dump:   +%u%s %s %#x, %u: %x %x %x %x %x %x\n", off, off + 1 + len >= pos && off < pos ? " <-" : ":",
+			    t7 ? "op" : "reg", op, len, w[0], w[1], w[2], w[3], w[4], w[5]);
+			lines++;
+			if (t7 && (op == CP_WAIT_REG_MEM || op == CP_WAIT_MEM_GTE) && len >= 3) {
+				uint64_t a = (uint64_t)w[2] << 32 | w[1];     /* (both: the address in their second and third words) */
+				uint32_t v = gpu_peek(a & ~3ull, &mapped);
+
+				printf("adreno: dump:     waits on %#llx, which holds %#x%s\n", a, v, mapped ? "" : " (nothing mapped)");
+			}
+		}
+		off += 1 + len;
+	}
+	if (gpu_peek_map.at != 0) {
+		ml_io_unmap(gpu_peek_map.at, 4096);
+		gpu_peek_map.at = 0;
+	}
+}
+
 /* A submission does not come back: what the 3D core and its SMMU context say. */
 void
 hakios_gpu_report(const char *why)
@@ -4946,6 +5065,11 @@ hakios_gpu_report(const char *why)
 	printf("adreno: gpu:   in the first command buffer at %#llx, %u words to go; in the second at %#llx, %u to go\n",
 	    (uint64_t)rd(gpu.base + CP_IB1_BASE + 4) << 32 | rd(gpu.base + CP_IB1_BASE), rd(gpu.base + CP_IB1_REM_SIZE),
 	    (uint64_t)rd(gpu.base + CP_IB2_BASE + 4) << 32 | rd(gpu.base + CP_IB2_BASE), rd(gpu.base + CP_IB2_REM_SIZE));
+	if (gpu_ib_dumps < 3 && rd(gpu.base + CP_IB1_REM_SIZE) != 0) {
+		gpu_ib_dumps++;
+		gpu_ib_dump((uint64_t)rd(gpu.base + CP_IB1_BASE + 4) << 32 | rd(gpu.base + CP_IB1_BASE), rd(gpu.base + CP_IB1_REM_SIZE),
+		    "the first");
+	}
 	gpu_gx_put();
 	step = 0;
 	if (space_faulted(&core_space)) {
