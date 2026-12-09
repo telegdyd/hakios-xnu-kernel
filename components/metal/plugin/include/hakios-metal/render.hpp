@@ -576,6 +576,7 @@ struct Options {
                                  // predicate of the conditional loads and stores): nothing of either can reach it. The Control
                                  // Center's opening, A/B in one boot (ccab4, 26.11): its glass passes with a fetch 0.59 -> 0.50 ms,
                                  // the GPU 15.56 -> 15.27 ms a frame
+    bool gmemCondLoad = true, gmemCondStore = true;   // (the halves of gmemCondLoadStore, each off on its own for a bisect)
     bool gmemCondLoadStore = true;   // in a binned pass, a tile no primitive reaches neither loaded nor stored (its memory is what the
                                      // bin would hold): turnip's conditional loads and stores. CoreAnimation's passes of a few draws
                                      // into the full-screen RGBA16Float target loaded and stored the whole screen, 1 ms each, ten

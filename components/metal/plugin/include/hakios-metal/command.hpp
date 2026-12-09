@@ -229,7 +229,10 @@ public:
                       // (render::Options::gmemCondDraws off: a tile no primitive reaches runs its draws' words, as before)
                       kGmemUncondDraws = 1u << 24,
                       // (bins about as tall as wide rather than strips of the screen's width: GmemPlan::square)
-                      kGmemSquareBins = 1u << 25 };
+                      kGmemSquareBins = 1u << 25,
+                      // (the conditional loads alone, or the conditional stores alone, made unconditional: the halves of
+                      // kGmemUncondLoadStore, for a bisect on the phone)
+                      kGmemUncondLoads = 1u << 26, kGmemUncondStores = 1u << 27 };
     void setGmemOff(uint32_t bits) { gmemOff_ = bits; }
     // GMEM or sysmem for each pass by CommandQueue::preferGmem (each pass stamped for it) rather than GMEM whenever a
     // pass can have it: what the plug-in asks; off by default, so that a test gets the mode it asks for
