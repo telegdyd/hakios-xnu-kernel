@@ -1297,8 +1297,7 @@ TEST(a730_fetching_tiles_clean_the_blit_cache_before_their_ccu_flush) {
 }
 
 // The tiles' depth and stencil clears are depth clears to the A7XX: RB_BLIT_INFO's DEPTH, the mask 0x1 (gallium's
-// emit_subpass_clears, whose RB_CCU_CNTL ours is). Sent as colour clears (no DEPTH, 0xf) the A730 took them for colour
-// buffer 0's: the merge's home screen icons, each a pass with its depth cleared in the tile, streaked.
+// emit_subpass_clears, whose RB_CCU_CNTL ours is), after the tile setup has named the buffers (emitZs).
 TEST(a730_tiles_clear_their_depth_and_stencil_as_depth) {
     Rig r;
     auto t = a730Target(r, 828, 1792);
@@ -2073,5 +2072,76 @@ TEST(a730_split_groups_dual_gmem_and_fbread_with_disable_transitions) {
         CHECK_EQ(fake->stats().faults, 0u);
         CHECK_EQ(cb->counts().gmemPasses, 0u);
         CHECK_EQ(cb->counts().passes, 1u);
+    }
+}
+
+// An icon pass's shape on the A730 (iconservicesagent: 84 x 84, its colour loaded, its depth cleared in the tile, the
+// draws depth-tested and writing it, one reading its target) through CommandBuffer::draw in GMEM, with draw-state groups
+// off and on (the phone's: metal_drawstate=1). The grouped draws once named the depth's bin at GMEM 0, over colour 0's:
+// the fake faults on bins that overlap, and on a depth clear before the depth's registers name its bin.
+// HAKIOS_A730_SUBMIT_RD=PREFIX writes the submissions as PREFIX-depth0.rd and -depth1.rd for cffdump beside freedreno's
+// (device-info/2026-11-28-a730-gmem, FD_GMEM_DEPTH)
+TEST(a730_depth_pass_in_tiles_names_the_depths_own_bin) {
+    const uint32_t was = render::drawState();
+    struct Restore { uint32_t was; ~Restore() { render::setDrawState(was); } } restore{was};
+    for (const uint32_t mode : {0u, 1u}) {
+        render::setDrawState(mode);
+        const char* env = std::getenv("HAKIOS_A730_SUBMIT_RD");
+        RecordingTransport* rec = nullptr;
+        Gpu gpu([&] {
+            auto t = std::make_unique<RecordingTransport>(std::make_unique<FakeGpu>(false, 0, true, kChipA730.id));
+            rec = t.get();
+            return t;
+        }());
+        rec->fake()->setRegroup(false);
+        std::string why;
+        auto queue = CommandQueue::make(gpu, &why);
+        CHECK(queue != nullptr);
+        if (!queue) return;
+        auto t = a730Target(gpu, 84, 84);
+        TextureDesc dd;
+        dd.width = dd.height = 84;
+        dd.format = PixelFormat::kDepth32Float;
+        dd.usage = kTextureUsageRenderTarget;
+        auto ds = Texture::make(gpu, dd, &why);
+        CHECK(t != nullptr && ds != nullptr);
+        if (!t || !ds) return;
+        RenderPass a;
+        a.color0 = t.get();
+        a.load = LoadAction::kLoad;
+        a.depth = ds.get();
+        a.depthLoad = LoadAction::kClear;
+        a.clearDepth = 1.0;
+        const Program flat{kernels::a730_tri_flat_vs_air, kernels::a730_tri_flat_fs_air, Linkage{}, "flat"};
+        const Program fbProg{kernels::a730_tri_flat_vs_air, kernels::a730_tri_fb_fs_air, Linkage{}, "fb"};
+        Draw d = a730Whole(84, 84);
+        d.depth = DepthState{1, true};
+        auto cb = queue->commandBuffer();
+        cb->setGmem(true);
+        CHECK(cb->draw(flat, a, d, {}, {}));
+        CHECK(cb->draw(fbProg, a, d, {}, {}));
+        CHECK(cb->draw(flat, a, d, {}, {}));
+        if (env) rec->path = std::string(env) + "-depth" + std::to_string(mode) + ".rd";
+        cb->commit();
+        cb->waitUntilCompleted();
+        CHECK_EQ(cb->status(), CommandBuffer::kCompleted);
+        CHECK(cb->counts().gmemPasses >= 1u);
+        CHECK_EQ(rec->fake()->stats().faults, 0u);
+        if (rec->fake()->stats().faults) std::printf("       draw-state %u: %s\n", mode, rec->fake()->stats().lastFault.c_str());
+        // every RB_DEPTH_BUFFER_BASE_GMEM written is the plan's depth bin, never colour 0's at 0
+        const uint32_t baseGmem = legacyRegisterOffset(kChipA730, a6xx::REG_A6XX_RB_DEPTH_BUFFER_BASE_GMEM);
+        size_t zero = 0, written = 0;
+        const std::vector<uint32_t>& w = rec->last;
+        for (size_t i = 0; i < w.size();) {
+            const pm4::Header h = pm4::decode(w[i]);
+            if (h.kind == pm4::Header::kRegisters && baseGmem >= h.reg && baseGmem < h.reg + h.count) {
+                written++;
+                zero += w[i + 1 + (baseGmem - h.reg)] == 0;
+            }
+            i += 1 + h.count;
+        }
+        if (zero) std::printf("       draw-state %u: %zu of %zu RB_DEPTH_BUFFER_BASE_GMEM writes in the direct stream are 0\n", mode, zero, written);
+        CHECK_EQ(zero, size_t(0));
+        CHECK(written >= 1u);   // (the tile setup's, before the clears)
     }
 }

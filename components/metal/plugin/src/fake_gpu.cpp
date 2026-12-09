@@ -1529,8 +1529,8 @@ bool FakeGpu::eventBlit() {
         const uint32_t cfmt = fieldOf(reg(REG_A6XX_RB_BLIT_DST_INFO), A6XX_RB_BLIT_DST_INFO_COLOR_FORMAT__MASK, A6XX_RB_BLIT_DST_INFO_COLOR_FORMAT__SHIFT);
         const uint32_t cbpp = bytesPerPixel(cfmt) * gs;
         const uint32_t cbase = reg(REG_A6XX_RB_BLIT_BASE_GMEM), stl = reg(REG_A6XX_RB_BLIT_SCISSOR_TL), sbr = reg(REG_A6XX_RB_BLIT_SCISSOR_BR);
-        // (a depth or stencil plane's clear says DEPTH, the mask 0x1, as gallium's emit_subpass_clears: without it the
-        // A730 took the merge's depth clears for colour buffer 0's -- the home screen's icons streaked)
+        // (a depth or stencil plane's clear says DEPTH, the mask 0x1, as gallium's emit_subpass_clears, whose RB_CCU_CNTL
+        // ours is)
         const bool zsPlane = cfmt == FMT6_32_FLOAT || cfmt == FMT6_8_UINT;
         const bool depthBit = (info & A6XX_RB_BLIT_INFO_DEPTH) != 0;
         const uint32_t mask = fieldOf(info, A6XX_RB_BLIT_INFO_CLEAR_MASK__MASK, A6XX_RB_BLIT_INFO_CLEAR_MASK__SHIFT);
@@ -1538,6 +1538,20 @@ bool FakeGpu::eventBlit() {
             fault(text("a GMEM clear of format %llu with RB_BLIT_INFO %#llx: a depth or stencil plane's with DEPTH and mask 0x1, "
                        "a colour's without DEPTH and mask 0xf", cfmt, info));
             return false;
+        }
+        // (and finds the pass's depth or stencil buffer already named, its bin where the clear's is: gallium's tile setup
+        // writes emit_zs before its clears. Ours once left the last pass's there until the first draw)
+        if (depthBit) {
+            const bool stencil = cfmt == FMT6_8_UINT;
+            const uint32_t named = stencil ? reg(REG_A6XX_RB_STENCIL_INFO) & A6XX_RB_STENCIL_INFO_SEPARATE_STENCIL
+                                           : fieldOf(reg(REG_A6XX_RB_DEPTH_BUFFER_INFO), A6XX_RB_DEPTH_BUFFER_INFO_DEPTH_FORMAT__MASK, A6XX_RB_DEPTH_BUFFER_INFO_DEPTH_FORMAT__SHIFT);
+            // (RB_STENCIL_INFO's sixth word, RB_STENCIL_BUFFER_BASE_GMEM, 0x8886)
+            const uint32_t at = reg(stencil ? REG_A6XX_RB_STENCIL_INFO + 5 : REG_A6XX_RB_DEPTH_BUFFER_BASE_GMEM);
+            if (named == 0 || at != cbase) {
+                fault(std::string(stencil ? "a GMEM stencil clear" : "a GMEM depth clear") +
+                      text(" at %#llx before RB_DEPTH_BUFFER_INFO / RB_STENCIL_INFO name that bin (the buffer's BASE_GMEM %#llx)", cbase, at));
+                return false;
+            }
         }
         if (cbpp == 0 || cbpp > 16 || uint64_t(cbase) + uint64_t(binW) * binH * cbpp > gmem_.size()) {
             fault(text("a GMEM clear of %llu-byte pixels at %#llx: a known format inside GMEM", cbpp, cbase));

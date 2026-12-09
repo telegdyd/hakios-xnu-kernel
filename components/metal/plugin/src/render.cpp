@@ -1559,6 +1559,36 @@ const ProgramMemo::StaticInfo& staticInfoOf(const Program& program) {
     return program.memo->staticInfo;
 }
 
+// The pass's depth and stencil buffers (tu6_emit_zs; fd6 emit_zs): DEPTH6_32 or _16, the texture's pitch and layer size,
+// its base, the flag buffer 0 (no UBWC), the S8 plane as a separate stencil -- and in tiles their bins where GMEM's plan
+// puts them (RB_DEPTH_BUFFER_BASE_GMEM, RB_STENCIL_BASE_GMEM: GmemPlan::depthBase and stencilBase), 0 in sysmem. Both
+// draw paths write them, and a pass in tiles before its loads and clears as well (encodeGmem). A6XX's RB_DEPTH_BUFFER_INFO
+// and RB_STENCIL_INFO have no tile field: the RB reads and writes them TILE6_3, the only layout the hardware has for them
+// (fd6_layout.c:157-164), which is how texture.cpp lays them out; the A7XX's name it, TILE6_3 as tu6_emit_zs writes it.
+// (The grouped draws once wrote BASE_GMEM 0 here in tiles: the depth over colour attachment 0's bin, its test reading
+// the attachment's pixels and its writes streaking them -- the merge's home screen icons, each a pass with a depth.)
+void emitZs(pm4::Stream& stream, const RenderPass& pass, bool g7, const GmemPlan* gmem) {
+    if (pass.depth == nullptr) return;
+    const Texture& d = *pass.depth;
+    const uint64_t depthAt = d.levelAddress(pass.depthLevel) + uint64_t(pass.depthSlice) * d.sliceBytes();
+    const a6xx_depth_format depthFormat = d.format() == PixelFormat::kDepth16Unorm ? DEPTH6_16 : DEPTH6_32;
+    regs(stream, REG_A6XX_RB_DEPTH_BUFFER_INFO,
+         {A6XX_RB_DEPTH_BUFFER_INFO_DEPTH_FORMAT(depthFormat) | (g7 ? gen7::A7XX_RB_DEPTH_BUFFER_INFO_TILEMODE(TILE6_3) : 0u),
+          A6XX_RB_DEPTH_BUFFER_PITCH(uint32_t(d.level(pass.depthLevel).pitch)), A6XX_RB_DEPTH_BUFFER_ARRAY_PITCH(uint32_t(d.depthPlaneBytes())),
+          uint32_t(depthAt), uint32_t(depthAt >> 32), gmem != nullptr ? gmem->depthBase : 0u});
+    reg(stream, REG_A6XX_GRAS_SU_DEPTH_BUFFER_INFO, A6XX_GRAS_SU_DEPTH_BUFFER_INFO_DEPTH_FORMAT(depthFormat));
+    regs(stream, REG_A6XX_RB_DEPTH_FLAG_BUFFER_BASE, {0, 0, 0});
+    if (pass.stencil != nullptr) {
+        const uint64_t sb = d.gpuAddress() + d.stencilOffset(pass.depthLevel);
+        regs(stream, REG_A6XX_RB_STENCIL_INFO,
+             {A6XX_RB_STENCIL_INFO_SEPARATE_STENCIL | (g7 ? gen7::A7XX_RB_STENCIL_INFO_TILEMODE(TILE6_3) : 0u),
+              uint32_t(d.stencilPitch(pass.depthLevel) >> 6), uint32_t(d.stencilPlaneBytes(pass.depthLevel) >> 6), uint32_t(sb), uint32_t(sb >> 32),
+              gmem != nullptr ? gmem->stencilBase : 0u});
+    } else {
+        reg(stream, REG_A6XX_RB_STENCIL_INFO, 0);
+    }
+}
+
 void emitPassStateSteps(pm4::Stream& stream, const RenderPass& pass, const MrtWords mrts[kMaxColorOutputs],
                         uint32_t numRt, uint32_t samples, uint32_t srgbMask, bool g7, const GmemPlan* gmem, const Options& o) {
     if (o.zsNone && pass.depth == nullptr) {
@@ -1566,25 +1596,7 @@ void emitPassStateSteps(pm4::Stream& stream, const RenderPass& pass, const MrtWo
         reg(stream, REG_A6XX_GRAS_SU_DEPTH_BUFFER_INFO, A6XX_GRAS_SU_DEPTH_BUFFER_INFO_DEPTH_FORMAT(DEPTH6_NONE));
         reg(stream, REG_A6XX_RB_STENCIL_INFO, 0);
     }
-    if (pass.depth != nullptr) {
-        const Texture& d = *pass.depth;
-        const uint64_t depthAt = d.levelAddress(pass.depthLevel) + uint64_t(pass.depthSlice) * d.sliceBytes();
-        const a6xx_depth_format depthFormat = d.format() == PixelFormat::kDepth16Unorm ? DEPTH6_16 : DEPTH6_32;
-        regs(stream, REG_A6XX_RB_DEPTH_BUFFER_INFO,
-             {A6XX_RB_DEPTH_BUFFER_INFO_DEPTH_FORMAT(depthFormat) | (g7 ? gen7::A7XX_RB_DEPTH_BUFFER_INFO_TILEMODE(TILE6_3) : 0u),
-              A6XX_RB_DEPTH_BUFFER_PITCH(uint32_t(d.level(pass.depthLevel).pitch)),
-              A6XX_RB_DEPTH_BUFFER_ARRAY_PITCH(uint32_t(d.depthPlaneBytes())), uint32_t(depthAt), uint32_t(depthAt >> 32), 0});
-        reg(stream, REG_A6XX_GRAS_SU_DEPTH_BUFFER_INFO, A6XX_GRAS_SU_DEPTH_BUFFER_INFO_DEPTH_FORMAT(depthFormat));
-        regs(stream, REG_A6XX_RB_DEPTH_FLAG_BUFFER_BASE, {0, 0, 0});
-        if (pass.stencil != nullptr) {
-            const uint64_t sb = d.gpuAddress() + d.stencilOffset(pass.depthLevel);
-            regs(stream, REG_A6XX_RB_STENCIL_INFO,
-                 {A6XX_RB_STENCIL_INFO_SEPARATE_STENCIL | (g7 ? gen7::A7XX_RB_STENCIL_INFO_TILEMODE(TILE6_3) : 0u),
-                  uint32_t(d.stencilPitch(pass.depthLevel) >> 6), uint32_t(d.stencilPlaneBytes(pass.depthLevel) >> 6), uint32_t(sb), uint32_t(sb >> 32), 0});
-        } else {
-            reg(stream, REG_A6XX_RB_STENCIL_INFO, 0);
-        }
-    }
+    emitZs(stream, pass, g7, gmem);
     if (o.mrt) {
         for (uint32_t i = 0; i < numRt; i++) {
             const MrtWords& m = mrts[i];
@@ -3573,29 +3585,7 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
             reg(stream, REG_A6XX_GRAS_SU_DEPTH_BUFFER_INFO, A6XX_GRAS_SU_DEPTH_BUFFER_INFO_DEPTH_FORMAT(DEPTH6_NONE));
             reg(stream, REG_A6XX_RB_STENCIL_INFO, 0);
         }
-        if (pass.depth != nullptr) {
-            const Texture& d = *pass.depth;
-            // (a depth array's layer: that many tiled planes on, sliceBytes apart)
-            const uint64_t depthAt = d.levelAddress(pass.depthLevel) + uint64_t(pass.depthSlice) * d.sliceBytes();
-            const a6xx_depth_format depthFormat = d.format() == PixelFormat::kDepth16Unorm ? DEPTH6_16 : DEPTH6_32;
-            // (A7XX: RB_DEPTH_BUFFER_INFO names the tile mode itself, TILEMODE bits 5-6, as tu6_emit_zs and fd6 emit_zs write
-            // it for their A7XX: TILE6_3, the layout the texture has anyway; LOSSLESSCOMPEN 0, no UBWC depth here)
-            regs(stream, REG_A6XX_RB_DEPTH_BUFFER_INFO,
-                 {A6XX_RB_DEPTH_BUFFER_INFO_DEPTH_FORMAT(depthFormat) | (g7 ? gen7::A7XX_RB_DEPTH_BUFFER_INFO_TILEMODE(TILE6_3) : 0u), A6XX_RB_DEPTH_BUFFER_PITCH(uint32_t(d.level(pass.depthLevel).pitch)),
-                  A6XX_RB_DEPTH_BUFFER_ARRAY_PITCH(uint32_t(d.depthPlaneBytes())), uint32_t(depthAt), uint32_t(depthAt >> 32), gmem != nullptr ? gmem->depthBase : 0u});
-            reg(stream, REG_A6XX_GRAS_SU_DEPTH_BUFFER_INFO, A6XX_GRAS_SU_DEPTH_BUFFER_INFO_DEPTH_FORMAT(depthFormat));
-            regs(stream, REG_A6XX_RB_DEPTH_FLAG_BUFFER_BASE, {0, 0, 0});
-            if (pass.stencil != nullptr) {
-                // the S8 plane as a separate stencil buffer (tu6_emit_zs's D32_SFLOAT_S8_UINT branch): SEPARATE_STENCIL, its
-                // pitch and layer, its base, BASE_GMEM 0; A6XX's RB_STENCIL_INFO has no tile field -- stencil is TILE6_3, as laid out
-                const uint64_t sb = d.gpuAddress() + d.stencilOffset(pass.depthLevel);
-                // (A7XX: its TILEMODE, bits 2-3, TILE6_3 as well)
-                regs(stream, REG_A6XX_RB_STENCIL_INFO, {A6XX_RB_STENCIL_INFO_SEPARATE_STENCIL | (g7 ? gen7::A7XX_RB_STENCIL_INFO_TILEMODE(TILE6_3) : 0u), uint32_t(d.stencilPitch(pass.depthLevel) >> 6), uint32_t(d.stencilPlaneBytes(pass.depthLevel) >> 6),
-                                                        uint32_t(sb), uint32_t(sb >> 32), gmem != nullptr ? gmem->stencilBase : 0u});
-            } else {
-                reg(stream, REG_A6XX_RB_STENCIL_INFO, 0);
-            }
-        }
+        emitZs(stream, pass, g7, gmem);
         // 5. the colour target (tu6_emit_mrt, tu_cmd_buffer.cc:482-576; r3d_dst, tu_clear_blit.cc:1380-1408; fd6 emit_mrt,
         // fd6_gmem.cc:60-147): RB_MRT[0]'s six registers as one pkt4 (BUF_INFO, PITCH, ARRAY_PITCH, BASE lo/hi, BASE_GMEM;
         // a seventh would land in RB_MRT_CONTROL[1]), SP_FS_MRT_REG[0], the flag buffer's three words 0 (no UBWC; inert
@@ -4740,6 +4730,10 @@ void encodeGmem(pm4::Stream& stream, const RenderPass& pass, const GmemPlan& pla
     const a3xx_msaa_samples gmemSamples = plan.samples == 4 ? MSAA_FOUR : plan.samples == 2 ? MSAA_TWO : MSAA_ONE;
     reg(stream, REG_A6XX_RB_BLIT_GMEM_MSAA_CNTL, A6XX_RB_BLIT_GMEM_MSAA_CNTL_SAMPLES(gmemSamples));
     reg(stream, REG_A6XX_RB_UNKNOWN_88D0, 0);
+    // (the depth and stencil buffers before any tile's clear: the A7XX's depth clear, RB_BLIT_INFO's DEPTH, is gallium's,
+    // whose tile setup writes them first -- emit_zs before RM6_BIN_RENDER_START, device-info/2026-11-28-a730-gmem/depth.txt
+    // -- where ours left the last pass's there until the first draw)
+    emitZs(stream, pass, g7, &plan);
     // one attachment's load or store (event_blit_run): its memory as the destination, its bin where RB_MRT's BASE_GMEM
     // puts it (plan.base, which the draws were given) -- or, RESOLVING, its resolveTexture's memory, of one sample
     auto blitInto = [&](pm4::Stream& stream, uint32_t i, a6xx_blit_event_type type, bool resolving = false) {
