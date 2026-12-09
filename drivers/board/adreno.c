@@ -4906,12 +4906,18 @@ hakios_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t cou
 	return gpu_fence;
 }
 
-/* where the command processor is in its two levels of command buffers (the GPU's addresses; 0: in none) */
+/*
+ * The command buffers the command processor was in at the last report (hakios_gpu_report(), which reads them with the
+ * core up): the GPU's addresses, the last fetched of each level even with nothing left of it to fetch -- a core that
+ * hangs in the pipeline has fetched all of both, and whose they were is still the question (0: none read).
+ */
+static uint64_t gpu_reported_ib[2];
+
 void
 hakios_gpu_ib(uint64_t ib[2])
 {
-	ib[0] = rd(gpu.base + CP_IB1_REM_SIZE) != 0 ? (uint64_t)rd(gpu.base + CP_IB1_BASE + 4) << 32 | rd(gpu.base + CP_IB1_BASE) : 0;
-	ib[1] = rd(gpu.base + CP_IB2_REM_SIZE) != 0 ? (uint64_t)rd(gpu.base + CP_IB2_BASE + 4) << 32 | rd(gpu.base + CP_IB2_BASE) : 0;
+	ib[0] = gpu_reported_ib[0];
+	ib[1] = gpu_reported_ib[1];
 }
 
 /* The GPU's address to ours, through the core's tables, none made (0: nothing mapped there). */
@@ -4973,6 +4979,7 @@ gpu_peek(uint64_t address, bool *mapped)
 #define CP_WAIT_REG_MEM         0x3c
 
 static unsigned gpu_ib_dumps;
+extern void hakios_gpu_say_whose(void);
 
 static void
 gpu_ib_dump(uint64_t base, uint32_t rem, const char *which)
@@ -5058,6 +5065,8 @@ hakios_gpu_report(const char *why)
 	printf("adreno: gpu:   in the first command buffer at %#llx, %u words to go; in the second at %#llx, %u to go\n",
 	    (uint64_t)rd(gpu.base + CP_IB1_BASE + 4) << 32 | rd(gpu.base + CP_IB1_BASE), rd(gpu.base + CP_IB1_REM_SIZE),
 	    (uint64_t)rd(gpu.base + CP_IB2_BASE + 4) << 32 | rd(gpu.base + CP_IB2_BASE), rd(gpu.base + CP_IB2_REM_SIZE));
+	gpu_reported_ib[0] = (uint64_t)rd(gpu.base + CP_IB1_BASE + 4) << 32 | rd(gpu.base + CP_IB1_BASE);
+	gpu_reported_ib[1] = (uint64_t)rd(gpu.base + CP_IB2_BASE + 4) << 32 | rd(gpu.base + CP_IB2_BASE);
 	if (gpu_ib_dumps < 3 && rd(gpu.base + CP_IB1_REM_SIZE) != 0) {
 		gpu_ib_dumps++;
 		gpu_ib_dump((uint64_t)rd(gpu.base + CP_IB1_BASE + 4) << 32 | rd(gpu.base + CP_IB1_BASE), rd(gpu.base + CP_IB1_REM_SIZE),
@@ -6077,6 +6086,7 @@ gpu_hang_found(const char *why)
 {
 	gpu_hangchecks++;
 	hakios_gpu_report(why);
+	hakios_gpu_say_whose();         /* (iokit/Kernel/BoardGPU.cpp: whose command buffers those were) */
 	return hakios_gpu_recover();
 }
 

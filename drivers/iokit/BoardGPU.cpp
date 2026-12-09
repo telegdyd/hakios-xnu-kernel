@@ -1887,6 +1887,14 @@ gpuSayWhose(void)
 	for (unsigned k = 0; k < 2; k++) {
 		bool said = false;
 
+		/* (the kernel's own: fb_gpu's present slots, the frame put on the panel) */
+		if (ib[k] != 0 && gPresent.commandAddress != 0 && ib[k] >= gPresent.commandAddress &&
+		    ib[k] < gPresent.commandAddress + (uint64_t) PRESENT_SLOTS * PRESENT_SLOT_WORDS * 4) {
+			hakios_tl("HakiosGPU: %s at %#llx is the kernel's: fb_gpu's present slot %u\n", which[k], (unsigned long long) ib[k],
+			    (unsigned) ((ib[k] - gPresent.commandAddress) / (PRESENT_SLOT_WORDS * 4)));
+			continue;
+		}
+
 		for (unsigned i = 0; i < GPU_CLIENTS && !said && ib[k] != 0; i++) {
 			said = gGPUClients[i] != NULL && gGPUClients[i]->says(ib[k], which[k]);
 		}
@@ -1894,6 +1902,14 @@ gpuSayWhose(void)
 			hakios_tl("HakiosGPU: %s at %#llx is in no client's buffers\n", which[k], (unsigned long long) ib[k]);
 		}
 	}
+}
+
+/* (for adreno.c's hang check, which finds a submission that never finished without any wait of ours) */
+extern "C" void hakios_gpu_say_whose(void);
+void
+hakios_gpu_say_whose(void)
+{
+	gpuSayWhose();
 }
 
 bool
