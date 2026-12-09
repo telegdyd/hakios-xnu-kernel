@@ -5596,7 +5596,7 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
         gmem = open_->gmem;
         dual = open_->dual;
         plan = open_->plan;
-    } else if (options.gmem && gmem_) {
+    } else if (options.gmem && gmem_ && !(gmemOff_ & kGmemNone)) {
         gmem = render::gmemPlan(pass, &plan, &gmemWhy_, ~0u, stream_.chipId(), (gmemOff_ & kGmemSquareBins) != 0) && tileable;
         if (!tileable) gmemWhy_ = gmemWhy;
         if (gmem && plan.samples > 1) {
@@ -6384,14 +6384,14 @@ void CommandBuffer::closePass() {
         if (gmemOff_ & kGmemUncondDraws) tileOptions.gmemCondDraws = false;
         if (gmemOff_ & kGmemUncondLoads) tileOptions.gmemCondLoad = false;
         if (gmemOff_ & kGmemUncondStores) tileOptions.gmemCondStore = false;
-        // (a diagnostic, for the conditional tiles on the phone: each binned pass shape once, on stderr -- the window
-        // server's is the log -- its attachments, what is loaded, stored, cleared and resolved, and its bins)
-        if (vsc != 0) {
+        // (a diagnostic for the phone: each GMEM pass shape once, binned or not, on stderr -- the window server's is the
+        // log -- its attachments, what is loaded, stored, cleared and resolved, and its bins)
+        {
             static std::mutex saidLock;
             static std::vector<std::string> said;
             char line[640];
-            int n = snprintf(line, sizeof line, "%ux%u bins %ux%u of %ux%u at %u,%u; load %#x store %#x clears %#x resolve %#x fetch %d touched %#x shared %d cheap %d goesOn %d undefined %#x; attachments",
-                             W, H, plan.cols, plan.rows, plan.binW, plan.binH, plan.x0, plan.y0, load, store, open_->clears, resolving,
+            int n = snprintf(line, sizeof line, "%s %ux%u bins %ux%u of %ux%u at %u,%u; load %#x store %#x clears %#x resolve %#x fetch %d touched %#x shared %d cheap %d goesOn %d undefined %#x; attachments",
+                             vsc != 0 ? "binned" : "unbinned", W, H, plan.cols, plan.rows, plan.binW, plan.binH, plan.x0, plan.y0, load, store, open_->clears, resolving,
                              open_->read != 0, touched, shared, open_->cheap, open_->goesOn, open_->undefined);
             for (uint32_t i = 0; i < kMaxColorOutputs && n > 0 && n < int(sizeof line) - 40; i++) {
                 const Texture* t = i == 0 ? open_->pass.color0 : open_->pass.more[i - 1].texture;
@@ -6403,9 +6403,9 @@ void CommandBuffer::closePass() {
             if (open_->pass.depth != nullptr && n > 0 && n < int(sizeof line) - 40)
                 n += snprintf(line + n, sizeof line - size_t(n), " depth:fmt%u L%d S%d", unsigned(open_->pass.depth->format()), int(open_->pass.depthLoad), int(open_->pass.depthStore));
             std::lock_guard<std::mutex> g(saidLock);
-            if (said.size() < 40 && std::find(said.begin(), said.end(), std::string(line)) == said.end()) {
+            if (said.size() < 80 && std::find(said.begin(), said.end(), std::string(line)) == said.end()) {
                 said.emplace_back(line);
-                std::fprintf(stderr, "HakiosMetal: binned pass: %s\n", line);
+                std::fprintf(stderr, "HakiosMetal: GMEM pass: %s\n", line);
             }
         }
         // (the draws as IB2s of whole packets that IB_SIZE's 20 bits can count: a pass of some thousands of draws is more

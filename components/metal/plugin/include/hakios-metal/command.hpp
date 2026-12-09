@@ -232,7 +232,9 @@ public:
                       kGmemSquareBins = 1u << 25,
                       // (the conditional loads alone, or the conditional stores alone, made unconditional: the halves of
                       // kGmemUncondLoadStore, for a bisect on the phone)
-                      kGmemUncondLoads = 1u << 26, kGmemUncondStores = 1u << 27 };
+                      kGmemUncondLoads = 1u << 26, kGmemUncondStores = 1u << 27,
+                      // (no pass in GMEM: every one in sysmem, for a bisect on the phone)
+                      kGmemNone = 1u << 28 };
     void setGmemOff(uint32_t bits) { gmemOff_ = bits; }
     // GMEM or sysmem for each pass by CommandQueue::preferGmem (each pass stamped for it) rather than GMEM whenever a
     // pass can have it: what the plug-in asks; off by default, so that a test gets the mode it asks for
