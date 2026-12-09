@@ -1275,11 +1275,20 @@ TEST(a730_conditional_tiles_encode_their_events_for_the_a730) {
     render::Options o;
     o.gmemBinning = true;
     render::encodeGmem(s, a, p, {{0x100000, 4}}, 0x200000, o, 1, 1, true, 0, nullptr, 0x400000);
-    size_t conds = 0, flushes = 0, bad = 0;
+    size_t conds = 0, flushes = 0, bad = 0, tests = 0, ocTests = 0, ocLoads = 0, ocLoadsFirst = 0;
     const auto& w = s.words();
     for (size_t i = 0; i < w.size();) {
         const auto h = pm4::decode(w[i]);
         if (h.kind == pm4::Header::kCommand && h.opcode == a6xx::CP_COND_REG_EXEC) conds++;
+        // (each tile's visibility from the on-chip memory the binning pass's VSC_STATE copy was loaded into, first)
+        if (h.kind == pm4::Header::kCommand && h.opcode == gen7::CP_MEM_TO_OC_MEM && h.count == 4 && w[i + 1] == a6xx::kNumVscPipes) {
+            ocLoads++;
+            if (tests == 0) ocLoadsFirst++;
+        }
+        if (h.kind == pm4::Header::kCommand && h.opcode == a6xx::CP_REG_TEST) {
+            tests++;
+            if ((w[i + 1] & gen7::kRegTestSourceOcMem) != 0 && (w[i + 1] & 0x3ffffu) < a6xx::kNumVscPipes) ocTests++;
+        }
         if (h.kind == pm4::Header::kCommand && h.opcode == gen7::CP_EVENT_WRITE7) {
             const uint32_t w0 = w[i + 1], e = w0 & 0xff;
             const bool write = (w0 & gen7::CP_EVENT_WRITE7_0_WRITE_ENABLED) != 0;
@@ -1294,6 +1303,10 @@ TEST(a730_conditional_tiles_encode_their_events_for_the_a730) {
     CHECK(conds >= size_t(p.tiles()));
     CHECK(flushes >= size_t(p.tiles()));
     CHECK_EQ(bad, size_t(0));
+    CHECK_EQ(tests, size_t(p.tiles()));
+    CHECK_EQ(ocTests, tests);
+    CHECK_EQ(ocLoads, size_t(1));
+    CHECK_EQ(ocLoadsFirst, size_t(1));
 }
 
 // the stream's A7XX tile words as freedreno's FD730 writes them, and the sysmem state back after the tiles
