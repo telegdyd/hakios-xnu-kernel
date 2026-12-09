@@ -5623,6 +5623,14 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
     } else if (options.gmem && gmem_ && !(gmemOff_ & kGmemNone)) {
         gmem = render::gmemPlan(pass, &plan, &gmemWhy_, ~0u, stream_.chipId(), (gmemOff_ & kGmemSquareBins) != 0) && tileable;
         if (!tileable) gmemWhy_ = gmemWhy;
+        if (gmem && (gmemOff_ & kGmemNoDepth) && (pass.depth != nullptr || pass.stencil != nullptr)) {
+            gmem = false;
+            gmemWhy_ = "a pass with a depth or stencil attachment: sysmem (metal_gmem_off kGmemNoDepth)";
+        }
+        if (gmem && (gmemOff_ & kGmemNoMsaa) && plan.samples > 1) {
+            gmem = false;
+            gmemWhy_ = "a multisample pass: sysmem (metal_gmem_off kGmemNoMsaa)";
+        }
         if (gmem && plan.samples > 1) {
             // A multisample pass in tiles whatever its draws (turnip's fallback_use_bypass: never sysmem with MSAA): in
             // sysmem every sample goes through memory -- Maps' 4x pass, its screen's colour, depth and stencil, 34 ms a
@@ -5800,7 +5808,7 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
     if (gmem && (gmemOff_ & kGmemOrderAll)) encodeOptions.fbReadOrderAll = true;
     if (gmem && (gmemOff_ & kGmemHeavyBarrier)) encodeOptions.fbReadBarrierLight = false;
     const bool afterFetch = joins && open_->lastFetched;
-    if (gmem && (options.gmemBinning || gmemBinning_) && queue_.binningOk() && options.gmemBinningStage < 3) encodeOptions.visCullUse = true;
+    if (gmem && (options.gmemBinning || gmemBinning_) && queue_.binningOk() && !(gmemOff_ & kGmemNoBinning) && options.gmemBinningStage < 3) encodeOptions.visCullUse = true;
     clock.mark(drawprof::kBegin);
     const uint64_t drawTableGpu = table.buffer != nullptr ? table.gpuAddress() : 0;
     uint8_t* const drawTableCpu = table.buffer != nullptr ? table.contents() : nullptr;
@@ -6391,7 +6399,7 @@ void CommandBuffer::closePass() {
         // alert left out of most frames while a finger moved on it. Such a pass draws every draw in its few tiles: its
         // draws' USE_VISIBILITY is ignored under CP_SET_VISIBILITY_OVERRIDE 1.
         uint64_t vsc = 0;
-        if ((open_->options.gmemBinning || gmemBinning_) && queue_.binningOk() && plan.x0 == 0 && plan.y0 == 0) {
+        if ((open_->options.gmemBinning || gmemBinning_) && queue_.binningOk() && !(gmemOff_ & kGmemNoBinning) && plan.x0 == 0 && plan.y0 == 0) {
             std::shared_ptr<Buffer> v = queue_.vscBuffer(&why);
             if (v == nullptr) {
                 retirePass();

@@ -7517,6 +7517,32 @@ TEST(a_multisample_pass_in_tiles_clears_its_bins_and_the_store_resolves) {
     CHECK_EQ(pixelsNot(*out, 0xffbf8040u), 0u);
 }
 
+// The bisect's switches for the merge's GMEM features: kGmemNoMsaa and kGmemNoDepth each put that pass in sysmem, with
+// the same picture; kGmemNoBinning leaves it in tiles
+TEST(the_gmem_off_bits_for_depth_and_multisample_passes_put_them_in_sysmem) {
+    for (const uint32_t off : {uint32_t(CommandBuffer::kGmemNoMsaa), uint32_t(CommandBuffer::kGmemNoDepth), uint32_t(CommandBuffer::kGmemNoBinning)}) {
+        Rig r;
+        auto ms = msTarget(r);
+        auto msd = msDepth(r);
+        auto out = target(r);
+        if (ms == nullptr || msd == nullptr || out == nullptr) return;
+        const RenderPass a = msPass(*ms, *msd, *out);
+        Program p = flatProgram();
+        p.samples = 4;
+        Draw d = wholeDraw(3);
+        d.depth = DepthState{1, true};
+        auto cb = r.queue->commandBuffer();
+        cb->setGmemOff(off);
+        CHECK(cb->draw(p, a, d, Bindings{}, Bindings{}));
+        cb->commit();
+        cb->waitUntilCompleted();
+        CHECK(cb->status() == CommandBuffer::kCompleted);
+        CHECK_EQ(r.fake->stats().faults, 0u);
+        CHECK_EQ(cb->counts().gmemPasses, off == CommandBuffer::kGmemNoBinning ? 1u : 0u);
+        CHECK_EQ(pixelsNot(*out, 0xffbf8040u), 0u);
+    }
+}
+
 // The same pass keeping its depth (Store) cannot be tiled: in sysmem, the samples written as it draws, and its resolve the
 // 2D engine's after it -- the same picture
 TEST(a_multisample_pass_in_sysmem_is_resolved_after_it) {
