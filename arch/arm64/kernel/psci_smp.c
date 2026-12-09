@@ -482,11 +482,14 @@ psci_smp_stop_rest(void)
  * does not return: that one hands the job to the boot processor, which the loader's side of
  * the return belongs to, and switches itself off like the rest.
  */
+extern void hakios_panic_cpus(void);
+
 void
 psci_smp_stop_others(void)
 {
 	int me, max_cpu;
 	uint64_t now, deadline;
+	unsigned stuck = 0;
 
 	if (psci_smp_started == 0) {
 		return;                 /* there is only this one */
@@ -548,10 +551,20 @@ psci_smp_stop_others(void)
 			}
 			now = mach_absolute_time();
 		}
-		if (os_atomic_load(&psci_smp_cpu_stage[cpu], acquire) != PSCI_SMP_CPU_OFF &&
-		    psci_call(PSCI_AFFINITY_INFO, cdp->cpu_phys_id, 0, 0) != PSCI_AFFINITY_OFF) {
-			psci_smp_note(" did not stop: it is left running\n", cpu);
+		if (os_atomic_load(&psci_smp_cpu_stage[cpu], acquire) != PSCI_SMP_CPU_OFF) {
+			int64_t state = psci_call(PSCI_AFFINITY_INFO, cdp->cpu_phys_id, 0, 0);
+
+			if (state != PSCI_AFFINITY_OFF) {
+				/* (and what the firmware says of it: 0 on, 2 being switched on) */
+				psci_smp_note(state == 0 ? " did not stop: it is left running (the firmware: on)\n" :
+				    state == 2 ? " did not stop: it is left running (the firmware: being switched on)\n" :
+				    " did not stop: it is left running (the firmware: no answer)\n", cpu);
+				stuck++;
+			}
 		}
+	}
+	if (stuck != 0) {
+		hakios_panic_cpus();    /* osfmk/arm64/prof.c: what each was running, and a timed-out spinlock's owner */
 	}
 }
 

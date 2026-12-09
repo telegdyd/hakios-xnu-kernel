@@ -649,6 +649,20 @@ private:
     CommandQueue& queue_;
     std::atomic<Status> status_{kNotEnqueued};
     std::string error_;
+    // the programs this buffer drew, each once (their names: Program::name, the plug-in's for each pipeline), for the
+    // error of a buffer a reset of the GPU gave up -- which program the GPU hung in is among them
+    static constexpr size_t kDrawnNames = 12;
+    const char* drawnNames_[kDrawnNames] = {};    // (the pointers, to tell them apart cheaply each draw)
+    std::string drawnCopies_[kDrawnNames];         // (and copies: a pipeline may go before its buffer completes)
+    size_t drawnCount_ = 0;
+public:
+    void noteDrawn(const char* name) {
+        if (name == nullptr) return;
+        for (size_t i = 0; i < drawnCount_; i++) if (drawnNames_[i] == name) return;
+        if (drawnCount_ < kDrawnNames) { drawnNames_[drawnCount_] = name; drawnCopies_[drawnCount_++] = name; }
+    }
+    std::string drawnNames() const;
+private:
     pm4::Stream stream_;
     // a draw's own words before they join the pass (render.cpp: draw), kept from one draw to the next: made anew for
     // every draw, each grew from nothing a word at a time -- nine allocations for a draw's 350 words, and the phone's

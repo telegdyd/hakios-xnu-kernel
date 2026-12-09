@@ -5354,6 +5354,7 @@ bool appendDeduped(pm4::Stream& to, const pm4::Stream& from, CommandBuffer::RegS
 
 bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const Draw& d, const Bindings& vsBindings, const Bindings& fsBindings,
                          const render::Options& requested) {
+    noteDrawn(program.name);
     // (the A730 draws in sysmem only until GMEM has its own ladder step: render::encodeDraw refuses a tile there)
     const bool a730 = stream_.chipId() == kChipA730.id;   // (not asked of the kernel each draw: once the GPU is stopped it answers 0, and an A730 draw went the A6xx way into a GMEM plan its stream refuses)
     render::Options options = requested;

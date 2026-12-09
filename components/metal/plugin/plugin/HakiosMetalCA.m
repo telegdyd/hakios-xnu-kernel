@@ -9280,6 +9280,14 @@ hm_completed(hakios_metal_cb *cb, void *context)
 		}
 	}
 	hm_fps_note(NO, (double)hakios_metal_cb_gpu_nanoseconds(cb) / 1e9, hm_now() - [self GPUStartTime], cb);
+	/* a buffer that failed on the GPU -- given up by a reset of a hung GPU, most often -- says so, with the programs it
+	 * drew (the first 8 of a process: after a hang every buffer in the ring goes the same way) */
+	if (hakios_metal_cb_status(cb) == HAKIOS_METAL_ERROR) {
+		static unsigned said;
+
+		if (__atomic_fetch_add(&said, 1, __ATOMIC_RELAXED) < 8) hm_print("a command buffer failed: %s
+", hakios_metal_cb_error(cb));
+	}
 	/* hakios-metal's queue thread has no autorelease pool of its own, and the NSError built here and whatever a
 	 * handler autoreleases would otherwise leak, silently, once per command buffer */
 	@autoreleasepool {

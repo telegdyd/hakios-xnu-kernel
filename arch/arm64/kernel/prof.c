@@ -957,3 +957,79 @@ hakios_prof_start(void)
 		thread_deallocate(thread);
 	}
 }
+
+/*
+ * A panic with processors that do not answer (psci_smp_stop_others(): "did not stop"): what each was running, and for a
+ * spinlock that timed out, the return addresses on its owner's kernel stack and on its processor's interrupt stack, unslid,
+ * deepest first -- a scan, not a walk (the owner's frame pointer is in a processor that does not answer), so stale words
+ * below the live frames show too. Into the loader's log: printf has stopped reaching it by then.
+ */
+extern void loader_log_line(const char *line);
+
+static void
+panic_scan_stack(const char *what, vm_offset_t lo, vm_offset_t hi)
+{
+	char line[256];
+	int at;
+	unsigned n = 0;
+
+	if (lo == 0 || hi <= lo) {
+		return;
+	}
+	at = snprintf(line, sizeof(line), "hakios: panic: %s:", what);
+	for (vm_offset_t p = lo; p + 8 <= hi && n < 96; p += 8) {
+		const uint64_t raw = (uint64_t)VM_KERNEL_STRIP_PTR(*(const uint64_t *)p);
+
+		if (raw < vm_kernel_stext || raw >= vm_kernel_etext) {
+			continue;
+		}
+		n++;
+		at += snprintf(line + at, sizeof(line) - (size_t)at, " +%lx:%llx", (unsigned long)(p - lo), hang_unslid(raw) & 0xfffffffffull);
+		if (at > (int)sizeof(line) - 32) {
+			(void)snprintf(line + at, sizeof(line) - (size_t)at, "\n");
+			loader_log_line(line);
+			at = snprintf(line, sizeof(line), "hakios: panic: ...");
+		}
+	}
+	(void)snprintf(line + at, sizeof(line) - (size_t)at, "%s\n", n == 0 ? " none" : "");
+	loader_log_line(line);
+}
+
+void hakios_panic_cpus(void);
+
+void
+hakios_panic_cpus(void)
+{
+	const lck_spinlock_to_info_t lsti = lck_spinlock_timeout_in_progress;
+	char line[200], name[17];
+	int pid;
+
+	for (int cpu = 0; cpu <= ml_get_max_cpu_number(); cpu++) {
+		const cpu_data_t *cdp = cpu_datap(cpu);
+		thread_t th = cdp != NULL ? cdp->cpu_active_thread : THREAD_NULL;
+
+		if (cdp == NULL) {
+			continue;
+		}
+		hang_proc_name(th != THREAD_NULL ? get_threadtask(th) : TASK_NULL, name, &pid);
+		(void)snprintf(line, sizeof(line), "hakios: panic: cpu %d runs %s[%d] tid %llu%s, pri %d, state %#x\n", cpu, name, pid,
+		    th != THREAD_NULL ? thread_tid(th) : 0, th != THREAD_NULL && (th->state & TH_IDLE) ? " (idle)" : "",
+		    th != THREAD_NULL ? th->sched_pri : -1, th != THREAD_NULL ? (unsigned)th->state : 0);
+		loader_log_line(line);
+	}
+	if (lsti == NULL || lsti->owner_thread_cur == 0) {
+		return;
+	}
+	thread_t owner = (thread_t)lsti->owner_thread_cur;
+
+	hang_proc_name(get_threadtask(owner), name, &pid);
+	(void)snprintf(line, sizeof(line), "hakios: panic: the lock %p's owner: %s[%d] tid %llu, on cpu %d, pri %d, state %#x\n",
+	    lsti->lock, name, pid, thread_tid(owner), (int)lsti->owner_cpu, owner->sched_pri, (unsigned)owner->state);
+	loader_log_line(line);
+	panic_scan_stack("its kernel stack", owner->kernel_stack, owner->kernel_stack + kernel_stack_size);
+	if (lsti->owner_cpu <= (uint32_t)ml_get_max_cpu_number() && cpu_datap((int)lsti->owner_cpu) != NULL) {
+		const vm_offset_t top = cpu_datap((int)lsti->owner_cpu)->intstack_top;
+
+		panic_scan_stack("its processor's interrupt stack", top - INTSTACK_SIZE, top);
+	}
+}
