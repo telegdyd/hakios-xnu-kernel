@@ -86,6 +86,8 @@
 #include "board.h"
 #include "time.h"
 
+extern void loader_log_line(const char *line);
+
 static LCK_GRP_DECLARE(mic_lock_group, "hakios-mic");
 static LCK_MTX_DECLARE(mic_lock, &mic_lock_group);      /* what is asked for, and given back */
 
@@ -118,9 +120,8 @@ say(const char *format, ...)
 	va_start(list, format);
 	length = vsnprintf(line, sizeof(line), format, list);
 	va_end(list);
-	for (const char *c = line; *c != 0; c++) {
-		loader_log_putc(*c);
-	}
+	/* (the whole line at once: the live log shows it while the phone runs, and a reset leaves this the last word) */
+	loader_log_line(line);
 	printf("%s", line);
 	strlcpy(kept[kept_count++ % KEPT_LINES], line, sizeof(kept[0]));
 	return length;
