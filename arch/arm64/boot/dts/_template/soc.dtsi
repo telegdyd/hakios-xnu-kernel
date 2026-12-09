@@ -174,12 +174,15 @@
 		tx-macro = <0x03220000>;        // tx-macro@3220000 (qcom,tx-macro): the codec macro of the capture side
 		va-macro = <0x03370000>;        // va-macro@3370000 (qcom,va-macro)
 		tx-swr = <0x03230000>;          // the SoundWire master under the TX macro (qcom,swr-mstr): its reg
-		tx-swr-hctl = <0x032a90a8>;     // ... and its hardware control register, its qcom,swrm-hctl-reg
+		tx-swr-hctl = <0x032a90a8>;     // optional: ... and its hardware control register, its qcom,swrm-hctl-reg
+		                                // (none on masters of version 1.7: lpass-cdc, SM8450 and later)
 		lpi = <0x033c0000>;             // the subsystem's own pins: lpi_pinctrl@33c0000 (qcom,lpi-pinctrl)
 		lpi-slew = <0x0355a000>;        // ... and that node's qcom,slew-reg
 		swr-tx-pins = <0 1 2 14>;       // the TX SoundWire master's pins among them, its clock first, then its data
 		                                // lines (the lpi_pinctrl groups the swr-mstr node's pinctrl names)
 		swr-tx-slew = <0 2 4 6>;        // each pin's field in that slew register (the vendor's pinctrl-lpi.c)
+		dmic-pins = <6 7 8 9 12 13>;    // optional (the board's mic { } dmics): each pair of digital microphones'
+		                                // clock and data pins, DMIC0/1 first (Linux's pinctrl-*-lpass-lpi.c: dmicN_clk, _data)
 	};
 
 	// The way to the SoC's other processors, for the features "adsp" and "wifi-wcn6750".

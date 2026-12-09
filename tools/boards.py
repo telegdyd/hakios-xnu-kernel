@@ -115,8 +115,9 @@ SOC_SCHEMA = {
                **{key: ([int], True) for key in CAMCC_LISTS + tuple(CAMCC_PLLS)},
                **{key: (int, False) for key in CAMERA_SM8450_BLOCKS}},
     'video': {'videocc': (int, True), 'iris': (int, True)},
-    'lpass': {'tx_macro': (int, True), 'va_macro': (int, True), 'tx_swr': (int, True), 'tx_swr_hctl': (int, True),
-              'lpi': (int, True), 'lpi_slew': (int, True), 'swr_tx_pins': ([int], True), 'swr_tx_slew': ([int], True)},
+    'lpass': {'tx_macro': (int, True), 'va_macro': (int, True), 'tx_swr': (int, True), 'tx_swr_hctl': (int, False),
+              'lpi': (int, True), 'lpi_slew': (int, True), 'swr_tx_pins': ([int], True), 'swr_tx_slew': ([int], True),
+              'dmic_pins': ([int], False)},
     'ipc': {'aoss': (int, True), 'ipcc': (int, True), 'smem': (int, True), 'smem_size': (int, True),
             'smem_lock': (int, True)},
     'rpmh': {'cmd_db': (int, True), 'cmd_db_size': (int, True), 'rsc': (int, True), 'tcs_offset': (int, True),
@@ -203,7 +204,8 @@ BOARD_SCHEMA = {
             'gcc_debug_gpucc': (int, True), 'zap_must_authenticate': (bool, False),
             'speeds_khz': ([int], True), 'speed_levels': ([int], True), 'default_speed': (int, True),
             'alt_model': (str, False), 'alt_bins': ([int], False), 'speed_bus': ([int], False)},
-    'mic': {'codec_reset': (int, True)},
+    'mic': {'codec_reset': (int, True), 'dmics': ([int], False), 'dmic_bias': ([int], False), 'bias_mv': ([int], False),
+            'supplies': ([str], False), 'supply_mv': ([int], False)},
     'camera': {'pmic_pins': ([int], False), 'pmic_reset': (int, False), 'sensors': ([CAMERA_SENSOR], True), 'test_sensor': (str, False),
                'darwin_sensor': (str, False), 'darwin_front': (str, False), 'icp_memory': (int, False), 'icp_memory_size': (int, False)},
     'video': {'firmware': (str, True), 'memory': (int, True), 'memory_size': (int, True)},
@@ -754,6 +756,11 @@ def load_soc(path, problems):
                 any(not 0 <= pin < 16 for pin in pins) or any(bit > 30 or bit & 1 for bit in slew):
             problems.add(f'{shown(path)} [lpass]', 'swr_tx_pins are the TX SoundWire\'s clock and data pins of the LPASS '
                          '(two to four, 0 to 15), swr_tx_slew each one\'s field in the slew register (an even bit, 0 to 30)')
+    if isinstance(lpass, dict) and isinstance(lpass.get('dmic_pins'), list) and \
+            (not 2 <= len(lpass['dmic_pins']) <= 8 or len(lpass['dmic_pins']) & 1 or
+             any(not 0 <= pin < 32 for pin in lpass['dmic_pins'])):
+        problems.add(f'{shown(path)} [lpass]', "dmic_pins: each pair of digital microphones' clock and data pins of the "
+                     'LPASS, from the pair 0/1 on (two to eight, 0 to 31)')
     if isinstance(lpass, dict) and isinstance(lpass.get('tx_swr_hctl'), int) and lpass['tx_swr_hctl'] & 3:
         problems.add(f'{shown(path)} [lpass]', 'tx_swr_hctl is a register: its address is a multiple of 4')
     camera = data.get('camera')
@@ -1034,6 +1041,21 @@ def load(problems=None):
                 problems.add(f'{rel} [gpu]', 'alt_model goes with alt_bins, one or two speed bins')
         if 'mic' in data and not 0 <= data['mic']['codec_reset'] <= 255:
             problems.add(f'{rel} [mic]', 'codec_reset is a pin of the SoC, 0 to 255')
+        mic = data.get('mic', {})
+        if mic.get('dmics') is not None or mic.get('dmic_bias') is not None:
+            dmics, bias = mic.get('dmics') or [], mic.get('dmic_bias') or []
+            if not 1 <= len(dmics) <= 2 or len(bias) != len(dmics) or len(set(dmics)) != len(dmics) or \
+                    any(not 0 <= d <= 7 for d in dmics) or any(not 1 <= b <= 4 for b in bias):
+                problems.add(f'{rel} [mic]', "dmics are the digital microphones in their channels' order (one or two, DMIC 0 "
+                             "to 7), dmic_bias the codec's mic bias (1 to 4) that powers each")
+        if mic.get('bias_mv') is not None and (len(mic['bias_mv']) != 4 or any(not 1000 <= v <= 2850 for v in mic['bias_mv'])):
+            problems.add(f'{rel} [mic]', "bias_mv: the four mic biases' voltages (qcom,cdc-micbias1..4-mv), each 1000 to 2850")
+        if mic.get('supplies') is not None or mic.get('supply_mv') is not None:
+            names, mv = mic.get('supplies') or [], mic.get('supply_mv') or []
+            if not 1 <= len(names) <= 4 or len(mv) != len(names) or len(set(names)) != len(names) or \
+                    any(not re.fullmatch(r'[A-Za-z0-9_]{1,8}', n) for n in names) or any(not 1 <= v <= 5000 for v in mv):
+                problems.add(f'{rel} [mic]', "supplies: the codec's RPMh supplies by their command database names (one to "
+                             "four, 1 to 8 characters), supply_mv each one's voltage in order, 1 to 5000 millivolts")
         radio = data.get('wifi')
         if radio is not None:
             if radio['radio_model'] not in (0, 1):
@@ -1346,11 +1368,13 @@ def table_text(socs, boards):
         if lpass:
             out += ['\t\t.lpass = {',
                     f'\t\t\t.tx_macro = {lpass["tx_macro"]:#010x}, .va_macro = {lpass["va_macro"]:#010x},',
-                    f'\t\t\t.tx_swr = {lpass["tx_swr"]:#010x}, .tx_swr_hctl = {lpass["tx_swr_hctl"]:#010x},',
+                    f'\t\t\t.tx_swr = {lpass["tx_swr"]:#010x}, .tx_swr_hctl = {lpass.get("tx_swr_hctl", 0):#010x},',
                     f'\t\t\t.lpi = {lpass["lpi"]:#010x}, .lpi_slew = {lpass["lpi_slew"]:#010x},',
                     f'\t\t\t.swr_tx_pin_count = {len(lpass["swr_tx_pins"])}, '
                     f'.swr_tx_pins = {{ {", ".join(str(v) for v in lpass["swr_tx_pins"])} }}, '
                     f'.swr_tx_slew = {{ {", ".join(str(v) for v in lpass["swr_tx_slew"])} }},',
+                    *([f'\t\t\t.dmic_pin_count = {len(lpass["dmic_pins"])}, '
+                       f'.dmic_pins = {{ {", ".join(str(v) for v in lpass["dmic_pins"])} }},'] if lpass.get('dmic_pins') else []),
                     '\t\t},']
         if 'smmu' in soc:
             streams = ''.join(f', .{key} = {{ {soc["smmu"][key][0]:#x}, {soc["smmu"][key][1]:#x} }}'
@@ -1405,7 +1429,18 @@ def table_text(socs, boards):
                        f'.address = {imu["address"]:#04x}, .full_scale = {imu["full_scale"]}, '
                        f'.axis = {{ {", ".join(map(str, axis))} }}, .sign = {{ {", ".join(map(str, sign))} }} }},')
         if board.get('mic'):
-            out.append(f'\t\t.mic = {{ .wired = 1, .codec_reset = {board["mic"]["codec_reset"]} }},')
+            mic = board['mic']
+            fields = [f'.wired = 1, .codec_reset = {mic["codec_reset"]}']
+            if mic.get('dmics'):
+                fields.append(f'.dmic_count = {len(mic["dmics"])}, .dmics = {{ {", ".join(map(str, mic["dmics"]))} }}, '
+                              f'.dmic_bias = {{ {", ".join(map(str, mic["dmic_bias"]))} }}')
+            if mic.get('bias_mv'):
+                fields.append(f'.bias_mv = {{ {", ".join(map(str, mic["bias_mv"]))} }}')
+            if mic.get('supplies'):
+                fields.append(f'.supply_count = {len(mic["supplies"])}, '
+                              f'.supplies = {{ {", ".join(c_string(n) for n in mic["supplies"])} }}, '
+                              f'.supply_mv = {{ {", ".join(map(str, mic["supply_mv"]))} }}')
+            out.append(f'\t\t.mic = {{ {", ".join(fields)} }},')
         own = board.get('storage')
         if own:
             out.append(f'\t\t.storage = {{ .first_lba = {own["first_lba"]}ULL, .blocks = {own["last_lba"] - own["first_lba"] + 1}ULL, '

@@ -306,6 +306,8 @@ struct hakios_board {
 		uint8_t swr_tx_pin_count;
 		uint8_t swr_tx_pins[4];         /* the TX SoundWire's pins among them: its clock, then its data lines */
 		uint8_t swr_tx_slew[4];         /* ... each one's field (two bits) in the slew register */
+		uint8_t dmic_pin_count;
+		uint8_t dmic_pins[8];           /* each pair of digital microphones' clock and data pins, from the pair 0/1 on */
 	} lpass;
 
 	/* the way to the SoC's other processors (soc: ipc { }) */
@@ -502,6 +504,13 @@ struct hakios_board {
 	struct {
 		uint8_t wired;                  /* the board gives the section */
 		uint8_t codec_reset;            /* the SoC's pin the codec's reset is on */
+		uint8_t dmic_count;             /* digital microphones on the LPASS's own pins; 0: the codec's ADC1 */
+		uint8_t dmics[2];               /* ... their numbers (DMIC0..7), in their channels' order */
+		uint8_t dmic_bias[2];           /* ... the codec's mic bias (1..4) that powers each */
+		uint16_t bias_mv[4];            /* the mic biases' voltages (qcom,cdc-micbias1..4-mv); 0: 2750 mV each */
+		uint8_t supply_count;
+		const char *supplies[4];        /* the codec's supplies on RPMh (cdc-vdd-*-supply), by command database name */
+		uint16_t supply_mv[4];          /* ... each one's voltage */
 	} mic;
 
 	/* the Wi-Fi radio (board: wifi { }), for the driver's layer under it (board/lx.c) */

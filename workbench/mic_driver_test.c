@@ -214,6 +214,20 @@ hakios_adsp_apr(uint8_t service __unused, uint16_t port __unused, uint32_t token
 }
 void hakios_adsp_apr_events_second(hakios_apr_events_t handler __unused) { }
 
+/* (the DSP here speaks APR, the X5 Pro's: GPR's commands are not sent, and RPMh only takes the codec's supplies) */
+int hakios_adsp_gpr_error;
+bool hakios_adsp_is_gpr(void) { return false; }
+bool
+hakios_adsp_gpr(uint32_t to_port __unused, uint32_t from_port __unused, uint32_t token __unused, uint32_t opcode __unused,
+    const void *payload __unused, uint32_t length __unused, uint32_t ms __unused, struct hakios_apr_answer *answer __unused)
+{
+	hakios_adsp_gpr_error = ENOTCONN;
+	return false;
+}
+void hakios_rpmh_lock(void) { }
+void hakios_rpmh_unlock(void) { }
+vm_offset_t ml_io_map_wcomb(vm_offset_t phys, vm_size_t size __unused) { return phys; }
+
 /* the memory the DSP sees, where a scenario gives it (none otherwise) */
 static uint8_t dsp_memory[MIC_PERIODS * 4096];
 static bool dsp_memory_there;

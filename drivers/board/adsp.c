@@ -4199,9 +4199,7 @@ whole_thread(__unused void *parameter, __unused wait_result_t result)
 		}
 		if (step == STEPS) {
 			hakios_sound_dsp_up();         /* (boot-arg sound=N: the speakers' path, board/sound.c) */
-			if (!gpr) {
-				hakios_mic_dsp_up();   /* (boot-arg mic=N: the microphones' path, board/mic.c; APR's) */
-			}
+			hakios_mic_dsp_up();           /* (boot-arg mic=N: the microphones' path, board/mic.c; APR's or GPR's) */
 		}
 		hakios_fastrpc_dsp_up();        /* (boot-arg sensors=1: its sensors' domain served its files: board/fastrpc.c) */
 		hakios_ssc_dsp_up(&qrtr_ops);   /* (boot-arg sensors=1: the motion sensors, from its sensor hub: board/ssc.c) */
