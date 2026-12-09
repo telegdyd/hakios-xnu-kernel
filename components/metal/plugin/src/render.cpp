@@ -6424,10 +6424,13 @@ void CommandBuffer::closePass() {
             }
         }
         appendStream(stream_, tiles);
-        // the GPU-only attachments the tiles touched and did not store: undefined now (Buffer::discarded)
+        // the GPU-only attachments the tiles changed and did not store: undefined now (Buffer::discarded). Not one they only
+        // read (a framebuffer fetch of it, no draw into it): nothing changed it, so nothing is stored, and its memory still
+        // holds what it held -- CoreAnimation's R32Float path mask, read by the passes that draw into the screen, then loaded
+        // by the next pass that draws into it: marked undefined, it was loaded as nothing, every tile of it what GMEM held
         for (uint32_t i = 0; i < kMaxColorOutputs; i++) {
             const Texture* t = i == 0 ? open_->pass.color0 : open_->pass.more[i - 1].texture;
-            if (t != nullptr && (((open_->written | open_->read | open_->clears | resolving) >> i) & 1) != 0 && ((store >> i) & 1) == 0) t->buffer()->setDiscarded(true);
+            if (t != nullptr && (((open_->written | open_->clears | resolving) >> i) & 1) != 0 && ((store >> i) & 1) == 0) t->buffer()->setDiscarded(true);
         }
         counts_.gmemPasses++;
         if (vsc != 0) counts_.binnedPasses++;
