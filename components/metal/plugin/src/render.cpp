@@ -10,6 +10,7 @@
 
 #include <mutex>
 #include <algorithm>
+#include <cassert>
 #include <cmath>
 #include <cstring>
 #include <initializer_list>
@@ -4671,6 +4672,7 @@ static inline pm4::Header ownHeader(uint32_t word) {
 // BODY's packets onto STREAM behind a CP_COND_REG_EXEC: they run only if the predicate the last CP_REG_TEST set holds
 // (turnip's tu_cond_exec_start and tu_cond_exec_end around a load's or a store's blit)
 static void condExec(pm4::Stream& stream, const pm4::Stream& body) {
+    assert(body.chipId() == stream.chipId());   // (a body encoded for another chip: its events write nothing on an A730)
     const std::vector<uint32_t>& w = body.words();
     if (w.empty()) return;
     const uint32_t c[2] = {kCondRegExecPredTest, uint32_t(w.size())};
@@ -4919,7 +4921,7 @@ void encodeGmem(pm4::Stream& stream, const RenderPass& pass, const GmemPlan& pla
             for (uint32_t i = 0; o.gmemLoad && i < kMaxColorOutputs; i++) {
                 if (!((load >> i) & 1)) continue;
                 if (conditional && !((clear >> i) & 1)) {
-                    pm4::Stream body;
+                    pm4::Stream body(stream.chipId());
                     blitInto(body, i, BLIT_EVENT_LOAD);
                     condExec(stream, body);
                 } else {
@@ -4956,7 +4958,9 @@ void encodeGmem(pm4::Stream& stream, const RenderPass& pass, const GmemPlan& pla
             // (and, under gmemCondDraws, both the invalidation and the draws behind the tile's bit: where no primitive
             // reaches the tile nothing of the draws can, and a fetch has nothing to read -- the CC's glass passes, a few
             // draws over 56 tiles of which most stay empty, each ran its draws' words and dropped the texture caches)
-            pm4::Stream drawn;
+            // (the chip's own: an A730's events encoded as an A6xx's write nothing, and the tile's wait for its CCU flush
+            // never ended -- every GPU hang of the December merge)
+            pm4::Stream drawn(stream.chipId());
             pm4::Stream& into = conditional && o.gmemCondDraws ? drawn : stream;
             if (fetch) {
                 // On the A7XX the tile's loads and clears reach GMEM through the colour CCU, and the texture unit reads
@@ -4989,7 +4993,7 @@ void encodeGmem(pm4::Stream& stream, const RenderPass& pass, const GmemPlan& pla
             if (plan.samples > 1) reg(stream, REG_A6XX_RB_BLIT_GMEM_MSAA_CNTL, A6XX_RB_BLIT_GMEM_MSAA_CNTL_SAMPLES(gmemSamples));
             for (uint32_t i = 0; i < kMaxColorOutputs; i++) {
                 if (((store >> i) & 1) && conditional && !((clear >> i) & 1)) {
-                    pm4::Stream body;
+                    pm4::Stream body(stream.chipId());
                     blitInto(body, i, BLIT_EVENT_STORE);
                     condExec(stream, body);
                 } else if ((store >> i) & 1) {

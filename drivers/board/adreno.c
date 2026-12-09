@@ -4932,7 +4932,7 @@ space_phys(struct gpu_space *space, uint64_t address)
 	return entry & 1 ? (entry & PTE_ADDRESS) | (address & 0xfff) : 0;
 }
 
-/* A word of the GPU's memory as the GPU sees it (~0 with nothing there): one page mapped at a time. */
+/* A word of the GPU's memory as the GPU sees it (~0 with nothing there). */
 static struct {
 	uint64_t page;          /* the GPU's */
 	vm_offset_t at;         /* ours, uncached */
@@ -4944,10 +4944,7 @@ gpu_peek(uint64_t address, bool *mapped)
 	uint64_t phys;
 
 	if ((address & ~0xfffull) != gpu_peek_map.page || gpu_peek_map.at == 0) {
-		if (gpu_peek_map.at != 0) {
-			ml_io_unmap(gpu_peek_map.at, 4096);
-			gpu_peek_map.at = 0;
-		}
+		gpu_peek_map.at = 0;    /* (ml_io_map's mappings are for good: unmapped, the kernel panics; a dump maps a few pages) */
 		phys = space_phys(&core_space, address & ~0xfffull);
 		if (phys == 0) {
 			if (mapped != NULL) {
@@ -5026,10 +5023,6 @@ gpu_ib_dump(uint64_t base, uint32_t rem, const char *which)
 			}
 		}
 		off += 1 + len;
-	}
-	if (gpu_peek_map.at != 0) {
-		ml_io_unmap(gpu_peek_map.at, 4096);
-		gpu_peek_map.at = 0;
 	}
 }
 

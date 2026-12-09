@@ -1259,6 +1259,43 @@ TEST(a730_fetching_tiles_flush_the_ccu_after_their_loads) {
     CHECK_EQ(flushes[0] - flushes[1], size_t(p.tiles()));
 }
 
+// ...and so in a binned pass, where a tile's loads, draws and stores go behind its CP_COND_REG_EXEC (gmemCondLoadStore,
+// gmemCondDraws): the words inside encoded for the A730 as well -- each event with a value written has WRITE_ENABLED,
+// none has an A6xx timestamp code. Built for an A6xx, the CCU flush wrote nothing and the tile's wait on it never
+// ended: the GPU hung within minutes of every boot (December merge, adreno's dump at the hang).
+TEST(a730_conditional_tiles_encode_their_events_for_the_a730) {
+    Rig r;
+    auto t = a730Target(r, 828, 1792);
+    if (!t) return;
+    RenderPass a;
+    a.color0 = t.get();
+    render::GmemPlan p;
+    CHECK(render::gmemPlan(a, &p, nullptr, ~0u, kChipA730.id));
+    pm4::Stream s(kChipA730.id);
+    render::Options o;
+    o.gmemBinning = true;
+    render::encodeGmem(s, a, p, {{0x100000, 4}}, 0x200000, o, 1, 1, true, 0, nullptr, 0x400000);
+    size_t conds = 0, flushes = 0, bad = 0;
+    const auto& w = s.words();
+    for (size_t i = 0; i < w.size();) {
+        const auto h = pm4::decode(w[i]);
+        if (h.kind == pm4::Header::kCommand && h.opcode == a6xx::CP_COND_REG_EXEC) conds++;
+        if (h.kind == pm4::Header::kCommand && h.opcode == gen7::CP_EVENT_WRITE7) {
+            const uint32_t w0 = w[i + 1], e = w0 & 0xff;
+            const bool write = (w0 & gen7::CP_EVENT_WRITE7_0_WRITE_ENABLED) != 0;
+            if ((h.count == 4) != write || e == a6xx::PC_CCU_FLUSH_COLOR_TS || e == a6xx::PC_CCU_FLUSH_DEPTH_TS ||
+                e == a6xx::CACHE_FLUSH_TS) {
+                bad++;
+            }
+            if (e == gen7::CCU_CLEAN_COLOR && write) flushes++;
+        }
+        i += h.count + 1;
+    }
+    CHECK(conds >= size_t(p.tiles()));
+    CHECK(flushes >= size_t(p.tiles()));
+    CHECK_EQ(bad, size_t(0));
+}
+
 // the stream's A7XX tile words as freedreno's FD730 writes them, and the sysmem state back after the tiles
 TEST(a730_gmem_pass_writes_the_a7xx_tile_registers) {
     Rig r;
