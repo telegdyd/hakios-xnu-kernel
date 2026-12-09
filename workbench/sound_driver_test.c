@@ -444,7 +444,7 @@ smmu_set_up(void)
 		CHECK(third[page] == ((uint64_t)(buffer + 4096 * page) | AUDIO_PTE), "page %u", page);
 	}
 	CHECK(third[SHARED_BYTES / 4096] == 0, "and no page past the buffers");
-	CHECK(buffer != 0 && at == buffer + BUFFER_BYTES && dsp == (AUDIO_ADDRESSES | 1ull << 32) + BUFFER_BYTES && bytes == MIC_BYTES,
+	CHECK(buffer != 0 && at == buffer + MIC_OFFSET && dsp == (AUDIO_ADDRESSES | 1ull << 32) + MIC_OFFSET && bytes == MIC_BYTES,
 	    "the microphones' part, as the DSP sees it: %#llx", (unsigned long long)dsp);
 	hakios_audio_dsp_memory_put();
 	CHECK(*smmu(SMMU_AT + SMMU_SMR(2)) == 0x0333 && *smmu(SMMU_AT + SMMU_S2CR(2)) == 0x0444 &&
@@ -470,7 +470,7 @@ smmu_let_through(void)
 	*smmu(SMMU_AT + SMMU_S2CR(1)) = 1u << 16;                               /* ... let through */
 	smmu_writes = 0;
 	CHECK(memory(&at, &dsp, &bytes), "given: %s", log_text);
-	CHECK(dsp == ((uint64_t)buffer | 1ull << 32) + BUFFER_BYTES, "at its own address: %#llx", (unsigned long long)dsp);
+	CHECK(dsp == ((uint64_t)buffer | 1ull << 32) + MIC_OFFSET, "at its own address: %#llx", (unsigned long long)dsp);
 	CHECK(smmu_writes == 0, "nothing written: %u", smmu_writes);
 }
 

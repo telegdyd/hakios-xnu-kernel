@@ -492,10 +492,14 @@ static struct block apps_smmu_context = { "apps smmu, the audio context", 0, 0x1
 #define PERIOD_FRAMES           960             /* 20 ms */
 #define PERIOD_BYTES            (PERIOD_FRAMES * 4)
 #define BUFFER_BYTES            (PERIODS * 4096)        /* a page each */
-#define MIC_BYTES               (16 * 4096)             /* the microphones' (board/mic.c), behind the periods */
-#define COMMAND_BYTES           4096                    /* one page for out-of-band AudioReach commands, behind mics */
-#define COMMAND_OFFSET          (BUFFER_BYTES + MIC_BYTES)
-#define SHARED_BYTES            (BUFFER_BYTES + MIC_BYTES + COMMAND_BYTES)
+#define COMMAND_BYTES           4096                    /* one page for out-of-band AudioReach commands, behind the periods */
+#define COMMAND_OFFSET          BUFFER_BYTES
+#define MIC_BYTES               (16 * 4096)             /* the microphones' (board/mic.c), behind the command page */
+#define MIC_OFFSET              (BUFFER_BYTES + COMMAND_BYTES)
+#define SHARED_BYTES            (MIC_OFFSET + MIC_BYTES)
+/* (the speakers' map to the DSP is the periods and the command page, never the microphones' pages: the DSP refuses a
+ * map over pages already mapped, and mic.c maps its own) */
+#define SPEAKER_MAPPED          MIC_OFFSET
 #define AR                      (hakios_board_has(HAKIOS_HAS_SPEAKER_TFA9874))
 
 static struct hakios_smmu_context *ar_smmu;
@@ -505,7 +509,7 @@ static struct {
 	uint32_t page, pages, match, context, old_smr, old_s2cr, old_sctlr;
 	vm_offset_t tables;             /* three of 4K: the root, one of the second level, one of the third */
 } space;
-static vm_offset_t buffer;              /* BUFFER_BYTES of ours, the periods (and MIC_BYTES behind them: the microphones') */
+static vm_offset_t buffer;              /* BUFFER_BYTES of ours, the periods (then the command page, then MIC_BYTES: the microphones') */
 static uint64_t buffer_address;         /* as the DSP is to know it */
 
 static bool
@@ -778,8 +782,8 @@ hakios_audio_dsp_memory(uintptr_t *memory, uint64_t *dsp_address, uint32_t *byte
 	ok = shared_get(1);
 	lck_mtx_unlock(lock);
 	if (ok) {
-		*memory = buffer + BUFFER_BYTES;
-		*dsp_address = buffer_address + BUFFER_BYTES;
+		*memory = buffer + MIC_OFFSET;
+		*dsp_address = buffer_address + MIC_OFFSET;
 		*bytes = MIC_BYTES;
 	}
 	return ok;
@@ -1371,14 +1375,14 @@ ar_stream_on(void)
 	word(&p, 0);
 	word(&p, (uint32_t)buffer_address);
 	word(&p, (uint32_t)(buffer_address >> 32));
-	word(&p, SHARED_BYTES);
+	word(&p, SPEAKER_MAPPED);
 	if (!ar_command("our periods, mapped for the DSP", AR_PORT_APM, AR_OURS_DATA, APM_CMD_SHARED_MEM_MAP_REGIONS, false, &p,
 	    APM_CMD_RSP_SHARED_MEM_MAP_REGIONS, &answer)) {
 		return false;
 	}
 	mapped = true;
 	map_handle = answer.words[0];
-	say("sound: our %u KB at %#llx are the DSP's handle %#x\n", SHARED_BYTES / 1024, buffer_address, map_handle);
+	say("sound: our %u KB at %#llx are the DSP's handle %#x\n", SPEAKER_MAPPED / 1024, buffer_address, map_handle);
 	if (!ar_graph_open() || !ar_graph_formats()) {
 		return false;
 	}
