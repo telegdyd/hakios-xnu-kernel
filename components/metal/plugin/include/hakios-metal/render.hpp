@@ -566,6 +566,13 @@ struct Options {
     bool gmemLoad = true;        // each tile's load from memory (off: the fake's twin, whose stores then show GMEM's own contents)
     bool gmemFetchCcuFlush = true;   // (A7XX) a fetching tile waits for the colour CCU's flush after its loads: off only to
                                      // show what it fixes (probe gmem_fetch_map)
+    bool gmemFetchBlitClean = true;  // (A7XX) ...and the blit cache cleaned first (CCU_RESOLVE_CLEAN, turnip's BLIT_CACHE_CLEAN:
+                                     // "required to ensure blit writes are visible via UCHE"): the loads and clears are event blits
+    bool gmemZsClearDepthBit = true; // the tiles' depth and stencil clears say DEPTH in RB_BLIT_INFO, mask 0x1 (gallium's
+                                     // emit_subpass_clears); off: a colour clear's 0xf, as the merge had them
+    bool fbReadEveryDrawA7xx = true; // (A7XX, GMEM) every draw whose FS reads its target behind the CCU colour clean, CACHE_INVALIDATE
+                                     // and a WFI -- fd6_draw.cc's a730 rule ("until every draw was flushed on its own"), the raster
+                                     // ordering kept within each draw; off: fbReadOrdered's first-of-a-run rule, the light barrier
     bool gmemGrouped = false;    // (encodeGmem) the draws' state is in draw-state groups (CommandBuffer::appendGrouped): each tile and
                                  // the binning pass begin with SP_FS_CTRL_REG0 0 (a draw the command processor skips may run the FS's
                                  // early preamble of whatever that register last named: tu6_init_hw's note on chips with early

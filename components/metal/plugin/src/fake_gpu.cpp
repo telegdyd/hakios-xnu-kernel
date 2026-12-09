@@ -1526,11 +1526,21 @@ bool FakeGpu::eventBlit() {
     if (type == BLIT_EVENT_CLEAR) {
         // the tile's part of the blit scissor in GMEM filled with RB_BLIT_CLEAR_COLOR as the base format packs it (all
         // four components: a partial mask is not what this driver writes), every sample
-        const uint32_t cbpp = bytesPerPixel(fieldOf(reg(REG_A6XX_RB_BLIT_DST_INFO), A6XX_RB_BLIT_DST_INFO_COLOR_FORMAT__MASK, A6XX_RB_BLIT_DST_INFO_COLOR_FORMAT__SHIFT)) * gs;
+        const uint32_t cfmt = fieldOf(reg(REG_A6XX_RB_BLIT_DST_INFO), A6XX_RB_BLIT_DST_INFO_COLOR_FORMAT__MASK, A6XX_RB_BLIT_DST_INFO_COLOR_FORMAT__SHIFT);
+        const uint32_t cbpp = bytesPerPixel(cfmt) * gs;
         const uint32_t cbase = reg(REG_A6XX_RB_BLIT_BASE_GMEM), stl = reg(REG_A6XX_RB_BLIT_SCISSOR_TL), sbr = reg(REG_A6XX_RB_BLIT_SCISSOR_BR);
-        if (cbpp == 0 || cbpp > 16 || fieldOf(info, A6XX_RB_BLIT_INFO_CLEAR_MASK__MASK, A6XX_RB_BLIT_INFO_CLEAR_MASK__SHIFT) != 0xf ||
-            uint64_t(cbase) + uint64_t(binW) * binH * cbpp > gmem_.size()) {
-            fault(text("a GMEM clear of %llu-byte pixels at %#llx: a known format, mask 0xf, inside GMEM", cbpp, cbase));
+        // (a depth or stencil plane's clear says DEPTH, the mask 0x1, as gallium's emit_subpass_clears: without it the
+        // A730 took the merge's depth clears for colour buffer 0's -- the home screen's icons streaked)
+        const bool zsPlane = cfmt == FMT6_32_FLOAT || cfmt == FMT6_8_UINT;
+        const bool depthBit = (info & A6XX_RB_BLIT_INFO_DEPTH) != 0;
+        const uint32_t mask = fieldOf(info, A6XX_RB_BLIT_INFO_CLEAR_MASK__MASK, A6XX_RB_BLIT_INFO_CLEAR_MASK__SHIFT);
+        if (zsPlane != depthBit || mask != (depthBit ? 0x1u : 0xfu)) {
+            fault(text("a GMEM clear of format %llu with RB_BLIT_INFO %#llx: a depth or stencil plane's with DEPTH and mask 0x1, "
+                       "a colour's without DEPTH and mask 0xf", cfmt, info));
+            return false;
+        }
+        if (cbpp == 0 || cbpp > 16 || uint64_t(cbase) + uint64_t(binW) * binH * cbpp > gmem_.size()) {
+            fault(text("a GMEM clear of %llu-byte pixels at %#llx: a known format inside GMEM", cbpp, cbase));
             return false;
         }
         uint32_t words[16];

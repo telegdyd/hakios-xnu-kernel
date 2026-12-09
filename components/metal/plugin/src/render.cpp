@@ -2791,9 +2791,12 @@ bool emitGroupedDraw(pm4::Stream& stream, const Program& program, const ProgramM
     clock.mark(drawprof::kTable);
 
     // --- framebuffer fetch barrier (when applicable) ---
-    const bool barrier = fs.fbRead && o.fbReadBarrier && (!ordered || !afterFetch);
+    // (on the A7XX in GMEM every fetching draw, its CCU colour clean first: fd6_draw.cc's a730 rule, fbReadEveryDrawA7xx)
+    const bool everyA7xx = g7 && gmem != nullptr && o.fbReadEveryDrawA7xx;
+    const bool barrier = fs.fbRead && o.fbReadBarrier && (everyA7xx || !ordered || !afterFetch);
     if (barrier && gmem != nullptr) {
-        if (!o.fbReadBarrierLight) stream.waitForIdle();
+        if (everyA7xx) event(stream, PC_CCU_FLUSH_COLOR_TS);
+        else if (!o.fbReadBarrierLight) stream.waitForIdle();
         event(stream, CACHE_INVALIDATE);
         stream.waitForIdle();
     } else if (barrier && gmem == nullptr) {
@@ -3499,12 +3502,18 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
     // (tu6_emit_prim_mode_sysmem, tu_pipeline.cc:3351-3380): flushed where primitives overlap, nothing where they do not.
     const bool ordered = (fs.fbRead || o.fbReadOrderAll) && o.fbReadOrdered && gmem != nullptr;
     const bool orderedSysmem = fs.fbRead && o.fbReadOrderedSysmem && gmem == nullptr;
-    const bool barrier = fs.fbRead && o.fbReadBarrier && (!ordered || !afterFetch);
+    // The A730 needs more than the ordering and turnip's barrier: our gallium port found CoreAnimation's blur and vibrancy
+    // half-drawn, black or stale, in GMEM and sysmem alike, until every draw that reads the framebuffer had the CCU colour
+    // clean, the invalidate and the wait before it (fd6_draw.cc). The merge put the home screen's icons in tiles -- each a
+    // run of fetching draws, RenderBox's edge coverage summed in RG32Float -- and they came out streaked and torn.
+    const bool everyA7xx = g7 && gmem != nullptr && o.fbReadEveryDrawA7xx;
+    const bool barrier = fs.fbRead && o.fbReadBarrier && (everyA7xx || !ordered || !afterFetch);
     // (the CACHE_INVALIDATE event goes down the pipeline behind the draws before it, as turnip's barrier has it -- its
     // events, then the one wait: the home screen's main pass, 117 draws in 56 tiles, 18.19 ms with a wait before it as
     // well, 17.57 without, its paths the same to the pixel, metal_gmem_cycle=0,1024@20, logs/085911-run.log)
     if (barrier && gmem != nullptr) {
-        if (!o.fbReadBarrierLight) stream.waitForIdle();
+        if (everyA7xx) event(stream, PC_CCU_FLUSH_COLOR_TS);
+        else if (!o.fbReadBarrierLight) stream.waitForIdle();
         event(stream, CACHE_INVALIDATE);
         stream.waitForIdle();
     }
@@ -4399,6 +4408,11 @@ bool gmemPlan(const RenderPass& pass, GmemPlan* plan, std::string* why, uint32_t
                 r.level(a.resolveLevel).width != W || r.level(a.resolveLevel).height != H) {
                 return refuse(why, which + ": its resolve is into a single-sample texture of its format and the window's size");
             }
+            // (and of a format the event blit can average: turnip's blit_can_resolve -- no snorm, no channel past 10 bits,
+            // so no float format; of the 4- and 8-byte formats GMEM takes, the 8-bit unorm and 10-bit ones alone)
+            if (f.fmt6 != FMT6_8_8_8_8_UNORM && f.fmt6 != FMT6_10_10_10_2_UNORM_DEST) {
+                return refuse(why, which + ": the event blit cannot average its samples (blit_can_resolve): resolved in sysmem");
+            }
             const TextureLevel RL = r.level(a.resolveLevel);
             const uint64_t rstart = r.levelAddress(a.resolveLevel) - r.buffer()->gpuAddress();
             if (RL.pitch < uint64_t(alignUp(W, kGmemAlignW)) * rf.bytesPerPixel || RL.pitch % 64 != 0 ||
@@ -4958,14 +4972,21 @@ void encodeGmem(pm4::Stream& stream, const RenderPass& pass, const GmemPlan& pla
                 event(stream, BLIT);
             }
             // ...and the depth's and the stencil's in their bins (tu_emit_clear_gmem_attachment's D32_SFLOAT_S8_UINT: the
-            // depth as Z32_FLOAT, its float's bits; the stencil plane as S8_UINT, its value; every sample of the bin)
+            // depth as Z32_FLOAT, its float's bits; the stencil plane as S8_UINT, its value; every sample of the bin).
+            // Each a depth clear to the chip: the A7XX told it apart only by RB_BLIT_INFO, and with neither DEPTH nor
+            // turnip's buffer_id 0x8 / 0x9 took it for colour buffer 0's -- the home screen's icons, every one a pass
+            // with its depth cleared in the tile, came out streaked. Our RB_CCU_CNTL is gallium's (no concurrent
+            // resolves), so gallium's emit_subpass_clears: DEPTH, the mask 0x1 (depth; the separate stencil's own 0x1)
+            const uint32_t zsSamples = plan.samples == 4 ? A6XX_RB_BLIT_DST_INFO_SAMPLES(MSAA_FOUR)
+                                     : plan.samples == 2 ? A6XX_RB_BLIT_DST_INFO_SAMPLES(MSAA_TWO) : 0u;
             for (uint32_t zs = 0; zs < 2; zs++) {
                 if (!((clear >> (zs == 0 ? kGmemClearDepthBit : kGmemClearStencilBit)) & 1)) continue;
                 const float depth = float(pass.clearDepth);
                 uint32_t value = pass.clearStencil & 0xff;
                 if (zs == 0) memcpy(&value, &depth, 4);
-                reg(stream, REG_A6XX_RB_BLIT_DST_INFO, rbBlitDstInfo(zs == 0 ? FMT6_32_FLOAT : FMT6_8_UINT, TILE6_LINEAR, WZYX));
-                reg(stream, REG_A6XX_RB_BLIT_INFO, rbBlitInfo(BLIT_EVENT_CLEAR, false, 0xf));
+                reg(stream, REG_A6XX_RB_BLIT_DST_INFO, rbBlitDstInfo(zs == 0 ? FMT6_32_FLOAT : FMT6_8_UINT, TILE6_LINEAR, WZYX) | zsSamples);
+                reg(stream, REG_A6XX_RB_BLIT_INFO, rbBlitInfo(BLIT_EVENT_CLEAR, false, o.gmemZsClearDepthBit ? 0x1 : 0xf) |
+                                                       (o.gmemZsClearDepthBit ? A6XX_RB_BLIT_INFO_DEPTH : 0u));
                 reg(stream, REG_A6XX_RB_BLIT_BASE_GMEM, zs == 0 ? plan.depthBase : plan.stencilBase);
                 reg(stream, REG_A6XX_RB_UNKNOWN_88D0, 0);
                 regs(stream, REG_A6XX_RB_BLIT_CLEAR_COLOR_DW0, {value, 0, 0, 0});
@@ -4991,6 +5012,9 @@ void encodeGmem(pm4::Stream& stream, const RenderPass& pass, const GmemPlan& pla
                 // value of its own a tile in the slot the tail's blit flush overwrites at the end.
                 const bool blitted = (o.gmemLoad && load != 0) || (clearWords != nullptr && clear != 0);
                 if (g7 && blitted && o.gmemFetchCcuFlush) {
+                    // (the blit cache cleaned first: on the A7XX the event blits' writes reach the texture unit only after
+                    // it -- turnip's TU_CMD_FLAG_BLIT_CACHE_CLEAN for any GMEM read through UCHE after a load or a clear)
+                    if (o.gmemFetchBlitClean) gen7::event(into, a6xx::PC_CCU_RESOLVE_TS);
                     const uint32_t v = 0x100u + ty * plan.cols + tx;
                     eventTimestamp(into, PC_CCU_FLUSH_COLOR_TS, table + kTableBlitFlushAt, v, false);
                     waitForWord(into, table + kTableBlitFlushAt, v);

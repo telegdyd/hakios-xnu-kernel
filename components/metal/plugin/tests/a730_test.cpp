@@ -1259,6 +1259,172 @@ TEST(a730_fetching_tiles_flush_the_ccu_after_their_loads) {
     CHECK_EQ(flushes[0] - flushes[1], size_t(p.tiles()));
 }
 
+// ...and its blit cache cleaned before that: the A7XX's event blits (the loads and clears) reach the texture unit only after
+// CCU_RESOLVE_CLEAN (turnip's TU_CMD_FLAG_BLIT_CACHE_CLEAN), one a fetching tile, before its CCU flush
+TEST(a730_fetching_tiles_clean_the_blit_cache_before_their_ccu_flush) {
+    Rig r;
+    auto t = a730Target(r, 828, 1792);
+    if (!t) return;
+    RenderPass a;
+    a.color0 = t.get();
+    render::GmemPlan p;
+    CHECK(render::gmemPlan(a, &p, nullptr, ~0u, kChipA730.id));
+    size_t cleans[2] = {}, ordered = 0;
+    for (const bool off : {false, true}) {
+        pm4::Stream s(kChipA730.id);
+        render::Options o;
+        o.gmemFetchBlitClean = !off;
+        render::encodeGmem(s, a, p, {{0x100000, 4}}, 0x200000, o, 1, 1, true);
+        bool cleaned = false;
+        const auto& w = s.words();
+        for (size_t i = 0; i < w.size();) {
+            const auto h = pm4::decode(w[i]);
+            if (h.kind == pm4::Header::kCommand && h.opcode == a6xx::CP_SET_MARKER && (w[i + 1] & 0xf) == a6xx::RM6_BIN_RENDER_START) cleaned = false;
+            if (h.kind == pm4::Header::kCommand && h.opcode == gen7::CP_EVENT_WRITE7) {
+                const uint32_t e = w[i + 1] & 0xff;
+                const bool write = (w[i + 1] & gen7::CP_EVENT_WRITE7_0_WRITE_ENABLED) != 0;
+                if (e == gen7::CCU_RESOLVE_CLEAN && !write) {
+                    cleans[off]++;
+                    cleaned = true;
+                }
+                if (e == gen7::CCU_CLEAN_COLOR && write && cleaned && !off) ordered++;
+            }
+            i += h.count + 1;
+        }
+    }
+    CHECK_EQ(cleans[0] - cleans[1], size_t(p.tiles()));
+    CHECK_EQ(ordered, size_t(p.tiles()));
+}
+
+// The tiles' depth and stencil clears are depth clears to the A7XX: RB_BLIT_INFO's DEPTH, the mask 0x1 (gallium's
+// emit_subpass_clears, whose RB_CCU_CNTL ours is). Sent as colour clears (no DEPTH, 0xf) the A730 took them for colour
+// buffer 0's: the merge's home screen icons, each a pass with its depth cleared in the tile, streaked.
+TEST(a730_tiles_clear_their_depth_and_stencil_as_depth) {
+    Rig r;
+    auto t = a730Target(r, 828, 1792);
+    TextureDesc dd;
+    dd.width = 828;
+    dd.height = 1792;
+    dd.format = PixelFormat::kDepth32FloatStencil8;
+    dd.usage = kTextureUsageRenderTarget;
+    std::string why;
+    auto ds = Texture::make(r.gpu, dd, &why);
+    CHECK(t != nullptr && ds != nullptr);
+    if (!t || !ds) return;
+    RenderPass a;
+    a.color0 = t.get();
+    a.depth = ds.get();
+    a.depthLoad = LoadAction::kClear;
+    a.clearDepth = 1.0;
+    a.stencil = ds.get();
+    a.stencilLoad = LoadAction::kClear;
+    a.clearStencil = 0x5a;
+    render::GmemPlan p;
+    CHECK(render::gmemPlan(a, &p, &why, ~0u, kChipA730.id));
+    if (!why.empty()) std::printf("       %s\n", why.c_str());
+    pm4::Stream s(kChipA730.id);
+    render::Options o;
+    const uint32_t clear = 1u << render::kGmemClearDepthBit | 1u << render::kGmemClearStencilBit;
+    render::encodeGmem(s, a, p, {{0x100000, 4}}, 0x200000, o, 1, 1, false, clear);
+    const uint32_t dstInfo = legacyRegisterOffset(kChipA730, a6xx::REG_A6XX_RB_BLIT_DST_INFO);
+    const uint32_t blitInfo = legacyRegisterOffset(kChipA730, a6xx::REG_A6XX_RB_BLIT_INFO);
+    uint32_t fmt = ~0u;
+    size_t depthClears = 0, stencilClears = 0, wrong = 0;
+    const auto& w = s.words();
+    for (size_t i = 0; i < w.size();) {
+        const auto h = pm4::decode(w[i]);
+        for (uint32_t k = 0; h.kind == pm4::Header::kRegisters && k < h.count; k++) {
+            const uint32_t v = w[i + 1 + k];
+            if (h.reg + k == dstInfo) fmt = (v & a6xx::A6XX_RB_BLIT_DST_INFO_COLOR_FORMAT__MASK) >> a6xx::A6XX_RB_BLIT_DST_INFO_COLOR_FORMAT__SHIFT;
+            if (h.reg + k == blitInfo && (v & a6xx::A6XX_RB_BLIT_INFO_TYPE__MASK) == a6xx::BLIT_EVENT_CLEAR &&
+                (fmt == a6xx::FMT6_32_FLOAT || fmt == a6xx::FMT6_8_UINT)) {
+                (fmt == a6xx::FMT6_32_FLOAT ? depthClears : stencilClears)++;
+                if (!(v & a6xx::A6XX_RB_BLIT_INFO_DEPTH) || ((v & a6xx::A6XX_RB_BLIT_INFO_CLEAR_MASK__MASK) >> a6xx::A6XX_RB_BLIT_INFO_CLEAR_MASK__SHIFT) != 1) wrong++;
+            }
+        }
+        i += h.count + 1;
+    }
+    CHECK_EQ(depthClears, size_t(p.tiles()));
+    CHECK_EQ(stencilClears, size_t(p.tiles()));
+    CHECK_EQ(wrong, size_t(0));
+}
+
+// A fetching draw in a tile on the A730 has the CCU colour clean, the invalidate and the wait before it even when the
+// draw before it fetched too (fd6_draw.cc's a730 rule: the raster ordering alone left CoreAnimation's blur half-drawn);
+// fbReadEveryDrawA7xx off: fbReadOrdered's rule, nothing before a fetch that follows a fetch
+TEST(a730_every_fetching_draw_in_a_tile_cleans_the_ccu_first) {
+    Rig r;
+    auto t = a730Target(r, 64, 64);
+    if (!t) return;
+    RenderPass a;
+    a.color0 = t.get();
+    a.load = LoadAction::kLoad;
+    render::GmemPlan plan;
+    std::string why;
+    CHECK(render::gmemPlan(a, &plan, &why, ~0u, kChipA730.id));
+    const Program fb{kernels::a730_tri_flat_vs_air, kernels::a730_tri_fb_fs_air, Linkage{}, "fb"};
+    CHECK(fb.fs.fbRead);
+    auto vs = newBuffer(r.gpu, 4ull * fb.vs.k.numWords, &why);
+    auto fs = newBuffer(r.gpu, 4ull * fb.fs.k.numWords, &why);
+    auto table = newBuffer(r.gpu, render::kTableBytes, &why);
+    CHECK(vs && fs && table);
+    if (!vs || !fs || !table) return;
+    for (const bool every : {true, false}) {
+        pm4::Stream s(kChipA730.id);
+        render::Options o;
+        o.fbReadEveryDrawA7xx = every;
+        CHECK(render::encodeInPass(s, fb, a, a730Whole(64, 64), {}, {}, vs->gpuAddress(), fs->gpuAddress(), table->gpuAddress(),
+                                   static_cast<uint8_t*>(table->contents()), &why, o, &plan, true));
+        size_t cleans = 0, invalidates = 0;
+        const auto& w = s.words();
+        for (size_t i = 0; i < w.size();) {
+            const auto h = pm4::decode(w[i]);
+            if (h.kind == pm4::Header::kCommand && h.opcode == gen7::CP_EVENT_WRITE7) {
+                const uint32_t e = w[i + 1] & 0xff;
+                if (e == gen7::CCU_CLEAN_COLOR) cleans++;
+                if (e == gen7::CACHE_INVALIDATE7) invalidates++;
+            }
+            i += h.count + 1;
+        }
+        CHECK_EQ(cleans, every ? size_t(1) : size_t(0));
+        CHECK_EQ(invalidates, every ? size_t(1) : size_t(0));
+    }
+}
+
+// A multisample attachment of a format the event blit cannot average (turnip's blit_can_resolve: no float format, no
+// channel past 10 bits) is resolved in sysmem; BGRA8's resolve stays in the tiles
+TEST(a730_gmem_resolves_only_what_the_event_blit_can_average) {
+    Rig r;
+    for (const PixelFormat f : {PixelFormat::kBGRA8Unorm, PixelFormat::kRGBA16Float}) {
+        TextureDesc cd;
+        cd.type = TextureType::k2DMultisample;
+        cd.samples = 4;
+        cd.format = f;
+        cd.width = 256;
+        cd.height = 256;
+        cd.usage = kTextureUsageRenderTarget;
+        std::string why;
+        auto ms = Texture::make(r.gpu, cd, &why);
+        TextureDesc od;
+        od.format = f;
+        od.width = 256;
+        od.height = 256;
+        od.usage = kTextureUsageRenderTarget | kTextureUsageRead;
+        auto out = Texture::make(r.gpu, od, &why);
+        CHECK(ms != nullptr && out != nullptr);
+        if (!ms || !out) return;
+        RenderPass a;
+        a.color0 = ms.get();
+        a.store = StoreAction::kDontCare;
+        a.resolve = out.get();
+        render::GmemPlan p;
+        why.clear();
+        const bool tiled = render::gmemPlan(a, &p, &why, ~0u, kChipA730.id);
+        CHECK_EQ(tiled, f == PixelFormat::kBGRA8Unorm);
+        if (!tiled) CHECK(why.find("blit_can_resolve") != std::string::npos);
+    }
+}
+
 // ...and so in a binned pass, where a tile's loads, draws and stores go behind its CP_COND_REG_EXEC (gmemCondLoadStore,
 // gmemCondDraws): the words inside encoded for the A730 as well -- each event with a value written has WRITE_ENABLED,
 // none has an A6xx timestamp code. Built for an A6xx, the CCU flush wrote nothing and the tile's wait on it never
