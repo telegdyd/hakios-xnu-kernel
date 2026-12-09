@@ -5320,7 +5320,7 @@ static void drawSuite(Gpu& gpu, std::shared_ptr<CommandQueue>& queue, uint64_t c
         blended.blend = ColorBlend{true, 0, 0, 4, 5, 1, 5, 0xf};
         std::string cwhy;
         auto cbuf = newBuffer(gpu, 16, &cwhy);
-        struct Shape { const char* name; uint32_t w, h; std::vector<Viewport> vps; };
+        struct Shape { const char* name; uint32_t w, h; std::vector<Viewport> vps; bool screen16 = false; };
         const Shape shapes[] = {
             {"1080x2412 whole", 1080, 2412, {{0, 0, 1080, 2412, 0, 1}}},
             {"1080x2412 band y 1000-1600", 1080, 2412, {{0, 1000, 1080, 600, 0, 1}}},
@@ -5332,6 +5332,10 @@ static void drawSuite(Gpu& gpu, std::shared_ptr<CommandQueue>& queue, uint64_t c
             {"4096x4096 whole", 4096, 4096, {{0, 0, 4096, 4096, 0, 1}}},
             {"4096x4096 scattered boxes", 4096, 4096, {{100, 100, 300, 300, 0, 1}, {2000, 700, 900, 200, 0, 1}, {3500, 3000, 500, 1000, 0, 1}, {0, 2048, 4096, 64, 0, 1}}},
             {"4096x4096 a column", 4096, 4096, {{1500, 0, 100, 4096, 0, 1}}},
+            // (CoreAnimation's later passes: its RGBA16Float screen and R32Float path mask attached, only the screen drawn
+            // into -- 56 bins of 2 x 28 where the screen alone would have 6, as the phone's striped home screen has them)
+            {"CA 1080x2412 RGBA16F screen + R32F mask, whole", 1080, 2412, {{0, 0, 1080, 2412, 0, 1}}, true},
+            {"CA 1080x2412 RGBA16F screen + R32F mask, boxes", 1080, 2412, {{0, 0, 540, 300, 0, 1}, {540, 2000, 540, 400, 0, 1}, {200, 1100, 100, 100, 0, 1}}, true},
         };
         if (cbuf != nullptr) {
             float* f = static_cast<float*>(cbuf->contents());
@@ -5342,7 +5346,7 @@ static void drawSuite(Gpu& gpu, std::shared_ptr<CommandQueue>& queue, uint64_t c
         for (const Shape& sh : shapes) {
             if (cbuf == nullptr) break;
             TextureDesc cd;
-            cd.format = PixelFormat::kBGRA8Unorm;
+            cd.format = sh.screen16 ? PixelFormat::kRGBA16Float : PixelFormat::kBGRA8Unorm;
             cd.width = sh.w;
             cd.height = sh.h;
             cd.usage = kTextureUsageRead | kTextureUsageRenderTarget;
@@ -5351,7 +5355,18 @@ static void drawSuite(Gpu& gpu, std::shared_ptr<CommandQueue>& queue, uint64_t c
                 report(false, std::string("9cond ") + sh.name + ": a target: " + cwhy);
                 continue;
             }
+            std::shared_ptr<Texture> mask;
+            if (sh.screen16) {
+                TextureDesc md = cd;
+                md.format = PixelFormat::kR32Float;
+                mask = Texture::make(gpu, md, &cwhy);
+                if (mask == nullptr) {
+                    report(false, std::string("9cond ") + sh.name + ": the mask: " + cwhy);
+                    continue;
+                }
+            }
             const uint64_t pitch = ct->bytesPerRow();
+            const uint32_t bpp = sh.screen16 ? 8 : 4;
             unsigned tiles = 0;
             std::string vscLine;
             auto run = [&](bool gm, bool cond) -> std::vector<uint8_t> {
@@ -5359,8 +5374,15 @@ static void drawSuite(Gpu& gpu, std::shared_ptr<CommandQueue>& queue, uint64_t c
                 for (uint32_t y = 0; y < sh.h; y++)
                     for (uint32_t x = 0; x < sh.w; x++) {
                         const uint32_t v = (y * sh.w + x) * 2654435761u | 0xff000000u;
-                        memcpy(px + y * pitch + x * 4ull, &v, 4);
+                        if (!sh.screen16) {
+                            memcpy(px + y * pitch + x * 4ull, &v, 4);
+                            continue;
+                        }
+                        // (finite halves under 1: their exponent bits held below 0x3c00)
+                        const uint16_t hv[4] = {uint16_t(v & 0x3bff), uint16_t((v >> 8) & 0x3bff), uint16_t((v >> 16) & 0x3bff), 0x3c00};
+                        memcpy(px + y * pitch + x * 8ull, hv, 8);
                     }
+                if (mask != nullptr) std::memset(mask->contents(), 0, mask->buffer()->length());
                 std::string vw;
                 auto v = queue->vscBuffer(&vw);
                 if (gm && v != nullptr && v->contents() != nullptr) std::memset(v->contents(), 0, render::vscBytes());
@@ -5372,6 +5394,7 @@ static void drawSuite(Gpu& gpu, std::shared_ptr<CommandQueue>& queue, uint64_t c
                 c->setGmem(gm);
                 RenderPass rp;
                 rp.color0 = ct.get();
+                if (mask != nullptr) rp.more[0].texture = mask.get();
                 bool ok = true;
                 for (const Viewport& vp : sh.vps) ok = ok && c->draw(blended, rp, drawOf(0, 6, vp), Bindings{}, cfsb, o);
                 if (!ok) return {};
@@ -5405,7 +5428,7 @@ static void drawSuite(Gpu& gpu, std::shared_ptr<CommandQueue>& queue, uint64_t c
                 int64_t start = -1;
                 for (uint32_t y = 0; y <= sh.h; y++) {
                     uint32_t bad = 0;
-                    for (uint32_t x = 0; y < sh.h && x < sh.w; x++) bad += memcmp(a.data() + y * pitch + x * 4ull, sys.data() + y * pitch + x * 4ull, 4) != 0;
+                    for (uint32_t x = 0; y < sh.h && x < sh.w; x++) bad += memcmp(a.data() + y * pitch + x * bpp, sys.data() + y * pitch + x * bpp, bpp) != 0;
                     n += bad;
                     if (bad != 0 && start < 0) start = y;
                     if ((bad == 0 || y == sh.h) && start >= 0) {
