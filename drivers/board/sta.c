@@ -109,6 +109,44 @@ rejoin_later(void)
 	rejoin_at = deadline;
 }
 
+/*
+ * The country in force (in_force, as the station side says it) and its channels put in place; error: how the request that
+ * led here went (0 when the station side took it of its own). True when it is another country than before: the caller
+ * tells Darwin (HAKIOS_STA_COUNTRY). *count: the channels now.
+ */
+static bool
+take_country(const struct hakios_sta_ops *ops, const char in_force[2], int error, unsigned *count)
+{
+	struct hakios_sta_channel *now = kalloc_data(CHANNELS_MOST * sizeof(*now), Z_WAITOK);
+	bool changed;
+
+	*count = 0;
+	if (now != NULL) {
+		*count = ops->channels(now, CHANNELS_MOST);
+		if (*count > CHANNELS_MOST) {
+			*count = CHANNELS_MOST;
+		}
+	}
+	lck_mtx_lock(&sta_lock);
+	changed = in_force[0] != 0 && memcmp(country_now, in_force, sizeof(country_now)) != 0;
+	memcpy(country_now, in_force, sizeof(country_now));
+	/* the new country's channels may be where the standing network is (13 at 2.4 GHz in Europe): joined again now */
+	if (changed && error == 0 && standing.ssid_length != 0 && sta_on && !sta_joined && !asked_join && !asked_leave) {
+		asked_join_what = standing;
+		asked_join = true;
+		asked_join_by_darwin = false;
+	}
+	if (now != NULL) {
+		memcpy(channels, now, *count * sizeof(*now));
+		channel_count = *count;
+	}
+	lck_mtx_unlock(&sta_lock);
+	if (now != NULL) {
+		kfree_data(now, CHANNELS_MOST * sizeof(*now));
+	}
+	return changed;
+}
+
 static void
 sta_runs(__unused void *parameter, __unused wait_result_t result)
 {
@@ -232,38 +270,17 @@ sta_runs(__unused void *parameter, __unused wait_result_t result)
 			}
 			lck_mtx_unlock(&sta_lock);
 		} else if (country) {
-			struct hakios_sta_channel *now = kalloc_data(CHANNELS_MOST * sizeof(*now), Z_WAITOK);
 			char in_force[2] = { 0 };
-			unsigned count = 0;
+			unsigned count;
 			bool changed;
 
 			error = ops->country != NULL ? ops->country(code, in_force) : ENOTSUP;   /* (a station side may have no country of its own) */
-			if (now != NULL) {
-				count = ops->channels(now, CHANNELS_MOST);
-				if (count > CHANNELS_MOST) {
-					count = CHANNELS_MOST;
-				}
-			}
+			changed = take_country(ops, in_force, error, &count);
 			lck_mtx_lock(&sta_lock);
-			changed = in_force[0] != 0 && memcmp(country_now, in_force, sizeof(country_now)) != 0;
-			memcpy(country_now, in_force, sizeof(country_now));
-			/* the new country's channels may be where the standing network is (13 at 2.4 GHz in Europe): joined again now */
-			if (changed && error == 0 && standing.ssid_length != 0 && sta_on && !sta_joined && !asked_join && !asked_leave) {
-				asked_join_what = standing;
-				asked_join = true;
-				asked_join_by_darwin = false;
-			}
-			if (now != NULL) {
-				memcpy(channels, now, count * sizeof(*now));
-				channel_count = count;
-			}
 			country_error = error;
 			country_done++;
 			lck_mtx_unlock(&sta_lock);
 			thread_wakeup((event_t)&country_done);
-			if (now != NULL) {
-				kfree_data(now, CHANNELS_MOST * sizeof(*now));
-			}
 			hakios_wifi_tell("wifi: the country %c%c: %s (in force: %c%c, %u channels)\n", code[0], code[1], error == 0 ? "done" :
 			    "NOT DONE", in_force[0] ? in_force[0] : '-', in_force[1] ? in_force[1] : '-', count);
 			if (changed) {
@@ -344,6 +361,27 @@ sta_runs(__unused void *parameter, __unused wait_result_t result)
 			}
 			scan_generation++;
 			lck_mtx_unlock(&sta_lock);
+			/*
+			 * The station side may have taken another country meanwhile, of its own (lx_80211.c: the one the access
+			 * points heard name): its channels are taken in and Darwin is told before the scan's end, so that wifid
+			 * reads them again and its next scan asks for them. Kept to the old country's list, wifid never asked for
+			 * 12 and 13 at 2.4 GHz in Europe, and a network there showed up only when another scan happened on it.
+			 */
+			if (ops->country != NULL) {
+				char in_force[2] = { 0 };
+				unsigned count;
+				bool other;
+
+				(void)ops->country(NULL, in_force);
+				lck_mtx_lock(&sta_lock);
+				other = in_force[0] != 0 && memcmp(country_now, in_force, sizeof(country_now)) != 0;
+				lck_mtx_unlock(&sta_lock);
+				if (other && take_country(ops, in_force, 0, &count)) {
+					hakios_wifi_tell("wifi: the radio has taken the country %c%c (%u channels): Darwin is told\n", in_force[0],
+					    in_force[1], count);
+					hakios_apple80211_event(HAKIOS_STA_COUNTRY, 0);
+				}
+			}
 			hakios_apple80211_event(HAKIOS_STA_SCAN_DONE, error);
 		} else if (sample) {
 			struct hakios_sta_state *state;

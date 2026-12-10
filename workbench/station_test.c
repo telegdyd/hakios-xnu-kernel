@@ -54,7 +54,7 @@ static pthread_mutex_t calls_lock = PTHREAD_MUTEX_INITIALIZER;
 static volatile enum hakios_sta_phase phase = HAKIOS_STA_IDLE;
 static volatile int join_error;
 static volatile unsigned join_takes_ms;          /* a join that takes a while */
-static volatile unsigned networks = 3, radio_channels = 20;
+static volatile unsigned networks = 3;
 static struct hakios_sta_join joined_with;
 
 static void
@@ -79,11 +79,20 @@ radio_power(bool on)
 	return power_error;
 }
 
+static char radio_country[2] = { 'U', 'S' };
+static volatile bool country_during_scan;      /* the radio takes DE (13 channels) of its own while it scans */
+static volatile unsigned radio_channels = 20;
+
 static int
 radio_scan(const struct hakios_sta_scan *what)
 {
 	(void)what;
 	call("scan ");
+	if (country_during_scan) {
+		country_during_scan = false;
+		memcpy(radio_country, "DE", 2);
+		radio_channels = 13;
+	}
 	for (unsigned elapsed = 0; elapsed < scan_takes_ms && !scan_cancelled; elapsed += 5) {
 		usleep(5000);
 	}
@@ -98,6 +107,18 @@ radio_cancel_scan(void)
 }
 
 static int radio_leave(void) { call("leave "); phase = HAKIOS_STA_IDLE; return 0; }
+
+static int
+radio_country_of(const char *asked, char *now)
+{
+	if (asked != NULL) {
+		memcpy(radio_country, asked, 2);
+	}
+	if (now != NULL) {
+		memcpy(now, radio_country, 2);
+	}
+	return 0;
+}
 
 static void
 radio_state(struct hakios_sta_state *state)
@@ -232,6 +253,51 @@ scan(void)
 	WAIT_FOR(had(HAKIOS_STA_SCAN_DONE, 0), 3000);
 	CHECK(had(HAKIOS_STA_SCAN_DONE, 0) && called("scan "), "done: %s", calls);
 	CHECK(hakios_sta_heard(2, &bss) && memcmp(bss.ssid, "net2", 4) == 0 && !hakios_sta_heard(3, &bss), "three networks, by index");
+}
+
+/*
+ * The radio takes another country of its own during a scan (lx_80211.c: the one the access points heard name): its channels
+ * are taken in and Darwin is told before the scan's end, so that wifid's next scan asks for them; a scan in the same
+ * country tells nothing
+ */
+static void
+country_of_its_own(void)
+{
+	static const struct hakios_sta_ops with_country = {
+		.power = radio_power, .scan = radio_scan, .heard = radio_heard, .join = radio_join, .leave = radio_leave,
+		.state = radio_state, .channels = radio_channels_of, .cancel_scan = radio_cancel_scan, .country = radio_country_of,
+		.address = { 2, 0, 0, 0, 0, 1 },
+	};
+	struct hakios_sta_scan what = { 0 };
+	struct hakios_sta_channel got[32];
+	char code[2] = { 0 };
+	int told = -1, done = -1, countries = 0;
+
+	radio_channels = 11;
+	hakios_sta_attach(&with_country);
+	CHECK(hakios_sta_country(code) && memcmp(code, "US", 2) == 0 && hakios_sta_channels(got, 32) == 11, "US's 11 first");
+	country_during_scan = true;
+	CHECK(hakios_sta_ask_scan(&what) == 0, "a scan asked for");
+	WAIT_FOR(had(HAKIOS_STA_SCAN_DONE, 0), 3000);
+	CHECK(hakios_sta_country(code) && memcmp(code, "DE", 2) == 0, "DE in force: %c%c", code[0], code[1]);
+	CHECK(hakios_sta_channels(got, 32) == 13, "DE's 13 channels: %u", hakios_sta_channels(got, 32));
+	pthread_mutex_lock(&events_lock);
+	for (unsigned i = 0; i < events_n && i < 64; i++) {
+		told = told < 0 && events[i].event == HAKIOS_STA_COUNTRY ? (int)i : told;
+		done = done < 0 && events[i].event == HAKIOS_STA_SCAN_DONE ? (int)i : done;
+	}
+	pthread_mutex_unlock(&events_lock);
+	CHECK(told >= 0 && told < done, "Darwin told of the country before the scan's end: %d, %d", told, done);
+
+	CHECK(hakios_sta_ask_scan(&what) == 0, "a second scan");
+	WAIT_FOR(events_n > (unsigned)done + 1 && events[events_n - 1].event == HAKIOS_STA_SCAN_DONE, 3000);
+	usleep(20000);
+	pthread_mutex_lock(&events_lock);
+	for (unsigned i = 0; i < events_n && i < 64; i++) {
+		countries += events[i].event == HAKIOS_STA_COUNTRY;
+	}
+	pthread_mutex_unlock(&events_lock);
+	CHECK(countries == 1, "the same country again tells nothing: %d", countries);
 }
 
 /* a radio that hears more than the list has room for: the list keeps what fits */
@@ -554,7 +620,7 @@ main(int argc, char **argv)
 		{ "lost_without_a_standing_network", lost_without_a_standing_network }, { "radio_goes", radio_goes }, { "off_while_joined", off_while_joined }, { "power_refused", power_refused },
 		{ "another_standing_network", another_standing_network }, { "goes_during_a_call", goes_during_a_call }, { "address", address },
 		{ "rejoin_survives_detach", rejoin_survives_detach }, { "standing_set_with_its_join", standing_set_with_its_join },
-		{ "scan_abort_and_preempt", scan_abort_and_preempt },
+		{ "scan_abort_and_preempt", scan_abort_and_preempt }, { "country_of_its_own", country_of_its_own },
 	};
 
 	if (argc < 2) {
