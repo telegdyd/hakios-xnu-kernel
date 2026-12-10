@@ -98,6 +98,8 @@ struct lx_radio {
 	uint8_t want[32], want_length;		/* the name of the network that is wanted ... */
 	uint8_t want_bssid[6];			/* ... and, if not all zero, the access point of that name that is wanted */
 	bool target_fixed;			/* the join has chosen: heard() leaves `target` as it is */
+	/* (while a join looks for its network: beacons and answers heard at 2.4 and 5 GHz, those of its name, and why those were not taken) */
+	unsigned look_24, look_5, look_named, look_not_taken[4];
 	unsigned width;				/* MHz of the channel joined: 20, or with wifi_wide=1 what the access point offers */
 	struct lx_target target;		/* ... and the best of it */
 
@@ -740,6 +742,20 @@ heard(struct lx_radio *radio, const uint8_t *frame, unsigned length, unsigned fr
 	unsigned long long now = lx_os_nanoseconds();
 
 	lx_os_lock();
+	if (radio->want_length != 0 && !radio->target_fixed) {
+		if (frequency < 3000) {
+			radio->look_24++;
+		} else {
+			radio->look_5++;
+		}
+		if (name != NULL && name[1] == radio->want_length && memcmp(name + 2, radio->want, radio->want_length) == 0) {
+			radio->look_named++;
+			radio->look_not_taken[0] += length - 36 > ELEMENTS_MOST;
+			radio->look_not_taken[1] += radio->sta != NULL;
+			radio->look_not_taken[2] += !is_zero_ether_addr(radio->want_bssid) && memcmp(radio->want_bssid, frame + 16, ETH_ALEN) != 0;
+			radio->look_not_taken[3] += radio->target.found && signal <= radio->target.signal;
+		}
+	}
 	if (name != NULL && radio->want_length != 0 && name[1] == radio->want_length &&
 	    memcmp(name + 2, radio->want, radio->want_length) == 0 && (!radio->target.found || signal > radio->target.signal) &&
 	    length - 36 <= ELEMENTS_MOST && radio->sta == NULL && !radio->target_fixed &&
@@ -2577,6 +2593,8 @@ station_join(struct lx_radio *radio, const struct hakios_sta_join *what)
 	bzero(target, sizeof(*target));
 	memcpy(radio->want_bssid, what->bssid, ETH_ALEN);
 	radio->target_fixed = false;
+	radio->look_24 = radio->look_5 = radio->look_named = 0;
+	bzero(radio->look_not_taken, sizeof(radio->look_not_taken));
 	lx_os_unlock();
 	if ((ret = station_up(radio)) != 0) {
 		return (ret);
@@ -2600,13 +2618,36 @@ station_join(struct lx_radio *radio, const struct hakios_sta_join *what)
 			memcpy(target->elements, network->elements, network->elements_length);
 		}
 	}
+	{
+		/* (whether the cache had it: where, how strong, how long ago, all it says of itself kept or not) */
+		unsigned long long now = lx_os_nanoseconds();
+		bool in_cache = false;
+
+		for (unsigned i = 0; i < radio->heard_count && !in_cache && !target->found; i++) {
+			const struct lx_heard *network = &radio->heard[i];
+
+			if (network->name_length == name_length && memcmp(network->name, name, name_length) == 0) {
+				in_cache = true;
+				lx_tell("lx: the network wanted is in the cache: %u MHz, %d dBm, %llu s ago, %u bytes of elements\n",
+				    network->frequency, network->signal, (now - network->last) / 1000000000ull, network->elements_length);
+			}
+		}
+		if (!in_cache && !target->found) {
+			lx_tell("lx: the network wanted is not in the cache (%u networks there)\n", radio->heard_count);
+		}
+	}
 	lx_os_unlock();
 	if (!target->found) {
 		adopt_heard_country(radio);	/* (the network may be on a channel only the country allows) */
 	}
 	for (unsigned attempt = 0; attempt < 3 && !target->found; attempt++) {
-		station_scan(radio, name, name_length, false, NULL);
+		int scanned = station_scan(radio, name, name_length, false, NULL);
+
 		adopt_heard_country(radio);
+		lx_tell("lx: the join's scan %u for its network: %d; heard %u at 2.4 GHz, %u at 5 GHz, %u of its name (not taken: %u too "
+		    "long, %u while joined, %u another access point, %u weaker); %s\n", attempt + 1, scanned, radio->look_24, radio->look_5,
+		    radio->look_named, radio->look_not_taken[0], radio->look_not_taken[1], radio->look_not_taken[2],
+		    radio->look_not_taken[3], target->found ? "found" : "not found");
 	}
 	/* the choice is made: a beacon heard from here on does not change it (the join goes on with this one's address and elements) */
 	lx_os_lock();
