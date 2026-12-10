@@ -1697,39 +1697,58 @@ segment_word(unsigned s, uint32_t at)
 	return word;
 }
 
-/* A segment written at its place: words of eight where it begins on one, bytes where it does not or at its end. */
-static void
-segment_put(volatile uint8_t *dsp_memory, unsigned s)
+/*
+ * The modem's memory is reached through windows of at most this many bytes: an SM8450's is 306 MB, more than the kernel's
+ * map gives one mapping (kmem_alloc of it fails with KERN_NO_SPACE).
+ */
+#define IMAGE_WINDOW (8u << 20)
+
+/* The window that holds bytes [from, to) of segment s, mapped; *base is where the modem's memory would begin through it. */
+static volatile uint8_t *
+image_window(unsigned s, uint32_t from, uint32_t to, vm_offset_t *phys, vm_size_t *size, volatile uint8_t **base)
 {
-	uint32_t at = image.segment[s].at, size = image.segment[s].memory_size, i = 0;
+	const uint64_t first = (uint64_t)image.segment[s].at + from, last = (uint64_t)image.segment[s].at + to;
+	const uint64_t begin = first & ~(uint64_t)PAGE_MASK, end = (last + PAGE_MASK) & ~(uint64_t)PAGE_MASK;
+	volatile uint8_t *window;
 
-	if ((at & 7) == 0) {
-		volatile uint64_t *to = (volatile uint64_t *)(dsp_memory + at);
+	*phys = (vm_offset_t)(mpss_memory + begin);
+	*size = (vm_size_t)(end - begin);
+	window = (volatile uint8_t *)ml_io_map_unmappable(*phys, *size, VM_WIMG_WCOMB);
+	*base = window == NULL ? NULL : window - begin;
+	return window;
+}
 
-		for (; i + 8 <= size; i += 8) {
-			to[i / 8] = segment_word(s, i);
-		}
+/* Bytes [from, to) of a segment written at its place: words of eight where they fall on one, bytes elsewhere. */
+static void
+segment_put(volatile uint8_t *dsp_memory, unsigned s, uint32_t from, uint32_t to)
+{
+	uint32_t at = image.segment[s].at, i = from;
+
+	for (; i < to && ((at + i) & 7) != 0; i++) {
+		dsp_memory[at + i] = i < image.segment[s].file_size ? image.segment[s].file[i] : 0;
 	}
-	for (; i < size; i++) {
+	for (; i + 8 <= to; i += 8) {
+		*(volatile uint64_t *)(dsp_memory + at + i) = segment_word(s, i);
+	}
+	for (; i < to; i++) {
 		dsp_memory[at + i] = i < image.segment[s].file_size ? image.segment[s].file[i] : 0;
 	}
 }
 
 /* ... and read back: how many words of eight (or bytes, where it is not written by words) differ. */
 static uint64_t
-segment_check(volatile uint8_t *dsp_memory, unsigned s)
+segment_check(volatile uint8_t *dsp_memory, unsigned s, uint32_t from, uint32_t to)
 {
-	uint32_t at = image.segment[s].at, size = image.segment[s].memory_size, i = 0;
+	uint32_t at = image.segment[s].at, i = from;
 	uint64_t wrong = 0;
 
-	if ((at & 7) == 0) {
-		volatile uint64_t *from = (volatile uint64_t *)(dsp_memory + at);
-
-		for (; i + 8 <= size; i += 8) {
-			wrong += from[i / 8] != segment_word(s, i);
-		}
+	for (; i < to && ((at + i) & 7) != 0; i++) {
+		wrong += dsp_memory[at + i] != (i < image.segment[s].file_size ? image.segment[s].file[i] : 0);
 	}
-	for (; i < size; i++) {
+	for (; i + 8 <= to; i += 8) {
+		wrong += *(volatile uint64_t *)(dsp_memory + at + i) != segment_word(s, i);
+	}
+	for (; i < to; i++) {
 		wrong += dsp_memory[at + i] != (i < image.segment[s].file_size ? image.segment[s].file[i] : 0);
 	}
 	return wrong;
@@ -1738,34 +1757,42 @@ segment_check(volatile uint8_t *dsp_memory, unsigned s)
 static bool
 step_image(void)
 {
-	volatile uint8_t *dsp_memory;
 	uint64_t written = 0, cleared = 0, wrong = 0, began;
+	char what[256];
 
 	if (image.segments == 0) {
 		return false;
 	}
-	announce("put the image's segments into the modem's memory (0x8b800000, 246 MB: memory of nobody's until TrustZone starts "
-	    "the modem), with zeroes where a segment is longer than its file, and read them back");
-	dsp_memory = (volatile uint8_t *)ml_io_map_unmappable(mpss_memory, image.size, VM_WIMG_WCOMB);
-	if (dsp_memory == NULL) {
-		printf("mpss: %u: the modem's memory cannot be mapped (%#x bytes)\n", step, image.size);
-		return false;
-	}
+	snprintf(what, sizeof(what), "put the image's segments into the modem's memory (%#x, %u MB: memory of nobody's until "
+	    "TrustZone starts the modem), %u MB at a time, with zeroes where a segment is longer than its file, and read them back",
+	    mpss_memory, mpss_memory_size >> 20, IMAGE_WINDOW >> 20);
+	announce(what);
 	snprintf(last_write, sizeof(last_write), "step %u wrote the image at %#x", step, mpss_memory);
 	began = now_us();
 	for (unsigned s = 0; s < image.segments; s++) {
-		segment_put(dsp_memory, s);
+		for (uint32_t from = 0; from < image.segment[s].memory_size; from += IMAGE_WINDOW) {
+			uint32_t to = image.segment[s].memory_size - from > IMAGE_WINDOW ? from + IMAGE_WINDOW : image.segment[s].memory_size;
+			volatile uint8_t *window, *dsp_memory;
+			vm_offset_t phys;
+			vm_size_t size;
+
+			window = image_window(s, from, to, &phys, &size, &dsp_memory);
+			if (window == NULL) {
+				printf("mpss: %u: the modem's memory cannot be mapped (%#lx bytes at %#lx)\n", step, (unsigned long)size,
+				    (unsigned long)phys);
+				return false;
+			}
+			segment_put(dsp_memory, s, from, to);
+			settle();
+			wrong += segment_check(dsp_memory, s, from, to);
+			ml_io_unmap((vm_offset_t)window, size);
+		}
 		written += image.segment[s].file_size;
 		cleared += image.segment[s].memory_size - image.segment[s].file_size;
 	}
 	settle();
-	for (unsigned s = 0; s < image.segments; s++) {
-		wrong += segment_check(dsp_memory, s);
-	}
 	printf("mpss: %u: %u segments, %llu bytes written and %llu cleared in %llu ms; read back, %llu words or bytes differ\n", step,
 	    image.segments, written, cleared, (now_us() - began) / 1000, wrong);
-	settle();
-	ml_io_unmap((vm_offset_t)dsp_memory, image.size);
 	image_written = wrong == 0;
 	image_forget();                         /* (it is in the modem's memory now: what was read of the root, given back) */
 	return image_written;
