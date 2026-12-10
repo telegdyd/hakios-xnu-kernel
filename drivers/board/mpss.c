@@ -124,11 +124,14 @@ static bool leaving;                    /* on the way back to the loader after a
 /*
  * What differs between the two modems this knows (soc_from_board()). The SM7325's packet engine is started
  * beside it (its firmware, then its SMP2P entry saying its clock is on); an SM8450's has no driver here, so
- * the entry says "valid, clock off", which tells its modem to keep away from it, and its firmware is left alone.
+ * the entry says "valid, clock off", which tells its modem to keep away from it, and its firmware is left alone;
+ * nor is the IPA's QMI handshake had with it (the SM7325's layout told to an SM8450's modem fails its assert on the
+ * route tables, ipa_qmi_server.c:459): as Linux without an IPA driver, its service 0x31 is neither hosted nor asked.
  * The SM7325's RMTFS buffer is shared with the modem's navigation side as well (its tree's qcom,vm-nav-path);
  * an SM8450's tree names none.
  */
 static uint32_t ipa_entry_default = 3, ipa_fw_default = 1;
+static bool ipa_qmi_default = true;
 static bool rmtfs_nav = true;
 /*
  * And where TrustZone is given the image's header (step 4). The SM7325's takes it in a page of ours wherever that is;
@@ -5447,7 +5450,7 @@ ipa_client_server(__unused void *context, bool arrived, uint32_t service, __unus
 static bool
 ipa_qmi_start(void)
 {
-	if (option("modem_no_ipa_qmi")) {
+	if (!ipa_qmi_default || option("modem_no_ipa_qmi")) {
 		return false;
 	}
 	if (ipa_host_port == NULL) {
@@ -7302,6 +7305,7 @@ soc_from_board(void)
 	rmtfs_nav = board->modem.rmtfs_nav != 0;
 	ipa_entry_default = 1;
 	ipa_fw_default = 0;
+	ipa_qmi_default = false;
 	tell("mpss: an SM8450's modem: its memory %#x (%#x bytes), image %u, shared memory %#x, the buffer for its files %#llx%s; "
 	    "no packet engine; its header at %#llx\n", mpss_memory, mpss_memory_size, pas_mpss, smem_phys, rmtfs_buffer_default,
 	    rmtfs_nav ? " (with its navigation side)" : "", header_window_pa);
