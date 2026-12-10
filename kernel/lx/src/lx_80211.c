@@ -85,6 +85,8 @@ struct lx_radio {
 	int applying;				/* a regulatory domain is being applied to the channels right now */
 	struct workqueue_struct *work;		/* for what the driver has "the stack" run for it */
 	struct linuxkpi_ieee80211_regdomain *regd;
+	struct work_struct regd_work;		/* the driver told of each domain it has set (regd_tell_driver()) ... */
+	unsigned regd_given, regd_told;		/* ... domains set, and the last of them it has been told of */
 	struct ieee80211_vif *vif;		/* the one interface, while it is up */
 	void *vif_memory;
 	bool started;
@@ -224,6 +226,8 @@ radio_of(struct ieee80211_hw *hw)
 
 /* ---- the radio, as the driver makes and registers it -------------------------------------------- */
 
+static void regd_tell_driver(struct work_struct *work);
+
 struct ieee80211_hw *
 linuxkpi_ieee80211_alloc_hw(size_t private, const struct ieee80211_ops *ops)
 {
@@ -243,6 +247,7 @@ linuxkpi_ieee80211_alloc_hw(size_t private, const struct ieee80211_ops *ops)
 	radio->hw.wiphy = wiphy;
 	radio->hw.priv = (uint8_t *)radio + ours;
 	radio->work = alloc_ordered_workqueue("wifi-80211", 0);
+	INIT_WORK(&radio->regd_work, regd_tell_driver);
 	mutex_init(&wiphy->mtx);
 	return (&radio->hw);
 }
@@ -311,6 +316,7 @@ linuxkpi_ieee80211_unregister_hw(struct ieee80211_hw *hw)
 		the_radio = NULL;
 	}
 	lx_os_unlock();
+	cancel_work_sync(&radio->regd_work);
 }
 
 void
@@ -402,6 +408,44 @@ regd_apply(struct lx_radio *radio)
 }
 
 /*
+ * What cfg80211 does after a self-managed radio's driver has set a domain (Linux: net/wireless/reg.c,
+ * reg_process_self_managed_hint(), from its own work): the driver's notifier, "set by the driver",
+ * when the driver asks for that (WIPHY_FLAG_NOTIFY_REGDOM_BY_DRIVER). ath11k then gives the firmware
+ * the domain's channels (ath11k_reg_update_chan_list()). Without it a domain the firmware chose of
+ * its own -- after the radio was off and on again, DE from the access points it heard -- changed the
+ * channels here but not the firmware's: it went on scanning US's 1-11 at 2.4 GHz, and a network on
+ * 13 was never heard, nor joined.
+ */
+static void
+regd_tell_driver(struct work_struct *work)
+{
+	struct lx_radio *radio = __containerof(work, struct lx_radio, regd_work);
+	struct regulatory_request request;
+	unsigned given;
+	bool tell;
+
+	bzero(&request, sizeof(request));
+	lx_os_lock();
+	given = radio->regd_given;
+	tell = radio->registered && radio->regd != NULL && radio->wiphy->reg_notifier != NULL &&
+	    (radio->wiphy->flags & WIPHY_FLAG_NOTIFY_REGDOM_BY_DRIVER) != 0;
+	if (radio->regd != NULL) {
+		memcpy(request.alpha2, radio->regd->alpha2, 2);
+	}
+	lx_os_unlock();
+	if (tell) {
+		request.initiator = NL80211_REGDOM_SET_BY_DRIVER;
+		radio->wiphy->reg_notifier(radio->wiphy, &request);
+		lx_tell("lx: the driver is told of the domain \"%c%c\": it gives the firmware its channels\n", request.alpha2[0],
+		    request.alpha2[1]);
+	}
+	lx_os_lock();
+	radio->regd_told = given;
+	lx_os_wakeup(&radio->regd_told);
+	lx_os_unlock();
+}
+
+/*
  * The driver's domain for its radio (which it has from the firmware). It keeps its own copy and
  * may free it. The driver calls this from work of its own, one call at a time, and may be
  * waiting for that work to end while it holds the radio's lock: so that lock is not taken here.
@@ -438,9 +482,13 @@ linuxkpi_regulatory_set_wiphy_regd_sync(struct wiphy *wiphy, struct linuxkpi_iee
 	regd_apply(radio);
 	lx_os_lock();
 	radio->applying--;
+	radio->regd_given++;
 	lx_os_wakeup(&radio->applying);
 	lx_os_wakeup(&radio->regd);		/* (boundary_country() waits for the firmware's new domain) */
 	lx_os_unlock();
+	if (radio->work != NULL) {
+		queue_work(radio->work, &radio->regd_work);
+	}
 	kfree(old);
 	return (0);
 }
@@ -4162,19 +4210,15 @@ boundary_country(const char *asked, char *now)
 				lx_os_sleep(&radio->regd, 100 * 1000000ull);
 			}
 			error = radio->regd != NULL && memcmp(radio->regd->alpha2, want, 2) == 0 ? 0 : ETIMEDOUT;
-			lx_os_unlock();
 			if (error == 0) {
-				/*
-				 * What cfg80211 does once a self-managed radio's new domain is set (reg.c,
-				 * reg_process_self_managed_hint): the notifier again, as the driver's. ath11k then
-				 * sends the firmware the new channel list (ath11k_reg_update_chan_list); without it
-				 * the firmware goes on scanning the old country's channels only.
-				 */
-				bzero(&request, sizeof(request));
-				memcpy(request.alpha2, want, 2);
-				request.initiator = NL80211_REGDOM_SET_BY_DRIVER;
-				radio->wiphy->reg_notifier(radio->wiphy, &request);
+				/* (and the firmware given its channels: regd_tell_driver(), as for every domain; waited for) */
+				unsigned given = radio->regd_given;
+
+				while ((int)(radio->regd_told - given) < 0 && lx_os_nanoseconds() - began < 10000000000ull) {
+					lx_os_sleep(&radio->regd_told, 100 * 1000000ull);
+				}
 			}
+			lx_os_unlock();
 			lx_tell("lx: the country %c%c is asked of the firmware: %s in %llu ms\n", want[0], want[1], error == 0 ?
 			    "its domain has come" : "NO DOMAIN of it has come", (lx_os_nanoseconds() - began) / 1000000ull);
 		} else {
