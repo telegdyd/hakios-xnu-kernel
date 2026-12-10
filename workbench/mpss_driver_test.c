@@ -93,6 +93,7 @@ void hakios_cell_session(bool up __unused, uint32_t ip __unused, uint32_t mask _
 bool hakios_ipa_data_setup(void) { return false; }
 void hakios_ipa_data_stop(bool leaving __unused) { }
 bool hakios_board_has(uint64_t feature __unused) { return true; }
+const struct hakios_board *hakios_board(void) { return NULL; }      /* (an SM8450 asks it for its places: none here) */
 void loader_return(void) { }
 
 static char *
