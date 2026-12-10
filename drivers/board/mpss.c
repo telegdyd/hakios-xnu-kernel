@@ -54,7 +54,7 @@
  * What is started is stopped: when the steps are over (unless modem_keep=1, and then when the run
  * ends), and on a panic's way back to the loader. More boot-args: modem_new=K, modem_pause=MS,
  * modem_wait=S (step 7's watch, default 10), modem_listen=S (step 10, default 3), modem_again=1,
- * modem_return=1, as the modem's.
+ * modem_return=1, as the modem's; modem_loud=1 puts modem=1's step lines in the loader's log too.
  *
  * Nothing here writes a clock or changes a pin. One request goes to RPMh (the two rails), as
  * Linux's remoteproc makes it; the SIM is not touched, no call is made, no data session opened.
@@ -1151,7 +1151,7 @@ partition_file(const char *name, uint64_t *size)
 		/* (again while it fails: the storage may not be there yet; its answer said once) */
 		error = fat_open(&fat_volume, fat_partition_read, NULL);
 		if (error != fat_opened) {
-			printf("mpss: %u: the firmware partition (modem): %s (%d)\n", step, error == 0 ? "a FAT volume, opened" :
+			tell("mpss: %u: the firmware partition (modem): %s (%d)\n", step, error == 0 ? "a FAT volume, opened" :
 			    error == ENXIO ? "no storage to read it from (the loader was not asked for ufs=2)" : error == ENOENT ?
 			    "no such partition" : "not a FAT volume, or not read", error);
 		}
@@ -7219,7 +7219,7 @@ soc_from_board(void)
 	rmtfs_nav = board->modem.rmtfs_nav != 0;
 	ipa_entry_default = 1;
 	ipa_fw_default = 0;
-	printf("mpss: an SM8450's modem: its memory %#x (%#x bytes), image %u, shared memory %#x, the buffer for its files %#llx%s; "
+	tell("mpss: an SM8450's modem: its memory %#x (%#x bytes), image %u, shared memory %#x, the buffer for its files %#llx%s; "
 	    "no packet engine\n", mpss_memory, mpss_memory_size, pas_mpss, smem_phys, rmtfs_buffer_default,
 	    rmtfs_nav ? " (with its navigation side)" : "");
 	return true;
@@ -7291,7 +7291,7 @@ hakios_mpss_init(void)
 		/* all of it, on a thread of its own, and left up */
 		last_step = STEPS;
 		keep = true;
-		quiet = true;
+		quiet = !option("modem_loud");          /* (modem_loud=1: every step's lines to the loader's log as well) */
 		pause_ms = 0;
 		listen_seconds = 1;
 		new_from = STEPS + 1;
