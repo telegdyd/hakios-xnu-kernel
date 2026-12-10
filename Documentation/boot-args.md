@@ -755,19 +755,19 @@ beside the code, so the file named in each heading has the full explanation.
 | `systrace` | Bring-up aid: with boot-arg systrace set, say which stage of an exec refused the image. |
 | `xpcproxy_idversion` | xpcproxy_idversion=1: a new version, as XNU. |
 
-### `bsd/kern/kern_newsysctl.c`
-
-| Argument | What the source says |
-| --- | --- |
-| `trace_sysctl` | hakios: boot-arg trace_sysctl=1 logs the names a process asks for that this kernel has not got ("sysctl: launchd[1] has no security.mac.foo"), the first 300 of them: a newer userland than the kernel looks up sysctls the kernel never had, and often abort()s on the answer. |
-
-### `bsd\kern\kern_minimac.c`
+### `bsd/kern/kern_minimac.c`
 
 | Argument | What the source says |
 | --- | --- |
 | `inject_strict` | inject_strict=1: backboardd may not go on without an inserted library (bit 0x20, "failed insertions allowed", cleared): dyld halts with its reason instead of dropping the library silently (and kern_exit.c logs the reason). |
 | `privs` | privs=0: only PRIV_WORK_INTERVAL, as before. |
 | `sandbox_blastdoor` | sandbox_blastdoor=0: no process is told it is sandboxed, as before (BlastDoor then stops at its start, and incoming messages are dropped). |
+
+### `bsd/kern/kern_newsysctl.c`
+
+| Argument | What the source says |
+| --- | --- |
+| `trace_sysctl` | hakios: boot-arg trace_sysctl=1 logs the names a process asks for that this kernel has not got ("sysctl: launchd[1] has no security.mac.foo"), the first 300 of them: a newer userland than the kernel looks up sysctls the kernel never had, and often abort()s on the answer. |
 
 ### `iokit/Kernel/BoardBacklight.cpp`
 
