@@ -122,6 +122,16 @@ static char last_write[96] = "nothing written";
 static bool leaving;                    /* on the way back to the loader after a panic: no lock is taken, nothing sleeps */
 
 /*
+ * What differs between the two modems this knows (soc_from_board()). The SM7325's packet engine is started
+ * beside it (its firmware, then its SMP2P entry saying its clock is on); an SM8450's has no driver here, so
+ * the entry says "valid, clock off", which tells its modem to keep away from it, and its firmware is left alone.
+ * The SM7325's RMTFS buffer is shared with the modem's navigation side as well (its tree's qcom,vm-nav-path);
+ * an SM8450's tree names none.
+ */
+static uint32_t ipa_entry_default = 3, ipa_fw_default = 1;
+static bool rmtfs_nav = true;
+
+/*
  * Every line goes to the log the loader reads from another core as well (as in board/wifi.c);
  * with modem=1 only the few that say how it went (tell()), the rest to the kernel's own log.
  */
@@ -1101,16 +1111,77 @@ step_survey(void)
 
 #define MPSS_MEMORY_DEFAULT     0x8b800000u   /* dt: reserved-memory mpss@..., memory-region of qcom,mss */
 static uint32_t mpss_memory = MPSS_MEMORY_DEFAULT;
-#define MPSS_MEMORY_SIZE        0x0f600000u
+#define MPSS_MEMORY_SIZE_DEFAULT 0x0f600000u
+static uint32_t mpss_memory_size = MPSS_MEMORY_SIZE_DEFAULT;   /* (an SM8450's: its SoC file's modem { }) */
 #define PAS_MPSS_DEFAULT        4               /* dt: qcom,pas-id of qcom,mss */
 static uint32_t pas_mpss = PAS_MPSS_DEFAULT;
 
+
+/*
+ * The phone's own firmware partition, "modem" (its _a slot: board/ufs.c), a FAT volume that Android mounts read-only as
+ * /vendor/firmware_mnt: image/modem.mdt and its segments, image/modem_pr/... that the modem asks for over TFTP. Where
+ * neither image of ours carries them (an SM8450's: 107 MB of image and 64 of configurations, more than the run
+ * payload's window holds), they are read from it, as Android reads them. Read only, through board/fatfile.h; the
+ * volume (its boot sector and FAT) is opened once and kept.
+ */
+#define fat_alloc(size)         kalloc_data((size), Z_WAITOK)
+#define fat_free(pointer, size) kfree_data((pointer), (size))
+#include "fatfile.h"
+
+static LCK_MTX_DECLARE(fat_lock, &mpss_lock_group);
+static struct fat_volume fat_volume;
+static int fat_opened = -1;             /* -1: not tried yet; else fat_open()'s answer */
+
+static int
+fat_partition_read(__unused void *context, uint64_t offset, uint8_t *buffer, uint64_t length)
+{
+	return hakios_ufs_read_partition("modem", offset, buffer, length, NULL);
+}
+
+static uint8_t *
+partition_file(const char *name, uint64_t *size)
+{
+	char path[256];
+	uint8_t *data = NULL;
+	int error;
+
+	snprintf(path, sizeof(path), "%s%s", strncmp(name, "image/", 6) == 0 ? "" : "image/", name);
+	lck_mtx_lock(&fat_lock);
+	if (fat_opened != 0) {
+		/* (again while it fails: the storage may not be there yet; its answer said once) */
+		error = fat_open(&fat_volume, fat_partition_read, NULL);
+		if (error != fat_opened) {
+			printf("mpss: %u: the firmware partition (modem): %s (%d)\n", step, error == 0 ? "a FAT volume, opened" :
+			    error == ENXIO ? "no storage to read it from (the loader was not asked for ufs=2)" : error == ENOENT ?
+			    "no such partition" : "not a FAT volume, or not read", error);
+		}
+		fat_opened = error;
+	}
+	lck_mtx_unlock(&fat_lock);
+	if (fat_opened != 0) {
+		return NULL;
+	}
+	error = fat_file(&fat_volume, path, mpss_memory_size, &data, size);
+	if (error != 0) {
+		if (error != ENOENT) {
+			printf("mpss: %u: the firmware partition's %s: not read (%d)\n", step, path, error);
+		}
+		return NULL;
+	}
+	if (*size == 0) {
+		/* (as the root's: an empty file is no file) */
+		kfree_data(data, 1);
+		return NULL;
+	}
+	return data;
+}
 
 /*
  * A file of /fw on the root file system, read whole into memory of ours: the system image, where
  * userland/build.sh puts fw-modem/ when it makes that image. It is compressed there, which the file
  * system undoes and the reading of the small image's memory below does not; and it is there only
  * once the root is mounted, so only modem=1, which waits for that on its own thread, finds it so.
+ * Else the phone's firmware partition's (partition_file() above).
  */
 static const uint8_t *
 root_file(const char *name, uint64_t *size)
@@ -1122,17 +1193,14 @@ root_file(const char *name, uint64_t *size)
 	uint8_t *data;
 	int left = 0, error;
 
-	if (rootvnode == NULLVP) {
-		return NULL;
-	}
 	snprintf(path, sizeof(path), "/fw/%s", name);
-	if (vnode_lookup(path, 0, &vnode, context) != 0) {
-		return NULL;
+	if (rootvnode == NULLVP || vnode_lookup(path, 0, &vnode, context) != 0) {
+		return partition_file(name, size);
 	}
 	VATTR_INIT(&attributes);
 	VATTR_WANTED(&attributes, va_data_size);
 	if (vnode_getattr(vnode, &attributes, context) != 0 || attributes.va_data_size == 0 ||
-	    attributes.va_data_size > MPSS_MEMORY_SIZE) {
+	    attributes.va_data_size > mpss_memory_size) {
 		vnode_put(vnode);
 		return NULL;
 	}
@@ -1178,8 +1246,9 @@ image_file(const char *name, uint64_t *size, uint64_t *ours)
 			return data;
 		}
 	}
-	printf("mpss: %u: no fw/%s in the small image nor on the root: put the phone's /vendor/firmware_mnt/image/%s into "
-	    "fw-modem/ and run SYSTEM=1 userland/build.sh (or MODEM=1, for the small image)\n", step, name, name);
+	printf("mpss: %u: no fw/%s in the small image, on the root, nor as image/%s in the phone's firmware partition: put "
+	    "its /vendor/firmware_mnt/image/%s into fw-modem/ and run SYSTEM=1 userland/build.sh (or MODEM=1, for the small "
+	    "image)\n", step, name, name, name);
 	return NULL;
 }
 
@@ -1265,7 +1334,7 @@ step_firmware(void)
 			continue;
 		}
 		if (segment.paddr < mpss_memory || segment.file_size > segment.memory_size ||
-		    (uint64_t)segment.paddr + segment.memory_size > (uint64_t)mpss_memory + MPSS_MEMORY_SIZE) {
+		    (uint64_t)segment.paddr + segment.memory_size > (uint64_t)mpss_memory + mpss_memory_size) {
 			printf("mpss: %u: segment %u (%#x, %#x bytes) is not within the DSP's memory\n", step, i, segment.paddr,
 			    segment.memory_size);
 			goto fail;
@@ -1304,7 +1373,7 @@ step_firmware(void)
 	image.size = ((highest + 0xfff) & ~0xfffu) - mpss_memory;
 	printf("mpss: %u: the image is whole (%s): a header of %llu bytes (%u of hashes), %u segments, %llu bytes of files, %#x "
 	    "bytes of the DSP's %#x from %#x\n", step, image.header_ours != 0 ? "from /fw on the root" : "from the small image", size, hashes,
-	    image.segments, files, image.size, MPSS_MEMORY_SIZE, mpss_memory);
+	    image.segments, files, image.size, mpss_memory_size, mpss_memory);
 	announce("read the modem's four file systems from the phone's storage into memory of ours (rmtfs below)");
 	{
 		unsigned loaded = rmtfs_load();
@@ -1569,12 +1638,12 @@ step_header(void)
 	printf("mpss: %u: TRUSTZONE ACCEPTS THE MODEM'S SIGNATURE FROM THIS KERNEL\n", step);
 
 	announce("tell TrustZone where the image will be: the whole of the modem's memory, as Linux does");
-	result = scm("where the image will be", SCM_PAS_MEM_SETUP, SCM_THREE_VALUES, pas_mpss, mpss_memory, MPSS_MEMORY_SIZE, 0, &answer);
+	result = scm("where the image will be", SCM_PAS_MEM_SETUP, SCM_THREE_VALUES, pas_mpss, mpss_memory, mpss_memory_size, 0, &answer);
 	if (result != 0 || answer != 0) {
 		printf("mpss: %u: TRUSTZONE DOES NOT TAKE THE PLACE: the call returns %d, its answer is %#llx\n", step, result, answer);
 		return false;
 	}
-	printf("mpss: %u: TrustZone takes the place: %#x bytes at %#x (the image takes %#x of them)\n", step, MPSS_MEMORY_SIZE, mpss_memory,
+	printf("mpss: %u: TrustZone takes the place: %#x bytes at %#x (the image takes %#x of them)\n", step, mpss_memory_size, mpss_memory,
 	    image.size);
 	return true;
 }
@@ -1790,7 +1859,7 @@ step_our_item(void)
 	 * driver here). Off unless modem_ipa=1 (valid, off) or 3 (on): with the entry the run of 23 October hung.
 	 */
 	{
-		uint32_t ipa = 3;                       /* (the modem's IPA driver waits for this entry to exist: see the IPA's handshake) */
+		uint32_t ipa = ipa_entry_default;       /* (the modem's IPA driver waits for this entry to exist: see the IPA's handshake) */
 
 		PE_parse_boot_argn("modem_ipa", &ipa, sizeof(ipa));
 		if (ipa != 0) {
@@ -2537,7 +2606,7 @@ step_start(void)
 	bzero(&doorbell, sizeof(doorbell));
 	lck_mtx_lock(&dsp_lock);
 	{
-		uint32_t ipa_fw = 1;
+		uint32_t ipa_fw = ipa_fw_default;
 
 		PE_parse_boot_argn("modem_ipa_fw", &ipa_fw, sizeof(ipa_fw));
 		ipa_loaded = ipa_fw != 0 && ipa_firmware_load();
@@ -3863,6 +3932,7 @@ rmtfs_load(void)
  * window, as the modem reads it.
  */
 #define RMTFS_BUFFER_PA_DEFAULT 0x9c700000ull   /* dt: a window into reserved-memory cdsp@... (the CDSP is not started here) */
+static uint64_t rmtfs_buffer_default = RMTFS_BUFFER_PA_DEFAULT;        /* (an SM8450's: modem { rmtfs-buffer }) */
 
 static bool
 rmtfs_buffer_make(void)
@@ -3870,7 +3940,7 @@ rmtfs_buffer_make(void)
 	if (rmtfs_window != NULL) {
 		return true;
 	}
-	rmtfs_buffer_pa = RMTFS_BUFFER_PA_DEFAULT;
+	rmtfs_buffer_pa = rmtfs_buffer_default;
 	PE_parse_boot_argn("modem_buffer", &rmtfs_buffer_pa, sizeof(rmtfs_buffer_pa));      /* (another region, to try) */
 	rmtfs_window = (volatile uint8_t *)ml_io_map_unmappable((vm_offset_t)rmtfs_buffer_pa, RMTFS_BUFFER_SIZE, VM_WIMG_WCOMB);
 	if (rmtfs_window == NULL) {
@@ -3930,12 +4000,12 @@ rmtfs_share(bool in)
 		page->destinations[1].permission = VM_PERM_RW;
 		page->destinations[2].vmid = VMID_NAV;
 		page->destinations[2].permission = VM_PERM_RW;
-		destinations = option("modem_no_nav") ? 2 : 3;
+		destinations = (option("modem_no_nav") || !rmtfs_nav) ? 2 : 3;
 	} else {
 		page->sources[0] = VMID_HLOS;
 		page->sources[1] = VMID_MSS_MSA;
 		page->sources[2] = VMID_NAV;
-		sources = option("modem_no_nav") ? 2 : 3;
+		sources = (option("modem_no_nav") || !rmtfs_nav) ? 2 : 3;
 		page->destinations[0].vmid = VMID_HLOS;
 		page->destinations[0].permission = VM_PERM_RW;
 		destinations = 1;
@@ -7034,7 +7104,7 @@ run_steps(void)
 }
 
 /*
- * Until the modem's image can be found: in the small image, or on the root. With the iOS volume on the flash as
+ * Until the modem's image can be found: in the small image, on the root, or in the phone's firmware partition. With the iOS volume on the flash as
  * the root (root_apfs=) there is a root before that one, the loader's resident image, from the kernel's start
  * until init has moved to the flash: a look then found no /fw/modem.mdt and step 2 failed, or not, by how the boot
  * went (logs/025909-run.log in hakios-sm7325 against 012423). Two minutes at most.
@@ -7054,6 +7124,14 @@ wait_for_image(void)
 		if (rootvnode != NULLVP && vnode_lookup("/fw/modem.mdt", 0, &vnode, context) == 0) {
 			vnode_put(vnode);
 			return;
+		}
+		{
+			uint8_t *header = partition_file("modem.mdt", &size);
+
+			if (header != NULL) {
+				kfree_data(header, size);
+				return;
+			}
 		}
 		sleep_ms(200);
 	}
@@ -7108,6 +7186,46 @@ whole_thread(__unused void *parameter, __unused wait_result_t result)
 }
 
 /*
+ * An SM8450's modem (modem-sm8450): every address from the board's tables -- the SoC file's ipc { },
+ * rpmh { } and modem { } -- instead of the SM7325's built-in values. The way to the modem is the same
+ * on both (processor 1, SMP2P items 435 and 428, IPCC client 2 signals 0 and 2, TrustZone's image 4,
+ * the rails cx.lvl and mss.lvl, "modem" to the always-on processor, the channel IPCRTR); the places
+ * are not. Its packet engine has no driver here (ipa_entry_default above). False: the tables lack one.
+ */
+static bool
+soc_from_board(void)
+{
+	const struct hakios_board *board = hakios_board();
+
+	if (board == NULL || board->ipc.aoss == 0 || board->ipc.ipcc == 0 || board->ipc.smem == 0 || board->ipc.smem_lock == 0 ||
+	    board->rpmh.cmd_db == 0 || board->rpmh.rsc == 0 || board->modem.memory == 0 || board->modem.memory_size == 0 ||
+	    board->modem.rmtfs_buffer == 0) {
+		printf("mpss: the board lists \"modem-sm8450\" but its SoC file lacks ipc { }, rpmh { } or modem { } (memory, "
+		    "memory-size, rmtfs-buffer)\n");
+		return false;
+	}
+	aoss.phys = board->ipc.aoss;
+	ipcc.phys = board->ipc.ipcc;
+	smem_lock.phys = board->ipc.smem_lock;
+	rsc.phys = board->rpmh.rsc;
+	smem_phys = board->ipc.smem;
+	cmd_db_phys = board->rpmh.cmd_db;
+	mpss_memory = board->modem.memory;
+	mpss_memory_size = board->modem.memory_size;
+	if (board->modem.pas != 0) {
+		pas_mpss = board->modem.pas;
+	}
+	rmtfs_buffer_default = board->modem.rmtfs_buffer;
+	rmtfs_nav = board->modem.rmtfs_nav != 0;
+	ipa_entry_default = 1;
+	ipa_fw_default = 0;
+	printf("mpss: an SM8450's modem: its memory %#x (%#x bytes), image %u, shared memory %#x, the buffer for its files %#llx%s; "
+	    "no packet engine\n", mpss_memory, mpss_memory_size, pas_mpss, smem_phys, rmtfs_buffer_default,
+	    rmtfs_nav ? " (with its navigation side)" : "");
+	return true;
+}
+
+/*
  * The SoC addresses of another Qualcomm phone, from boot-args, over the first phone's built-in
  * values. Everything the modem and the IPA touch is here: the register blocks mapped at run time
  * (the AOSS and IPCC mailboxes, the RPMh controller, the shared-memory hardware lock, the IPA and
@@ -7159,8 +7277,13 @@ hakios_mpss_init(void)
 	if (last_step == 0 && (!PE_parse_boot_argn("modem", &on, sizeof(on)) || on != 1)) {
 		return;
 	}
-	if (!hakios_board_has(HAKIOS_HAS_MODEM_SM7325)) {
-		printf("mpss: modem=1 and modem_step=N are for a phone whose board.dts lists \"modem-sm7325\", and this is not one\n");
+	if (hakios_board_has(HAKIOS_HAS_MODEM_SM8450)) {
+		if (!soc_from_board()) {
+			return;
+		}
+	} else if (!hakios_board_has(HAKIOS_HAS_MODEM_SM7325)) {
+		printf("mpss: modem=1 and modem_step=N are for a phone whose board.dts lists \"modem-sm7325\" or \"modem-sm8450\", and "
+		    "this is not one\n");
 		return;
 	}
 	soc_override();

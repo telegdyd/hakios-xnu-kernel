@@ -253,14 +253,15 @@ config AUDIO_DSP
 	  (board/ssc.c, board/fastrpc.c).
 
 config MODEM_SM7325
-	bool "SM7325's modem: started, its file systems, the SIM, data through the IPA"
+	bool "SM7325's and SM8450's modem: started, its file systems, the SIM, GNSS, data through the IPA"
 	default y
 	select QCOM_SCM
 	select QCOM_QRTR
 	help
 	  The modem started through TrustZone, its remote file system served from the storage, the SIM and the network's
 	  registration, the IPA's data path behind en1, the GNSS receiver through QMI LOC (board/mpss.c, board/ipa.c,
-	  board/nas.c, board/cell.c, board/loc.c, the board's "modem-sm7325", modem=1).
+	  board/nas.c, board/cell.c, board/loc.c, the board's "modem-sm7325", modem=1). An SM8450's modem (the board's
+	  "modem-sm8450") takes its places from the SoC file's modem { }, and has no data path.
 
 config SPEAKER_AMPS
 	bool "A look at the speaker amplifiers on I2C"

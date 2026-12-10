@@ -120,6 +120,10 @@ SOC_SCHEMA = {
               'dmic_pins': ([int], False)},
     'ipc': {'aoss': (int, True), 'ipcc': (int, True), 'smem': (int, True), 'smem_size': (int, True),
             'smem_lock': (int, True)},
+    # the modem's place (modem-sm8450): its reserved memory (reserved-memory mpss_region, the memory-region of the
+    # remoteproc-mss node), TrustZone's number for its image, and the buffer its files go through (rmtfs)
+    'modem': {'memory': (int, True), 'memory_size': (int, True), 'pas': (int, False), 'rmtfs_buffer': (int, True),
+              'rmtfs_nav': (int, False)},
     'rpmh': {'cmd_db': (int, True), 'cmd_db_size': (int, True), 'rsc': (int, True), 'tcs_offset': (int, True),
              'sleep_stats': (int, False), 'cx_monitor': (int, False),
              'camcc_gdsc': (int, False), 'videocc_gdsc': ([int], False)},
@@ -243,6 +247,7 @@ FEATURE_NEEDS = {'bluetooth-wcn-uart': ('pins', 'clocks', 'rpmh', 'spmi'), 'virt
                  'haptic-aw86927': ('pins',), 'haptic-pm8350b': ('spmi',),
                  'imu-lsm6dso': ('pins',), 'imu-bmi160': ('pins',),
                  'adsp': ('rpmh', 'ipc'), 'wifi-wcn6750': ('rpmh', 'pins', 'spmi', 'ipc', 'smmu'), 'wifi-qca6490': ('rpmh', 'pins', 'smmu', 'clocks', 'pcie'), 'mic-wcd938x': ('pins', 'lpass'),
+                 'modem-sm8450': ('rpmh', 'ipc', 'modem'),
                  'bluetooth-wcn6750': ('pins', 'clocks', 'rpmh')}
 # ... and the stream of the SMMU that a part's DMA comes in on: [stream ID, mask], from the device tree's iommus
 STREAM_OF = {'speaker-aw88261': 'audio_stream', 'speaker-tfa9874': 'audio_stream', 'wifi-wcn6750': 'wifi_stream', 'camera-sm7325': 'camera_stream',
@@ -287,6 +292,7 @@ FEATURE_BOOTARGS = {
     'wifi-qca6490': 'wifi=1; wifi_join=1 with wifi_ssid and wifi_psk joins at the start',
     'mic-wcd938x': 'mic=N with adsp=1',
     'modem-sm7325': 'modem=1',
+    'modem-sm8450': 'modem_step=N goes up to step N and stops; modem=1 is all of it, the GNSS receiver for gpsd',
     'bluetooth-wcn6750': 'bt=-1 looks; bt=1 identifies the controller; bt=2 is Bluetooth for Darwin',
 }
 # features that are a driver of one part as one phone has it wired, by the first word of their names
@@ -1384,6 +1390,11 @@ def table_text(socs, boards):
         if ipc:
             out.append(f'\t\t.ipc = {{ .aoss = {ipc["aoss"]:#010x}, .ipcc = {ipc["ipcc"]:#010x}, .smem = {ipc["smem"]:#010x}, '
                        f'.smem_size = {ipc["smem_size"]:#x}, .smem_lock = {ipc["smem_lock"]:#010x} }},')
+        modem = soc.get('modem')
+        if modem:
+            out.append(f'\t\t.modem = {{ .memory = {modem["memory"]:#010x}, .memory_size = {modem["memory_size"]:#x}, '
+                       f'.pas = {modem.get("pas", 4)}, .rmtfs_buffer = {modem["rmtfs_buffer"]:#010x}, '
+                       f'.rmtfs_nav = {modem.get("rmtfs_nav", 0)} }},')
         rpmh = soc.get('rpmh')
         if rpmh:
             vgdsc = rpmh.get('videocc_gdsc', [])

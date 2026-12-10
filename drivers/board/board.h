@@ -106,6 +106,9 @@ enum {
 	                                           * (board/iris.c) */
 	HAKIOS_HAS_BLUETOOTH_WCN6750 = 1ull << 36, /* a WCN6750's Bluetooth on serial engine 7 of the first QUP, BT_EN on pin 85,
 	                                           * as redwood has it (board/bt_wcn6750.c, board/bt_host.c) */
+	HAKIOS_HAS_MODEM_SM8450    = 1ull << 37,  /* an SM8450's modem, as the SoC file's modem { } places it: started, its
+	                                           * file systems, the SIM, the GNSS receiver; no data path (board/mpss.c,
+	                                           * board/nas.c, board/loc.c) */
 };
 
 /* how the panel's light is set (bsd/dev/board/backlight.c) */
@@ -317,6 +320,14 @@ struct hakios_board {
 		uint32_t smem, smem_size;       /* the memory they share, as the boot loader laid it out */
 		uint32_t smem_lock;             /* the hardware lock that guards its allocations */
 	} ipc;
+
+	/* the modem (soc: modem { }, for modem-sm8450; modem-sm7325 keeps mpss.c's own values) */
+	struct {
+		uint32_t memory, memory_size;   /* the memory reserved for it (its image and what it uses beside) */
+		uint32_t pas;                   /* TrustZone's number for its image */
+		uint32_t rmtfs_buffer;          /* 2.5 MB below 4 GB, reserved and unused, for its files' transfers */
+		uint8_t rmtfs_nav;              /* 1: the navigation side is let into that buffer as well */
+	} modem;
 
 	/* RPMh (soc: rpmh { }): the command database the firmware left, and this system's sequencer */
 	struct {
