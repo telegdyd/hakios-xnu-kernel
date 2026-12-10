@@ -142,8 +142,9 @@ hakios_loc_apply(struct hakios_loc_state *state, const void *frame, size_t lengt
 		at += size;
 		if (data[0] == 2 && type == 2 && size == 4) {
 			/* a response's result: result, error */
-			if (le16(value) != 0 && (int32_t)le16(value + 2) != next.last_error) {
+			if (le16(value) != 0 && ((int32_t)le16(value + 2) != next.last_error || message != next.last_error_message)) {
 				next.last_error = le16(value + 2);
+				next.last_error_message = message;
 				changed = true;
 			}
 			if (le16(value) != 0 && (message == LOC_INJECT_XTRA || message == LOC_INJECT_ORBITS)) {

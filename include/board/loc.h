@@ -103,6 +103,7 @@ struct hakios_loc_state {
 	uint32_t fixes;            /* of them, with a position */
 	uint32_t technology;       /* of the last report: bit 0 satellite, 1 cell, 2 Wi-Fi, 3 sensors... */
 	int32_t last_error;        /* the last failed response's QMI error; 0: none */
+	uint16_t last_error_message; /* and the message it answered */
 	struct hakios_loc_sky sky;
 	uint32_t sky_reports;      /* GNSS SV Info indications received */
 	uint32_t sky_tlv_size;     /* the last one's list, bytes: 1 + 28 a satellite when it was read */

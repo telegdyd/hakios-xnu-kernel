@@ -5620,6 +5620,7 @@ static bool nas_opened;
 static struct hakios_loc_client loc;      /* the modem's GNSS (QMI LOC), opened beside NAS; see gnss_advance() */
 static bool loc_opened;
 static void loc_changed(void *context, const struct hakios_loc_state *state);
+static void gnss_advance(void);
 static struct hakios_qrtr_port *dms_port;
 static uint32_t dms_node, dms_port_number;      /* where DMS is; 0: not seen */
 static volatile uint32_t dms_answers;
@@ -6597,6 +6598,7 @@ step_nas(void)
 			nas_polls += hakios_nas_client_poll(&nas) == 0;
 		}
 		wds_advance();          /* bind / start / retry the data session on its own clock */
+		gnss_advance();         /* (gpsd's session, as the NAS thread does once this step is over: not kept waiting for it) */
 		sleep_ms(1000);
 		if (nas.state.registered && nas.state.has_signal) {
 			if (!registered) {
@@ -6694,6 +6696,7 @@ loc_changed(__unused void *context, const struct hakios_loc_state *state)
 {
 	static uint32_t told_reports;
 	static int32_t told_engine = -1, told_error;
+	static uint16_t told_error_message;
 
 	lck_mtx_lock(&gnss_lock);
 	gnss_fix = state->fix;
@@ -6703,9 +6706,10 @@ loc_changed(__unused void *context, const struct hakios_loc_state *state)
 		told_engine = state->engine;
 		printf("loc: the GNSS engine is %s\n", state->engine == 1 ? "ON" : state->engine == 2 ? "off" : "?");
 	}
-	if (state->last_error != told_error) {
+	if (state->last_error != told_error || state->last_error_message != told_error_message) {
 		told_error = state->last_error;
-		printf("loc: a request was refused: QMI error %d\n", state->last_error);
+		told_error_message = state->last_error_message;
+		printf("loc: a request was refused: message %#x, QMI error %d\n", state->last_error_message, state->last_error);
 	}
 	{
 		static int32_t told_mode = -1, told_position = -1, told_time = -1;
