@@ -3771,14 +3771,36 @@ boundary_scan(const struct hakios_sta_scan *what)
 		}
 	}
 	if (said < 24) {			/* (the first few are told: whoever asks goes on asking as long as the system runs) */
-		unsigned now_heard = 0;
+		unsigned now_heard = 0, missed_length = 0;
+		char missed[160];
 
 		said++;
+		missed[0] = '\0';
 		lx_os_lock();
 		for (unsigned i = 0; i < radio->heard_count; i++) {
-			now_heard += radio->heard[i].last >= began;
+			const struct lx_heard *network = &radio->heard[i];
+			bool asked = what->frequency_count == 0;
+
+			if (network->last >= began) {
+				now_heard++;
+				continue;
+			}
+			/* (one this scan did not hear: where, how strong, how long ago, and whether its channel was asked for) */
+			for (unsigned k = 0; k < what->frequency_count && !asked; k++) {
+				asked = what->frequencies[k] == network->frequency;
+			}
+			if (missed_length < sizeof(missed) - 48) {
+				int n = snprintf(missed + missed_length, sizeof(missed) - missed_length, " %u MHz %d dBm %llu s ago%s;",
+				    network->frequency, network->signal, (began - network->last) / 1000000000ull, asked ? "" : " (not asked)");
+
+				missed_length += n <= 0 ? 0 : (unsigned)n < sizeof(missed) - missed_length ? (unsigned)n :
+				    sizeof(missed) - 1 - missed_length;
+			}
 		}
 		lx_os_unlock();
+		if (missed[0] != '\0') {
+			lx_tell("lx: not heard in this scan:%s\n", missed);
+		}
 		lx_tell("lx: a scan for the kernel: %u channels named (0: all), %s, %u ms on each (0: the radio's own): %d; %u access "
 		    "points heard (%u in this scan), %u frames, in %llu ms\n", what->frequency_count, what->passive ? "listening" :
 		    "asking", what->dwell_ms, error, radio->heard_count, now_heard, radio->frames,
