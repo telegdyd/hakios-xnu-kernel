@@ -39,7 +39,7 @@
 	// and these, each a driver of one part wired the way one phone has it -- list one only if your phone
 	// has that part on the same pins and bus (drivers/board/board.h, Documentation/drivers.md):
 	// touch-goodix, touch-ft3658u, touch-ft5x06, touch-s3908, speaker-aw88261, speaker-tfa9874, haptic-aw86927, haptic-pm8350b, imu-lsm6dso, imu-bmi160, torch-pm8350c,
-	// camera-sm7325, camera-sm8450, video-iris2, wifi-wcn6750, wifi-qca6490, mic-wcd938x, modem-sm7325, bluetooth-wcn-uart, bluetooth-wcn6750
+	// camera-sm7325, camera-sm8450, video-iris2, wifi-wcn6750, wifi-qca6490, mic-wcd938x, modem-sm7325, modem-sm8450, bluetooth-wcn-uart, bluetooth-wcn6750
 	// Documentation/features.md has what each needs written down first; tools/boards.py status NAME says it for
 	// this board.
 	features = <>;

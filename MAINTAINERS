@@ -283,6 +283,7 @@ F:	drivers/board/nas.c
 F:	drivers/board/cell.c
 F:	drivers/board/ipa.c
 F:	drivers/board/loc.c
+F:	drivers/board/fatfile.h
 F:	include/board/ipa.h
 F:	include/board/loc.h
 F:	include/board/nas.h
@@ -290,8 +291,9 @@ T:	workbench/cell_driver_test.c
 T:	workbench/mpss_driver_test.c
 T:	workbench/nas_test.c
 T:	workbench/loc_xtra_test.c
+T:	workbench/fatfile_test.c
 T:	workbench/qmi/run.sh
-K:	mpss=; modem=; gnss
+K:	mpss=; modem=; gnss; modem-sm7325, modem-sm8450
 
 ORIENTATION AND SENSORS
 F:	drivers/board/imu.c

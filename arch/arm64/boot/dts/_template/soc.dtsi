@@ -195,6 +195,15 @@
 		                                // N x 0x1000 into the qcom,tcsr-mutex block (0x1f40000 + 3 x 0x1000)
 	};
 
+	// The modem, for the feature "modem-sm8450": where its image goes and the buffer its files go through.
+	// modem {
+	//	memory = <0x8bc00000>;          // the reserved-memory node of the remoteproc-mss node's first memory-region
+	//	memory-size = <0x13200000>;     // ... and its size
+	//	pas = <4>;                      // TrustZone's number for its image (Linux's qcom_q6v5_pas.c; 4 when not said)
+	//	rmtfs-buffer = <0x89900000>;    // 2.5 MB below 4 GB of a reserved region nothing uses (the compute DSP's)
+	//	rmtfs-nav = <0>;                // 1 when qcom,rmtfs_sharedmem has a qcom,vm-nav-path
+	// };
+
 	// RPMh: for the features "ddr-rpmh", "adsp" and "gpu-a660", and for the part drivers that ask it for a
 	// supply (the touch controllers', the speaker amplifier's, the cameras', Wi-Fi's).
 	rpmh {
