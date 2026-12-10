@@ -8,6 +8,10 @@ tags yet, so the current work is one section.
 
 ### For whoever brings up a phone
 
+- **GPS on an SM8450 (`modem-sm8450`).** A board that lists it and says in its SoC file's `modem { }` where the
+  modem's memory and its file buffer are gets the modem started with `modem=1`, its firmware read from the phone's own
+  `modem` partition (a FAT volume), and the receiver given to gpsd with XTRA; no data path. Seen on a OnePlus 10 Pro:
+  a fix by a window in under two minutes. ([features.md](Documentation/features.md))
 - **The way from nothing to a package, walked with a made-up phone, and what it tripped on put right.** One page has
   the whole layout of a phone's repository: every file and directory, who writes it and whether it is committed
   ([porting.md](Documentation/porting.md), "Or keep it in a repository of your own"). Bringing a package in from the
