@@ -1426,6 +1426,7 @@ step_mailbox(void)
 #define SCM_THREE_VALUES        3
 #define SCM_VALUE_AND_BUFFER    (2 | 2 << 6)
 #define SCM_INTERRUPTED         1
+#define SCM_BUSY                (-12)           /* (Linux's QCOM_SCM_V2_EBUSY) */
 
 static LCK_MTX_DECLARE(dsp_lock, &mpss_lock_group);     /* the DSP being started or stopped */
 static bool rails_asked;                /* our request for its rails stands (until it asks for its own, or is shut down) */
@@ -1445,8 +1446,16 @@ scm(const char *what, uint64_t function, uint64_t arguments, uint64_t first, uin
 	    second, third);
 	snprintf(last_write, sizeof(last_write), "step %u asked TrustZone %#llx(%#llx, %#llx)", step, function, first, second);
 #if defined(__arm64__) || defined(__aarch64__)            /* (a host test has no TrustZone: never answered, as below) */
-	for (int i = 0; i < 100; i++) {
-		register uint64_t x0 __asm__("x0") = i == 0 ? function : SCM_INTERRUPTED;
+	/*
+	 * As Linux's qcom_scm (__scm_smc_do): an interrupted call is resumed until it ends -- checking a modem's image
+	 * (an SM8450's is 112 MB) is interrupted by our interrupts many hundreds of times -- and a busy TrustZone is asked
+	 * again after 30 ms, 20 times. (Bounded here by a minute, so that a TrustZone that never ends is said.)
+	 */
+	const uint64_t began = now_us();
+	unsigned resumed = 0, busy = 0;
+
+	for (bool resume = false; now_us() - began < 60 * 1000 * 1000;) {
+		register uint64_t x0 __asm__("x0") = resume ? SCM_INTERRUPTED : function;
 		register uint64_t x1 __asm__("x1") = arguments;
 		register uint64_t x2 __asm__("x2") = first;
 		register uint64_t x3 __asm__("x3") = second;
@@ -1458,16 +1467,28 @@ scm(const char *what, uint64_t function, uint64_t arguments, uint64_t first, uin
 		__asm__ volatile ("smc #0" : "+r" (x0), "+r" (x1), "+r" (x2), "+r" (x3), "+r" (x4), "+r" (x5), "+r" (x6),
 		    "+r" (x7) : : "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "memory");
 		session = x6;
-		if (x0 != SCM_INTERRUPTED) {
-			printf("mpss: %u: TrustZone returns %d, answer %#llx\n", step, (int32_t)x0, x1);
-			*answer = x1;
-			return (int32_t)x0;
+		if (x0 == SCM_INTERRUPTED) {
+			resume = true;
+			resumed++;
+			continue;
 		}
+		if ((int32_t)x0 == SCM_BUSY && busy < 20) {
+			resume = false;
+			session = 0;
+			busy++;
+			sleep_ms(30);
+			continue;
+		}
+		printf("mpss: %u: TrustZone returns %d, answer %#llx (after %llu ms, %u times resumed, %u times busy)\n", step,
+		    (int32_t)x0, x1, (now_us() - began) / 1000, resumed, busy);
+		*answer = x1;
+		return (int32_t)x0;
 	}
+	printf("mpss: %u: TrustZone has not ended the call in a minute (%u times resumed, %u times busy)\n", step, resumed, busy);
 #else
 	(void)arguments, (void)fourth, (void)session;
-#endif
 	printf("mpss: %u: TrustZone keeps saying the call was interrupted\n", step);
+#endif
 	return -1;
 }
 
