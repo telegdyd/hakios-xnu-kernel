@@ -130,6 +130,16 @@ static bool leaving;                    /* on the way back to the loader after a
  */
 static uint32_t ipa_entry_default = 3, ipa_fw_default = 1;
 static bool rmtfs_nav = true;
+/*
+ * And where TrustZone is given the image's header (step 4). The SM7325's takes it in a page of ours wherever that is;
+ * an SM8450's refuses one above 4 GB (-3145797, where the GPU's zap shader, image 13, is taken from 0x84ca8c000 in
+ * the same boot): its modem's loader reads 32-bit addresses, as Qualcomm's own kernel has it (waipio's
+ * dma_phys_below_32b), and keeps reading the header until the image is authenticated (free_after_auth_reset). So
+ * there the header goes into the page after the RMTFS buffer, in the same reserved region, which stays ours: 0, a
+ * page of ours.
+ */
+static uint64_t header_window_pa;
+#define HEADER_WINDOW_SIZE      0x4000u
 
 /*
  * Every line goes to the log the loader reads from another core as well (as in board/wifi.c);
@@ -1622,15 +1632,39 @@ step_header(void)
 		printf("mpss: %u: the DSP has left nothing in the shared memory: it has not run since the phone was started\n", step);
 	}
 
-	announce("hand the image's header to TrustZone to check its signature (image 4), in a page of ours");
-	if (kmem_alloc(kernel_map, &page, PAGE_SIZE, KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
-		printf("mpss: %u: no memory\n", step);
-		return false;
+	if (header_window_pa != 0) {
+		static volatile uint8_t *window;
+
+		announce("hand the image's header to TrustZone to check its signature (image 4), in the page below 4 GB after "
+		    "the RMTFS buffer");
+		if (image.header_size > HEADER_WINDOW_SIZE) {
+			printf("mpss: %u: the header (%llu bytes) is larger than its page (%#x)\n", step, (uint64_t)image.header_size,
+			    HEADER_WINDOW_SIZE);
+			return false;
+		}
+		if (window == NULL &&
+		    (window = (volatile uint8_t *)ml_io_map_unmappable((vm_offset_t)header_window_pa, HEADER_WINDOW_SIZE, VM_WIMG_WCOMB)) == NULL) {
+			printf("mpss: %u: the header's page at %#llx cannot be mapped\n", step, header_window_pa);
+			return false;
+		}
+		for (uint32_t i = 0; i < HEADER_WINDOW_SIZE; i++) {
+			window[i] = i < image.header_size ? image.header[i] : 0;
+		}
+		settle();
+		result = scm("to take the modem's header", SCM_PAS_INIT_IMAGE, SCM_VALUE_AND_BUFFER, pas_mpss, header_window_pa, 0, 0,
+		    &answer);
+	} else {
+		announce("hand the image's header to TrustZone to check its signature (image 4), in a page of ours");
+		if (kmem_alloc(kernel_map, &page, PAGE_SIZE, KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+			printf("mpss: %u: no memory\n", step);
+			return false;
+		}
+		memcpy((void *)page, image.header, image.header_size);
+		hakios_cache_flush(page, page + PAGE_SIZE);
+		settle();
+		result = scm("to take the modem's header", SCM_PAS_INIT_IMAGE, SCM_VALUE_AND_BUFFER, pas_mpss, kvtophys(page), 0, 0,
+		    &answer);
 	}
-	memcpy((void *)page, image.header, image.header_size);
-	hakios_cache_flush(page, page + PAGE_SIZE);
-	settle();
-	result = scm("to take the modem's header", SCM_PAS_INIT_IMAGE, SCM_VALUE_AND_BUFFER, pas_mpss, kvtophys(page), 0, 0, &answer);
 	if (result != 0 || answer != 0) {
 		printf("mpss: %u: TRUSTZONE DOES NOT TAKE THE HEADER: the call returns %d, its answer is %#llx\n", step, result, answer);
 		return false;
@@ -7216,12 +7250,13 @@ soc_from_board(void)
 		pas_mpss = board->modem.pas;
 	}
 	rmtfs_buffer_default = board->modem.rmtfs_buffer;
+	header_window_pa = (uint64_t)board->modem.rmtfs_buffer + RMTFS_BUFFER_SIZE;
 	rmtfs_nav = board->modem.rmtfs_nav != 0;
 	ipa_entry_default = 1;
 	ipa_fw_default = 0;
 	tell("mpss: an SM8450's modem: its memory %#x (%#x bytes), image %u, shared memory %#x, the buffer for its files %#llx%s; "
-	    "no packet engine\n", mpss_memory, mpss_memory_size, pas_mpss, smem_phys, rmtfs_buffer_default,
-	    rmtfs_nav ? " (with its navigation side)" : "");
+	    "no packet engine; its header at %#llx\n", mpss_memory, mpss_memory_size, pas_mpss, smem_phys, rmtfs_buffer_default,
+	    rmtfs_nav ? " (with its navigation side)" : "", header_window_pa);
 	return true;
 }
 
