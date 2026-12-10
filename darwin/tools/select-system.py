@@ -89,7 +89,9 @@ SKIP_PREFIX = ('usr/share/tokenizer/', 'usr/share/firmware/', 'usr/share/mecabra
                'usr/standalone/', 'Library/Audio/', 'Library/Ringtones/',
                HEALTH + 'Assets/FitnessUIAssets.bundle/') + \
     tuple(f'System/Library/{name}/' for name in SKIP_SYSTEM_LIBRARY)
-BIG_PROGRAM = 10 << 20           # daemons bigger than this (locationd, lskdd, ...) are not on the way to the screen
+BIG_PROGRAM = 10 << 20           # daemons bigger than this (lskdd, ...) are not on the way to the screen
+# but locationd: Location Services are its (the switch in Settings turns back off without it), and the GPS feeds it
+BIG_WANTED = ('usr/libexec/locationd',)
 # sound, outside the directories above: the virtual audio device, a plug-in that all of mediaserverd's
 # audio goes through, with its generic tunings (signal processing chains), and the system's own sounds.
 # Not the tunings of the IPSW's own models (11 MB for the iPhone 11's: they are for its speakers, not the
@@ -157,7 +159,7 @@ def wanted_file(path, size):
     if path.startswith(ALL_PICTURES) and path.lower().endswith('.png'):
         return True
     if path.startswith(('usr/libexec/', 'usr/sbin/')):
-        return size <= BIG_PROGRAM
+        return size <= BIG_PROGRAM or path in BIG_WANTED
     if path.startswith(('Applications/', HEALTH)):
         return not path.lower().endswith(SKIP_APP_EXT) and '.mlmodelc/' not in path
     if path.startswith(FRAMEWORKS):
