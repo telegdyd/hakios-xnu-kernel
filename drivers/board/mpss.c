@@ -945,13 +945,68 @@ rail_position(const char *name, uint32_t level, uint32_t *address)
 	return -1;
 }
 
-/* The two rails at that level (Linux's proxy request), or given back (level 0). True: RPMh has said done. */
+/*
+ * Our votes on the two rails as they were before the modem's request (read back from RPMh), which giving it back returns
+ * to. The vote is this processor's one vote on each rail, and CX's carries the whole of our side (the level UEFI left,
+ * which the sleep driver's wake set keeps): giving back by writing 0 took all of it away -- USB stopped and the
+ * display's clock could not lock again after the next deep sleep. Linux adds its users' votes up; the modem's share
+ * gone, the others' stay. The sleep driver is told of each vote (hakios_rpmh_arc_active), as of the camera's.
+ */
+static uint32_t rails_found[2];
+static bool rails_found_known;
+extern void hakios_rpmh_arc_active(uint32_t address, uint32_t value) __attribute__((weak));
+
+#define MSGID_READ              (8u | 1u << 8)                  /* four bytes, an answer wanted, a read */
+
+/* One resource's vote, read back through our TCS (soc_sleep.c's rpmh_read). Under hakios_rsc_lock. */
+static bool
+rail_read(uint32_t address, uint32_t *value)
+{
+	const vm_offset_t t = rsc.base + RSC_TCS(RPMH_TCS);
+	uint32_t status;
+	bool done = false;
+
+	wr(rsc.base + RSC_IRQ_CLEAR, 1u << RPMH_TCS);
+	wr(t + TCS_COMMAND(0), MSGID_READ);
+	wr(t + TCS_COMMAND(0) + 4, address);
+	wr(t + TCS_COMMAND(0) + 8, 0);
+	wr(t + TCS_COMMAND(0) + 16, 0);
+	wr(t + TCS_WAIT_FOR_DONE, 1);
+	wr(t + TCS_ENABLED, 1);
+	settle();
+	wr(t + TCS_CONTROL, rd(t + TCS_CONTROL) & ~TCS_TRIGGER);
+	wr(t + TCS_CONTROL, rd(t + TCS_CONTROL) | TCS_ACTIVE_MODE);
+	wr(t + TCS_CONTROL, rd(t + TCS_CONTROL) | TCS_TRIGGER);
+	for (int i = 0; i < 2000 && !done; i++) {
+		done = (rd(rsc.base + RSC_IRQ_STATUS) & (1u << RPMH_TCS)) != 0;
+		if (!done) {
+			sleep_us(50);
+		}
+	}
+	status = rd(t + TCS_COMMAND(0) + 12);
+	*value = rd(t + TCS_COMMAND(0) + 16);
+	wr(rsc.base + RSC_IRQ_CLEAR, 1u << RPMH_TCS);
+	wr(t + TCS_CONTROL, rd(t + TCS_CONTROL) & ~(TCS_TRIGGER | TCS_ACTIVE_MODE));
+	wr(t + TCS_ENABLED, 0);
+	wr(t + TCS_WAIT_FOR_DONE, 0);
+	return done && (status & 0x10100u) == 0x10100u;
+}
+
+/*
+ * The two rails at that level (Linux's proxy request), or given back (level 0): returned to the votes found before the
+ * request. True: RPMh has said done.
+ */
 static bool
 rails(uint32_t level)
 {
 	static const char *const names[2] = { "cx.lvl", "mss.lvl" };
 	uint32_t addresses[2] = { 0, 0 }, values[2] = { 0, 0 }, done = 0;
 	uint64_t began;
+
+	if (level == 0 && !rails_found_known) {
+		printf("mpss: %u: the rails were not asked: nothing to give back\n", step);
+		return true;
+	}
 
 	for (unsigned r = 0; r < 2; r++) {
 		int position = level == 0 ? 0 : rail_position(names[r], level, &addresses[r]);
@@ -982,8 +1037,28 @@ rails(uint32_t level)
 		lck_mtx_unlock(&hakios_rsc_lock);
 		return false;
 	}
+	if (level != 0 && !rails_found_known) {
+		bool read = rail_read(addresses[0], &rails_found[0]) && rail_read(addresses[1], &rails_found[1]);
+
+		if (!read) {
+			printf("mpss: %u: our votes on cx.lvl and mss.lvl cannot be read back: the rails are not asked (what to give "
+			    "back to would not be known)\n", step);
+			lck_mtx_unlock(&hakios_rsc_lock);
+			return false;
+		}
+		rails_found_known = true;
+		printf("mpss: %u: our votes before the modem's request: cx.lvl %u, mss.lvl %u (what giving back returns to)\n", step,
+		    rails_found[0], rails_found[1]);
+	}
+	if (level == 0) {
+		values[0] = rails_found[0];
+		values[1] = rails_found[1];
+	} else {
+		values[0] = MAX(values[0], rails_found[0]);
+		values[1] = MAX(values[1], rails_found[1]);
+	}
 	printf("mpss: %u: about to ask RPMh, through TCS %u, for cx.lvl (%#x) = %u and mss.lvl (%#x) = %u (level %u%s)\n", step,
-	    RPMH_TCS, addresses[0], values[0], addresses[1], values[1], level, level == 0 ? ": given back" : "");
+	    RPMH_TCS, addresses[0], values[0], addresses[1], values[1], level, level == 0 ? ": given back, to the votes found" : "");
 	snprintf(last_write, sizeof(last_write), "step %u asked RPMh for the modem's rails at level %u", step, level);
 	hold();
 	wr(rsc.base + RSC_IRQ_CLEAR, 1u << RPMH_TCS);
@@ -1013,6 +1088,15 @@ rails(uint32_t level)
 	wr(rsc.base + RSC_TCS(RPMH_TCS) + TCS_CONTROL, rd(rsc.base + RSC_TCS(RPMH_TCS) + TCS_CONTROL) & ~(TCS_TRIGGER | TCS_ACTIVE_MODE));
 	wr(rsc.base + RSC_TCS(RPMH_TCS) + TCS_ENABLED, 0);
 	lck_mtx_unlock(&hakios_rsc_lock);
+	if (done != 0) {
+		if (hakios_rpmh_arc_active != NULL) {
+			hakios_rpmh_arc_active(addresses[0], values[0]);
+			hakios_rpmh_arc_active(addresses[1], values[1]);
+		}
+		if (level == 0) {
+			rails_found_known = false;      /* (a restart reads them again) */
+		}
+	}
 	return done != 0;
 }
 
