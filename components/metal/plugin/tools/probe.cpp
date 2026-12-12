@@ -75,6 +75,7 @@
 #include "../tests/fixtures/a730/tri_tex3d_fs_air.hpp"
 #include "../tests/fixtures/a730/tri_tex_fs_air.hpp"
 #include "../tests/fixtures/a730/tri_upos_vs_air.hpp"
+#include "../tests/fixtures/a730/tri_xform_vs_air.hpp"
 #include "../tests/fixtures/a730/tri_vtex_vs_air.hpp"
 #include "../tests/fixtures/fill_id_air.hpp"
 #include "../tests/fixtures/chain160_air.hpp"
@@ -5446,6 +5447,428 @@ static void drawSuite(Gpu& gpu, std::shared_ptr<CommandQueue>& queue, uint64_t c
                                            std::to_string(tc) + " tiles; rows" + (rc.empty() ? " none" : rc) + "), unconditional " + std::to_string(du) +
                                            " (" + std::to_string(tu) + " tiles; rows" + (ru.empty() ? " none" : ru) + ")");
             std::printf("probe: (  9cond %s:%s)\n", sh.name, vsc.c_str());
+        }
+    }
+    // 9maps. Maps' map pass as the phone draws it (run-20261211-180229, the plug-in's bin report): 828x1792, 2x MSAA
+    // resolved into the drawable, 1 x 14 bins of 832 x 128, ~15 draws -- a Clear quad, indexed meshes of 1350 indices,
+    // a second Clear quad, framebuffer-reading draws (Hillshade), more meshes. On the phone whole bins came out black
+    // or with GMEM's leftovers with the binning pass on, and right with it off. Each mix here is drawn in sysmem, in
+    // GMEM without the binning pass, and binned, with the draw-state groups off and on (the phone runs them on); the
+    // rows unlike sysmem's name the bins.
+    const bool maps = a730 && !gSections.empty() && section("9maps");
+    const bool grid = a730 && section("9grid");
+    if (maps || grid) {
+        const Program flatP{kernels::a730_tri_flat_vs_air, kernels::a730_tri_cflat_fs_air, Linkage{}, "tri_cflat"};
+        Program blendP = flatP;
+        blendP.blend = ColorBlend{true, 0, 0, 4, 5, 1, 5, 0xf};
+        const Program fbP{kernels::a730_tri_flat_vs_air, kernels::a730_tri_fb_fs_air, Linkage{}, "tri_fb"};
+        // (Maps' Hillshade reads the 2x target it draws into: tri_fb_fs compiled on the phone for 2 samples, as the
+        // plug-in compiles a fetching function for its pipeline's rasterSampleCount -- the fixture is single-sample)
+        std::shared_ptr<CompiledStage> fb2;
+        if (hasCompiler()) {
+            std::string cw;
+            fb2 = compileStage(kernels::tri_fb_fs_bc, kernels::tri_fb_fs_bc_size, &cw, {}, 0, nullptr, kChipA730.id, 2);
+            if (fb2 == nullptr) report(false, "9maps: tri_fb_fs for 2 samples: " + cw);
+        }
+        std::string mw;
+        auto cbuf = newBuffer(gpu, 16, &mw);
+        auto ib = newBuffer(gpu, 1350 * 2, &mw);
+        const uint32_t MW = 828, MH = 1792;
+        TextureDesc rd;
+        rd.format = PixelFormat::kBGRA8Unorm;
+        rd.width = MW;
+        rd.height = MH;
+        rd.usage = kTextureUsageRead | kTextureUsageRenderTarget;
+        auto rt = Texture::make(gpu, rd, &mw);
+        auto rt2 = Texture::make(gpu, rd, &mw);   // (the passes after the one compared: follow below)
+        const Program attrP = [&] {
+            Program p{kernels::a730_tri_attr_vs_air, kernels::a730_tri_color_fs_air, Linkage{}, "tri_attr"};
+            p.vertexDescriptor.attributes[0] = VertexAttribute{VertexFormat::kFloat2, 0, 0};
+            p.vertexDescriptor.attributes[1] = VertexAttribute{VertexFormat::kUChar4Normalized, 8, 0};
+            p.vertexDescriptor.layouts[0] = VertexLayout{12, VertexStep::kPerVertex, 1};
+            return p;
+        }();
+        // (and moved by a per-draw transform at [[buffer(1)]], as Maps' map shaders move theirs by uniforms: a constant
+        // range each draw loads, 16-aligned or at 8 past it -- the copied path -- two alternating or one a draw)
+        const Program xformP = [&] {
+            Program p{kernels::a730_tri_xform_vs_air, kernels::a730_tri_color_fs_air, Linkage{}, "tri_xform"};
+            p.vertexDescriptor = attrP.vertexDescriptor;
+            return p;
+        }();
+        auto ubuf = newBuffer(gpu, 4096, &mw);
+        // (and Maps' other geometry: its land and water polygons reaching far past the screen while it pans, its roads as
+        // strips cut by primitive restart, its instanced draws -- geo 1, 2 and 3 below)
+        auto hvb = newBuffer(gpu, 9 * 1350 * 12, &mw);
+        auto rib = newBuffer(gpu, 1800 * 2, &mw);
+        // 9 meshes of 450 small triangles each (1350 vertices, 12 bytes: float2 NDC, uchar4 colour), at random places
+        auto svb = newBuffer(gpu, 9 * 1350 * 12, &mw);
+        auto sib = newBuffer(gpu, 1350 * 2, &mw);
+        if (cbuf == nullptr || ib == nullptr || rt == nullptr || svb == nullptr || sib == nullptr || ubuf == nullptr || hvb == nullptr || rib == nullptr) {
+            report(false, "9maps: the buffers and the drawable: " + mw);
+        } else {
+            float* f = static_cast<float*>(cbuf->contents());
+            f[0] = 0xcc / 255.0f, f[1] = 0x66 / 255.0f, f[2] = 0x33 / 255.0f, f[3] = 0x80 / 255.0f;
+            auto* ix = static_cast<uint16_t*>(ib->contents());
+            for (uint32_t i = 0; i < 1350; i++) ix[i] = uint16_t(i % 6);
+            for (uint32_t i = 0; i < 1350; i++) static_cast<uint16_t*>(sib->contents())[i] = uint16_t(i);
+            {
+                uint32_t r = 12345;
+                auto rnd = [&]() { r = r * 1664525u + 1013904223u; return r >> 8; };
+                auto* vp8 = static_cast<uint8_t*>(svb->contents());
+                for (uint32_t m = 0; m < 9; m++)
+                    for (uint32_t t3 = 0; t3 < 450; t3++) {
+                        const float cx = float(rnd() % 2000) / 1000.0f - 1.0f, cy = float(rnd() % 2000) / 1000.0f - 1.0f;
+                        const float sx = 0.02f + float(rnd() % 100) / 1000.0f, sy = 0.01f + float(rnd() % 60) / 1000.0f;
+                        const uint8_t col[4] = {uint8_t(rnd()), uint8_t(rnd()), uint8_t(rnd()), 0xff};
+                        const float pts[3][2] = {{cx - sx, cy - sy}, {cx + sx, cy - sy}, {cx, cy + sy}};
+                        for (uint32_t v = 0; v < 3; v++) {
+                            uint8_t* q = vp8 + ((m * 450 + t3) * 3 + v) * 12ull;
+                            memcpy(q, pts[v], 8);
+                            memcpy(q + 8, col, 4);
+                        }
+                    }
+            }
+            {
+                // the scattered triangles grown 3 to 12 times about their own centres: most of each far past the target
+                const uint8_t* from = static_cast<const uint8_t*>(svb->contents());
+                uint8_t* to = static_cast<uint8_t*>(hvb->contents());
+                for (uint32_t t3 = 0; t3 < 9 * 450; t3++) {
+                    float v[3][2];
+                    for (uint32_t k = 0; k < 3; k++) memcpy(v[k], from + (t3 * 3 + k) * 12ull, 8);
+                    const float cx = (v[0][0] + v[1][0] + v[2][0]) / 3, cy = (v[0][1] + v[1][1] + v[2][1]) / 3, g = 3.0f + float(t3 % 10);
+                    for (uint32_t k = 0; k < 3; k++) {
+                        const float w[2] = {cx + (v[k][0] - cx) * g * 4, cy + (v[k][1] - cy) * g * 4};
+                        memcpy(to + (t3 * 3 + k) * 12ull, w, 8);
+                        memcpy(to + (t3 * 3 + k) * 12ull + 8, from + (t3 * 3 + k) * 12ull + 8, 4);
+                    }
+                }
+                // each triangle a strip of its own, cut from the next by the restart index 0xffff
+                auto* r16 = static_cast<uint16_t*>(rib->contents());
+                for (uint32_t t3 = 0; t3 < 450; t3++)
+                    for (uint32_t k = 0; k < 4; k++) r16[t3 * 4 + k] = k == 3 ? 0xffff : uint16_t(t3 * 3 + k);
+            }
+            for (uint32_t j = 0; j < 63; j++) {
+                const float xf[4] = {1.0f - 0.05f * float(j % 5), 1.0f - 0.04f * float(j % 4), 0.03f * (float(j % 3) - 1.0f), 0.04f * (float(j % 4) - 1.5f)};
+                memcpy(static_cast<uint8_t*>(ubuf->contents()) + j * 32ull, xf, 16);
+                memcpy(static_cast<uint8_t*>(ubuf->contents()) + 2048 + 8 + j * 32ull, xf, 16);
+            }
+            Bindings cfsb;
+            cfsb.buffers = {Binding{cbuf.get(), 0}};
+            // xform: 0 none; 1 two transforms alternating, 16-aligned; 2 the same at 8 past 16 (copied); 3 one a draw
+            struct Mix { const char* name; uint32_t samples; bool fetch, clears, bands, zs = false, scattered = false; uint32_t xform = 0, geo = 0; bool follow = false; };
+            const Mix mixes[] = {
+                {"1x meshes", 1, false, false, true},
+                {"2x meshes, resolved", 2, false, false, true},
+                {"2x meshes and Clear quads, resolved", 2, false, true, true},
+                {"1x meshes and framebuffer reads", 1, true, true, true},
+                {"2x Maps' mix (Clear quads, meshes, framebuffer reads), resolved", 2, true, true, true},
+                {"2x whole-screen meshes alone, resolved", 2, false, false, false},
+                // (Maps' bins are 832 x 128 where colour alone gives 256 rows: a 2x depth and stencil beside it, its
+                // polygons stencilled -- each mesh writes its band's stencil, the next tests it, depth Less with writes)
+                {"2x meshes + 2x depth/stencil, resolved", 2, false, true, true, true},
+                // (and the meshes as Maps' are: hundreds of small triangles from a vertex buffer over the band, each bin
+                // a few of each draw's -- primitive streams of hundreds of bytes, as the phone's, where the whole-band
+                // quads above give 4)
+                {"1x small scattered triangles", 1, false, true, true, false, true},
+                {"2x small scattered triangles, resolved", 2, false, true, true, false, true},
+                {"2x small scattered triangles + 2x depth/stencil, resolved", 2, false, true, true, true, true},
+                {"2x small scattered triangles + depth/stencil, whole screen, resolved", 2, false, true, false, true, true},
+                {"2x transformed triangles, two uniforms alternating, resolved", 2, false, true, true, true, true, 1},
+                {"2x transformed triangles, two uniforms alternating at 8 past 16, resolved", 2, false, true, true, true, true, 2},
+                {"2x transformed triangles, a uniform a draw, resolved", 2, false, true, true, true, true, 3},
+                {"1x transformed triangles, a uniform a draw", 1, false, true, true, false, true, 3},
+                {"2x triangles reaching far past the target + depth/stencil, resolved", 2, false, true, true, true, true, 0, 1},
+                {"2x strips cut by primitive restart + depth/stencil, resolved", 2, false, true, true, true, true, 0, 2},
+                {"2x instanced triangles (3 instances) + depth/stencil, resolved", 2, false, true, true, true, true, 0, 3},
+                {"1x triangles reaching far past the target", 1, false, true, false, false, true, 0, 1},
+                {"2x scattered triangles, framebuffer reads + depth/stencil, resolved", 2, true, true, true, true, true},
+                // (and as Maps' frames have them: more binned passes right after, on the same queue and its one VSC buffer --
+                // two more in the same command buffer and three in another committed before the first is waited for)
+                {"2x scattered triangles + depth/stencil, binned passes after it, resolved", 2, false, true, true, true, true, 0, 0, true},
+                {"1x scattered triangles, binned passes after it", 1, false, true, true, false, true, 0, 0, true},
+                {"2x transformed triangles, framebuffer reads + depth/stencil, resolved", 2, true, true, true, true, true, 3},
+            };
+            // 9grid: draw six adjacent meshes twice, changing just the fragment
+            // program for the second sweep. In lower tiles the first draws of
+            // the new program are invisible. A730 used to miss the channel
+            // rotation on 434700 pixels starting at row 640 with groups on.
+            const Mix grids[] = {
+                {"grid", 2, false, true, false, true, true, 0, 4},
+                {"grid fetch", 2, true, true, false, true, true, 0, 4},
+                {"grid fetch with transforms", 2, true, true, false, true, true, 3, 4},
+                {"grid fetch with unaligned transforms", 2, true, true, false, true, true, 2, 4},
+            };
+            std::vector<Mix> cases;
+            if (maps) cases.insert(cases.end(), std::begin(mixes), std::end(mixes));
+            if (grid && fb2) cases.insert(cases.end(), std::begin(grids), std::end(grids));
+            if (grid && !fb2) std::printf("probe: 9grid needs MESA=1 for the 2x fetch shader, skipped\n");
+            bool gridReady = false;
+            for (const Mix& m : cases) {
+                const bool onGrid = m.geo == 4;
+                if (onGrid && !gridReady) {
+                    // Reuse the scattered mesh buffers after the last 9maps case.
+                    auto* idx = static_cast<uint16_t*>(sib->contents());
+                    for (unsigned y = 0; y < 15; y++) for (unsigned x = 0; x < 15; x++) {
+                        for (unsigned k : {0, 1, 16, 16, 1, 17}) *idx++ = uint16_t(y * 16 + x + k);
+                    }
+                    for (unsigned j = 0; j < 9; j++) for (unsigned y = 0; y < 16; y++) for (unsigned x = 0; x < 16; x++) {
+                        auto* v = static_cast<uint8_t*>(svb->contents()) + 12 * (j * 1350 + y * 16 + x);
+                        const float xy[2] = {-1.6f + 1.6f * (j % 2 + x / 15.f), -1.2f + .8f * (j / 2 + y / 15.f)};
+                        memcpy(v, xy, sizeof xy);
+                        v[8] = 25 + j * 20;
+                        v[9] = 200 - y * 5;
+                        v[10] = 80 + x;
+                        v[11] = 255;
+                    }
+                    gridReady = true;
+                }
+                std::shared_ptr<Texture> ms;
+                if (m.samples > 1) {
+                    TextureDesc md = rd;
+                    md.type = TextureType::k2DMultisample;
+                    md.samples = m.samples;
+                    md.usage = kTextureUsageRenderTarget;
+                    ms = Texture::make(gpu, md, &mw);
+                    if (ms == nullptr) {
+                        report(false, std::string("9maps ") + m.name + ": the multisample target: " + mw);
+                        continue;
+                    }
+                }
+                std::shared_ptr<Texture> zs;
+                if (m.zs) {
+                    TextureDesc zd = rd;
+                    zd.format = PixelFormat::kDepth32FloatStencil8;
+                    zd.type = m.samples > 1 ? TextureType::k2DMultisample : TextureType::k2D;
+                    zd.samples = m.samples;
+                    zd.usage = kTextureUsageRenderTarget;
+                    zs = Texture::make(gpu, zd, &mw);
+                    if (zs == nullptr) {
+                        report(false, std::string("9maps ") + m.name + ": the depth/stencil target: " + mw);
+                        continue;
+                    }
+                }
+                Program pf = flatP, pb = blendP, pr = fbP, pa = m.xform != 0 ? xformP : attrP;
+                if (onGrid) {
+                    pr.vs = pa.vs;
+                    pr.vertexDescriptor = pa.vertexDescriptor;
+                    pr.memo = std::make_shared<ProgramMemo>();
+                }
+                if (m.samples == 2 && fb2 != nullptr) pr.fs = fb2->stage;
+                pf.samples = pb.samples = pr.samples = pa.samples = m.samples;
+                uint32_t meshNo = 0;
+                auto mesh = [&](Viewport vp) {
+                    Draw d;
+                    d.vertexCount = 1350;
+                    d.indexBuffer = ib.get();
+                    d.indexType = 0;
+                    d.viewport = vp;
+                    return d;
+                };
+                std::string vscLine;
+                unsigned tiles = 0;
+                auto run = [&](bool gm, bool binned, uint32_t ds) -> std::vector<uint8_t> {
+                    auto* px = static_cast<uint8_t*>(rt->contents());
+                    for (uint32_t y = 0; y < MH; y++)
+                        for (uint32_t x = 0; x < MW; x++) {
+                            const uint32_t v = (y * MW + x) * 2654435761u | 0xff000000u;
+                            memcpy(px + y * rt->bytesPerRow() + x * 4ull, &v, 4);
+                        }
+                    render::setDrawState(ds);
+                    std::string vw;
+                    auto v = queue->vscBuffer(&vw);
+                    if (!onGrid && binned && v != nullptr && v->contents() != nullptr) std::memset(v->contents(), 0, render::vscBytes());
+                    render::Options o;
+                    o.gmemBinning = binned;
+                    o.gmemBinningTrace = binned && !onGrid;
+                    auto c = queue->commandBuffer();
+                    c->setGmem(gm);
+                    RenderPass rp;
+                    rp.color0 = ms != nullptr ? ms.get() : rt.get();
+                    rp.load = onGrid ? LoadAction::kDontCare : LoadAction::kClear;
+                    rp.clearColor[0] = 0.1, rp.clearColor[1] = 0.2, rp.clearColor[2] = 0.3, rp.clearColor[3] = 1;
+                    if (ms != nullptr) {
+                        rp.store = StoreAction::kDontCare;
+                        rp.resolve = rt.get();
+                    }
+                    if (zs != nullptr) {
+                        rp.depth = rp.stencil = zs.get();
+                        rp.depthLoad = rp.stencilLoad = onGrid ? LoadAction::kDontCare : LoadAction::kClear;
+                        rp.depthStore = rp.stencilStore = StoreAction::kDontCare;
+                        rp.clearDepth = 1.0;
+                        rp.clearStencil = 0;
+                    }
+                    bool ok = true;
+                    uint32_t nth = 0;
+                    std::string refusal;
+                    const Viewport whole{0, 0, double(MW), double(MH), 0, 1};
+                    meshNo = 0;
+                    auto drawP = [&](const Program& p0, Draw d) {
+                        const bool attr = m.scattered && (&p0 == &pb || (onGrid && &p0 == &pr));
+                        const Program& p = attr && &p0 == &pb ? pa : p0;
+                        if (onGrid && !attr) d.vertexCount = 6;
+                        Bindings vsb;
+                        if (attr) {
+                            d.indexBuffer = sib.get();
+                            const uint32_t j = m.xform == 3 ? meshNo % 63 : meshNo % 2;
+                            vsb.buffers = {Binding{(m.geo == 1 ? hvb : svb).get(), uint64_t(meshNo++ % 9) * 1350 * 12}};
+                            if (m.geo == 2) {
+                                d.indexBuffer = rib.get();
+                                d.vertexCount = 1800;
+                                d.primitive = Primitive::kTriangleStrip;
+                            }
+                            if (m.geo == 3) d.instanceCount = 3;
+                            if (m.xform != 0) vsb.buffers.push_back(Binding{ubuf.get(), (m.xform == 2 ? 2048 + 8 : 0) + j * 32ull});
+                        }
+                        if (onGrid) {
+                            d.depth = DepthState{7, true}; // Always, so equal-depth fetches reach the FS.
+                        } else if (zs != nullptr) {
+                            // even draws write their stencil (Always, Replace with 1 + their place), odd ones draw where the
+                            // one before wrote (Equal), each with depth Less and writes
+                            const uint32_t k = nth++;
+                            d.depth = DepthState{1, true};
+                            d.stencil.enabled = true;
+                            d.stencil.front = (k & 1) == 0 ? StencilFace{7, 0, 0, 2, 0xff, 0xff} : StencilFace{2, 0, 0, 0, 0xff, 0};
+                            d.stencil.back = d.stencil.front;
+                            d.stencil.frontReference = d.stencil.backReference = 1 + (k & ~1u) % 200;
+                        }
+                        if (ok && !c->draw(p, rp, d, vsb, attr ? Bindings{} : cfsb, o)) {
+                            ok = false;
+                            refusal = c->error();
+                        }
+                        // (the rest of the mix into the same pass, as an encoder's draws are: a Clear begins a pass, so
+                        // after the first the attachments are loaded -- every mix here was a pass of one draw until this)
+                        rp.load = LoadAction::kLoad;
+                        if (zs != nullptr) rp.depthLoad = rp.stencilLoad = LoadAction::kLoad;
+                    };
+                    if (m.clears) drawP(pf, mesh(whole));
+                    for (uint32_t k = 0; k < 6; k++) drawP(pb, mesh(m.bands ? Viewport{0, double(k * 290), double(MW), 400, 0, 1} : whole));
+                    if (onGrid) meshNo = 0;
+                    else if (m.clears) drawP(pf, mesh(Viewport{0, 300, double(MW), 1200, 0, 1}));
+                    for (uint32_t k = 0; m.fetch && k < 6; k++) drawP(pr, mesh(onGrid ? whole : Viewport{0, double(k * 250), double(MW), 600, 0, 1}));
+                    for (uint32_t k = 0; k < 3; k++) drawP(pb, mesh(m.bands ? Viewport{double(k * 200), double(100 + k * 500), 400, 700, 0, 1} : whole));
+                    std::shared_ptr<CommandBuffer> c2;
+                    if (m.follow && rt2 != nullptr) {
+                        // the passes after: rt2 cleared and drawn with the scattered triangles shifted, each binned
+                        auto after = [&](CommandBuffer& into, uint32_t k) {
+                            RenderPass r2;
+                            r2.color0 = rt2.get();
+                            r2.load = LoadAction::kClear;
+                            r2.clearColor[0] = 0.05 * k;
+                            for (uint32_t j = 0; j < 9; j++) {
+                                Draw d;
+                                d.vertexCount = 1350;
+                                d.indexBuffer = sib.get();
+                                d.viewport = Viewport{double((j + k) % 3) * 40, double(k * 50), double(MW), double(MH), 0, 1};
+                                Bindings vb;
+                                vb.buffers = {Binding{svb.get(), uint64_t((j + k) % 9) * 1350 * 12}};
+                                Program p1 = attrP;
+                                if (ok && !into.draw(p1, r2, d, vb, Bindings{}, o)) {
+                                    ok = false;
+                                    refusal = into.error();
+                                }
+                                r2.load = LoadAction::kLoad;
+                            }
+                        };
+                        for (uint32_t k = 0; k < 2; k++) after(*c, k);
+                        c2 = queue->commandBuffer();
+                        c2->setGmem(gm);
+                        for (uint32_t k = 2; k < 5; k++) after(*c2, k);
+                    }
+                    if (!ok) {
+                        report(false, std::string("9maps ") + m.name + ": a draw is refused: " + refusal);
+                        return {};
+                    }
+                    c->commit();
+                    if (c2 != nullptr) c2->commit();
+                    c->waitUntilCompleted();
+                    if (c2 != nullptr) c2->waitUntilCompleted();
+                    render::setDrawState(0);
+                    if (!completed(*c)) return {};
+                    tiles = c->counts().tiles;
+                    if (onGrid && c->counts().binnedPasses != unsigned(binned)) {
+                        report(false, std::string("9grid ") + m.name + ": unexpected binning pass count");
+                        return {};
+                    }
+                    if (o.gmemBinningTrace && v != nullptr && v->contents() != nullptr) {
+                        const uint32_t* sz = reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(v->contents()) + 32ull * render::kVscDrawPitch);
+                        char b[24];
+                        vscLine = " VSC_STATE:";
+                        for (uint32_t k = 0; k < 16; k++) { std::snprintf(b, sizeof b, " %x", sz[(render::kVscTraceAt + 0x80) / 4 + k]); vscLine += b; }
+                        vscLine += "; draw sizes:";
+                        for (uint32_t k = 0; k < 16; k++) { std::snprintf(b, sizeof b, " %u", sz[(render::kVscTraceAt + 0x180) / 4 + k]); vscLine += b; }
+                        vscLine += "; passes";
+                        for (const CommandBuffer::PassTime& t2 : c->passTimes()) { std::snprintf(b, sizeof b, " %ux%u/%u", t2.width, t2.height, t2.tiles); vscLine += b; }
+                    }
+                    return textureBo(*rt);
+                };
+                const uint64_t pitch = rt->bytesPerRow();
+                uint64_t bigDiff = 0;
+                std::string firstBig;
+                auto differ = [&](const std::vector<uint8_t>& a, const std::vector<uint8_t>& ref, std::string* rows) -> uint64_t {
+                    if (a.empty() || ref.empty()) return ~0ull;
+                    uint64_t n = 0;
+                    int64_t start = -1;
+                    for (uint32_t y = 0; y <= MH; y++) {
+                        uint32_t bad = 0;
+                        for (uint32_t x = 0; y < MH && x < MW; x++) {
+                            const uint8_t* pa8 = a.data() + y * pitch + x * 4ull;
+                            const uint8_t* pr8 = ref.data() + y * pitch + x * 4ull;
+                            if (memcmp(pa8, pr8, 4) == 0) continue;
+                            bad++;
+                            int big = 0;
+                            for (int ch = 0; ch < 4; ch++) big = std::max(big, std::abs(int(pa8[ch]) - int(pr8[ch])));
+                            if (big > 2) {
+                                bigDiff++;
+                                if (firstBig.empty()) {
+                                    char b[96];
+                                    std::snprintf(b, sizeof b, " first (%u,%u) %02x%02x%02x%02x vs sysmem %02x%02x%02x%02x", x, y, pa8[0], pa8[1], pa8[2], pa8[3], pr8[0], pr8[1], pr8[2], pr8[3]);
+                                    firstBig = b;
+                                }
+                            }
+                        }
+                        n += bad;
+                        if (bad != 0 && start < 0) start = y;
+                        if ((bad == 0 || y == MH) && start >= 0) {
+                            char b[40];
+                            std::snprintf(b, sizeof b, " %lld-%u", (long long)start, y - 1);
+                            if (rows->size() < 400) *rows += b;
+                            start = -1;
+                        }
+                    }
+                    return n;
+                };
+                for (uint32_t ds : {0u, 1u}) {
+                    const std::vector<uint8_t> sys = onGrid ? std::vector<uint8_t>{} : run(false, false, ds);
+                    const std::vector<uint8_t> unb = run(true, false, ds);
+                    const unsigned tu = tiles;
+                    const std::vector<uint8_t> bin = run(true, true, ds);
+                    const unsigned tb = tiles;
+                    std::string ru, rb, rx;
+                    if (onGrid) {
+                        const auto dx = differ(bin, unb, &rx);
+                        report(dx == 0 && tu == 14 && tb == 14, std::string("9grid ") + m.name + (ds ? ", groups on" : ", groups off") +
+                               ": " + std::to_string(dx) + " pixels differ from unbinned GMEM, rows" + (rx.empty() ? " none" : rx));
+                        continue;
+                    }
+                    bigDiff = 0;
+                    firstBig.clear();
+                    const uint64_t du = differ(unb, sys, &ru);
+                    const uint64_t bigU = bigDiff;
+                    const std::string firstU = firstBig;
+                    bigDiff = 0;
+                    firstBig.clear();
+                    const uint64_t db = differ(bin, sys, &rb);
+                    const uint64_t bigB = bigDiff;
+                    const uint64_t dx = differ(bin, unb, &rx);
+                    std::printf("probe: (  9maps %s: off by more than 2: unbinned %llu%s, binned %llu%s; binned unlike unbinned %llu rows%s)\n", m.name, (unsigned long long)bigU,
+                                firstU.c_str(), (unsigned long long)bigB, firstBig.c_str(), (unsigned long long)dx, rx.empty() ? " none" : rx.c_str());
+                    const std::string label = std::string("9maps ") + m.name + (ds ? ", groups on" : ", groups off");
+                    report(du == 0 && db == 0, label + ": unbinned GMEM " + std::to_string(du) + " pixels unlike sysmem (" + std::to_string(tu) + " tiles; rows" +
+                                                   (ru.empty() ? " none" : ru) + "), binned " + std::to_string(db) + " (" + std::to_string(tb) + " tiles; rows" +
+                                                   (rb.empty() ? " none" : rb) + ")");
+                    std::printf("probe: (  %s:%s)\n", label.c_str(), vscLine.c_str());
+                }
+            }
         }
     }
     if (t && section("9x")) {
