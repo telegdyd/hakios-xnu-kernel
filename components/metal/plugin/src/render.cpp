@@ -2032,6 +2032,11 @@ bool emitStageTexGroup(const Stage& stage, uint32_t numTex, uint32_t numSamp, co
     return true;
 }
 
+void disableAllGroups(pm4::Stream& stream) {
+    const uint32_t w[3] = {setDrawState0(0, CP_SET_DRAW_STATE__0_DISABLE_ALL_GROUPS, 0), 0, 0};
+    stream.packet(CP_SET_DRAW_STATE, w, 3);
+}
+
 bool emitGroupedDraw(pm4::Stream& stream, const Program& program, const ProgramMemo::StaticInfo& si,
                      const RenderPass& pass, const Draw& draw, const Bindings& vsBindings, const Bindings& fsBindings,
                      uint64_t vsProgram, uint64_t fsProgram, uint64_t table, uint8_t* tableCpu, std::string* why,
@@ -2055,6 +2060,10 @@ bool emitGroupedDraw(pm4::Stream& stream, const Program& program, const ProgramM
             }
         }
     } localPsGuard{groups->passState == nullptr ? &tLocalPs : nullptr};
+    if (ps.foreign) {
+        disableAllGroups(stream);
+        ps.reset();
+    }
 
     uint8_t activeColorMask = 0;
     for (uint32_t i = 0; i < kMaxColorOutputs; i++) {
@@ -3032,6 +3041,14 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
     if (!whole && groups != nullptr && program.memo != nullptr && staticInfoOf(program).stagesValid) {
         return emitGroupedDraw(stream, program, staticInfoOf(program), pass, draw, vsBindings, fsBindings,
                                vsProgram, fsProgram, table, tableCpu, why, o, gmem, afterFetch, groups);
+    }
+    // A draw emitGroupedDraw does not serve, in a pass whose other draws it may: this one's groups have the same IDs and
+    // are not in PassDrawState. Left so, the next draw of the program before it found that program's groups noted as
+    // set, named none, and ran this one's shaders with its own constants. All groups go at each change of path.
+    if (groups != nullptr && groups->passState != nullptr && !groups->passState->foreign) {
+        disableAllGroups(stream);
+        groups->passState->reset();
+        groups->passState->foreign = true;
     }
     // If groups is set with table==0 (e.g., program.memo == nullptr fallback), lazily allocate an 8 KiB table once.
     uint8_t* ownedTableCpu = nullptr;

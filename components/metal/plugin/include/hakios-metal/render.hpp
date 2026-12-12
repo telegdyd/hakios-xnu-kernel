@@ -731,6 +731,9 @@ struct PassDrawState {
         bool enabled = false;
     };
     GroupSlot groups[kNumGroups];
+    // the pass's last draw wrote its state another way (encodeDraw's own groups, or directly: a stage that runs once a
+    // sample): what is noted here is not what the GPU holds, and the next draw of these groups starts over
+    bool foreign = false;
 
     // A5.4: once-per-pass state (steps 4-8)
     bool passStateEmitted = false;
@@ -824,6 +827,7 @@ struct PassDrawState {
 
     void reset() {
         for (auto& g : groups) g = GroupSlot{};
+        foreign = false;
         passStateEmitted = false;
         passStateSig = 0;
         primCntlSet = restartSet = indexOffsetSet = false;

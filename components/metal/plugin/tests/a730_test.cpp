@@ -2145,3 +2145,55 @@ TEST(a730_depth_pass_in_tiles_names_the_depths_own_bin) {
         CHECK(written >= 1u);   // (the tile setup's, before the clears)
     }
 }
+
+// A pass that mixes programs emitGroupedDraw serves with ones it does not (a stage that runs once a sample: Maps'
+// roads, which fetch a multisample target), in sysmem and in tiles: every draw finds in draw-state groups what its
+// state written directly gives it, whichever way the draw before it went.
+TEST(a730_grouped_draws_around_a_per_sample_one_find_their_own_state) {
+    const uint32_t was = render::drawState();
+    struct Restore { uint32_t was; ~Restore() { render::setDrawState(was); } } restore{was};
+    const Program split{kernels::a730_tri_flat_vs_air, kernels::a730_tri_flat_fs_air, Linkage{}, "split"};
+    const Program splitTex{kernels::a730_tri_color_vs_air, kernels::a730_tri_tex_fs_air, Linkage{}, "splitTex"};
+    Program sample{kernels::a730_tri_flat_vs_air, kernels::a730_tri_flat_fs_air, Linkage{}, "sample"};
+    Program sampleTex{kernels::a730_tri_color_vs_air, kernels::a730_tri_tex_fs_air, Linkage{}, "sampleTex"};
+    sample.fs.perSamp = sampleTex.fs.perSamp = 1;
+    const Program* const order[] = {&split, &sampleTex, &split, &splitTex, &sample, &splitTex, &sampleTex, &sample, &split, &split, &sampleTex, &splitTex};
+    for (bool gmem : {false, true}) {
+        std::vector<std::vector<FakeGpu::DrawSnapshot>> runs[2];
+        for (uint32_t mode : {0u, 1u}) {
+            render::setDrawState(mode);
+            FakeGpu* fake = nullptr;
+            Gpu gpu([&] { auto f = std::make_unique<FakeGpu>(false, 0, true, kChipA730.id); fake = f.get(); return f; }());
+            fake->recordDraws(true);
+            std::string why;
+            auto queue = CommandQueue::make(gpu, &why);
+            auto rt = a730Target(gpu, 64, 64), tex = a730Target(gpu, 32, 32);
+            Sampler smp;
+            CHECK(queue != nullptr && rt && tex && makeSampler(SamplerDesc{}, &smp, &why));
+            Bindings fsb;
+            fsb.textures = {tex.get()};
+            fsb.samplers = {&smp};
+            RenderPass p;
+            p.color0 = rt.get();
+            p.load = LoadAction::kClear;
+            auto cb = queue->commandBuffer();
+            cb->setGmem(gmem);
+            cb->setGmemMinDraws(0);
+            for (const Program* program : order) {
+                const bool samples = program == &splitTex || program == &sampleTex;
+                CHECK(cb->draw(*program, p, a730Whole(64, 64), {}, samples ? fsb : Bindings{}));
+                p.load = LoadAction::kLoad;
+            }
+            finish(cb);
+            if (fake->stats().faults) std::printf("       fake: %s\n", fake->stats().lastFault.c_str());
+            CHECK_EQ(fake->stats().faults, 0u);
+            CHECK_EQ(cb->counts().passes, 1u);
+            CHECK_EQ(cb->counts().gmemPasses, gmem ? 1u : 0u);
+            runs[mode].push_back(fake->drawSnapshots());
+            CHECK(runs[mode][0].size() >= std::size(order));
+        }
+        const std::string diff = FakeGpu::compareDraws(runs[0], runs[1]);
+        if (!diff.empty()) std::printf("       %s: %s\n", gmem ? "tiles" : "sysmem", diff.c_str());
+        CHECK(diff.empty());
+    }
+}
