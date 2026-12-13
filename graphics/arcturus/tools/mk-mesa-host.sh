@@ -64,10 +64,11 @@ if [ ! -d "$SRC" ] || [ "$(cat "$SRC/.hakios-patches" 2>/dev/null)" != "$PATCHES
 		         "#endif\n" + s[i + len(old):])
 		    open(p, 'w').write(s)
 	PY
-	rm -rf "$SRC/src/compiler/air"
-	ln -s "$HERE/mesa/air" "$SRC/src/compiler/air"
 	echo "$PATCHES" > "$SRC/.hakios-patches"
 fi
+# (every time: the link of a tree made by another checkout, or before this directory was moved, leads nowhere)
+rm -rf "$SRC/src/compiler/air"
+ln -s "$HERE/mesa/air" "$SRC/src/compiler/air"
 if [ ! -x venv/bin/python3 ]; then
 	python3 -m venv venv
 	venv/bin/pip -q install mako pyyaml packaging
