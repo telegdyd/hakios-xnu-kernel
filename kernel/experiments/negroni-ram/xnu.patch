@@ -1,0 +1,193 @@
+diff --git a/bsd/kern/kern_mib.c b/bsd/kern/kern_mib.c
+index e67ea79..29e7229 100644
+--- a/bsd/kern/kern_mib.c
++++ b/bsd/kern/kern_mib.c
+@@ -996,6 +996,9 @@ SYSCTL_QUAD(_hw, OID_AUTO, memsize_usable, CTLFLAG_RD | CTLFLAG_KERN | CTLFLAG_L
+ SYSCTL_QUAD(_hw, HW_MEMSIZE, memsize, CTLFLAG_RD | CTLFLAG_KERN | CTLFLAG_LOCKED, &max_mem, "");
+ SYSCTL_QUAD(_hw, OID_AUTO, memsize_physical, CTLFLAG_RD | CTLFLAG_KERN | CTLFLAG_LOCKED, &max_mem_actual, "");
+ #endif /* XNU_TARGET_OS_OSX */
++extern unsigned int ram27_low, ram27_adjacent;
++SYSCTL_UINT(_hw, OID_AUTO, ram27_low, CTLFLAG_RD | CTLFLAG_LOCKED, &ram27_low, 0, "");
++SYSCTL_UINT(_hw, OID_AUTO, ram27_adjacent, CTLFLAG_RD | CTLFLAG_LOCKED, &ram27_adjacent, 0, "");
+ SYSCTL_INT(_hw, OID_AUTO, packages, CTLFLAG_RD | CTLFLAG_KERN | CTLFLAG_LOCKED, &packages, 0, "");
+ #if defined(XNU_TARGET_OS_XR)
+ SYSCTL_UINT(_hw, OID_AUTO, chiprole, CTLFLAG_RD | CTLFLAG_NOAUTO | CTLFLAG_KERN | CTLFLAG_LOCKED, &gPlatformChipRole, 1, "");
+diff --git a/makedefs/MakeInc.def b/makedefs/MakeInc.def
+index 43169fe..62eaf94 100644
+--- a/makedefs/MakeInc.def
++++ b/makedefs/MakeInc.def
+@@ -437,8 +437,8 @@ CFLAGS_X86_64H = $(CFLAGS_X86_64)
+ 
+ # By default, all ARM64 targets use the small memory config
+ ARM64_LARGE_MEMORY = 0
+-ARM64_PLKSEG_ADDR  = 0xfffffff004004000
+-ARM64_LINK_ADDR    = 0xfffffff007004000
++ARM64_PLKSEG_ADDR  = 0xfffffff046004000
++ARM64_LINK_ADDR    = 0xfffffff049004000
+ 
+ # Use ARM_LARGE_MEMORY config for all MacOSX targets.
+ ifneq ($(filter $(PLATFORM),MacOSX),)
+@@ -1030,8 +1030,8 @@ LDFLAGS_KERNEL_PROFILEX86_64H = $(LDFLAGS_KERNEL_RELEASEX86_64H)
+ # 0xfffffff000000000 (32MB range for low globals)
+ # 0xfffffff002000000 (32MB range to allow for large page physical slide)
+ # 0xfffffff004000000 (16KB range to reserve the first available page)
+-# 0xfffffff004004000 (48MB range for kexts)
+-# 0xfffffff007004000 (Start of xnu proper).
++# 0xfffffff046004000 (48MB range for kexts)
++# 0xfffffff049004000 (Start of xnu proper).
+ LDFLAGS_KERNEL_GENARM64 = \
+ 	-Wl,-pie \
+ 	-Wl,-static \
+diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
+index 0660ece..c5a7e2f 100644
+--- a/osfmk/arm/arm_init.c
++++ b/osfmk/arm/arm_init.c
+@@ -583,7 +583,16 @@ arm_init(
+ 		panic("%s: Unable to find 'dram-size' entry in the 'chosen' DT node", __FUNCTION__);
+ 	}
+ 
+-	gDramBase = *dram_base;
++	unsigned long const *gap, *gap_size;
++    if (args->physBase != 0x800000000ULL || args->virtBase != 0xfffffff004000000ULL ||
++        args->memSize != 0x17df00000ULL || args->memSizeActual != 0x16df00000ULL ||
++        *dram_base != args->physBase || *dram_size != 0x17e000000ULL ||
++        SecureDTGetProperty(chosen, "ram27-gap", (void const **)&gap, &dt_entry_size) != kSuccess ||
++        dt_entry_size != 8 || *gap != 0x830000000ULL ||
++        SecureDTGetProperty(chosen, "ram27-gap-size", (void const **)&gap_size, &dt_entry_size) != kSuccess ||
++        dt_entry_size != 8 || *gap_size != 0x10000000ULL)
++        panic("ram27 invalid layout");
++    gDramBase = *dram_base;
+ 	gDramSize = *dram_size;
+ 	pmap_first_pnum = (ppnum_t)atop(gDramBase);
+ 
+diff --git a/osfmk/arm/pmap/pmap_data.h b/osfmk/arm/pmap/pmap_data.h
+index f66dfba..57eeb7d 100644
+--- a/osfmk/arm/pmap/pmap_data.h
++++ b/osfmk/arm/pmap/pmap_data.h
+@@ -74,7 +74,7 @@ extern pmap_paddr_t vm_first_phys, vm_last_phys;
+ static inline bool
+ pa_valid(pmap_paddr_t pa)
+ {
+-	return (pa >= vm_first_phys) && (pa < vm_last_phys);
++	return (pa >= vm_first_phys) && (pa < vm_last_phys) && (pa < 0x830000000ULL || pa >= 0x840000000ULL);
+ }
+ 
+ /**
+diff --git a/osfmk/arm64/arm_vm_init.c b/osfmk/arm64/arm_vm_init.c
+index 756af52..269dee6 100644
+--- a/osfmk/arm64/arm_vm_init.c
++++ b/osfmk/arm64/arm_vm_init.c
+@@ -388,7 +388,7 @@ phystokv(pmap_paddr_t pa)
+ 			return pa - ptov_table[i].pa + ptov_table[i].va;
+ 		}
+ 	}
+-	if (__improbable((pa < gPhysBase) || ((pa - gPhysBase) >= real_phys_size))) {
++	if (__improbable((pa < gPhysBase) || (pa >= 0x830000000ULL && pa < 0x840000000ULL) || ((pa - gPhysBase) >= real_phys_size))) {
+ 		panic("%s: illegal PA: 0x%llx; phys base 0x%llx, size 0x%llx", __func__,
+ 		    (unsigned long long)pa, (unsigned long long)gPhysBase, (unsigned long long)real_phys_size);
+ 	}
+@@ -413,7 +413,7 @@ phystokv_range(pmap_paddr_t pa, vm_size_t *max_len)
+ 	if (*max_len > len) {
+ 		*max_len = len;
+ 	}
+-	if (__improbable((pa < gPhysBase) || ((pa - gPhysBase) >= real_phys_size))) {
++	if (__improbable((pa < gPhysBase) || (pa >= 0x830000000ULL && pa < 0x840000000ULL) || ((pa - gPhysBase) >= real_phys_size))) {
+ 		panic("%s: illegal PA: 0x%llx; phys base 0x%llx, size 0x%llx", __func__,
+ 		    (unsigned long long)pa, (unsigned long long)gPhysBase, (unsigned long long)real_phys_size);
+ 	}
+@@ -432,7 +432,8 @@ ml_static_vtop(vm_offset_t va)
+ 		panic("%s: illegal VA: %p; virt base 0x%llx, size 0x%llx", __func__,
+ 		    (void*)va, (unsigned long long)gVirtBase, (unsigned long long)gPhysSize);
+ 	}
+-	return (vm_address_t)(va) - gVirtBase + gPhysBase;
++	if (va - gVirtBase >= 0x30000000ULL && va - gVirtBase < 0x40000000ULL) panic("ram27 gap VA");
++    return (vm_address_t)(va) - gVirtBase + gPhysBase;
+ }
+ 
+ /*
+@@ -1561,7 +1562,10 @@ arm_vm_physmap_init(boot_args *args)
+ 	// in the physical aperture mappings.
+ 
+ 	// Slid region between gPhysBase and beginning of protected text
+-	arm_vm_physmap_slide(temp_ptov_table, gVirtBase, segLOWEST - gVirtBase, AP_RWNA, 0);
++	if (segLOWEST < gVirtBase + 0x42000000ULL) panic("ram27 kernel overlap");
++    arm_vm_physmap_slide(temp_ptov_table, gVirtBase, 0x30000000ULL, AP_RWNA,
++        ARM64_GRANULE_ALLOW_BLOCK | ARM64_GRANULE_ALLOW_HINT);
++    arm_vm_physmap_slide(temp_ptov_table, gVirtBase + 0x40000000ULL, segLOWEST - gVirtBase - 0x40000000ULL, AP_RWNA, 0);
+ 
+ 	// kext bootstrap segments
+ #if !defined(KERNEL_INTEGRITY_KTRR) && !defined(KERNEL_INTEGRITY_CTRR) && !defined(KERNEL_INTEGRITY_PV_CTRR)
+@@ -1630,7 +1634,10 @@ arm_vm_physmap_init(boot_args *args)
+ 	bzero(temp_ptov_table, sizeof(temp_ptov_table));
+ 
+ 	// Will be handed back to VM layer through ml_static_mfree() in arm_vm_prot_finalize()
+-	arm_vm_physmap_slide(temp_ptov_table, gVirtBase, segLOWEST - gVirtBase, AP_RWNA,
++	if (segLOWEST < gVirtBase + 0x42000000ULL) panic("ram27 kernel overlap");
++    arm_vm_physmap_slide(temp_ptov_table, gVirtBase, 0x30000000ULL, AP_RWNA,
++        ARM64_GRANULE_ALLOW_BLOCK | ARM64_GRANULE_ALLOW_HINT);
++    arm_vm_physmap_slide(temp_ptov_table, gVirtBase + 0x40000000ULL, segLOWEST - gVirtBase - 0x40000000ULL, AP_RWNA,
+ 	    ARM64_GRANULE_ALLOW_BLOCK | ARM64_GRANULE_ALLOW_HINT);
+ 
+ 	arm_vm_page_granular_RWNX(end_kern, phystokv(args->topOfKernelData) - end_kern,
+@@ -1669,7 +1676,9 @@ arm_vm_prot_finalize(boot_args * args __unused)
+ 	 * should be immediately followed by XNU's TEXT segment
+ 	 */
+ 
+-	ml_static_mfree(phystokv(gPhysBase), segLOWEST - gVirtBase);
++	ml_static_mfree(phystokv(gPhysBase), 0x30000000ULL);
++    ml_static_mfree(phystokv(0x840000000ULL), segLOWEST - gVirtBase - 0x40000000ULL);
++    printf("ram27 released split banks\n");
+ 
+ 	/*
+ 	 * KTRR support means we will be mucking with these pages and trying to
+@@ -1971,7 +1980,7 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+ 	 *
+ 	 *   the so called physical aperture should be statically mapped
+ 	 */
+-	init_ptpages(cpu_tte, gVirtBase, dynamic_memory_begin, TRUE, ARM_TTE_TABLE_AP(ARM_TTE_TABLE_AP_USER_NA));
++	init_ptpages(cpu_tte, 0xfffffff004000000ULL, dynamic_memory_begin, TRUE, ARM_TTE_TABLE_AP(ARM_TTE_TABLE_AP_USER_NA));
+ 
+ #if defined(ARM_LARGE_MEMORY)
+ 	/*
+@@ -2222,7 +2231,7 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+ 	}
+ 
+ 	sane_size = mem_size - (avail_start - gPhysBase);
+-	max_mem = mem_size;
++	max_mem = mem_size - 0x10000000ULL; /* span includes the reserved hole */
+ 	vm_kernel_slid_base = segLOWESTTEXT;
+ 	// vm_kernel_slide is set by arm_init()->arm_slide_rebase_and_sign_image()
+ 	vm_kernel_stext = segTEXTB;
+diff --git a/osfmk/vm/vm_resident.c b/osfmk/vm/vm_resident.c
+index 8bebebb..deef1c7 100644
+--- a/osfmk/vm/vm_resident.c
++++ b/osfmk/vm/vm_resident.c
+@@ -4636,6 +4636,11 @@ vm_page_add_to_specialq(vm_page_t mem, boolean_t first)
+ 	}
+ }
+ 
++/* Distinct 16K pages handed out at least once, test kernels only. */
++unsigned int ram27_low, ram27_adjacent;
++static unsigned int ram27_seen[51200 / 32];
++
++
+ /*!
+  * @brief
+  * Prepares a page that has been successfully grabbed for the caller.
+@@ -4647,6 +4652,16 @@ __static_testable vm_page_t
+ vm_page_grab_finalize(vm_grab_options_t grab_options __kdebug_only, vm_page_t mem)
+ {
+ 	task_t task;
++    uint64_t pa27 = ptoa_64(VM_PAGE_GET_PHYS_PAGE(mem));
++    if (pa27 >= 0x800000000ULL && pa27 < 0x842000000ULL) {
++        if (pa27 >= 0x830000000ULL && pa27 < 0x840000000ULL) panic("ram27 gap allocated");
++        unsigned int idx = (unsigned int)((pa27 - 0x800000000ULL) >> 14);
++        if (idx >= 65536) idx -= 16384;
++        unsigned int mask = 1U << (idx & 31);
++        if (!(__atomic_fetch_or(&ram27_seen[idx >> 5], mask, __ATOMIC_RELAXED) & mask))
++            __atomic_fetch_add(idx < 49152 ? &ram27_low : &ram27_adjacent, 1, __ATOMIC_RELAXED);
++    }
++
+ 
+ #if MACH_ASSERT
+ 	/*
