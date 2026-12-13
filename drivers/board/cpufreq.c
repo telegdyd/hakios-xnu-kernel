@@ -501,6 +501,7 @@ llcc_quiesce(void)
 #define PARK_CALM_TIMES         8               /* ... that many looks in a row (64 ms) */
 extern void sched_perfcontrol_update_recommended_cores(uint32_t recommended_cores);
 extern bool ml_cpu_idle_time(int cpu_id, uint64_t *idle);    /* osfmk/arm64/machine_routines.c (patches/0002) */
+extern void psci_smp_check_backlog(void) __attribute__((weak));    /* the same */
 extern bool hakios_screen_off(void);                          /* arch/arm64/kernel/psci_smp.c */
 extern void hakios_screen_pause_leeway(uint32_t on_ms, uint32_t off_ms, uint32_t leeway_ms);
 
@@ -772,6 +773,9 @@ park_thread(void *arg __unused, wait_result_t wr __unused)
 		const bool screen_off = hakios_screen_off();
 
 		hakios_screen_pause_leeway(PARK_MS, 400, 600);
+		if (psci_smp_check_backlog != NULL) {
+			psci_smp_check_backlog();
+		}
 		now = mach_absolute_time();
 		for (unsigned int i = 0; i < topology->num_cpus && i < MAX_CPUS && i < 32; i++) {
 			uint64_t idle = 0, busy;

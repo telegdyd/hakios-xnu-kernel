@@ -18,6 +18,8 @@
 #include <kern/task.h>
 #include <kern/thread.h>
 #include <kern/sched_prim.h>
+#include <kern/sched.h>
+#include <kern/locks.h>
 #include <kern/recount.h>
 #include <mach/thread_info.h>
 #include <machine/atomic.h>
@@ -83,16 +85,28 @@ psci_say(const char *format, ...)
 /* screen_off_cores=MASK: processors off while the display is off (default: the board's cpu-idle { }; 0: none) */
 TUNABLE_WRITEABLE(uint64_t, psci_smp_screen_off_cores, "screen_off_cores", PSCI_SCREEN_OFF_BOARD);
 static bool psci_smp_display_off;
+static LCK_GRP_DECLARE(display_policy_grp, "psci_display_policy");
+static LCK_MTX_DECLARE(display_policy_lock, &display_policy_grp);
+static bool display_busy, sleep_owns_cores;
+static unsigned quiet_samples;
+static bool adaptive_display;   /* the board's mask leaves the boot processor alone: the others come back for a backlog */
+
+/* The caller itself counts as runnable. A second worker needs another CPU. */
+static bool
+display_has_backlog(void)
+{
+	return os_atomic_load(&sched_run_buckets[TH_BUCKET_RUN], relaxed) >= 3;
+}
 
 static void
 psci_smp_apply_display(void)
 {
 	uint64_t off = psci_smp_screen_off_cores & ~(1ULL << psci_smp_boot_cpu()) & ((1ULL << MAX_CPUS) - 1);
 
-	if (ml_get_cpu_count() < 2) {
+	if (sleep_owns_cores || ml_get_cpu_count() < 2) {
 		return;
 	}
-	if (psci_smp_display_off && off != 0) {
+	if (psci_smp_display_off && !display_busy && off != 0) {
 		sched_perfcontrol_update_powered_cores(~off, REASON_CLPC_SYSTEM, 0);
 		psci_say("psci: display off: processors 0x%llx switched off\n", off);
 	} else {
@@ -164,18 +178,55 @@ hakios_assert_wait_net(event_t event, uint32_t ms)
 	return assert_wait_timeout_with_leeway(event, THREAD_UNINT, TIMEOUT_URGENCY_LEEWAY, ms, ms, NSEC_PER_MSEC);
 }
 
+/* Use the existing governor tick. No extra idle wakeups. Explicit masks
+ * still win, and a real suspend always owns the boot-only core request. */
+void
+psci_smp_check_backlog(void)
+{
+	if (!os_atomic_load(&psci_smp_display_off, relaxed)) {
+		return;
+	}
+	lck_mtx_lock(&display_policy_lock);
+	if (adaptive_display && psci_smp_display_off && !sleep_owns_cores) {
+		bool busy = hakios_screen_slow && display_has_backlog();
+		if (busy) {
+			quiet_samples = 0;
+		}
+		if (busy != display_busy && (busy || ++quiet_samples >= 3)) {
+			display_busy = busy;
+			quiet_samples = 0;
+			psci_smp_apply_display();
+		}
+	}
+	lck_mtx_unlock(&display_policy_lock);
+}
+
 void
 psci_smp_display(bool on)
 {
-	if (psci_smp_display_off == !on) {
-		return;
+	lck_mtx_lock(&display_policy_lock);
+	if (psci_smp_display_off != !on) {
+		os_atomic_store(&psci_smp_display_off, !on, relaxed);
+		os_atomic_inc(&hakios_screen_changes, relaxed);
+		thread_wakeup((event_t)&hakios_screen_changes);
+		quiet_samples = 0;
+		display_busy = !on && adaptive_display && hakios_screen_slow && display_has_backlog();
+		if (psci_smp_screen_off_cores != 0) {
+			psci_smp_apply_display();
+		}
 	}
-	os_atomic_store(&psci_smp_display_off, !on, relaxed);
-	os_atomic_inc(&hakios_screen_changes, relaxed);
-	thread_wakeup((event_t)&hakios_screen_changes);
-	if (psci_smp_screen_off_cores != 0) {
-		psci_smp_apply_display();
-	}
+	lck_mtx_unlock(&display_policy_lock);
+}
+
+static void
+display_resume_policy(void)
+{
+	lck_mtx_lock(&display_policy_lock);
+	sleep_owns_cores = false;
+	quiet_samples = 0;
+	display_busy = psci_smp_display_off && adaptive_display && hakios_screen_slow && display_has_backlog();
+	psci_smp_apply_display();
+	lck_mtx_unlock(&display_policy_lock);
 }
 
 /*
@@ -655,6 +706,7 @@ psci_idle_init(void)
 	/* (screen_off_cores without the boot-arg: the board's, none without its cpu-idle { }) */
 	if (psci_smp_screen_off_cores == PSCI_SCREEN_OFF_BOARD) {
 		psci_smp_screen_off_cores = board ? off : 0;
+		adaptive_display = board && topology->num_cpus > 1 && off == ((1ULL << topology->num_cpus) - 1) - 1;
 	}
 	if (psci_idle_level == 0) {
 		psci_say("psci: idle: WFI only (cpu_idle=0)\n");
@@ -885,8 +937,12 @@ hakios_wakes_text_of(char *buf, size_t size, bool brief)
 void
 psci_smp_set_screen_off_cores(uint64_t cores)
 {
+	lck_mtx_lock(&display_policy_lock);
+	adaptive_display = false;
+	display_busy = false;
 	psci_smp_screen_off_cores = cores;
 	psci_smp_apply_display();
+	lck_mtx_unlock(&display_policy_lock);
 }
 
 /* The processors that are up (not switched off, nor on their way off): a bit per processor number. */
@@ -1111,13 +1167,16 @@ hakios_sleep_wait(uint32_t seconds, uint32_t *woken_by, uint64_t *asleep_ns, uin
 		return ENODEV;
 	}
 	if (ml_get_cpu_count() > 1) {
+		lck_mtx_lock(&display_policy_lock);
+		sleep_owns_cores = true;
 		sched_perfcontrol_update_powered_cores(boot_bit, REASON_CLPC_SYSTEM, 0);
+		lck_mtx_unlock(&display_policy_lock);
 		for (int i = 0; i < 200 && psci_smp_cores_up() != boot_bit; i++) {
 			delay_for_interval(10, NSEC_PER_MSEC);
 		}
 		if (psci_smp_cores_up() != boot_bit) {
 			psci_say("sleep: refused: processors 0x%llx still up\n", psci_smp_cores_up());
-			psci_smp_apply_display();
+			display_resume_policy();
 			return EBUSY;
 		}
 	}
@@ -1266,7 +1325,7 @@ hakios_sleep_wait(uint32_t seconds, uint32_t *woken_by, uint64_t *asleep_ns, uin
 
 	thread_bind(PROCESSOR_NULL);
 	thread_block(THREAD_CONTINUE_NULL);
-	psci_smp_apply_display();
+	display_resume_policy();
 	*woken_by = by;
 	*asleep_ns = (now - start) / freq * NSEC_PER_SEC + (now - start) % freq * NSEC_PER_SEC / freq;
 	*pets = fed;

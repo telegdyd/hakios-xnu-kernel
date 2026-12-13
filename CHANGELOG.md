@@ -96,6 +96,7 @@ tags yet, so the current work is one section.
 
 ### On the phone
 
+- With the display off, the processors that were switched off come back while more work waits than one can do.
 - **Bluetooth for Darwin** (`bt=2`, defconfig `phone_bt`): after the controller has answered, the kernel makes what
   Darwin 27's bluetoothd opens -- the IORegistry service `bluetooth` with the loader's address, `/dev/btwake` and its
   fellows, a Skywalk channel and the kernel control `com.apple.uart.sk.bluetooth` -- and carries whole H4 packets

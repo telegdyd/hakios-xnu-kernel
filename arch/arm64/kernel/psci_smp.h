@@ -34,6 +34,7 @@ extern void             psci_smp_set_screen_off_cores(uint64_t cores);
 extern uint64_t         psci_smp_cores_up(void);
 /* ... and for the drivers' loops: is it off; a pause of on_ms, or off_ms while it is off (STANDBY-PLAN.md) */
 extern bool             hakios_screen_off(void);
+extern void             psci_smp_check_backlog(void);
 extern void             hakios_screen_pause(uint32_t on_ms, uint32_t off_ms);
 extern void             hakios_screen_pause_leeway(uint32_t on_ms, uint32_t off_ms, uint32_t leeway_ms);
 extern wait_result_t    hakios_assert_wait_net(event_t event, uint32_t ms);
