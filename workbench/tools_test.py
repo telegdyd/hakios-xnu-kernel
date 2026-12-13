@@ -360,7 +360,7 @@ class Repository(unittest.TestCase):
         # the kernel reads (Documentation/boot-args.md) or Darwin's side of ours does (its sources say "NAME=")
         defconfig = tool('defconfig')
         documented = set(re.findall(r'(?m)^\| `([^`]+)` \|', (ROOT / 'Documentation/boot-args.md').read_text()))
-        darwin_side = '\n'.join(p.read_text(errors='replace') for d in ('components', 'userland/userland/src', 'darwin')
+        darwin_side = '\n'.join(p.read_text(errors='replace') for d in ('components', 'graphics', 'userland/userland/src', 'darwin')
                                 for p in (ROOT / d).rglob('*') if p.suffix in ('.c', '.m', '.h') and p.is_file())
         configs = sorted((ROOT / 'arch/arm64/configs').glob('*_defconfig'))
         self.assertGreater(len(configs), 3)

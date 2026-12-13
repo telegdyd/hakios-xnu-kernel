@@ -13,6 +13,7 @@
 #include <map>
 #include <set>
 #include <thread>
+#include <unordered_set>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -1627,12 +1628,8 @@ bool hasCompiler(uint32_t chipId) {
     return theCompiler() != nullptr;
 }
 
-std::unique_ptr<CompiledKernel> compileAir(const void* bitcode, size_t size, std::string* why, const FunctionConstants& constants, uint32_t chipId) {
-    CompilerTarget target(chipId);
-    if (theCompiler() == nullptr) {
-        refuse(why, "ir3 has no compiler for the requested chip ID");
-        return nullptr;
-    }
+namespace {
+std::unique_ptr<CompiledKernel> compileAirOnce(const void* bitcode, size_t size, std::string* why, const FunctionConstants& constants) {
     Translation t;
     if (!translate(bitcode, size, t, why, constants)) return nullptr;
     if (t.nir->info.stage != MESA_SHADER_COMPUTE) {
@@ -1661,7 +1658,6 @@ std::unique_ptr<CompiledKernel> compileAir(const void* bitcode, size_t size, std
     return out;
 }
 
-namespace {
 std::unique_ptr<CompiledStage> compileStageOnce(const void* bitcode, size_t size, std::string* why, const FunctionConstants& constants, uint32_t iboBase,
                                                 const KnownBuffer* known, uint32_t fbSamples);
 }  // namespace
@@ -1801,17 +1797,10 @@ std::string stageCacheWritable(const std::string& name) {
     return std::string(dir) + name;
 }
 
-void stageCacheSave(const std::string& path, const CompiledStage& s) {
-    CacheWriter w;
-    w.u32(kCacheMagic);
-    w.u32(s.chipId);
-    w.raw(&s.stage, sizeof(s.stage));
-    w.u32(uint32_t(s.words.size()));
-    w.raw(s.words.data(), s.words.size() * 4);
-    w.u32(uint32_t(s.immediates.size()));
-    w.raw(s.immediates.data(), s.immediates.size() * 4);
-    w.u32(uint32_t(s.resources.size()));
-    for (const Resource& r : s.resources) {
+// What a stage's file and a kernel's have in common.
+void cacheResources(CacheWriter& w, const std::vector<Resource>& resources) {
+    w.u32(uint32_t(resources.size()));
+    for (const Resource& r : resources) {
         w.u32(uint32_t(r.kind));
         w.u32(r.index);
         w.u32(r.sizeBytes);
@@ -1821,63 +1810,11 @@ void stageCacheSave(const std::string& path, const CompiledStage& s) {
         w.u32(r.argbufSet);
         w.u32(r.argbufOffset);
     }
-    w.u32(uint32_t(s.varyingNames.size()));
-    for (const std::string& v : s.varyingNames) w.str(v);
-    w.u32(uint32_t(s.inlineSamplers.size()));
-    for (const auto& is : s.inlineSamplers) {
-        w.u32(is.first);
-        w.raw(&is.second, sizeof(is.second));
-    }
-    w.u32(s.iboBase);
-    w.u32(s.writesMemory ? 1 : 0);
-    w.str(s.name);
-    w.str(s.listing);
-    // (a name of this thread's own: two threads may compile the same stage at once, and each renames whole files)
-    const std::string tmp = path + "." + std::to_string(std::hash<std::thread::id>()(std::this_thread::get_id())) + ".tmp";
-    FILE* f = fopen(tmp.c_str(), "wb");
-    if (f == nullptr) return;
-    const bool written = fwrite(w.out.data(), 1, w.out.size(), f) == w.out.size();
-    fclose(f);
-    if (!written || rename(tmp.c_str(), path.c_str()) != 0) remove(tmp.c_str());
 }
 
-// whether a stage read back holds to what compileStage's own fills refuse past (fillKernel, fillStage) and to what
-// the draw then indexes by its counts: a file that does not is compiled again, not believed
-bool stageWithinLimits(const CompiledStage& c) {
-    const Stage& s = c.stage;
-    const Kernel& k = s.k;
-    const uint64_t bytes = 4ull * c.words.size();
-    return s.kind <= kStageFragment && s.numInputs <= kMaxStageInputs && s.numOutputs <= kMaxStageOutputs &&
-           s.numColorOutputs <= kMaxColorOutputs && s.numSamplerPrefetch <= kMaxSamplerPrefetch && k.numUboRanges <= kMaxUboRanges &&
-           k.numTextureSlots <= kMaxTextureSlots && k.numBufs <= kMaxBufs && 128ull * k.instrlen <= bytes &&
-           k.constantDataOffset % 4 == 0 && uint64_t(k.constantDataOffset) + k.constantDataSize <= bytes;
-}
-
-// TRUSTED: a read-only seed of the system image's. A file of the writable cache is taken only when it is this user's or
-// root's and no one else may write it: the directory is the process's own, but one made by an older build was open to all.
-std::unique_ptr<CompiledStage> stageCacheLoad(const std::string& path, bool trusted) {
-    FILE* f = fopen(path.c_str(), "rb");
-    if (f == nullptr) return nullptr;
-    struct stat st;
-    if (!trusted && (fstat(fileno(f), &st) != 0 || !S_ISREG(st.st_mode) || (st.st_uid != geteuid() && st.st_uid != 0) ||
-                     (st.st_mode & (S_IWGRP | S_IWOTH)) != 0)) {
-        fclose(f);
-        return nullptr;
-    }
-    std::string data;
-    char chunk[65536];
-    for (size_t n; (n = fread(chunk, 1, sizeof(chunk), f)) > 0;) data.append(chunk, n);
-    fclose(f);
-    CacheReader r{reinterpret_cast<const uint8_t*>(data.data()), reinterpret_cast<const uint8_t*>(data.data()) + data.size()};
-    auto s = std::make_unique<CompiledStage>();
-    if (r.u32() != kCacheMagic || r.u32() != gCompilerChip || !r.raw(&s->stage, sizeof(s->stage))) return nullptr;
-    s->chipId = gCompilerChip;
-    s->words.resize(r.count(4));
-    r.raw(s->words.data(), s->words.size() * 4);
-    s->immediates.resize(r.count(4));
-    r.raw(s->immediates.data(), s->immediates.size() * 4);
-    s->resources.resize(r.count(4 * 3 + 8 + 4 + 4 * 2));   // (kind, index, size, the flags, the type's name, the set and offset)
-    for (Resource& res : s->resources) {
+void cachedResources(CacheReader& r, std::vector<Resource>* resources) {
+    resources->resize(r.count(4 * 3 + 8 + 4 + 4 * 2));   // (kind, index, size, the flags, the type's name, the set and offset)
+    for (Resource& res : *resources) {
         res.kind = Resource::Kind(r.u32());
         res.index = r.u32();
         res.sizeBytes = r.u32();
@@ -1889,13 +1826,99 @@ std::unique_ptr<CompiledStage> stageCacheLoad(const std::string& path, bool trus
         res.argbufSet = r.u32();
         res.argbufOffset = r.u32();
     }
-    s->varyingNames.resize(r.count(4));
-    for (std::string& v : s->varyingNames) v = r.str();
-    s->inlineSamplers.resize(r.count(4 + sizeof(Sampler)));
-    for (auto& is : s->inlineSamplers) {
+}
+
+void cacheSamplers(CacheWriter& w, const std::vector<std::pair<uint32_t, Sampler>>& samplers) {
+    w.u32(uint32_t(samplers.size()));
+    for (const auto& is : samplers) {
+        w.u32(is.first);
+        w.raw(&is.second, sizeof(is.second));
+    }
+}
+
+void cachedSamplers(CacheReader& r, std::vector<std::pair<uint32_t, Sampler>>* samplers) {
+    samplers->resize(r.count(4 + sizeof(Sampler)));
+    for (auto& is : *samplers) {
         is.first = r.u32();
         r.raw(&is.second, sizeof(is.second));
     }
+}
+
+void cacheFileWrite(const std::string& path, const CacheWriter& w) {
+    // (a name of this thread's own: two threads may compile the same stage at once, and each renames whole files)
+    const std::string tmp = path + "." + std::to_string(std::hash<std::thread::id>()(std::this_thread::get_id())) + ".tmp";
+    FILE* f = fopen(tmp.c_str(), "wb");
+    if (f == nullptr) return;
+    const bool written = fwrite(w.out.data(), 1, w.out.size(), f) == w.out.size();
+    fclose(f);
+    if (!written || rename(tmp.c_str(), path.c_str()) != 0) remove(tmp.c_str());
+}
+
+// TRUSTED: a read-only seed of the system image's. A file of the writable cache is taken only when it is this user's or
+// root's and no one else may write it: the directory is the process's own, but one made by an older build was open to all.
+bool cacheFileRead(const std::string& path, bool trusted, std::string* data) {
+    FILE* f = fopen(path.c_str(), "rb");
+    if (f == nullptr) return false;
+    struct stat st;
+    if (!trusted && (fstat(fileno(f), &st) != 0 || !S_ISREG(st.st_mode) || (st.st_uid != geteuid() && st.st_uid != 0) ||
+                     (st.st_mode & (S_IWGRP | S_IWOTH)) != 0)) {
+        fclose(f);
+        return false;
+    }
+    char chunk[65536];
+    for (size_t n; (n = fread(chunk, 1, sizeof(chunk), f)) > 0;) data->append(chunk, n);
+    fclose(f);
+    return true;
+}
+
+void stageCacheSave(const std::string& path, const CompiledStage& s) {
+    CacheWriter w;
+    w.u32(kCacheMagic);
+    w.u32(s.chipId);
+    w.raw(&s.stage, sizeof(s.stage));
+    w.u32(uint32_t(s.words.size()));
+    w.raw(s.words.data(), s.words.size() * 4);
+    w.u32(uint32_t(s.immediates.size()));
+    w.raw(s.immediates.data(), s.immediates.size() * 4);
+    cacheResources(w, s.resources);
+    w.u32(uint32_t(s.varyingNames.size()));
+    for (const std::string& v : s.varyingNames) w.str(v);
+    cacheSamplers(w, s.inlineSamplers);
+    w.u32(s.iboBase);
+    w.u32(s.writesMemory ? 1 : 0);
+    w.str(s.name);
+    w.str(s.listing);
+    cacheFileWrite(path, w);
+}
+
+// whether a stage read back holds to what compileStage's own fills refuse past (fillKernel, fillStage) and to what
+// the draw then indexes by its counts: a file that does not is compiled again, not believed
+bool kernelWithinLimits(const Kernel& k, uint64_t bytes) {
+    return k.numUboRanges <= kMaxUboRanges && k.numTextureSlots <= kMaxTextureSlots && k.numBufs <= kMaxBufs && 128ull * k.instrlen <= bytes &&
+           k.constantDataOffset % 4 == 0 && uint64_t(k.constantDataOffset) + k.constantDataSize <= bytes;
+}
+bool stageWithinLimits(const CompiledStage& c) {
+    const Stage& s = c.stage;
+    return s.kind <= kStageFragment && s.numInputs <= kMaxStageInputs && s.numOutputs <= kMaxStageOutputs &&
+           s.numColorOutputs <= kMaxColorOutputs && s.numSamplerPrefetch <= kMaxSamplerPrefetch &&
+           kernelWithinLimits(s.k, 4ull * c.words.size());
+}
+
+std::unique_ptr<CompiledStage> stageCacheLoad(const std::string& path, bool trusted) {
+    std::string data;
+    if (!cacheFileRead(path, trusted, &data)) return nullptr;
+    CacheReader r{reinterpret_cast<const uint8_t*>(data.data()), reinterpret_cast<const uint8_t*>(data.data()) + data.size()};
+    auto s = std::make_unique<CompiledStage>();
+    if (r.u32() != kCacheMagic || r.u32() != gCompilerChip || !r.raw(&s->stage, sizeof(s->stage))) return nullptr;
+    s->chipId = gCompilerChip;
+    s->words.resize(r.count(4));
+    r.raw(s->words.data(), s->words.size() * 4);
+    s->immediates.resize(r.count(4));
+    r.raw(s->immediates.data(), s->immediates.size() * 4);
+    cachedResources(r, &s->resources);
+    s->varyingNames.resize(r.count(4));
+    for (std::string& v : s->varyingNames) v = r.str();
+    cachedSamplers(r, &s->inlineSamplers);
     s->iboBase = r.u32();
     s->writesMemory = r.u32() != 0;
     s->name = r.str();
@@ -1914,12 +1937,13 @@ std::unique_ptr<CompiledStage> stageCacheLoad(const std::string& path, bool trus
     return s;
 }
 
-// the stage filed under NAME: in the writable cache, else in a seed; nullptr when in neither
-std::unique_ptr<CompiledStage> stageCacheFind(const std::string& name) {
+// what is filed under NAME, as LOAD reads it: in the writable cache, else in a seed; nullptr when in neither
+template <typename T>
+std::unique_ptr<T> cacheFind(const std::string& name, std::unique_ptr<T> (*load)(const std::string&, bool)) {
     if (name.empty()) return nullptr;
     const std::string cached = stageCacheWritable(name);
     if (!cached.empty()) {
-        if (std::unique_ptr<CompiledStage> s = stageCacheLoad(cached, false)) return s;
+        if (std::unique_ptr<T> s = load(cached, false)) return s;
     }
     const char* seed = getenv("ARCTURUS_ENGINE_CACHE_SEED");
     for (const char* p = seed; p != nullptr && *p != 0;) {
@@ -1927,9 +1951,134 @@ std::unique_ptr<CompiledStage> stageCacheFind(const std::string& name) {
         const std::string dir(p, colon != nullptr ? size_t(colon - p) : strlen(p));
         p = colon != nullptr ? colon + 1 : nullptr;
         if (dir.empty()) continue;
-        if (std::unique_ptr<CompiledStage> s = stageCacheLoad(dir + name, true)) return s;
+        if (std::unique_ptr<T> s = load(dir + name, true)) return s;
     }
     return nullptr;
+}
+
+std::unique_ptr<CompiledStage> stageCacheFind(const std::string& name) { return cacheFind(name, stageCacheLoad); }
+
+// One compilation of a name at a time: a second thread that asks for what another is compiling waits for that one and
+// takes it from the cache. With no writable cache there is no name and no wait.
+class CompilingNow {
+public:
+    explicit CompilingNow(const std::string& name) : name_(name) {
+        if (name_.empty()) return;
+        std::unique_lock<std::mutex> lock(shared().mutex);
+        while (!shared().names.insert(name_).second) {
+            waited_ = true;
+            shared().done.wait(lock);
+        }
+    }
+    ~CompilingNow() {
+        if (name_.empty()) return;
+        {
+            std::lock_guard<std::mutex> lock(shared().mutex);
+            shared().names.erase(name_);
+        }
+        shared().done.notify_all();
+    }
+    CompilingNow(const CompilingNow&) = delete;
+    CompilingNow& operator=(const CompilingNow&) = delete;
+    bool waited() const { return waited_; }   // another thread had it: what it made is looked for before compiling again
+
+private:
+    struct Shared {
+        std::mutex mutex;
+        std::condition_variable done;
+        std::unordered_set<std::string> names;
+    };
+    static Shared& shared() {
+        static Shared* s = new Shared;   // (never destroyed: a thread may compile while the process ends)
+        return *s;
+    }
+    const std::string name_;
+    bool waited_ = false;
+};
+
+// A compute kernel's file: beside the stages, under the hash of what made it -- the stage name's parts (the bitcode, the
+// constants, the linked functions, the chip, this build) and the [[stage_in]] layout the pipeline gives.
+constexpr uint32_t kKernelMagic = 0x4b434d48;   // "HMCK"
+std::string kernelCacheName(const void* bitcode, size_t size, const FunctionConstants& constants) {
+    std::string name = stageCacheName(bitcode, size, constants, 0, nullptr, 1);
+    if (name.size() <= 6) return {};
+    name.resize(name.size() - 6);
+    if (tStageIn != nullptr) {
+        uint64_t h = 0xcbf29ce484222325ull;
+        auto mix = [&](uint64_t v) {
+            for (int i = 0; i < 8; i++) h = (h ^ uint8_t(v >> (8 * i))) * 0x100000001b3ull;
+        };
+        mix(tStageIn->indexType);
+        mix(tStageIn->indexBufferIndex);
+        mix(tStageIn->attributes.size());
+        for (const KernelStageInput::Attribute& a : tStageIn->attributes) {
+            for (uint32_t v : {a.location, a.format, a.offset, a.bufferIndex}) mix(v);
+        }
+        mix(tStageIn->layouts.size());
+        for (const KernelStageInput::Layout& l : tStageIn->layouts) {
+            for (uint32_t v : {l.bufferIndex, l.stride, l.stepFunction, l.stepRate}) mix(v);
+        }
+        char in[20];
+        snprintf(in, sizeof(in), "-%016llx", (unsigned long long)h);
+        name += in;
+    }
+    return name + ".kernel";
+}
+
+void kernelCacheSave(const std::string& path, const CompiledKernel& k) {
+    CacheWriter w;
+    w.u32(kKernelMagic);
+    w.u32(k.chipId);
+    w.raw(&k.kernel, sizeof(k.kernel));
+    w.u32(uint32_t(k.words.size()));
+    w.raw(k.words.data(), k.words.size() * 4);
+    w.u32(uint32_t(k.immediates.size()));
+    w.raw(k.immediates.data(), k.immediates.size() * 4);
+    cacheResources(w, k.resources);
+    cacheSamplers(w, k.inlineSamplers);
+    for (uint32_t v : {k.threadgroupBytes, uint32_t(k.hasThreadgroupArg), k.threadgroupArgBase, k.imageblockDataSize, k.imageblockBase,
+                       k.numThreadgroupArgs, k.threadgroupBasesUbo})
+        w.u32(v);
+    w.u32(uint32_t(k.runtimeAddressBindings.size()));
+    w.raw(k.runtimeAddressBindings.data(), k.runtimeAddressBindings.size() * 4);
+    w.str(k.name);
+    w.str(k.listing);
+    cacheFileWrite(path, w);
+}
+
+std::unique_ptr<CompiledKernel> kernelCacheLoad(const std::string& path, bool trusted) {
+    std::string data;
+    if (!cacheFileRead(path, trusted, &data)) return nullptr;
+    CacheReader r{reinterpret_cast<const uint8_t*>(data.data()), reinterpret_cast<const uint8_t*>(data.data()) + data.size()};
+    auto k = std::make_unique<CompiledKernel>();
+    if (r.u32() != kKernelMagic || r.u32() != gCompilerChip || !r.raw(&k->kernel, sizeof(k->kernel))) return nullptr;
+    k->chipId = gCompilerChip;
+    k->words.resize(r.count(4));
+    r.raw(k->words.data(), k->words.size() * 4);
+    k->immediates.resize(r.count(4));
+    r.raw(k->immediates.data(), k->immediates.size() * 4);
+    cachedResources(r, &k->resources);
+    cachedSamplers(r, &k->inlineSamplers);
+    k->threadgroupBytes = r.u32();
+    k->hasThreadgroupArg = r.u32() != 0;
+    k->threadgroupArgBase = r.u32();
+    k->imageblockDataSize = r.u32();
+    k->imageblockBase = r.u32();
+    k->numThreadgroupArgs = r.u32();
+    k->threadgroupBasesUbo = r.u32();
+    k->runtimeAddressBindings.resize(r.count(4));
+    r.raw(k->runtimeAddressBindings.data(), k->runtimeAddressBindings.size() * 4);
+    k->name = r.str();
+    k->listing = r.str();
+    if (!r.ok || r.p != r.end) return nullptr;
+    Kernel& c = k->kernel;
+    c.words = k->words.data();
+    c.numWords = uint32_t(k->words.size());
+    c.immediates = k->immediates.empty() ? nullptr : k->immediates.data();
+    c.numImmediates = uint32_t(k->immediates.size());
+    c.name = k->name.c_str();
+    c.source = "";
+    return kernelWithinLimits(c, 4ull * k->words.size()) ? std::move(k) : nullptr;
 }
 
 // A function's control bytes (knownBufferControlBytes), kept beside its stages: saying them is a whole translation of
@@ -2094,7 +2243,8 @@ unsigned stageCachePrune() {
     unsigned gone = 0;
     while (struct dirent* e = readdir(d)) {
         const size_t n = strlen(e->d_name);
-        if (n < 6 || strcmp(e->d_name + n - 6, ".stage") != 0 || strncmp(e->d_name, mine, 9) == 0) continue;
+        const bool ours = (n >= 6 && strcmp(e->d_name + n - 6, ".stage") == 0) || (n >= 7 && strcmp(e->d_name + n - 7, ".kernel") == 0);
+        if (!ours || strncmp(e->d_name, mine, 9) == 0) continue;
         const std::string path = std::string(dir) + "/" + e->d_name;
         if (unlink(path.c_str()) == 0) gone++;
     }
@@ -2119,6 +2269,10 @@ std::unique_ptr<CompiledStage> compileStage(const void* bitcode, size_t size, st
     if (std::unique_ptr<CompiledStage> s = compileStageCached(bitcode, size, constants, iboBase, known, chipId, fbSamples)) return s;
     const std::string name = stageCacheName(bitcode, size, constants, iboBase, known, fbSamples);
     const std::string cached = stageCacheWritable(name);
+    CompilingNow now(cached);
+    if (now.waited()) {
+        if (std::unique_ptr<CompiledStage> s = stageCacheFind(name)) return s;
+    }
     std::unique_ptr<CompiledStage> with = compileStageOnce(bitcode, size, why, constants, iboBase, known, fbSamples);
     std::unique_ptr<CompiledStage> chosen;
     if (with == nullptr || with->stage.k.pvtmemSize == 0 || !theCompiler()->has_preamble) {
@@ -2132,6 +2286,23 @@ std::unique_ptr<CompiledStage> compileStage(const void* bitcode, size_t size, st
     }
     if (chosen != nullptr && !cached.empty()) stageCacheSave(cached, *chosen);
     return chosen;
+}
+
+std::unique_ptr<CompiledKernel> compileAir(const void* bitcode, size_t size, std::string* why, const FunctionConstants& constants, uint32_t chipId) {
+    CompilerTarget target(chipId);
+    if (theCompiler() == nullptr) {
+        refuse(why, "ir3 has no compiler for the requested chip ID");
+        return nullptr;
+    }
+    const std::string name = kernelCacheName(bitcode, size, constants), cached = stageCacheWritable(name);
+    if (std::unique_ptr<CompiledKernel> k = cacheFind(name, kernelCacheLoad)) return k;
+    CompilingNow now(cached);
+    if (now.waited()) {
+        if (std::unique_ptr<CompiledKernel> k = cacheFind(name, kernelCacheLoad)) return k;
+    }
+    std::unique_ptr<CompiledKernel> k = compileAirOnce(bitcode, size, why, constants);
+    if (k != nullptr && !cached.empty()) kernelCacheSave(cached, *k);
+    return k;
 }
 
 

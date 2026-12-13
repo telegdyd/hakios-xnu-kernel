@@ -1789,6 +1789,77 @@ TEST(a_compiled_stage_comes_back_from_the_cache_and_from_a_seed) {
     rmdir(base);
 }
 
+// A compute kernel is kept as a stage is (.kernel beside .stage): filed once, however many threads ask for it at once,
+// back word for word with its own pointers and everything the dispatch reads; another chip's is another file, and a file
+// cut short is compiled again.
+TEST(a_compiled_kernel_comes_back_from_the_cache) {
+    if (!hasCompiler()) {
+        std::printf("       (no compiler in this build: the cache did not run)\n");
+        return;
+    }
+    std::vector<uint8_t> bc = bitcodeOf("tg_arg");
+    CHECK(!bc.empty());
+    if (bc.empty()) return;
+    char base[] = "/tmp/arcturus-engine-cache-test-XXXXXX";
+    CHECK(mkdtemp(base) != nullptr);
+    auto files = [&] {
+        std::vector<std::string> out;
+        if (DIR* dir = opendir(base)) {
+            while (dirent* e = readdir(dir)) {
+                if (e->d_name[0] != '.') out.push_back(std::string(base) + "/" + e->d_name);
+            }
+            closedir(dir);
+        }
+        return out;
+    };
+    unsetenv("ARCTURUS_ENGINE_CACHE");
+    unsetenv("ARCTURUS_ENGINE_CACHE_SEED");
+    std::string why;
+    auto plain = compileAir(bc.data(), bc.size(), &why);   // (no cache: compiled, nothing filed)
+    CHECK(plain != nullptr && files().empty());
+    setenv("ARCTURUS_ENGINE_CACHE", base, 1);
+    std::vector<std::unique_ptr<CompiledKernel>> made(8);
+    {
+        std::vector<std::thread> threads;
+        for (auto& m : made) {
+            threads.emplace_back([&bc, &m] {
+                std::string w;
+                m = compileAir(bc.data(), bc.size(), &w);
+            });
+        }
+        for (std::thread& t : threads) t.join();
+    }
+    made.push_back(compileAir(bc.data(), bc.size(), &why));
+    for (const auto& m : made) {
+        CHECK(m != nullptr && plain != nullptr);
+        if (m == nullptr || plain == nullptr) continue;
+        CHECK(m->words == plain->words && m->immediates == plain->immediates && m->name == plain->name);
+        CHECK(m->kernel.words == m->words.data() && m->kernel.numWords == plain->kernel.numWords && m->kernel.name == m->name.c_str());
+        CHECK_EQ(m->resources.size(), plain->resources.size());
+        CHECK_EQ(m->threadgroupBytes, plain->threadgroupBytes);
+        CHECK_EQ(m->hasThreadgroupArg, plain->hasThreadgroupArg);
+        CHECK_EQ(m->threadgroupArgBase, plain->threadgroupArgBase);
+        CHECK_EQ(m->numThreadgroupArgs, plain->numThreadgroupArgs);
+        CHECK_EQ(m->imageblockDataSize, plain->imageblockDataSize);
+        CHECK(m->runtimeAddressBindings == plain->runtimeAddressBindings);
+    }
+    const std::vector<std::string> filed = files();
+    CHECK_EQ(filed.size(), size_t(1));
+    auto gen7 = compileAir(bc.data(), bc.size(), &why, {}, kChipA730.id);
+    CHECK(gen7 != nullptr && gen7->chipId == kChipA730.id);
+    CHECK_EQ(files().size(), size_t(2));
+    if (filed.size() == 1) {
+        CHECK(filed[0].size() > 7 && filed[0].compare(filed[0].size() - 7, 7, ".kernel") == 0);
+        CHECK(truncate(filed[0].c_str(), 100) == 0);
+        auto again = compileAir(bc.data(), bc.size(), &why);
+        CHECK(again != nullptr && plain != nullptr && again->words == plain->words);
+    }
+    CHECK_EQ(stageCachePrune(), 0u);   // (this build's own)
+    unsetenv("ARCTURUS_ENGINE_CACHE");
+    for (const std::string& f : files()) remove(f.c_str());
+    rmdir(base);
+}
+
 TEST(a_cached_stage_that_does_not_hold_together_is_compiled_again) {
     // The cache's files are read back as they lie: a count that its file cannot hold (four billion words) was a vector
     // resized to it before anything was checked, and a Stage past compileStage's limits (1000 inputs, which the draw
