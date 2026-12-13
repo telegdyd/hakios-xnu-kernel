@@ -1,9 +1,8 @@
 # Negroni expanded RAM
 
 The paired loader and XNU patches reclaim 800 MiB on the 8 GiB Negroni.
-They were tested against HakiOS 06dc39ae and assembled XNU 4085adfd.
-The loader patch is since redone for the December 13 merge of upstream
-and applies there; that pair has not been built or booted.
+They apply to the December 13 merge of upstream, and were tested there
+against assembled XNU 6617981.
 Apply together for a dedicated Negroni build. The patched XNU requires
 the experimental boot arguments and will reject the ordinary layout.
 
