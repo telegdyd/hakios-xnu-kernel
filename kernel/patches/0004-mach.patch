@@ -460,7 +460,24 @@ diff --git a/osfmk/kern/sched_clutch.c b/osfmk/kern/sched_clutch.c
 diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
 --- a/osfmk/kern/sched_prim.c
 +++ b/osfmk/kern/sched_prim.c
-@@ -2109,6 +2109,133 @@ sched_vm_group_maintenance(void)
+@@ -107,6 +107,7 @@
+ #include <kern/syscall_subr.h>
+ #include <kern/task.h>
+ #include <kern/thread.h>
++#include "../../bsd/dev/board/board.h"
+ #include <kern/thread_group.h>
+ #include <kern/ledger.h>
+ #include <kern/timer_queue.h>
+@@ -1934,6 +1935,8 @@ thread_bind_internal(
+ 	KERNEL_DEBUG_CONSTANT(MACHDBG_CODE(DBG_MACH_SCHED, MACH_THREAD_BIND),
+ 	    thread_tid(thread), processor ? processor->cpu_id : ~0ul, 0, 0, 0);
+ 
++	/* An explicit bind supersedes any transient render placement. */
++	thread->render_idle_bound = false;
+ 	prev = thread->bound_processor;
+ 	thread->bound_processor = processor;
+ 
+@@ -2109,6 +2112,178 @@ sched_vm_group_maintenance(void)
  #define SCHED_AVOID_CPU0 0
  #endif
  
@@ -469,6 +486,51 @@ diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
 +TUNABLE(int, sched_fast_core_pri, "fast_core_pri", BASEPRI_BACKGROUND);  /* 46: user-interactive QoS; 0: off */
 +uint64_t sched_prime_cpu_map = 0;
 +TUNABLE(int, sched_prime_core_pri, "prime_core_pri", 50);      /* the window server's render threads; 0: off */
++
++/*
++ * On negroni a shared run queue can send display.primary to a slow CPU even
++ * after we chose an idle fast one. Identify the thread at self-rename time,
++ * including renames away from this name. Keep the scheduling path string-free.
++ */
++void
++thread_note_display_name(const char *process, const char *name)
++{
++	bool primary = false;
++
++	if (strcmp(name, "com.apple.coreanimation.display.primary") == 0 &&
++	    strcmp(process, "backboardd") == 0) {
++		const struct hakios_board *board = hakios_board();
++		primary = board && strcmp(board->name, "negroni") == 0;
++	}
++	os_atomic_store(&current_thread()->render_primary, primary, relaxed);
++}
++
++uint64_t sched_render_idle_dispatches;
++
++/* Called under the thread lock, before normal pset selection. Return with
++ * only the selected pset locked. No idle candidate means normal scheduling. */
++static processor_t
++sched_render_idle_choose(thread_t thread)
++{
++	for (int id = MIN(MAX_CPUS, 64) - 1; id >= 0; id--) {
++		if (bit_test(sched_slow_cpu_map, id)) {
++			continue;
++		}
++		processor_t cpu = processor_array[id];
++		if (!cpu) {
++			continue;
++		}
++		processor_set_t group = cpu->processor_set;
++		pset_lock(group);
++		if (cpu->state == PROCESSOR_IDLE && cpu->processor_online && cpu->is_recommended) {
++			thread_bind_internal(thread, cpu);
++			thread->render_idle_bound = true;
++			return cpu;
++		}
++		pset_unlock(group);
++	}
++	return PROCESSOR_NULL;
++}
 +
 +/* A thread of the user interface, which a faster core is wanted for (kern/sched.h) */
 +static inline bool
@@ -594,7 +656,7 @@ diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
  int sched_avoid_cpu0 = SCHED_AVOID_CPU0;
  int sched_backup_cpu_timeout_count = 5; /* The maximum number of 10us delays to wait before using a backup cpu */
  int sched_rt_n_backup_processors = SCHED_DEFAULT_BACKUP_PROCESSORS;
-@@ -2150,6 +2277,7 @@ bool
+@@ -2150,6 +2325,7 @@ bool
  sched_SMT_balance(processor_t cprocessor, processor_set_t cpset)
  {
  	processor_t ast_processor = NULL;
@@ -602,7 +664,7 @@ diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
  
  #if (DEVELOPMENT || DEBUG)
  	if (__improbable(sched_smt_balance == 0)) {
-@@ -2158,7 +2286,39 @@ sched_SMT_balance(processor_t cprocessor, processor_set_t cpset)
+@@ -2158,7 +2334,39 @@ sched_SMT_balance(processor_t cprocessor, processor_set_t cpset)
  #endif
  
  	assert(cprocessor == current_processor());
@@ -643,7 +705,7 @@ diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
  		goto smt_balance_exit;
  	}
  
-@@ -2173,7 +2333,6 @@ sched_SMT_balance(processor_t cprocessor, processor_set_t cpset)
+@@ -2173,7 +2381,6 @@ sched_SMT_balance(processor_t cprocessor, processor_set_t cpset)
  
  	processor_t sprocessor;
  
@@ -651,7 +713,7 @@ diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
  	uint64_t running_secondary_map = (cpset->cpu_state_map[PROCESSOR_RUNNING] &
  	    ~cpset->primary_map);
  	for (int cpuid = lsb_first(running_secondary_map); cpuid >= 0; cpuid = lsb_next(running_secondary_map, cpuid)) {
-@@ -2199,11 +2358,56 @@ smt_balance_exit:
+@@ -2199,11 +2406,56 @@ smt_balance_exit:
  	return false;
  }
  #else /* CONFIG_SCHED_SMT */
@@ -710,7 +772,7 @@ diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
  	return false;
  }
  #endif /* CONFIG_SCHED_SMT */
-@@ -2578,6 +2782,10 @@ thread_select(thread_t          thread,
+@@ -2578,6 +2830,10 @@ thread_select(thread_t          thread,
  
  #if CONFIG_SCHED_SMT
  		bool needs_smt_rebalance = !is_yielding && thread->sched_pri < BASEPRI_RTQUEUES && processor->processor_primary != processor;
@@ -721,7 +783,7 @@ diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
  #endif /* CONFIG_SCHED_SMT */
  
  		bool affinity_mismatch   = thread->affinity_set != AFFINITY_SET_NULL && thread->affinity_set->aset_pset != pset;
-@@ -2727,7 +2935,7 @@ pick_new_rt_thread:
+@@ -2727,7 +2983,7 @@ pick_new_rt_thread:
  				clear_pending_AST_bits(pset, processor, select_outcome);
  
  #if CONFIG_SCHED_SMT
@@ -730,7 +792,7 @@ diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
  					processor_t sprocessor = processor->processor_secondary;
  					if ((sprocessor->state == PROCESSOR_RUNNING) || (sprocessor->state == PROCESSOR_DISPATCHING)) {
  						ipi_type = sched_ipi_action(sprocessor, NULL, SCHED_IPI_EVENT_SMT_REBAL);
-@@ -2735,6 +2943,17 @@ pick_new_rt_thread:
+@@ -2735,6 +2991,17 @@ pick_new_rt_thread:
  					}
  				}
  #endif /* CONFIG_SCHED_SMT */
@@ -748,7 +810,7 @@ diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
  			}
  		}
  
-@@ -2800,7 +3019,8 @@ send_followup_ipi_before_idle:
+@@ -2800,7 +3067,8 @@ send_followup_ipi_before_idle:
  			}
  
  #if CONFIG_SCHED_SMT
@@ -758,7 +820,7 @@ diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
  				/* secondary can only run realtime thread */
  				if (select_outcome == IDLE_NONE) {
  					select_outcome = IDLE_SMT_PAIR_REALTIME;
-@@ -2845,6 +3065,18 @@ send_followup_ipi_before_idle:
+@@ -2845,6 +3113,18 @@ send_followup_ipi_before_idle:
  				}
  #endif /* CONFIG_SCHED_SMT */
  
@@ -777,7 +839,20 @@ diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
  				pset_unlock(pset);
  
  				if (ast_processor) {
-@@ -5109,6 +5341,16 @@ choose_processor(
+@@ -3053,6 +3333,12 @@ thread_invoke(
+ 	assert(thread->bound_processor == PROCESSOR_NULL || thread->bound_processor == processor);
+ 	thread_assert_runq_null(thread);
+ 
++	/* The thread has left the bound queue. Do not retain affinity while running. */
++	if (__improbable(thread->render_idle_bound)) {
++		thread_bind_internal(thread, PROCESSOR_NULL);
++		os_atomic_inc(&sched_render_idle_dispatches, relaxed);
++	}
++
+ 	/* Update SFI class based on other factors */
+ 	thread->sfi_class = sfi_thread_classify(thread);
+ 
+@@ -5109,6 +5395,16 @@ choose_processor(
  
  	assert3u(thread->sched_pri, <=, MAXPRI);
  
@@ -794,7 +869,7 @@ diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
  	/*
  	 * At this point, we may have a processor hint, and we may have
  	 * an initial starting pset. If the hint is not in the pset, or
-@@ -5138,6 +5380,11 @@ choose_processor(
+@@ -5138,6 +5434,11 @@ choose_processor(
  				 */
  				if ((thread->sched_pri < BASEPRI_RTQUEUES) || processor_is_fast_track_candidate_for_realtime_thread(pset, processor)) {
  					uint64_t idle_map = (pset->cpu_state_map[PROCESSOR_IDLE] & pset->recommended_bitmask);
@@ -806,7 +881,7 @@ diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
  					uint64_t non_avoided_idle_map = idle_map & ~pset->perfcontrol_cpu_migration_bitmask;
  					/*
  					 * If the rotation bitmask to force a migration is set for this core and there's an idle core that
-@@ -5211,11 +5458,16 @@ choose_processor(
+@@ -5211,11 +5512,16 @@ choose_processor(
  		 * Choose an idle processor, in pset traversal order
  		 */
  		uint64_t idle_map = (pset->cpu_state_map[PROCESSOR_IDLE] & pset->recommended_bitmask);
@@ -824,7 +899,23 @@ diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
  		/*
  		 * Look at the preferred cores first.
  		 */
-@@ -6128,6 +6380,7 @@ thread_run_queue_remove_for_handoff(thread_t thread)
+@@ -5542,6 +5848,15 @@ thread_setrun(
+ #define CHOOSE_PROCESSOR_MAX_RETRIES 3
+ 		for (int retry = 0; retry <= CHOOSE_PROCESSOR_MAX_RETRIES; retry++) {
+ 			processor_t processor_hint = PROCESSOR_NULL;
++			if (__improbable(os_atomic_load(&thread->render_primary, relaxed)) &&
++			    retry == 0 && thread->sched_pri < BASEPRI_RTQUEUES &&
++			    sched_fast_core_pri > 0 && sched_slow_cpu_map != 0) {
++				processor = sched_render_idle_choose(thread);
++				if (processor != PROCESSOR_NULL) {
++					pset = processor->processor_set;
++					break;
++				}
++			}
+ 			pset_node_t node = SCHED(choose_node)(thread);
+ 			processor_set_t starting_pset = choose_starting_pset(node, thread, &processor_hint);
+ 
+@@ -6128,6 +6443,7 @@ thread_run_queue_remove_for_handoff(thread_t thread)
  	 */
  	processor_t processor = current_processor();
  	if ((thread->bound_processor == PROCESSOR_NULL || thread->bound_processor == processor)
@@ -832,7 +923,7 @@ diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
  #if CONFIG_SCHED_SMT
  	    && (!thread_no_smt(thread))
  #endif /* CONFIG_SCHED_SMT */
-@@ -6180,6 +6433,7 @@ thread_prepare_for_handoff(thread_t thread, thread_handoff_option_t option)
+@@ -6180,6 +6496,7 @@ thread_prepare_for_handoff(thread_t thread, thread_handoff_option_t option)
  		 * are not satisfied.
  		 */
  		if ((thread->bound_processor == PROCESSOR_NULL || thread->bound_processor == processor)
@@ -960,6 +1051,29 @@ diff --git a/osfmk/kern/thread.c b/osfmk/kern/thread.c
  uint64_t
  thread_last_run_time(thread_t th)
  {
+diff --git a/osfmk/kern/thread.h b/osfmk/kern/thread.h
+--- a/osfmk/kern/thread.h
++++ b/osfmk/kern/thread.h
+@@ -680,6 +680,8 @@ struct thread {
+ #endif
+ 
+ 	/* Data used during setrun/dispatch */
++	bool                    render_primary;         /* backboardd's primary display thread */
++	bool                    render_idle_bound;      /* owns a one-dispatch binding, under thread lock */
+ 	processor_t             bound_processor;        /* bound to a processor? */
+ 	processor_t             last_processor;         /* processor last dispatched on */
+ 	processor_t             chosen_processor;       /* Where we want to run this thread */
+@@ -2116,6 +2118,10 @@ extern uint64_t thread_c_switch(thread_t thread);
+ 
+ #endif /* XNU_KERNEL_PRIVATE */
+ 
++#if XNU_KERNEL_PRIVATE
++extern void thread_note_display_name(const char *process, const char *name);
++#endif
++
+ /*! @function thread_has_thread_name
+  *   @abstract Checks if a thread has a name.
+  *   @discussion This function takes one input, a thread, and returns
 diff --git a/osfmk/kern/work_interval.c b/osfmk/kern/work_interval.c
 --- a/osfmk/kern/work_interval.c
 +++ b/osfmk/kern/work_interval.c

@@ -44,6 +44,12 @@ a comment beside it in the code. This page is the map.
 
 ## 0004-mach: scheduling, IPC, panics
 
+- On negroni, an unbound, non-realtime `backboardd` thread named
+  `com.apple.coreanimation.display.primary` gets first choice of an idle, online,
+  recommended fast CPU. A temporary binding keeps the shared run queue from
+  sending it elsewhere and clears at dispatch. With no idle candidate the normal
+  scheduler decides. This is automatic. The existing `fast_core_pri=0` disables
+  this and the general fast-core preference. Direct handoffs are unchanged.
 - The user interface's threads on the faster cores (`sched_fast_core_pri`, boot-arg `fast_core_pri`, 46:
   user-interactive QoS up to the top user priority; 0: off): put on a faster core while one is idle or
   runs something below that band, before an idle slower one, and called back to one as it comes free
@@ -68,6 +74,8 @@ a comment beside it in the code. This page is the map.
 
 ## 0006-bsd-process: exec, signing, and what newer Darwin asks of the kernel
 
+- Both self-naming paths update the display-thread tag used by 0004. Read
+  `kern.hakios.render_idle_dispatches` to count temporary placements since boot.
 - Exec: arm64e binaries accepted on arm64 CPUs; libraries inserted into programs by name
   (`kern.exec_inject`, 4096 bytes); boot-arg `exec_swap=NAME:PATH` runs another file in a program's place.
 - Privileges an entitlement would grant are answered by the AMFI stand-in.

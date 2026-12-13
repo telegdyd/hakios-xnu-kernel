@@ -1529,7 +1529,26 @@ diff --git a/bsd/kern/kern_sig.c b/bsd/kern/kern_sig.c
 diff --git a/bsd/kern/kern_sysctl.c b/bsd/kern/kern_sysctl.c
 --- a/bsd/kern/kern_sysctl.c
 +++ b/bsd/kern/kern_sysctl.c
-@@ -2358,10 +2358,31 @@ sysctl_sysctl_bootargs
+@@ -452,12 +452,18 @@ sysctl_handle_kern_threadname(  __unused struct sysctl_oid *oidp, __unused void
+ 			return error;
+ 		}
+ 
++		thread_note_display_name(current_proc()->p_comm, ut->pth_name);
+ 		kernel_debug_string_simple(TRACE_STRING_THREADNAME, ut->pth_name);
+ 	}
+ 
+ 	return 0;
+ }
+ 
++SYSCTL_DECL(_kern_hakios);
++extern uint64_t sched_render_idle_dispatches;
++SYSCTL_QUAD(_kern_hakios, OID_AUTO, render_idle_dispatches, CTLFLAG_RD | CTLFLAG_LOCKED,
++    &sched_render_idle_dispatches, "Display thread dispatches with temporary idle fast CPU placement");
++
+ SYSCTL_PROC(_kern, KERN_THREADNAME, threadname, CTLFLAG_ANYBODY | CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED, 0, 0, sysctl_handle_kern_threadname, "A", "");
+ 
+ #define WORKLOAD_CONFIG_MAX_SIZE (128 * 1024 * 1024)
+@@ -2358,10 +2364,31 @@ sysctl_sysctl_bootargs
  (__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
  {
  	int error;
@@ -1604,6 +1623,25 @@ diff --git a/bsd/kern/mach_loader.c b/bsd/kern/mach_loader.c
  #endif
  		}
  		break;
+diff --git a/bsd/kern/proc_info.c b/bsd/kern/proc_info.c
+--- a/bsd/kern/proc_info.c
++++ b/bsd/kern/proc_info.c
+@@ -73,6 +73,7 @@
+ 
+ #include <sys/mount_internal.h>
+ #include <sys/proc_info.h>
++#include <kern/thread.h>
+ #include <sys/bsdtask_info.h>
+ #include <sys/kdebug.h>
+ #include <sys/sysproto.h>
+@@ -1031,6 +1032,7 @@ bsd_setthreadname(void *uth, uint64_t tid, const char *name)
+ 
+ 	strncpy(ut->pth_name, name, MAXTHREADNAMESIZE - 1);
+ 	if (tid == current_tid) {
++		thread_note_display_name(current_proc()->p_comm, ut->pth_name);
+ 		kernel_debug_string_simple(TRACE_STRING_THREADNAME, ut->pth_name);
+ 	}
+ }
 diff --git a/bsd/kern/ubc_subr.c b/bsd/kern/ubc_subr.c
 --- a/bsd/kern/ubc_subr.c
 +++ b/bsd/kern/ubc_subr.c
