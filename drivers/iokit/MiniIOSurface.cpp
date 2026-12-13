@@ -1001,7 +1001,7 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 	 * The ten-bit FourCCs without alpha ('w30r': two bits of padding, not alpha) made BGRA above: whoever made the surface
 	 * still holds it to be what it asked for -- a CVPixelBuffer keeps its own FourCC, and VideoToolbox reads one of 'w30r'
 	 * through RGB10A2Unorm, whose two top bits are alpha, zero in every such pixel: its pictures came out transparent.
-	 * The FourCC asked for is kept in the values, where this port's Metal reads it (HakiosMetalCA.m: a ten-bit view of
+	 * The FourCC asked for is kept in the values, where this port's Metal reads it (ArcturusEngineCA.m: a ten-bit view of
 	 * such a surface reads alpha as one).
 	 */
 	if (asked != format && (asked == 'w30r' || asked == 'w30R') && s->values != NULL) {

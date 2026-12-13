@@ -1,12 +1,14 @@
 # Porting to another Qualcomm phone
 
 What a port takes, in the order to do it. Read [architecture.md](architecture.md) first: it says
-which parts are data, which are drivers and which are the same for every device.
+which parts are data, which are drivers and which are the same for every device. The steps up to the first boot, each
+with its command and what "done" looks like, are also on one page: [porting-checklist.md](porting-checklist.md).
 
 A realistic target is a Qualcomm phone with an unlockable bootloader and a UEFI port in
 [Mu-Silicium](https://github.com/Project-Silicium/Mu-Silicium). A phone on a SoC that is already
-described (a package with its `soc.dtsi`: SM7325, SM7350) needs the least; a new SoC is one more file
-in the package.
+described (a package with its `soc.dtsi`: SM7325 and SM7350 on the `devices` branch, SM4350 in
+`arch/arm64/boot/dts/redmi-note-10-je` here) needs the least; a new SoC is one more file in the package.
+`tools/device.py available` lists the packages of the `devices` branch with their SoCs.
 
 Nothing in this procedure writes to the phone's storage. The UEFI is started with `fastboot boot`,
 everything runs from RAM, and a reboot brings Android back.
@@ -58,8 +60,10 @@ It prints what it could not find. Two things are never in a device tree and are 
 - **Clock register offsets** in the SoC file's `clocks { }`: `gcc-disp-ahb-cbcr` (Linux `gcc-SOC.c`,
   `gcc_disp_ahb_clk`), `dispcc-mdss-gdscr` (the MDSS GDSC) and `dispcc-mdss-ahb-cbcr`
   (`disp_cc_mdss_ahb_clk`), both in `dispcc-SOC.c`. They are asked for by what touches the display's
-  registers: `backlight type = "dcs"`, `display-scan` and the GPU. Until you have them, set
-  `type = "soft"`, which works anywhere; `gcc` alone is enough for everything else.
+  registers: `backlight type = "dcs"`, `display-scan` and the GPU. `new` writes `type = "dcs"` when the
+  panel's node says its brightness is sent as DCS commands, so `check` refuses the new board until the three
+  are in. Until you have them, set `type = "soft"`, which works anywhere; `gcc` alone is enough for
+  everything else.
 - **The I/O window** in `platform { }`: `io-base` and `io-size`, one range that covers the SoC's
   peripherals and does not start at 0. It is asked for once the board has a `loader { }` section (step 3). The 7-series SoCs here use `0x00400000` and `0x3FC00000`.
 
@@ -67,8 +71,17 @@ Then:
 
 ```sh
 tools/boards.py check        # says which file and why, until everything is consistent
+tools/boards.py doctor mido  # the package step by step: what is there, what is left before the first boot
 make check
 ```
+
+`doctor` follows this guide's steps: the values `new` left to fill in, by their line in the file, the template's
+words still in a comment (`CODENAME`, or an example node such as `clock-controller@100000` beside another
+address: `new` writes the tree's own compatible and address in their place), what steps 2 and 3
+still need (the UEFI's section and its build, the loader's section, the I/O window), and the features that can be
+listed next. It exits non-zero while `check` refuses the package. `make check` runs every check that needs no phone
+(the scripts' syntax, the boards, the kernel's configuration, the documents and the host tests): it needs a C compiler, Python 3.12 or newer and
+git ([building.md](building.md)).
 
 A file that was written by hand, or taken from someone else's port, can be held against the phone's own
 tree at any time:
@@ -123,6 +136,12 @@ Build it and start it once without a kernel (the phone connected, in Android or 
 arch/arm64/boot/build.sh
 BENCH_BOARD=mido ./bench log      # the loader alone, started with fastboot boot; its log, also in logs/loader.log
 ```
+
+`./bench` needs step 2 done: it takes only a board with a `uefi { }` section, and packs the UEFI from
+`firmware/mido/uefi/`. Yours has to pass `tools/boards.py check`; another package here that does not is left out
+with a note (`bench: note: NAME is left out ...`), as `tools/image.py`, `mkboot.py` and `scripts/phone-ready.py` do.
+The builds are stricter: the loader's and the kernel's tables take every package here, and stop at one that fails
+(`tools/device.py remove NAME` takes it away).
 
 At start it prints `display W x H at ADDRESS`. Put that address in the board file:
 
@@ -214,7 +233,8 @@ feature named after the part and the wiring it expects (`touch-goodix`, `haptic-
 - If it has **another part**, write a driver next to the existing one and add a feature for it in
   `board/board.h`. [writing-a-driver.md](writing-a-driver.md) is the guide, with an example driver
   and its test to start from, and the headers a driver has at hand: the SoC's pins, I2C by hand on
-  two of them, the PMICs, RPMh. `board/fts.c` and `board/ft5x06.c` beside `board/goodix.c` show parts of a kind:
+  two of them, the PMICs, RPMh. On a chip nobody has run, [chipsets.md](chipsets.md#the-shared-helpers-on-a-new-chip)
+  says what each of those headers takes for granted of it (one block of pins, the PMIC arbiter's version, ...). `board/fts.c` and `board/ft5x06.c` beside `board/goodix.c` show parts of a kind:
   three touch controllers, one interface to Darwin (`/dev/hakios-touch`, `bsd/sys/board/input.h`).
 
 [drivers.md](drivers.md) lists every driver with the part it is for and how tied to one phone it is.
@@ -231,7 +251,9 @@ built by `darwin/tools/`. What depends on the device is small:
 - which iPhone Darwin is told it is (`identity.h`, which `arch/arm64/boot/build.sh` makes from the IPSW's device tree), and through that the screen layout;
 - the status bar's clock offset for a hole-punch camera at the top left: `statusbar-leading-shift`
   of `screen { }` in the board file, in points (`components/statusbar/inject_statusbar.c` applies it);
-- the boot defaults, in the board file's `boot { }` section.
+- the boot defaults, in the board file's `boot { }` section: `fastboot-product` (what `fastboot getvar product`
+  answers on this phone: `./bench` and `darwin/tools/boot26.py` start nothing on a phone that answers another
+  name), `cpus` and `bootargs` (a plain run's). The section is optional; when it is there, all three are.
 
 How the images are built and what Darwin needed on the way to the home screen: [darwin26-boot.md](darwin26-boot.md).
 

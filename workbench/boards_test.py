@@ -1164,7 +1164,8 @@ class Generate(Sandbox):
         # a SoC file with the clock controller's address alone is one a part's driver can use
         self.soc('gcc-disp-ahb-cbcr = <0x27004>;\n\t\tdispcc = <0xaf00000>;\n\t\tdispcc-mdss-gdscr = <0x3000>;\n\t\tdispcc-mdss-ahb-cbcr = <0x2080>;\n', '')
         self.assertEqual(self.problems(), 'devices/phone/board.dts: backlight type "dcs" needs gcc-disp-ahb-cbcr, dispcc, '
-                         'dispcc-mdss-gdscr, dispcc-mdss-ahb-cbcr in clocks { } of soc.dtsi')
+                         'dispcc-mdss-gdscr, dispcc-mdss-ahb-cbcr in clocks { } of soc.dtsi; until they are found, type "soft" '
+                         'works without them (Documentation/porting.md, step 1)')
         path = self.dir / 'devices/phone/board.dts'
         path.write_text(re.sub(r'(?s)\tbacklight \{.*?\n\t\};', '\tbacklight {\n\t\ttype = "soft";\n\t};', path.read_text(), count=1))
         self.assertEqual(self.problems(), '')
@@ -1523,6 +1524,21 @@ class DeviceTree(Sandbox):
         # the vendor's debug node beside it is not the block
         self.assertIsNone(found('debug@18591000 { compatible = "qcom,cpufreq-hw-epss-debug"; reg = <0x18591000 0x800>; '
                                 'reg-names = "domain-top"; };'))
+
+    def test_a_pin_controller_in_tiles_is_said_and_not_taken_for_one_block(self):
+        soc, _, notes = devicetree.from_dts('/ { soc { #address-cells = <2>; #size-cells = <2>; pinctrl@3400000 { '
+                                            'compatible = "qcom,sm0845-pinctrl"; reg = <0 0x03500000 0 0x300000>, '
+                                            '<0 0x03900000 0 0x300000>, <0 0x03d00000 0 0x300000>; '
+                                            'reg-names = "east", "north", "south"; gpio-controller; }; }; };')
+        self.assertNotIn('pins', soc)
+        self.assertIn('the pin controller pinctrl@3400000 has its pins in tiles (east, north, south): pins { } and '
+                      'board/tlmm.h know one block', '\n'.join(notes))
+        # one block, as Linux's trees of the later chips have it: taken
+        soc, _, notes = devicetree.from_dts('/ { soc { #address-cells = <2>; #size-cells = <2>; pinctrl@f100000 { '
+                                            'compatible = "qcom,sm0280-tlmm"; reg = <0 0x0f100000 0 0x300000>; '
+                                            'gpio-controller; }; }; };')
+        self.assertEqual(soc['pins'], {'tlmm': 0x0f100000})
+        self.assertNotIn('tiles', '\n'.join(notes))
 
     def test_linuxs_own_trees_are_read(self):
         # Linux's trees name the TSENS controllers' and the UFS host's regs less often than the vendor's: their first
@@ -2012,6 +2028,233 @@ class DeviceTree(Sandbox):
             boards.new_board('phone', 'sm0001')
 
 
+class Slips(Sandbox):
+    """What tools/boards.py says of a porter's slips: a name, a key, a section or a feature a letter off, a package in
+    the wrong place, a directory of packages that is one package; and a package that is not right yet compared all the same."""
+
+    def tool(self, *arguments):
+        """tools/boards.py ARGUMENTS: (what it returned or stopped with, what it printed, what it printed on stderr)."""
+        said, complained = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(said), contextlib.redirect_stderr(complained):
+            try:
+                code = boards.main(list(arguments))
+            except SystemExit as stop:
+                code = stop.code
+        return code, said.getvalue(), complained.getvalue()
+
+    def test_a_package_that_is_not_where_it_is_looked_for_is_looked_for_near(self):
+        code, _, _ = self.tool('status', 'phon')
+        self.assertIn('no board "phon", perhaps "phone" (tools/boards.py list)', str(code))
+        self.assertIn('perhaps "phone"', str(self.tool('status', 'Phone')[0]))
+        (self.dir / 'devices/mido/mido').mkdir(parents=True)
+        (self.dir / 'devices/mido/mido/board.dts').write_text(BOARD.replace('"phone"', '"mido"'))
+        self.assertIn('devices/mido/mido/board.dts is one directory too deep: a package is devices/mido/board.dts',
+                      str(self.tool('status', 'mido')[0]))
+        shutil.rmtree(self.dir / 'devices/mido/mido')
+        (self.dir / 'devices/mido/board.toml').write_text('name = "mido"\n')
+        self.assertIn('devices/mido has a board.toml of before: tools/boards.py convert devices/mido/board.toml',
+                      str(self.tool('compare', 'mido', '--dts', 'x')[0]))
+        (self.dir / 'devices/mido/board.toml').unlink()
+        self.assertIn('devices/mido is there, without a board.dts', str(self.tool('show', 'mido')[0]))
+
+    def test_a_slip_is_said_with_what_was_meant(self):
+        self.board('min = <1>;', 'mni = <1>;')
+        self.assertIn('backlight { }: unknown key "mni", perhaps "min" (known: ', self.problems())
+        self.board('mni = <1>;', 'min = <1>;')
+        self.board('\tthermal {', '\tthermall {')
+        self.assertIn('unknown section thermall { }, perhaps "thermal" (known: ', self.problems())
+        self.board('\tthermall {', '\tthermal {')
+        self.board('"cpufreq-epss"', '"cpufreq"')
+        self.assertIn('feature "cpufreq" is not one the kernel knows, perhaps "cpufreq-epss" or "cpufreq-scmi" (', self.problems())
+        self.board('"cpufreq"', '"warp-drive"')
+        self.assertIn('feature "warp-drive" is not one the kernel knows (', self.problems())     # (nothing near: nothing offered)
+        self.board('name = "phone";', 'name = "NAME";')
+        self.assertIn('devices/phone/board.dts: name = \'NAME\': the template, copied as it is; tools/boards.py new', self.problems())
+
+    def test_compare_and_show_take_a_package_that_is_not_right_yet(self):
+        self.soc('\t\tgcc-disp-ahb-cbcr = <0x27004>;\n', '')
+        self.assertIn('until they are found, type "soft" works without them', self.problems())
+        (self.dir / 'phone.dts').write_text(DTS)
+        code, said, complained = self.tool('compare', 'phone', '--dts', str(self.dir / 'phone.dts'), '--panel',
+                                           'qcom,mdss_dsi_first_cmd')
+        self.assertIn('phone against phone.dts', said)
+        self.assertIn('note: devices/phone/board.dts: backlight type "dcs" needs gcc-disp-ahb-cbcr', complained)
+        self.assertIn('note: phone: its files are not right yet (tools/boards.py check); taken as they are', complained)
+        code, said, complained = self.tool('show', 'phone')
+        self.assertEqual(code, 0)
+        self.assertIn('// arch/arm64/boot/dts/phone/board.dts', said)
+        self.assertIn('its files are not right yet', complained)
+        self.assertEqual(self.tool('list')[0].count('needs gcc-disp-ahb-cbcr'), 1)   # (list and gen still refuse it)
+
+    def test_a_directory_of_packages_is_one_that_holds_packages(self):
+        code, _, _ = self.tool('--devices', str(self.dir / 'nowhere'), 'list')
+        self.assertIn('nowhere: no such directory', str(code))
+        # a phone's own repository: its package at its top (tools/device.py init makes it so)
+        own = self.dir / 'my-phone'
+        own.mkdir()
+        (own / 'board.dts').write_text(BOARD.replace('"phone"', '"mido"'))
+        code, said, complained = self.tool('--devices', str(own), 'list')
+        self.assertEqual(code, 0)
+        self.assertIn(f'note: {own} is one package, board.dts at its top', complained)
+        self.assertIn(f'tools/device.py add --from {own} brings it in', complained)
+
+class OnePhone(Sandbox):
+    """What a tool that works on one phone takes (image.py, mkboot.py, phone-ready.py, bench, boot26.py): every package
+    that is right, a note for each that is not, and the one it was asked for only if it is right."""
+
+    def usable(self, name=None):
+        complained = io.StringIO()
+        with contextlib.redirect_stderr(complained):
+            try:
+                found = boards.usable(name, 'tool')[1]
+            except SystemExit as stop:
+                return stop.code, complained.getvalue()
+        return sorted(found), complained.getvalue()
+
+    def test_one_package_s_slip_does_not_stop_a_tool_working_on_another(self):
+        (self.dir / 'devices/broken').mkdir()
+        (self.dir / 'devices/broken/board.dts').write_text(BOARD.replace('"phone"', '"broken"').replace('min = <1>;', 'mni = <1>;'))
+        (self.dir / 'devices/broken/soc.dtsi').write_text(SOC)
+        found, complained = self.usable()
+        self.assertEqual(found, ['phone'])
+        self.assertIn('tool: note: broken is left out, its files are not right yet (1 problem, tools/boards.py check): '
+                      'devices/broken/board.dts backlight { }: unknown key "mni"', complained)
+        self.assertEqual(self.usable('phone')[0], ['phone'])
+        # the one asked for is never taken as it is: its problems, all of them
+        code, _ = self.usable('broken')
+        self.assertIn('tool: broken: its files are not right yet (tools/boards.py check):\ndevices/broken/board.dts', code)
+        # a package that cannot be read at all is left out the same way
+        (self.dir / 'devices/broken/board.dts').write_text('/ {\n\tname = "broken"\n};\n')
+        found, complained = self.usable('phone')
+        self.assertEqual(found, ['phone'])
+        self.assertIn('tool: note: broken is left out', complained)
+        with self.assertRaises(SystemExit):           # (the builds' table is still all or nothing)
+            boards.load()
+
+    def test_what_concerns_no_one_package_is_said_and_stops_nothing(self):
+        for name in ('second', 'third'):
+            (self.dir / f'devices/{name}').mkdir()
+            (self.dir / f'devices/{name}/soc.dtsi').write_text(SOC)
+            (self.dir / f'devices/{name}/board.dts').write_text(
+                BOARD.replace('"phone"', f'"{name}"').replace('\t\tfb-base', '\t\t// fb-base'))
+        self.assertIn('more than one board with loader { } and no fb-base', self.problems())
+        found, complained = self.usable('phone')
+        self.assertEqual(found, ['phone', 'second', 'third'])
+        self.assertIn('tool: note: devices: more than one board with loader { } and no fb-base', complained)
+
+
+class Doctor(Sandbox):
+    """tools/boards.py doctor: a package being started, step by step, as Documentation/porting.md goes."""
+
+    tool = Slips.tool
+
+    def started(self):
+        """A package as tools/boards.py new leaves it, from the test's device tree and its command-mode panel."""
+        (self.dir / 'phone2.dts').write_text(DTS)
+        with contextlib.redirect_stdout(io.StringIO()):
+            boards.new_board('phone2', 'sm0002', self.dir / 'phone2.dts', 'qcom,mdss_dsi_first_cmd', 'Another phone')
+        return self.dir / 'devices/phone2'
+
+    def board_of(self, package, old, new, file='board.dts'):
+        path = package / file
+        self.assertIn(old, path.read_text())
+        path.write_text(path.read_text().replace(old, new))
+
+    def test_a_new_soc_file_is_in_the_chip_s_words_and_what_is_left_of_the_template_is_said(self):
+        # the tree's clock controllers where the template's example has others: their own addresses and compatibles
+        (self.dir / 'phone3.dts').write_text(DTS.replace('clock-controller@100000', 'clock-controller@1400000')
+                                             .replace('0x00 0x100000 0x00 0x1f0000', '0x00 0x1400000 0x00 0x1f0000'))
+        with contextlib.redirect_stdout(io.StringIO()):
+            boards.new_board('phone3', 'sm0003', self.dir / 'phone3.dts')
+        soc = (self.dir / 'devices/phone3/soc.dtsi').read_text()
+        self.assertIn('gcc = <0x01400000>;             // clock-controller@1400000 (qcom,shima-gcc)', soc)
+        self.assertIn('dispcc = <0x0af00000>;          // clock-controller@af00000 (qcom,shima-dispcc)', soc)
+        self.assertIn('(gcc-shima.c, dispcc-shima.c)', soc)
+        self.assertNotIn('CODENAME', soc)
+        self.assertNotIn('template\'s', self.tool('doctor', 'phone3')[1])
+        self.assertEqual(devicetree.compatibles(DTS), {'gcc': 'qcom,shima-gcc', 'dispcc': 'qcom,shima-dispcc', 'gpucc': 'qcom,shima-gpucc',
+                                                       'codename': 'shima'})
+        # a file written from the template by hand, or by an older tool: doctor names each line
+        path = self.dir / 'devices/phone3/soc.dtsi'
+        path.write_text(soc.replace('clock-controller@1400000 (qcom,shima-gcc)', 'clock-controller@100000 (qcom,CODENAME-gcc)'))
+        number = next(i for i, line in enumerate(path.read_text().splitlines(), 1) if 'gcc = <' in line)
+        said = self.tool('doctor', 'phone3')[1]
+        self.assertIn(f'to do  soc.dtsi, line {number}: CODENAME is the template\'s word for the chip\'s code name', said)
+        self.assertIn(f'to do  soc.dtsi, line {number}: the comment names the template\'s node, @100000: this one is at '
+                      '@1400000', said)
+        # without the tree's word for it, CODENAME stays, and is said
+        self.assertEqual(boards.the_chip_s_words('gcc-CODENAME.c', {}), 'gcc-CODENAME.c')
+
+    def test_a_new_package_is_taken_through_the_steps(self):
+        package = self.started()
+        code, said, _ = self.tool('doctor', 'phone2')
+        self.assertEqual(code, 1, said)                 # (tools/boards.py check refuses it until the offsets are in)
+        self.assertTrue(said.startswith('phone2: Another phone (sm0002), devices/phone2/\n'), said[:80])
+        for step in ('Step 1. The board and SoC files', 'Step 2. The UEFI', 'Step 3. The loader', 'Step 4. The first boot',
+                     'Step 5. One piece at a time'):
+            self.assertIn(f'\n{step}\n', said)
+        # what check refuses, with the way round it; each value left to fill in, by its line in the file
+        self.assertIn('to do  board.dts: backlight type "dcs" needs gcc-disp-ahb-cbcr, dispcc-mdss-gdscr, dispcc-mdss-ahb-cbcr '
+                      'in clocks { } of soc.dtsi; until they are found, type "soft" works without them', said)
+        lines = (package / 'soc.dtsi').read_text().splitlines()
+        number = next(i for i, line in enumerate(lines, 1) if '// gcc-disp-ahb-cbcr = <0x...>;' in line)
+        self.assertIn(f'to do  soc.dtsi, line {number}: gcc-disp-ahb-cbcr is left to fill in (gcc_disp_ahb_clk: its .halt_reg)', said)
+        self.assertNotIn('io-base is left to fill in', said)                  # (step 3's, said there)
+        self.assertNotIn('swr-tx-pins', said)                                  # (a section commented out waits for its feature)
+        self.assertIn('no README.md', said)
+        self.assertIn('to do  no uefi { } section', said)
+        self.assertIn('to do  firmware/phone2/uefi/ has not SILICIUM_UEFI.fd, BootShim.bin, device-tree.dtb', said)
+        self.assertIn('to do  no loader { } section: fb-base is the address the loader prints at its start', said)
+        self.assertIn('to do  io-base and io-size in platform { } of soc.dtsi', said)
+        self.assertIn('ok     no feature listed: the first boot touches nothing of the phone', said)
+        self.assertIn('start with one core (cpus=1), then all 4', said)
+        self.assertRegex(said, r'can be listed next: cpufreq-epss \(cpufreq=1\), .*buttons-pmic \(buttons=1\)')
+        self.assertTrue(said.endswith('phone2: 5 things to do before the first boot (Documentation/porting.md)\n'), said[-90:])
+        # the panel's light in software: check takes it, and the offsets are still to fill in, but no longer in the way
+        self.board_of(package, 'type = "dcs";', 'type = "soft";')
+        code, said, _ = self.tool('doctor', 'phone2')
+        self.assertEqual(code, 0, said)
+        self.assertIn('ok     board.dts and soc.dtsi pass tools/boards.py check', said)
+        self.assertIn('gcc-disp-ahb-cbcr is left to fill in', said)
+        self.assertIn('phone2: 4 things to do before the first boot', said)
+
+    def test_a_package_ready_for_its_first_boot_is_said_to_be(self):
+        uefi = self.dir / 'firmware/phone/uefi'
+        uefi.mkdir(parents=True)
+        for name in boards.UEFI_FILES:
+            (uefi / name).write_bytes(b'x')
+        self.board('\tloader {', '\tuefi {\n\t\tfd-base = <0x9fd00000>;\n\t\tfd-size = <0x200000>;\n\t};\n'
+                                 '\tboot {\n\t\tfastboot-product = "mido";\n\t\tcpus = <8>;\n\t\tbootargs = "cpufreq=1";\n\t};\n\tloader {')
+        self.board('description = "A phone";', 'description = "Maker Model";')
+        (self.dir / 'devices/phone/README.md').write_text('# Maker Model\n\nBoots to the home screen.\n')
+        code, said, _ = self.tool('doctor', 'phone')
+        self.assertEqual(code, 0, said)
+        self.assertNotIn('  to do  ', said)
+        self.assertIn('ok     uefi { }: fd-base 0x9fd00000, fd-size 0x200000', said)
+        self.assertIn('ok     firmware/phone/uefi/ has the port\'s build', said)
+        self.assertIn('ok     loader { }: fb-base 0xe1000000; the loader knows the phone by it and passes darwin-board = "phone"', said)
+        self.assertIn('ok     platform { }: 8 cores, io-base 0x400000', said)
+        self.assertIn('ok     1 feature listed: cpufreq-epss', said)
+        self.assertIn('ok     boot { }: ./bench starts nothing on a phone whose fastboot is not "mido"', said)
+        self.assertNotIn('can be listed next: cpufreq-epss', said)          # (it is listed already)
+        self.assertTrue(said.endswith('phone: nothing left to do before the first boot (Documentation/porting.md)\n'))
+        # a description that is the package's name, and the README's form left as it was, are said, not counted
+        self.board('description = "Maker Model";', 'description = "phone";')
+        (self.dir / 'devices/phone/README.md').write_text((ROOT / 'arch/arm64/boot/dts/_template/README.md').read_text())
+        code, said, _ = self.tool('doctor', 'phone')
+        self.assertIn('description = "phone": the package\'s name', said)
+        self.assertIn('README.md is the template\'s form still', said)
+        self.assertIn('nothing left to do before the first boot', said)
+
+    def test_a_package_that_cannot_be_read_is_said_to_be(self):
+        self.board('min = <1>;', 'min = 1;')
+        code, said, _ = self.tool('doctor', 'phone')
+        self.assertEqual(code, 1)
+        self.assertIn('to do  board.dts: line ', said)
+        self.assertIn('the board file is not read, so nothing more is said', said)
+        self.assertNotIn('Step 2', said)
+
+
 class Format(unittest.TestCase):
     """The files' syntax (tools/boardfile.py): a device tree source's, a small part of it."""
 
@@ -2177,12 +2420,19 @@ class Repository(unittest.TestCase):
                 self.assertIn(f'| `{argument}` ', reference, f'{feature}: Documentation/boot-args.md has no {argument}=')
         self.assertEqual(sorted(set(boards.FEATURE_BOOTARGS) - {name for _, name in boards.feature_bits()}), [])
 
-    def test_the_repository_names_no_phone(self):
+    def test_the_repository_names_no_phone_but_those_its_readme_names(self):
         # phones are device packages, kept on the devices branch: what the repository tracks under
-        # arch/arm64/boot/dts/ is the emulator's board and the templates
+        # arch/arm64/boot/dts/ is the emulator's board, the templates, and the whole packages of the phones
+        # arch/arm64/boot/dts/README.md says this branch carries (and that README's translation)
         import files                    # (tools/, on the path: git's list, or a release's)
         tracked = files.listed(['arch/arm64/boot/dts'], root=ROOT)
-        self.assertEqual(sorted({name.split('/')[4] for name in tracked}), ['README.md', '_template', 'qemu-virt'])
+        readme = (ROOT / 'arch/arm64/boot/dts/README.md').read_text()
+        phones = sorted({name.split('/')[4] for name in tracked} - {'README.md', 'README.zh.md', '_template', 'qemu-virt'})
+        for phone in phones:
+            self.assertIn(f'`arch/arm64/boot/dts/{phone}`', readme, f'{phone} is tracked here and the README does not say so')
+            for part in ('board.dts', 'soc.dtsi', 'README.md'):
+                self.assertIn(f'arch/arm64/boot/dts/{phone}/{part}', tracked, f'{phone} is tracked without its {part}')
+        self.assertIn('qemu-virt', {name.split('/')[4] for name in tracked})
 
     def test_the_tests_phones_are_valid_packages(self):
         boards.MORE_DEVICES.append(ROOT / 'workbench/devices')

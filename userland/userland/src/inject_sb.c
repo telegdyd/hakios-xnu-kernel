@@ -87,9 +87,13 @@ say(const char *format, ...)
  * microseconds of mach_absolute_time, as the other "tl:" lines (tools/latency.py, tools/frames.py):
  *   tl: a WOKE COMMIT DONE
  * (a commit with nothing in it takes some microseconds; one that sends changes, a good deal more)
+ * In another program (LAYERS=NAME, root26-darwin.sh) the same, as "tl: o PID WOKE COMMIT DONE", for the turns that
+ * took 4 ms or more or whose commit took 1 ms or more: where an application's own main thread held its frames back
+ * (Settings' list stopped for 100 to 230 ms after a fling, the window server given nothing to draw)
  */
 #define CA_COMMIT_ORDER 2000000
 static uint64_t main_woke, commit_began;
+static bool main_other;
 static mach_timebase_info_data_t timebase;
 
 static uint64_t
@@ -106,7 +110,13 @@ main_loop_turn(__unused CFRunLoopObserverRef observer, CFRunLoopActivity activit
 	} else if (activity == kCFRunLoopBeforeWaiting && info == NULL) {
 		commit_began = now_us();
 	} else if (activity == kCFRunLoopBeforeWaiting && main_woke != 0) {
-		say("tl: a %llu %llu %llu\n", main_woke, commit_began, now_us());
+		uint64_t done = now_us();
+
+		if (!main_other) {
+			say("tl: a %llu %llu %llu\n", main_woke, commit_began, done);
+		} else if (done - main_woke >= 4000 || (commit_began >= main_woke && done - commit_began >= 1000)) {
+			say("tl: o %d %llu %llu %llu\n", getpid(), main_woke, commit_began, done);
+		}
 		main_woke = 0;
 	}
 }
@@ -133,6 +143,68 @@ watch_main_loop(void)
 		CFRunLoopAddObserver(CFRunLoopGetMain(), CFRunLoopObserverCreate(NULL, kCFRunLoopBeforeWaiting, true,
 		    CA_COMMIT_ORDER + 1, main_loop_turn, &after), kCFRunLoopCommonModes);
 	}
+}
+
+/*
+ * "rwtouch open BUNDLE": the application with that bundle identifier opened, by name and not by where its icon is
+ * (rc.jobs.fps tapped "the third row's second icon", which on this phone's home screen is Games, not Settings: the
+ * runs that were to measure Settings' list measured Games crashing and the home screen under the swipes). rwtouch
+ * writes the identifier to OPEN_REQUEST and posts com.hakios.open; LSApplicationWorkspace opens it, as a tap would.
+ */
+#define OPEN_REQUEST "/private/var/tmp/hakios-open"
+
+static void
+open_requested(void)
+{
+	char bundle[256];
+	int fd = open(OPEN_REQUEST, O_RDONLY);
+	ssize_t n = fd >= 0 ? read(fd, bundle, sizeof(bundle) - 1) : -1;
+	Class workspace = objc_getClass("LSApplicationWorkspace");
+	CFStringRef name;
+	BOOL opened = NO;
+
+	if (fd >= 0) {
+		close(fd);
+	}
+	while (n > 0 && (bundle[n - 1] == '\n' || bundle[n - 1] == ' ')) {
+		n--;
+	}
+	if (n <= 0 || workspace == Nil) {
+		say("hakios: open: nothing to open (%s: %s)\n", OPEN_REQUEST, workspace == Nil ? "no LSApplicationWorkspace" : "empty");
+		return;
+	}
+	bundle[n] = 0;
+	name = CFStringCreateWithCString(NULL, bundle, kCFStringEncodingUTF8);
+	if (name == NULL) {
+		return;
+	}
+	/* (LSApplicationWorkspace's answer inside SpringBoard was NO and nothing opened: SpringBoard's own way first,
+	 * -[UIApplication launchApplicationWithIdentifier:suspended:], which SpringBoard implements; then FrontBoard's
+	 * service, which SpringBoard serves) */
+	const char *how = "nothing";
+	id app = ((id (*)(Class, SEL))objc_msgSend)(objc_getClass("UIApplication"), sel_registerName("sharedApplication"));
+	SEL launch = sel_registerName("launchApplicationWithIdentifier:suspended:");
+	if (app != nil && ((BOOL (*)(id, SEL, SEL))objc_msgSend)(app, sel_registerName("respondsToSelector:"), launch)) {
+		opened = ((BOOL (*)(id, SEL, id, BOOL))objc_msgSend)(app, launch, (id)name, NO);
+		how = "launchApplicationWithIdentifier:suspended:";
+	}
+	Class fbs = objc_getClass("FBSSystemService");
+	if (!opened && fbs != Nil) {
+		id service = ((id (*)(Class, SEL))objc_msgSend)(fbs, sel_registerName("sharedService"));
+		SEL open = sel_registerName("openApplication:options:withResult:");
+		if (service != nil && ((BOOL (*)(id, SEL, SEL))objc_msgSend)(service, sel_registerName("respondsToSelector:"), open)) {
+			((void (*)(id, SEL, id, id, id))objc_msgSend)(service, open, (id)name, nil, nil);
+			opened = YES;           /* (asked: its answer comes later, to no one) */
+			how = "FBSSystemService";
+		}
+	}
+	id w = ((id (*)(Class, SEL))objc_msgSend)(workspace, sel_registerName("defaultWorkspace"));
+	if (!opened && w != nil) {
+		opened = ((BOOL (*)(id, SEL, id))objc_msgSend)(w, sel_registerName("openApplicationWithBundleID:"), (id)name);
+		how = "LSApplicationWorkspace";
+	}
+	say("hakios: open: %s %s (%s)\n", bundle, opened ? "opened" : "NOT opened", how);
+	CFRelease(name);
 }
 
 /* ---- methods of SpringBoard's classes, replaced --------------------------------------------------- */
@@ -217,6 +289,7 @@ setup_activation_state(id self, __unused SEL selector)
 
 /* -[SBSetupManager _setSetupRequiredReason:]: 0 = no need for the setup assistant */
 static void (*original_set_setup_required_reason)(id self, SEL selector, long reason);
+static int setup_wanted;                /* boot-arg setup=1: SpringBoard shows the setup assistant when it is not done */
 
 static void
 set_setup_required_reason(id self, SEL selector, long reason)
@@ -1960,6 +2033,21 @@ set_cell_visibility(id self, SEL selector, long cells, id visible, id prefetched
 
 	if (location != nil && CFGetTypeID((CFTypeRef)location) == CFStringGetTypeID() &&
 	    CFEqual((CFStringRef)location, CFSTR("SBIconLocationRoot"))) {
+		static unsigned told;
+		static int log_cells = -1;
+
+		/* (what the home screen's pages are asked, the first 32 times: the cell visibility -- 0 none culled, as
+		 * -_iconVisibilityAssertions makes it, or 1 by the index sets -- and how many cells each set has; an
+		 * application opened and closed makes and drops icon views here, sb_cells=1 says it) */
+		if (log_cells < 0) {
+			log_cells = boot_arg_is_set("sb_cells=1");
+		}
+		if (told < 32 && log_cells) {
+			told++;
+			say("hakios: sb_cells: list %p cells %ld, visible %lu, prefetched %lu\n", (void *)self, cells,
+			    visible ? ((unsigned long (*)(id, SEL))objc_msgSend)(visible, sel_registerName("count")) : 0ul,
+			    prefetched ? ((unsigned long (*)(id, SEL))objc_msgSend)(prefetched, sel_registerName("count")) : 0ul);
+		}
 		prefetched = every_cell;
 	}
 	original_set_cell_visibility(self, selector, cells, visible, prefetched);
@@ -2303,6 +2391,8 @@ hakios_springboard_init(void)
 		notify_register_dispatch("com.hakios.layers", &token, dispatch_get_main_queue(), ^(__unused int t) {
 			layers();
 		});
+		main_other = true;
+		watch_main_loop();
 		return;
 	}
 	/*
@@ -2343,8 +2433,19 @@ hakios_springboard_init(void)
 	activation = replace_method("SBLockdownManager", "_setupActivationState", 0x1c4bc8dfcUL, (IMP)setup_activation_state,
 	    NULL);
 	_dyld_register_func_for_add_image(image_added);         /* Siri's orb, whose framework comes late */
-	replace_method("SBSetupManager", "_setSetupRequiredReason:", 0x1c4cdd3a4UL, (IMP)set_setup_required_reason,
-	    (IMP *)&original_set_setup_required_reason);
+	/* boot-arg setup=1: the setup assistant ("Hello") as on an iPhone, when the purplebuddy state says it is not done
+	 * (a new data volume: the small image carries no such state, root26-darwin.sh SETUP=1). Metal draws it, and
+	 * activation is answered above and by mobileactivationd (libhakios-mad). Without it: refused, as before. */
+	{
+		char args[1024] = { 0 };
+		size_t size = sizeof(args) - 1;
+
+		setup_wanted = sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && strstr(args, "setup=1") != NULL;
+	}
+	if (!setup_wanted) {
+		replace_method("SBSetupManager", "_setSetupRequiredReason:", 0x1c4cdd3a4UL, (IMP)set_setup_required_reason,
+		    (IMP *)&original_set_setup_required_reason);
+	}
 	snapshot_format = replace_method_of_kind('+', "XBApplicationSnapshotManifestImpl", "_outputFormatForSnapshot:",
 	    0x1f1c91480UL, (IMP)snapshot_output_format, NULL);
 	plain_vibrancy();
@@ -2380,7 +2481,8 @@ hakios_springboard_init(void)
 	sb_clip_hold_install();
 	say("hakios: SpringBoard: activation %s, setup assistant %s, application snapshots %s, the side button's long press %s, "
 	    "battery level %s, battery state %s, poster switcher %s, telephony retry %s\n",
-	    activation ? "answered here" : "NOT replaced", original_set_setup_required_reason ? "refused" : "NOT replaced",
+	    activation ? "answered here" : "NOT replaced",
+	    setup_wanted ? "as on an iPhone (setup=1)" : original_set_setup_required_reason ? "refused" : "NOT replaced",
 	    snapshot_format ? "as JPEG" : "NOT changed", original_lock_long_press ? "checked" : "NOT checked",
 	    battery_lvl ? "from QG" : "NOT replaced", battery_st ? "from QG" : "NOT replaced",
 	    poster_switcher ? "not offered" : "NOT withheld",
@@ -2441,6 +2543,9 @@ hakios_springboard_init(void)
 	});
 	notify_register_dispatch("com.hakios.uistate", &token, dispatch_get_main_queue(), ^(__unused int t) {
 		ui_state();
+	});
+	notify_register_dispatch("com.hakios.open", &token, dispatch_get_main_queue(), ^(__unused int t) {
+		open_requested();
 	});
 	/*
 	 * Belt-and-suspenders unlock. The user can always swipe up to open the home screen -- that

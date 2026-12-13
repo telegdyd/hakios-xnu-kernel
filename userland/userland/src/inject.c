@@ -62,6 +62,30 @@ extern const void *_dyld_get_shared_cache_range(size_t *length);
 static uintptr_t slide;
 static int ws_turn_fd = STDERR_FILENO;
 
+/*
+ * Where the lines go: stderr, which a launchd job has as the console; in an application it is /dev/null
+ * (waitstack_app=Preferences said nothing at all), and there the console itself, as the Metal plug-in does
+ */
+static int
+say_out(void)
+{
+	static int fd = -1;
+
+	if (fd < 0) {
+		struct stat err, null;
+
+		fd = 2;
+		if (fstat(2, &err) == 0 && stat("/dev/null", &null) == 0 && S_ISCHR(err.st_mode) && err.st_rdev == null.st_rdev) {
+			int console = open("/dev/console", O_WRONLY | O_NOCTTY);
+
+			if (console >= 0) {
+				fd = console;
+			}
+		}
+	}
+	return fd;
+}
+
 static void
 say_to(int fd, const char *format, va_list ap)
 {
@@ -72,7 +96,7 @@ say_to(int fd, const char *format, va_list ap)
 	if (n > (int)sizeof(line) - 1) {
 		n = sizeof(line) - 1;
 	}
-	write(fd, line, (size_t)n);
+	write(fd == STDERR_FILENO ? say_out() : fd, line, (size_t)n);
 }
 
 static void
@@ -3087,7 +3111,7 @@ cp_bo_stats(uint64_t out[4])
 	cp_bo_known = stats != NULL;
 }
 
-/* where HakiosMetal's code is, looked for now and then until the window server has loaded it */
+/* where the Metal plug-in's code is, looked for now and then until the window server has loaded it */
 static void
 cp_find_plugin(void)
 {
@@ -3098,7 +3122,7 @@ cp_find_plugin(void)
 		const struct mach_header_64 *h = (const struct mach_header_64 *)_dyld_get_image_header(i);
 		const struct load_command *lc;
 
-		if (path == NULL || h == NULL || strstr(path, "/HakiosMetal") == NULL) {
+		if (path == NULL || h == NULL || strstr(path, "/ArcturusEngine") == NULL && strstr(path, "/HakiosMetal") == NULL) {
 			continue;
 		}
 		lc = (const struct load_command *)(h + 1);

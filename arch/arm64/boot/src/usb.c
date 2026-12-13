@@ -121,6 +121,9 @@ usb_wait(uint8_t endpoint)
 		    READ_SYSREG(CNTVCT_EL0) - loader_session_start >= (uint64_t)LOADER_SESSION_SECONDS * freq) {
 			reboot();
 		}
+		if (running_live != NULL) {
+			watch_stage(WATCH_USB_WAIT, endpoint);
+		}
 		USB->handle_event(&msg, &size, &data);
 		if (msg == UsbDeviceEventDeviceStateChange) {
 			usb_connected = (data.device_state == UsbDeviceStateConnected);
@@ -135,6 +138,9 @@ usb_wait(uint8_t endpoint)
 		}
 		if (READ_SYSREG(CNTVCT_EL0) - last_pet > freq) {
 			last_pet = READ_SYSREG(CNTVCT_EL0);
+			if (running_live != NULL) {
+				watch_stage(WATCH_USB_WDT, 0);
+			}
 			wdt_pet();
 		}
 	}

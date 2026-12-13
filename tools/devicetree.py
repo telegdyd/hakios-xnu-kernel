@@ -300,6 +300,26 @@ def first_stream(node):
     return found[:2] if len(found) >= 2 else None
 
 
+CONTROLLERS = {kind: re.compile(rf'qcom,(?!lpi-)[\w-]+-{kind}(-[\w-]+)?|qcom,{kind}-[\w-]+')
+               for kind in ('gcc', 'dispcc', 'gpucc', 'camcc', 'pinctrl')}
+
+
+def compatibles(text):
+    """{kind: the compatible string of the tree's node} for the SoC's clock controllers and its pin controller (gcc,
+    dispcc, gpucc, camcc, pinctrl), and 'codename': the chip's code name as its GCC's compatible says it (qcom,yupik-gcc:
+    yupik), the word Linux's and the vendor's file names use (gcc-yupik.c). What the tree does not have is not there."""
+    found = {}
+    for node in parse_dts(text).walk():
+        for string in strings(node.props.get('compatible')):
+            for kind, pattern in CONTROLLERS.items():
+                if pattern.fullmatch(string) and kind not in found:
+                    found[kind] = string
+    gcc = re.fullmatch(r'qcom,([\w-]+?)-gcc(-[\w-]+)?|qcom,gcc-([\w-]+)', found.get('gcc', ''))
+    if gcc:
+        found['codename'] = gcc[1] or gcc[3]
+    return found
+
+
 def from_dts(text, panel=None):
     """What a device tree says of a board, and what it leaves open. Returns (soc_values, board_values, notes)."""
     tree = parse_dts(text)
@@ -351,7 +371,13 @@ def from_dts(text, panel=None):
             soc.setdefault('clocks', {})['gcc'] = unit_address(node)
         if any(re.fullmatch(r'qcom,.*-pinctrl|qcom,.*-tlmm', c) for c in compatible) and 'gpio-controller' in node.props:
             reg = cells(node.props.get('reg'))
-            if len(reg) in (2, 4):              # one cell an address, or two
+            tiles = [name for name in strings(node.props.get('reg-names')) if name in ('north', 'south', 'east', 'west', 'center')]
+            if tiles:
+                # (Linux's pinctrl drivers of such a chip give each pin the tile it is in: GPIO n is not 0x1000 n into one)
+                notes.append(f'the pin controller {node.name} has its pins in tiles ({", ".join(tiles)}): pins {{ }} and '
+                             'board/tlmm.h know one block, GPIO n 0x1000 n into it, so pins { } is left out, and the part '
+                             'drivers that drive pins are not for this chip yet (Documentation/chipsets.md)')
+            elif len(reg) in (2, 4):              # one cell an address, or two
                 base, size = (reg[0], reg[1]) if len(reg) == 2 else (reg[0] << 32 | reg[1], reg[2] << 32 | reg[3])
                 # the vendor's trees give the whole 16 MiB block, in which the pins begin 1 MiB in; Linux's
                 # give the pins themselves

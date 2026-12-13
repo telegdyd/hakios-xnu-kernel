@@ -119,7 +119,8 @@ enum {
 	kMsmSubmitQueueNew      = 0x4a,
 	kMsmSubmitQueueClose    = 0x4b,
 	kMsmSubmitQueueQuery    = 0x4c,
-	kHakiosUserMemory      = 0x7b,         /* ours: pages of the caller's own as a buffer (Linux's userptr: hakios-metal, Turnip) */
+	kHakiosBootProgress    = 0x7a,         /* ours: how far the window server's shaders are, for the boot screen's bar */
+	kHakiosUserMemory      = 0x7b,         /* ours: pages of the caller's own as a buffer (Linux's userptr: arcturus-engine, Turnip) */
 	kHakiosHost            = 0x7c,         /* ours: pages of the caller's own memory as a buffer (Metal's no-copy buffers) */
 	kHakiosGPUWorked       = 0x7d,         /* ours: how long the 3D core itself has worked, and on how many */
 	kHakiosSurface         = 0x7e,         /* ours: an IOSurface's memory as a buffer */
@@ -210,6 +211,12 @@ struct hakios_show {
 	uint64_t pixels;
 	uint32_t width, height, rowBytes, pad;
 };
+/* kHakiosBootProgress: DONE of EXPECTED of the window server's shaders, looked up or compiled before its first frame:
+ * the bar under the boot logo (osfmk/console/video_console.c, hakios_boot_progress; nothing where there is none) */
+struct hakios_boot_progress {
+	uint32_t done, expected;
+};
+extern "C" void hakios_boot_progress(uint32_t done, uint32_t expected);
 /*
  * kHakiosGPUWorked: the GPU's own side of a measurement a program makes with its own clock.
  *
@@ -303,6 +310,7 @@ static bool gGPUCached;                         /* boot-arg gpu_cached=1 */
 extern "C" uint32_t hakios_gpu_fair_ms;       /* (board/adreno.c, where sysctl kern.hakios.gpu_fair_ms changes it) */
 #define gGPUFairMs hakios_gpu_fair_ms
 extern "C" void hakios_cputop_start(void);
+extern "C" void hakios_display_poll_settle(void);
 static uint64_t gGPUFairWaits, gGPUFairWaited;  /* submissions that waited so, and for how long together (absolute time) */
 static TUNABLE(uint32_t, gGPUClientSnapshot, "gpu_client_snapshot", 1);
 static bool gGPUSaidSetIova;                    /* MSM_INFO_SET_IOVA has been refused out loud once */
@@ -354,12 +362,12 @@ gpuWait(uint32_t fence, uint64_t milliseconds)
 	bool fallback = false;
 
 	nanoseconds_to_absolutetime(milliseconds * NSEC_PER_MSEC, &patience);
-	for (bool waited = false;; waited = true) {
+	for (uint32_t iter = 0;; iter++) {
 		if (hakios_gpu_done(fence)) {
 			if (fallback) {
 				gGPUIRQFallbacks++;
 			}
-			if (waited) {
+			if (iter != 0) {
 				gGPUStat.waits++;
 				gGPUStat.waiting += mach_absolute_time() - began;
 			}
@@ -402,8 +410,10 @@ gpuWait(uint32_t fence, uint64_t milliseconds)
 				}
 			}
 		} else {
+			const uint32_t askUs = iter < 8 ? 50 : iter < 16 ? 100 : GPU_ASK_AGAIN_US;
+
 			IOLockUnlock(gGPULock);
-			delay_for_interval(GPU_ASK_AGAIN_US, NSEC_PER_USEC);
+			delay_for_interval(askUs, NSEC_PER_USEC);
 			IOLockLock(gGPULock);
 		}
 	}
@@ -477,7 +487,7 @@ MiniIOSurfaceForProcessors(MiniIOSurface * surface)
  * of three processors a frame for 1125 x 2436 into 1080 x 2412, 21 MB through their caches, and a GPU submission that
  * draws into a surface being copied waits for the copy (shownReading). Here the GPU's 2D engine does it, bilinear, in the
  * same ring as and after what was drawn into the surfaces: a submission of a few hundred words of the kernel's own, as
- * hakios-metal's encodeCopy() does a scaled copy on the A730 (render.cpp), with turnip's r2d_* (tu_clear_blit.cc) for
+ * arcturus-engine's encodeCopy() does a scaled copy on the A730 (render.cpp), with turnip's r2d_* (tu_clear_blit.cc) for
  * what that does not write.
  *
  * The A7XX's (gen 7) registers only: the A6XX's 2D source registers are elsewhere and it is not tried (0: the processor
@@ -1005,7 +1015,7 @@ presentTarget(uint64_t panelPhys, uint32_t panelRowBytes, uint32_t panelWidth, u
 /*
  * One blit of the 2D engine, 32-bit pixels as they are (bilinear when the two rectangles differ in size): from a
  * rectangle of SW x SH pixels at SX, SY of memory at SRC (rows SPITCH bytes apart, W x H of them there) to one of DW x DH
- * at DX, DY of memory at DST (DPITCH). hakios-metal's encodeCopy(), the registers in its order.
+ * at DX, DY of memory at DST (DPITCH). arcturus-engine's encodeCopy(), the registers in its order.
  */
 static void
 pm4Blit(struct present_stream * st, uint64_t src, uint32_t spitch, uint32_t w, uint32_t h, uint32_t sx, uint32_t sy, uint32_t sw,
@@ -1309,7 +1319,7 @@ MiniIOSurfacePresent(const struct MiniIOSurfacePresentLayer * layers, unsigned c
 	pm4Reg(&st, R2D_GRAS_BLIT_CNTL, R2D_BLIT_CNTL);
 	pm4Reg(&st, R2D_SP_DST_FORMAT_A7XX, R2D_FMT_8888 << 3 | 0xfu << 12);
 	/*
-	 * (TPL1_2D_SRC_CNTL, which turnip writes TYPE 2D for an image's blit, is left as it is: hakios-metal's 2D copies on
+	 * (TPL1_2D_SRC_CNTL, which turnip writes TYPE 2D for an image's blit, is left as it is: arcturus-engine's 2D copies on
 	 * this A730 never write it, and Metal's next submission is not to find it changed. If the picture comes out wrong,
 	 * boot-arg fb_gpu=2 writes it.)
 	 */
@@ -2958,11 +2968,14 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 		if (!reading) {
 			break;
 		}
-		if (waited == 0) {
+		if (waited == 1) {
 			gGPUStat.shownWaits++;
 		}
 		IOLockUnlock(gGPULock);
-		delay_for_interval(100, NSEC_PER_USEC);
+		if (waited != 0) {
+			delay_for_interval(100, NSEC_PER_USEC);
+		}
+		hakios_display_poll_settle();
 		IOLockLock(gGPULock);
 	}
 	if (gGPUFairMs != 0 && fYields && fLastFence != 0 && !hakios_gpu_done(fLastFence)) {
@@ -3130,7 +3143,7 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 	 * The surfaces named are being drawn into, or read, until this submission is done: the
 	 * display's driver waits for that before it puts one on the panel (MiniIOSurfaceDrawn()).
 	 * A surface's "drawn" mark is the last submission that WRITES it, where the client says
-	 * which (hakios-metal does: an attachment or a copy's destination is written, a texture read).
+	 * which (arcturus-engine does: an attachment or a copy's destination is written, a texture read).
 	 * Marked by a read too, a surface that a later submission only read looked drawn again when
 	 * it was swapped before its own frame's submission had come (show() waits for a newer mark
 	 * only when there is none), and the panel showed a picture some frames old: a dismissed alert
@@ -3347,6 +3360,7 @@ HakiosGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
 		struct hakios_user_memory user;
 		struct hakios_show show;
 		struct hakios_worked worked;
+		struct hakios_boot_progress progress;
 	} r;
 	size_t size = args->structureInputSize;
 	struct gpu_buffer * b;
@@ -3484,6 +3498,9 @@ HakiosGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
 	}
 	case kHakiosShow:
 		ret = show(&r.show);
+		break;
+	case kHakiosBootProgress:
+		hakios_boot_progress(r.progress.done, r.progress.expected);
 		break;
 	case kHakiosHost:
 		ret = hostBuffer(&r.host);

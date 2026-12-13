@@ -60,6 +60,7 @@ struct dsi_model {
 struct clock_model {
 	uint32_t gcc_disp_ahb, gcc_hf_axi, gcc_sf_axi, gdsc, ahb;
 	uint32_t gdsc_offset, ahb_offset;
+	bool ahb_stuck;                         /* the display registers' clock does not come on when asked */
 } c;
 
 static void
@@ -350,7 +351,7 @@ hakios_test_wr(vm_offset_t a, uint32_t v)
 		return;
 	}
 	if (a == DISPCC_BASE + c.ahb_offset) {
-		c.ahb = v & 1 ? v & ~0x80000000u : v | 0x80000000u;     /* on when asked */
+		c.ahb = v & 1 && !c.ahb_stuck ? v & ~0x80000000u : v | 0x80000000u;     /* on when asked */
 		return;
 	}
 	if (m.display_power && a >= DISPCC_BASE && a < DISPCC_BASE + 0x20000u) {
@@ -672,6 +673,27 @@ display_unpowered(void)
 	CHECK(m.accesses == 0, "%u accesses to an unpowered block", m.accesses);
 	CHECK(strcmp(get_string("backend"), "none") == 0, "%s", get_string("backend"));
 	CHECK(!(c.gcc_disp_ahb & 1), "GCC's display bus clock, turned on to look, put back off: %#x", c.gcc_disp_ahb);
+}
+
+/*
+ * The display registers' clock does not come on: nothing behind it read, and both clocks turned on to reach it put
+ * back as found -- GCC's display bus clock was left on
+ */
+static void
+display_clock_stays_off(void)
+{
+	uint32_t gcc_found, ahb_found;
+
+	phone("phone-cmd", false);
+	c.ahb_stuck = true;
+	gcc_found = c.gcc_disp_ahb, ahb_found = c.ahb;
+	boot_args = "backlight=2";
+	hakios_backlight_init();
+	usleep(100000);
+	CHECK(m.accesses == 0, "%u accesses behind a clock that is off", m.accesses);
+	CHECK(strcmp(get_string("backend"), "none") == 0, "%s", get_string("backend"));
+	CHECK(c.ahb == ahb_found, "the display registers' clock as found: %#x, not %#x", c.ahb, ahb_found);
+	CHECK(c.gcc_disp_ahb == gcc_found, "GCC's display bus clock as found: %#x, not %#x", c.gcc_disp_ahb, gcc_found);
 }
 
 static void
@@ -1198,7 +1220,7 @@ main(int argc, char **argv)
 		{ "lit_again_after_a_failed_send", lit_again_after_a_failed_send }, { "dark_once_told", dark_once_told },
 		{ "quiesce_after_broken", quiesce_after_broken }, { "controller_error", controller_error },
 		{ "soft_unknown_board", soft_unknown_board }, { "asked_just_before_it_sleeps", asked_just_before_it_sleeps }, { "automatic", automatic_brightness },
-		{ "display_power", display_power }, { "display_power_sleep_wake", display_power_sleep_wake }, { "display_power_quiesce", display_power_quiesce }, { "soft_power", soft_power },
+		{ "display_power", display_power }, { "display_power_sleep_wake", display_power_sleep_wake }, { "display_power_quiesce", display_power_quiesce }, { "soft_power", soft_power }, { "display_clock_stays_off", display_clock_stays_off },
 		{ "backend_from_boot_arg", backend_from_boot_arg }, { "incomplete_profile", incomplete_profile }, { "no_controller", no_controller },
 		{ "no_range", no_range }, { "lowest_is_dark", lowest_is_dark }, { "one_byte_too_few", one_byte_too_few },
 		{ "least_significant_first", least_significant_first }, { "held_by_the_thermal_cap", held_by_the_thermal_cap },

@@ -1010,6 +1010,8 @@ class IOMobileFramebuffer : public IOService
 
 public:
 	IOLock *        fLock;
+	IOLock *        fFlipLock;
+	bool            fFlipQuiescing;
 	uint8_t *       fBase;                  /* the boot framebuffer: the panel */
 	uint8_t *       fBackBuffer;            /* RAM backbuffer for tear-free double buffering */
 	IOBufferMemoryDescriptor * fBackBufferDescriptor;
@@ -1228,6 +1230,7 @@ public:
 	void record(MiniIOSurface * s);
 	void flipStart(void);
 	unsigned flipBack(void);
+	bool pollFlipSettle(void);
 	void flipSettle(void);
 	void flipShow(unsigned buffer);
 	void flipShowSurface(MiniIOSurface * s, uint64_t address);
@@ -1463,6 +1466,7 @@ IOMobileFramebuffer::start(IOService * provider)
 		return false;
 	}
 	fLock = IOLockAlloc();
+	fFlipLock = IOLockAlloc();
 	fSwapLock = IOLockAlloc();
 	bzero(fLayers, sizeof(fLayers));        /* no layer yet */
 	if (kernel_thread_start(&IOMobileFramebuffer::presenterMain, this, &thread) != KERN_SUCCESS) {
@@ -1846,10 +1850,51 @@ IOMobileFramebuffer::pipeUnscaled(void)
  * go (its shownReading down: the GPU may draw into it again). One flip is outstanding at most, so the next frame can go
  * into any buffer but the one on the panel. With the lock held.
  */
+bool
+IOMobileFramebuffer::pollFlipSettle(void)
+{
+	MiniIOSurface * drop = NULL;
+
+	if (fFlipQuiescing || fFlipLock == NULL || !fGraphics || fScanCount == 0 || fCtlRegs == NULL) {
+		return false;
+	}
+	IOLockLock(fFlipLock);
+	if (fPending != FLIP_NONE || fPendingSurface != NULL) {
+		hakios_mmio_watch("ctl0 CTL_FLUSH (pollFlipSettle)", fCtlPhys + CTL_FLUSH);
+		const bool taken = (fCtlRegs[CTL_FLUSH / 4] & (1u << fFlipBit)) == 0;
+		hakios_mmio_watch(NULL, 0);
+		if (taken) {
+			if (fFrontSurface != NULL) {
+				OSDecrementAtomic((volatile SInt32 *) &fFrontSurface->shownReading);
+				drop = fFrontSurface;
+			}
+			fFront = fPending;
+			fFrontSurface = fPendingSurface;
+			fPending = FLIP_NONE;
+			fPendingSurface = NULL;
+		}
+	}
+	IOLockUnlock(fFlipLock);
+	if (drop != NULL) {
+		MiniIOSurfaceDrop(drop);
+		return true;
+	}
+	return false;
+}
+
 void
 IOMobileFramebuffer::flipSettle(void)
 {
-	if (fPending != FLIP_NONE || fPendingSurface != NULL) {
+	bool pending = false;
+
+	if (!fFlipQuiescing && fFlipLock != NULL) {
+		IOLockLock(fFlipLock);
+		pending = fPending != FLIP_NONE || fPendingSurface != NULL;
+		IOLockUnlock(fFlipLock);
+	} else {
+		pending = fPending != FLIP_NONE || fPendingSurface != NULL;
+	}
+	if (pending) {
 		bool taken = false;
 
 		for (uint32_t waited = 0; waited < 250 && !taken; waited++) {          /* (25 ms: three refreshes) */
@@ -1861,14 +1906,26 @@ IOMobileFramebuffer::flipSettle(void)
 			}
 		}
 		fStatFlushLate += !taken;
-		if (fFrontSurface != NULL) {
-			OSDecrementAtomic((volatile SInt32 *) &fFrontSurface->shownReading);
-			MiniIOSurfaceDrop(fFrontSurface);
+		MiniIOSurface * drop = NULL;
+		if (!fFlipQuiescing && fFlipLock != NULL) {
+			IOLockLock(fFlipLock);
 		}
-		fFront = fPending;
-		fFrontSurface = fPendingSurface;
-		fPending = FLIP_NONE;
-		fPendingSurface = NULL;
+		if (fPending != FLIP_NONE || fPendingSurface != NULL) {
+			if (fFrontSurface != NULL) {
+				OSDecrementAtomic((volatile SInt32 *) &fFrontSurface->shownReading);
+				drop = fFrontSurface;
+			}
+			fFront = fPending;
+			fFrontSurface = fPendingSurface;
+			fPending = FLIP_NONE;
+			fPendingSurface = NULL;
+		}
+		if (!fFlipQuiescing && fFlipLock != NULL) {
+			IOLockUnlock(fFlipLock);
+		}
+		if (drop != NULL) {
+			MiniIOSurfaceDrop(drop);
+		}
 	}
 	/* the interface starved since the last look (its underrun): counted, and in the first frames after the first flips the
 	 * sign that the controller cannot fetch this kernel's memory -- flipping undone */
@@ -1931,8 +1988,14 @@ IOMobileFramebuffer::flipShow(unsigned buffer)
 {
 	pipeUnscaled();
 	flushAddress(fPipeRegs, fCtlRegs, fPipePhys, fCtlPhys, fScanPhys[buffer], fFlipBit, fIntfIndex);
+	if (!fFlipQuiescing && fFlipLock != NULL) {
+		IOLockLock(fFlipLock);
+	}
 	fPending = buffer;
 	fPendingSurface = NULL;
+	if (!fFlipQuiescing && fFlipLock != NULL) {
+		IOLockUnlock(fFlipLock);
+	}
 	fStatScanFlips++;
 	loader_screen_shown(fScanPhys[buffer]);
 }
@@ -1950,8 +2013,14 @@ IOMobileFramebuffer::flipShowSurface(MiniIOSurface * s, uint64_t address)
 	OSIncrementAtomic((volatile SInt32 *) &held->shownReading);
 	pipeScaled(held);
 	flushAddress(fPipeRegs, fCtlRegs, fPipePhys, fCtlPhys, address, fFlipBit, fIntfIndex);
+	if (!fFlipQuiescing && fFlipLock != NULL) {
+		IOLockLock(fFlipLock);
+	}
 	fPending = FLIP_NONE;
 	fPendingSurface = held;
+	if (!fFlipQuiescing && fFlipLock != NULL) {
+		IOLockUnlock(fFlipLock);
+	}
 	fStatScanFlips++;
 	fStatScanned++;
 	/* (the loader's screenshot is of this surface then, at its own size: "oem screenshot") */
@@ -2001,6 +2070,7 @@ IOMobileFramebuffer::flipQuiesce(void)
 	if (fScanCount == 0) {
 		return;
 	}
+	fFlipQuiescing = true;
 	surface = fPendingSurface != NULL ? fPendingSurface : fPending == FLIP_NONE ? fFrontSurface : NULL;
 	shown = fPending != FLIP_NONE ? fPending : fFront;
 	if (surface != NULL) {
@@ -2029,6 +2099,14 @@ IOMobileFramebuffer::flipQuiesce(void)
 	fBase = fFlipVirt[0];
 	fScanCount = 0;
 	loader_screen_shown(0);
+}
+
+extern "C" void
+hakios_display_poll_settle(void)
+{
+	if (gFlipping != NULL) {
+		gFlipping->pollFlipSettle();
+	}
 }
 
 extern "C" void
@@ -3861,11 +3939,11 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 		for (slot = 0; slot < SHOWN_SLOTS && fShown[slot].sid != s->sid; slot++) {
 		}
 		if (slot < SHOWN_SLOTS && fShown[slot].drawn == s->drawn && s->drawn != 0) {
-			uint64_t waited = 0;
+			uint64_t waitedUs = 0;
 
-			while (s->drawn == fShown[slot].drawn && waited < SWAP_NEW_MS) {
-				IOSleep(1);
-				waited++;
+			while (s->drawn == fShown[slot].drawn && waitedUs < SWAP_NEW_MS * 1000) {
+				delay_for_interval(200, NSEC_PER_USEC);
+				waitedUs += 200;
 			}
 			fStatStale++;
 			if (s->drawn == fShown[slot].drawn) {
@@ -3877,6 +3955,9 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 			fShown[slot].sid = s->sid;
 		}
 		fShown[slot].drawn = s->drawn;
+	}
+	if (fScanCount != 0 && fGraphics) {
+		pollFlipSettle();
 	}
 	for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
 		if (surfaces[layer] != NULL && !MiniIOSurfaceDrawn(surfaces[layer], SWAP_GPU_MS)) {
@@ -4977,7 +5058,7 @@ publishDisplayNode(void)
  * over by both, which leaves CoreAnimation with its software renderer, as before.
  *
  * With boot-arg metal=1 the service names our Metal plug-in from the start: MetalPluginName
- * "HakiosMetal", MetalPluginClassName "HakiosMetalDevice" (components/metal/plugin/plugin/HakiosMetalCA.m, installed as
+ * "HakiosMetal", MetalPluginClassName "ArcturusDevice" (graphics/arcturus/runtime/ArcturusEngineCA.m, installed as
  * /System/Library/Extensions/HakiosMetal.bundle), and a program that asks Metal for a device gets
  * ours -- CoreAnimation in backboardd among them, which then draws the screen with the GPU. A user
  * process may also remove the two, or put them back as they were (setProperties below): removing
@@ -4989,9 +5070,11 @@ publishDisplayNode(void)
 /* Metal's step 2 reads exactly these two, in this order, off this service (docs/metal.md 1). */
 #define kAcceleratorPluginNameKey      "MetalPluginName"
 #define kAcceleratorPluginClassNameKey "MetalPluginClassName"
-/* ... and the only values they take here: our plug-in's (components/metal/plugin) */
+/* ... and the only values they take here: Arcturus Engine's plug-in (graphics/arcturus/runtime).
+ * Keep kAcceleratorPluginName as "HakiosMetal" so existing flashed system volumes (/System/Library/Extensions/HakiosMetal.bundle)
+ * resolve via /hakios/lib/HakiosMetal.bundle -> ArcturusEngine.bundle and instantiate ArcturusDevice. */
 #define kAcceleratorPluginName         "HakiosMetal"
-#define kAcceleratorPluginClassName    "HakiosMetalDevice"
+#define kAcceleratorPluginClassName    "ArcturusDevice"
 
 static bool gAcceleratorTakesProperties;        /* boot-arg metal=1 */
 
@@ -5077,7 +5160,7 @@ IOAcceleratorES::setProperties(OSObject * properties)
 		OSString * value = OSDynamicCast(OSString, dict->getObject(key));
 
 		if (value == NULL) {
-			IOLog("IOAcceleratorES: refusing \"%s\" from %s: Metal reads it as a CFString\n",
+			IOLog("IOAcceleratorES: refusing \"%s\" from %s: ArcturusEngine reads it as a CFString\n",
 			    key->getCStringNoCopy(), who);
 			keys->release();
 			return kIOReturnBadArgument;
@@ -5116,17 +5199,21 @@ publishAccelerator(IOService * provider)
 {
 	IOAcceleratorES * accelerator = OSTypeAlloc(IOAcceleratorES);
 	uint32_t metal = 0;
+	bool hasMetal = PE_parse_boot_argn("metal", &metal, sizeof(metal)) && metal != 0;
+	bool hasArcturus = !hasMetal && PE_parse_boot_argn("arcturus", &metal, sizeof(metal)) && metal != 0;
 
-	gAcceleratorTakesProperties = PE_parse_boot_argn("metal", &metal, sizeof(metal)) && metal != 0;
+	gAcceleratorTakesProperties = hasMetal || hasArcturus;
 	if (accelerator != NULL && accelerator->init() && accelerator->attach(provider)) {
 		accelerator->setName("sgx");
+		accelerator->setProperty("ArcturusEngineVersion", "2.0-arcturus");
 		/* (before registerService: whoever finds the service finds it with them) */
 		if (gAcceleratorTakesProperties) {
 			accelerator->setProperty(kAcceleratorPluginNameKey, kAcceleratorPluginName);
 			accelerator->setProperty(kAcceleratorPluginClassNameKey, kAcceleratorPluginClassName);
 			/* the first line to look for in the log of such a boot */
-			IOLog("IOAcceleratorES: metal=%u: Metal's plug-in is HakiosMetal (HakiosMetalDevice); user space may "
-			    "remove or restore " kAcceleratorPluginNameKey " and " kAcceleratorPluginClassNameKey "\n", metal);
+			IOLog("ArcturusEngine: %s=%u: bound ArcturusDevice via ArcturusEngine.bundle; "
+			    "user space may remove or restore " kAcceleratorPluginNameKey " and " kAcceleratorPluginClassNameKey "\n",
+			    hasArcturus ? "arcturus" : "metal", metal);
 		}
 		accelerator->registerService();
 	}

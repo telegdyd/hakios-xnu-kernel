@@ -12,6 +12,8 @@
 #   bench screenshot [F]   the phone's screen as a PNG (default logs/screen.png); during a run too
 #   bench recording [F]    the screen recording the last run made (rec_secs=N), as a video
 #   bench sound [F]        the sound the last run recorded (rec_sound=N), as a WAV file
+#   bench out [F]          what the last run wrote into /dev/hakios-out (out_mb=N, init/to_bench.c), raw
+#                       (default logs/out.raw; darwin/tools/bench-out.py makes files of it)
 #   bench stop             end the run in progress (the kernel returns as when its time is up)
 #   bench selftest         only the kernel-to-loader return path
 #   bench hang             make the loader hang on purpose: tests the watchdog
@@ -78,7 +80,7 @@ import sys
 sys.path.insert(0, 'tools')
 import boards
 name = sys.argv[1] or None
-found = {n: b for n, b in boards.load()[1].items() if 'uefi' in b}
+found = {n: b for n, b in boards.usable(name, 'bench')[1].items() if 'uefi' in b}
 if name is None:
     if len(found) != 1:
         sys.exit('bench: which phone? BENCH_BOARD=NAME (here: ' + (', '.join(sorted(found)) or
@@ -126,7 +128,13 @@ state() {
 	device) echo android ;;
 	recovery | sideload | rescue) echo recovery ;;
 	unauthorized) echo unauthorized ;;
-	*) echo absent ;;
+	*)	# (Android with USB debugging off is on USB all the same, as a Xiaomi phone's MTP: vendor 0x2717, which adb
+		# does not see -- told apart from a phone that is off, which is not on USB at all)
+		if command -v ioreg > /dev/null && ioreg -p IOUSB -l -w0 2> /dev/null | grep -q '"idVendor" = 10007'; then
+			echo android-noadb
+		else
+			echo absent
+		fi ;;
 	esac
 }
 describe() {
@@ -138,6 +146,7 @@ describe() {
 	android) echo "in Android: bench enter takes it to its bootloader and starts the loader" ;;
 	recovery) echo "in recovery: adb reboot bootloader, then bench enter" ;;
 	unauthorized) echo "in Android, but this computer is not allowed on adb: accept the prompt on the phone's screen" ;;
+	android-noadb) echo "in Android with USB debugging off (seen on USB as MTP only): turn USB debugging on in Developer options, and bench takes it to its bootloader from then on; or hold power and volume down" ;;
 	absent) echo "not on USB: off, on its logo, or on another cable" ;;
 	esac
 }
@@ -158,7 +167,7 @@ recover_phone() {
 			case "$s" in
 			fastboot) say "the phone is back in its bootloader (BENCH_HOME=fastboot)"; return 0 ;;
 			android) say "the phone came up in Android: sending it to its bootloader"; adb reboot bootloader ;;
-			loader*) fb reboot > /dev/null ;;
+			loader*) fb reboot-bootloader > /dev/null ;;
 			esac
 		else
 			case "$s" in
@@ -408,9 +417,15 @@ fresh() {
 	fi
 	[ -s "$PHONE.ramdisk" ] && IFS=$'\t' read -r rwho rwhat rsize < "$PHONE.ramdisk"
 	say "a kernel has run in this session of the loader: the phone is restarted, and the loader started anew"
-	fb reboot > /dev/null
 	rm -f "$PHONE.ours"
-	wait_for android 120 || true
+	if [ "${BENCH_HOME:-android}" = fastboot ]; then
+		# (into the phone's own fastboot: where Android is gone a plain restart ends on nothing that answers USB)
+		fb reboot-bootloader > /dev/null
+		wait_for fastboot 120 || true
+	else
+		fb reboot > /dev/null
+		wait_for android 120 || true
+	fi
 	enter || return 1
 	if [ -n "${rwhat:-}" ] && [ ! -s "$PHONE.ramdisk" ]; then
 		[ -f "$rwhat" ] || { say "the resident image $rwhat is not here to send again" >&2; return 1; }
@@ -497,6 +512,8 @@ recording) fetch_staged "oem recording" logs/recording.raw "recording (rec_secs=
 	tools/recording.py logs/recording.raw "${2:-logs/recording.mp4}" && rm -f logs/recording.raw ;;
 sound) fetch_staged "oem sound" logs/sound.raw "sound recording (rec_sound=N)" &&
 	"arch/arm64/boot/dts/$BOARD/legacy/tools/sound.py" logs/sound.raw "${2:-logs/sound.wav}" && rm -f logs/sound.raw ;;
+out) fetch_staged "oem sound" "${2:-logs/out.raw}" "files (out_mb=N and to_bench)" &&
+	say "$(wc -c < "${2:-logs/out.raw}") bytes in ${2:-logs/out.raw}" ;;
 stop) not_anothers_run stop && fb oem stop | grep -q OKAY && say "asked the kernel to come back" ;;
 memmap) enter && fb oem memmap > /dev/null && fetch_log logs/loader.log && sed -n '/^memory map/,$p' logs/loader.log ;;
 hang) enter && fb oem hang; say "waiting for the watchdog..."; t0=$(date +%s)

@@ -346,6 +346,24 @@ diff --git a/osfmk/kern/processor.c b/osfmk/kern/processor.c
  TUNABLE(bool, enable_processor_exit, "processor_exit", true);
  #else
  TUNABLE(bool, enable_processor_exit, "processor_exit", false);
+diff --git a/osfmk/kern/recount.c b/osfmk/kern/recount.c
+--- a/osfmk/kern/recount.c
++++ b/osfmk/kern/recount.c
+@@ -160,7 +160,13 @@ recount_startup(void)
+ 	for (unsigned int i = 0; i < cpu_count; i++) {
+ 		cpu_kind_bits |= 1 << _topo_cpu_kinds[i];
+ 	}
+-	_recount_cpu_kind_count = __builtin_popcount(cpu_kind_bits);
++	/*
++	 * HakiOS: the tracks are indexed by the kind's number (RCT_CPU_EFFICIENCY is 1 whatever is running), so as
++	 * many as the highest kind's number and one. Counting the kinds present gave 1 when only efficiency cores
++	 * run (cpus=1 on a phone whose first core is a small one), and the first thread's time was written past
++	 * its one-track element, into the next: "element modified after free" in the tracks' zone.
++	 */
++	_recount_cpu_kind_count = cpu_kind_bits ? 32 - __builtin_clz(cpu_kind_bits) : 1;
+ 	assertf(_recount_cpu_kind_count <= RECOUNT_CPU_KIND_COUNT,
+ 	    "detected number of CPU kinds (%u) greater-than expected (%u), from bits 0x%x",
+ 	    _recount_cpu_kind_count, RECOUNT_CPU_KIND_COUNT, cpu_kind_bits);
 diff --git a/osfmk/kern/sched.h b/osfmk/kern/sched.h
 --- a/osfmk/kern/sched.h
 +++ b/osfmk/kern/sched.h
@@ -836,14 +854,14 @@ diff --git a/osfmk/kern/sched_prim.h b/osfmk/kern/sched_prim.h
 diff --git a/osfmk/kern/startup.c b/osfmk/kern/startup.c
 --- a/osfmk/kern/startup.c
 +++ b/osfmk/kern/startup.c
-@@ -160,6 +160,7 @@ extern void mbuf_tag_init(void);
- #include <security/mac_mach_internal.h>
+@@ -161,6 +161,7 @@ extern void mbuf_tag_init(void);
  #if CONFIG_VNGUARD
  extern void vnguard_policy_init(void);
+ #endif
 +extern void minimac_policy_init(void);
  #endif
- #endif
  
+ #if HYPERVISOR
 @@ -834,6 +835,9 @@ kernel_bootstrap_thread(void)
  	kernel_bootstrap_log("vnguard_policy_init");
  	vnguard_policy_init();

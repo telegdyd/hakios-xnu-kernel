@@ -4,6 +4,9 @@
   tools/boards.py list                 the boards, one a line
   tools/boards.py show BOARD           one board with its SoC's values filled in
   tools/boards.py status BOARD         what the board has on, what it could turn on, what the rest waits for
+  tools/boards.py doctor BOARD         a package being started, by the steps of Documentation/porting.md: what is
+                                       there, what is left to fill in, what comes next; non-zero while
+                                       tools/boards.py check refuses it
   tools/boards.py check                validate every file; non-zero exit and the reasons if one is wrong
   tools/boards.py gen [--out DIR]      write the tables the code is built with, for the boards that are there:
                                        the kernel's (board_table.h), the loader's (platforms.h) and
@@ -38,7 +41,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import boardfile  # noqa: E402
-from devicetree import from_dts  # noqa: E402  (what a device tree says of a board: tools/devicetree.py)
+from devicetree import compatibles, from_dts  # noqa: E402  (what a device tree says of a board: tools/devicetree.py)
 
 ROOT = Path(__file__).resolve().parents[1]
 DEVICES = ROOT / 'arch/arm64/boot/dts'
@@ -409,6 +412,17 @@ def touch_i2c_extras(wired):
     return out
 
 
+def perhaps(word, choices):
+    """', perhaps "X"' (or "X" or "Y") when WORD looks like a slip of one or two of CHOICES; '' when none is close."""
+    import difflib
+    choices = list(choices)
+    lower = {choice.lower(): choice for choice in choices}
+    found = [lower[match] for match in difflib.get_close_matches(word.lower(), list(lower), n=2, cutoff=0.6)]
+    if not found:
+        found = [choice for choice in choices if choice.lower().startswith(word.lower())][:2] if len(word) > 2 else []
+    return ', perhaps ' + ' or '.join(f'"{choice}"' for choice in sorted(found)) if found else ''
+
+
 def feature_bits():
     """The features the kernel knows, HAKIOS_HAS_* of board/board.h: [(bit, name as board.dts spells it)]."""
     found = re.findall(r'^\s*HAKIOS_HAS_([A-Z0-9_]+)\s*=\s*1u(?:ll)?\s*<<\s*(\d+)', BOARD_HEADER.read_text(), re.M)
@@ -622,7 +636,7 @@ def check_table(where, table, schema, problems):
         if isinstance(value, dict):
             continue
         if key not in schema:
-            problems.add(where, f'unknown key "{key}" (known: {", ".join(sorted(schema))})')
+            problems.add(where, f'unknown key "{key}"{perhaps(key, schema)} (known: {", ".join(sorted(schema))})')
             continue
         kind = schema[key][0]
         if isinstance(kind, list) and isinstance(kind[0], dict):
@@ -662,7 +676,8 @@ def check_file(path, data, schema, problems):
         if not isinstance(value, dict):
             continue
         if section not in schema:
-            problems.add(rel, f'unknown section [{section}] (known: {", ".join(s for s in schema if s)})')
+            problems.add(rel, f'unknown section [{section}]{perhaps(section, (s for s in schema if s))} '
+                              f'(known: {", ".join(s for s in schema if s)})')
         else:
             check_table(f'{rel} [{section}]', value, schema[section], problems)
 
@@ -812,7 +827,10 @@ def load(problems=None):
         before = len(problems)
         check_file(path, data, BOARD_SCHEMA, problems)
         well_formed = len(problems) == before   # (what follows compares values: only if they are of the right kind)
-        if data.get('name') != name:
+        if data.get('name') == 'NAME':
+            problems.add(rel, 'name = \'NAME\': the template, copied as it is; tools/boards.py new NAME --soc SOC --dts phone.dts '
+                              'writes a board file with what the phone\'s device tree says (Documentation/porting.md, step 1)')
+        elif data.get('name') != name:
             problems.add(rel, f'name = {data.get("name")!r}: the directory is {shown(path.parent.parent)}/{name}')
         if not NAME.match(name):
             problems.add(rel, 'a board is named in lower-case letters, digits and dashes')
@@ -822,7 +840,8 @@ def load(problems=None):
         socs[name] = soc
         for feature in data.get('features', []):
             if feature not in known:
-                problems.add(rel, f'feature "{feature}" is not one the kernel knows ({", ".join(sorted(known))})')
+                problems.add(rel, f'feature "{feature}" is not one the kernel knows{perhaps(feature, known)} '
+                                  f'({", ".join(sorted(known))})')
             for need in feature_needs(feature, data, soc):
                 problems.add(rel, f'feature "{feature}" needs {need}')
         boards[name] = data
@@ -841,11 +860,12 @@ def load(problems=None):
                 problems.add(f'{rel} [backlight]', 'two bytes need "byte_order"')
             if 'max' in light and light.get('bytes') in (1, 2) and light['max'] >= 1 << (8 * light['bytes']):
                 problems.add(f'{rel} [backlight]', f'max does not fit in {light["bytes"]} byte(s)')
+            soft = '; until they are found, type "soft" works without them (Documentation/porting.md, step 1)'
             for section in ('clocks', 'display'):
                 if section not in soc:
-                    problems.add(rel, f'backlight type "dcs" needs [{section}] in soc.dtsi')
+                    problems.add(rel, f'backlight type "dcs" needs [{section}] in soc.dtsi{soft}')
             if clocks_missing(soc):
-                problems.add(rel, f'backlight type "dcs" needs {clocks_missing(soc)} in [clocks] of soc.dtsi')
+                problems.add(rel, f'backlight type "dcs" needs {clocks_missing(soc)} in [clocks] of soc.dtsi{soft}')
         motor = data.get('haptic')
         if motor is not None:
             wires = [motor[key] for key in ('sda', 'scl', 'reset', 'interrupt')]
@@ -1199,6 +1219,14 @@ def load(problems=None):
                 problems.add(f'{rel} [reboot]', 'imem-bootloader goes with imem')
             if 'spmi' not in soc or 'channels' not in soc.get('spmi', {}):
                 problems.add(rel, '[reboot] needs [spmi] with channels in soc.dtsi')
+    between(boards, problems)
+    if own and problems:
+        raise SystemExit('\n'.join(problems))
+    return socs, boards
+
+
+def between(boards, problems):
+    """What is wrong of boards together rather than of one: the loader tells them apart by their framebuffer."""
     fallbacks = [name for name, data in boards.items() if 'loader' in data and 'fb_base' not in data['loader']]
     if len(fallbacks) > 1:
         problems.add('devices', 'more than one board with [loader] and no fb_base (' + ', '.join(fallbacks) +
@@ -1208,9 +1236,6 @@ def load(problems=None):
         base = data.get('loader', {}).get('fb_base')
         if base is not None and seen.setdefault(base, name) != name:
             problems.add(f'{shown(DEVICES / name / "board.dts")} [loader]', f'fb_base {base:#x} is also that of {seen[base]}')
-    if own and problems:
-        raise SystemExit('\n'.join(problems))
-    return socs, boards
 
 
 GUID = re.compile(r'[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}')
@@ -1835,10 +1860,21 @@ class Writer:
         return '/dts-v1/;\n\n' + '\n'.join(self.lines).rstrip() + '\n'
 
 
+def soc_template():
+    """The template of a SoC file: the one beside the packages, or this checkout's."""
+    template = DEVICES / '_template' / 'soc.dtsi'
+    return template if template.exists() else Path(__file__).resolve().parent.parent / 'arch/arm64/boot/dts/_template/soc.dtsi'
+
+
 def template_says(template):
     """What the template of a SoC file says of each section and key: {section: the comment lines above
     its node}, {(section, key): the comment after the value, with the lines that continue it}."""
-    above, after, section, pending, last = {}, {}, '', [], None
+    return template_read(template)[:2]
+
+
+def template_read(template):
+    """template_says(), and {(section, key): the value the template gives as its example, a number}."""
+    above, after, examples, section, pending, last = {}, {}, {}, '', [], None
     for line in template.read_text().splitlines() if template.exists() else []:
         text = line.strip()
         header = re.fullmatch(r'([\w-]+) \{', text)
@@ -1849,16 +1885,35 @@ def template_says(template):
         elif value:
             last = (section, boardfile.key_of(value[1]))
             after[last], pending = [value[2]], []
+            number = re.match(r'[\w-]+ = <(0x[0-9a-fA-F]+)>;', text)
+            if number:
+                examples[last] = int(number[1], 16)
         elif text.startswith('//') and last and len(line.expandtabs(8)) - len(line.expandtabs(8).lstrip()) >= 24:
             after[last].append(text[2:].strip())                  # a comment that goes on under the value's
         elif text.startswith('//'):
             pending, last = pending + [text[2:].strip()], None
         else:
             pending, last = [], None
-    return above, after
+    return above, after, examples
 
 
-def soc_section(out, section, values, above, after, keys=None, more=(), commented=False):
+def with_this_node(said, example, value):
+    """A template's comment of a value with its example node's address (clock-controller@100000) made the value's."""
+    if example is None or not isinstance(value, int) or example == value:
+        return said
+    return [re.sub(rf'@{example:x}\b', f'@{value:x}', line) for line in said]
+
+
+def the_chip_s_words(text, found):
+    """A new SoC file's comments in the chip's words where the tree has them: the template's qcom,CODENAME-gcc and the
+    like the tree's own compatible strings, CODENAME the chip's code name. What is left, doctor says."""
+    for kind, compatible in found.items():
+        if kind != 'codename':
+            text = re.sub(rf'qcom,CODENAME-{kind}\b', compatible, text)
+    return text.replace('CODENAME', found['codename']) if 'codename' in found else text
+
+
+def soc_section(out, section, values, above, after, keys=None, more=(), commented=False, examples=None):
     """A section of a new SoC file: each value with what the template says of its key; a key it has no
     value for is left commented out, to be filled in. more: (key, value, comment) to offer commented out.
     commented: the whole section, for one that cannot be complete from a tree and is needed by one feature only."""
@@ -1869,7 +1924,8 @@ def soc_section(out, section, values, above, after, keys=None, more=(), commente
     for key in keys or values:
         name = boardfile.name_of(key)
         if key in values:
-            out.prop(f'{name} = {soc_value(key, values[key])};', after.get((section, key), []))
+            out.prop(f'{name} = {soc_value(key, values[key])};',
+                     with_this_node(after.get((section, key), []), (examples or {}).get((section, key)), values[key]))
         else:
             said = after.get((section, key), [''])
             out.prop(f'{name} = <0x...>;', [('TO FILL IN: ' + said[0]).rstrip(': ')], commented=True)
@@ -2021,27 +2077,25 @@ def new_board(name, soc_name, dts=None, panel=None, description=None, moved=Fals
         out.prop(f'description = "{soc_name}";')
         out.blank()
         # each value with what the template says of its key: the file explains itself
-        template = DEVICES / '_template' / 'soc.dtsi'
-        above, after = template_says(template if template.exists() else
-                                     Path(__file__).resolve().parent.parent / 'arch/arm64/boot/dts' / '_template' / 'soc.dtsi')
+        above, after, examples = template_read(soc_template())
         clocks = soc.get('clocks', {})
         if light.get('type') == 'dcs' or clocks:
-            soc_section(out, 'clocks', clocks, above, after,
-                        ('gcc', 'gcc_disp_ahb_cbcr', 'dispcc', 'dispcc_mdss_gdscr', 'dispcc_mdss_ahb_cbcr'))
+            soc_section(out, 'clocks', clocks, above, after, examples=examples,
+                        keys=('gcc', 'gcc_disp_ahb_cbcr', 'dispcc', 'dispcc_mdss_gdscr', 'dispcc_mdss_ahb_cbcr'))
         for part in ('display', 'pins', 'spmi', 'rpmh', 'ipc', 'smmu', 'adreno', 'thermal', 'cpufreq'):
             if part in soc:
-                soc_section(out, part, soc[part], above, after)
+                soc_section(out, part, soc[part], above, after, examples=examples)
         if 'lpass' in soc:
             # the microphones' SoundWire pins are in no tree's words the tool reads: the section waits, commented out,
             # until they are filled in for the feature that needs it
-            soc_section(out, 'lpass', soc['lpass'], above, after, commented=True,
+            soc_section(out, 'lpass', soc['lpass'], above, after, examples=examples, commented=True,
                         keys=('tx_macro', 'va_macro', 'tx_swr', 'tx_swr_hctl', 'lpi', 'lpi_slew', 'swr_tx_pins', 'swr_tx_slew'))
         if 'platform' in soc:
-            soc_section(out, 'platform', soc['platform'], above, after, more=(
+            soc_section(out, 'platform', soc['platform'], above, after, examples=examples, more=(
                 ('io_base', 0x00400000, 'TO FILL IN for loader { }: one window over the SoC\'s peripherals, never 0'),
                 ('io_size', 0x3FC00000, '(these two are what the Snapdragon 7-series ports use)')))
         out.end()
-        soc_path.write_text(out.text())
+        soc_path.write_text(the_chip_s_words(out.text(), compatibles(tree_source(dts)) if dts else {}))
         said(f'wrote {shown(soc_path)}')
     for note in notes:
         print(as_written(f'note: {note}'))
@@ -2112,6 +2166,221 @@ def compare_text(name, board, soc, tree_soc, tree_board, tree_name):
                 if counts['unsaid'] else ''))
     return as_written('\n'.join(out)) + '\n', counts['differ']
 
+# what the firmware/NAME/uefi/ of step 2 holds: the port's build, which mkboot.py, ./bench and tools/image.py pack
+UEFI_FILES = ('SILICIUM_UEFI.fd', 'BootShim.bin', 'device-tree.dtb')
+# a line of arch/arm64/boot/dts/_template/README.md that a README somebody has written no longer has (tools/device.py's too)
+README_FORM = 'One sentence: how far it boots'
+TO_FILL_IN = re.compile(r'^\s*//\s*([\w-]+) = .*?//\s*TO FILL IN( for [\w ]+\{ \})?:?\s*(.*)$')
+
+
+def misplaced(name):
+    """What lies where NAME's package was looked for when it is no package there, in words; '' when nothing does."""
+    for directory in [DEVICES] + MORE_DEVICES:
+        place = Path(directory) / name
+        if not place.is_dir():
+            continue
+        if (place / 'board.toml').exists():
+            return f'; {shown(place)} has a board.toml of before: tools/boards.py convert {shown(place / "board.toml")}'
+        deeper = sorted(place.glob('*/board.dts'))
+        if deeper:
+            return f'; {shown(deeper[0])} is one directory too deep: a package is {shown(place)}/board.dts'
+        return f'; {shown(place)} is there, without a board.dts'
+    return ''
+
+
+def one_board(name):
+    """Every package loaded, for what is said of one: (socs, boards, what is wrong with NAME's package). A board that is
+    not there is a SystemExit that says what is near."""
+    problems = Problems()
+    socs, found = load(problems)
+    mine = [problem for problem in problems if f'/{name}/' in problem]
+    if name not in found and not mine:
+        raise SystemExit(f'no board "{name}"{perhaps(name, found)} (tools/boards.py list){misplaced(name)}')
+    return socs, found, mine
+
+
+def usable(name=None, prog='boards.py'):
+    """The packages a tool that works on one phone may take: (socs, boards) as load() gives them, without the packages
+    whose files are not right, each left out with a note on stderr, so that one package's slip does not stop a tool
+    working on another. NAME, the phone the tool was asked for: its own problems are a SystemExit. What concerns no
+    one package (two boards with one fb-base, say) is a note too. The builds keep to load(): a table is all or nothing."""
+    problems, together = Problems(), Problems()
+    socs, found = load(problems)
+    between(found, together)
+    names = sorted({path.parent.name for path in board_files()} | set(found))
+    mine = {other: [p for p in problems if f'/{other}/' in p and p not in together] for other in names}
+    if name is not None and mine.get(name):
+        raise SystemExit(f'{prog}: {name}: its files are not right yet (tools/boards.py check):\n' + '\n'.join(mine[name]))
+    for other in names:
+        if mine[other]:
+            print(f'{prog}: note: {other} is left out, its files are not right yet ({len(mine[other])} problem{"s" if len(mine[other]) > 1 else ""}, '
+                  f'tools/boards.py check): {mine[other][0]}', file=sys.stderr)
+            socs.pop(other, None)
+            found.pop(other, None)
+    together = Problems()
+    between(found, together)       # (of those that are left: one left out may have been the other half)
+    for problem in together:
+        print(f'{prog}: note: {problem}', file=sys.stderr)
+    return socs, found
+
+
+def left_to_fill_in(path):
+    """The values a file still has to be given: [(line, key, what the template says of it, the section's name
+    when the value is asked for by that section only)], from the TO FILL IN that tools/boards.py new left. Those of a
+    section that is commented out as a whole wait for the feature that needs it, and are not counted."""
+    found, waiting = [], 0
+    for number, line in enumerate(path.read_text().splitlines() if path.exists() else [], 1):
+        text = line.strip()
+        if re.fullmatch(r'//\s*[\w-]+ \{', text):
+            waiting += 1
+        elif waiting and re.fullmatch(r'//\s*\};', text):
+            waiting -= 1
+        elif not waiting:
+            said = TO_FILL_IN.match(line)
+            if said:
+                found.append((number, said[1], said[3].strip(), (said[2] or '').replace(' for ', '').strip()))
+    return found
+
+
+def template_words_left(path):
+    """The template's words that a file still has where its own belong: [(line, what)]. CODENAME, the template's word
+    for the chip's code name, and in a SoC file a value's comment that names the template's example node
+    (clock-controller@100000) beside another address. tools/boards.py new puts the tree's in their place."""
+    examples = template_read(soc_template())[2] if path.name == 'soc.dtsi' else {}
+    found, section = [], ''
+    for number, line in enumerate(path.read_text().splitlines() if path.exists() else [], 1):
+        text = line.strip()
+        header = re.fullmatch(r'(?://\s*)?([\w-]+) \{', text)
+        if header:
+            section = boardfile.key_of(header[1])
+        if 'CODENAME' in line:
+            found.append((number, 'CODENAME is the template\'s word for the chip\'s code name (the X of its GCC\'s '
+                                  'compatible, qcom,X-gcc; Linux\'s gcc-X.c)'))
+        value = re.match(r'([\w-]+) = <(0x[0-9a-fA-F]+)>;\s*//(.*)', text)
+        example = examples.get((section, boardfile.key_of(value[1]))) if value else None
+        if example is not None and int(value[2], 16) != example and re.search(rf'@{example:x}\b', value[3]):
+            found.append((number, f'the comment names the template\'s node, @{example:x}: this one is at '
+                                  f'@{int(value[2], 16):x}'))
+    return found
+
+
+def listable(feature, board, soc):
+    """Whether tools/boards.py status would say the feature can be listed: what it needs is there, and it is no one
+    part's driver nor the emulator's."""
+    return feature not in board.get('features', []) and feature != 'virtio' and not feature_needs(feature, board, soc) and \
+        feature.split('-')[0] not in PART_DRIVERS and \
+        (feature != 'battery-uefi' or bool(board.get('loader', {}).get('uefi_charger')))
+
+
+def doctor_text(name, board, soc, mine, directory):
+    """A package as a porter going through Documentation/porting.md wants it: step by step, what is there and what is
+    left. Returns (the text, how many things are left before the first boot)."""
+    out, left = [], [0]
+
+    def step(title):
+        out.extend(['', title])
+
+    def ok(text):
+        out.append(f'  ok     {text}')
+
+    def todo(text, before_boot=True):
+        out.append(f'  to do  {text}')
+        left[0] += before_boot
+
+    def note(text):
+        out.append(f'  -      {text}')
+
+    rel = shown(directory)
+    out.append(f'{name}: ' + (f'{board["description"]} ({board["soc"]}), ' if board else '') + f'{rel}/')
+    step('Step 1. The board and SoC files')
+    for problem in mine:
+        todo(problem.replace(f'{rel}/', ''))
+    if not board:
+        out += ['', f'{name}: the board file is not read, so nothing more is said: tools/boards.py check, then this again', '']
+        return as_written('\n'.join(out)), left[0]
+    if not mine:
+        ok('board.dts and soc.dtsi pass tools/boards.py check')
+    for file in ('soc.dtsi', 'board.dts'):
+        for number, key, what, only_for in left_to_fill_in(directory / file):
+            if only_for:
+                continue                                    # (asked for by a later step, which says so)
+            todo(f'{file}, line {number}: {key} is left to fill in' + (f' ({what})' if what else ''), before_boot=False)
+    for file in ('soc.dtsi', 'board.dts'):
+        for number, what in template_words_left(directory / file):
+            todo(f'{file}, line {number}: {what}', before_boot=False)
+    if board.get('description') == name:
+        todo(f'description = "{name}": the package\'s name; "Maker Model" is what logs, lists and the README show',
+             before_boot=False)
+    readme = directory / 'README.md'
+    if not readme.exists():
+        todo('no README.md: arch/arm64/boot/dts/_template/README.md is its form (what works, and how that was seen)',
+             before_boot=False)
+    elif README_FORM in readme.read_text():
+        note('README.md is the template\'s form still: say in it what works once something does')
+
+    step('Step 2. The UEFI')
+    uefi = board.get('uefi')
+    if uefi:
+        ok(f'uefi {{ }}: fd-base {uefi["fd_base"]:#x}, fd-size {uefi["fd_size"]:#x}')
+    else:
+        todo('no uefi { } section: fd-base and fd-size of the phone\'s Mu-Silicium port (./bench, mkboot.py and '
+             'tools/image.py pack the boot image with them)')
+    built = ROOT / 'firmware' / name / 'uefi'
+    missing = [file for file in UEFI_FILES if not (built / file).exists()]
+    if missing:
+        todo(f'{shown(built)}/ has not {", ".join(missing)}: the port\'s build (firmware/README.md says where '
+             'Mu-Silicium leaves each)')
+    else:
+        ok(f'{shown(built)}/ has the port\'s build')
+
+    step('Step 3. The loader')
+    loader, platform = board.get('loader'), soc.get('platform')
+    if loader and 'fb_base' in loader:
+        ok(f'loader {{ }}: fb-base {loader["fb_base"]:#x}; the loader knows the phone by it and passes darwin-board = "{name}"')
+    elif loader is not None:
+        todo('loader { } has no fb-base: the loader tells phones apart by it (only the emulator goes without)')
+    else:
+        todo('no loader { } section: fb-base is the address the loader prints at its start, "display W x H at ADDRESS" '
+             f'(BENCH_BOARD={name} ./bench log)')
+    if platform is None:
+        todo('no platform { } in soc.dtsi: the interrupt controller, the cores and PSCI (tools/boards.py new --dts reads '
+             'them from the device tree; arch/arm64/boot/dts/_template/soc.dtsi has each key)')
+    elif 'io_base' not in platform or 'io_size' not in platform:
+        todo('io-base and io-size in platform { } of soc.dtsi: one window over the SoC\'s peripherals, not starting at 0; '
+             'no device tree has it (the 7-series ports use 0x00400000 and 0x3fc00000)')
+    else:
+        ok(f'platform {{ }}: {platform.get("cores", "?")} cores, io-base {platform["io_base"]:#x}')
+
+    step('Step 4. The first boot')
+    listed = board.get('features', [])
+    if not listed:
+        ok('no feature listed: the first boot touches nothing of the phone (BENCH_DEFCONFIG=phone_first ./bench run)')
+    else:
+        ok(f'{len(listed)} feature{"s" if len(listed) != 1 else ""} listed: {", ".join(listed)}')
+    if isinstance(platform, dict) and isinstance(platform.get('cores'), int) and platform['cores'] > 1:
+        note(f'start with one core (cpus=1), then all {platform["cores"]}; a hang at the second is psci or core-shift '
+             'in soc.dtsi')
+    boot = board.get('boot')
+    if boot:
+        ok(f'boot {{ }}: ./bench starts nothing on a phone whose fastboot is not "{boot["fastboot_product"]}"')
+    else:
+        note('no boot { } section, which is optional: fastboot-product in it makes ./bench refuse another phone, '
+             'cpus and bootargs are a plain run\'s')
+
+    step('Step 5. One piece at a time')
+    ready = [feature for _, feature in feature_bits() if listable(feature, board, soc)]
+    if ready:
+        note('can be listed next: ' + ', '.join(f'{feature} ({FEATURE_BOOTARGS[feature]})' if feature in FEATURE_BOOTARGS
+                                                 else feature for feature in ready))
+    else:
+        note('nothing more can be listed with what the files have now')
+    note(f'tools/boards.py status {name} has every feature and what each still needs')
+    out.append('')
+    out.append(f'{name}: ' + (f'{left[0]} thing{"s" if left[0] != 1 else ""} to do before the first boot'
+                              if left[0] else 'nothing left to do before the first boot') +
+               ' (Documentation/porting.md)')
+    return as_written('\n'.join(out)) + '\n', left[0]
+
 
 def main(arguments=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -2123,6 +2392,8 @@ def main(arguments=None):
     commands.add_parser('list', help='the boards, one a line')
     commands.add_parser('show', help='one board with its SoC\'s values').add_argument('board', metavar='BOARD')
     commands.add_parser('status', help='what a board has on, and what it can turn on next').add_argument('board', metavar='BOARD')
+    commands.add_parser('doctor', help='a new package, step by step: what is there and what is left').add_argument(
+        'board', metavar='BOARD')
     commands.add_parser('check', help='validate every board and SoC file')
     commands.add_parser('features', help='Documentation/features.md: what each feature needs written down')
     commands.add_parser('gen', help='write the tables the code is built with').add_argument(
@@ -2142,6 +2413,15 @@ def main(arguments=None):
     commands.add_parser('convert', help='a board.toml of before as board.dts').add_argument(
         'files', nargs='+', type=Path, metavar='FILE.toml')
     options = parser.parse_args(arguments)
+    for directory in options.devices:
+        if not directory.is_dir():
+            raise SystemExit(f'--devices {directory}: no such directory (it names a directory of packages, DIR/NAME/board.dts)')
+    for directory in options.devices + [Path(d) for d in os.environ.get('HAKIOS_DEVICES', '').split(os.pathsep) if d]:
+        if (directory / 'board.dts').exists():
+            # (a phone's own repository has its package at its top: tools/device.py takes it so, boards.py does not)
+            print(f'note: {directory} is one package, board.dts at its top; --devices and HAKIOS_DEVICES name the directory '
+                  f'that holds packages (DIR/NAME/board.dts). tools/device.py add --from {directory} brings it in',
+                  file=sys.stderr)
     MORE_DEVICES.extend(options.devices)
     MORE_DEVICES.extend(Path(d) for d in os.environ.get('HAKIOS_DEVICES', '').split(os.pathsep) if d)
 
@@ -2167,25 +2447,37 @@ def main(arguments=None):
         if not problems:
             print(f'{len(boards)} boards, {len({board["soc"] for board in boards.values()})} SoCs: ok')
         return 1 if problems else 0
+    if options.command == 'doctor':
+        socs, boards, mine = one_board(options.board)
+        found = next(path.parent for path in board_files() if path.parent.name == options.board)
+        text, left = doctor_text(options.board, boards.get(options.board), socs.get(options.board, {}), mine, found)
+        print(text, end='')
+        return 1 if mine else 0
+    if options.command in ('compare', 'show'):
+        # (one phone's, as status: and a package that is not right yet is compared and shown all the same, its problems
+        # said first, for comparing is how a porter finds what is wrong)
+        socs, boards, mine = one_board(options.board)
+        if options.board not in boards:
+            raise SystemExit('\n'.join(mine))
+        for problem in mine:
+            print(f'note: {problem}', file=sys.stderr)
+        if mine:
+            print(f'note: {options.board}: its files are not right yet (tools/boards.py check); taken as they are',
+                  file=sys.stderr)
     if options.command == 'status':
         # (one phone's: what is wrong with another package here is that package's, and `check` says it)
-        problems = Problems()
-        socs, boards = load(problems)
-        mine = [problem for problem in problems if f'/{options.board}/' in problem]
-        if options.board not in boards and not mine:
-            raise SystemExit(f'no board "{options.board}" (tools/boards.py list)')
+        socs, boards, mine = one_board(options.board)
         if mine:
             raise SystemExit('\n'.join(mine) + f'\n{options.board}: its files are not right yet: status says what a board '
                              'that passes tools/boards.py check can turn on')
         print(status_text(options.board, boards[options.board], socs[options.board]), end='')
         return 0
-    socs, boards = load()
+    if options.command in ('list', 'gen'):
+        socs, boards = load()
     if options.command == 'list':
         for name, board in sorted(boards.items()):
             print(f'{name:12} {board["soc"]:10} {board["description"]}')
     elif options.command == 'compare':
-        if options.board not in boards:
-            raise SystemExit(f'no board "{options.board}" (tools/boards.py list)')
         board = boards[options.board]
         tree_soc, tree_board, notes = tree_to_compare(tree_source(options.dts), options.panel)
         text, differ = compare_text(options.board, board, socs[options.board], tree_soc, tree_board, options.dts.name)
@@ -2194,8 +2486,6 @@ def main(arguments=None):
             print(as_written(f'note: {note}'))
         return 1 if differ else 0
     elif options.command == 'show':
-        if options.board not in boards:
-            raise SystemExit(f'no board "{options.board}" (tools/boards.py list)')
         board = boards[options.board]
         for title, data in ((f'arch/arm64/boot/dts/{options.board}/board.dts', board), (f'arch/arm64/boot/dts/{options.board}/soc.dtsi', socs[options.board])):
             print(f'// {title}')

@@ -188,7 +188,7 @@ F:	drivers/iokit/MiniIOMobileFramebuffer.cpp
 F:	components/metal/
 T:	workbench/adreno_driver_test.c
 T:	workbench/board_test.c
-T:	components/metal/plugin/Makefile (make -C components/metal/plugin test)
+T:	graphics/arcturus/Makefile (make -C graphics/arcturus test)
 D:	Documentation/metal-glass.md
 D:	Documentation/metal-plugin.md
 K:	gpu-a660; gpu=, metal=
@@ -316,6 +316,7 @@ K:	orient_; imu-lsm6dso; imu-bmi160; sensors=; orientation_hid=; motion_hid=; gy
 
 QEMU
 F:	tools/qemu-kernel.sh
+F:	tools/qemu-bench.sh
 F:	tools/qemu-root.sh
 F:	tools/qemu/
 F:	tools/qemu-init/
@@ -329,6 +330,9 @@ T:	workbench/qemu_helpers_test.py
 D:	Documentation/qemu.md
 
 QUALCOMM'S BUSES AND SERVICES
+F:	drivers/board/geni_se.h
+F:	drivers/board/geni_i2c.h
+F:	drivers/board/geni_uart.h
 F:	drivers/board/geni_spi.h
 F:	drivers/board/i2c_gpio.h
 F:	drivers/board/tlmm.h
@@ -346,6 +350,9 @@ F:	drivers/board/qrtr_frame.h
 F:	drivers/board/qmi.c
 F:	include/board/qmi.h
 F:	include/board/qrtr.h
+T:	workbench/geni_se_test.c
+T:	workbench/geni_i2c_test.c
+T:	workbench/geni_uart_test.c
 T:	workbench/geni_spi_test.c
 T:	workbench/i2c_gpio_test.c
 T:	workbench/tlmm_test.c
@@ -358,6 +365,20 @@ T:	workbench/ipc_test.c
 T:	workbench/glink_queue_test.c
 T:	workbench/qrtr_frame_test.c
 T:	workbench/qmi/run.sh
+
+QUALCOMM'S CLOCKS AND POWER DOMAINS
+F:	drivers/board/qcom_cc.h
+F:	drivers/board/qcom_pll.h
+T:	workbench/qcom_cc_test.c
+T:	workbench/qcom_pll_test.c
+D:	Documentation/writing-a-driver.md
+
+QUALCOMM'S SUPPLIES AND BUSES THROUGH RPMH
+F:	drivers/board/qcom_icc.h
+F:	drivers/board/qcom_vreg.h
+T:	workbench/qcom_icc_test.c
+T:	workbench/qcom_vreg_test.c
+D:	Documentation/writing-a-driver.md
 
 SECURITY AND CRYPTOGRAPHY
 F:	security/
@@ -406,6 +427,7 @@ TOOLS, CHECKS AND RELEASES
 F:	Makefile
 F:	tools/lint.sh
 F:	tools/check-links.py
+F:	tools/translations.py
 F:	tools/files.py
 F:	tools/check-publishable.sh
 F:	tools/components.py

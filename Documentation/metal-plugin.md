@@ -1,4 +1,4 @@
-# Metal on the Adreno, Darwin 27: Liquid Glass drawn by the GPU (the hakios-metal driver)
+# Metal on the Adreno, Darwin 27: Liquid Glass drawn by the GPU (the arcturus-engine driver)
 
 Liquid Glass, CASDF shapes and the large lock-screen clock are drawn by CoreAnimation's **Metal** renderer, in
 backboardd. iOS 27 has no OpenGL renderer left, and its software renderer leaves these effects out. That is what
@@ -41,13 +41,13 @@ week before these were 20 frames a second everywhere and 31–36 ms for the home
 | Piece | Where | What it does |
 | --- | --- | --- |
 | GPU service | `drivers/iokit/BoardGPU.cpp`, `bsd/dev/board/adreno.c` | msm-shaped buffers, submissions and fences through IOKit; an IOSurface's memory or a program's own pages as a GPU buffer (requests 0x7e, 0x7d); recovery after a hang (`gpu_recover`) |
-| The plug-in's name | `IOAcceleratorES` in `MiniIOMobileFramebuffer.cpp` | with `metal=1`: `MetalPluginName` = HakiosMetal, `MetalPluginClassName` = HakiosMetalDevice. User space may remove them (an empty string) to go back to the software renderer without a reboot |
-| The driver | `components/metal/plugin/` (hakios-metal, with its history) | Metal's command model on the Adreno: blits, compute, the render pass, textures, IOSurface textures. Its tests run against a fake GPU; `make test` |
-| The compiler | `components/metal/plugin/tools/mesa/air` and `components/metal/plugin/src/compiler.cpp` | Apple's AIR to NIR (our front end), NIR to ir3 (Mesa), inside the driver, at pipeline creation |
-| The plug-in | `components/metal/plugin/plugin/HakiosMetalCA.m` | the `MTLDevice` and its objects as Metal's private base classes want them, over the driver; the one that serves CoreAnimation |
-| Mesa for the phone | `components/metal/plugin/tools/mk-mesa.sh` | Mesa 25.0.7's compiler archives, cross-built arm64e |
-| Mesa for this machine | `components/metal/plugin/tools/mk-mesa-host.sh` | the same with the front end, for `make test MESA=1` and `make sweep MESA=1` |
-| The bundle | `darwin/userland/metal.sh` | the plug-in over the driver and Mesa, arm64e, pacstrip, ldid → `$OBJ/HakiosMetal` |
+| The plug-in's name | `IOAcceleratorES` in `MiniIOMobileFramebuffer.cpp` | with `metal=1`: `MetalPluginName` = HakiosMetal, `MetalPluginClassName` = ArcturusDevice. User space may remove them (an empty string) to go back to the software renderer without a reboot |
+| The driver | `graphics/arcturus/` (arcturus-engine, with its history) | Metal's command model on the Adreno: blits, compute, the render pass, textures, IOSurface textures. Its tests run against a fake GPU; `make test` |
+| The compiler | `graphics/arcturus/tools/mesa/air` and `graphics/arcturus/src/compiler.cpp` | Apple's AIR to NIR (our front end), NIR to ir3 (Mesa), inside the driver, at pipeline creation |
+| The plug-in | `graphics/arcturus/runtime/ArcturusEngineCA.m` | the `MTLDevice` and its objects as Metal's private base classes want them, over the driver; the one that serves CoreAnimation |
+| Mesa for the phone | `graphics/arcturus/tools/mk-mesa.sh` | Mesa 25.0.7's compiler archives, cross-built arm64e |
+| Mesa for this machine | `graphics/arcturus/tools/mk-mesa-host.sh` | the same with the front end, for `make test MESA=1` and `make sweep MESA=1` |
+| The bundle | `darwin/userland/arcturus.sh` | the plug-in over the driver and Mesa, arm64e, pacstrip, ldid → `$OBJ/HakiosMetal` |
 | The images | `darwin/userland/root26-darwin.sh`, `darwin/tools/mkimage26.py --metal` | the bundle in the small image (`/hakios/lib/HakiosMetal.bundle`); in the system image the link `/System/Library/Extensions/HakiosMetal.bundle` to it, and the system's `.metallib` files |
 
 Every process is shown the device (the plug-in's default). `metal_all=0` shows it to the window server, MercuryPosterExtension and iconservicesagent alone.
@@ -57,17 +57,23 @@ Every process is shown the device (the plug-in's default). `metal_all=0` shows i
 On top of the iOS 27 steps in `Documentation/darwin26-boot.md`, with the kernel built:
 
 ```sh
-bash darwin/userland/metal.sh            # Mesa's compiler, the driver, the plug-in: $OBJ/HakiosMetal
+bash darwin/userland/arcturus.sh            # Mesa's compiler, the driver, the plug-in: $OBJ/HakiosMetal
 bash darwin/userland/root26-darwin.sh       # the small image, with lib/HakiosMetal.bundle
 LAUNCHDAEMONS="$IOS/jobs26" WORK="$IOS/image-tree-prune" \
     python3 darwin/tools/mkimage26.py --prune --metal "$IOS/system27-metal.apfs"
 python3 darwin/tools/darwin-write.py plan "$IOS/system27-metal.apfs" 0
 DARWIN_WRITE=yes python3 darwin/tools/darwin-write.py write "$IOS/system27-metal.apfs" 0
 ./bench enter; ./bench ramdisk "$IOS/flashboot.apfs"
-BENCH_RAMDISK="$IOS/root26-darwin.apfs" BENCH_CMDLINE="gpu=1 metal=1 wifi=1" ./bench run
+BENCH_RAMDISK="$IOS/root26-darwin.apfs" BENCH_CMDLINE="gpu=1 metal=1 wifi=1 root_apfs=ufs_darwin ufs=2 bootcpu=7" ./bench run
 ```
 
 Notes:
+- `root_apfs=ufs_darwin ufs=2 bootcpu=7` make the system on the flash the root (init's flash_root): the kernel reads
+  the `darwin` partition through the loader (`ufs=2`) from a core of its own (`bootcpu=7`). Without them init runs
+  the small image's rc as for a RAM boot and stops at `/sbin/launchd.darwin: No such file or directory`.
+- A FocalTech unit of redwood (straps gpio96=1, gpio68=0) needs its touch firmware built into the kernel:
+  `tools/mk-focaltech-fw.py focaltech_ts_fw_m20.bin $XNU_SRC/bsd/dev/board/focaltech_fw.h` from the phone's
+  `/vendor/firmware`, then `kernel/build.sh`; without it the log says `focaltech: no firmware built in`.
 - `--metal` keeps 280 Metal libraries, CoreAnimation's among them. That puts the image past fastboot's
   4 GiB - 1, so it is for the flash (`darwin-write.py`).
 - A new plug-in needs only a new small image. The system image links to it and does not change.
@@ -85,7 +91,7 @@ in the log).
 occur, in seconds:
 
 ```sh
-components/metal/plugin/tools/mk-mesa-host.sh
+graphics/arcturus/tools/mk-mesa-host.sh
 make -C metal sweep MESA=1
 metal/out/host-mesa/sweep "$IOS/rootfs/System/Library/Frameworks/QuartzCore.framework/default.metallib"
 ```
@@ -140,7 +146,7 @@ What made the frames faster, in the order it was found (each commit has its meas
 
 To measure: `metal_fps=1` (every two seconds), `metal_fps=timeline` (a heavy frame's passes), `metal_fps=draws`
 (each draw of a sysmem pass timed), `gpu_log=1 touch_lat=1` with `frames.py`. To reproduce a specialisation on
-this machine: `metal_air_dump=1`, `components/metal/plugin/tools/airdump.py`, `sweep -a MODULE.air -k 0=HEX -c ...`
+this machine: `metal_air_dump=1`, `graphics/arcturus/tools/airdump.py`, `sweep -a MODULE.air -k 0=HEX -c ...`
 (`HAKIOS_METAL_PHASES=1` times each phase).
 
 ## What is next
@@ -158,8 +164,8 @@ this machine: `metal_air_dump=1`, `components/metal/plugin/tools/airdump.py`, `s
   scanning the surface out itself, scaled by its own scaler, with no copy. (`bench screenshot` reads the panel's
   memory while a copy writes it, so a screenshot in motion holds rows of two frames; the recording does not.)
 - **Compiled stages across boots.** `/private/var` starts empty at every boot of iOS 27 here. The stages a run
-  compiled are taken off the phone over SSH (`darwin/tools/metal-cache-pull.sh`) into the next small image, where
-  the plug-in reads them after its own cache (`/hakios/share/hakios-metal-cache`). A stage is filed under a hash
+  compiled are taken off the phone over SSH (`darwin/tools/arcturus-cache-pull.sh`) into the next small image, where
+  the plug-in reads them after its own cache (`/hakios/share/arcturus-engine-cache`). A stage is filed under a hash
   of the objects that make it (`compiler.o`, `link.o`, `texture.o`) and the Mesa archives (`src/cache_build.cpp`):
   a change to the encoder's headers leaves the seeded stages good; one to the compiler or to `Stage`'s layout
   calls for a new seed.

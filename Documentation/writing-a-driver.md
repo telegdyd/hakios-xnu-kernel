@@ -36,10 +36,17 @@ hardware has a test of its own in `workbench/`.
 | `board/kernel.h` | What of the kernel its headers do not offer to `bsd/dev`: `ml_io_map()`, `kvtophys()`, `thread_terminate()`, the loader's log, the RAM disk. | — |
 | `board/cache.h` | Memory another master reads or writes past the caches: `hakios_cache_clean()`, `hakios_cache_flush()`, `hakios_cache_invalidate()`; `hakios_barrier()`. On a host, only the compiler is held. | — |
 | `board/tlmm.h` | The SoC's pins: `gpio_configure()`, `gpio_output()`, `gpio_set()`, `gpio_get()`. | `pins { }` of the SoC file |
-| `board/i2c_gpio.h` | I2C by hand on two of those pins, for a part on a bus nobody here drives: the bus taken and given back, a start, a byte out, a byte in. | — |
+| `board/qcom_cc.h` | A clock controller's branches, votes, RCGs, power domains and resets, switched as Linux's clock drivers for Qualcomm do (drivers/clk/qcom), each change journaled: `hakios_cc_undo()` puts back what was there. | The SoC file (where the controller is); the driver (which register is which clock) |
+| `board/qcom_pll.h` | A clock controller's alpha PLLs of every kind (default, Fabia, Trion, Lucid, Lucid EVO and OLE, Zonda): configured, started and waited for until locked, stopped, their rate read back, as Linux's `clk-alpha-pll.c` does; journaled with `qcom_cc.h`. | The SoC file or the driver (where each PLL is, its kind and configuration) |
+| `board/geni_se.h` | What every serial engine of the QUP has, whatever its protocol, as Linux's `qcom-geni-se.c`: its firmware's protocol and FIFOs checked, FIFO mode set up, the packing of words, the clock's preset rate and divider for a rate, a command cancelled or aborted; what it wrote put back. | The board (where the engine is, its clock's rates) |
+| `board/geni_i2c.h` | I2C through a serial engine whose firmware speaks it, polled, as Linux's `i2c-qcom-geni.c` drives it: the bus at 100 kHz, 400 kHz or 1 MHz, messages written and read with the bus held between them, a register written or read; no device, a NACK of data, an error of the bus or a bus held each said apart; what it wrote put back on release. | The board (the engine, its clock's rate and preset) |
+| `board/geni_uart.h` | A UART through a serial engine whose firmware speaks it, polled, as Linux's `qcom_geni_serial.c` sets it up: 8N1 with or without CTS/RFR, a read always running, bytes sent and read, the read started over; what it wrote put back on release. | The board (the engine, its clock's preset and the divider for the baud rate) |
+| `board/i2c_gpio.h` | I2C by hand on two of those pins, for a part on a bus nobody here drives: the bus taken and given back, a start, a byte out, a byte in; registers read or written from one on in one call. | — |
 | `board/spmi.h` | The PMICs, through the arbiter: a channel's lookup, one read, one write, what a status means. Under `hakios_spmi_lock()`. | `spmi { }` |
 | `board/cmd_db.h` | RPMh's resources by name: a supply rail and its levels, a regulator, a bus clock manager. | `rpmh { }` |
-| `board/rpmh.h` | `hakios_rpmh_send()`: a request to RPMh and the wait for it. Under `hakios_rpmh_lock()`. | `rpmh { }` |
+| `board/rpmh.h` | `hakios_rpmh_send()`: a request to RPMh and the wait for it. Under `hakios_rpmh_lock()`; `hakios_rpmh_send_shared()` takes it, except on the way out. | `rpmh { }` |
+| `board/qcom_icc.h` | A bandwidth vote on the buses' clock managers (BCMs) through RPMh: a manager's unit and width from the command database, what a part needs in kB/s counted into its units as Linux's interconnect drivers count it, the commands of one request with each domain's commit, given back. | `rpmh { }`; the driver (which manager, how much) |
+| `board/qcom_vreg.h` | A supply through RPMh: a PMIC's regulator on at a voltage in a mode, a rail (CX, MX) at a level, given back; a value the regulator cannot have refused before anything is sent; whether a vote of ours is still in force. A PMIC's regulator over SPMI: read, set, on and ready, put back as found. | `rpmh { }`, `spmi { }`; the board (which supply, how many mV) |
 | `board/smem.h` | The memory the SoC's processors share: the partition of two processors, and its items by number. | `ipc { }` |
 | `board/ipc.h` | The registers of the always-on processor's mailbox and of the doorbells between the processors, and whether the mailbox it gives is one a message fits in. | `ipc { }` |
 | `board/smp2p.h` | An SMP2P item's shape, and a word of it by name: how two processors tell each other their state. | — |
@@ -50,7 +57,8 @@ hardware has a test of its own in `workbench/`.
 | `board/qrtr_frame.h` | QRTR's datagrams as they arrive over GLINK: the header in either version, and where the datagram's bytes are. | — |
 
 What is not there yet is written in the driver first, and moves to a header when a second driver
-needs it.
+needs it. What each header takes for granted of a chip, for a chip nobody has run, is in
+[chipsets.md](chipsets.md#the-shared-helpers-on-a-new-chip).
 
 ## Steps
 
@@ -58,8 +66,12 @@ needs it.
    data; one of a single part is named after the part. `scripts/new-driver.py NAME` does this step and the
    mechanical half of step 4 -- the test copied, in `workbench/run.sh`'s list, the part in `MAINTAINERS` -- and
    prints the rest.
-2. **Data.** A part gets a feature: a `HAKIOS_HAS_…` bit in `board/board.h` and its name in
-   `tools/boards.py`. An address the driver needs that no section has yet becomes a key:
+2. **Data.** A part gets a feature: a `HAKIOS_HAS_…` bit in `board/board.h`; in `tools/boards.py` the boot argument
+   that starts it (`FEATURE_BOOTARGS`), the sections it needs (`FEATURE_NEEDS`, `FEATURE_NEEDS_OF_BOARD`) and, for
+   one part's driver, its prefix in `PART_DRIVERS`; its name in the list of features at the top of
+   `arch/arm64/boot/dts/_template/board.dts` and its row in [drivers.md](drivers.md); then
+   `tools/boards.py features > Documentation/features.md`. `make check` fails while one of them is missing. An
+   address the driver needs that no section has yet becomes a key:
    [arch/arm64/boot/dts/README.md](../arch/arm64/boot/dts/README.md), "Adding a kind of data", has the seven places.
 3. **Compile it** against an assembled tree, in a second, without the kernel toolchain:
 
@@ -78,8 +90,9 @@ needs it.
    change; `workbench/mutants.py TEST SOURCE` makes the simple changes itself and prints those nothing
    caught): a test that passes whatever the driver does tests nothing. On the host the tests run under
    the address and undefined-behaviour sanitizers: a read past a table, or an unaligned load, fails.
-5. **Add it to the build**: its line in `bsd/conf/files` of an assembled tree, and its start function
-   as one more line of the list in `bsd/dev/board/drivers.c`, after what it needs (the list is
+5. **Add it to the build**: its line in `bsd/conf/files` of an assembled tree; a `config` entry for it in
+   `drivers/board/Kconfig` ([kconfig.md](kconfig.md), "Adding a driver"); and its start function as one more line of
+   the list in `bsd/dev/board/drivers.c`, under `if (CONFIG_NAME)`, after what it needs (the list is
    where every driver is started, in order; a driver decides for itself whether it has anything
    to do). Then `kernel/export.sh` ([kernel/README.md](../kernel/README.md)). That it compiles and
    links in the whole kernel is a build away, on any Linux machine, without theos: with LLVM's tools

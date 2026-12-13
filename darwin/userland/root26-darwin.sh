@@ -46,7 +46,7 @@ CC="xnu-clang -arch arm64 -Os -static -nostdlib -ffreestanding -fno-stack-protec
 LD="-Wl,-e,_start -Wl,-pagezero_size,0x100000000"
 $CC -I"$RN/../lib/libmini" -c "$RN/../lib/libmini/mini.c" -o "$OBJ/mini.o"
 $CC -c "$RN/../lib/libmini/start.S" -o "$OBJ/start.o"
-for prog in init stage0 stage0dsu child var_store; do
+for prog in init stage0 stage0dsu child var_store to_bench; do
 	$CC -I"$RN/../lib/libmini" $LD -o "$OBJ/$prog" "$RN/../init/$prog.c" "$OBJ/mini.o" "$OBJ/start.o"
 done
 # what the default job list asks the network (net_test waitaddr), as the libraries are: arm64e, pacstrip
@@ -80,6 +80,9 @@ pac_strip "$OBJ/xtra_fetch"
 # the system's sleep from a shell (darwin/userland/pm_test.c: what keeps it awake, sleep now, a wake asked for)
 $DYN -Wall -Wextra -framework CoreFoundation -framework IOKit -o "$OBJ/pm_test" "$RN/userland/pm_test.c"
 pac_strip "$OBJ/pm_test"
+# a core's clock, timer reads, load latency by working-set size, copy bandwidth, objc_msgSend (darwin/userland/cpu_test.c)
+$DYN -lobjc -o "$OBJ/cpu_test" "$RN/userland/cpu_test.c"
+pac_strip "$OBJ/cpu_test"
 # the flashlight as an application reaches it, through AVFlashlight (rc.jobs.torch; darwin/userland/torch_test.c)
 $DYN -framework CoreFoundation -lobjc -o "$OBJ/torch_test" "$RN/userland/torch_test.c"
 pac_strip "$OBJ/torch_test"
@@ -129,6 +132,8 @@ cp "$OBJ/child" "$T/bin/child"          # (init execs it and collects its exit s
 # /private/var between boots (init/var_store.c): init unpacks the last one with boot-arg var_store=1, and the
 # job list's first line saves it when the run ends (ufs_write=1 lets it write darwin past the system's volumes)
 cp "$OBJ/var_store" "$T/bin/var_store"
+# files for the bench through /dev/hakios-out, boot-arg out_mb=N (init/to_bench.c; "bench out" on the host)
+cp "$OBJ/to_bench" "$T/bin/to_bench"
 cp "$OBJ/net_test" "$T/bin/net_test"
 cp "$OBJ/devname_test" "$T/bin/devname_test"
 cp "$OBJ/oslog" "$T/bin/oslog"
@@ -157,6 +162,7 @@ if [ -f "$OBJ/sweetd" ] && [ "${SWEETD-1}" != 0 ]; then
 		chmod 600 "$T/etc/sweetd.token"
 	fi
 fi
+cp "$OBJ/cpu_test" "$T/bin/cpu_test"
 cp "$OBJ/apfsrw_test" "$T/bin/apfsrw_test"
 "$LDID" -S "$T/bin/apfsrw_test"
 cp "$OBJ/torch_test" "$T/bin/torch_test"
@@ -180,16 +186,17 @@ if [ -z "$SHARE" ] && [ -d "$OBJ/ssh-keys" ] && [ -f "$T/bin/dropbear" ]; then
 	chmod 600 "$T/etc/ssh/"*
 	echo "  ssh: the server, its shell and this machine's keys"
 fi
-# Metal's compiled stages from an earlier boot (darwin/tools/metal-cache-pull.sh takes them off a running phone into
+# Metal's compiled stages from an earlier boot (darwin/tools/arcturus-cache-pull.sh takes them off a running phone into
 # $OBJ/metal-cache-seed): /private/var starts empty at every boot here, and without them every pipeline and every
 # specialisation of CoreAnimation's uber shader is compiled again the first time a frame needs it, mid-gesture. The
-# plug-in looks in /hakios/share/hakios-metal-cache after its own cache (HakiosMetalCA.m: HM_CACHE_SEED); a stage of
+# plug-in looks in /hakios/share/arcturus-engine-cache after its own cache (ArcturusEngineCA.m: HM_CACHE_SEED); a stage of
 # another build of the compiler is never taken (its name has the build in it), only room.
-SEED=${METAL_CACHE_SEED:-$OBJ/metal-cache-seed}
-if [ -d "$SEED" ] && [ -n "$(ls "$SEED"/*.stage 2> /dev/null)" ]; then
-	mkdir -p "$T/share/hakios-metal-cache"
-	cp "$SEED"/*.stage "$T/share/hakios-metal-cache/"
-	echo "  Metal: $(ls "$SEED"/*.stage | wc -l) compiled stages from an earlier boot ($(du -sh "$SEED" | cut -f1))"
+SEED=${ARCTURUS_CACHE_SEED:-${METAL_CACHE_SEED:-$OBJ/metal-cache-seed}}
+if [ -d "$SEED" ] && { [ -n "$(ls "$SEED"/*.stage 2> /dev/null)" ] || [ -n "$(ls "$SEED"/*.kernel 2> /dev/null)" ]; }; then
+	mkdir -p "$T/share/arcturus-engine-cache"
+	cp "$SEED"/*.stage "$T/share/arcturus-engine-cache/" 2> /dev/null || true
+	cp "$SEED"/*.kernel "$T/share/arcturus-engine-cache/" 2> /dev/null || true
+	echo "  Arcturus: $(ls "$SEED"/*.stage "$SEED"/*.kernel 2>/dev/null | wc -l) compiled cache entries from an earlier boot ($(du -sh "$SEED" | cut -f1))"
 fi
 cp "$OBJ"/*.dylib "$T/lib/"
 # (the test tweak's filter beside it: a scenario copies both into /var/jb/usr/lib/TweakInject, components/tweaks/tweak_test.c)
@@ -221,10 +228,19 @@ python3 -c "import sys; sys.stdout.buffer.write(bytes((i*31 + (i>>8)) & 0xff for
 # system ships (the template's go in a circle until the time zone daemon has run), in this machine's zone
 cp "$IOS/var.skel" "$T/etc/var.skel"
 # the empty data volume on the flash (var_apfs=1): what init writes into /dev/rufs_darwin_var the first time
-# (tools/apfs/mkvarapfs.py: apfsprogs' mkapfs, the blocks it writes of 8 GiB; MKAPFS=, or the one on the PATH)
+# (tools/apfs/mkvarapfs.py: apfsprogs' mkapfs, the blocks it writes; MKAPFS=, or the one on the PATH). Its size is
+# darwin's from block 3145728 (board/ufs.c, UFS_VAR_FIRST) to its end, as the board's storage { } has it; VAR_BLOCKS=
+# another. A volume smaller than the stretch works, and Settings shows it as the phone's free space.
 MKAPFS=${MKAPFS:-$(command -v mkapfs || echo mkapfs)}
+board_dts="$IOS_REPO/arch/arm64/boot/dts/${BOARD:-none}/board.dts"
+if [ -z "${VAR_BLOCKS:-}" ] && [ -f "$board_dts" ]; then
+	first=$(sed -n 's/.*first-lba = <\([0-9]*\)>.*/\1/p' "$board_dts")
+	last=$(sed -n 's/.*last-lba = <\([0-9]*\)>.*/\1/p' "$board_dts")
+	[ -n "$first" ] && [ -n "$last" ] && VAR_BLOCKS=$((last - first + 1 - 3145728))
+fi
+VAR_BLOCKS=${VAR_BLOCKS:-2097147}
 if [ -x "$MKAPFS" ]; then
-	python3 "$IOS_REPO/tools/apfs/mkvarapfs.py" "$T/etc/var-apfs.tmpl" 2097147 "$MKAPFS"
+	python3 "$IOS_REPO/tools/apfs/mkvarapfs.py" "$T/etc/var-apfs.tmpl" "$VAR_BLOCKS" "$MKAPFS"
 else
 	echo "root26-darwin.sh: no mkapfs ($MKAPFS): no empty data volume in the image (var_apfs=1 keeps the memory filesystem)" >&2
 fi
@@ -236,6 +252,11 @@ sed_inplace -e 's|^l\t/usr/share/zoneinfo\t/private/var/db/timezone/zoneinfo$|l\
 # done the way iOS 26's SetupAssistant and SpringBoard read it (with iOS 16.5's file unlocking started
 # Setup.app, whose screen the software renderer cannot draw)
 cp -r "$US/var" "$T/var"
+# SETUP=1: no purplebuddy state at all, so a new data volume starts with the setup assistant as an iPhone does -- with
+# boot-arg setup=1, which lets SpringBoard show it (inject26.c); SETUP=0 (the default): marked done
+if [ "${SETUP:-0}" = 1 ]; then
+	rm -f "$T/var/mobile/Library/Preferences/com.apple.purplebuddy.plist"
+else
 python3 - "$T/var/mobile/Library/Preferences/com.apple.purplebuddy.plist" <<'PY'
 import datetime, plistlib, sys
 p = sys.argv[1]
@@ -244,27 +265,30 @@ d.update(SetupDone=True, SetupFinishedAllSteps=True, SetupVersion=99, ForceNoBud
          SetupState='SetupUsingAssistant', SetupLastExit=datetime.datetime(2026, 10, 1))
 plistlib.dump(d, open(p, 'wb'), fmt=plistlib.FMT_BINARY)
 PY
+fi
 printf 'd\t755\t0\t0\t/private/var/root/Library/Preferences/ByHost\nd\t755\t501\t501\t/private/var/mobile/Library/Preferences/ByHost\n' >> "$T/etc/var.skel"
 (cd "$T/var" && find . -type f | sed 's|^\./||' | sort) | while read -r f; do
 	case $f in mobile/*) owner=501 ;; *) owner=0 ;; esac
 	printf 'f\t644\t%s\t%s\t/private/var/%s\t/var/%s\n' $owner $owner "$f" "$f"
 done >> "$T/etc/var.skel"
 printf 'd\t700\t501\t501\t/private/var/mobile/tmp\n' >> "$T/etc/var.skel"
-# hakios-metal's cache of compiled stages (HakiosMetalCA.m: HM_CACHE_DIR), written by every process that draws with
+# arcturus-engine's cache of compiled stages (ArcturusEngineCA.m: HM_CACHE_DIR), written by every process that draws with
 # the GPU, kept across boots by var_store. The plug-in's own mkdir fails in the window server, which may not write in
 # /private/var/db: without this line its cache went to /var/tmp, empty at every boot, and backboardd compiled its 200
 # and more stages anew each time -- most of its processor time in ir3 while the interface moved (hakios_prof=backboardd,
 # 25.11: ir3_legalize, merge_sets_interfere, ir3_spill at the top). Root's, open to all and sticky: each user keeps
 # its stages in a directory of its own inside it, HM_CACHE_DIR/UID, 0700 (hm_shared_cache_parent)
-printf 'd\t1777\t0\t0\t/private/var/db/hakios-metal-cache\n' >> "$T/etc/var.skel"
+printf 'd\t1777\t0\t0\t/private/var/db/arcturus-engine-cache\n' >> "$T/etc/var.skel"
 # the libraries the kernel inserts (kern.exec_inject, set by init): LIBRARY NAME..., one line each; @apps is
 # every application (below)
+# (libhakios-setup: Setup without its Wi-Fi pane while the phone has no Wi-Fi, darwin/userland/inject_setup.c)
 cat > "$T/etc/inject.conf" <<'CONF'
 /hakios/lib/libhakios.dylib backboardd containermanagerd containermanagerd_system
 /hakios/lib/libhakios-sb.dylib SpringBoard
 /hakios/lib/libhakios-statusbar.dylib @apps
 /hakios/lib/libhakios-tweaks.dylib Preferences
 /hakios/lib/libhakios-app.dylib Sileo
+/hakios/lib/libhakios-setup.dylib Setup
 CONF
 # (libhakios-tweaks: the package manager's tweaks, in Settings, where a tweak's own pane belongs; SpringBoard's
 # library opens it by itself. libhakios-app: what killed Sileo, the prefix's application. As on 16.5.)
@@ -309,13 +333,15 @@ fi
 mkdir -p "$T/lib/HakiosAudio.driver"
 cp "$OBJ/HakiosAudio" "$T/lib/HakiosAudio.driver/HakiosAudio"
 cp "$RN/../components/audio/audio_plugin.plist" "$T/lib/HakiosAudio.driver/Info.plist"
-# the Metal plug-in (darwin/userland/metal.sh), when it has been built: Metal opens it with boot-arg metal=1 through the
-# system image's /System/Library/Extensions/HakiosMetal.bundle (mkimage26.py)
-if [ -f "$OBJ/HakiosMetal" ]; then
-	mkdir -p "$T/lib/HakiosMetal.bundle"
-	cp "$OBJ/HakiosMetal" "$T/lib/HakiosMetal.bundle/HakiosMetal"
-	cp "$IOS_REPO/components/metal/plugin/plugin/HakiosMetal.plist" "$T/lib/HakiosMetal.bundle/Info.plist"
-	echo "  the Metal plug-in: lib/HakiosMetal.bundle"
+# Arcturus Engine plug-in (darwin/userland/arcturus.sh): installed as /hakios/lib/ArcturusEngine.bundle, with
+# HakiosMetal.bundle symlinked to it so flashed system images (/System/Library/Extensions/HakiosMetal.bundle)
+# resolve directly to ArcturusEngine.
+if [ -f "$OBJ/ArcturusEngine" ]; then
+	mkdir -p "$T/lib/ArcturusEngine.bundle"
+	cp "$OBJ/ArcturusEngine" "$T/lib/ArcturusEngine.bundle/ArcturusEngine"
+	cp "$IOS_REPO/graphics/arcturus/runtime/ArcturusEngine.plist" "$T/lib/ArcturusEngine.bundle/Info.plist"
+	ln -sfn ArcturusEngine.bundle "$T/lib/HakiosMetal.bundle"
+	echo "  Arcturus Engine: lib/ArcturusEngine.bundle (HakiosMetal.bundle -> ArcturusEngine.bundle)"
 fi
 
 # mkjobs.py looks for the cryptexes beside the root filesystem, as ios165/ has them
@@ -491,6 +517,9 @@ echo "/hakios/lib/libhakios-wallpaper.dylib CollectionsPoster" >> $T/etc/inject.
 # BlueTool: the job bluetoothd asks to boot its controller, which here the kernel boots (bsd/dev/board/bt_wcn6750.c, bt=2):
 # answered by the kernel's kern.hakios.bt_state (src: darwin/userland/inject_bluetool.c)
 echo "/hakios/lib/libhakios-bluetool.dylib BlueTool" >> $T/etc/inject.conf
+# SpringBoard: the Dynamic Island, round the camera's punch hole (boot-arg island=0: none; src: components/island/inject_island.c)
+# (ISLAND=1 only: for a phone whose camera hole is in the middle)
+[ "${ISLAND:-0}" != 1 ] || echo "/hakios/lib/libhakios-island.dylib SpringBoard" >> $T/etc/inject.conf
 # SpringBoard: display mode changes that complete, there being no display driver to say so (src:
 # components/brightness/inject_backlight.c)
 echo "/hakios/lib/libhakios-backlight.dylib SpringBoard" >> $T/etc/inject.conf

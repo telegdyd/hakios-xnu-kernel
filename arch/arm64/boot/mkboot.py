@@ -44,7 +44,7 @@ UEFI_FILES = ('SILICIUM_UEFI.fd', 'BootShim.bin', 'device-tree.dtb')
 
 def uefi_board(name):
     """(name, uefi { } of its board): the board named, or the only one here that has a uefi { } node."""
-    found = {n: board['uefi'] for n, board in boards.load()[1].items() if 'uefi' in board}
+    found = {n: board['uefi'] for n, board in boards.usable(name, 'mkboot.py')[1].items() if 'uefi' in board}
     if name is None:
         if len(found) != 1:
             raise SystemExit('mkboot.py: which phone? --board NAME (here: ' +
@@ -120,7 +120,7 @@ def main():
     for path in files:
         if not path.is_file():
             raise SystemExit(f'mkboot.py: no {path}.\n  The UEFI of a phone is built from its own firmware and is '
-                             f'never in the repository: Documentation/porting.md, step 3, says how to make it.')
+                             f'never in the repository: Documentation/porting.md, step 2, says how to make it.')
     image, shim, dtb = (path.read_bytes() for path in files)
     payload = options.payload.read_bytes() if options.payload else b''
     options.output.write_bytes(pack(shim, image, dtb, payload, uefi))

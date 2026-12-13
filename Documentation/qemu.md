@@ -55,6 +55,7 @@ The commands, by what of the kernel they try (one file of `tools/qemu-init/` eac
 | **The shell** (`main.c`) | |
 | `help`, `echo WORDS...`, `clear` | The commands, by group; words said back; the screen emptied (VT100's, which the kernel's video console takes). |
 | `time COMMAND...` | How long a command took on the clock, and of the processors' time in user space and in the kernel (getrusage). |
+| `bench [WHAT] [COUNT]` | The kernel's costs in nanoseconds, each over many repetitions (`bench.c`): a system call (getpid), the clock (gettimeofday), a byte through a pipe, a switch between two processes (a byte passed back and forth through two pipes), a Mach message to a port of its own, a fresh page's fault, a page zeroed in user space by the instruction the kernel zeroes one with (dc zva: what of the fault is the zeroing), a fork with its exit and wait. Its last line has them all, `bench: syscall=N time=N ...`, for comparing two kernels on one machine. |
 | `as UID:GID COMMAND...` | The command in a child that has become that user and group (setgroups, setgid, setuid): what the kernel lets a user who is not root do, and what it does not (EACCES, EPERM). |
 | `nice N COMMAND...` | The command in a child of that priority (setpriority, getpriority): -20 runs first, 20 last; only root may put a process sooner. |
 | `cd [DIR]`, `pwd` | The directory relative paths start from (chdir), and the kernel's path of it (F_GETPATH, as getcwd() asks it). |
@@ -131,6 +132,25 @@ The commands, by what of the kernel they try (one file of `tools/qemu-init/` eac
 | **Devices** (`devices.c`) | |
 | `input [COUNT]` | What the touch screen and the buttons say (`/dev/hakios-touch`), as the kernel's input path hands it on. |
 | `tone HZ [SECONDS]` | A sine wave written to the sound device, through the virtio sound driver. |
+
+## Measuring a kernel
+
+The shell's `bench` says what a system call, the clock, a byte through a pipe, a switch between processes, a Mach
+message, a page fault and a fork cost this kernel, in nanoseconds. `tools/qemu-bench.sh` does it without a hand:
+it boots the kernel some rounds (`--rounds N`, 3 by default) with a root of `tools/qemu-root.sh`, types `bench`,
+and keeps the median of each number; given two kernels, it puts them side by side with the second's change in per
+cent (less is faster):
+
+```sh
+tools/qemu-bench.sh KERNEL                     # one kernel's costs
+tools/qemu-bench.sh --rounds 5 OLD NEW         # a change measured: the same machine, the same root, both kernels
+```
+
+`--cpus N` and `--boot-args ARGS` are passed on to the boot; `ROOT=FILE` uses a root of one's own. On a Mac with
+Apple's processors it asks QEMU to run the kernel on the processor itself (HVF, `QEMU_ACCEL=hvf QEMU_CPU=host`),
+and a system call then costs about what it costs on a phone. Under TCG, QEMU's translation on any other machine,
+every number is many times that, and a switch between processes costs what QEMU's own TLB costs it: compare two
+kernels there, never a number with a phone's.
 
 ## What `make qemu` holds
 

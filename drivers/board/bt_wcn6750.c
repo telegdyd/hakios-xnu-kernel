@@ -46,8 +46,12 @@
 #include <sys/sysctl.h>
 #include <sys/board/bt.h>
 
+#define HAKIOS_MMIO_SYNC        /* (each write reaches the device before the next line runs, as before) */
 #include "board.h"
 #include "log.h"
+#include "mmio.h"
+#include "time.h"
+#include "qcom_cc.h"
 #include "bt_hci.h"
 #include "bt_wcn6750_qca.h"
 
@@ -224,37 +228,21 @@ SYSCTL_INT(_kern_hakios, OID_AUTO, bt_state, CTLFLAG_RD | CTLFLAG_LOCKED, &bt_st
     "the Bluetooth controller: 0 none, 1 coming up, 2 Darwin's, 3 identified only, -1 failed");
 static bool leaving;                    /* on the way back to the loader: no sleeping, no locks */
 static bool en_changed, pins_changed, uart_changed, rcg_changed;
-static uint32_t added_votes, saved_pins[6], saved_rcg[5], saved_clk_sel;
+static uint32_t saved_pins[6], saved_rcg[5], saved_clk_sel;
+static struct hakios_cc gcc_cc = { .name = "gcc" };
+static struct hakios_cc_journal gcc_votes;      /* the votes clocks_on() added: dropped at cleanup */
 static uint32_t source_hz, clock_select, sampling;
 static uint32_t baud = BAUD_START;      /* the UART's speed now */
 static bool dfs;
-
-static inline uint32_t
-rd(vm_offset_t address)
-{
-	return *(volatile uint32_t *)address;
-}
-
-static inline void
-wr(vm_offset_t address, uint32_t value)
-{
-	*(volatile uint32_t *)address = value;
-	__asm__ volatile ("dsb sy" ::: "memory");
-}
 
 #define SE(r)                   (se + (r))
 #define GCC(r)                  (gcc + (r))
 #define RCG(r)                  (gcc + RCG_SE7 + (r))
 
-static void
-sleep_us(uint32_t us)
-{
-	delay_for_interval(us, NSEC_PER_USEC);
-}
-
+/* time.h's sleep_ms(), but on the way back to the loader a wait that does not sleep (as fts_sleep_ms()) */
 static char sleep_event;
 static void
-sleep_ms(uint32_t ms)
+bt_sleep_ms(uint32_t ms)
 {
 	if (leaving) {
 		delay_for_interval(ms, NSEC_PER_MSEC);
@@ -262,15 +250,6 @@ sleep_ms(uint32_t ms)
 	}
 	assert_wait_timeout((event_t)&sleep_event, THREAD_UNINT, ms, NSEC_PER_MSEC);
 	thread_block(THREAD_CONTINUE_NULL);
-}
-
-static uint64_t
-now_us(void)
-{
-	uint64_t ns;
-
-	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
-	return ns / 1000;
 }
 
 /* ---- pins (TLMM, pinctrl-msm.c) ------------------------------------------------------------------------------- */
@@ -578,8 +557,8 @@ clocks_on(void)
 {
 	uint32_t want = baud * sampling;
 
-	added_votes = VOTES & ~rd(GCC(GCC_VOTE));
-	wr(GCC(GCC_VOTE), rd(GCC(GCC_VOTE)) | VOTES);
+	gcc_cc.base = gcc;
+	(void)hakios_cc_votes_on(&gcc_votes, &gcc_cc, GCC_VOTE, VOTES, "qup0");
 	if (!branch_on(GCC(CBCR_M_AHB), 1000) || !branch_on(GCC(CBCR_S_AHB), 1000)) {
 		say("bt: the wrapper's AHB clocks stay off\n");
 		clocks_say(false);
@@ -1070,7 +1049,7 @@ speed_up(uint32_t rate)
 		wr(SE(SE_UART_MANUAL_RFR), 0);
 		return false;
 	}
-	sleep_ms(10);
+	bt_sleep_ms(10);
 	baud = rate;
 	if (!(dfs ? preset_for(rate) : rcg_set_for(rate))) {
 		return false;
@@ -1212,7 +1191,7 @@ firmware(const struct bt_qca_version *v)
 	if (!download(patch_name, data, size)) {
 		return false;
 	}
-	sleep_ms(10);                                   /* (btqca.c: time to be ready for the NVM) */
+	bt_sleep_ms(10);                                /* (btqca.c: time to be ready for the NVM) */
 	if (nvm_mode == 0) {
 		say("bt: bt_nvm=0: no NVM sent\n");
 		goto logging;
@@ -1389,10 +1368,7 @@ power_down(void)
 		}
 		pins_changed = false;
 	}
-	if (added_votes) {
-		wr(GCC(GCC_VOTE), rd(GCC(GCC_VOTE)) & ~added_votes);
-		added_votes = 0;
-	}
+	(void)hakios_cc_undo(&gcc_votes);
 }
 
 /* What is there, nothing written */
@@ -1462,9 +1438,9 @@ bt_thread(__unused void *argument, __unused wait_result_t result)
 	uart_say("set up");
 	uart_loopback();
 	/* hci_qca.c's qca_regulator_init(): BT_EN low, then high, 50 ms each */
-	sleep_ms(50);
+	bt_sleep_ms(50);
 	gpio_set(PIN_BT_EN, true);
-	sleep_ms(50);
+	bt_sleep_ms(50);
 	say("bt: BT_EN high; SW_CTRL %u\n", gpio_get(PIN_SW_CTRL));
 	uart_say("powered");
 	/* what the lines did while the controller came up (a break, a stray byte) out of the FIFO (Linux reopens the port) */
