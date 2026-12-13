@@ -525,6 +525,7 @@ struct Options {
     bool fsInputs = true;        // SP_FS_PREFETCH_CNTL, HLSQ_CONTROL_1..5_REG, HLSQ_FS_CNTL_0, GRAS_CNTL, RB_RENDER_CONTROL0/1, RB_SAMPLE_CNTL,
                                  // GRAS_LRZ_PS_INPUT_CNTL, GRAS_SAMPLE_CNTL, VPC_VAR_DISABLE[0..3], VPC_CNTL_0
     bool fsOutputs = true;       // SP_FS_OUTPUT_CNTL0/1, SP_FS_OUTPUT_REG[0], SP/RB_RENDER_COMPONENTS, RB_FS_OUTPUT_CNTL0/1
+    uint8_t deadMrt = 0;         // colour attachments a draw's outputs are not written to (GmemPlan::dead: no register, RB_MRT_CONTROL 0)
     uint8_t staticsExcludeLo = 0, staticsExcludeHi = 0;   // (kStatics*, low and high byte: blocks kept out of a static group, the bisect's)
     bool rast = true;            // GRAS_CL_CNTL, GRAS_SU_CNTL, GRAS_SU_POINT_MINMAX/SIZE, poly offsets, PC_PRIMITIVE_CNTL_0, polygon modes,
                                  // PC_RASTER_CNTL, VPC_UNKNOWN_9107, RB_UNKNOWN_8A00.., GRAS_SC_CNTL
@@ -617,6 +618,11 @@ struct GmemPlan {
     // the attachments given no share (a mask): gmemPlan's LIKELY left them out. A draw that would write or read one
     // cannot be drawn in these tiles (gmemNeeds); its pass ends there, as at any draw a tile cannot replay.
     uint32_t unplanned = 0;
+    // Of those, the ones written for nothing: past attachment 0, stored by nothing (DontCare, no resolve) and read by no
+    // draw of any pass of its kind (CommandQueue::everFetched). CoreAnimation's main pass writes its path renderer's colour
+    // into attachment 1, RGBA16Float, and throws it away: 8 of the pass's 12 bytes a pixel. A draw's output to one is not
+    // written (Options::deadMrt); a draw that reads one ends the tiles before it, as a draw into an unplanned one does.
+    uint32_t dead = 0;
     // the render area, X0 Y0 X1 Y1 inclusive (what the draws can touch), the grid's corner (aligned to the tile
     // alignment) and the bins over it
     uint32_t area[4] = {}, x0 = 0, y0 = 0;

@@ -18,6 +18,7 @@
 #include "fixtures/a730/tex_fill_h_air.hpp"
 #include "fixtures/a730/tex_fill_air.hpp"
 #include "fixtures/a730/tri_fb_fs_air.hpp"
+#include "fixtures/a730/tri_mrt_fs_air.hpp"
 #include "arcturus-engine/render.hpp"
 #include <cstdio>
 #include <cstdlib>
@@ -2072,6 +2073,57 @@ TEST(a730_split_groups_dual_gmem_and_fbread_with_disable_transitions) {
         CHECK_EQ(fake->stats().faults, 0u);
         CHECK_EQ(cb->counts().gmemPasses, 0u);
         CHECK_EQ(cb->counts().passes, 1u);
+    }
+}
+
+// An attachment written for nothing on the A730 (GmemPlan::dead, render_test's an_attachment_written_for_nothing_has_no_bin):
+// CoreAnimation's main pass at the phone's size, the screen and the path renderer's two, the stream's own state and in
+// draw-state groups. Its like's third frame has the screen alone in the bins, every pixel still in place.
+TEST(a730_an_attachment_written_for_nothing_has_no_bin) {
+    for (uint32_t mode : {0u, 1u}) {
+        const uint32_t was = render::drawState();
+        render::setDrawState(mode);
+        Rig r;
+        const Program mrt{kernels::a730_tri_flat_vs_air, kernels::a730_tri_mrt_fs_air, Linkage{}, "mrt"};
+        const uint32_t W = 1080, H = 2412;
+        auto other = [&](PixelFormat f) {
+            TextureDesc desc;
+            desc.width = W;
+            desc.height = H;
+            desc.format = f;
+            desc.usage = kTextureUsageRenderTarget | kTextureUsageRead;
+            std::string why;
+            auto t = Texture::make(r.gpu, desc, &why);
+            CHECK(t != nullptr);
+            return t;
+        };
+        auto t = a730Target(r, W, H);
+        auto u = other(PixelFormat::kRGBA16Float), w = other(PixelFormat::kR32Float);
+        a730FillCoords(*t);
+        RenderPass a;
+        a.color0 = t.get();
+        a.more[0].texture = u.get();
+        a.more[0].load = LoadAction::kDontCare;
+        a.more[0].store = StoreAction::kDontCare;
+        a.more[1].texture = w.get();
+        a.more[1].load = LoadAction::kDontCare;
+        a.more[1].store = StoreAction::kDontCare;
+        auto frame = [&](uint32_t gmemOff) {
+            const uint32_t before = r.fake->stats().tiles;
+            auto cb = r.queue->commandBuffer();
+            cb->setGmemMinDraws(1);
+            cb->setGmemOff(gmemOff);
+            for (int i = 0; i < 2; i++) CHECK(cb->draw(mrt, a, a730Whole(W, H), {}, {}));
+            finish(cb);
+            CHECK_EQ(r.fake->stats().faults, 0u);
+            if (r.fake->stats().faults) std::printf("       %s\n", r.fake->stats().lastFault.c_str());
+            CHECK(cb->counts().gmemPasses == 1 && cb->counts().passes == 1);
+            return r.fake->stats().tiles - before;
+        };
+        const uint32_t all = frame(0), two = frame(CommandBuffer::kGmemKeepDead), one = frame(0);
+        CHECK(two < all && one * 2 < two + 4);
+        CHECK_EQ(a730CoordsWrong(*t), 0u);
+        render::setDrawState(was);
     }
 }
 

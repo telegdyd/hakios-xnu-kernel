@@ -586,6 +586,17 @@ void CommandQueue::noteTouched(uint64_t kind, uint32_t ordinal, uint32_t touched
     }
 }
 
+uint32_t CommandQueue::everFetched(uint64_t kind) {
+    std::lock_guard<std::mutex> g(lock_);
+    auto it = fetched_.find(kind);
+    return it == fetched_.end() ? 0u : it->second;
+}
+
+void CommandQueue::noteFetched(uint64_t kind, uint32_t fetched) {
+    std::lock_guard<std::mutex> g(lock_);
+    fetched_[kind] |= fetched;
+}
+
 uint32_t CommandQueue::peakDraws(uint64_t kind, uint32_t ordinal) {
     std::lock_guard<std::mutex> g(lock_);
     auto it = peakDraws_.find(kindKey(kind, ordinal));

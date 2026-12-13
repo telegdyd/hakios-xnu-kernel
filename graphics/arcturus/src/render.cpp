@@ -2063,7 +2063,7 @@ bool emitGroupedDraw(pm4::Stream& stream, const Program& program, const ProgramM
     for (uint32_t i = 0; i < kMaxColorOutputs; i++) {
         if ((si.fsColorMask >> i) == 0) break;
         if (((si.fsColorMask >> i) & 1) == 0) continue;
-        if ((i == 1 && fs.dualSrcBlend) || attachmentOf(pass, i).texture != nullptr) activeColorMask |= 1u << i;
+        if ((i == 1 && fs.dualSrcBlend) || (attachmentOf(pass, i).texture != nullptr && ((o.deadMrt >> i) & 1) == 0)) activeColorMask |= 1u << i;
     }
 
     // --- private memory check (only when a stage actually uses private memory) ---
@@ -2856,11 +2856,12 @@ bool emitGroupedDraw(pm4::Stream& stream, const Program& program, const ProgramM
     const uint64_t passSig = uint64_t(o.zsNone) | uint64_t(o.mrt) << 1 | uint64_t(o.msaaOff) << 2 |
                              uint64_t(o.renderCntl) << 3 | uint64_t(o.renderCntlZero) << 4 | uint64_t(o.lrzOff) << 5 |
                              uint64_t(g7) << 6 | uint64_t(gmem != nullptr) << 7 | uint64_t(numRt) << 8 |
-                             uint64_t(srgbMask) << 16 | uint64_t(samples) << 24;
+                             uint64_t(srgbMask) << 16 | uint64_t(samples) << 24 | uint64_t(o.deadMrt) << 32;
     if (!ps.passStateEmitted || ps.passStateSig != passSig) {
         MrtWords mrts[kMaxColorOutputs] = {};
         for (uint32_t i = 0; i < numRt; i++) {
-            const Attachment a = attachmentOf(pass, i);
+            // (a dead one, its bin none, as a slot with no attachment: its own format's rows from base 0 run past the bins)
+            const Attachment a = ((o.deadMrt >> i) & 1) ? Attachment{} : attachmentOf(pass, i);
             const Texture* named = a.texture != nullptr ? a.texture : firstAtt != pass.depth ? firstAtt : nullptr;
             if (named == nullptr) {
                 const FormatInfo& rgba = *formatInfo(PixelFormat::kRGBA8Unorm);
@@ -3063,7 +3064,7 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
     // (a dual-source stage's second colour is the blend's second source, not attachment 1's: it is kept)
     for (uint32_t i = 0; i < kMaxColorOutputs; i++) {
         if (i == 1 && program.fs.dualSrcBlend) continue;
-        if (fsDrawn.colorRegid[i] != kRegidNone && attachmentOf(pass, i).texture == nullptr) fsDrawn.colorRegid[i] = kRegidNone;
+        if (fsDrawn.colorRegid[i] != kRegidNone && (attachmentOf(pass, i).texture == nullptr || ((o.deadMrt >> i) & 1) != 0)) fsDrawn.colorRegid[i] = kRegidNone;
     }
     const Stage& fs = fsDrawn;
     // --- the two stages ---
@@ -3356,6 +3357,7 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
     uint32_t variant = 0;
     if (gStateMemo && program.memo != nullptr) {
         for (uint32_t i = 0; i < kMaxColorOutputs; i++) variant |= attachmentOf(pass, i).texture != nullptr ? 1u << i : 0u;
+        variant &= ~uint32_t(o.deadMrt);
         variant |= (pass.depth != nullptr ? 1u : 0u) << 8 | (g7 ? 1u : 0u) << 9 | (o.vpc ? 1u : 0u) << 10 | (o.fsInputs ? 1u : 0u) << 11 |
                    (o.fsOutputs ? 1u : 0u) << 12;
         std::lock_guard<std::mutex> g(program.memo->lock);
@@ -3403,6 +3405,7 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
         key.push_back(uint32_t(groups->domain >> 32));
         uint32_t attached = 0;
         for (uint32_t i = 0; i < kMaxColorOutputs; i++) attached |= attachmentOf(pass, i).texture != nullptr ? 1u << i : 0u;
+        attached &= ~uint32_t(o.deadMrt);
         key.push_back(attached | (pass.depth != nullptr ? 1u : 0u) << 8 | (g7 ? 1u : 0u) << 9 | (dual ? 1u : 0u) << 10 | numRt << 12 | blendMask << 16);
         key.push_back(uint32_t(o.programConfig) | uint32_t(o.programVs) << 1 | uint32_t(o.programFs) << 2 | uint32_t(o.vfd) << 3 | uint32_t(o.vpc) << 4 |
                       uint32_t(o.fsInputs) << 5 | uint32_t(o.fsOutputs) << 6 | uint32_t(o.blendZsa) << 7);
@@ -3482,8 +3485,8 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
         // (an unwritten slot with no attachment of its own names another attachment's memory: valid, and never written.
         // In a pass of depth alone it names the depth texture's, as RGBA8 -- 4 bytes a pixel as Depth32Float's plane is,
         // so its rows are the depth's rows -- which RB_MRT_CONTROL 0 never lets it write; memory the pass owns rather
-        // than address 0, which nothing maps)
-        const Attachment a = attachmentOf(pass, i);
+        // than address 0, which nothing maps. A dead one -- Options::deadMrt, its bin none -- is such a slot too)
+        const Attachment a = ((o.deadMrt >> i) & 1) ? Attachment{} : attachmentOf(pass, i);
         const Texture* named = a.texture != nullptr ? a.texture : firstAttachment(pass) != pass.depth ? firstAttachment(pass) : nullptr;
         if (named == nullptr) {
             const FormatInfo& rgba = *formatInfo(PixelFormat::kRGBA8Unorm);
@@ -3499,7 +3502,7 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
     }
     // each attachment's bin in a pass drawn in tiles
     for (uint32_t i = 0; gmem != nullptr && i < numRt; i++) {
-        if (attachmentOf(pass, i).texture != nullptr) mrts[i].baseGmem = gmem->base[i];
+        if (attachmentOf(pass, i).texture != nullptr && ((o.deadMrt >> i) & 1) == 0) mrts[i].baseGmem = gmem->base[i];
     }
     const a6xx_threadsize fsThreads = fs.k.doubleThreadsize ? THREAD128 : THREAD64;
     const uint32_t* ij = fs.ijRegid;
@@ -5581,12 +5584,24 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
         tileable = gmemOkFast();
         needs = render::drawnAttachments(program, pass) | (si != nullptr ? si->fbReadMask : render::gmemNeeds(program, pass));
     }
-    const bool missed = tileable && joins && open_->gmem && (needs & open_->plan.unplanned) != 0;
-    if (missed) {
-        open_->missed |= needs & open_->plan.unplanned;
-        gmemWhy = "a draw into attachments " + std::to_string(needs & open_->plan.unplanned) + ", which the pass's like had not touched: no bin";
+    uint32_t fetched = 0;   // the attachments this draw reads
+    if (program.fs.fbRead != 0) {
+        for (uint32_t i = 0; i < kMaxDrawTextureSlots && i < program.fs.k.numTextureSlots; i++) {
+            if (program.fs.k.textures[i].fbTarget != 0) fetched |= 1u << (program.fs.k.textures[i].fbTarget - 1u);
+        }
     }
-    if (joins && open_->dual && !tileable) {
+    // (a dead attachment's writes are dropped, not missed; a read of one is: GmemPlan::dead. Recorded both ways, the sysmem
+    // words have those writes, and the pass goes on with them)
+    const uint32_t deadNow = joins && open_->gmem ? open_->plan.dead : 0u;
+    const bool readsDead = (fetched & deadNow) != 0;
+    const uint32_t wanted = (needs & ~deadNow) | (fetched & deadNow);
+    const bool missed = tileable && joins && open_->gmem && (wanted & open_->plan.unplanned) != 0;
+    if (missed) {
+        open_->missed |= wanted & open_->plan.unplanned;
+        gmemWhy = "a draw into attachments " + std::to_string(wanted & open_->plan.unplanned) + ", which the pass's like had not touched: no bin";
+    }
+    if (readsDead && open_->kind != 0) queue_.noteFetched(open_->kind, fetched);
+    if (joins && open_->dual && (!tileable || readsDead)) {
         // (recorded both ways: the pass goes on in sysmem, what it has so far onto the stream)
         gmemWhy_ = gmemWhy;
         appendStream(stream_, open_->sysStream);
@@ -5699,10 +5714,23 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
                 attached |= 1u << i;
                 if ((i == 0 ? pass.load : pass.more[i - 1].load) == LoadAction::kClear) likely |= 1u << i;
             }
-            likely |= needs;
+            // (an attachment past 0 stored by nothing and never read in a pass of its kind: GmemPlan::dead -- not on a first
+            // sight, LIKELY ~0u, nor where a resolve or this draw's fetch wants it)
+            uint32_t dead = 0;
+            if (likely != ~0u && !(gmemOff_ & kGmemKeepDead)) {
+                const uint32_t wantedLater = queue_.everFetched(kind) | fetched;
+                for (uint32_t i = 1; i < kMaxColorOutputs; i++) {
+                    const ColorAttachment& a = pass.more[i - 1];
+                    if (a.texture != nullptr && a.store == StoreAction::kDontCare && a.resolve == nullptr && ((wantedLater >> i) & 1) == 0) dead |= 1u << i;
+                }
+            }
+            likely = (likely | needs) & ~dead;
             render::GmemPlan narrow;
             std::string unused;
-            if ((attached & ~likely) != 0 && render::gmemPlan(pass, &narrow, &unused, likely, stream_.chipId(), (gmemOff_ & kGmemSquareBins) != 0)) plan = narrow;
+            if ((attached & ~likely) != 0 && render::gmemPlan(pass, &narrow, &unused, likely, stream_.chipId(), (gmemOff_ & kGmemSquareBins) != 0)) {
+                narrow.dead = dead & narrow.unplanned;
+                plan = narrow;
+            }
         }
     }
     clock.mark(drawprof::kJoin);
@@ -5755,8 +5783,10 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
             gmemClears_ = 0;
             return refuseWork(why);
         }
+        gmemClears_ &= ~plan.dead;   // (nor cleared in the tiles, where it has no bin)
     }
     render::Options encodeOptions = options;
+    encodeOptions.deadMrt = gmem ? uint8_t(plan.dead) : uint8_t(0);
     struct Groups final : render::StateGroups {
         CommandBuffer& cb;
         explicit Groups(CommandBuffer& c) : cb(c) {}
@@ -5847,6 +5877,7 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
         }
         render::Options sysOptions = encodeOptions;
         sysOptions.visCullUse = options.visCullUse;
+        sysOptions.deadMrt = 0;
         sysOptions.fbReadBarrier = options.fbReadBarrier;
         sysOptions.fbReadOrderAll = false;
         sysOptions.fbReadBarrierLight = options.fbReadBarrierLight;
@@ -5994,7 +6025,7 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
             open_->area[2] = std::max(open_->area[2], a[2]);
             open_->area[3] = std::max(open_->area[3], a[3]);
         }
-        open_->written |= render::drawnAttachments(program, pass);
+        open_->written |= render::drawnAttachments(program, pass) & ~open_->plan.dead;   // (a dead one's writes dropped)
         if (si != nullptr) {
             open_->read |= si->fbReadMask;
         } else {
@@ -6003,6 +6034,7 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
             }
         }
     }
+    open_->fetched |= fetched;
     open_->lastFetched = program.fs.fbRead != 0;
     open_->grouped = grouped;
     open_->fetches += program.fs.fbRead != 0 ? 1 : 0;
@@ -6338,6 +6370,7 @@ void CommandBuffer::closePass() {
     }
     const uint32_t weight = gmemWeight(open_->draws, open_->fetches, open_->reopened);
     if (open_->kind != 0) queue_.noteDraws(open_->kind, open_->ordinal, weight);
+    if (open_->kind != 0 && open_->fetched != 0) queue_.noteFetched(open_->kind, open_->fetched);
     // what it touched, for its like's GMEM next time (gmemPlan's LIKELY): known of a pass drawn for tiles, either way
     if (open_->kind != 0 && open_->gmem) queue_.noteTouched(open_->kind, open_->ordinal, open_->written | open_->read | open_->clears | open_->missed);
     if (open_->dual) {

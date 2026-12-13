@@ -237,7 +237,10 @@ public:
                       kGmemNone = 1u << 28,
                       // (the merge's GMEM features, each off for a bisect on the phone: a pass with a depth or stencil
                       // attachment in sysmem, a multisample pass in sysmem, every GMEM pass without its binning pass)
-                      kGmemNoDepth = 1u << 20, kGmemNoMsaa = 1u << 21, kGmemNoBinning = 1u << 22 };
+                      kGmemNoDepth = 1u << 20, kGmemNoMsaa = 1u << 21, kGmemNoBinning = 1u << 22,
+                      // (an attachment the pass neither stores nor reads, written all the same, keeps its bin and its writes, as
+                      // before: GmemPlan::dead)
+                      kGmemKeepDead = 1u << 31 };
     void setGmemOff(uint32_t bits) { gmemOff_ = bits; }
     // GMEM or sysmem for each pass by CommandQueue::preferGmem (each pass stamped for it) rather than GMEM whenever a
     // pass can have it: what the plug-in asks; off by default, so that a test gets the mode it asks for
@@ -464,6 +467,7 @@ private:
         // write and read (a framebuffer fetch), as masks -- what closePass tiles, loads and stores
         uint32_t area[4] = {~0u, ~0u, 0, 0};
         uint32_t written = 0, read = 0;
+        uint32_t fetched = 0;       // READ, kept for a pass in sysmem too (CommandQueue::noteFetched)
         // closed for a draw the tiles cannot replay, and the same pass going on in sysmem after it: what the tiles wrote
         // is stored whatever the store action, as the rest of the pass draws on over it (a DontCare or memoryless
         // attachment is undefined after the pass, not in the middle of it: CoreAnimation's path mask)
@@ -798,6 +802,10 @@ public:
     uint32_t likelyTouched(uint64_t kind, uint32_t ordinal);
     void passHistory(uint64_t kind, uint32_t ordinal, uint32_t* peak, uint32_t* last, uint32_t* likely);
     void noteTouched(uint64_t kind, uint32_t ordinal, uint32_t touched);
+    // ...and the attachments a draw of any pass of this kind, whatever its place, has ever read (a framebuffer fetch). One
+    // never read and never stored is written for nothing (GmemPlan::dead); once read, it never is again.
+    uint32_t everFetched(uint64_t kind);
+    void noteFetched(uint64_t kind, uint32_t fetched);
 
 
 private:
@@ -850,6 +858,7 @@ private:
     // last time it was touched (0: never)
     struct Touched { uint32_t times = 0; uint32_t at[kMaxColorOutputs] = {}; };
     std::unordered_map<uint64_t, Touched> touched_;
+    std::unordered_map<uint64_t, uint32_t> fetched_;   // (under lock_) noteFetched's, by kind
     std::condition_variable changed_;
     std::deque<std::shared_ptr<CommandBuffer>> inFlight_;
     // (under lock_) command buffers whose wait timed out with the GPU neither finishing nor reset: it may still be
