@@ -2406,6 +2406,8 @@ hakios_springboard_init(void)
 	/* (the rates SpringBoard's display links and animations ask the window server for: dl_max, anim_max) */
 	display_link_rates();
 	focus_updates_off();
+	/* (before the first replace_method, which looks for Apple's addresses by it) */
+	slide = (uintptr_t)_dyld_get_shared_cache_range(&length) - CACHE_BASE;
 	/* (before home_screen_pages: its replacements of the same methods go on to these, whose own look for Apple's) */
 	keep_widget_icon_views();
 	home_screen_pages();
@@ -2428,7 +2430,6 @@ hakios_springboard_init(void)
 	 * would go with it, holding exactly the sentence we wanted.
 	 */
 	setvbuf(stdout, NULL, _IONBF, 0);
-	slide = (uintptr_t)_dyld_get_shared_cache_range(&length) - CACHE_BASE;
 	coremotion_orientation_fix(slide, say);
 	activation = replace_method("SBLockdownManager", "_setupActivationState", 0x1c4bc8dfcUL, (IMP)setup_activation_state,
 	    NULL);
