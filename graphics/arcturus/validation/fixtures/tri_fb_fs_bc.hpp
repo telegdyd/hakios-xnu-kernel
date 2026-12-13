@@ -5,7 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace hakios::metal::kernels {
+namespace arcturus::engine::kernels {
 
 constexpr uint8_t tri_fb_fs_bc[] = {
     0xde, 0xc0, 0x17, 0x0b, 0x00, 0x00, 0x00, 0x00, 0x14, 0x00, 0x00, 0x00, 0x2c, 0x09, 0x00, 0x00,
@@ -160,4 +160,4 @@ constexpr uint8_t tri_fb_fs_bc[] = {
 
 constexpr size_t tri_fb_fs_bc_size = sizeof tri_fb_fs_bc;
 
-}  // namespace hakios::metal::kernels
+}  // namespace arcturus::engine::kernels

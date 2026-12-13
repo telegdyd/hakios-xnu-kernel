@@ -5,7 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace hakios::metal::kernels {
+namespace arcturus::engine::kernels {
 
 constexpr uint8_t tri_dpos_vs_bc[] = {
     0xde, 0xc0, 0x17, 0x0b, 0x00, 0x00, 0x00, 0x00, 0x14, 0x00, 0x00, 0x00, 0xec, 0x09, 0x00, 0x00,
@@ -172,4 +172,4 @@ constexpr uint8_t tri_dpos_vs_bc[] = {
 
 constexpr size_t tri_dpos_vs_bc_size = sizeof tri_dpos_vs_bc;
 
-}  // namespace hakios::metal::kernels
+}  // namespace arcturus::engine::kernels

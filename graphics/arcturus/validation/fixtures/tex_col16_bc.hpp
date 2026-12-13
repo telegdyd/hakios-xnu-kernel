@@ -5,7 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace hakios::metal::kernels {
+namespace arcturus::engine::kernels {
 
 constexpr uint8_t tex_col16_bc[] = {
     0xde, 0xc0, 0x17, 0x0b, 0x00, 0x00, 0x00, 0x00, 0x14, 0x00, 0x00, 0x00, 0x18, 0x0f, 0x00, 0x00,
@@ -255,4 +255,4 @@ constexpr uint8_t tex_col16_bc[] = {
 
 constexpr size_t tex_col16_bc_size = sizeof tex_col16_bc;
 
-}  // namespace hakios::metal::kernels
+}  // namespace arcturus::engine::kernels

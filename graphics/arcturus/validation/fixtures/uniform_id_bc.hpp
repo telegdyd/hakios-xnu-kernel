@@ -5,7 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace hakios::metal::kernels {
+namespace arcturus::engine::kernels {
 
 constexpr uint8_t uniform_id_bc[] = {
     0xde, 0xc0, 0x17, 0x0b, 0x00, 0x00, 0x00, 0x00, 0x14, 0x00, 0x00, 0x00, 0x78, 0x0a, 0x00, 0x00,
@@ -181,4 +181,4 @@ constexpr uint8_t uniform_id_bc[] = {
 
 constexpr size_t uniform_id_bc_size = sizeof uniform_id_bc;
 
-}  // namespace hakios::metal::kernels
+}  // namespace arcturus::engine::kernels

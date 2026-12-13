@@ -5,7 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace hakios::metal::kernels {
+namespace arcturus::engine::kernels {
 
 constexpr uint8_t undef_phi_id_bc[] = {
     0xde, 0xc0, 0x17, 0x0b, 0x00, 0x00, 0x00, 0x00, 0x14, 0x00, 0x00, 0x00, 0x14, 0x0a, 0x00, 0x00,
@@ -175,4 +175,4 @@ constexpr uint8_t undef_phi_id_bc[] = {
 
 constexpr size_t undef_phi_id_bc_size = sizeof undef_phi_id_bc;
 
-}  // namespace hakios::metal::kernels
+}  // namespace arcturus::engine::kernels
