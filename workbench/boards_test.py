@@ -1462,6 +1462,22 @@ class Generate(Sandbox):
         self.assertIn('&platform_phone,', listed)
         self.assertNotIn('&platform_emu,', listed)
 
+    def test_the_ram_below_the_window_reaches_the_loader(self):
+        self.assertNotIn('.ram_base', boards.platforms_text(*boards.load()))
+        path = self.dir / 'devices/phone/board.dts'
+        plain = path.read_text()
+        ram = '\tloader {\n\t\tram-base = /bits/ 64 <0x800000000>;\n\t\tram-gap = /bits/ 64 <0x830000000>;\n\t\tram-gap-size = <0x10000000>;\n'
+        path.write_text(plain.replace('\tloader {\n', ram))
+        self.assertEqual(self.problems(), '')
+        text = boards.platforms_text(*boards.load())
+        for expected in ('.ram_base = 0x800000000ULL,', '.ram_gap = 0x830000000ULL,', '.ram_gap_size = 0x10000000ULL,'):
+            self.assertIn(expected, text)
+        for change, reason in ((('<0x830000000>', '<0x831000000>'), 'multiples of 0x2000000'), (('<0x830000000>', '<0x7e0000000>'), 'ram-base alone'),
+                               (('\t\tram-gap-size = <0x10000000>;\n', ''), 'ram-base alone'),
+                               (('\t\tram-base = /bits/ 64 <0x800000000>;\n', ''), 'ram-base alone')):
+            path.write_text(plain.replace('\tloader {\n', ram.replace(*change)))
+            self.assertIn(reason, self.problems())
+
     def test_user_space_gets_what_it_is_told_of_each_board(self):
         text = boards.user_boards_text(*boards.load())
         self.assertIn('\t{ "phone", 0 },', text)        # a board that says nothing of its screen: no shift

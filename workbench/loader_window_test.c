@@ -51,8 +51,9 @@ static struct { uint32_t type; uint64_t from, to; } ranges[16];
 static unsigned range_count, descriptor_size = sizeof(efi_memory_descriptor);
 static unsigned maps_asked;
 static efi_status map_status, claim_status, low_status;
-static struct { int how, kind; uint64_t pages, at; } claims[4];
-static unsigned claim_count;
+static struct { int how, kind; uint64_t pages, at; } claims[8];
+static unsigned claim_count, refuse_claim, freed_count;
+static uint64_t freed[4];
 
 static void
 range(uint32_t type, uint64_t from, uint64_t to)
@@ -88,7 +89,7 @@ get_memory_map(uint64_t *size, void *map, uint64_t *key, uint64_t *desc_size, ui
 static efi_status EFIAPI
 allocate_pages(int how, int kind, uint64_t pages, uint64_t *at)
 {
-	if (claim_count < 4) {
+	if (claim_count < 8) {
 		claims[claim_count].how = how;
 		claims[claim_count].kind = kind;
 		claims[claim_count].pages = pages;
@@ -101,10 +102,21 @@ allocate_pages(int how, int kind, uint64_t pages, uint64_t *at)
 		}
 		return low_status;
 	}
+	if (refuse_claim != 0 && claim_count == refuse_claim) {
+		return EFI_ERROR_BIT | 14;
+	}
 	return claim_status;            /* (also for a claim of nothing: firmwares differ) */
 }
 
-static efi_boot_services services = { .get_memory_map = get_memory_map, .allocate_pages = allocate_pages };
+static efi_status EFIAPI
+free_pages(uint64_t at, uint64_t pages)
+{
+	(void)pages;
+	freed[freed_count++ & 3] = at;
+	return 0;
+}
+
+static efi_boot_services services = { .get_memory_map = get_memory_map, .allocate_pages = allocate_pages, .free_pages = free_pages };
 static struct payload_info payload;
 
 static int
@@ -300,6 +312,96 @@ no_low_memory(void)
 	sound();
 }
 
+/* ---- free RAM below the window, where the board names it ------------------------------------------- */
+
+#define LOW_BASE        0x800000000ULL
+#define LOW_GAP         0x830000000ULL
+#define LOW_GAP_SIZE    0x10000000ULL
+
+/* the OnePlus 10 Pro's free RAM above 4 GB: 768 MB, a hole of 256 MB, 32 MB in two ranges, then the large block */
+static void
+split_ram(void)
+{
+	range(EfiConventionalMemory, LOW_BASE, LOW_GAP);
+	range(0, LOW_GAP, LOW_GAP + LOW_GAP_SIZE);
+	range(EfiConventionalMemory, 0x840000000ULL, 0x841000000ULL);
+	range(EfiConventionalMemory, 0x841000000ULL, 0x842000000ULL);
+	range(0, 0x97e000000ULL, 0x980000000ULL);
+	range(EfiConventionalMemory, 0x842000000ULL, 0x97e000000ULL);
+}
+
+/* all of it free: claimed range by range, once, after the window, which is where it always was */
+static void
+low_ram(void)
+{
+	split_ram();
+	CHECK(choose() == 1 && win_base == 0x842000000ULL && win_size == 0x13c000000ULL, "%#llx + %#llx", (unsigned long long)win_base,
+	    (unsigned long long)win_size);
+	sound();
+	CHECK(claim_low_ram(LOW_BASE, LOW_GAP, LOW_GAP_SIZE) == 1, "taken: %s", said);
+	CHECK(low_ram_base == LOW_BASE && low_ram_gap == LOW_GAP && low_ram_gap_size == LOW_GAP_SIZE, "and kept");
+	CHECK(claim_count == 5 && claims[2].at == LOW_BASE && claims[2].pages == 0x30000 && claims[3].at == 0x840000000ULL &&
+	    claims[3].pages == 0x1000 && claims[4].at == 0x841000000ULL && claims[4].pages == 0x1000, "three claims: %u", claim_count);
+	for (unsigned i = 2; i < 5; i++) {
+		CHECK(claims[i].how == AllocateAddress && claims[i].kind == EfiLoaderData, "claim %u is for that address", i);
+	}
+	CHECK(claim_low_ram(LOW_BASE, LOW_GAP, LOW_GAP_SIZE) == 1 && claim_count == 5, "the next run has it without another claim");
+}
+
+/* no hole named: one range up to the window */
+static void
+low_ram_without_a_gap(void)
+{
+	range(EfiConventionalMemory, 0x100000000ULL, 0x110000000ULL);
+	range(EfiConventionalMemory, 0x110000000ULL, 0x180000000ULL);
+	CHECK(choose() == 1 && win_base == 0x110000000ULL, "%#llx", (unsigned long long)win_base);
+	CHECK(claim_low_ram(0x100000000ULL, 0, 0) == 1 && low_ram_gap_size == 0, "taken: %s", said);
+	CHECK(claim_count == 3 && claims[2].at == 0x100000000ULL && claims[2].pages == 0x10000, "in one claim");
+}
+
+/* a board that names none; one whose numbers do not go with this firmware's window: nothing claimed, the window stands */
+static void
+low_ram_that_does_not_fit(void)
+{
+	static const uint64_t odd[][3] = {
+		{ 0, 0, 0 }, { LOW_BASE + 0x1000, LOW_GAP, LOW_GAP_SIZE }, { LOW_GAP, LOW_BASE, LOW_GAP_SIZE },
+		{ LOW_BASE, LOW_GAP, 0x20000000ULL }, { LOW_BASE, 0x850000000ULL, LOW_GAP_SIZE }, { 0x700000000ULL, LOW_GAP, LOW_GAP_SIZE },
+		{ LOW_BASE, LOW_GAP, ~0ULL & ~(BASE_ALIGN - 1) }, { 0x842000000ULL, 0, 0 },
+	};
+
+	split_ram();
+	CHECK(claim_low_ram(LOW_BASE, LOW_GAP, LOW_GAP_SIZE) == 0 && claim_count == 0, "not before there is a window");
+	CHECK(choose() == 1, "a window");
+	for (unsigned i = 0; i < sizeof(odd) / sizeof(odd[0]); i++) {
+		CHECK(claim_low_ram(odd[i][0], odd[i][1], odd[i][2]) == 0 && claim_count == 2 && low_ram_base == 0, "row %u", i);
+	}
+	CHECK(win_base == 0x842000000ULL && win_size == 0x13c000000ULL, "the window is as it was");
+}
+
+/* the firmware has something of its own in it, or has no map: none of it is taken */
+static void
+low_ram_in_use(void)
+{
+	split_ram();
+	ranges[3].type = 4;
+	CHECK(choose() == 1 && claim_low_ram(LOW_BASE, LOW_GAP, LOW_GAP_SIZE) == 0, "not used");
+	CHECK(claim_count == 2 && low_ram_base == 0 && strstr(said, "is not free") != NULL, "no claim, and it is said: %s", said);
+	ranges[3].type = EfiConventionalMemory;
+	map_status = EFI_ERROR_BIT | 2;
+	CHECK(claim_low_ram(LOW_BASE, LOW_GAP, LOW_GAP_SIZE) == 0 && claim_count == 2, "nor without a map");
+}
+
+/* a claim refused halfway: what was claimed before it is given back */
+static void
+low_ram_claim_refused(void)
+{
+	split_ram();
+	CHECK(choose() == 1, "a window");
+	refuse_claim = 5;
+	CHECK(claim_low_ram(LOW_BASE, LOW_GAP, LOW_GAP_SIZE) == 0 && low_ram_base == 0, "not used");
+	CHECK(freed_count == 2 && freed[0] == 0x840000000ULL && freed[1] == LOW_BASE, "the two before it given back: %u", freed_count);
+}
+
 /* "physbase" in the payload (a testing aid): the window is put there, whatever the map says */
 static void
 forced_base(void)
@@ -370,6 +472,8 @@ main(int argc, char **argv)
 		{ "longer_descriptors", longer_descriptors }, { "nothing_free", nothing_free }, { "firmware_says_no", firmware_says_no },
 		{ "no_low_memory", no_low_memory }, { "forced_base", forced_base }, { "up_to_the_payload", up_to_the_payload },
 		{ "payload_in_the_middle", payload_in_the_middle }, { "ends_in_the_payload", ends_in_the_payload }, { "memory_map_said", memory_map_said },
+		{ "low_ram", low_ram }, { "low_ram_without_a_gap", low_ram_without_a_gap }, { "low_ram_in_use", low_ram_in_use },
+		{ "low_ram_that_does_not_fit", low_ram_that_does_not_fit }, { "low_ram_claim_refused", low_ram_claim_refused },
 	};
 
 	if (argc < 2) {

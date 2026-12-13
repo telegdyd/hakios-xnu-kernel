@@ -224,7 +224,8 @@ BOARD_SCHEMA = {
     'storage': {'type_guid': (str, True), 'unique_guid': (str, True), 'first_lba': (U64, True), 'last_lba': (U64, True),
                 'write_first': (U64, True)},
     'loader': {'fb_base': (U64, False), 'log_other_cpu': (bool, False), 'uefi_charger': (bool, False),
-               'firmware_quiet_at_once': (bool, False), 'usb_restart_after_run': (bool, False)},
+               'firmware_quiet_at_once': (bool, False), 'usb_restart_after_run': (bool, False),
+               'ram_base': (U64, False), 'ram_gap': (U64, False), 'ram_gap_size': (U64, False)},
     'uefi': {'fd_base': (U64, True), 'fd_size': (int, True), 'header_version': (int, False)},
     'boot': {'fastboot_product': (str, True), 'cpus': (int, True), 'bootargs': ([str], True)},
 }
@@ -1144,6 +1145,12 @@ def load(problems=None):
             elif soc['platform'].get('io_base') == 0:
                 problems.add(rel, 'soc.dtsi [platform]: io_base must not be 0 (XNU then takes the '
                                   'machine for one without a SoC)')
+            ram = [data['loader'].get(key, 0) for key in ('ram_base', 'ram_gap', 'ram_gap_size')]
+            if any(value % 0x2000000 for value in ram):
+                # (the kernel maps its memory in blocks of that size: arch/arm64/boot/src/window.c, claim_low_ram())
+                problems.add(f'{rel} [loader]', 'ram-base, ram-gap and ram-gap-size are multiples of 0x2000000 (32 MB)')
+            if any(ram) and (ram[0] == 0 or bool(ram[1]) != bool(ram[2]) or ram[1] and ram[1] <= ram[0]):
+                problems.add(f'{rel} [loader]', 'ram-base alone, or with ram-gap (above it) and ram-gap-size')
         cores = soc.get('platform', {}).get('cores')
         if isinstance(cores, int) and not 1 <= cores <= 8:
             # (the loader keeps a table of eight cores' MPIDRs, arch/arm64/boot/src/run.c, and HAKIOS's boards have eight)
@@ -1681,6 +1688,9 @@ def platforms_text(socs, boards):
                    f'.timeout_scale = {platform.get("timeout_scale", 0)}',
                    f'.small_cores = {platform.get("small_cores", 0):#x}',
                    f'.fb_base = {loader.get("fb_base", 0):#010x}']
+        for key in ('ram_base', 'ram_gap', 'ram_gap_size'):
+            if key in loader:
+                fields.append(f'.{key} = {loader[key]:#x}ULL')
         own = board.get('storage')
         if own:
             fields.append(f'.own = {{ .type = {c_guid(own["type_guid"])}, .unique = {c_guid(own["unique_guid"])},\n'
@@ -1765,7 +1775,7 @@ def board_to_boot(boards, name=None):
 # PE_parse_boot_argn falls back on, and kern.bootargs shows): a command line holds 608 bytes with the loader's own words,
 # and a board's whole list on it left a run few to add before the kernel cut the line.
 LOADER_ARGS = ('bootcpu', 'cpus', 'cpumask', 'usb_net', 'battery', 'torch', 'cam', 'gamut', 'ufs', 'ufs_probe',
-               'ufs_write', 'ufs_native', 'loader_return_after', 'loader_stay', '-v', 'serial', 'rd')
+               'ufs_write', 'ufs_native', 'loader_return_after', 'loader_stay', 'low_ram', '-v', 'serial', 'rd')
 
 
 def boot_arguments(board, more=()):

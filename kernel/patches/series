@@ -17,7 +17,7 @@
 
 # A generic arm64 machine: the boot protocol of our loader, a CPU without pointer authentication,
 # interrupts, timers, the console.
-0002-platform-arm64.patch       pexpert/ osfmk/arm/ osfmk/arm64/ osfmk/console/ osfmk/prng/ bsd/dev/arm/km.c
+0002-platform-arm64.patch       pexpert/ osfmk/arm/ osfmk/arm64/ osfmk/console/ osfmk/prng/ bsd/dev/arm/km.c osfmk/mach/arm/vm_param.h
 
 # IOKit without Apple's platform drivers.
 0003-iokit.patch                iokit/

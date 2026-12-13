@@ -49,7 +49,16 @@ diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
  
  #include <console/serial_protos.h>
  
-@@ -345,7 +348,11 @@ arm_auxkc_init(void *mh, void *base)
+@@ -180,6 +183,8 @@ SECURITY_READ_ONLY_LATE(boolean_t) diversify_user_jop = TRUE;
+ 
+ SECURITY_READ_ONLY_LATE(uint64_t) gDramBase;
+ SECURITY_READ_ONLY_LATE(uint64_t) gDramSize;
++SECURITY_READ_ONLY_LATE(uint64_t) gDramGapBase;        /* hakios: see mach/arm/vm_param.h */
++SECURITY_READ_ONLY_LATE(uint64_t) gDramGapSize;
+ SECURITY_READ_ONLY_LATE(ppnum_t)  pmap_first_pnum;
+ 
+ SECURITY_READ_ONLY_LATE(bool) serial_console_enabled = false;
+@@ -345,7 +350,11 @@ arm_auxkc_init(void *mh, void *base)
   */
  
  __startup_func
@@ -61,7 +70,7 @@ diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
  arm_init(
  	boot_args       *args)
  {
-@@ -356,9 +363,12 @@ arm_init(
+@@ -356,9 +365,12 @@ arm_init(
  	DTEntry chosen = NULL;
  	unsigned int dt_entry_size = 0;
  
@@ -74,7 +83,7 @@ diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
  
  	/* If kernel integrity is supported, use a constant copy of the boot args. */
  	const_boot_args = *args;
-@@ -368,7 +378,9 @@ arm_init(
+@@ -368,7 +380,9 @@ arm_init(
  	reset_vector_vaddr = (vm_offset_t) &LowResetVectorBase;
  #endif /* APPLEVIRTUALPLATFORM */
  
@@ -84,7 +93,7 @@ diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
  #if defined(HAS_APPLE_PAC)
  	/* bootstrap cpu process dependent key for kernel has been loaded by start.s */
  	BootCpuData.rop_key = ml_default_rop_pid();
-@@ -376,6 +388,7 @@ arm_init(
+@@ -376,6 +390,7 @@ arm_init(
  #endif /* defined(HAS_APPLE_PAC) */
  
  	PE_init_platform(FALSE, args); /* Get platform expert set up */
@@ -92,7 +101,7 @@ diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
  
  #if __arm64__
  	configure_timer_apple_regs();
-@@ -489,12 +502,16 @@ arm_init(
+@@ -489,12 +504,16 @@ arm_init(
  	 * preemption level is not really meaningful for the bootstrap thread.
  	 */
  	thread->machine.preemption_count = 0;
@@ -109,7 +118,7 @@ diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
  
  	/*
  	 * Initialize the timer callout world
-@@ -502,6 +519,7 @@ arm_init(
+@@ -502,6 +521,7 @@ arm_init(
  	timer_call_init();
  
  	cpu_init();
@@ -117,7 +126,25 @@ diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
  
  	processor_bootstrap();
  
-@@ -583,8 +601,11 @@ arm_init(
+@@ -569,6 +589,17 @@ arm_init(
+ 	gDramSize = *dram_size;
+ 	pmap_first_pnum = (ppnum_t)atop(gDramBase);
+ 
++	/* hakios: a hole in it that is not the kernel's, when the loader found the RAM in two blocks (both properties or none) */
++	unsigned long const *dram_gap;
++
++	if (SecureDTGetProperty(chosen, "dram-gap", (void const **)&dram_gap, &dt_entry_size) == kSuccess) {
++		gDramGapBase = *dram_gap;
++		if (SecureDTGetProperty(chosen, "dram-gap-size", (void const **)&dram_gap, &dt_entry_size) != kSuccess) {
++			panic("%s: 'dram-gap' without 'dram-gap-size' in the 'chosen' DT node", __FUNCTION__);
++		}
++		gDramGapSize = *dram_gap;
++	}
++
+ 	arm_vm_init(xmaxmem, args);
+ 
+ 	if (debug_boot_arg) {
+@@ -583,8 +614,11 @@ arm_init(
  
  	/* Setup debugging output. */
  	const unsigned int serial_exists = serial_init();
@@ -129,7 +156,7 @@ diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
  
  	serialmode = 0;
  	if (PE_parse_boot_argn("serial", &serialmode, sizeof(serialmode))) {
-@@ -614,6 +635,7 @@ arm_init(
+@@ -614,6 +648,7 @@ arm_init(
  		}
  		serial_set_on_demand(on_demand);
  	}
@@ -137,7 +164,7 @@ diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
  	if (kern_feature_override(KF_SERIAL_OVRD)) {
  		serialmode = 0;
  	}
-@@ -624,7 +646,9 @@ arm_init(
+@@ -624,7 +659,9 @@ arm_init(
  		(void)switch_to_serial_console(); /* Switch into serial mode from video console */
  		disableConsoleOutput = FALSE;     /* Allow printfs to happen */
  	}
@@ -147,7 +174,7 @@ diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
  
  	/* setup console output */
  	PE_init_printf(FALSE);
-@@ -687,6 +711,7 @@ arm_init(
+@@ -687,6 +724,7 @@ arm_init(
  	 * against string vulnerabilities
  	 */
  	__stack_chk_guard &= ~(0xFFULL << 8);
@@ -155,7 +182,7 @@ diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
  	machine_startup(args);
  }
  
-@@ -696,6 +721,75 @@ arm_init(
+@@ -696,6 +734,75 @@ arm_init(
   *    Runs on S2R resume (all CPUs) and SMP boot (non-boot CPUs only).
   */
  
@@ -231,7 +258,7 @@ diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
  void
  arm_init_cpu(
  	cpu_data_t      *cpu_data_ptr,
-@@ -719,6 +813,10 @@ arm_init_cpu(
+@@ -719,6 +826,10 @@ arm_init_cpu(
  
  
  	machine_set_current_thread(cpu_data_ptr->cpu_active_thread);
@@ -242,7 +269,7 @@ diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
  
  #if APPLE_ARM64_ARCH_FAMILY
  	configure_late_apple_regs(false);
-@@ -750,6 +848,7 @@ arm_init_cpu(
+@@ -750,6 +861,7 @@ arm_init_cpu(
  
  #if __arm64__
  	wfe_timeout_init();
@@ -527,6 +554,18 @@ diff --git a/osfmk/arm/pmap/pmap.h b/osfmk/arm/pmap/pmap.h
  #endif /* #ifndef ASSEMBLER */
  
  #if __ARM_KERNEL_PROTECT__
+diff --git a/osfmk/arm/pmap/pmap_data.h b/osfmk/arm/pmap/pmap_data.h
+--- a/osfmk/arm/pmap/pmap_data.h
++++ b/osfmk/arm/pmap/pmap_data.h
+@@ -74,7 +74,7 @@ extern pmap_paddr_t vm_first_phys, vm_last_phys;
+ static inline bool
+ pa_valid(pmap_paddr_t pa)
+ {
+-	return (pa >= vm_first_phys) && (pa < vm_last_phys);
++	return (pa >= vm_first_phys) && (pa < vm_last_phys) && !is_dram_gap(pa);
+ }
+ 
+ /**
 diff --git a/osfmk/arm/rtclock.c b/osfmk/arm/rtclock.c
 --- a/osfmk/arm/rtclock.c
 +++ b/osfmk/arm/rtclock.c
@@ -555,6 +594,121 @@ diff --git a/osfmk/arm64/Makefile b/osfmk/arm64/Makefile
  	hv_hvc.h \
  	lowglobals.h \
  	machine_cpuid.h \
+diff --git a/osfmk/arm64/arm_vm_init.c b/osfmk/arm64/arm_vm_init.c
+--- a/osfmk/arm64/arm_vm_init.c
++++ b/osfmk/arm64/arm_vm_init.c
+@@ -388,7 +388,7 @@ phystokv(pmap_paddr_t pa)
+ 			return pa - ptov_table[i].pa + ptov_table[i].va;
+ 		}
+ 	}
+-	if (__improbable((pa < gPhysBase) || ((pa - gPhysBase) >= real_phys_size))) {
++	if (__improbable((pa < gPhysBase) || ((pa - gPhysBase) >= real_phys_size) || is_dram_gap(pa))) {
+ 		panic("%s: illegal PA: 0x%llx; phys base 0x%llx, size 0x%llx", __func__,
+ 		    (unsigned long long)pa, (unsigned long long)gPhysBase, (unsigned long long)real_phys_size);
+ 	}
+@@ -413,7 +413,7 @@ phystokv_range(pmap_paddr_t pa, vm_size_t *max_len)
+ 	if (*max_len > len) {
+ 		*max_len = len;
+ 	}
+-	if (__improbable((pa < gPhysBase) || ((pa - gPhysBase) >= real_phys_size))) {
++	if (__improbable((pa < gPhysBase) || ((pa - gPhysBase) >= real_phys_size) || is_dram_gap(pa))) {
+ 		panic("%s: illegal PA: 0x%llx; phys base 0x%llx, size 0x%llx", __func__,
+ 		    (unsigned long long)pa, (unsigned long long)gPhysBase, (unsigned long long)real_phys_size);
+ 	}
+@@ -428,7 +428,8 @@ ml_static_vtop(vm_offset_t va)
+ 			return va - ptov_table[i].va + ptov_table[i].pa;
+ 		}
+ 	}
+-	if (__improbable((va < gVirtBase) || (((vm_address_t)(va) - gVirtBase) >= gPhysSize))) {
++	if (__improbable((va < gVirtBase) || (((vm_address_t)(va) - gVirtBase) >= gPhysSize) ||
++	    is_dram_gap((vm_address_t)(va) - gVirtBase + gPhysBase))) {
+ 		panic("%s: illegal VA: %p; virt base 0x%llx, size 0x%llx", __func__,
+ 		    (void*)va, (unsigned long long)gVirtBase, (unsigned long long)gPhysSize);
+ 	}
+@@ -1545,6 +1546,27 @@ arm_vm_physmap_slide(ptov_table_entry *temp_ptov_table, vm_map_address_t orig_va
+ 	++ptov_index;
+ }
+ 
++/*
++ * hakios: the memory between gPhysBase and the kernel, in the physical aperture: one range, or two when it has a hole
++ * that is not the kernel's (gDramGapSize), which then is in neither.
++ */
++static void
++arm_vm_physmap_slide_below_kernel(ptov_table_entry *temp_ptov_table, unsigned granule)
++{
++	if (gDramGapSize == 0) {
++		arm_vm_physmap_slide(temp_ptov_table, gVirtBase, segLOWEST - gVirtBase, AP_RWNA, granule);
++		return;
++	}
++	vm_map_address_t gap = gDramGapBase - gPhysBase + gVirtBase, gap_end = gap + gDramGapSize;
++
++	if (gap <= gVirtBase || gap_end <= gap || gap_end >= segLOWEST || ((gap | gap_end) & PAGE_MASK) != 0) {
++		panic("%s: a hole of 0x%llx bytes at 0x%llx is not between 0x%llx and the kernel", __func__,
++		    (unsigned long long)gDramGapSize, (unsigned long long)gDramGapBase, (unsigned long long)gPhysBase);
++	}
++	arm_vm_physmap_slide(temp_ptov_table, gVirtBase, gap - gVirtBase, AP_RWNA, granule);
++	arm_vm_physmap_slide(temp_ptov_table, gap_end, segLOWEST - gap_end, AP_RWNA, granule);
++}
++
+ #if XNU_MONITOR
+ 
+ SECURITY_READ_ONLY_LATE(static boolean_t) keep_linkedit = FALSE;
+@@ -1561,7 +1583,7 @@ arm_vm_physmap_init(boot_args *args)
+ 	// in the physical aperture mappings.
+ 
+ 	// Slid region between gPhysBase and beginning of protected text
+-	arm_vm_physmap_slide(temp_ptov_table, gVirtBase, segLOWEST - gVirtBase, AP_RWNA, 0);
++	arm_vm_physmap_slide_below_kernel(temp_ptov_table, 0);
+ 
+ 	// kext bootstrap segments
+ #if !defined(KERNEL_INTEGRITY_KTRR) && !defined(KERNEL_INTEGRITY_CTRR) && !defined(KERNEL_INTEGRITY_PV_CTRR)
+@@ -1630,8 +1652,7 @@ arm_vm_physmap_init(boot_args *args)
+ 	bzero(temp_ptov_table, sizeof(temp_ptov_table));
+ 
+ 	// Will be handed back to VM layer through ml_static_mfree() in arm_vm_prot_finalize()
+-	arm_vm_physmap_slide(temp_ptov_table, gVirtBase, segLOWEST - gVirtBase, AP_RWNA,
+-	    ARM64_GRANULE_ALLOW_BLOCK | ARM64_GRANULE_ALLOW_HINT);
++	arm_vm_physmap_slide_below_kernel(temp_ptov_table, ARM64_GRANULE_ALLOW_BLOCK | ARM64_GRANULE_ALLOW_HINT);
+ 
+ 	arm_vm_page_granular_RWNX(end_kern, phystokv(args->topOfKernelData) - end_kern,
+ 	    ARM64_GRANULE_ALLOW_BLOCK | ARM64_GRANULE_ALLOW_HINT); /* Device Tree (if not locked down), RAM Disk (if present), bootArgs */
+@@ -1669,7 +1690,15 @@ arm_vm_prot_finalize(boot_args * args __unused)
+ 	 * should be immediately followed by XNU's TEXT segment
+ 	 */
+ 
+-	ml_static_mfree(phystokv(gPhysBase), segLOWEST - gVirtBase);
++	if (gDramGapSize == 0) {
++		ml_static_mfree(phystokv(gPhysBase), segLOWEST - gVirtBase);
++	} else {
++		/* hakios: the two sides of a hole that is not the kernel's */
++		pmap_paddr_t gap_end = gDramGapBase + gDramGapSize;
++
++		ml_static_mfree(phystokv(gPhysBase), gDramGapBase - gPhysBase);
++		ml_static_mfree(phystokv(gap_end), segLOWEST - gVirtBase + gPhysBase - gap_end);
++	}
+ 
+ 	/*
+ 	 * KTRR support means we will be mucking with these pages and trying to
+@@ -1972,6 +2001,8 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+ 	 *   the so called physical aperture should be statically mapped
+ 	 */
+ 	init_ptpages(cpu_tte, gVirtBase, dynamic_memory_begin, TRUE, ARM_TTE_TABLE_AP(ARM_TTE_TABLE_AP_USER_NA));
++	/* hakios: the low globals' L1 entry, filled below, is another than gVirtBase's when the kernel starts 1 GB or more above them */
++	init_ptpages(cpu_tte, LOW_GLOBAL_BASE_ADDRESS, LOW_GLOBAL_BASE_ADDRESS + ARM_TT_L2_SIZE, TRUE, ARM_TTE_TABLE_AP(ARM_TTE_TABLE_AP_USER_NA));
+ 
+ #if defined(ARM_LARGE_MEMORY)
+ 	/*
+@@ -2222,7 +2253,9 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+ 	}
+ 
+ 	sane_size = mem_size - (avail_start - gPhysBase);
+-	max_mem = mem_size;
++	/* hakios: and what lies below the kernel, which arm_vm_prot_finalize() gives to the VM: 800 MB of a OnePlus 10 Pro's */
++	sane_size += arm_vm_kernelcache_phys_start - gPhysBase - gDramGapSize;
++	max_mem = mem_size - gDramGapSize;
+ 	vm_kernel_slid_base = segLOWESTTEXT;
+ 	// vm_kernel_slide is set by arm_init()->arm_slide_rebase_and_sign_image()
+ 	vm_kernel_stext = segTEXTB;
 diff --git a/osfmk/arm64/corecrypto/arm64_isa_compatibility.h b/osfmk/arm64/corecrypto/arm64_isa_compatibility.h
 --- a/osfmk/arm64/corecrypto/arm64_isa_compatibility.h
 +++ b/osfmk/arm64/corecrypto/arm64_isa_compatibility.h
@@ -2499,6 +2653,26 @@ diff --git a/osfmk/console/video_console.c b/osfmk/console/video_console.c
  		gc_acquired = FALSE;
  		gc_desire_text = FALSE;
  		gc_enable( FALSE );
+diff --git a/osfmk/mach/arm/vm_param.h b/osfmk/mach/arm/vm_param.h
+--- a/osfmk/mach/arm/vm_param.h
++++ b/osfmk/mach/arm/vm_param.h
+@@ -347,7 +347,15 @@ __END_DECLS
+  */
+ extern unsigned long            gVirtBase, gPhysBase, gPhysSize;
+ 
+-#define isphysmem(a)            (((vm_address_t)(a) - gPhysBase) < gPhysSize)
++/*
++ * hakios: a hole in that memory which is not the kernel's (the loader's /chosen dram-gap: a phone's RAM in two blocks with
++ * something of the firmware's between them); size 0: none. Its pages are never handed out, mapped or looked up as managed.
++ */
++#include <stdint.h>
++extern uint64_t                 gDramGapBase, gDramGapSize;
++#define is_dram_gap(addr)       (((uint64_t)(addr) - gDramGapBase) < gDramGapSize)
++
++#define isphysmem(a)            (((vm_address_t)(a) - gPhysBase) < gPhysSize && !is_dram_gap(a))
+ #define physmap_enclosed(a)     isphysmem(a)
+ 
+ /*
 diff --git a/osfmk/prng/prng_random.c b/osfmk/prng/prng_random.c
 --- a/osfmk/prng/prng_random.c
 +++ b/osfmk/prng/prng_random.c

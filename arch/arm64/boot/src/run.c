@@ -102,7 +102,7 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 		return 0;
 	}
 	print("kernel va %x..%x entry %x\n", vm_lo, vm_hi, entry_va);
-	if (vm_lo < KERNEL_VIRT_BASE + KERNEL_LINK_OFFSET || entry_va == 0) {
+	if (vm_lo < KERNEL_VIRT_LOWEST + KERNEL_LINK_OFFSET || entry_va == 0) {
 		print("unexpected kernel layout\n");
 		return 0;
 	}
@@ -111,7 +111,30 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	}
 
 	uint64_t phys_base = win_base;
-	uint64_t slide = phys_base - KERNEL_VIRT_BASE; /* pa = va + slide */
+	/* the window's virtual address: what the kernel was linked for says it (XNU's ARM64_LINK_ADDR) */
+	uint64_t virt_base = (vm_lo - KERNEL_LINK_OFFSET) & ~(BASE_ALIGN - 1);
+	uint64_t slide = phys_base - virt_base; /* pa = va + slide */
+	/*
+	 * RAM below the window, mapped below it too: where the board has some, and the kernel was linked high enough to leave it
+	 * room. "low_ram=0" among the kernel's arguments: the window alone.
+	 */
+	uint64_t ram_base = phys_base, ram_gap = 0, ram_gap_size = 0;
+	int low_ram = PLAT->ram_base != 0;
+
+	for (const char *c = pi.cmdline; *c; c++) {
+		if (starts_with(c, "low_ram=0") && (c == pi.cmdline || c[-1] == ' ') && (c[9] == 0 || c[9] == ' ')) {
+			low_ram = 0;
+		}
+	}
+	if (low_ram && virt_base - KERNEL_VIRT_LOWEST < phys_base - PLAT->ram_base) {
+		print("the kernel is linked too low for the RAM below its window: not used\n");
+		low_ram = 0;
+	}
+	if (low_ram && claim_low_ram(PLAT->ram_base, PLAT->ram_gap, PLAT->ram_gap_size)) {
+		ram_base = low_ram_base;
+		ram_gap = low_ram_gap;
+		ram_gap_size = low_ram_gap_size;
+	}
 	uint64_t kern_lo = vm_lo + slide, kern_hi = (vm_hi + slide + PAGE_SIZE_MAX - 1) & ~(PAGE_SIZE_MAX - 1);
 	/* The ramdisk must sit inside the kernel's static mapping, i.e. below topOfKernelData. */
 	uint64_t rd_pa = kern_hi;
@@ -284,10 +307,10 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	memset(ba, 0, PAGE_SIZE_MAX);   /* the whole page: whatever layout the kernel reads, nothing left from before (see BOOT_LINE_LENGTH) */
 	ba->revision = 2;
 	ba->version = 2;
-	ba->virtBase = KERNEL_VIRT_BASE;
-	ba->physBase = phys_base;
-	ba->memSize = win_size - PANIC_LOG_RESERVE;
-	ba->memSizeActual = win_size - PANIC_LOG_RESERVE;
+	ba->virtBase = ram_base - slide;
+	ba->physBase = ram_base;
+	ba->memSize = phys_base - ram_base + win_size - PANIC_LOG_RESERVE;
+	ba->memSizeActual = ba->memSize - ram_gap_size;
 	ba->topOfKernelData = top;
 	/* any display the firmware has set up: the phone's panel, or QEMU's ramfb */
 	uint32_t bar_y = 0;             /* the row of the boot screen's bar, under the boot logo; 0: no logo shown */
@@ -482,8 +505,13 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 
 	dt_begin(&w, "chosen");
 	dt_prop(&w, "random-seed", seed, sizeof(seed));
-	dt_prop_u64(&w, "dram-base", phys_base);
-	dt_prop_u64(&w, "dram-size", win_size);
+	dt_prop_u64(&w, "dram-base", ram_base);
+	dt_prop_u64(&w, "dram-size", phys_base - ram_base + win_size);
+	if (ram_gap_size != 0) {
+		/* a hole in that memory which is not the kernel's (osfmk/arm/arm_init.c) */
+		dt_prop_u64(&w, "dram-gap", ram_gap);
+		dt_prop_u64(&w, "dram-gap-size", ram_gap_size);
+	}
 	dt_prop_u32(&w, "debug-enabled", 1);
 	/*
 	 * The iPhone's screen (identity.h, from its /product): what MobileGestalt answers "main screen scale" from,
@@ -783,6 +811,11 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 				if (d->phys_start >= win_base && d->phys_start < win_base + win_size) {
 					continue;
 				}
+				/* (nor is there anything yet in the kernel's RAM below it) */
+				if (low_ram_base != 0 && d->phys_start >= low_ram_base && d->phys_start < win_base &&
+				    d->type == EfiLoaderData && (d->phys_start < low_ram_gap || d->phys_start >= low_ram_gap + low_ram_gap_size)) {
+					continue;
+				}
 				if ((d->type >= 1 && d->type <= 6) || d->type == 9 || d->type == 10) {
 					clean_mapped_dcache(d->phys_start, d->phys_start + (d->pages << 12));
 				}
@@ -882,9 +915,10 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	 * was given (not the panic log at the top) -- a kernel that scribbled over its data must not have the loader read UEFI's
 	 * memory, or fault, on the way back (and the log with it lost)
 	 */
-	uint64_t ram_lo = win_base, ram_size = win_size - PANIC_LOG_RESERVE;
+	uint64_t ram_lo = ram_base, ram_size = phys_base - ram_base + win_size - PANIC_LOG_RESERVE;
 #define KERNEL_WORDS(p, n)      ((p) >= kern_lo && (p) <= kern_hi && (n) <= kern_hi - (p))
-#define IN_RAM(pa, n)           ((pa) >= ram_lo && (n) <= ram_size && (pa) - ram_lo <= ram_size - (n))
+#define IN_RAM(pa, n)           ((pa) >= ram_lo && (n) <= ram_size && (pa) - ram_lo <= ram_size - (n) && \
+	                         (ram_gap_size == 0 || (pa) + (n) <= ram_gap || (pa) >= ram_gap + ram_gap_size))
 	recording_data = NULL;
 	recording_len = 0;
 	if (kernel_live != NULL && kernel_live->recording != 0 && checkpoint != CHECKPOINT_SELFTEST &&

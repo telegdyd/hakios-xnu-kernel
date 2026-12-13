@@ -15,7 +15,7 @@ spec = importlib.util.spec_from_file_location('place_kernel', ROOT / 'kernel/hos
 place_kernel = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(place_kernel)
 
-BASE = 0xfffffff007004000
+BASE = 0xfffffff049004000
 PAGE = 0x4000
 
 

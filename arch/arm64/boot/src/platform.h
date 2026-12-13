@@ -22,6 +22,11 @@ struct platform {
 	uint32_t small_cores;            /* a bit for each of the slower cores, by number: "small-core" in the device tree */
 	uint64_t fb_base;                /* the framebuffer the firmware reports (GOP): it tells this device apart */
 	/*
+	 * Free RAM below the block the kernel's window is chosen from (window.c, claim_low_ram()): from ram_base up to the
+	 * window, but for a hole that is not the kernel's (ram_gap_size 0: none). ram_base 0: the board names none.
+	 */
+	uint64_t ram_base, ram_gap, ram_gap_size;
+	/*
 	 * The one partition of the phone's storage a write may reach, named "darwin": the port's own. Its
 	 * GPT entry as it was when the port was set up (the board file's storage { }); last_lba 0: the
 	 * board names none, and nothing is ever written.

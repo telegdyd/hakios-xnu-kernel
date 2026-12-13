@@ -105,7 +105,8 @@ tools/boards.py compare renoir --dts device-tree.dts        # a board and its So
   `hakios_board_has(HAKIOS_HAS_...)` before they start (`board/board.h` lists the features). A board
   that is not in the table gets no feature: nothing of a phone is touched on a machine nobody described.
 - `platforms.h`, the loader's, for the boards with a `loader { }` section. The loader tells them apart by
-  the framebuffer address their UEFI reports.
+  the framebuffer address their UEFI reports. A board whose free RAM lies in more than one block names what is
+  below the largest (`ram-base`, `ram-gap`, `ram-gap-size`), and the kernel gets that too.
 - `user_boards.h`, what the libraries injected into Darwin's processes know of a board (`screen { }`).
   They read the board's name from `/chosen/darwin-board` in the registry.
 

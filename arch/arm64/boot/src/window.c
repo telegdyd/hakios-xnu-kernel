@@ -53,6 +53,12 @@ print_memory_map(void)
 	}
 }
 
+/*
+ * The kernel's memory below its window, when the board file names it (loader { ram-base ... }) and the firmware calls all
+ * of it free: from low_ram_base up to the window, but for the hole at low_ram_gap. Claimed once, like the window.
+ */
+static uint64_t low_ram_base, low_ram_gap, low_ram_gap_size;
+
 #define LOW_DMA_SIZE        0x8000000ULL    /* 128 MB: the sound (64 KiB), the Wi-Fi chip's firmware, its memory and rings, the driver's buffers (124 MB from 4 MB on; 60 ran out before the first receive buffers: run wifi22) */
 static uint64_t low_dma;
 
@@ -143,5 +149,80 @@ choose_window(const struct payload_info *pi)
 		low_dma = at;
 		print("low DMA memory %x\n", low_dma);
 	}
+	return 1;
+}
+
+/*
+ * The board's free RAM below the window (BASE up to it, but for the GAP_SIZE bytes at GAP), claimed for the kernel too. All
+ * of it or none: a firmware that has something of its own there leaves the kernel with the window alone, as a board that
+ * names none. A range may lie in several of the firmware's descriptors, each of which is claimed by itself.
+ */
+static int
+claim_low_ram(uint64_t base, uint64_t gap, uint64_t gap_size)
+{
+	static uint8_t map_buf[65536];
+	struct { uint64_t at, pages; } piece[16];
+	uint64_t map_size = sizeof(map_buf), map_key, desc_size;
+	uint32_t desc_ver;
+	int pieces = 0, claimed;
+
+	if (base == 0 || win_size == 0) {
+		return 0;
+	}
+	if (low_ram_base != 0) {
+		return 1;
+	}
+	if (gap_size == 0) {
+		gap = win_base;
+	}
+	if (((base | gap | gap_size) & (BASE_ALIGN - 1)) != 0 || base >= gap || gap > win_base || gap_size > win_base - gap ||
+	    win_base + win_size - base > MAX_MEM_SIZE) {
+		print("RAM from %x, but for %x bytes at %x, does not go with a window at %x: not used\n", base, gap_size, gap, win_base);
+		return 0;
+	}
+	if (EFI_ERROR(BS->get_memory_map(&map_size, map_buf, &map_key, &desc_size, &desc_ver))) {
+		print("GetMemoryMap failed\n");
+		return 0;
+	}
+	for (uint64_t at = base; at < win_base;) {
+		uint64_t end = at < gap ? gap : win_base, found = 0;
+
+		if (at == gap && gap_size != 0) {
+			at += gap_size;
+			continue;
+		}
+		for (uint64_t off = 0; off < map_size; off += desc_size) {
+			efi_memory_descriptor *d = (efi_memory_descriptor *)(map_buf + off);
+			uint64_t hi = d->phys_start + (d->pages << 12);
+
+			if (d->type == EfiConventionalMemory && d->phys_start <= at && hi > at) {
+				found = (hi < end ? hi : end) - at;
+				break;
+			}
+		}
+		if (found == 0 || pieces == (int)(sizeof(piece) / sizeof(piece[0]))) {
+			print("RAM below the window: %x is not free: not used\n", at);
+			return 0;
+		}
+		piece[pieces].at = at;
+		piece[pieces++].pages = found >> 12;
+		at += found;
+	}
+	for (claimed = 0; claimed < pieces; claimed++) {
+		uint64_t at = piece[claimed].at;
+		efi_status s = BS->allocate_pages(AllocateAddress, EfiLoaderData, piece[claimed].pages, &at);
+
+		if (EFI_ERROR(s)) {
+			print("RAM below the window: the claim of %x failed (%x): not used\n", piece[claimed].at, s);
+			while (claimed-- > 0) {
+				BS->free_pages(piece[claimed].at, piece[claimed].pages);
+			}
+			return 0;
+		}
+	}
+	low_ram_base = base;
+	low_ram_gap = gap;
+	low_ram_gap_size = gap_size;
+	print("RAM below the window too: from %x, %d MB, but for %d MB at %x\n", base, (win_base - base - gap_size) >> 20, gap_size >> 20, gap);
 	return 1;
 }

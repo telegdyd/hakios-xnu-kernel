@@ -395,6 +395,10 @@
 		//                              // firmware's own touch and key drivers keep polling what the kernel drives)
 		// usb-restart-after-run;       // the USB controller does not answer after a kernel had it: stopped and started
 		//                              // again before the next command (and after a run with usb_net=1)
+		// ram-base = /bits/ 64 <0x800000000>; // free RAM below the block the kernel's window is taken from (the largest
+		//                              // one; "oem memmap" shows the map): the kernel gets it too, from here up to the
+		// ram-gap = /bits/ 64 <0x830000000>;  // window, but for this hole, which is not free. 32 MB steps; used only
+		// ram-gap-size = <0x10000000>; // when the firmware calls all of it free; boot-arg low_ram=0: not used
 	// };
 
 	// Its UEFI, as arch/arm64/boot/mkboot.py packs it for `fastboot boot`; the build itself is in firmware/NAME/uefi/.

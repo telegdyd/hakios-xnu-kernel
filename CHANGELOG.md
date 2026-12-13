@@ -8,6 +8,10 @@ tags yet, so the current work is one section.
 
 ### For whoever brings up a phone
 
+- **A phone's RAM in more than one block.** The kernel got the largest free block only. A board file can now name the
+  free RAM below it, with a hole in it that the firmware keeps (`loader { ram-base, ram-gap, ram-gap-size }`); the
+  loader takes it when the firmware calls all of it free, `low_ram=0` leaves it out. On a OnePlus 10 Pro: 800 MB more.
+  Every kernel is linked 1 GB higher for it. ([boards](arch/arm64/boot/dts/README.md))
 - **GPS on an SM8450 (`modem-sm8450`).** A board that lists it and says in its SoC file's `modem { }` where the
   modem's memory and its file buffer are gets the modem started with `modem=1`, its firmware read from the phone's own
   `modem` partition (a FAT volume), and the receiver given to gpsd with XTRA; no data path. Seen on a OnePlus 10 Pro:

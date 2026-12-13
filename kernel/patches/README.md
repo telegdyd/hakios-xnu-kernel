@@ -28,6 +28,8 @@ a comment beside it in the code. This page is the map.
 - Secondary cores started through PSCI. The slower cores are known from the device tree (`small-core`,
   `l2-access-penalty`) and marked for the scheduler as they register (`sched_slow_cpu_map`, 0004).
 - Interrupts through a GICv3 (`pe_fiq.c`), a performance-counter unit with no counters (`kpc.c`).
+- RAM in two blocks (`/chosen` `dram-gap`): what lies below the kernel's block is the kernel's too, but for the
+  hole between them. The kernel is linked 1 GB higher than Apple's (0001) to leave it room.
 - Memory: bootstrap tables for up to 8 GB, DMA memory outside the kernel's window mapped non-cacheable,
   no `DC ZVA` on mappings the Qualcomm hypervisor treats as device memory.
 - The console: `/dev/console` is every daemon's standard error and is copied to the loader's log; the

@@ -7,7 +7,7 @@ and -static, done after the link.
 
 ld64.lld does not implement -image_base, -segaddr, -segment_order or -static (it says so, and links
 anyway). What it makes is a position-independent executable linked at 0 with a dyld's load commands:
-- every segment is moved up by BASE (0xfffffff007004000, XNU's ARM64_LINK_ADDR) and every pointer its
+- every segment is moved up by BASE (0xfffffff049004000, XNU's ARM64_LINK_ADDR) and every pointer its
   rebase information lists is moved with it, so the image is what a link at BASE would have made;
 - the segments are in the order XNU asserts (__TEXT, __DATA_CONST, then __TEXT_EXEC: arm_vm_init()) because
   the link names them so that lld puts them there (kernel/host/llvm/ld: __TEXT_EXEC is linked as __DATA,
@@ -174,7 +174,7 @@ def main():
     arguments = arguments[1:] if program else arguments
     if len(arguments) not in (2, 3) or (program and len(arguments) != 2):
         raise SystemExit(__doc__.split('\n\n')[1])
-    base = 0 if program else int(arguments[2], 0) if len(arguments) == 3 else 0xfffffff007004000
+    base = 0 if program else int(arguments[2], 0) if len(arguments) == 3 else 0xfffffff049004000
     image, slots, entry = place(open(arguments[0], 'rb').read(), base, program)
     open(arguments[1], 'wb').write(image)
     print(f'place-kernel: at {base:#x}, {slots} pointers moved, entry {entry:#x}')

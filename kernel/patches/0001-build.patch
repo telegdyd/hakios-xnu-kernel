@@ -431,7 +431,33 @@ diff --git a/makedefs/MakeInc.def b/makedefs/MakeInc.def
  MACHINE_FLAGS_ARM64_T8101 = -DARM64_BOARD_CONFIG_T8101			-mcpu=apple-a14
  MACHINE_FLAGS_ARM64_T8103 = -DARM64_BOARD_CONFIG_T8103                  -mcpu=apple-a14
  MACHINE_FLAGS_ARM64_T6000 = -DARM64_BOARD_CONFIG_T6000			-mcpu=apple-a14
-@@ -1098,8 +1099,10 @@ LDFLAGS_KERNEL_RELEASEARM64     = \
+@@ -436,8 +437,10 @@ CFLAGS_X86_64H = $(CFLAGS_X86_64)
+ 
+ # By default, all ARM64 targets use the small memory config
+ ARM64_LARGE_MEMORY = 0
+-ARM64_PLKSEG_ADDR  = 0xfffffff004004000
+-ARM64_LINK_ADDR    = 0xfffffff007004000
++# (hakios: 1 GB and 32 MB above Apple's 0xfffffff004004000 and 0xfffffff007004000: that much of a phone's RAM may lie
++# below the block the kernel is loaded in, and is mapped below it -- the loader's claim_low_ram(), arch/arm64/boot/)
++ARM64_PLKSEG_ADDR  = 0xfffffff046004000
++ARM64_LINK_ADDR    = 0xfffffff049004000
+ 
+ # Use ARM_LARGE_MEMORY config for all MacOSX targets.
+ ifneq ($(filter $(PLATFORM),MacOSX),)
+@@ -1028,9 +1031,9 @@ LDFLAGS_KERNEL_PROFILEX86_64H = $(LDFLAGS_KERNEL_RELEASEX86_64H)
+ #
+ # 0xfffffff000000000 (32MB range for low globals)
+ # 0xfffffff002000000 (32MB range to allow for large page physical slide)
+-# 0xfffffff004000000 (16KB range to reserve the first available page)
+-# 0xfffffff004004000 (48MB range for kexts)
+-# 0xfffffff007004000 (Start of xnu proper).
++# 0xfffffff046000000 (16KB range to reserve the first available page)
++# 0xfffffff046004000 (48MB range for kexts)
++# 0xfffffff049004000 (Start of xnu proper).
+ LDFLAGS_KERNEL_GENARM64 = \
+ 	-Wl,-pie \
+ 	-Wl,-static \
+@@ -1098,8 +1101,10 @@ LDFLAGS_KERNEL_RELEASEARM64     = \
  	$(LDFLAGS_KERNEL_SEGARM64) \
  	$(LDFLAGS_KERNEL_STRIP_LTO)
  
@@ -444,7 +470,7 @@ diff --git a/makedefs/MakeInc.def b/makedefs/MakeInc.def
  
  LDFLAGS_KERNEL_DEVELOPMENTARM64     = \
  	$(LDFLAGS_KERNEL_GENARM64) \
-@@ -1148,10 +1151,14 @@ LDFILES_KERNEL_ONLY = $(TARGET)/all-kpi.exp $(TARGET)/all-alias.exp $(TARGET)/sy
+@@ -1148,10 +1153,14 @@ LDFILES_KERNEL_ONLY = $(TARGET)/all-kpi.exp $(TARGET)/all-alias.exp $(TARGET)/sy
  # Default runtime libraries to be linked with the kernel
  #
  LD_KERNEL_LIBS	   = -lcc_kext
