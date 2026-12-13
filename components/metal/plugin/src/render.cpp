@@ -1452,16 +1452,10 @@ enum AllGroupIdx : uint32_t {
     gBlend = 13, gVi = 14
 };
 constexpr uint32_t kPipeToAllIdx[ProgramMemo::kPipelineGroups] = {gCfg, gVs, gVpc, gFs, gBlend, gVi};
-// On A730, when the first meshes of a new program miss a tile, leaving VB and
-// constants at 10 and 11 loses the update on the first visible mesh. Keep both
-// in the low slots, with constants after the shader groups. The software cache
-// still uses AllGroupIdx. Only the packet order and hardware IDs change.
-constexpr uint32_t kA730TileOrder[PassDrawState::kNumGroups] = {
-    gCfg, gVs, gVb, gVpc, gFs, gConsts, gFsTex, gVsTex, gIbo, gVsParams, gRast, gViewport, gZsa, gBlend, gVi
-};
-constexpr uint32_t tileGroupId(uint32_t idx) {
-    return idx == gVb ? 2u : idx == gConsts ? 9u : kAllGroupIds[idx];
-}
+// Keep the split layout in tiles too. Moving constants to group 9 corrupts
+// binned glass draws on A730. Mixed passes rely on disabling the previous
+// layout at the encoder switch, including when visibility skips a draw.
+static_assert(kAllGroupIds[gVb] > kDrawGroupId && kAllGroupIds[gConsts] > kDrawGroupId);
 constexpr bool kIsHlsqGroup[PassDrawState::kNumGroups] = {
     false, true, false, true,   // 0, 1, 7, 8
     false, true, true, true, true, true,   // 10, 11, 12, 13, 14, 15
@@ -2893,11 +2887,9 @@ bool emitGroupedDraw(pm4::Stream& stream, const Program& program, const ProgramM
                              ps.groups[gCfg].count != newCount[gCfg]);
     uint32_t ds[3 * PassDrawState::kNumGroups];
     uint32_t k = 0;
-    const bool a730Tiles = gmem != nullptr && stream.chipId() == kChipA730.id;
-    for (uint32_t slot = 0; slot < PassDrawState::kNumGroups; slot++) {
-        const uint32_t idx = a730Tiles ? kA730TileOrder[slot] : slot;
+    for (uint32_t idx = 0; idx < PassDrawState::kNumGroups; idx++) {
         auto& cur = ps.groups[idx];
-        const uint32_t id = a730Tiles ? tileGroupId(idx) : kAllGroupIds[idx];
+        const uint32_t id = kAllGroupIds[idx];
         const uint32_t cnt = newCount[idx];
         const uint64_t addr = newAddr[idx];
         if (cnt == 0) {
