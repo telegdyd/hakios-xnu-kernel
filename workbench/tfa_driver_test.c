@@ -25,6 +25,7 @@ static struct {
 	unsigned reset_high[2], reset_pulses[2];
 	bool reset_was_high[2];
 	bool absent[2];
+	unsigned nack_next[2];
 	bool clks_stuck_low;
 	/* I2C open-drain bus state machine (16-bit big-endian registers, 0x00..0xff) */
 	bool active, reading, first, expect_reg, has_hi, pending_read, master_acked;
@@ -124,7 +125,12 @@ bus_changed(void)
 					uint8_t addr = tfa_hw.shift >> 1;
 
 					tfa_hw.chip = addr == ADDR0 ? 0 : (addr == ADDR1 ? 1 : -1);
-					ours = tfa_hw.chip >= 0 && !tfa_hw.absent[tfa_hw.chip];
+					if (tfa_hw.chip >= 0 && tfa_hw.nack_next[tfa_hw.chip] > 0) {
+						tfa_hw.nack_next[tfa_hw.chip]--;
+						ours = false;
+					} else {
+						ours = tfa_hw.chip >= 0 && !tfa_hw.absent[tfa_hw.chip];
+					}
 					tfa_hw.pending_read = tfa_hw.shift & 1;
 					tfa_hw.expect_reg = !tfa_hw.pending_read;
 					tfa_hw.has_hi = false;
@@ -407,6 +413,26 @@ healthy_alarm_and_quiesce(void)
 	CHECK(!hakios_tfa_prepare(cnt, size), "absent second amp fails prepare");
 }
 
+static void
+transient_nack_retries(void)
+{
+	uint8_t cnt[512];
+	size_t size = build_pm3(cnt, sizeof(cnt), false);
+
+	setup_board();
+	CHECK(hakios_tfa_prepare(cnt, size), "prepared");
+	tfa_hw.nack_next[0] = 2;        /* two transient NACKs on 0x34 during start: 3rd attempt succeeds */
+	CHECK(hakios_tfa_start(), "start recovers from transient NACKs: %s", log_text);
+	CHECK(tfa_hw.nack_next[0] == 0, "both transient NACKs consumed");
+	tfa_hw.nack_next[1] = 2;        /* two transient NACKs on 0x35 during healthy poll */
+	CHECK(hakios_tfa_healthy(), "healthy recovers from transient NACKs");
+	CHECK(tfa_hw.nack_next[1] == 0, "both healthy transient NACKs consumed");
+	tfa_hw.nack_next[0] = 3;        /* persistent NACKs (>= 3) still fail and quiesce */
+	CHECK(!hakios_tfa_healthy(), "persistent NACKs still fail healthy");
+	CHECK((model.io[PIN_RST0] & 2) != 0 && (model.io[PIN_RST1] & 2) != 0,
+	    "quiesce drove both active-high resets high after persistent NACKs");
+}
+
 int
 main(int argc, char **argv)
 {
@@ -418,6 +444,7 @@ main(int argc, char **argv)
 		{ "container_rejected_when_malformed", container_rejected_when_malformed },
 		{ "start_volume_stop", start_volume_stop },
 		{ "healthy_alarm_and_quiesce", healthy_alarm_and_quiesce },
+		{ "transient_nack_retries", transient_nack_retries },
 	};
 
 	if (argc < 2) {

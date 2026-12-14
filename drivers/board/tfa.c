@@ -40,6 +40,7 @@
 #include "kernel.h"
 #include "board.h"
 #include "log.h"
+#define HAKIOS_MMIO_SYNC        /* TLMM writes reach the pins before spin_us() counts */
 #include "mmio.h"
 #include "time.h"
 
@@ -95,9 +96,10 @@ bus_take(void)
 	return false;
 }
 
-/* A 16-bit register, most significant byte first (tfa98xx_read_register16_v6). False if nobody answers. */
+#define TFA_I2C_RETRIES         3
+
 static bool
-reg_read(uint8_t address, uint8_t reg, uint16_t *value)
+reg_read_once(uint8_t address, uint8_t reg, uint16_t *value)
 {
 	bool answered;
 
@@ -119,15 +121,26 @@ reg_read(uint8_t address, uint8_t reg, uint16_t *value)
 	return answered;
 }
 
+/* A 16-bit register, most significant byte first (tfa98xx_read_register16_v6). False if nobody answers. */
 static bool
-reg_put(uint8_t address, uint8_t reg, uint16_t value)
+reg_read(uint8_t address, uint8_t reg, uint16_t *value)
+{
+	for (unsigned attempt = 0; attempt < TFA_I2C_RETRIES; attempt++) {
+		if (reg_read_once(address, reg, value)) {
+			return true;
+		}
+		if (attempt + 1 < TFA_I2C_RETRIES) {
+			spin_us(100);
+		}
+	}
+	return false;
+}
+
+static bool
+reg_put_once(uint8_t address, uint8_t reg, uint16_t value)
 {
 	bool answered;
 
-	if (reg >= 0xf0) {
-		say("tfa: %#x: A WRITE OF %#06x TO REGISTER %#04x (THE MTP) IS REFUSED\n", address, value, reg);
-		return false;
-	}
 	if (!bus_take()) {
 		return false;
 	}
@@ -137,6 +150,24 @@ reg_put(uint8_t address, uint8_t reg, uint16_t value)
 	i2c_gpio_stop(&i2c_bus);
 	i2c_gpio_give_back(&i2c_bus);
 	return answered;
+}
+
+static bool
+reg_put(uint8_t address, uint8_t reg, uint16_t value)
+{
+	if (reg >= 0xf0) {
+		say("tfa: %#x: A WRITE OF %#06x TO REGISTER %#04x (THE MTP) IS REFUSED\n", address, value, reg);
+		return false;
+	}
+	for (unsigned attempt = 0; attempt < TFA_I2C_RETRIES; attempt++) {
+		if (reg_put_once(address, reg, value)) {
+			return true;
+		}
+		if (attempt + 1 < TFA_I2C_RETRIES) {
+			spin_us(100);
+		}
+	}
+	return false;
 }
 
 /* ---- the amplifiers ---------------------------------------------------------------------------------- */

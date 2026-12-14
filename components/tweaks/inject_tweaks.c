@@ -41,7 +41,9 @@
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <mach-o/dyld.h>
+#include <objc/message.h>
 #include <objc/runtime.h>
+#include <stdlib.h>
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -405,6 +407,99 @@ load_the_tweaks(void)
 	}
 }
 
+/*
+ * DeviceCheck / App Attest: there is no Apple Secure Enclave on a non-Apple phone, so
+ * DCAppAttestService.generateKey fails with DCErrorUnknownSystemFailure (0) instead of
+ * reporting unsupported. Apps like YouTube retry several times and abort playback when
+ * they see UnknownSystemFailure, whereas reporting isSupported = NO (and returning
+ * DCErrorFeatureUnsupported = 1 if called anyway) lets them fall back cleanly.
+ */
+struct hakios_dc_block {
+	void *isa;
+	int flags;
+	int reserved;
+	void (*invoke)(void *, id, id);
+};
+
+static signed char
+devicecheck_unsupported(id self, SEL _cmd)
+{
+	(void)self;
+	(void)_cmd;
+	return 0;
+}
+
+static id
+devicecheck_unsupported_error(void)
+{
+	Class ns_error = objc_getClass("NSError");
+	Class ns_string = objc_getClass("NSString");
+	id (*from_utf8)(id, SEL, const char *) = (id (*)(id, SEL, const char *))objc_msgSend;
+	id (*make_error)(id, SEL, id, long, id) = (id (*)(id, SEL, id, long, id))objc_msgSend;
+	id domain;
+
+	if (ns_error == NULL || ns_string == NULL) {
+		return NULL;
+	}
+	domain = from_utf8((id)ns_string, sel_registerName("stringWithUTF8String:"), "com.apple.devicecheck.error");
+	return make_error((id)ns_error, sel_registerName("errorWithDomain:code:userInfo:"), domain, 1, NULL);
+}
+
+static void
+devicecheck_unsupported_completion(id self, SEL _cmd, void *handler)
+{
+	(void)self;
+	(void)_cmd;
+	if (handler != NULL) {
+		struct hakios_dc_block *b = (struct hakios_dc_block *)handler;
+		b->invoke(b, NULL, devicecheck_unsupported_error());
+	}
+}
+
+static void
+hook_devicecheck(void)
+{
+	static bool hooked_attest, hooked_device;
+
+	if (!hooked_attest) {
+		Class cls = objc_getClass("DCAppAttestService");
+		if (cls != NULL) {
+			Method m = class_getInstanceMethod(cls, sel_registerName("isSupported"));
+			Method g = class_getInstanceMethod(cls, sel_registerName("generateKeyWithCompletionHandler:"));
+			hooked_attest = true;
+			if (m != NULL) {
+				method_setImplementation(m, (IMP)devicecheck_unsupported);
+			}
+			if (g != NULL) {
+				method_setImplementation(g, (IMP)devicecheck_unsupported_completion);
+			}
+			say("hakios: appattest: %s: DCAppAttestService.isSupported -> NO\n", getprogname());
+		}
+	}
+	if (!hooked_device) {
+		Class cls = objc_getClass("DCDevice");
+		if (cls != NULL) {
+			Method m = class_getInstanceMethod(cls, sel_registerName("isSupported"));
+			Method g = class_getInstanceMethod(cls, sel_registerName("generateTokenWithCompletionHandler:"));
+			hooked_device = true;
+			if (m != NULL) {
+				method_setImplementation(m, (IMP)devicecheck_unsupported);
+			}
+			if (g != NULL) {
+				method_setImplementation(g, (IMP)devicecheck_unsupported_completion);
+			}
+		}
+	}
+}
+
+static void
+on_add_image(const struct mach_header *mh, intptr_t slide)
+{
+	(void)mh;
+	(void)slide;
+	hook_devicecheck();
+}
+
 __attribute__((constructor))
 static void
 hakios_tweaks_init(void)
@@ -415,5 +510,7 @@ hakios_tweaks_init(void)
 		return;
 	}
 	done = true;
+	hook_devicecheck();
+	_dyld_register_func_for_add_image(on_add_image);
 	load_the_tweaks();
 }

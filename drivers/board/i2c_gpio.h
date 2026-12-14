@@ -45,7 +45,11 @@ static inline void
 i2c_gpio_start(const struct i2c_gpio *bus)
 {
 	i2c_gpio_line(bus->sda, true);
+	i2c_gpio_half_bit();            /* SDA high and SCL low >= t_LOW before repeated START */
 	i2c_gpio_line(bus->scl, true);
+	for (unsigned stretched = 0; !i2c_gpio_level(bus->scl) && stretched < 100; stretched++) {
+		i2c_gpio_half_bit();
+	}
 	i2c_gpio_half_bit();
 	i2c_gpio_line(bus->sda, false);
 	i2c_gpio_half_bit();
@@ -59,6 +63,9 @@ i2c_gpio_stop(const struct i2c_gpio *bus)
 	i2c_gpio_line(bus->sda, false);
 	i2c_gpio_half_bit();
 	i2c_gpio_line(bus->scl, true);
+	for (unsigned stretched = 0; !i2c_gpio_level(bus->scl) && stretched < 100; stretched++) {
+		i2c_gpio_half_bit();
+	}
 	i2c_gpio_half_bit();
 	i2c_gpio_line(bus->sda, true);
 	i2c_gpio_half_bit();
@@ -79,6 +86,7 @@ i2c_gpio_bit(const struct i2c_gpio *bus, bool out)
 	i2c_gpio_half_bit();
 	in = i2c_gpio_level(bus->sda);
 	i2c_gpio_line(bus->scl, false);
+	spin_us(2);                     /* t_HD;DAT + SCL fall time before SDA may change */
 	return in;
 }
 
