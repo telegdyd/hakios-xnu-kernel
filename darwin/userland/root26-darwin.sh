@@ -113,6 +113,10 @@ pac_strip "$OBJ/devname_test"
 $DYN -fobjc-arc -framework Foundation -framework CoreBluetooth -o "$OBJ/blue_test" "$RN/userland/blue_test.m"
 pac_strip "$OBJ/blue_test"
 "$LDID" -S"$RN/userland/blue_test.entitlements" "$OBJ/blue_test"
+# seed-store-acct: seeds an authenticated iTunesStore ACAccount from a local session JSON (SIGNIN=1)
+$DYN -fobjc-arc -framework Foundation -framework Accounts -o "$OBJ/seed-store-acct" "$RN/../components/apple-id/src/seed_store_acct.m"
+pac_strip "$OBJ/seed-store-acct"
+"$LDID" -S"$RN/../components/apple-id/src/seed_store_acct.ent" "$OBJ/seed-store-acct"
 # the system's log as it is written (darwin/userland/oslog/oslog.m: oslog [PREDICATE]; oslog --boot, a line of rc.jobs, with
 # boot-arg oslog=NAME,...): XPC services and extensions are heard only this way, their stderr goes nowhere
 $DYN -fobjc-arc -framework Foundation -o "$OBJ/oslog" "$RN/userland/oslog/oslog.m"
@@ -138,6 +142,7 @@ cp "$OBJ/to_bench" "$T/bin/to_bench"
 cp "$OBJ/net_test" "$T/bin/net_test"
 cp "$OBJ/devname_test" "$T/bin/devname_test"
 cp "$OBJ/oslog" "$T/bin/oslog"
+[ -f "$OBJ/seed-store-acct" ] && cp "$OBJ/seed-store-acct" "$T/bin/seed-store-acct"
 cp "$OBJ/blue_test" "$T/bin/blue_test"
 # EXTRA_BIN="FILE ...": more programs of ours for a job list (a probe), into /hakios/bin, through pacstrip as the others
 for f in ${EXTRA_BIN:-}; do
@@ -606,7 +611,7 @@ if [ -n "${STOREFRONT:-}" ]; then
 	# work. locationd signs gs-loc by a different path (NOT the AMSMescalSession sapd hook), so it never needed
 	# this inject. => locationd is REMOVED from the list below. demod/momentsd are kept (no observed hang); if
 	# a non-signing daemon ever hangs the same way, drop it here too.
-	echo "/hakios/lib/libhakios-mescal.dylib appstored itunesstored itunescloudd storekitd storekitagent gamed musicd videosubscriptionsd bookassetd bookdatastored promotedcontentd sportsd watchlistd attributionkitd appinstallationmetricsd managedappdistributiond askpermissiond mediasetupd appconduitd appmanagedfeaturesd companiond demod momentsd networkserviceproxy AppStore MobileStore Music Books News Podcasts Weather WeatherWidget com.apple.weatherkit.authservice" >> $T/etc/inject.conf
+	echo "/hakios/lib/libhakios-mescal.dylib appstored itunesstored itunescloudd storekitd storekitagent gamed musicd videosubscriptionsd bookassetd bookdatastored promotedcontentd sportsd watchlistd attributionkitd appinstallationmetricsd managedappdistributiond askpermissiond mediasetupd appconduitd appmanagedfeaturesd companiond demod momentsd networkserviceproxy AppStore MobileStore Music Books News Podcasts Weather WeatherWidget com.apple.weatherkit.authservice Stocks StocksWidget" >> $T/etc/inject.conf
 	# sapd ON THE PHONE: the SAP/Mescal signer the inject above POSTs to at 127.0.0.1:8099. It is ipatool's
 	# engine -- Apple's macOS CoreFP run in a Unicorn x86 emulator -- cross-built for ios/arm64 on Linux
 	# (tools/sapd/build-ios.sh). The binary (8.6 MB) and its SAP asset cache (37 MB) are
@@ -638,7 +643,8 @@ fi
 # SIGNIN=1: and the keychain class that Apple ID sign-in cannot store here (components/apple-id/src/inject_kc.c). Apart
 # from a sign-in it changes nothing, so it is its own knob.
 if [ -n "${SIGNIN:-}" ]; then
-	echo "/hakios/lib/libhakios-kc.dylib akd accountsd" >> $T/etc/inject.conf
+	echo "/hakios/lib/libhakios-kc.dylib akd accountsd itunesstored appstored AppStore" >> $T/etc/inject.conf
+	echo "/hakios/lib/libhakios-anisette.dylib akd AppStore itunesstored amsaccountsd accountsd appstored" >> $T/etc/inject.conf
 fi
 # The kernel matches executable names, not the build template's @apps token.
 python3 - "$T/etc/inject.conf" "$IOS/rootfs" <<'PY'

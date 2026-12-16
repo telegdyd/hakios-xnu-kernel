@@ -14,7 +14,7 @@ stage=$(mktemp -d "$(dirname "$out")/.sapd.XXXXXX")
 work=$(mktemp -d)
 trap 'rm -rf "$work" "$stage"' EXIT
 cd "$work"
-module=github.com/majd/ipatool/v2@v2.7.0
+module=github.com/majd/ipatool/v2@v2.8.1
 go mod download "$module"
 cp -R "$(go env GOMODCACHE)/$module" ipatool
 chmod -R u+w ipatool
@@ -46,16 +46,14 @@ cmake -S unicorn-2.1.4 -B build -G Ninja -DCMAKE_SYSTEM_NAME=Darwin -DCMAKE_SYST
     -DCMAKE_OSX_SYSROOT="$SDK" -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=16.5 \
     -DCMAKE_C_COMPILER="$work/clang" -DCMAKE_CXX_COMPILER="$work/clang++" \
     -DCMAKE_AR=/usr/bin/llvm-ar -DCMAKE_RANLIB=/usr/bin/llvm-ranlib -DCMAKE_INSTALL_NAME_TOOL=/usr/bin/llvm-install-name-tool \
-    -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF -DUNICORN_ARCH=x86 -DUNICORN_BUILD_TESTS=OFF -DUNICORN_INSTALL=OFF
+    -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF -DUNICORN_ARCH=aarch64 -DUNICORN_BUILD_TESTS=OFF -DUNICORN_INSTALL=OFF
 cmake --build build --parallel "${JOBS:-$(nproc)}"
 cd ipatool
 CGO_ENABLED=1 GOOS=ios GOARCH=arm64 CC="$work/clang" \
     CGO_LDFLAGS="-Wl,-force_load,$work/build/libunicorn.a -Wl,-export_dynamic -framework CoreFoundation -framework IOKit" \
     go build -trimpath -ldflags='-s -w' -o "$stage/sapd-ios" ./cmd/sapd
 ldid -S"$src/sapd-ent.plist" "$stage/sapd-ios"
-mkdir -p "$stage/sap-cache/apple-assets-v2"
-for file in CommerceKit CommerceCore CoreFP CoreFP.icxs; do
-    cp "$cache/ipatool/sap/apple-assets-v2/$file" "$stage/sap-cache/apple-assets-v2/"
-done
+mkdir -p "$stage/sap-cache"
+cp -R "$cache/ipatool/sap/apple-assets-macos-27-26A434-arm64-v5" "$stage/sap-cache/"
 mv -T "$stage" "$out"
 echo "SAPD_DIR=$out"
