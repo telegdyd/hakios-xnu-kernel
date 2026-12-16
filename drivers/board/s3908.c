@@ -23,8 +23,8 @@
  *   s3908_trace=1   the first 40 fingers down, as the chip gives them, in the log
  *   touch_bus=0     the wires by hand even where the board has the serial engine (default 2: the engine and the GPI)
  *   touch_irq=0     the attention line looked at every POLL_MS even where the board has its PDC route (default 1)
- *   touch_idle_ms=N the bus votes for the QUP's way to memory let go after N ms without a transfer (default 250; 0:
- *                   held)
+ *   touch_idle_ms=N the bus votes for the QUP's way to memory, and the engine's clocks, let go after N ms without a
+ *                   transfer (default 250; 0: held)
  *
  * The GPI's way to memory (from negroni's driver, measured there: a touch report 947 us against 11 ms by hand, the
  * chip's setup 3.6 ms against 54 ms):
@@ -36,6 +36,10 @@
  *   - the bus clock managers on the QUP's way to memory (touch-i2c { bus-votes }: QUP0, SN3, SN0 on SM8450) voted the
  *     least, through RPMh, while transfers are made, as Android's interconnect votes; let go when idle, held for good
  *     after a transfer that failed (the DMA may not have stopped)
+ *   - the engine's clocks (its votes in the GCC: the wrapper's two AHB clocks, core, core 2x and the engine's own) let
+ *     go with them, as Linux's geni-se resources off: cast, the wrapper's core 2x clock runs and CX never collapses in
+ *     the system's sleep (soc_sleep.c's gates: qupv3_wrap0_core_2x_clk held 14386 of 15733 llcc-off asks in a night,
+ *     2026-12-16). The firmware leaves them cast; at the run's end they are as it left them
  * A transfer that fails restarts the GPII; a restart that fails goes back to the wires by hand.
  *
  * At the run's end (hakios_s3908_quiesce()) the polling stops, the interrupt is masked and the PDC and the pin's
@@ -55,6 +59,7 @@
 #include <os/atomic_private.h>
 #include <pexpert/pexpert.h>
 #include <sys/board/input.h>
+#include <sys/sysctl.h>
 #include <sys/systm.h>
 #include <vm/vm_kern.h>
 #include <vm/vm_kern_xnu.h>  /* xnu-12377: the KMA flags and kmem_alloc moved to the internal header */
@@ -70,6 +75,8 @@ extern lck_mtx_t hakios_smmu_lock;
 extern void hakios_rpmh_lock(void);
 extern void hakios_rpmh_unlock(void);
 extern bool hakios_rpmh_bw(enum hakios_rpmh_client client, const char *bcm, uint32_t vote_a, uint32_t vote_b) __attribute__((weak));
+extern bool hakios_gcc_vote_lock(void) __attribute__((weak));          /* board.c: the GCC's vote words, shared */
+extern void hakios_gcc_vote_unlock(bool held) __attribute__((weak));
 
 static vm_offset_t tlmm;
 
@@ -447,18 +454,63 @@ static struct {
 	uint32_t tx_wp, rx_wp, ev_rp;
 	uint32_t match[2], old_smr[2], old_s2cr[2], context, old_sctlr;
 	uint32_t bcm[3];
-	bool smmu_on, on, votes_on, votes_held;
+	bool smmu_on, on, votes_on, votes_held, clocks_on;
 	uint64_t last_us;
 	uint32_t last_ev[4], last_error, restarts, transfers, errors, vote_errors;
+	uint32_t clock_bits, clocks_found;      /* the engine's five votes in the GCC; those of them the firmware left cast */
+	uint32_t clock_drops, clock_casts, clock_late;
 } gpi;
 
 static inline uint32_t r32(vm_offset_t base, uint32_t offset) { return *(volatile uint32_t *)(base + offset); }
 static inline void w32(vm_offset_t base, uint32_t offset, uint32_t value) { *(volatile uint32_t *)(base + offset) = value; }
 static inline void barrier(void) { __builtin_arm_dsb(0xf); }
 
+/* The engine's votes in the GCC's shared vote word, ours alone changed: cast, or not; `found': as the firmware left them */
+static void
+clocks_write(bool on, bool found)
+{
+	bool held = hakios_gcc_vote_lock != NULL && hakios_gcc_vote_lock();
+	uint32_t v = r32(gpi.gcc, WIRED->vote_register) & ~gpi.clock_bits;
+
+	w32(gpi.gcc, WIRED->vote_register, v | (found ? gpi.clocks_found : on ? gpi.clock_bits : 0));
+	barrier();
+	if (hakios_gcc_vote_unlock != NULL) {
+		hakios_gcc_vote_unlock(held);
+	}
+}
+
+/* The engine's clocks on (and the engine's own branch waited for, 1 ms at most) or let go */
+static bool
+clocks_set(bool on)
+{
+	if (gpi.clock_bits == 0 || gpi.clocks_on == on) {
+		return true;
+	}
+	clocks_write(on, false);
+	if (!on) {
+		gpi.clocks_on = false;
+		gpi.clock_drops++;
+		return true;
+	}
+	for (unsigned i = 0; r32(gpi.gcc, WIRED->clocks[2]) & CBCR_OFF; i++) {
+		if (i == 100) {
+			gpi.clock_late++;
+			if (gpi.clock_late <= 4) {
+				say("s3908: gpi: the engine's clock stays off (0x%x) after the votes were cast again\n",
+				    r32(gpi.gcc, WIRED->clocks[2]));
+			}
+			return false;
+		}
+		spin_us(10);
+	}
+	gpi.clocks_on = true;
+	gpi.clock_casts++;
+	return true;
+}
+
 /* The QUP's way to memory: each BCM the least (QUP0: the peak only, as Android's geni-se asks), or nothing. */
 static bool
-votes_set(bool on)
+bcm_set(bool on)
 {
 	uint32_t data[3] = {
 		on ? BCM_VOTE(0, 1) : BCM_VOTE(0, 0), on ? BCM_VOTE(1, 1) : BCM_VOTE(0, 0), on ? BCM_VOTE(1, 1) : BCM_VOTE(0, 0),
@@ -507,10 +559,28 @@ votes_set(bool on)
 	return true;
 }
 
+/*
+ * The QUP's way to memory and the engine's clocks together, as Linux's geni-se: on, the way first and then the clocks;
+ * off, the clocks first. A way that cannot be let go keeps the clocks too (votes_held: from here on as it is).
+ */
+static bool
+votes_set(bool on)
+{
+	if (on) {
+		return (gpi.votes_on || bcm_set(true)) && clocks_set(true);
+	}
+	(void)clocks_set(false);
+	if (!bcm_set(false)) {
+		(void)clocks_set(true);
+		return false;
+	}
+	return true;
+}
+
 static bool
 votes_get(void)
 {
-	if (!gpi.votes_on && !votes_set(true)) {
+	if ((!gpi.votes_on || !gpi.clocks_on) && !votes_set(true)) {
 		return false;
 	}
 	gpi.last_us = now_us();
@@ -964,18 +1034,18 @@ gpi_on(void)
 		bits |= 1u << WIRED->votes[i];
 	}
 	vote = r32(gpi.gcc, WIRED->vote_register);
+	gpi.clocks_found = vote & bits;
 	if ((vote & bits) != bits) {
 		say("s3908: gpi: voting for the engine's clocks (0x%x -> 0x%x)\n", vote, vote | bits);
-		w32(gpi.gcc, WIRED->vote_register, vote | bits);
-		barrier();
 	}
-	for (unsigned i = 0; r32(gpi.gcc, WIRED->clocks[2]) & CBCR_OFF; i++) {
-		if (i == 100) {
-			say("s3908: gpi: the engine's clock stays off (0x%x): the bus by hand\n", r32(gpi.gcc, WIRED->clocks[2]));
-			return false;
-		}
-		spin_us(10);
+	gpi.clock_bits = bits;
+	if (!clocks_set(true)) {
+		say("s3908: gpi: the engine's clock stays off (0x%x): the bus by hand\n", r32(gpi.gcc, WIRED->clocks[2]));
+		clocks_write(false, true);
+		gpi.clock_bits = 0;
+		return false;
 	}
+	gpi.clock_casts = 0;
 	if (r32(gpi.gcc, WIRED->clocks[2] + 8 + RCG_DFSR) & 1) {
 		w32(gpi.se, SE_GENI_CLK_SEL, 0);        /* DFS: level 0, as qcom_geni_i2c_conf */
 	}
@@ -1320,7 +1390,7 @@ poll_once(unsigned tick)
 		    "attention %s; bus %s (%u transfers, %u failed, votes %s); interrupts %s: %u, %u by the line, %u nets\n",
 		    seen.messages, seen.reports, seen.reports ? seen.report_us / seen.reports : 0, seen.bad, seen.positions,
 		    seen.errors, attention() ? "low" : "high", gpi.on ? "gpi" : "by hand", gpi.transfers, gpi.errors,
-		    gpi.votes_on ? "on" : "off", irq.on ? "on" : pdc != 0 ? "OFF (a storm)" : "none", irq.count, irq.by_line, irq.nets);
+		    gpi.votes_on ? gpi.clocks_on ? "on" : "on, CLOCKS OFF" : gpi.clocks_on ? "off, clocks on" : "off", irq.on ? "on" : pdc != 0 ? "OFF (a storm)" : "none", irq.count, irq.by_line, irq.nets);
 	}
 	return true;
 }
@@ -1514,7 +1584,7 @@ hakios_s3908_quiesce(void)
 		 * QUP's way voted on, as for every transfer: let go when idle, a read of them stalls the core for good
 		 * (2026-11-24, run-20261124-190926: the way back hung, the watchdog reset the phone).
 		 */
-		if (!gpi.votes_on && !votes_set(true)) {
+		if ((!gpi.votes_on || !gpi.clocks_on) && !votes_set(true)) {
 			say("s3908: at the run's end: the QUP's way could not be voted: the GPII left as it is\n");
 			return;
 		}
@@ -1527,8 +1597,11 @@ hakios_s3908_quiesce(void)
 		if (gpi.votes_on && !gpi.votes_held) {
 			(void)votes_set(false);
 		}
-		say("s3908: at the run's end: %u transfers through the GPI (%u failed); the GPII, the SMMU and the pins as found\n",
-		    gpi.transfers, gpi.errors);
+		if (gpi.clock_bits != 0) {
+			clocks_write(false, true);
+		}
+		say("s3908: at the run's end: %u transfers through the GPI (%u failed); the GPII, the SMMU, the engine's clock "
+		    "votes and the pins as found\n", gpi.transfers, gpi.errors);
 	}
 	if (!__atomic_load_n(&on_bus, __ATOMIC_SEQ_CST)) {
 		return;
@@ -1543,3 +1616,21 @@ hakios_s3908_quiesce(void)
 		    came_back ? "the bus came back" : "THE I2C BUS IS NOT AT REST", clocks);
 	}
 }
+
+/* For a look from user space (the power tests): the bus, its votes and its clocks */
+static int
+touch_bus_sysctl SYSCTL_HANDLER_ARGS
+{
+	char text[320];
+	int n;
+
+#pragma unused(oidp, arg1, arg2)
+	n = snprintf(text, sizeof(text), "%s; %u transfers (%u failed); way to memory %s%s; clocks %s, let go %u times, cast "
+	    "again %u (%u late); votes found 0x%x of 0x%x; idle after %u ms\n", gpi.on ? "gpi" : "by hand", gpi.transfers,
+	    gpi.errors, gpi.votes_on ? "on" : "off", gpi.votes_held ? " (held)" : "", gpi.clocks_on ? "on" : "off",
+	    gpi.clock_drops, gpi.clock_casts, gpi.clock_late, gpi.clocks_found, gpi.clock_bits, idle_ms);
+	return SYSCTL_OUT(req, text, (size_t)n + 1);
+}
+SYSCTL_DECL(_kern_hakios);
+SYSCTL_PROC(_kern_hakios, OID_AUTO, touch_bus, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0, touch_bus_sysctl, "A",
+    "the touch screen's bus: transfers, the QUP's way to memory and the engine's clocks (cast or let go when idle)");

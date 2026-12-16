@@ -177,6 +177,7 @@ bool lx_mhi_in_fast_m3(void);
 unsigned lx_mhi_suspend_calls(void);
 int lx_bus_wow_undo(bool mhi_was_asked);	/* lx_bus.c */
 int lx_os_wifi_ipv6_addresses(uint8_t addresses[][16], unsigned capacity);
+void lx_os_rx_ours(void);	/* board/lx.h: a frame for us reached the host (the system stays awake a moment) */
 void lx_bus_wow_ns(struct ieee80211_vif *vif, const uint8_t addresses[][16], unsigned count);
 
 /*
@@ -197,11 +198,14 @@ static struct {
 	volatile unsigned long long active_at;	/* the last frame sent or received, or call */
 	bool thread, ps_applied, ps_known;
 	unsigned long long backoff_until, since, dozed_ns, longest_ns, last_wake_ns;
+	unsigned long long slept_ns;	/* (system sleeps during this doze: lx_os_nanoseconds() stands still in them) */
+	unsigned long long rx_ours_at;	/* (the last frame for us, not a group's: lx_rx_ours_ms()) */
 	unsigned queued, queue_lost, by_line, by_send, by_call, by_other, by_msi;
 	int lost_by;	/* a WoW wake reason that says the network is gone, plus 1 (lx_doze_reason); 0: none */
 	unsigned lost_wakes, reason_unspecified, instant;	/* instant: dozes that ended within 5 ms */
 	unsigned dozes, wakes, failed_suspend, failed_sleep, failed_wake, failed_resume, ps_changes;
 	unsigned not_ready, failed_undo;	/* MHI busy when a doze was due; a failed suspend's undo that failed too */
+	unsigned refused, refused_in_row;	/* the firmware said not now (a suspend failed before hif_suspend, undone) */
 	bool given_up;				/* a wake failed: no more dozes this boot */
 	volatile bool for_sleep;		/* the system sleeps (lx_doze_for_sleep()): doze now, frames to send wait */
 	unsigned sleep_asks, sleep_dozed, sleep_queued;
@@ -1125,6 +1129,7 @@ static unsigned rx_broadcast;	/* (frames to ff:ff:ff:ff:ff:ff among those to all
 static struct {
 	unsigned long long left_at, enter_ns;
 	unsigned wake, n, more;
+	bool long_doze;		/* (the doze lasted 20 s or more: said whatever its number) */
 	char what[5][44];
 } after;
 static void
@@ -1154,7 +1159,7 @@ after_say(void)
 	char line[300];
 	int at;
 
-	if (after.left_at == 0 || (after.wake > 16 && (after.wake & (after.wake - 1)) != 0)) return;
+	if (after.left_at == 0 || (after.wake > 16 && (after.wake & (after.wake - 1)) != 0 && !after.long_doze)) return;
 	at = snprintf(line, sizeof(line), "lx: after wake %u the host received:", after.wake);
 	for (unsigned i = 0; i < after.n && at < (int)sizeof(line) - 48; i++)
 		at += snprintf(line + at, sizeof(line) - (size_t)at, " [%s]", after.what[i]);
@@ -1222,7 +1227,10 @@ ethernet_received(struct lx_radio *radio, struct sk_buff *skb, unsigned flags)
 		if (memcmp(skb->data, "\xff\xff\xff\xff\xff\xff", 6) == 0) rx_broadcast++;
 		/* (only a frame for us keeps the radio awake: the LAN's broadcasts and multicasts -- mDNS, SSDP, other hosts' ARP --
 		 * arrive several a second and would hold off every doze; one that needs an answer makes us send, which counts) */
-		if (!(skb->data[0] & 1)) doze.active_at = lx_os_nanoseconds();
+		if (!(skb->data[0] & 1)) {
+			doze.active_at = doze.rx_ours_at = lx_os_nanoseconds();
+			lx_os_rx_ours();	/* (the system stays awake a moment: its program has not run yet) */
+		}
 		/* (dp_rx.c's attention bits: CHECKSUM_UNNECESSARY when neither the IP nor the TCP/UDP check failed) */
 		radio->received_checked += skb->ip_summed == CHECKSUM_UNNECESSARY;
 		lx_os_net_input(skb->data, skb->len, skb->ip_summed == CHECKSUM_UNNECESSARY);
@@ -3202,7 +3210,8 @@ doze_say(void)
 		}
 		at += snprintf(extra + at, sizeof(extra) - (size_t)at, "; rekeys %u", r->rekeys);
 	}
-	at += snprintf(extra + at, sizeof(extra) - (size_t)at, "; MHI busy %u, undo failed %u", doze.not_ready, doze.failed_undo);
+	at += snprintf(extra + at, sizeof(extra) - (size_t)at, "; MHI busy %u, undo failed %u, the firmware's not now %u",
+	    doze.not_ready, doze.failed_undo, doze.refused);
 	at += snprintf(extra + at, sizeof(extra) - (size_t)at, "; woken by sending");
 	for (unsigned k = doze_sent_n > 4 ? doze_sent_n - 4 : 0; k < doze_sent_n && at < (int)sizeof(extra) - 52; k++)
 		at += snprintf(extra + at, sizeof(extra) - (size_t)at, " [%s]", doze_sent_what[k % 4]);
@@ -3404,7 +3413,14 @@ doze_enter(struct lx_radio *radio)
 		if (undo != 0) doze.failed_undo++;
 		lx_tell("lx: doze: the driver's suspend failed (%d, %s); undone: %d\n", ret, mhi_asked ? "in hif_suspend" :
 		    "before hif_suspend", undo);
-		return (EIO);
+		/*
+		 * Before hif_suspend and undone: the firmware's "not now" (ath11k_wow_enable(): HTC_MSG_NACK_SUSPEND three
+		 * times, "htc suspend not complete"; or its monitor ring not purged in time), busy with traffic just sent or
+		 * received. Tried again soon, as MHI busy is (power round 1: 13 such failures in 109 sleeps, each then kept the
+		 * radio awake 30 s, and the sleeps that began meanwhile with it awake, PCIe's bus vote holding CX up and its MSIs
+		 * masked: Wi-Fi could not reach the phone until something else woke it).
+		 */
+		return (!mhi_asked && undo == 0 ? EAGAIN : EIO);
 	}
 	error = lx_os_pcie_sleep(lx_mhi_in_fast_m3());
 	if (error != 0) {
@@ -3415,7 +3431,7 @@ doze_enter(struct lx_radio *radio)
 		(void)radio->ops->resume(&radio->hw);
 		mutex_unlock(&radio->wiphy->mtx);
 		ath11k_debug_mask = doze.saved_debug_mask;
-		return (error);
+		return (error == EAGAIN ? EIO : error);	/* (EAGAIN is the firmware's not now, above) */
 	}
 	return (0);
 }
@@ -3441,13 +3457,18 @@ lx_doze_note(const char *format)
 	if (doze_seen_n < 10) { doze_seen[doze_seen_n].format = format; doze_seen[doze_seen_n++].n = 1; }
 	else doze_seen_more++;
 }
+/*
+ * Also every doze of 20 s or more, whatever its number: power round 2 had 4 requests in 60 wait 45..56 s with the radio
+ * dozing (woken by its MSI at last) -- what ended those dozes, and what came in after, says why the firmware waited.
+ */
+#define DOZE_LONG_MS 20000ull
 static void
 doze_seen_say(unsigned wake, unsigned long long dozed_ms, unsigned reasons_before)
 {
 	char line[600];
 	int at;
 
-	if (wake > 16 && (wake & (wake - 1)) != 0) return;
+	if (wake > 16 && (wake & (wake - 1)) != 0 && dozed_ms < DOZE_LONG_MS) return;
 	at = snprintf(line, sizeof(line), "lx: wake %u after %llu ms dozing; reason %s; the driver heard:", wake, dozed_ms,
 	    doze.reason_n != reasons_before ? doze.reason_name[(doze.reason_n - 1) % 8] : "(none)");
 	for (unsigned i = 0; i < doze_seen_n && at < (int)sizeof(line) - 48; i++) {
@@ -3483,7 +3504,7 @@ doze_leave(struct lx_radio *radio)
 		return;
 	}
 	unsigned reasons_before = doze.reason_n;
-	unsigned long long dozed_ms = (began - doze.since) / 1000000ull;
+	unsigned long long dozed_ms = (began - doze.since + doze.slept_ns) / 1000000ull;
 	doze_seen_n = 0;
 	doze_seen_more = 0;
 	doze_seeing = true;
@@ -3502,6 +3523,7 @@ doze_leave(struct lx_radio *radio)
 	doze.last_wake_ns = lx_os_nanoseconds() - began;
 	doze_seen_say(doze.wakes + 1, dozed_ms, reasons_before);
 	after.wake = doze.wakes + 1;
+	after.long_doze = dozed_ms >= DOZE_LONG_MS;
 	after.n = after.more = 0;
 	after.left_at = lx_os_nanoseconds();
 }
@@ -3610,13 +3632,22 @@ doze_runs(void *argument)
 			after.enter_ns = lx_os_nanoseconds() - entering;
 			if (error == 0) after_say();
 			if (error != 0) {
+				bool soon;
+
 				doze.state = 0;
-				/* (MHI busy: soon again; a failure: half a minute) */
-				doze.backoff_until = lx_os_nanoseconds() + (error == EBUSY ? 1ull : 30ull) * 1000000000ull;
+				/* (MHI busy or the firmware's not now: soon again, up to 8 times in a row; a failure: half a minute) */
+				if (error == EAGAIN) {
+					doze.refused++;
+					doze.refused_in_row++;
+				}
+				soon = error == EBUSY || (error == EAGAIN && doze.refused_in_row <= 8);
+				doze.backoff_until = lx_os_nanoseconds() + (soon ? 1ull : 30ull) * 1000000000ull;
 				lx_os_wakeup(&doze.state);
 			} else {
+				doze.refused_in_row = 0;
 				doze.state = 2;
 				doze.since = lx_os_nanoseconds();
+				doze.slept_ns = 0;
 				doze.dozes++;
 				lx_os_pcie_wake_arm(1);
 				lx_os_wakeup(&doze.state);	/* (lx_doze_for_sleep() waits for it) */
@@ -3638,8 +3669,8 @@ doze_runs(void *argument)
 /*
  * The system about to sleep (GenericARMPE::sleepKernel(), threads still running): the radio dozes now, without waiting
  * for wifi_doze_idle_ms, and frames sent meanwhile wait for the wake (the doze's queue), so PCIe gives up its bus vote and
- * CX can collapse while the system sleeps. Waits up to ms for the doze. 2: dozing; 0 or 1: not (no network joined, doze
- * off or given up, or not in time); -1: no doze thread. lx_doze_sleep_over() at the wake: the waiting frames go.
+ * CX can collapse while the system sleeps. Waits up to ms for the doze. 2: dozing; 0 or 1: not in time; -3: not asked
+ * (no network joined, doze off or given up); -1: no doze thread. lx_doze_sleep_over() at the wake: the waiting frames go.
  */
 int lx_doze_for_sleep(unsigned ms);
 int
@@ -3655,11 +3686,13 @@ lx_doze_for_sleep(unsigned ms)
 	lx_os_lock();
 	doze.sleep_asks++;
 	if (!on || doze.given_up || radio == NULL || !radio->joined || radio->vif == NULL) {
-		state = doze.state;
 		lx_os_unlock();
-		return (state);
+		return (-3);
 	}
 	doze.for_sleep = true;
+	if (doze.state == 0 && doze.refused_in_row != 0 && doze.refused_in_row <= 8) {
+		doze.backoff_until = 0;	/* (the firmware's not now a moment ago: asked again at once for the sleep) */
+	}
 	lx_os_wakeup(&doze);
 	until = lx_os_nanoseconds() + (unsigned long long)ms * 1000000ull;
 	while (doze.state != 2 && !doze.given_up) {
@@ -3672,6 +3705,42 @@ lx_doze_for_sleep(unsigned ms)
 	if (state == 2) doze.sleep_dozed++;
 	lx_os_unlock();
 	return (state);
+}
+
+/*
+ * ms since the last frame for us (not to a group) reached the host; ~0u: none yet. The system's sleep asks it last
+ * (GenericARMPE.cpp): a frame that came while the radio was entering its doze is the host's, waiting for a program that
+ * has not run yet, and a sleep begun now holds it until the next wake -- power round 4: requests 2 s apart waited 28..47 s
+ * (5 of 60), connected at once, the wake ~40 s later by the LAN's multicast. Android's WLAN driver holds a wake lock a
+ * moment after each such frame (cnss/hdd's rx wake lock), which a suspend must wait for.
+ */
+unsigned lx_rx_ours_ms(void);
+unsigned
+lx_rx_ours_ms(void)
+{
+	unsigned long long at, now;
+
+	lx_os_lock();
+	at = doze.rx_ours_at;
+	lx_os_unlock();
+	if (at == 0) return (~0u);
+	now = lx_os_nanoseconds();
+	return (now <= at ? 0u : (now - at) / 1000000ull > 0xfffffffeull ? 0xfffffffeu : (unsigned)((now - at) / 1000000ull));
+}
+
+/*
+ * The system slept ns, the radio dozing through it (GenericARMPE.cpp, at the wake): the clock of lx_os_nanoseconds() stood
+ * still meanwhile, so that a doze's length counts it here. Power round 3: a request waited 54 s, the radio dozing and the
+ * system asleep, and the doze said ~0.4 s, under the 20 s that makes doze_seen_say() tell what ended it.
+ */
+void lx_doze_slept(unsigned long long ns);
+void
+lx_doze_slept(unsigned long long ns)
+{
+	if (!doze.thread) return;
+	lx_os_lock();
+	if (doze.state == 2) doze.slept_ns += ns;
+	lx_os_unlock();
 }
 
 void lx_doze_sleep_over(void);

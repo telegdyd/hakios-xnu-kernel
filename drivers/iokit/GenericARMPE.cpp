@@ -41,14 +41,26 @@ void hakios_sleep_keep_lpis(bool keep);                                         
 int hakios_ufs_sleep_prepare(unsigned ms, int *why) __attribute__((weak));                              /* ufshc_power.h */
 bool hakios_soc_sleep_records(uint32_t count[3], uint64_t ms[3]) __attribute__((weak));                 /* soc_sleep.c */
 size_t hakios_soc_sleep_arc_delta(bool start, char *buf, size_t size) __attribute__((weak));             /* soc_sleep.c */
+size_t hakios_soc_cx_watch(bool start, char *buf, size_t size) __attribute__((weak));                    /* soc_sleep.c */
+bool hakios_mpss_sleep_stats(uint32_t *count, uint64_t *ticks, bool *asleep) __attribute__((weak));     /* mpss.c */
+size_t hakios_soc_subsys_sleep(bool start, char *buf, size_t size) __attribute__((weak));               /* soc_sleep.c */
+size_t hakios_soc_ddr_votes(char *buf, size_t size) __attribute__((weak));                              /* soc_sleep.c */
 int lx_doze_for_sleep(unsigned ms);                                                                     /* lx_80211.c */
 void lx_doze_sleep_over(void);
+void lx_doze_slept(unsigned long long ns) __attribute__((weak));                                        /* lx_80211.c */
+unsigned lx_rx_ours_ms(void) __attribute__((weak));                                                     /* lx_80211.c */
+int hakios_soc_pcie0_settle(unsigned max_ms) __attribute__((weak));                                     /* soc_sleep.c */
+size_t hakios_soc_lpm_mon_raw(char *buf, size_t size) __attribute__((weak));                            /* soc_sleep.c */
+size_t hakios_sleep_deep_one(char *buf, size_t size) __attribute__((weak));                             /* psci_idle.c */
+void hakios_wifi_rx_ours(void);                                                                         /* lx.c's lx_os_rx_ours() */
 int hakios_gpu_sleep_now(void) __attribute__((weak));                                                   /* BoardGPU.cpp */
 uint32_t hakios_adsp_wake_intid(void) __attribute__((weak));                                            /* adsp.c */
 uint32_t hakios_usb_wake_intid(void) __attribute__((weak));                                             /* usb_net.c */
 int hakios_sound_sleep_prepare(void) __attribute__((weak));                                             /* sound.c */
 extern "C" void hakios_charger_arrived(void);
 static IOService * gThePE;              /* (start(): the device requestUserActive() names) */
+static thread_call_t gRxCall;           /* (start(): the "hakios wifi rx" assertion's, rxHold() below) */
+static void rxHold(thread_call_param_t, thread_call_param_t);
 static void alarmsRegister(IOService * pe);
 static void cpusReady(thread_call_param_t, thread_call_param_t);
 static long hwSeconds(void);
@@ -453,6 +465,7 @@ GenericARMPE::start(IOService * provider)
 		return false;
 	}
 	gThePE = this;
+	gRxCall = thread_call_allocate_with_options(rxHold, NULL, THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE);
 	IOLog("GenericARMPE: platform \"%s\"\n", provider->getName());
 	/*
 	 * The time of day is this platform expert's (getGMTTimeOfDay(): the loader's boot epoch), not an
@@ -955,7 +968,8 @@ static struct {
 	uint32_t sleeps, refused, by_timer, by_interrupt, last_by, pets;
 	uint64_t asleep_ns, last_ns;
 	int last_error;
-	/* the last sleep: the radio at its start (2: dozing; -1: no doze thread; -2: no Wi-Fi), the AOP's records' growth
+	/* the last sleep: the radio at its start (2: dozing; 0, 1: not in time; -3: not asked, no network joined; -1: no doze
+	 * thread; -2: no Wi-Fi), the AOP's records' growth
 	 * over it (aosd, cxsd, DDR's low-power modes: counts and ms; known: the records were readable) */
 	int wifi_doze;
 	uint32_t wifi_dozed;
@@ -970,15 +984,115 @@ static struct {
 	uint32_t by_usb;                /* of those, by USB's event interrupt (the host's traffic, on the cable) */
 	uint32_t charger_lit;           /* a charger plugged in that lit the display (hakios_charger_arrived()) */
 	char set_line[420];             /* what the llcc-off asks found while it slept (soc_sleep.c) */
+	char cx_line[300];              /* the last sleep without CX collapse: who held CX (the AOP's monitor, soc_sleep.c) */
+	uint32_t wifi_retries;          /* sleeps cut short for the radio, awake at their start (kern.hakios.sleep_wifi_retry) */
+	uint32_t settle_n, settle_late, settle_ms;     /* PCIe0's clocks stopped before a sleep (in ms in all), or not in time */
+	uint32_t rx_waits;              /* sleeps cut to a second by a frame for us just before (kern.hakios.sleep_rx_wake_ms) */
+	uint32_t rx_holds;              /* the "hakios wifi rx" CPU assertion taken (rxHold()) */
+	uint32_t modem_n;               /* the modem's own sleeps during ours, and their time (mpss.c: its SMEM record 605) */
+	uint64_t modem_ms;
 	bool lpis_kept;                 /* the last sleep left the radio's MSIs (LPIs) unmasked: a wake source */
 	int ufs, ufs_why;               /* UFS's domain at the last sleep's start: 1 off, 0 on (why: 1 busy, 2 not in Hibern8,
 	                                 * 3 power-down off), -1 none */
 	int sound;                      /* the speakers' stream at the last sleep's start: 1 stopped, 0 RUNNING, -1 none */
+	/* how long a dark wake kept the system up: from its end of sleepKernel() to the next sleepKernel() (what powerd and
+	 * the work it waits for took), in all and by bucket (up to 1, 2, 3, 5, 10, 30 s, longer) */
+	uint32_t awake_n, awake_in[7];
+	uint64_t awake_ms;
 } gSleeps;
+static uint64_t gDarkWokeAt;            /* mach_absolute_time() at the last dark wake's end of sleepKernel(); 0: not dark */
 /* kern.hakios.sleep_lpis: 1 (default) a dozing radio's MSIs wake the system; 0 masked while it sleeps (as step 1) */
 static uint32_t gSleepLpis = 1;
 SYSCTL_UINT(_kern_hakios, OID_AUTO, sleep_lpis, CTLFLAG_RW | CTLFLAG_LOCKED, &gSleepLpis, 0,
     "1: a dozing radio's MSIs (LPIs) wake the sleeping system (Wi-Fi reaches it); 0: masked while it sleeps");
+/*
+ * kern.hakios.sleep_wifi_retry: a sleep that begins with the radio joined but not dozing (its firmware said not now
+ * until the wait for it ran out) wakes after this many seconds, dark, so that the next sleep begins with it dozing. Such
+ * a sleep holds CX up (PCIe's bus vote) and Wi-Fi cannot wake it (the radio's MSIs masked: an awake radio's would wake it
+ * for every frame); power round 1: one lasted 141 s, deaf, until the cable came back. 0: no retry.
+ */
+static uint32_t gSleepWifiRetry = 10;
+/* kern.hakios.sleep_pcie_settle_ms: how long a sleep waits for PCIe0's clocks to stop once the radio dozes (soc_sleep.c) */
+static uint32_t gSleepPcieSettleMs = 1000;
+SYSCTL_UINT(_kern_hakios, OID_AUTO, sleep_pcie_settle_ms, CTLFLAG_RW | CTLFLAG_LOCKED, &gSleepPcieSettleMs, 0,
+    "ms a sleep waits for PCIe0's clocks to stop (the audio DSP done taking the Wi-Fi link down) before it begins; 0: none");
+/*
+ * A frame for us (not a group's) keeps the system awake sleep_rx_wake_ms after it: a CPU assertion of the root domain's
+ * ("hakios wifi rx"), which refuses system sleep while on (IOPMrootDomain::checkSystemSleepAllowed: kPMCPUAssertion) and
+ * keeps a dark wake from ending -- what iOS's own Wi-Fi driver holds for a packet that woke the system, and Android's
+ * WLAN driver's rx wake lock. Its program (sweetd, a push) then runs, and holds its own while it works. Power round 7:
+ * the second's sleep that came instead cost a request arriving in it 1..2 s. sleepKernel() keeps that second for a
+ * frame that came after the sleep was decided.
+ */
+static IOPMDriverAssertionID gRxAssertion;
+static uint64_t gRxUntil;               /* (mach_absolute_time) */
+static uint32_t gRxArmed;
+static bool gRxOn;
+extern uint32_t gSleepRxWakeMs;
+
+static bool
+rxArm(void)
+{
+	uint32_t expected = 0;
+
+	return __atomic_compare_exchange_n(&gRxArmed, &expected, 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+}
+
+static void
+rxHold(thread_call_param_t, thread_call_param_t)
+{
+	IOPMrootDomain * root = IOService::getPMRootDomain();
+	uint64_t now = mach_absolute_time(), until = __atomic_load_n(&gRxUntil, __ATOMIC_RELAXED);
+
+	if (root == NULL) {
+		__atomic_store_n(&gRxArmed, 0, __ATOMIC_RELEASE);
+		return;
+	}
+	if (now < until) {
+		if (!gRxOn) {
+			if (gRxAssertion == 0) {
+				gRxAssertion = root->createPMAssertion(kIOPMDriverAssertionCPUBit, kIOPMDriverAssertionLevelOn,
+				    root, "hakios wifi rx");
+			} else {
+				(void) root->setPMAssertionLevel(gRxAssertion, kIOPMDriverAssertionLevelOn);
+			}
+			gRxOn = gRxAssertion != 0;
+			gSleeps.rx_holds++;
+		}
+		thread_call_enter_delayed(gRxCall, until);
+		return;
+	}
+	if (gRxOn) {
+		(void) root->setPMAssertionLevel(gRxAssertion, kIOPMDriverAssertionLevelOff);
+		gRxOn = false;
+	}
+	__atomic_store_n(&gRxArmed, 0, __ATOMIC_RELEASE);
+	if (__atomic_load_n(&gRxUntil, __ATOMIC_RELAXED) > mach_absolute_time() && rxArm()) {
+		thread_call_enter(gRxCall);     /* (a frame between the look and the disarm) */
+	}
+}
+
+void
+hakios_wifi_rx_ours(void)
+{
+	uint64_t span;
+
+	if (gSleepRxWakeMs == 0 || gRxCall == NULL) {
+		return;
+	}
+	nanoseconds_to_absolutetime((uint64_t) gSleepRxWakeMs * NSEC_PER_MSEC, &span);
+	__atomic_store_n(&gRxUntil, mach_absolute_time() + span, __ATOMIC_RELAXED);
+	if (rxArm()) {
+		thread_call_enter(gRxCall);
+	}
+}
+
+/* kern.hakios.sleep_rx_wake_ms: a frame for us this recently makes a sleep last a second (Android's rx wake lock) */
+uint32_t gSleepRxWakeMs = 1000;
+SYSCTL_UINT(_kern_hakios, OID_AUTO, sleep_rx_wake_ms, CTLFLAG_RW | CTLFLAG_LOCKED, &gSleepRxWakeMs, 0,
+    "a frame for us (not a group's) this many ms before a sleep makes it last a second, then dark: its program runs; 0: off");
+SYSCTL_UINT(_kern_hakios, OID_AUTO, sleep_wifi_retry, CTLFLAG_RW | CTLFLAG_LOCKED, &gSleepWifiRetry, 0,
+    "seconds after which a sleep that began with the radio awake (joined, not dozing) wakes, dark, to sleep again with it dozing; 0: none");
 
 static int
 sleepTestSysctl(__unused struct sysctl_oid * oidp, __unused void * arg1, __unused int arg2, struct sysctl_req * req)
@@ -1012,7 +1126,7 @@ SYSCTL_PROC(_kern_hakios, OID_AUTO, sleep_test, CTLTYPE_INT | CTLFLAG_RW | CTLFL
 static int
 sleepsSysctl(__unused struct sysctl_oid * oidp, __unused void * arg1, __unused int arg2, struct sysctl_req * req)
 {
-	char text[1500];
+	char text[2200];
 	size_t at;
 
 	at = (size_t) snprintf(text, sizeof(text), "sleeps %u (refused %u, last error %d); woken by the test's timer %u, by an "
@@ -1034,7 +1148,7 @@ sleepsSysctl(__unused struct sysctl_oid * oidp, __unused void * arg1, __unused i
 	if (at < sizeof(text)) {
 		(void) snprintf(text + at, sizeof(text) - at, "; Wi-Fi at the last sleep's start: %s (dozed for %u sleeps); "
 		    "GPU %s; UFS %s; sound %s; %s; test sleeps asked %u; dark wakes %u (by the DSP %u, by USB %u); alarms %u; a charger lit it %u; LPIs %s", gSleeps.wifi_doze == 2 ? "dozing" : gSleeps.wifi_doze == -2 ? "none" :
-		    gSleeps.wifi_doze == -1 ? "no doze thread" : "awake", gSleeps.wifi_dozed,
+		    gSleeps.wifi_doze == -1 ? "no doze thread" : gSleeps.wifi_doze == -3 ? "not joined" : "awake", gSleeps.wifi_dozed,
 		    gSleeps.gpu == 1 ? "in slumber" : gSleeps.gpu == 0 ? "AWAKE" : "none",
 		    gSleeps.ufs == 1 ? "off" : gSleeps.ufs == -1 ? "none" : gSleeps.ufs_why == 1 ? "ON (busy)" :
 		    gSleeps.ufs_why == 2 ? "ON (not in Hibern8)" : "ON (power-down off)",
@@ -1042,11 +1156,44 @@ sleepsSysctl(__unused struct sysctl_oid * oidp, __unused void * arg1, __unused i
 		    gSleeps.set_line[0] ? gSleeps.set_line : "sleep set: not read", gSleeps.test_asks, gSleeps.dark,
 		    gSleeps.by_dsp, gSleeps.by_usb, gSleeps.by_alarm, gSleeps.charger_lit, gSleeps.lpis_kept ? "live" : "masked");
 	}
+	at = strlen(text);
+	if (at < sizeof(text)) {
+		(void) snprintf(text + at, sizeof(text) - at, "; awake after a dark wake: %u times, %llu ms in all (up to 1 s %u, "
+		    "2 s %u, 3 s %u, 5 s %u, 10 s %u, 30 s %u, longer %u)", gSleeps.awake_n, gSleeps.awake_ms, gSleeps.awake_in[0],
+		    gSleeps.awake_in[1], gSleeps.awake_in[2], gSleeps.awake_in[3], gSleeps.awake_in[4], gSleeps.awake_in[5],
+		    gSleeps.awake_in[6]);
+	}
+	at = strlen(text);
+	if (at < sizeof(text)) {
+		(void) snprintf(text + at, sizeof(text) - at, "; cut short for Wi-Fi %u; a second for a frame for us %u; PCIe0 "
+		    "settled before %u sleeps (%u ms in all), not in time %u; kept awake for a frame for us %u times; the modem asleep %llu ms of ours (%u times); the last "
+		    "sleep without CX collapse: %s", gSleeps.wifi_retries, gSleeps.rx_waits, gSleeps.settle_n, gSleeps.settle_ms,
+		    gSleeps.settle_late, gSleeps.rx_holds, gSleeps.modem_ms, gSleeps.modem_n, gSleeps.cx_line[0] ? gSleeps.cx_line : "none yet");
+	}
 	return SYSCTL_OUT(req, text, strlen(text) + 1);
 }
 
 SYSCTL_PROC(_kern_hakios, OID_AUTO, sleeps, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
     sleepsSysctl, "A", "system sleeps: how many, what woke them, how long");
+
+/* soc_sleep.c's sleep-set line ("asks +N armed +N ..."): armed at least once in that sleep */
+static bool
+setArmed(const char * text)
+{
+	static const char key[] = " armed +";
+
+	for (; *text != 0; text++) {
+		size_t k = 0;
+
+		while (key[k] != 0 && text[k] == key[k]) {
+			k++;
+		}
+		if (key[k] == 0) {
+			return text[k] >= '1' && text[k] <= '9';
+		}
+	}
+	return false;
+}
 
 void
 GenericARMPE::sleepKernel(void)
@@ -1054,12 +1201,17 @@ GenericARMPE::sleepKernel(void)
 	IOPMrootDomain * root = getPMRootDomain();
 	uint32_t seconds = gSleepTestSeconds, by = 0, pets = 0;
 	uint64_t ns = 0;
-	char line[160];
+	char line[440];
 	int error;
 
-	uint32_t n0[3] = { 0 }, n1[3] = { 0 };
+	uint32_t n0[3] = { 0 }, n1[3] = { 0 }, modemN0 = 0, modemN1 = 0;
+	uint64_t modemT0 = 0, modemT1 = 0;
+	bool modemAsleep0 = false, modemAsleep1 = false, modemKnown = false;
+	char subsysLine[300], ddrLine[300];
 	uint64_t ms0[3] = { 0 }, ms1[3] = { 0 };
-	bool known;
+	bool known, test = gSleepTestSeconds != 0, wifiRetry = false, rxWake = false;
+	int settle = -2;
+	unsigned rxMs = ~0u;
 	int alarm = -1;                 /* the alarm whose time ends this sleep (alarmNext()); -1: none */
 
 	if (gSleepMode == 2) {
@@ -1071,6 +1223,21 @@ GenericARMPE::sleepKernel(void)
 		return;
 	}
 	gSleepTestSeconds = 0;
+	if (gDarkWokeAt != 0) {
+		static const uint32_t upTo[6] = { 1000, 2000, 3000, 5000, 10000, 30000 };
+		uint64_t awakeNs;
+		uint32_t awakeMs, b = 0;
+
+		absolutetime_to_nanoseconds(mach_absolute_time() - gDarkWokeAt, &awakeNs);
+		awakeMs = awakeNs / NSEC_PER_MSEC > UINT32_MAX ? UINT32_MAX : (uint32_t) (awakeNs / NSEC_PER_MSEC);
+		while (b < 6 && awakeMs > upTo[b]) {
+			b++;
+		}
+		gSleeps.awake_in[b]++;
+		gSleeps.awake_n++;
+		gSleeps.awake_ms += awakeMs;
+		gDarkWokeAt = 0;
+	}
 	if (seconds == 0) {
 		seconds = alarmNext(&alarm);
 	}
@@ -1080,21 +1247,60 @@ GenericARMPE::sleepKernel(void)
 	 */
 	gSleeps.sound = hakios_sound_sleep_prepare != NULL ? hakios_sound_sleep_prepare() : -1;
 	gSleeps.gpu = hakios_gpu_sleep_now != NULL ? hakios_gpu_sleep_now() : -1;
-	gSleeps.wifi_doze = lx_doze_for_sleep(2500);
+	gSleeps.wifi_doze = lx_doze_for_sleep(5000);  /* (the firmware's not now takes ~1 s, then again 1 s later) */
 	hakios_sleep_keep_lpis(gSleeps.wifi_doze == 2 && gSleepLpis != 0);  /* (a dozing radio calls by MSI: a wake source) */
 	/* (storage last: what the radio and the GPU did may have written; its domain on keeps CX up the whole sleep) */
 	gSleeps.ufs = hakios_ufs_sleep_prepare != NULL ? hakios_ufs_sleep_prepare(1500, &gSleeps.ufs_why) : -1;
 	gSleeps.lpis_kept = gSleeps.wifi_doze == 2 && gSleepLpis != 0;
 	if (gSleeps.wifi_doze == 2) {
 		gSleeps.wifi_dozed++;
+		/* (the Wi-Fi link handed to the audio DSP: its clocks stopped first, soc_sleep.c says why) */
+		if (hakios_soc_pcie0_settle != NULL && gSleepPcieSettleMs != 0) {
+			settle = hakios_soc_pcie0_settle(gSleepPcieSettleMs);
+			gSleeps.settle_n += settle >= 0;
+			gSleeps.settle_late += settle == -1;
+			gSleeps.settle_ms += settle > 0 ? (uint32_t) settle : 0;
+		}
+	}
+	if (!test && gSleepWifiRetry != 0 && (gSleeps.wifi_doze == 0 || gSleeps.wifi_doze == 1) &&
+	    (seconds == 0 || seconds > gSleepWifiRetry)) {
+		/* (joined, awake: back soon, dark, to sleep again with it dozing; the alarm stays for the next sleep) */
+		seconds = gSleepWifiRetry;
+		alarm = -1;
+		wifiRetry = true;
+		gSleeps.wifi_retries++;
 	}
 	known = hakios_soc_sleep_records != NULL && hakios_soc_sleep_records(n0, ms0);
 	if (hakios_soc_sleep_arc_delta != NULL) {
 		(void) hakios_soc_sleep_arc_delta(true, NULL, 0);
 	}
-	snprintf(line, sizeof(line), "sleep: the system sleeps%s%s; Wi-Fi %s\n",
-	    alarm >= 0 ? " until an alarm: " : seconds != 0 ? " (a test: its timer wakes it)" : "",
-	    alarm < 0 ? "" : alarm == kAlarmKinds ? kIOPMSettingDebugWakeRelativeKey : gAlarmKeys[alarm], gSleeps.wifi_doze == 2 ? "dozing" : "not dozing");
+	if (hakios_soc_cx_watch != NULL) {
+		(void) hakios_soc_cx_watch(true, NULL, 0);
+	}
+	modemKnown = hakios_mpss_sleep_stats != NULL && hakios_mpss_sleep_stats(&modemN0, &modemT0, &modemAsleep0);
+	if (hakios_soc_subsys_sleep != NULL) {
+		(void) hakios_soc_subsys_sleep(true, NULL, 0);
+	}
+	/*
+	 * Last: a frame for us that reached the host a moment ago waits for a program that has not run yet (the radio took it
+	 * while entering its doze). As Android's WLAN driver's wake lock after such a frame, which a suspend waits for: a
+	 * sleep of a second, then dark, so that the program runs (and holds the system awake if it has work).
+	 */
+	rxMs = lx_rx_ours_ms != NULL ? lx_rx_ours_ms() : ~0u;
+	if (!test && gSleepRxWakeMs != 0 && rxMs < gSleepRxWakeMs) {
+		seconds = 1;
+		alarm = -1;
+		wifiRetry = false;
+		rxWake = true;
+		gSleeps.rx_waits++;
+	}
+	snprintf(line, sizeof(line), "sleep: the system sleeps%s%s; Wi-Fi %s; PCIe0 settled %s%d ms\n",
+	    alarm >= 0 ? " until an alarm: " : rxWake ? " a second: a frame for us came a moment ago" :
+	    wifiRetry ? " for a while: Wi-Fi awake, again when it dozes" : seconds != 0 ? " (a test: its timer wakes it)" : "",
+	    alarm < 0 ? "" : alarm == kAlarmKinds ? kIOPMSettingDebugWakeRelativeKey : gAlarmKeys[alarm],
+	    gSleeps.wifi_doze == 2 ? "dozing" : gSleeps.wifi_doze == -3 ? "not joined" : "not dozing",
+	    settle == -1 ? "NOT, still running after " : settle == -2 ? "(nothing to wait for) " : "in ",
+	    settle == -1 ? (int) gSleepPcieSettleMs : settle < 0 ? 0 : settle);
 	loader_log_line(line);
 	IOPlatformActionsPreSleep();
 	if (root != NULL) {
@@ -1105,12 +1311,29 @@ GenericARMPE::sleepKernel(void)
 		root->start_watchdog_timer();
 	}
 	IOPlatformActionsPostResume();
+	/*
+	 * (read first: the modem's and the DSPs' own records, before our wake's traffic wakes them; and the DDR votes while the
+	 * radio still dozes, the Wi-Fi link still the audio DSP's)
+	 */
+	modemKnown = modemKnown && hakios_mpss_sleep_stats(&modemN1, &modemT1, &modemAsleep1);
+	subsysLine[0] = ddrLine[0] = 0;
+	if (error == 0 && ns >= 5 * NSEC_PER_SEC) {
+		if (hakios_soc_subsys_sleep != NULL) {
+			(void) hakios_soc_subsys_sleep(false, subsysLine, sizeof(subsysLine));
+		}
+		if (hakios_soc_ddr_votes != NULL) {
+			(void) hakios_soc_ddr_votes(ddrLine, sizeof(ddrLine));
+		}
+	}
+	if (error == 0 && lx_doze_slept != NULL) {
+		lx_doze_slept(ns);
+	}
 	lx_doze_sleep_over();
 	gSleeps.records_known = known && hakios_soc_sleep_records(n1, ms1);
 	gSleeps.set_line[0] = 0;
 	if (hakios_soc_sleep_arc_delta != NULL) {
 		(void) hakios_soc_sleep_arc_delta(false, gSleeps.set_line, sizeof(gSleeps.set_line));
-		snprintf(line, sizeof(line), "sleep: %.150s\n", gSleeps.set_line);
+		snprintf(line, sizeof(line), "sleep: %.410s\n", gSleeps.set_line);
 		loader_log_line(line);
 	}
 	for (int i = 0; i < 3; i++) {
@@ -1143,10 +1366,68 @@ GenericARMPE::sleepKernel(void)
 	    gSleeps.record_n[0], gSleeps.record_ms[0], gSleeps.record_n[1], gSleeps.record_ms[1], gSleeps.record_n[2],
 	    gSleeps.record_ms[2], gSleeps.records_known ? "" : " (not read)");
 	loader_log_line(line);
+	if (modemKnown) {
+		/* (the counter's ticks: 19.2 MHz) */
+		uint64_t modemMs = (modemT1 - modemT0) / 19200;
+
+		gSleeps.modem_n += modemN1 - modemN0;
+		gSleeps.modem_ms += modemMs;
+		snprintf(line, sizeof(line), "sleep: the modem slept %llu of %llu ms (%u times; asleep at the start %u, at the end %u)\n",
+		    modemMs, ns / NSEC_PER_MSEC, modemN1 - modemN0, modemAsleep0, modemAsleep1);
+		loader_log_line(line);
+	}
+	if (subsysLine[0]) {
+		snprintf(line, sizeof(line), "sleep: %.300s\n", subsysLine);
+		loader_log_line(line);
+	}
+	if (ddrLine[0]) {
+		snprintf(line, sizeof(line), "sleep: %.300s\n", ddrLine);
+		loader_log_line(line);
+	}
+	/* (armed at least once, and still no CX collapse: someone else held it; on the cable USB holds it, by design) */
+	if (gSleeps.records_known && gSleeps.record_n[1] == 0 && ns >= 5 * NSEC_PER_SEC && hakios_soc_cx_watch != NULL &&
+	    setArmed(gSleeps.set_line)) {
+		char cx[sizeof(gSleeps.cx_line)];
+
+		if (hakios_soc_cx_watch(false, cx, sizeof(cx)) != 0) {
+			strlcpy(gSleeps.cx_line, cx, sizeof(gSleeps.cx_line));
+			snprintf(line, sizeof(line), "sleep: %.150s\n", cx);
+			loader_log_line(line);
+		}
+	}
+	if (hakios_sleep_deep_one != NULL && ns >= 5 * NSEC_PER_SEC) {
+		char ours[300];
+
+		if (hakios_sleep_deep_one(ours, sizeof(ours)) != 0) {
+			snprintf(line, sizeof(line), "sleep: %.300s\n", ours);
+			loader_log_line(line);
+		}
+	}
+	if (hakios_soc_lpm_mon_raw != NULL && ns >= 5 * NSEC_PER_SEC) {
+		char raw[400];
+
+		if (hakios_soc_lpm_mon_raw(raw, sizeof(raw)) != 0) {
+			snprintf(line, sizeof(line), "sleep: %.400s\n", raw);
+			loader_log_line(line);
+		}
+	}
 	if (root == NULL) {
 		return;
 	}
-	if (by == 27 && alarm >= 0) {
+	if (by == 27 && rxWake) {
+		/* (a frame for us came as the sleep began: dark, so that its program runs) */
+		gSleeps.dark++;
+		snprintf(line, sizeof(line), "sleep: a second for a frame for us %u ms before: a dark wake\n", rxMs);
+		loader_log_line(line);
+		root->claimSystemWakeEvent(this, kIOPMWakeEventSource, "hakios wifi rx");
+		gDarkWokeAt = mach_absolute_time();
+	} else if (by == 27 && wifiRetry) {
+		/* (the sleep cut short for the radio, awake at its start: dark, powerd sleeps again) */
+		gSleeps.dark++;
+		loader_log_line("sleep: cut short for Wi-Fi (awake at the start): a dark wake\n");
+		root->claimSystemWakeEvent(this, kIOPMWakeEventSource, "hakios wifi retry");
+		gDarkWokeAt = mach_absolute_time();
+	} else if (by == 27 && alarm >= 0) {
 		/*
 		 * An alarm's time: a dark wake, whichever key brought it. powerd sends every scheduled wake as
 		 * WakeByCalendarDate, the push service's keepalive and the activity scheduler's alike (run-20261127-063920:
@@ -1160,6 +1441,7 @@ GenericARMPE::sleepKernel(void)
 		    alarm == kAlarmKinds ? kIOPMSettingDebugWakeRelativeKey : gAlarmKeys[alarm]);
 		loader_log_line(line);
 		root->claimSystemWakeEvent(this, kIOPMWakeEventSource, "hakios alarm");
+		gDarkWokeAt = mach_absolute_time();
 	} else if (by == 27 || by == 513) {
 		/*
 		 * The power key (the PMIC arbiter's line), and the test's timer standing in for it: the user's wake. Without
@@ -1184,6 +1466,7 @@ GenericARMPE::sleepKernel(void)
 		root->claimSystemWakeEvent(this, kIOPMWakeEventSource,
 		    (by == 651 || by >= 8192) ? "hakios wifi wake" : dsp ? "hakios DSP wake" : usb ? "hakios USB wake" :
 		    "hakios wake source");
+		gDarkWokeAt = mach_absolute_time();
 	}
 }
 

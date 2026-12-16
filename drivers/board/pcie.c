@@ -258,26 +258,39 @@ save_write(vm_offset_t a, unsigned v)
 	undo[undo_count++].old = old;
 	return wr(a, v);
 }
-/* Shared vote words: journal only the bits that were 0 and that we set. [I] the
- * read-modify-write is not locked against touch/GPU; their votes are one-shot. */
+/* Shared vote words: journal only the bits that were 0 and that we set. The read and
+ * the write under board.c's lock: the touch bus casts and lets go of its votes in the
+ * same word while it runs (s3908.c). */
+extern bool hakios_gcc_vote_lock(void) __attribute__((weak));
+extern void hakios_gcc_vote_unlock(bool held) __attribute__((weak));
 static int
 vote_bits(vm_offset_t a, unsigned set)
 {
 	unsigned old, mine;
-	CHECK(rd(a, &old));
-	if (!(mine = set & ~old)) return 0;
-	if (undo_count == sizeof(undo) / sizeof(undo[0])) return ENOSPC;
-	undo[undo_count].address = a;
-	undo[undo_count].mask = mine;
-	undo[undo_count++].old = 0;
-	return wr(a, old | mine);
+	bool held = hakios_gcc_vote_lock != NULL && hakios_gcc_vote_lock();
+	int rc = rd(a, &old);
+	if (rc == 0 && (mine = set & ~old) != 0) {
+		if (undo_count == sizeof(undo) / sizeof(undo[0])) {
+			rc = ENOSPC;
+		} else {
+			undo[undo_count].address = a;
+			undo[undo_count].mask = mine;
+			undo[undo_count++].old = 0;
+			rc = wr(a, old | mine);
+		}
+	}
+	if (hakios_gcc_vote_unlock != NULL) hakios_gcc_vote_unlock(held);
+	return rc;
 }
 static int
 vote_clear(vm_offset_t a, unsigned mine)
 {
 	unsigned v;
-	CHECK(rd(a, &v));
-	return wr(a, v & ~mine);
+	bool held = hakios_gcc_vote_lock != NULL && hakios_gcc_vote_lock();
+	int rc = rd(a, &v);
+	if (rc == 0) rc = wr(a, v & ~mine);
+	if (hakios_gcc_vote_unlock != NULL) hakios_gcc_vote_unlock(held);
+	return rc;
 }
 static int
 bits(vm_offset_t a, unsigned clear, unsigned set)

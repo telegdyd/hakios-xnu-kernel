@@ -1,7 +1,7 @@
 /*
  * SoC sleep and active power management for boards listing "soc-sleep" (SM8450):
  *   - APSS DRV (DRV 2) RPMh BCM vote keeper and DDR/LLCC floor following CPU clocks
- *   - Sleep/wake TCS sets 3 and 5 (dropping CPU active-only & USB votes in cluster sleep)
+ *   - Sleep/wake TCS sets 3 and 5 (dropping CPU active-only votes in cluster sleep, and USB's but while a host has the link)
  *   - HLOS ARC sleep & CX/MMCX collapse in TCS sets 4 and 6 (xo.lvl, mmcx.lvl, cx.lvl)
  *   - AOP sleep statistics (aosd, cxsd), DDR statistics, CX vote monitor, and 30 s power log
  *
@@ -32,6 +32,8 @@
 #include "log.h"
 #include "mmio.h"
 #include "rpmh.h"
+#include "smem.h"
+#include <vm/memory_types.h>        /* (VM_WIMG_WCOMB: the shared memory mapped as adsp.c and mpss.c map it) */
 
 static inline void
 ss_barrier(void)
@@ -253,6 +255,18 @@ static int keep_loader_slot[KEEP_LOADER] = { -1, -1, -1, -1 };
 static int keep_mc0 = -1, keep_sh0 = -1, keep_acv = -1;
 static uint32_t floor_ddr, floor_llcc, floor_changes;
 static bool floor_display, floor_display_known, floor_usb, floor_usb_known;
+/*
+ * USB's votes in the sleep set. They were active-only, and with the screen off a packet from the PC then waited for
+ * the next wake that put them back -- the watchdog's, every 5 s: wakes by USB came at 5001, 10001, 25001 ms, a
+ * connection took 2.1 to 4.4 s (IOS27-BUGS.md). Linux keeps its usb-ddr and apps-usb paths voted in both sets for as
+ * long as the controller is not suspended. So here while a host has configured the link (usb_net.c,
+ * hakios_usb_host_link) and the phone draws from it: usb_sleep_vote 1 (the default) keeps the USB path's own
+ * vote (SN2), 2 that and the least DDR/LLCC (MC0/SH0 at the screen-off floor, ACV for the APSS), 0 none. Power round 1,
+ * two runs: with 1 every packet after a sleep woke it at once (79 to 395 ms answers), as with 2, so 1: DDR free to
+ * reach its low-power mode while the phone sleeps on a computer.
+ */
+static bool usb_host_link, floor_usb_sleep;
+static int usb_sleep_vote = 1;
 static bool floor_scanout;
 static bool pcie_bw_needed;
 static int pcie_bw_slot = -1;
@@ -330,7 +344,7 @@ keep_sleep_cmd(unsigned k)
 	if (keep_probe_mhz != 0 && (int)k == keep_mc0) {
 		return BCM_VOTE(0, keep_mhz((int)k, keep_probe_mhz));
 	}
-	return keep_sum(k, KEEP_ALL & ~KEEP_ACTIVE_ONLY & ~(uint32_t)keep_drop);
+	return keep_sum(k, KEEP_ALL & ~(floor_usb_sleep ? (1u << HAKIOS_RPMH_CPU) : KEEP_ACTIVE_ONLY) & ~(uint32_t)keep_drop);
 }
 
 static void
@@ -422,10 +436,11 @@ static void
 floor_describe(void)
 {
 	snprintf(floor_line, sizeof(floor_line),
-	    "ddr %u MHz (MC0 %u) llcc %u MHz (SH0 %u) changes %u writes %u failed %u%s sets %s %u/%u display %s probe %u usb %s drop %#x",
+	    "ddr %u MHz (MC0 %u) llcc %u MHz (SH0 %u) changes %u writes %u failed %u%s sets %s %u/%u display %s probe %u usb %s%s drop %#x",
 	    floor_ddr, keep_mhz(keep_mc0, floor_ddr), floor_llcc, keep_mhz(keep_sh0, floor_llcc), floor_changes,
 	    keep_writes, keep_failures, keep_on ? "" : " (off)", keep_sets ? "on" : "off", keep_sets_n, keep_set_writes,
-	    floor_display ? "on" : "off", keep_probe_mhz, floor_usb ? "in" : "out", keep_drop);
+	    floor_display ? "on" : "off", keep_probe_mhz, floor_usb ? "in" : "out",
+	    floor_usb_sleep ? (usb_sleep_vote >= 2 ? " (asleep too, with ddr)" : " (asleep too)") : "", keep_drop);
 }
 
 static void
@@ -500,24 +515,65 @@ hakios_display_bandwidth(bool needed)
 static void
 floor_usb_set(void)
 {
-	int soc = -1, present = 0, charger = 1;
+	int soc = -1, present = 0, charger = 1, vote;
 	bool in;
 
 	if (hakios_battery_get != NULL) {
 		(void)hakios_battery_get(&soc, &present, &charger);
 	}
 	in = charger != 0;
-	if (!keep_on || (floor_usb_known && in == floor_usb)) {
+	vote = in && __atomic_load_n(&usb_host_link, __ATOMIC_ACQUIRE) ? usb_sleep_vote : 0;
+	if (!keep_on || (floor_usb_known && in == floor_usb && (vote != 0) == floor_usb_sleep &&
+	    (vote == 0 || keep_mc0 < 0 || (keep[keep_mc0].ib[HAKIOS_RPMH_USB] != 0) == (vote >= 2)))) {
 		return;
 	}
 	lck_mtx_lock(&keep_lock);
 	keep_loader_set(HAKIOS_RPMH_USB, in);
+	if (keep_mc0 >= 0) {
+		keep[keep_mc0].ib[HAKIOS_RPMH_USB] = vote >= 2 ? keep_mhz(keep_mc0, FLOOR_OFF_DDR) : 0;
+	}
+	if (keep_sh0 >= 0) {
+		keep[keep_sh0].ib[HAKIOS_RPMH_USB] = vote >= 2 ? keep_mhz(keep_sh0, FLOOR_OFF_LLCC) : 0;
+	}
+	if (keep_acv >= 0) {
+		keep[keep_acv].ib[HAKIOS_RPMH_USB] = vote >= 2 ? BCM_ACV_APPS : 0;
+	}
+	floor_usb_sleep = vote != 0;
 	(void)keep_flush();
 	lck_mtx_unlock(&keep_lock);
 	floor_usb = in;
 	floor_usb_known = true;
 	floor_describe();
 }
+
+/* usb_net.c: a host configured the link (SET_CONFIGURATION 1), or it is gone (reset, disconnect, unconfigured).
+ * From usb_net's thread; the votes follow at once, or at the processors' next look when interrupts are off. */
+void hakios_usb_host_link(bool up);
+
+void
+hakios_usb_host_link(bool up)
+{
+	if (__atomic_exchange_n(&usb_host_link, up, __ATOMIC_ACQ_REL) != up && ml_get_interrupts_enabled()) {
+		floor_usb_set();
+	}
+}
+
+static int
+sysctl_usb_sleep_vote SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	int value = usb_sleep_vote, changed = 0, error;
+
+	error = sysctl_io_number(req, value, sizeof(value), &value, &changed);
+	if (error != 0 || !changed) {
+		return error;
+	}
+	usb_sleep_vote = MAX(0, MIN(value, 2));
+	floor_usb_set();
+	return 0;
+}
+SYSCTL_PROC(_kern_hakios, OID_AUTO, usb_sleep_vote, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
+    sysctl_usb_sleep_vote, "I", "USB's votes while the processors sleep and a host has the link: 2 its path and the least DDR, 1 its path, 0 none (boot-arg usb_sleep_vote)");
 
 static bool
 floor_pcie_set(void)
@@ -633,6 +689,8 @@ static const struct {
 };
 static const uint32_t arc_collapse_gdsc[] = { 0x49004, 0x7b004, 0x9d004, 0x87004 };
 #define ARC_PCIE0_GDSC          0x7b004u
+#define ARC_PCIE0_PIPE_CLK      0x7b03cu        /* gcc_pcie_0_pipe_clk's branch */
+#define ARC_PCIE0_AXI_CLK       0x7b028u        /* gcc_pcie_0_mstr_axi_clk's */
 #define ARC_COLLAPSE_GDSCS      (sizeof(arc_collapse_gdsc) / sizeof(arc_collapse_gdsc[0]))
 
 static vm_offset_t arc_gcc, arc_dispcc, arc_camcc, arc_videocc[2];
@@ -649,7 +707,7 @@ static bool arc_ready;
 static struct {
 	uint64_t asks, armed, screen, usb, pcie, changes, gate[ARC_GATES];
 	uint64_t collapse, collapse_gdsc, collapse_raised, ufs_off, gdsc_held[4], display_held, mmcx_held;
-	uint64_t pcie0_retained;
+	uint64_t pcie0_retained, pcie0_dsp_clock;
 } arc_count;
 static uint32_t arc_cx = UINT32_MAX, arc_mmcx = UINT32_MAX, arc_collapse_on;
 static uint32_t arc_sleep_cfg[ARC_MAX], arc_floor[ARC_MAX];
@@ -913,6 +971,20 @@ hakios_rpmh_llcc_down(void)
 		arc_count.pcie++;
 	} else {
 		for (uint32_t g = 0; g < arc_gates; g++) {
+			/*
+			 * PCIe0's clocks while its link is the audio DSP's (DRV sleep, handed over as pci-msm.c does): the DSP keeps
+			 * them and votes for what they need through its own DRV, as on Android, where nothing of APSS's waits for
+			 * them -- as PCIe0's power domain below (pcie0_retained). Power round 3: every sleep off the cable whose
+			 * first ask found the pipe clock still running (the DSP not yet done with the link) had no AOSS sleep and
+			 * no CX collapse at all, though every later ask armed them.
+			 */
+			if ((arc_gate[g] == ARC_PCIE0_PIPE_CLK || arc_gate[g] == ARC_PCIE0_AXI_CLK) &&
+			    hakios_pcie_drv_cx_ready != NULL && hakios_pcie_drv_cx_ready()) {
+				if (arc_gcc != 0 && !(rd(arc_gcc + arc_gate[g]) & (1u << 31))) {
+					arc_count.pcie0_dsp_clock++;
+				}
+				continue;
+			}
 			if (arc_gcc != 0 && !(rd(arc_gcc + arc_gate[g]) & (1u << 31))) {
 				want = 0;
 				arc_count.gate[g]++;
@@ -979,6 +1051,32 @@ hakios_rpmh_llcc_down(void)
 }
 
 /*
+ * The system's sleep, before it begins (GenericARMPE::sleepKernel(), the radio dozing): PCIe0's link just handed to the
+ * audio DSP, which takes it down once it has been idle in L1ss 5 ms (ENABLE_L1SS_SLEEP), its pipe and AXI clocks
+ * stopping. Power round 4: every sleep off the cable that began before they stopped (4 of 9) had no AOSS sleep, no DDR
+ * low power and no CX collapse at all, the DSP and the modem asleep 93..99 % of it; every one that began after had them
+ * (5 of 9). On Android the hand-off is done in the devices' suspend, well before the last processor goes down. Waits up
+ * to max_ms for both to stop: the ms it took, -1 still running then, -2 nothing to wait for (no hand-off, no GCC).
+ */
+int hakios_soc_pcie0_settle(unsigned max_ms);
+int
+hakios_soc_pcie0_settle(unsigned max_ms)
+{
+	if (arc_gcc == 0 || hakios_pcie_drv_cx_ready == NULL || !hakios_pcie_drv_cx_ready()) {
+		return -2;
+	}
+	for (unsigned ms = 0;; ms += 2) {
+		if ((rd(arc_gcc + ARC_PCIE0_PIPE_CLK) & (1u << 31)) && (rd(arc_gcc + ARC_PCIE0_AXI_CLK) & (1u << 31))) {
+			return (int)ms;
+		}
+		if (ms >= max_ms) {
+			return -1;
+		}
+		delay_for_interval(2, NSEC_PER_MSEC);
+	}
+}
+
+/*
  * The system's sleep (GenericARMPE::sleepKernel()): what the llcc-off asks found while it slept. start: the counts kept;
  * then (start false) the growth since, as a line, into buf. 0, or the line's length.
  */
@@ -999,14 +1097,14 @@ hakios_soc_sleep_arc_delta(bool start, char *buf, size_t size)
 	}
 	n = snprintf(buf, size, "sleep set: asks +%llu armed +%llu cx collapse +%llu; held by screen +%llu usb +%llu pcie +%llu "
 	    "a running clock +%llu; cx held by a power domain +%llu (usb +%llu pcie0 +%llu pcie1 +%llu ufs +%llu), a driver's "
-	    "vote +%llu, MMCX +%llu, display/camera/video +%llu; ready %u",
+	    "vote +%llu, MMCX +%llu, display/camera/video +%llu; PCIe0's clock running, the DSP's +%llu; ready %u",
 	    arc_count.asks - at_start.asks, arc_count.armed - at_start.armed, arc_count.collapse - at_start.collapse,
 	    arc_count.screen - at_start.screen, arc_count.usb - at_start.usb, arc_count.pcie - at_start.pcie, gates,
 	    arc_count.collapse_gdsc - at_start.collapse_gdsc, arc_count.gdsc_held[0] - at_start.gdsc_held[0],
 	    arc_count.gdsc_held[1] - at_start.gdsc_held[1], arc_count.gdsc_held[2] - at_start.gdsc_held[2],
 	    arc_count.gdsc_held[3] - at_start.gdsc_held[3], arc_count.collapse_raised - at_start.collapse_raised,
 	    arc_count.mmcx_held - at_start.mmcx_held, arc_count.display_held - at_start.display_held,
-	    __atomic_load_n(&arc_ready, __ATOMIC_RELAXED));
+	    arc_count.pcie0_dsp_clock - at_start.pcie0_dsp_clock, __atomic_load_n(&arc_ready, __ATOMIC_RELAXED));
 	return n < 0 ? 0 : (size_t)n;
 }
 
@@ -1365,6 +1463,10 @@ static const char *const vx_drv[VX_DRVS] = {
 static vm_offset_t ss_window, ss_vx;
 static uint32_t ss_phys_base, ss_rec_off, ss_ddr_off, ss_ddr_n;
 static bool ss_started, ss_vx_asked;
+/* kern.hakios.lpm_mon: the AOP's lpm_mon monitors, a test's (hakios_soc_lpm_mon_raw() says why they are off) */
+static uint32_t lpm_mon, lpm_mon_next, lpm_mon_now;
+SYSCTL_UINT(_kern_hakios, OID_AUTO, lpm_mon, CTLFLAG_RW | CTLFLAG_LOCKED, &lpm_mon, 0,
+    "a test's, the AOP's monitors (they keep it up): 0 none (the default), 1 the CX monitor each sleep, 2 each sleep the next type, raw");
 static char ss_text[8192];
 static int ss_at;
 
@@ -1609,12 +1711,16 @@ ss_snapshot(void)
 		ss_say("\n");
 	}
 
-	if (!ss_vx_asked && ss_vx != 0) {
+	if (lpm_mon == 0) {
+		ss_say("cx monitor: off (kern.hakios.lpm_mon 0: it keeps the AOSS up)\n");
+	} else if (!ss_vx_asked && ss_vx != 0) {
 		ss_vx_asked = true;
 		ss_aop_say("{class: lpm_mon, type: cxpc, dur: 1000, flush: 5, ts_adj: 1}", 20);
 		ss_say("cx monitor: started now; read again later\n");
 	}
-	if (!ss_rd(ss_vx, 0, &w0) || !ss_rd(ss_vx, 4u, &w1)) {
+	if (lpm_mon == 0) {
+		/* (nothing more of it) */
+	} else if (!ss_rd(ss_vx, 0, &w0) || !ss_rd(ss_vx, 4u, &w1)) {
 		ss_say("cx monitor: not readable\n");
 	} else {
 		uint32_t logsize = (w0 >> 8) & 0xffu, shift = (w1 >> 16) & 0xffu, lines = 0, marks = 0;
@@ -1783,6 +1889,269 @@ hakios_soc_sleep_records(uint32_t count[3], uint64_t ms[3])
 	return ok;
 }
 
+/*
+ * Who kept CX up while the system slept (GenericARMPE::sleepKernel()), as Linux's sys_pm_vx.c does around a suspend.
+ * start: the AOP's CX monitor (the dt's sys-pm-vx) asked for again, its log starting over (a line a second, as many as
+ * its log holds); then (start false) its lines read: each DRV (sequencer) that voted for CX, in how many of them and at
+ * what level at most, as a line into buf. Power round 1: sleeps with the sleep set armed every time and no CX collapse
+ * (and on 27 November, after the first good sleeps): someone besides this processor's DRV held CX. 0, or the line's
+ * length; 0 also when the monitor cannot be asked or read.
+ */
+/*
+ * The DSPs' own sleep records, as Linux's qcom_stats.c reads them (SMEM item, host): the audio DSP (606, 2) and the
+ * compute DSP (607, 5) -- a count, when it last went to sleep and woke, and the time asleep in all, in ticks of the
+ * always-on counter (19.2 MHz); entered after exited: asleep now. Round 3 of the power work: every sleep off the cable whose
+ * first ask found the Wi-Fi link's pipe clock running (the link just handed to the audio DSP) had no AOSS sleep, no DDR
+ * low power and no CX collapse, with no DRV voting CX for most of it. Did the audio DSP stay awake? Read at the system
+ * sleep's start and end (GenericARMPE.cpp). The modem's record is mpss.c's.
+ */
+static const struct {
+	const char *name;
+	uint32_t item;
+	uint16_t host;
+} ss_subsys[] = {
+	{ "the audio DSP", 606, 2 },
+	{ "the compute DSP", 607, 5 },
+};
+#define SS_SUBSYS (sizeof(ss_subsys) / sizeof(ss_subsys[0]))
+
+struct ss_subsys_record {
+	uint32_t version, count;
+	uint64_t entered, exited, accumulated;
+};
+
+static const volatile uint8_t *ss_smem;
+static uint32_t ss_subsys_at[SS_SUBSYS], ss_subsys_looks;
+static struct {
+	bool known, asleep;
+	uint32_t count;
+	uint64_t ticks;
+} ss_subsys_start[SS_SUBSYS];
+
+static bool
+ss_subsys_read(unsigned i, uint32_t *count, uint64_t *ticks, bool *asleep)
+{
+	const struct hakios_board *board = hakios_board();
+	struct hakios_smem area = { ss_smem, board != NULL ? board->ipc.smem_size : 0 };
+	struct ss_subsys_record r, again;
+
+	if (ss_subsys_at[i] == 0) {
+		return false;
+	}
+	/* (twice until both agree: the DSP may write it meanwhile, and the copy is byte by byte) */
+	for (unsigned tries = 0;; tries++) {
+		if (!hakios_smem_peek(&area, ss_subsys_at[i], &r, sizeof(r)) ||
+		    !hakios_smem_peek(&area, ss_subsys_at[i], &again, sizeof(again))) {
+			return false;
+		}
+		if (memcmp(&r, &again, sizeof(r)) == 0) {
+			break;
+		}
+		if (tries == 3) {
+			return false;
+		}
+	}
+	*count = r.count;
+	*asleep = r.entered > r.exited;
+	*ticks = r.accumulated + (*asleep ? __builtin_arm_rsr64("CNTVCT_EL0") - r.entered : 0);
+	return true;
+}
+
+/* start: the records kept (found first, while they are not); then the growth since, as a line, into buf. 0, or its length. */
+size_t hakios_soc_subsys_sleep(bool start, char *buf, size_t size);
+size_t
+hakios_soc_subsys_sleep(bool start, char *buf, size_t size)
+{
+	const struct hakios_board *board = hakios_board();
+	int n = 0;
+
+	if (board == NULL || board->ipc.smem == 0 || board->ipc.smem_size == 0) {
+		return 0;
+	}
+	if (start) {
+		bool missing = false;
+
+		if (ss_smem == NULL) {
+			ss_smem = (const volatile uint8_t *)ml_io_map_unmappable(board->ipc.smem, board->ipc.smem_size, VM_WIMG_WCOMB);
+		}
+		for (unsigned i = 0; i < SS_SUBSYS; i++) {
+			missing |= ss_subsys_at[i] == 0;
+		}
+		if (missing && ss_subsys_looks < 20) {
+			struct hakios_smem area = { ss_smem, board->ipc.smem_size };
+
+			ss_subsys_looks++;
+			for (unsigned i = 0; i < SS_SUBSYS; i++) {
+				uint32_t item_size = 0, at;
+
+				if (ss_subsys_at[i] == 0 && (at = hakios_smem_item(&area, 0, ss_subsys[i].host, ss_subsys[i].item,
+				    &item_size)) != 0 && item_size >= sizeof(struct ss_subsys_record)) {
+					ss_subsys_at[i] = at;
+				}
+			}
+		}
+		for (unsigned i = 0; i < SS_SUBSYS; i++) {
+			ss_subsys_start[i].known = ss_subsys_read(i, &ss_subsys_start[i].count, &ss_subsys_start[i].ticks,
+			    &ss_subsys_start[i].asleep);
+		}
+		return 0;
+	}
+	for (unsigned i = 0; i < SS_SUBSYS && n >= 0 && (size_t)n < size; i++) {
+		uint32_t count = 0;
+		uint64_t ticks = 0;
+		bool asleep = false;
+
+		if (!ss_subsys_start[i].known || !ss_subsys_read(i, &count, &ticks, &asleep)) {
+			n += snprintf(buf + n, size - (size_t)n, "%s%s: no record", n ? "; " : "", ss_subsys[i].name);
+			continue;
+		}
+		n += snprintf(buf + n, size - (size_t)n, "%s%s slept %llu ms (%u times; asleep at the start %u, at the end %u)",
+		    n ? "; " : "", ss_subsys[i].name, (ticks - ss_subsys_start[i].ticks) / 19200, count - ss_subsys_start[i].count,
+		    ss_subsys_start[i].asleep, asleep);
+	}
+	return n < 0 ? 0 : MIN((size_t)n, size - 1);
+}
+
+/*
+ * The DDR votes of each DRV (the AOP's, as rpmh_stats shows them: ab/ib), asked for now: called at the system sleep's end
+ * before the radio's doze ends, so that what the audio DSP holds for the Wi-Fi link is still held. Only the DRVs voting.
+ */
+size_t hakios_soc_ddr_votes(char *buf, size_t size);
+size_t
+hakios_soc_ddr_votes(char *buf, size_t size)
+{
+	int n;
+
+	lck_mtx_lock(&ss_lock);
+	ss_map();
+	if (ss_ddr_off == 0 || hakios_aop_message == NULL || !hakios_aop_message("{class: ddr, res: drvs_ddr_votes}")) {
+		lck_mtx_unlock(&ss_lock);
+		return 0;
+	}
+	delay_for_interval(20, NSEC_PER_MSEC);
+	n = snprintf(buf, size, "DDR votes at the wake (ab/ib):");
+	for (uint32_t i = 0; i < DDR_DRVS && n > 0 && (size_t)n < size; i++) {
+		uint32_t word = 0;
+
+		if (!ss_rd(ss_window, ss_ddr_off + 8u + 16u * ss_ddr_n + 4u * i, &word) || word == 0xdeaddeadU ||
+		    word == 0xffffdeadU || word == 0) {
+			continue;
+		}
+		n += snprintf(buf + n, size - (size_t)n, " %s %u/%u", vx_drv[i], (word >> 14) & 0x3fffu, word & 0x3fffu);
+	}
+	lck_mtx_unlock(&ss_lock);
+	return n < 0 ? 0 : MIN((size_t)n, size - 1);
+}
+
+size_t hakios_soc_cx_watch(bool start, char *buf, size_t size);
+/*
+ * The AOP's lpm_mon monitors are a test's, off by default (kern.hakios.lpm_mon: 0 none, 1 the CX monitor each sleep, 2 each
+ * sleep the next type, logged raw). Asked each sleep they keep the AOSS up: power rounds 2..5, the CX monitor in every
+ * sleep, 26..47 % of the time off the cable with CX collapsed, sleeps without any AOSS sleep 4 of 6 .. 18 of 28; round 6,
+ * it in 2 of 13, 77 % and 2 of 13 (one of them its). Linux's sys_pm_vx asks it only when its debugfs file is read.
+ * The other monitors (kern.hakios.lpm_mon 2). Power round 5: 19 of 28 sleeps off the cable had no
+ * AOSS sleep at all, our sleep set armed alike, the modem and the DSPs asleep 93..99 % of it, and the CX monitor's lines
+ * mostly without a vote: what holds the AOSS is not a CX vote. The AOP's image (aop_a, the stock one) names its lpm_mon
+ * types next to cxpc: rbsc, rdsyst, rpmh_sys, arc_resc, bcm_resc_low, bcm_resc_high. Their layouts are not known: each
+ * sleep asks the next, and its window's first words are logged raw, a collapsed sleep's and a held one's alike.
+ */
+static const char *const lpm_mon_types[] = { "cxpc", "rpmh_sys", "arc_resc", "rdsyst", "rbsc", "bcm_resc_low", "bcm_resc_high" };
+#define LPM_MON_TYPES (sizeof(lpm_mon_types) / sizeof(lpm_mon_types[0]))
+
+size_t hakios_soc_lpm_mon_raw(char *buf, size_t size);
+size_t
+hakios_soc_lpm_mon_raw(char *buf, size_t size)
+{
+	int n;
+
+	if (lpm_mon != 2 || ss_vx == 0 || !ss_vx_asked) {
+		return 0;
+	}
+	lck_mtx_lock(&ss_lock);
+	n = snprintf(buf, size, "lpm_mon %s:", lpm_mon_types[lpm_mon_now]);
+	for (uint32_t at = 0; at < 0x90u && n > 0 && (size_t)n < size; at += 4u) {
+		uint32_t w = 0;
+
+		(void)ss_rd(ss_vx, at, &w);
+		n += snprintf(buf + n, size - (size_t)n, " %x", w);
+	}
+	lck_mtx_unlock(&ss_lock);
+	return n < 0 ? 0 : MIN((size_t)n, size - 1);
+}
+
+size_t
+hakios_soc_cx_watch(bool start, char *buf, size_t size)
+{
+	uint32_t w0 = 0, w1 = 0, logsize, lines = 0, zero = 0, at = 8u;
+	uint32_t held[VX_DRVS] = { 0 }, top[VX_DRVS] = { 0 };
+	int n;
+
+	lck_mtx_lock(&ss_lock);
+	ss_map();
+	if (ss_vx == 0 || hakios_aop_message == NULL) {
+		lck_mtx_unlock(&ss_lock);
+		return 0;
+	}
+	if (start) {
+		char ask[96];
+
+		if (lpm_mon == 0) {
+			ss_vx_asked = false;
+			lck_mtx_unlock(&ss_lock);
+			return 0;
+		}
+		ss_vx_asked = true;
+		lpm_mon_now = lpm_mon == 2 ? lpm_mon_next++ % LPM_MON_TYPES : 0;
+		(void)snprintf(ask, sizeof(ask), "{class: lpm_mon, type: %s, dur: 1000, flush: 5, ts_adj: 1}", lpm_mon_types[lpm_mon_now]);
+		(void)hakios_aop_message(ask);
+		lck_mtx_unlock(&ss_lock);
+		return 0;
+	}
+	if (!ss_vx_asked || lpm_mon_now != 0) {
+		lck_mtx_unlock(&ss_lock);
+		return 0;	/* (none asked, or another monitor's window: hakios_soc_lpm_mon_raw()) */
+	}
+	if (!ss_rd(ss_vx, 0, &w0) || !ss_rd(ss_vx, 4u, &w1)) {
+		lck_mtx_unlock(&ss_lock);
+		return 0;
+	}
+	logsize = (w0 >> 8) & 0xffu;
+	for (uint32_t l = 0; l < logsize && at + 4u * (1u + VX_WORDS) <= VX_SIZE; l++) {
+		uint32_t ts = 0, any = 0;
+
+		if (!ss_rd(ss_vx, at, &ts) || ts == 0) {
+			break;
+		}
+		at += 4u;
+		for (uint32_t k = 0; k < VX_WORDS; k++, at += 4u) {
+			uint32_t word4 = 0;
+
+			(void)ss_rd(ss_vx, at, &word4);
+			for (uint32_t j = 0; j < 4u && 4u * k + j < VX_DRVS; j++) {
+				uint32_t v = (word4 >> (8u * j)) & 0xffu;
+
+				any |= v;
+				held[4u * k + j] += v != 0;
+				top[4u * k + j] = MAX(top[4u * k + j], v);
+			}
+		}
+		lines++;
+		zero += any == 0;
+	}
+	lck_mtx_unlock(&ss_lock);
+	n = snprintf(buf, size, "CX held while asleep (the AOP's monitor: %u lines of %u ms, %u with no vote):", lines,
+	    w1 & 0xffffu, zero);
+	for (uint32_t j = 0; j < VX_DRVS && n > 0 && (size_t)n < size; j++) {
+		if (held[j]) {
+			n += snprintf(buf + n, size - (size_t)n, " %s %u/%u", vx_drv[j], held[j], top[j]);
+		}
+	}
+	if (n > 0 && (size_t)n < size && zero == lines) {
+		n += snprintf(buf + n, size - (size_t)n, " none");
+	}
+	return n < 0 ? 0 : MIN((size_t)n, size - 1);
+}
+
 static void
 ss_thread(__unused void *arg, __unused wait_result_t wr)
 {
@@ -1895,6 +2264,8 @@ keep_start(void)
 	PE_parse_boot_argn("ddr_floor", &on, sizeof(on));
 	PE_parse_boot_argn("rpmh_sets", &sets, sizeof(sets));
 	PE_parse_boot_argn("rpmh_sleep_probe", &keep_probe_mhz, sizeof(keep_probe_mhz));
+	/* usb_sleep_vote=0: USB's votes active-only, as before; 1 (default) the USB path's alone; 2 with the least DDR */
+	PE_parse_boot_argn("usb_sleep_vote", &usb_sleep_vote, sizeof(usb_sleep_vote));
 	keep_probe_mhz = MIN(keep_probe_mhz, 3196u);
 	rsc_base = ml_io_map(board->rpmh.rsc, 0x10000);
 	rsc_tcs_off = board->rpmh.tcs_offset;

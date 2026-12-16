@@ -30,6 +30,7 @@
  * and never in git, into the image), else TOKEN_PATH. Without either nothing runs. Each client runs in a
  * forked child so a long command (like video_test) does not hold up sysctl, touch or screencap calls.
  */
+#include <CoreFoundation/CoreFoundation.h>
 #include <arpa/inet.h>
 #include <dirent.h>
 #include <errno.h>
@@ -63,6 +64,75 @@
 #define TOKEN_PATH      "/private/var/root/sweetd.token"
 
 extern char **environ;
+
+/*
+ * The system stays awake while a request is served. With the screen off powerd puts the phone back to sleep about
+ * three seconds after each wake, and a request it caught half done waited for the next wake to go on: 41 to 108 s
+ * for about one request in ten sent over Wi-Fi 2 s apart (IOS27-BUGS.md). The worker holds a
+ * PreventUserIdleSystemSleep assertion, what iOS's own daemons hold for work of theirs, from the token's check to
+ * the reply's end. Its timeout (the command's own, plus a margin) lets go of it even if the worker is stuck;
+ * powerd also lets go of a dead process's. Only after the token: a stranger on Wi-Fi keeps nothing awake.
+ * iOS's SDK has no IOKit headers: IOPMLib.h's two functions are declared here (as darwin/userland/pm_test.c does).
+ * The parent never uses CoreFoundation, so the forked worker may.
+ */
+typedef uint32_t IOPMAssertionID;
+extern int IOPMAssertionCreateWithProperties(CFDictionaryRef properties, IOPMAssertionID *id);
+extern int IOPMAssertionRelease(IOPMAssertionID id);
+
+static IOPMAssertionID
+keep_awake(int seconds)
+{
+	IOPMAssertionID id = 0;
+	int level = 255;        /* kIOPMAssertionLevelOn */
+	CFNumberRef lv = CFNumberCreate(NULL, kCFNumberIntType, &level);
+	CFNumberRef to = CFNumberCreate(NULL, kCFNumberIntType, &seconds);
+	const void *keys[] = { CFSTR("AssertType"), CFSTR("AssertLevel"), CFSTR("AssertName"), CFSTR("TimeoutSeconds"),
+		               CFSTR("TimeoutAction") };
+	const void *values[] = { CFSTR("PreventUserIdleSystemSleep"), lv, CFSTR("com.hakios.sweetd.request"), to,
+		                 CFSTR("TimeoutActionRelease") };
+	CFDictionaryRef props = CFDictionaryCreate(NULL, keys, values, 5, &kCFTypeDictionaryKeyCallBacks,
+	    &kCFTypeDictionaryValueCallBacks);
+	if (props == NULL || IOPMAssertionCreateWithProperties(props, &id) != 0) {
+		id = 0;
+	}
+	if (props != NULL) {
+		CFRelease(props);
+	}
+	CFRelease(lv);
+	CFRelease(to);
+	return id;
+}
+
+static void
+let_sleep(IOPMAssertionID id)
+{
+	if (id != 0) {
+		IOPMAssertionRelease(id);
+	}
+}
+
+/*
+ * The reply is the PC's once it has it, not once it is written: written, it may still sit in the network's queue,
+ * and a sleep then holds it back (over Wi-Fi, 9 and 95 s in power round 1). So the end of our side goes out
+ * (shutdown), and the worker waits for the PC's close, which follows the reply's last byte; at most 30 s.
+ */
+static void
+delivered(int cs)
+{
+	char buf[256];
+	time_t until = time(NULL) + 30;
+
+	if (shutdown(cs, SHUT_WR) != 0) {
+		return;
+	}
+	while (time(NULL) < until) {
+		struct pollfd p = { .fd = cs, .events = POLLIN };
+
+		if (poll(&p, 1, 1000) > 0 && read(cs, buf, sizeof(buf)) <= 0) {
+			return;
+		}
+	}
+}
 
 static int
 read_line(int fd, char *buf, size_t max)
@@ -373,8 +443,10 @@ serve(int cs)
 		dprintf(cs, "sweetd: wrong or missing token\n%s -1000\n", SWEETD_END);
 		return;
 	}
+	IOPMAssertionID awake = keep_awake((timeout > 0 ? timeout : 3600) + 30);
 	for (int i = 0; i < argc; i++) {
 		if (read_line(cs, line, sizeof(line)) < 0) {
+			let_sleep(awake);
 			return;
 		}
 		argv[i] = strdup(line);
@@ -392,6 +464,8 @@ serve(int cs)
 		for (int i = 0; i < argc; i++) {
 			free(argv[i]);
 		}
+		delivered(cs);
+		let_sleep(awake);
 		return;
 	}
 
@@ -446,6 +520,8 @@ serve(int cs)
 	for (int i = 0; i < argc; i++) {
 		free(argv[i]);
 	}
+	delivered(cs);
+	let_sleep(awake);
 }
 
 /* ---- DHCP: the PC's address on the cable ------------------------------------------------------------ */

@@ -10,6 +10,7 @@
  * The table is made when the kernel is built (tools/boards.py gen, by kernel/build.sh), with a row for
  * every device package that was there: a kernel knows the boards it was built with.
  */
+#include <kern/locks.h>
 #include <libkern/libkern.h>
 #include <machine/machine_routines.h>
 #include <pexpert/device_tree.h>
@@ -352,3 +353,32 @@ sysctl_loader_request SYSCTL_HANDLER_ARGS
 SYSCTL_DECL(_kern_hakios);
 SYSCTL_PROC(_kern_hakios, OID_AUTO, loader_request, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
     sysctl_loader_request, "I", "1: back to the loader, 2: reset (fastboot if board has reboot { }, else Android), 3: fastboot");
+
+/*
+ * The GCC's vote words (an APCS branch-enable vote register, 0x62008 on SM8450) are shared by every driver that votes
+ * there: PCIe, the touch bus, the GPU's clock measure. Each changes only its own bits, by a read and a write, so the
+ * changes are made one at a time under this lock. Not taken with interrupts off (the way back to the loader, a panic's:
+ * the other cores stopped, perhaps one inside); returns whether it was.
+ */
+static LCK_GRP_DECLARE(gcc_vote_group, "hakios-gcc-vote");
+static LCK_SPIN_DECLARE(gcc_vote_lock, &gcc_vote_group);
+bool hakios_gcc_vote_lock(void);
+void hakios_gcc_vote_unlock(bool held);
+
+bool
+hakios_gcc_vote_lock(void)
+{
+	if (!ml_get_interrupts_enabled()) {
+		return false;
+	}
+	lck_spin_lock(&gcc_vote_lock);
+	return true;
+}
+
+void
+hakios_gcc_vote_unlock(bool held)
+{
+	if (held) {
+		lck_spin_unlock(&gcc_vote_lock);
+	}
+}

@@ -558,10 +558,20 @@ static struct gov_group {
 	uint32_t hint_row;              /* the lowest row while the interface moves (gov_hint_pct) */
 	uint32_t hint_pct;              /* ...for that floor */
 	uint64_t looks_at[GOV_ROWS];    /* (for the log: how many looks at each row) */
+	uint32_t mv[GOV_ROWS];          /* each row's voltage, from the table's voltage words (0: not read) */
+	uint64_t at[2][GOV_ROWS];       /* time at each row, mach_absolute_time() units: [0] screen on, [1] off */
 } gov[CPUFREQ_GROUPS];
 static bool gov_on;
 static LCK_GRP_DECLARE(cpufreq_lck_grp, "hakios-cpufreq");
 static LCK_MTX_DECLARE(cpufreq_lock, &cpufreq_lck_grp);
+/* kern.hakios.cpupower: time with the screen on and off, under the interface's floor (all since the boot) */
+static uint64_t cpw_on, cpw_off, cpw_moving;
+/*
+ * EPSS's voltage table beside the frequency one (Linux qcom-cpufreq-hw.c: reg_volt_lut 0x200, bits 11:0 in mV). A
+ * cycle's dynamic energy goes as the square of the voltage: the log gives each row's against the group's lowest, what
+ * the screen-off cap (IOS27-CORE-POWER-PLAN.md, round 2) chooses by.
+ */
+#define EPSS_VOLT_TABLE         0x200u
 
 extern void hakios_soc_sleep_init(void) __attribute__((weak));
 extern void hakios_soc_sleep_follow(const uint32_t *khz, uint32_t groups) __attribute__((weak));
@@ -621,7 +631,7 @@ gov_start(void)
 	PE_parse_boot_argn("cpu_gov", &on, sizeof(on));
 	PE_parse_boot_argn("thermal", &thermal, sizeof(thermal));
 	if (!on || (thermal >= 2 && !hakios_board_has(HAKIOS_HAS_SOC_SLEEP))) {
-		printf("cpufreq: every group at its top row (%s)\n", !on ? "cpu_gov=0" : "thermal=2 holds them back itself");
+		tell("cpufreq: every group at its top row (%s)\n", !on ? "cpu_gov=0" : "thermal=2 holds them back itself");
 		return;
 	}
 	for (unsigned int i = 0; i < topology->num_cpus && i < 32; i++) {
@@ -654,12 +664,25 @@ gov_start(void)
 		}
 		g->top = g->rows - 1;
 		g->cap_row = g->top;
+		if (layout == &cpufreq_hw_layouts[HAKIOS_CPUFREQ_EPSS]) {
+			char line[400];
+			size_t at = 0;
+
+			for (uint32_t row = 0; row < g->rows; row++) {
+				g->mv[row] = rd(g->base + EPSS_VOLT_TABLE + layout->row_size * row) & 0xfffu;
+			}
+			for (uint32_t row = 0; row < g->rows && g->mv[0] != 0 && at < sizeof(line) - 24; row++) {
+				at += (size_t)snprintf(line + at, sizeof(line) - at, " %u/%u/%u", g->khz[row] / 1000, g->mv[row],
+				    100u * g->mv[row] * g->mv[row] / (g->mv[0] * g->mv[0]));
+			}
+			tell("cpufreq: group %u MHz/mV/energy a cycle (%% of row 0):%s\n", d, g->mv[0] != 0 ? line : " no voltages");
+		}
 		PE_parse_boot_argn("gov_hint_pct", &gov_hint_pct, sizeof(gov_hint_pct));
 		gov_hint_row(g);
 		/* (an index into khz[] and looks_at[]: never past the table, whatever the register reads; Linux bounds it too) */
 		g->row = MIN(rd(g->base + layout->perf_state), g->top);
 		gov_on = true;
-		printf("cpufreq: group %u (cores %#x) by its load: %u rows, %u to %u MHz; %u MHz at least while the interface moves\n", d,
+		tell("cpufreq: group %u (cores %#x) by its load: %u rows, %u to %u MHz; %u MHz at least while the interface moves\n", d,
 		    g->cores, g->rows, g->khz[0] / 1000, g->khz[g->top] / 1000, g->khz[g->hint_row] / 1000);
 	}
 }
@@ -734,6 +757,72 @@ gov_quiesce(void)
 	gov_on = false;
 }
 
+/* (each look) the time since the last one, at the rows the groups had over it */
+static void
+cpupower_account(uint64_t span, bool screen_off)
+{
+	const uint64_t hint = os_atomic_load(&gov_hint_at, relaxed);
+
+	lck_mtx_lock(&cpufreq_lock);
+	for (uint32_t d = 0; d < CPUFREQ_GROUPS; d++) {
+		if (gov[d].base != 0) {
+			gov[d].at[screen_off][gov[d].row] += span;
+		}
+	}
+	if (screen_off) {
+		cpw_off += span;
+	} else {
+		cpw_on += span;
+		if (hint != 0 && mach_absolute_time() - hint < gov_hint_span) {
+			cpw_moving += span;
+		}
+	}
+	lck_mtx_unlock(&cpufreq_lock);
+}
+
+static uint64_t
+cpupower_ds(uint64_t abs)
+{
+	uint64_t ns;
+
+	absolutetime_to_nanoseconds(abs, &ns);
+	return ns / (NSEC_PER_SEC / 10);
+}
+
+static int
+cpupower_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+{
+	static char text[3600];         /* (under the lock: too big for the stack) */
+	size_t at;
+	int error;
+
+	lck_mtx_lock(&cpufreq_lock);
+	at = (size_t)snprintf(text, sizeof(text), "screen on %llu.%llu s (the interface moving %llu.%llu s), off %llu.%llu s",
+	    cpupower_ds(cpw_on) / 10, cpupower_ds(cpw_on) % 10, cpupower_ds(cpw_moving) / 10, cpupower_ds(cpw_moving) % 10,
+	    cpupower_ds(cpw_off) / 10, cpupower_ds(cpw_off) % 10);
+	for (uint32_t d = 0; d < CPUFREQ_GROUPS && at < sizeof(text) - 64; d++) {
+		if (gov[d].base == 0) {
+			continue;
+		}
+		for (uint32_t o = 0; o < 2 && at < sizeof(text) - 64; o++) {
+			at += (size_t)snprintf(text + at, sizeof(text) - at, "; g%u %s (MHz: s)", d, o ? "off" : "on");
+			for (uint32_t r = 0; r < gov[d].rows && at < sizeof(text) - 24; r++) {
+				uint64_t ds = cpupower_ds(gov[d].at[o][r]);
+
+				if (ds != 0) {
+					at += (size_t)snprintf(text + at, sizeof(text) - at, " %u: %llu.%llu", gov[d].khz[r] / 1000, ds / 10,
+					    ds % 10);
+				}
+			}
+		}
+	}
+	error = SYSCTL_OUT(req, text, strlen(text) + 1);
+	lck_mtx_unlock(&cpufreq_lock);
+	return error;
+}
+SYSCTL_PROC(_kern_hakios, OID_AUTO, cpupower, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0, cpupower_sysctl, "A",
+    "time at each row of each governed group with the screen on and off, and under the interface's floor, since the boot");
+
 static void
 park_thread(void *arg __unused, wait_result_t wr __unused)
 {
@@ -789,6 +878,9 @@ park_thread(void *arg __unused, wait_result_t wr __unused)
 			if ((big >> i) & 1) {
 				least = MIN(least, 100 * busy / (now - then));
 			}
+		}
+		if (gov_on) {
+			cpupower_account(now - then, screen_off);
 		}
 		then = now;
 		park_stat.looks++;

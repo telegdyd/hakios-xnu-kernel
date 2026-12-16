@@ -62,6 +62,7 @@ extern bool hakios_screen_off(void) __attribute__((weak));
 extern wait_result_t hakios_assert_wait_net(event_t event, uint32_t ms) __attribute__((weak));
 extern bool hakios_battery_get(int *soc, int *present, int *charger) __attribute__((weak));
 extern volatile uint32_t hakios_battery_charger_changes __attribute__((weak));
+extern void hakios_usb_host_link(bool up) __attribute__((weak));       /* soc_sleep.c: USB's votes while asleep */
 
 /* both logs; with interrupts off (the way back to the loader), the loader's only */
 #define printf(...) hakios_say(__VA_ARGS__)
@@ -1845,10 +1846,16 @@ ep0_setup(void)
 			ep0_alt = 0;
 			usbnet_configured();
 			ep0_configured = true;
+			if (hakios_usb_host_link != NULL) {
+				hakios_usb_host_link(true);
+			}
 			printf("usb_net: configured: the endpoints are on\n");
 		} else if (value == 0) {
 			usbnet_data_stop();
 			ep0_configured = false;
+			if (hakios_usb_host_link != NULL) {
+				hakios_usb_host_link(false);
+			}
 			printf("usb_net: unconfigured\n");
 		} else {
 			printf("usb_net: configuration %u: not here\n", value);
@@ -2673,6 +2680,9 @@ usbn_ecm_reset(void)
 	usbnet_data_stop();
 	ep0_configured = false;
 	ep0_alt = 0;
+	if (hakios_usb_host_link != NULL) {
+		hakios_usb_host_link(false);
+	}
 	/* (a halt the host set does not outlive the reset: gadget.c dwc3_clear_stall_all_ep) */
 	usbn_ep_cmd(USB_EP_NOTIFY, USB_DEPCMD_CLEARSTALL, 0, 0, 0);
 	usbn_ep_cmd(USB_EP_OUT, USB_DEPCMD_CLEARSTALL, 0, 0, 0);
@@ -2692,6 +2702,9 @@ usbn_ecm_disconnect(void)
 	usbnet_data_stop();
 	ep0_configured = false;
 	ep0_alt = 0;
+	if (hakios_usb_host_link != NULL) {
+		hakios_usb_host_link(false);
+	}
 	if (ep0_state != EP0_ARMED) {
 		ep0_end();
 		ep0_restart();

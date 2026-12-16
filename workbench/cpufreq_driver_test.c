@@ -64,6 +64,10 @@ hakios_test_rd(vm_offset_t address)
 		if (offset == epss.perf_at) {
 			return epss.wanted[group];
 		}
+		/* (EPSS's voltage table beside it, Linux's reg_volt_lut: 560 mV at row 0, 30 mV more a row) */
+		if (epss.table_at == 0x100 && offset >= 0x200 && offset < 0x200 + 4 * ROWS && offset % 4 == 0) {
+			return 0xabcd000u | (560u + 30u * ((offset - 0x200) / 4));    /* (bits above 11: not the voltage) */
+		}
 		if (offset == 0) {
 			return epss.enable[group];
 		}
@@ -358,6 +362,8 @@ governor_starts(void)
 	CHECK(gov[1].rows == 9 && gov[1].top == 8 && gov[1].row == 8 && gov[1].cores == 0x70, "the big group: %u rows, at %u, cores %#x",
 	    gov[1].rows, gov[1].row, gov[1].cores);
 	CHECK(gov[1].khz[0] == 300000 && gov[1].khz[8] == 2400000, "its table: %u to %u kHz", gov[1].khz[0], gov[1].khz[8]);
+	CHECK(gov[1].mv[0] == 560 && gov[1].mv[8] == 800 && gov[1].mv[9] == 0, "its voltages, the word's low 12 bits, the table's rows "
+	    "only: %u %u %u mV", gov[1].mv[0], gov[1].mv[8], gov[1].mv[9]);
 }
 
 /* a row register that reads past the table (a domain not enabled, a value with other bits): the governor's row is the top, and its

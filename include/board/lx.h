@@ -169,6 +169,7 @@ void lx_os_doze_config(unsigned *on, unsigned *idle_ms, unsigned *ps);
 bool lx_os_rx_filter_asked(unsigned *mode);
 void lx_os_doze_stats(const char *text);
 unsigned lx_os_doze_patterns(void);
+void	 lx_os_rx_ours(void);	/* a frame for us reached the host: the system stays awake a moment (Android's rx wake lock) */
 void lx_os_doze_event(const void *event);
 unsigned lx_os_doze_kick_mode(void);
 int lx_os_wifi_ipv4(unsigned *be_addr);
@@ -179,6 +180,8 @@ int	 lx_transmit(const unsigned char *frame, unsigned long length, unsigned flag
  * not, -1 no doze thread, -2 no driver. lx_doze_sleep_over() at the wake: what waited goes.
  */
 int	 lx_doze_for_sleep(unsigned ms);
+void	 lx_doze_slept(unsigned long long ns);	/* the system slept ns, the radio dozing (a doze's length) */
+unsigned lx_rx_ours_ms(void);			/* ms since the last frame for us reached the host; ~0u none */
 void	 lx_doze_sleep_over(void);
 /* before lx_start(), if the kernel wants it early: take the memory the radio will be shown. 0, or an errno. */
 int	 lx_prepare(void);

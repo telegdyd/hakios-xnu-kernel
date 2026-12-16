@@ -67,8 +67,9 @@ $DYN -framework Foundation -framework Metal -lobjc -o "$OBJ/metal_caps" "$RN/../
 pac_strip "$OBJ/metal_caps"
 # the command runner on the USB Ethernet link (usb_net=1: TCP 5143 of en2; the job list starts it; the client is the
 # OnePlus 10 Pro package's tools/sweet-sh.py). SWEETD=0: not in the image
+# (IOKit: the worker keeps the system awake while it serves a request, IOPMAssertionCreateWithProperties)
 if [ "${SWEETD-1}" != 0 ]; then
-	$DYN -o "$OBJ/sweetd" "$US/src/sweetd.c"
+	$DYN -framework CoreFoundation -framework IOKit -o "$OBJ/sweetd" "$US/src/sweetd.c"
 	pac_strip "$OBJ/sweetd"
 fi
 # the read-write APFS volume tried through the system calls against a model (userland/src/apfsrw_test.c)

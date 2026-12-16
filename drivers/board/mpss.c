@@ -5706,6 +5706,7 @@ static bool loc_opened;
 static void loc_changed(void *context, const struct hakios_loc_state *state);
 static void gnss_advance(void);
 static struct hakios_qrtr_port *dms_port;
+static int modem_mode = -1;             /* kern.hakios.modem_mode: 0 online, 1 low power, -1 not asked yet */
 static uint32_t dms_node, dms_port_number;      /* where DMS is; 0: not seen */
 static volatile uint32_t dms_answers;
 static volatile uint32_t dms_result, dms_error;
@@ -6649,6 +6650,9 @@ step_nas(void)
 		if (online && !is_online && dms_port_number != 0 && now_us() - asked_online > 5000000ull) {
 			asked_online = now_us();
 			is_online = dms_online();       /* (asked again every five seconds until the modem agrees) */
+			if (is_online) {
+				modem_mode = 0;
+			}
 		}
 		if (!probed && (is_online || now_us() - began > 40000000ull) && uim_port_number != 0 && nas2_port_number != 0) {
 			sleep_ms(2000);                 /* (the modem, just online, is given a moment) */
@@ -7000,6 +7004,39 @@ sysctl_gnss_run SYSCTL_HANDLER_ARGS
 	return 0;
 }
 
+/*
+ * kern.hakios.modem_mode: the modem's operating mode, as a phone's airplane mode sets it (Android's RIL: radio power off is
+ * DMS low power; the GNSS receiver works on in it). 0 online (what modem=1 asks at its start), 1 low power; -1 not asked
+ * yet. A write asks DMS and waits for its answer (up to some 8 s). Power round 3 compares the modem's sleep in both.
+ */
+static LCK_MTX_DECLARE(modem_mode_lock, &mpss_lock_group);
+
+static int
+sysctl_modem_mode SYSCTL_HANDLER_ARGS
+{
+	int value = modem_mode, error;
+	bool ok;
+
+#pragma unused(oidp, arg1, arg2)
+	error = sysctl_handle_int(oidp, &value, 0, req);
+	if (error != 0 || req->newptr == USER_ADDR_NULL) {
+		return error;
+	}
+	if (value != 0 && value != 1) {
+		return EINVAL;
+	}
+	if (dms_port == NULL || dms_port_number == 0) {
+		return ENODEV;
+	}
+	lck_mtx_lock(&modem_mode_lock);
+	ok = value == 0 ? dms_online() : dms_set_mode(1);
+	if (ok) {
+		modem_mode = value;
+	}
+	lck_mtx_unlock(&modem_mode_lock);
+	return ok ? 0 : EIO;
+}
+
 /* gpsd's device gives the receiver help: struct hakios_gnss_hint, version 1 */
 static int
 sysctl_gnss_inject SYSCTL_HANDLER_ARGS
@@ -7123,12 +7160,72 @@ SYSCTL_PROC(_kern_hakios, OID_AUTO, gnss_xtra_info, CTLTYPE_OPAQUE | CTLFLAG_RD 
     sysctl_gnss_xtra_info, "S,hakios_loc_xtra", "what the receiver says of XTRA (struct hakios_loc_xtra, version 1)");
 SYSCTL_PROC(_kern_hakios, OID_AUTO, gnss, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_ANYBODY, NULL, 0,
     sysctl_gnss, "S,hakios_gnss_fix", "the modem's last GNSS position report (struct hakios_gnss_fix, version 2)");
+SYSCTL_PROC(_kern_hakios, OID_AUTO, modem_mode, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, sysctl_modem_mode, "I",
+    "the modem's operating mode: 0 online, 1 low power (airplane mode: the GNSS receiver works on); -1 not asked yet");
 SYSCTL_PROC(_kern_hakios, OID_AUTO, gnss_run, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_ANYBODY, NULL, 0,
     sysctl_gnss_run, "I", "1: a GNSS session is wanted (gpsd's device writes it)");
 SYSCTL_PROC(_kern_hakios, OID_AUTO, gnss_state, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
     sysctl_gnss_state, "A", "the modem's location service, its session and its reports");
 SYSCTL_PROC(_kern_hakios, OID_AUTO, gnss_inject, CTLTYPE_OPAQUE | CTLFLAG_WR | CTLFLAG_LOCKED | CTLFLAG_ANYBODY, NULL, 0,
     sysctl_gnss_inject, "S,hakios_gnss_hint", "help for the receiver: a rough position or the time (struct hakios_gnss_hint, version 1)");
+
+/*
+ * The modem's own sleep record, as Linux's qcom_stats.c reads it (subsystem "modem": SMEM item 605 of host 1): how often its
+ * processor has gone to sleep and for how long, in ticks of the always-on counter (19.2 MHz); entered after exited means it
+ * sleeps now. Found once the modem runs (nas_thread); read by the system's sleep (GenericARMPE.cpp) at its start and end:
+ * did the modem sleep while we did? (round 2 of the power work: an online modem's DRV held CX in 3 of 5 sleeps off the cable)
+ */
+#define ITEM_MODEM_SLEEP_STATS  605
+static volatile uint32_t modem_stats_at;
+static unsigned modem_stats_looks;
+
+struct modem_sleep_stats {
+	uint32_t version, count;
+	uint64_t entered, exited, accumulated;
+};
+
+bool hakios_mpss_sleep_stats(uint32_t *count, uint64_t *ticks, bool *asleep);
+bool
+hakios_mpss_sleep_stats(uint32_t *count, uint64_t *ticks, bool *asleep)
+{
+	struct modem_sleep_stats s, again;
+	uint32_t at = os_atomic_load(&modem_stats_at, acquire);
+
+	/* (read twice until both agree: the modem may write it meanwhile, and the copy is byte by byte) */
+	for (unsigned tries = 0;; tries++) {
+		if (at == 0 || !smem_peek(at, &s, sizeof(s)) || !smem_peek(at, &again, sizeof(again))) {
+			return false;
+		}
+		if (memcmp(&s, &again, sizeof(s)) == 0) {
+			break;
+		}
+		if (tries == 3) {
+			return false;
+		}
+	}
+	*count = s.count;
+	*asleep = s.entered > s.exited;
+	*ticks = s.accumulated + (*asleep ? __builtin_arm_rsr64("CNTVCT_EL0") - s.entered : 0);
+	return true;
+}
+
+static void
+modem_stats_find(void)
+{
+	uint32_t size = 0, at;
+
+	if (modem_stats_at != 0 || modem_stats_looks >= 60) {
+		return;
+	}
+	modem_stats_looks++;
+	at = smem_item(ITEM_MODEM_SLEEP_STATS, &size);
+	if (at != 0 && size >= sizeof(struct modem_sleep_stats)) {
+		os_atomic_store(&modem_stats_at, at, release);
+		printf("mpss: the modem's sleep record (item %u) at %#x, %u bytes\n", ITEM_MODEM_SLEEP_STATS, at, size);
+	} else if (modem_stats_looks == 60) {
+		printf("mpss: the modem's sleep record (item %u) is not there after 60 looks\n", ITEM_MODEM_SLEEP_STATS);
+	}
+}
 
 /* With modem=1: NAS asked every two seconds while the modem runs, on a thread of its own. */
 static volatile bool nas_wanted, nas_runs;
@@ -7137,6 +7234,7 @@ static void
 nas_thread(__unused void *parameter, __unused wait_result_t result)
 {
 	while (nas_wanted) {
+		modem_stats_find();
 		if (nas_opened && nas.connected) {
 			nas_polls += hakios_nas_client_poll(&nas) == 0;
 		}

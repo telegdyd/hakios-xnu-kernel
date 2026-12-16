@@ -1052,6 +1052,17 @@ static struct {
 	uint64_t        asked, down, returned, denied, short_waits, down_abs;
 	int64_t         last_rc;
 } sleep_deep;
+/*
+ * One sleep's own (hakios_sleep_deep_one(), GenericARMPE.cpp's line after the wake): power rounds 5..7 had sleeps off the
+ * cable with no AOSS sleep at all, alike on our side as the AOP saw it afterwards. Ours hand over to it only while down
+ * in llcc-off: here, how many of a sleep's llcc-off asks powered down, for how long, and the interrupt pending (the CPU
+ * interface's highest, ICC_HPPIR1_EL1; 1023: none) when one returned at once.
+ */
+#define SLEEP_ONE_INTIDS        4
+static struct {
+	uint64_t        asked, down, returned, denied, short_waits, down_abs;
+	uint32_t        intid[SLEEP_ONE_INTIDS], intid_n[SLEEP_ONE_INTIDS];
+} sleep_one;
 extern int hakios_sleep_ctx_save(struct sleep_ctx *ctx) __attribute__((returns_twice));
 extern void hakios_sleep_ctx_restore(struct sleep_ctx *ctx) __attribute__((noreturn));
 __asm__(
@@ -1148,6 +1159,31 @@ hakios_sleep_deep_text(char *buf, size_t size)
 	return n < 0 ? 0 : (size_t)n;
 }
 
+/* the last sleep's own llcc-off asks (sleep_one above), for its line after the wake */
+size_t hakios_sleep_deep_one(char *buf, size_t size);
+size_t
+hakios_sleep_deep_one(char *buf, size_t size)
+{
+	uint64_t ns = 0;
+	int n;
+
+	absolutetime_to_nanoseconds(sleep_one.down_abs, &ns);
+	n = snprintf(buf, size, "our processors: llcc-off asked %llu, powered down %llu (%llu ms), returned at once %llu",
+	    sleep_one.asked, sleep_one.down, ns / NSEC_PER_MSEC, sleep_one.returned);
+	for (unsigned i = 0; i < SLEEP_ONE_INTIDS && sleep_one.intid_n[i] != 0 && n > 0 && (size_t)n < size; i++) {
+		n += snprintf(buf + n, size - (size_t)n, "%s %u x%u", i == 0 ? " (pending:" : ",", sleep_one.intid[i],
+		    sleep_one.intid_n[i]);
+	}
+	if (sleep_one.returned != 0 && n > 0 && (size_t)n < size) {
+		n += snprintf(buf + n, size - (size_t)n, ")");
+	}
+	if (n > 0 && (size_t)n < size) {
+		n += snprintf(buf + n, size - (size_t)n, ", refused %llu, short waits in WFI %llu", sleep_one.denied,
+		    sleep_one.short_waits);
+	}
+	return n < 0 ? 0 : (size_t)n < size ? (size_t)n : size - 1;
+}
+
 /* 0, or ENODEV (nothing could end it), EBUSY (the other processors did not go). *woken_by: the interrupt that ended it. */
 int
 hakios_sleep_wait(uint32_t seconds, uint32_t *woken_by, uint64_t *asleep_ns, uint32_t *pets)
@@ -1163,6 +1199,7 @@ hakios_sleep_wait(uint32_t seconds, uint32_t *woken_by, uint64_t *asleep_ns, uin
 	*woken_by = 0;
 	*asleep_ns = 0;
 	*pets = 0;
+	bzero(&sleep_one, sizeof(sleep_one));
 	if (sleep_wakes_n == 0 && seconds == 0) {
 		return ENODEV;
 	}
@@ -1241,13 +1278,29 @@ hakios_sleep_wait(uint32_t seconds, uint32_t *woken_by, uint64_t *asleep_ns, uin
 			int64_t rc;
 
 			sleep_deep.asked++;
+			sleep_one.asked++;
 			rc = sleep_deep_suspend(boot);
 			if (rc == SLEEP_DEEP_DOWN) {
+				uint64_t d = ml_timebase_from_counter(__builtin_arm_rsr64("CNTVCT_EL0") - t0);
+
 				sleep_deep.down++;
-				sleep_deep.down_abs += ml_timebase_from_counter(__builtin_arm_rsr64("CNTVCT_EL0") - t0);
+				sleep_deep.down_abs += d;
+				sleep_one.down++;
+				sleep_one.down_abs += d;
 			} else if (rc == 0) {
+				uint32_t id = (uint32_t)(__builtin_arm_rsr64("ICC_HPPIR1_EL1") & 0xffffff);
+
 				sleep_deep.returned++;
+				sleep_one.returned++;
+				for (unsigned i = 0; i < SLEEP_ONE_INTIDS; i++) {
+					if (sleep_one.intid_n[i] == 0 || sleep_one.intid[i] == id) {
+						sleep_one.intid[i] = id;
+						sleep_one.intid_n[i]++;
+						break;
+					}
+				}
 			} else {
+				sleep_one.denied++;
 				sleep_deep.denied++;
 				sleep_deep.last_rc = rc;
 				if (rc == PSCI_INVALID_PARAMETERS) {
@@ -1257,6 +1310,7 @@ hakios_sleep_wait(uint32_t seconds, uint32_t *woken_by, uint64_t *asleep_ns, uin
 		} else {
 			if (deep) {
 				sleep_deep.short_waits++;
+				sleep_one.short_waits++;
 			}
 			__builtin_arm_wfi();
 		}

@@ -830,6 +830,9 @@ static unsigned wifi_doze = 1, wifi_doze_idle_ms = 1000, wifi_ps = 1, wifi_doze_
 SYSCTL_UINT(_kern_hakios, OID_AUTO, wifi_doze_patterns, CTLFLAG_RW | CTLFLAG_LOCKED, &wifi_doze_patterns, 0,
     "doze wake events: 1 unicast to us, 2 IPv6 solicited-node multicast, 4 disconnect, 8 GTK rekey failure");
 unsigned lx_os_doze_patterns(void) { return wifi_doze_patterns; }
+/* a frame for us (not a group's) reached the host: the system stays awake a moment for its program (GenericARMPE.cpp) */
+extern void hakios_wifi_rx_ours(void) __attribute__((weak));
+void lx_os_rx_ours(void) { if (hakios_wifi_rx_ours != NULL) hakios_wifi_rx_ours(); }
 static unsigned wifi_doze_kick = 2;	/* (run51: in M3 no interrupt came with new events, so 1; run86's wakes come by the WAKE MSI) */
 SYSCTL_UINT(_kern_hakios, OID_AUTO, wifi_doze_kick, CTLFLAG_RW | CTLFLAG_LOCKED, &wifi_doze_kick, 0,
     "the radio's MHI interrupt in M3 ends a doze: 0 never, 1 always, 2 only with new events (Linux)");
@@ -1341,6 +1344,17 @@ __attribute__((weak)) int
 lx_doze_for_sleep(__unused unsigned ms)
 {
 	return -2;
+}
+
+__attribute__((weak)) void
+lx_doze_slept(__unused unsigned long long ns)
+{
+}
+
+__attribute__((weak)) unsigned
+lx_rx_ours_ms(void)
+{
+	return ~0u;
 }
 
 __attribute__((weak)) void
