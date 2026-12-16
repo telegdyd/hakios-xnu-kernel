@@ -1,5 +1,5 @@
 /*
- * iris_tiles.c: Camera.app's HEIC on the phone's video encoder (Iris2, /dev/hakios-iris), inside the capture daemon
+ * iris_tiles.c: Camera.app's HEIC and 1080p HEVC on the phone's video encoder (Iris2, /dev/hakios-iris), inside the capture daemon
  * (mediaserverd on 16.5, cameracaptured on 27).
  *
  * CMPhoto encodes a photo's 4032x3024 primary image through a VideoToolbox tile compression session:
@@ -8,7 +8,7 @@
  * about two seconds of the shutter. Iris2 encodes the same grid in about 0.4 s plus its firmware start.
  *
  * The software encoder stays the encoder. Its class (the CMBaseObject vtable's VTVideoEncoderClass) is
- * copied with two entries replaced: prepareToEncodeTiles notes the session and its size, and encodeTile,
+ * copied with separate movie and tile methods. prepareToEncodeTiles notes the session and its size, and encodeTile,
  * at the first tile of a 4032x3024 NV12 image, gives the whole image to Iris2 once, then answers each tile
  * from that stream with VTEncoderSessionEmitEncodedTile. Each tile's sample carries a format description
  * made from Iris2's own VPS/SPS/PPS. Anything else (other sizes, the 320x240 thumbnail, other formats,
@@ -280,6 +280,221 @@ encode_image(CVPixelBufferRef pixels)
 	return true;
 }
 
+/* VCPHEVC v3: movie prepare, encode and complete precede the tile methods.
+ * Keep its pixel buffer negotiation, then choose one codec for the entire movie. */
+typedef OSStatus (*movie_prepare_fn)(void *, void *, uint64_t, CFTypeRef);
+typedef OSStatus (*movie_encode_fn)(void *, void *, CVPixelBufferRef, CMTime, CMTime, CFDictionaryRef, uint32_t *);
+typedef OSStatus (*movie_complete_fn)(void *, void *);
+static movie_prepare_fn sw_movie_prepare;
+static movie_encode_fn sw_movie_encode;
+static movie_complete_fn sw_movie_complete;
+static emit_fn emit_frame;
+static int device = -1;
+static volatile uint32_t movie_active_flag;
+extern uint32_t hakios_camera_target_fps(void);
+
+bool
+hakios_iris_movie_active(void)
+{
+	return __atomic_load_n(&movie_active_flag, __ATOMIC_ACQUIRE) != 0;
+}
+static struct {
+	void *encoder, *session;
+	uint32_t id, frames, width, height;
+	uint64_t enc_ns, enc_max_ns;
+	uint8_t *data;
+	CMVideoFormatDescriptionRef format;
+} movie;
+
+static void
+movie_release(void)
+{
+	if (movie.id) {
+		ioctl(device, HAKIOS_IRIS_MOVIE_CLOSE, &movie.id);
+		double avg_ms = movie.frames ? (double)movie.enc_ns / (double)movie.frames / 1e6 : 0.0;
+		double max_ms = (double)movie.enc_max_ns / 1e6;
+		say("hakios: iris2: movie closed after %u frames (%ux%u, encode avg %.1f ms max %.1f ms)\n",
+		    movie.frames, movie.width, movie.height, avg_ms, max_ms);
+	}
+	if (movie.format) {
+		CFRelease(movie.format);
+	}
+	free(movie.data);
+	memset(&movie, 0, sizeof(movie));
+	__atomic_store_n(&movie_active_flag, 0, __ATOMIC_RELEASE);
+}
+
+static OSStatus
+movie_prepare(void *encoder, void *session, uint64_t dimensions, CFTypeRef spec)
+{
+	OSStatus status = sw_movie_prepare(encoder, session, dimensions, spec);
+	uint32_t width = (uint32_t)dimensions, height = (uint32_t)(dimensions >> 32);
+	pthread_mutex_lock(&lock);
+	if (movie.encoder == encoder) {
+		movie_release();
+	}
+	if (!status && width >= 640 && width <= 3840 && !(width & 15) &&
+	    height >= 480 && height <= 2160 && !(height & 1)) {
+		if (movie.encoder) {
+			/* Previous encoder was cancelled/invalidated without calling completeFrames. */
+			movie_release();
+		}
+		movie.data = malloc(HAKIOS_IRIS_MOVIE_MAX);
+		if (movie.data) {
+			movie.encoder = encoder;
+			movie.session = session;
+			movie.width = width;
+			movie.height = height;
+			__atomic_store_n(&movie_active_flag, 1, __ATOMIC_RELEASE);
+		}
+	}
+	pthread_mutex_unlock(&lock);
+	say("hakios: iris2: movie prepare %ux%u status %d\n", width, height, (int)status);
+	return status;
+}
+
+static CMSampleBufferRef
+movie_sample(CVPixelBufferRef pixels, CMTime pts, CMTime duration)
+{
+	OSType type = CVPixelBufferGetPixelFormatType(pixels);
+	if (type != '420v' || CVPixelBufferGetWidth(pixels) != movie.width ||
+	    CVPixelBufferGetHeight(pixels) != movie.height || CVPixelBufferGetPlaneCount(pixels) != 2) {
+		say("hakios: iris2: unsupported movie input %#x %zux%zu (expected %ux%u)\n", (unsigned)type,
+		    CVPixelBufferGetWidth(pixels), CVPixelBufferGetHeight(pixels), movie.width, movie.height);
+		return NULL;
+	}
+	if (device < 0 && (device = open(HAKIOS_IRIS_DEVICE, O_RDWR)) < 0) {
+		return NULL;
+	}
+	if (CVPixelBufferLockBaseAddress(pixels, kCVPixelBufferLock_ReadOnly)) {
+		return NULL;
+	}
+	struct hakios_iris_movie req = {
+		.y = (uintptr_t)CVPixelBufferGetBaseAddressOfPlane(pixels, 0),
+		.uv = (uintptr_t)CVPixelBufferGetBaseAddressOfPlane(pixels, 1),
+		.stride = (uint32_t)CVPixelBufferGetBytesPerRowOfPlane(pixels, 0),
+		.stride_uv = (uint32_t)CVPixelBufferGetBytesPerRowOfPlane(pixels, 1),
+		.session_id = movie.id, .width = movie.width, .height = movie.height, .fps = hakios_camera_target_fps(),
+		.output = (uintptr_t)movie.data, .capacity = HAKIOS_IRIS_MOVIE_MAX,
+	};
+	uint64_t t0 = mach_absolute_time();
+	int result = ioctl(device, HAKIOS_IRIS_MOVIE_FRAME, &req);
+	int error = errno;
+	uint64_t t1 = mach_absolute_time();
+	CVPixelBufferUnlockBaseAddress(pixels, kCVPixelBufferLock_ReadOnly);
+	if (result) {
+		say("hakios: iris2: movie frame %u (%ux%u) failed (%d)\n", movie.frames, movie.width, movie.height, error);
+		return NULL;
+	}
+	{
+		static mach_timebase_info_data_t tb;
+		if (tb.denom == 0) {
+			mach_timebase_info(&tb);
+		}
+		uint64_t dt = (t1 - t0) * tb.numer / tb.denom;
+		movie.enc_ns += dt;
+		if (dt > movie.enc_max_ns) {
+			movie.enc_max_ns = dt;
+		}
+	}
+	movie.id = req.session_id;
+	const uint8_t *units[64], *sets[3] = { NULL };
+	size_t lengths[64], sizes[3], bytes = 0;
+	unsigned count = nal_units(movie.data, req.bytes, units, lengths, 64);
+	bool picture = false;
+	for (unsigned i = 0; i < count; i++) {
+		if (lengths[i] < 2) {
+			return NULL;
+		}
+		unsigned kind = units[i][0] >> 1 & 63;
+		if (kind >= 32 && kind <= 34) {
+			sets[kind - 32] = units[i];
+			sizes[kind - 32] = lengths[i];
+			continue;
+		}
+		picture |= kind <= 31;
+		bytes += 4 + lengths[i];
+	}
+	if (!picture || count == 64) {
+		return NULL;
+	}
+	if (!movie.format && (!sets[0] || !sets[1] || !sets[2] ||
+	    CMVideoFormatDescriptionCreateFromHEVCParameterSets(NULL, 3, sets, sizes, 4, NULL, &movie.format))) {
+		return NULL;
+	}
+	if (!movie.frames) {
+		CMVideoDimensions size = CMVideoFormatDescriptionGetDimensions(movie.format);
+		if (size.width != (int32_t)movie.width || size.height != (int32_t)movie.height) {
+			say("hakios: iris2: unexpected HEVC dimensions %dx%d (expected %ux%u)\n",
+			    size.width, size.height, movie.width, movie.height);
+			return NULL;
+		}
+	}
+	CMBlockBufferRef block = NULL;
+	CMSampleBufferRef sample = NULL;
+	if (CMBlockBufferCreateWithMemoryBlock(NULL, NULL, bytes, NULL, NULL, 0, bytes,
+	    kCMBlockBufferAssureMemoryNowFlag, &block)) {
+		return NULL;
+	}
+	size_t at = 0;
+	for (unsigned i = 0; i < count; i++) {
+		unsigned kind = units[i][0] >> 1 & 63;
+		if (kind >= 32 && kind <= 34) {
+			continue;
+		}
+		uint32_t prefix = CFSwapInt32HostToBig((uint32_t)lengths[i]);
+		if (CMBlockBufferReplaceDataBytes(&prefix, block, at, 4) ||
+		    CMBlockBufferReplaceDataBytes(units[i], block, at + 4, lengths[i])) {
+			CFRelease(block);
+			return NULL;
+		}
+		at += 4 + lengths[i];
+	}
+	CMSampleTimingInfo timing = { duration, pts, pts };
+	OSStatus status = CMSampleBufferCreateReady(NULL, block, movie.format, 1, 1, &timing, 1, &bytes, &sample);
+	CFRelease(block);
+	return status ? NULL : sample;
+}
+
+static OSStatus
+movie_encode(void *encoder, void *request, CVPixelBufferRef pixels, CMTime pts, CMTime duration,
+    CFDictionaryRef props, uint32_t *flags)
+{
+	pthread_mutex_lock(&lock);
+	if (movie.encoder == encoder) {
+		void *session = movie.session;
+		CMSampleBufferRef sample = pixels ? movie_sample(pixels, pts, duration) : NULL;
+		if (sample) {
+			if (!movie.frames++) {
+				say("hakios: iris2: first hardware movie frame\n");
+			}
+			pthread_mutex_unlock(&lock);
+			OSStatus status = emit_frame(session, request, 0, 0, sample);
+			CFRelease(sample);
+			return status;
+		}
+		if (movie.frames) {
+			movie_release();
+			pthread_mutex_unlock(&lock);
+			return ENCODER_MALFUNCTION;
+		}
+		movie_release();
+	}
+	pthread_mutex_unlock(&lock);
+	return sw_movie_encode(encoder, request, pixels, pts, duration, props, flags);
+}
+
+static OSStatus
+movie_complete(void *encoder, void *until)
+{
+	pthread_mutex_lock(&lock);
+	if (movie.encoder == encoder) {
+		movie_release();
+	}
+	pthread_mutex_unlock(&lock);
+	return sw_movie_complete(encoder, until);
+}
+
 /* One tile of the stream as a sample with four-byte NAL lengths. */
 static CMSampleBufferRef
 tile_sample(unsigned tile)
@@ -487,6 +702,15 @@ hakios_iris_wrap_encoder(void *encoder, void (*log)(const char *, ...))
 			wrapped_vtable = malloc(sizeof(*wrapped_vtable));
 			if (copy != NULL && wrapped_vtable != NULL) {
 				memcpy(copy, derived, CLASS_BYTES);
+				emit_frame = (emit_fn)dlsym(vt, "VTEncoderSessionEmitEncodedFrame");
+				if (emit_frame && derived[1] && derived[2] && derived[3]) {
+					sw_movie_prepare = (movie_prepare_fn)derived[1];
+					sw_movie_encode = (movie_encode_fn)derived[2];
+					sw_movie_complete = (movie_complete_fn)derived[3];
+					copy[1] = (uintptr_t)movie_prepare;
+					copy[2] = (uintptr_t)movie_encode;
+					copy[3] = (uintptr_t)movie_complete;
+				}
 				software_prepare = (prepare_fn)derived[PREPARE_TILES / 8];
 				software_encode = (encode_fn)derived[ENCODE_TILE / 8];
 				copy[PREPARE_TILES / 8] = (uint64_t)(uintptr_t)wrapped_prepare;

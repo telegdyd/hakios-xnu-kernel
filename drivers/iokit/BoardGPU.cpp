@@ -2565,8 +2565,14 @@ HakiosGPUUserClient::surfaceBuffer(struct hakios_surface * request)
 	uint64_t mapped = round_page_64(size + 4 * (uint64_t)s->info.bytesPerRow) + PAGE_SIZE;
 
 	request->size = mapped;
-	request->offset = s->info.offset;
-	request->rowBytes = s->info.bytesPerRow;
+	/*
+	 * Multi-plane surfaces (CoreVideo '420f'/'420v') carry a synthetic top-level IOSurfaceBytesPerRow
+	 * (~allocSize / height, e.g. 2516 for 1654x1240 or 2884 for 1920x1080) while plane 0 holds the actual
+	 * luma stride (1664, 1920). ArcturusEngine's two-plane NV12 path (Texture::wrapTwoPlanes) uses
+	 * SurfaceInfo::rowBytes and offset as plane 0's pitch and start, so report plane 0's geometry here.
+	 */
+	request->offset = s->info.planeCount >= 2 ? s->planes[0].offset : s->info.offset;
+	request->rowBytes = s->info.planeCount >= 2 ? s->planes[0].bytesPerRow : s->info.bytesPerRow;
 	request->width = s->info.width;
 	request->height = s->info.height;
 	request->pixelFormat = s->info.pixelFormat;
@@ -2651,12 +2657,12 @@ HakiosGPUUserClient::clientSurfaceBuffer(MiniIOSurface * s, struct hakios_surfac
 		return kIOReturnNoMemory;
 	}
 	request->size = size;
-	request->offset = (uint32_t) (s->info.offset + shift);
+	request->offset = (uint32_t) ((s->info.planeCount >= 2 ? s->planes[0].offset : s->info.offset) + shift);
 	if (gGPUClientSnapshot && s->kpixels != NULL) {          /* (as the copy below will be) */
 		request->size = round_page_64(length + 4 * (uint64_t) s->info.bytesPerRow) + PAGE_SIZE;
-		request->offset = (uint32_t) s->info.offset;
+		request->offset = (uint32_t) (s->info.planeCount >= 2 ? s->planes[0].offset : s->info.offset);
 	}
-	request->rowBytes = s->info.bytesPerRow;
+	request->rowBytes = s->info.planeCount >= 2 ? s->planes[0].bytesPerRow : s->info.bytesPerRow;
 	request->width = s->info.width;
 	request->height = s->info.height;
 	request->pixelFormat = s->info.pixelFormat;

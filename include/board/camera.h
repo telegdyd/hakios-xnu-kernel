@@ -14,6 +14,7 @@
 #define _SYS_HAKIOS_CAMERA_H_
 
 #include <stdint.h>
+#include <sys/ioccom.h>
 
 #define HAKIOS_CAMERA_DEVICE           "/dev/hakios-camera"
 #define HAKIOS_CAMERA_MAGIC            "RWFRAME1"
@@ -68,6 +69,8 @@ enum {
 	HAKIOS_CAMERA_IQ = 5,          /* live IFE0 IQ: a: flags (HAKIOS_CAMERA_IQ_*), b: digital_gain_q12,
 	                                 * c: (wb_r_q12 & 0xffff) | (wb_b_q12 << 16), d: wb_g_q12;
 	                                 * optional 18-byte int16_t ccm_q7[9] follows when HAKIOS_CAMERA_IQ_CCM is set */
+	HAKIOS_CAMERA_IFE_SCALE = 6,   /* IFE FULL output size: a: width, b: height (0/0: boot default); fast-restarts session */
+	HAKIOS_CAMERA_FPS = 7,         /* target sensor frame rate: a: fps (e.g. 30 or 60, 0: default 30); fast-restarts session */
 };
 
 struct hakios_camera_command {
@@ -75,6 +78,21 @@ struct hakios_camera_command {
 	uint32_t        bytes;          /* of what follows this structure */
 	uint32_t        a, b, c, d;
 };
+
+#define HAKIOS_CAMERA_READ_CROP_16_9 (1u << 0) /* copy only the center 16:9 rows of IFE NV12 */
+
+struct hakios_camera_read {
+	uint64_t        header;         /* user pointer to struct hakios_camera_frame */
+	uint64_t        raw;            /* user pointer for RAW10, or 0 to skip RAW10 */
+	uint64_t        preview;        /* user pointer for IFE NV12, or 0 to skip NV12 */
+	uint32_t        header_size;
+	uint32_t        raw_size;
+	uint32_t        preview_size;
+	uint32_t        flags;
+	uint32_t        reserved;
+};
+
+#define HAKIOS_CAMERA_READ _IOWR('C', 1, struct hakios_camera_read)
 
 /* (the kernel and the Darwin side are built apart: what they exchange keeps its size, or both change together) */
 _Static_assert(sizeof(struct hakios_camera_frame) == 136, "a frame's header is 136 bytes");

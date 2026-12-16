@@ -28,7 +28,7 @@
  * (FigCaptureGetCaptureDeviceCreateFunction, which finds none here and fails after 8 s): the factory
  * +[BWFigCaptureDeviceVendor sharedCaptureDeviceVendorWithDefaultDeviceCreateFunction:] is given it when it
  * is given none. What the capture graph asks of hardware this phone has none of is refused or passed by,
- * as on 16.5 (see each below): video stabilization, the microphone of a capture session, the photograph's
+ * as on 16.5 (see each below): video stabilization, the photograph's
  * SIS bracket and noise reduction -- and on iOS 27 its unified bracketing (NRF), its HDR and its packed 10-bit
  * buffers, which leave the photograph the pipeline 16.5 had; and the software HEVC encoder is registered for HEIC
  * photographs.
@@ -365,34 +365,6 @@ no_stabilization(__unused id self, __unused SEL selector)
 	return 0;
 }
 
-/*
- * The microphone, which the capture stack has none of here: a session's audio source node's start comes
- * back with 'nope' (the HAL's "no such thing"), and the graph took that for the whole session's error.
- * That one error is swallowed: the node gives no sound and the rest -- the preview, the photograph -- runs.
- */
-#define ERROR_NO_SUCH_THING     1852797029      /* 'nope' */
-
-typedef BOOL (*start_fn)(id, SEL, id *);
-static start_fn original_audio_start;
-
-static BOOL
-audio_source_start(id self, SEL selector, id *error)
-{
-	BOOL started = original_audio_start(self, selector, error);
-	id made = error != NULL ? *error : NULL;
-	static bool said;
-
-	if (started || made == NULL || ((long (*)(id, SEL))objc_msgSend)(made, sel_registerName("code")) != ERROR_NO_SUCH_THING) {
-		return started;
-	}
-	*error = NULL;
-	if (!said) {
-		said = true;
-		say("hakios: cameracaptured: no capture audio on this phone: the session's audio source gives nothing\n");
-	}
-	return YES;
-}
-
 /* A photograph's quality prioritization, "speed" at the most: one frame, no SIS bracket nothing here fuses */
 typedef int (*int_getter)(id, SEL);
 static int_getter original_quality;
@@ -672,7 +644,7 @@ crossover_render(id self, __unused SEL selector, void *sample_buffer, __unused i
 	}
 }
 
-/* No sample buffer at all (the silent audio source's) is not passed on: nodes take it into arrays and abort */
+/* Never pass a null sample to nodes that insert it into an array. */
 typedef void (*emit_fn)(id, SEL, void *);
 static emit_fn original_emit;
 
@@ -808,11 +780,14 @@ camera_init(void)
 		return;
 	}
 	original_factory = (factory_fn)was;
+	/* Both scalers render the same uncorrected sensor crop. Requesting a
+	 * separate GDC path for WideBravo video prevents scaler assignment. */
+	replace("BWMultiStreamCameraSourceNodeConfiguration", "geometricDistortionCorrectionOnVideoCaptureOutputEnabled",
+	    "B@:", (IMP)no_bool, NULL);
+	replace("BWMultiStreamCameraSourceNodeConfiguration", "geometricDistortionCorrectionOnPreviewOutputEnabled",
+	    "B@:", (IMP)no_bool, NULL);
 	replace("FigVideoCaptureConnectionConfiguration", "videoStabilizationMethod", "i@:", (IMP)no_stabilization, NULL);
 	replace("FigVideoCaptureConnectionConfiguration", "videoStabilizationType", "i@:", (IMP)no_stabilization, NULL);
-	if (replace("BWAudioSourceNode", "start:", "B@:^@", (IMP)audio_source_start, &was)) {
-		original_audio_start = (start_fn)was;
-	}
 	if (replace("FigCaptureStillImageSettings", "qualityPrioritization", "i@:", (IMP)quality_prioritization, &was)) {
 		original_quality = (int_getter)was;
 	}

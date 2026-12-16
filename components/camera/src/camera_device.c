@@ -49,9 +49,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/sysctl.h>
 #include <sys/uio.h>
 #include <unistd.h>
+#ifdef __aarch64__
+#include <arm_neon.h>
+#endif
 #include "camera_isp.h"
 #include "camera_tap.h"
 
@@ -410,7 +414,7 @@ struct fmt {
 	bool            sifr;
 	int             fes_width, fes_height, crop_width, crop_height;
 };
-#define FORMATS 4
+#define FORMATS 5
 
 /* ---- the formats ----------------------------------------------------------------------------------- */
 
@@ -509,6 +513,8 @@ struct output {
 	bool            enabled;
 	void *          handler;                /* a block: ^(CVPixelBufferRef, CMTime) */
 	bool            said_shape;
+	bool            video_range;
+	uint32_t        last_w, last_h;
 	float           measured_bias;  /* most recent preview compensation sampled at the output */
 	uint64_t        delivered, refused;
 	uint64_t        render_ns, render_count;
@@ -558,14 +564,16 @@ static const struct camera {
 	{ false, false, "Back Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:0", 4.25, 1.8, 1.4, 68.0,
 	/* ("Photo" and its FES companion first: Camera.app's 12MP format takes the companion, whose still is 4032x3024) */
 	  { { 4224, 3168, 60, true, 0, 0, 4032, 3024 }, { 4224, 3168, 30, true, 2304, 1728, 4032, 3024 },
-	    { 4224, 3168, 30, true, 2304, 1728, 4224, 2376 }, { 4224, 2384, 60, true, 0, 0, 4224, 2376 } },
+	    { 4224, 3168, 30, true, 2304, 1728, 4224, 2376 }, { 4224, 2384, 60, true, 0, 0, 4224, 2376 },
+	    { 4224, 2384, 60, true, 2304, 1296, 0, 0 } },
 	  0x0503 },       /* N104's DefaultSensorIDs */
 	{ true, false, "Front Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:1", 2.71, 2.2, 1.0, 70.0,
 	  { { 4032, 3024, 30, true, 0, 0, 4032, 3024 }, { 4032, 3024, 30, true, 2112, 1584, 4032, 3024 },
 	    { 4032, 3024, 30, true, 2112, 1584, 4032, 2268 }, { 4032, 2272, 30, true, 0, 0, 4032, 2268 } }, 0x0514 },
 	{ false, true, "Back Ultra Wide Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:5", 1.54, 2.4, 1.0, 115.0,
 	  { { 4224, 3024, 30, true, 0, 0, 4032, 3024 }, { 4224, 3024, 30, true, 2304, 1648, 4032, 3024 },
-	    { 4224, 3024, 30, true, 2304, 1648, 4224, 2376 }, { 4224, 2384, 60, true, 0, 0, 4224, 2376 } }, 0x0372 },
+	    { 4224, 3024, 30, true, 2304, 1648, 4224, 2376 }, { 4224, 2384, 60, true, 0, 0, 4224, 2376 },
+	    { 4224, 2384, 60, true, 2304, 1296, 0, 0 } }, 0x0372 },
 #else
 	{ false, false, "Back Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:0", 4.0, 1.8, 1.22, 65.0,
 	  { { 4032, 3024, 30 }, { 4224, 2376, 60 } } },        /* "Photo", "Video-60" */
@@ -930,7 +938,11 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 		if (value != NULL && CFGetTypeID(value) == CFNumberGetTypeID()) {
 			CFNumberGetValue(value, kCFNumberDoubleType, &fps);
 		}
-		*(key_is(key, "MinimumFrameRate") ? &s->min_fps : &s->max_fps) = fps;
+		double *slot = key_is(key, "MinimumFrameRate") ? &s->min_fps : &s->max_fps;
+		if (slot == &s->max_fps && *slot != fps) {
+			say("stream: %s MaximumFrameRate %.1f -> %.1f", s->camera->name, *slot, fps);
+		}
+		*slot = fps;
 		say_once("stream: set", key, value);
 		return 0;
 	}
@@ -977,7 +989,9 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 				if (out->handler != NULL) {
 					CFRelease(out->handler);
 				}
-				out->handler = h != NULL ? (void *)CFRetain(h) : NULL;
+				/* Photo -> Video clears the old output with an explicit
+				 * CFNull before installing the new graph's block. */
+				out->handler = h != NULL && h != kCFNull ? (void *)CFRetain(h) : NULL;
 			}
 		}
 		free(keys);
@@ -1167,7 +1181,10 @@ struct icp_nv12_header {
 	char magic[8];
 	uint32_t width, height, stride, luma, chroma, reserved[3];
 };
-static bool icp_absent, still_from_icp, preview_hw_iq;
+static bool icp_absent, still_from_icp, preview_hw_iq, preview_from_shadow;
+static uint8_t *cpu_shadow;
+static size_t cpu_shadow_cap;
+static uint32_t cpu_shadow_w, cpu_shadow_h, cpu_shadow_pf;
 
 static int16_t
 ccm_to_q7(float v)
@@ -1272,7 +1289,81 @@ struct render_job {
 	volatile uint32_t done;         /* pieces finished (see the wait after dispatch_apply_f) */
 	const uint8_t *preview;
 	const uint8_t *preview_luma;
+	const uint8_t *preview_chroma;
+	uint8_t *shadow_y;
+	uint8_t *shadow_uv;
 };
+
+#ifdef __aarch64__
+static inline uint8x16x4_t
+neon_load4(const uint8_t *p)
+{
+	uint8x16x4_t t;
+	t.val[0] = vld1q_u8(p);
+	t.val[1] = vld1q_u8(p + 16);
+	t.val[2] = vld1q_u8(p + 32);
+	t.val[3] = vld1q_u8(p + 48);
+	return t;
+}
+
+static inline uint8x16_t
+neon_lut256(uint8x16_t idx, uint8x16x4_t t0, uint8x16x4_t t1, uint8x16x4_t t2, uint8x16x4_t t3)
+{
+	uint8x16_t r0 = vqtbl4q_u8(t0, idx);
+	uint8x16_t r1 = vqtbl4q_u8(t1, vsubq_u8(idx, vdupq_n_u8(64)));
+	uint8x16_t r2 = vqtbl4q_u8(t2, vsubq_u8(idx, vdupq_n_u8(128)));
+	uint8x16_t r3 = vqtbl4q_u8(t3, vsubq_u8(idx, vdupq_n_u8(192)));
+	return vorrq_u8(vorrq_u8(r0, r1), vorrq_u8(r2, r3));
+}
+
+static inline void
+neon_apply_lut256(const uint8_t *src, uint8_t *dst, uint32_t n, const uint8_t *lut,
+    uint8x16x4_t t0, uint8x16x4_t t1, uint8x16x4_t t2, uint8x16x4_t t3)
+{
+	uint32_t x = 0;
+	for (; x + 16 <= n; x += 16) {
+		vst1q_u8(dst + x, neon_lut256(vld1q_u8(src + x), t0, t1, t2, t3));
+	}
+	for (; x < n; x++) {
+		dst[x] = lut[src[x]];
+	}
+}
+
+static inline uint8x16_t
+neon_chroma_420v_vec(uint8x16_t v)
+{
+	uint8x8_t v224 = vdup_n_u8(224);
+	uint16x8_t v127 = vdupq_n_u16(127);
+	uint16x8_t v1 = vdupq_n_u16(1);
+	uint8x16_t v16 = vdupq_n_u8(16);
+	uint16x8_t lo = vmlal_u8(v127, vget_low_u8(v), v224);
+	uint16x8_t hi = vmlal_u8(v127, vget_high_u8(v), v224);
+	lo = vshrq_n_u16(vaddq_u16(vaddq_u16(lo, vshrq_n_u16(lo, 8)), v1), 8);
+	hi = vshrq_n_u16(vaddq_u16(vaddq_u16(hi, vshrq_n_u16(hi, 8)), v1), 8);
+	return vaddq_u8(vcombine_u8(vmovn_u16(lo), vmovn_u16(hi)), v16);
+}
+
+static inline void
+neon_apply_chroma_420v(const uint8_t *src, uint8_t *dst, uint32_t n, const uint8_t *clut)
+{
+	uint32_t x = 0;
+	for (; x + 16 <= n; x += 16) {
+		vst1q_u8(dst + x, neon_chroma_420v_vec(vld1q_u8(src + x)));
+	}
+	for (; x < n; x++) {
+		dst[x] = clut[src[x]];
+	}
+}
+#endif
+
+static uint32_t g_target_fps = 30;
+extern bool hakios_iris_movie_active(void);
+
+uint32_t
+hakios_camera_target_fps(void)
+{
+	return __atomic_load_n(&g_target_fps, __ATOMIC_ACQUIRE);
+}
 
 /* Resize the paired IFE NV12 frame into the graph's own buffer. Chroma is sampled as UV pairs. */
 static void
@@ -1300,8 +1391,30 @@ render_preview(const struct render_job *j, const uint8_t *preview, uint32_t firs
 	float zoom = fmaxf(1.0f, j->isp->zoom);
 	cw = (uint32_t)fmaxf(2.0f, cw / zoom) & ~1u;
 	ch = (uint32_t)fmaxf(2.0f, ch / zoom) & ~1u;
+	if (!j->still && zoom <= 1.01f && cw >= j->width && ch >= j->height &&
+	    cw * 15u <= j->width * 16u && ch * 15u <= j->height * 16u) {
+		/* Avoid 1.04x nearest-neighbor aliasing (e.g. 4000x2250 -> 3840x2160): exact 1:1 center crop. */
+		cw = j->width;
+		ch = j->height;
+	}
 	uint32_t x0 = ((sw - cw) / 2) & ~1u, y0 = ((sh - ch) / 2) & ~1u;
-	bool limited = j->format == PF_420V;
+	const uint8_t *ylut = j->preview_luma;
+	const uint8_t *clut = j->preview_chroma;
+	const bool turned = j->isp->turned;
+	uint8_t line[8192];
+	uint16_t xmap[8192];
+	const bool use_line = j->width <= sizeof(line);
+#ifdef __aarch64__
+	uint16_t vbase[512];
+	uint8x16_t vshuf[512];
+	uint8x16x4_t yt0, yt1, yt2, yt3;
+	if (ylut) {
+		yt0 = neon_load4(ylut);
+		yt1 = neon_load4(ylut + 64);
+		yt2 = neon_load4(ylut + 128);
+		yt3 = neon_load4(ylut + 192);
+	}
+#endif
 
 	for (unsigned plane = 0; plane < 2; plane++) {
 		uint32_t scale = 1u << plane;
@@ -1311,30 +1424,298 @@ render_preview(const struct render_job *j, const uint8_t *preview, uint32_t firs
 		uint8_t *dst = CVPixelBufferGetBaseAddressOfPlane(j->pb, plane);
 		size_t dst_stride = CVPixelBufferGetBytesPerRowOfPlane(j->pb, plane);
 		const uint8_t *src = preview + (plane ? (size_t)stride * sh : 0) + (size_t)(y0 / scale) * stride + x0;
+		if (src_w == w && src_h == h && !turned && dst_stride == stride &&
+		    (plane == 0 ? !ylut : !clut)) {
+			uint32_t y0_p = first / scale, y1_p = end / scale;
+			memcpy(dst + (size_t)y0_p * dst_stride, src + (size_t)y0_p * stride,
+			    (size_t)(y1_p - y0_p) * dst_stride);
+			continue;
+		}
+		const bool have_xmap = use_line && (src_w != w || turned);
+		if (have_xmap) {
+			if (!turned) {
+				for (uint32_t x = 0, sx_fp = dx / 2; x < w; x++, sx_fp += dx) {
+					xmap[x] = (uint16_t)(sx_fp >> 16);
+				}
+			} else {
+				for (uint32_t x = 0, sx_fp = dx / 2; x < w; x++, sx_fp += dx) {
+					xmap[x] = (uint16_t)(src_w - 1 - (sx_fp >> 16));
+				}
+			}
+		}
+#ifdef __aarch64__
+		uint32_t neon_mode = 0, neon_blocks = 0;
+		if (have_xmap && !turned && src_w <= w * 2u) {
+			neon_mode = src_w <= w ? 1u : 2u;
+			uint32_t max_span = neon_mode == 1u ? 15u : 31u;
+			uint32_t load_bytes = neon_mode == 1u ? 16u : 32u;
+			if (plane == 0) {
+				uint32_t nb = w / 16u;
+				if (nb > 512u) {
+					nb = 512u;
+				}
+				for (uint32_t b = 0; b < nb; b++) {
+					uint32_t x = b * 16u;
+					uint32_t base = xmap[x];
+					uint32_t last = xmap[x + 15u];
+					if (base + load_bytes > src_w || last - base > max_span) {
+						break;
+					}
+					uint8_t idx[16];
+					for (uint32_t k = 0; k < 16u; k++) {
+						idx[k] = (uint8_t)(xmap[x + k] - base);
+					}
+					vbase[b] = (uint16_t)base;
+					vshuf[b] = vld1q_u8(idx);
+					neon_blocks = b + 1u;
+				}
+			} else {
+				uint32_t nb = w / 8u;
+				if (nb > 512u) {
+					nb = 512u;
+				}
+				for (uint32_t b = 0; b < nb; b++) {
+					uint32_t x = b * 8u;
+					uint32_t base = (uint32_t)xmap[x] * 2u;
+					uint32_t last = (uint32_t)xmap[x + 7u] * 2u + 1u;
+					if (base + load_bytes > src_w * 2u || last - base > max_span) {
+						break;
+					}
+					uint8_t idx[16];
+					for (uint32_t k = 0; k < 8u; k++) {
+						uint8_t off = (uint8_t)((uint32_t)xmap[x + k] * 2u - base);
+						idx[2u * k] = off;
+						idx[2u * k + 1u] = (uint8_t)(off + 1u);
+					}
+					vbase[b] = (uint16_t)base;
+					vshuf[b] = vld1q_u8(idx);
+					neon_blocks = b + 1u;
+				}
+			}
+		}
+#endif
+		uint32_t prev_sy = UINT32_MAX;
+		const uint8_t *prev_out = NULL;
 		for (uint32_t y = first / scale; y < end / scale; y++) {
 			uint32_t sy = y * src_h / h;
-			if (j->isp->turned) {
+			if (turned) {
 				sy = src_h - 1 - sy;
 			}
-			const uint8_t *row = src + (size_t)sy * stride;
 			uint8_t *out = dst + (size_t)y * dst_stride;
-			if (src_w == w && !j->isp->turned && (plane ? !limited : !j->preview_luma)) {
-				memcpy(out, row, j->width);
+			if (sy == prev_sy && prev_out != NULL) {
+				memcpy(out, prev_out, j->width);
 				continue;
 			}
-			for (uint32_t x = 0, sx_fp = dx / 2; x < w; x++, sx_fp += dx) {
-				uint32_t sx = sx_fp >> 16;
-				if (j->isp->turned) {
-					sx = src_w - 1 - sx;
-				}
+			const uint8_t *row = src + (size_t)sy * stride;
+			prev_sy = sy;
+			prev_out = out;
+			if (src_w == w && !turned) {
 				if (plane == 0) {
-					unsigned v = row[sx];
-					out[x] = j->preview_luma ? j->preview_luma[v] : (uint8_t)v;
+					if (!ylut) {
+						memcpy(out, row, j->width);
+					} else {
+#ifdef __aarch64__
+						neon_apply_lut256(row, out, w, ylut, yt0, yt1, yt2, yt3);
+#else
+						for (uint32_t x = 0; x < w; x++) {
+							out[x] = ylut[row[x]];
+						}
+#endif
+					}
 				} else {
-					unsigned u = row[2 * sx], v = row[2 * sx + 1];
-					out[2 * x] = limited ? (uint8_t)(16 + (224 * u + 127) / 255) : (uint8_t)u;
-					out[2 * x + 1] = limited ? (uint8_t)(16 + (224 * v + 127) / 255) : (uint8_t)v;
+					if (!clut) {
+						memcpy(out, row, j->width);
+					} else {
+#ifdef __aarch64__
+						neon_apply_chroma_420v(row, out, w * 2, clut);
+#else
+						for (uint32_t x = 0; x < w * 2; x++) {
+							out[x] = clut[row[x]];
+						}
+#endif
+					}
 				}
+				continue;
+			}
+#ifdef __aarch64__
+			if (neon_blocks > 0) {
+				if (plane == 0) {
+					if (neon_mode == 1u) {
+						if (!ylut) {
+							for (uint32_t b = 0; b < neon_blocks; b++) {
+								vst1q_u8(out + b * 16u, vqtbl1q_u8(vld1q_u8(row + vbase[b]), vshuf[b]));
+							}
+						} else {
+							for (uint32_t b = 0; b < neon_blocks; b++) {
+								uint8x16_t v = vqtbl1q_u8(vld1q_u8(row + vbase[b]), vshuf[b]);
+								vst1q_u8(out + b * 16u, neon_lut256(v, yt0, yt1, yt2, yt3));
+							}
+						}
+					} else {
+						if (!ylut) {
+							for (uint32_t b = 0; b < neon_blocks; b++) {
+								uint8x16x2_t s2;
+								s2.val[0] = vld1q_u8(row + vbase[b]);
+								s2.val[1] = vld1q_u8(row + vbase[b] + 16u);
+								vst1q_u8(out + b * 16u, vqtbl2q_u8(s2, vshuf[b]));
+							}
+						} else {
+							for (uint32_t b = 0; b < neon_blocks; b++) {
+								uint8x16x2_t s2;
+								s2.val[0] = vld1q_u8(row + vbase[b]);
+								s2.val[1] = vld1q_u8(row + vbase[b] + 16u);
+								uint8x16_t v = vqtbl2q_u8(s2, vshuf[b]);
+								vst1q_u8(out + b * 16u, neon_lut256(v, yt0, yt1, yt2, yt3));
+							}
+						}
+					}
+					for (uint32_t x = neon_blocks * 16u; x < w; x++) {
+						out[x] = ylut ? ylut[row[xmap[x]]] : row[xmap[x]];
+					}
+				} else {
+					if (neon_mode == 1u) {
+						if (!clut) {
+							for (uint32_t b = 0; b < neon_blocks; b++) {
+								vst1q_u8(out + b * 16u, vqtbl1q_u8(vld1q_u8(row + vbase[b]), vshuf[b]));
+							}
+						} else {
+							for (uint32_t b = 0; b < neon_blocks; b++) {
+								uint8x16_t v = vqtbl1q_u8(vld1q_u8(row + vbase[b]), vshuf[b]);
+								vst1q_u8(out + b * 16u, neon_chroma_420v_vec(v));
+							}
+						}
+					} else {
+						if (!clut) {
+							for (uint32_t b = 0; b < neon_blocks; b++) {
+								uint8x16x2_t s2;
+								s2.val[0] = vld1q_u8(row + vbase[b]);
+								s2.val[1] = vld1q_u8(row + vbase[b] + 16u);
+								vst1q_u8(out + b * 16u, vqtbl2q_u8(s2, vshuf[b]));
+							}
+						} else {
+							for (uint32_t b = 0; b < neon_blocks; b++) {
+								uint8x16x2_t s2;
+								s2.val[0] = vld1q_u8(row + vbase[b]);
+								s2.val[1] = vld1q_u8(row + vbase[b] + 16u);
+								uint8x16_t v = vqtbl2q_u8(s2, vshuf[b]);
+								vst1q_u8(out + b * 16u, neon_chroma_420v_vec(v));
+							}
+						}
+					}
+					for (uint32_t x = neon_blocks * 8u; x < w; x++) {
+						uint32_t sx = xmap[x];
+						out[2u * x] = clut ? clut[row[2u * sx]] : row[2u * sx];
+						out[2u * x + 1u] = clut ? clut[row[2u * sx + 1u]] : row[2u * sx + 1u];
+					}
+				}
+				continue;
+			}
+#endif
+			uint8_t *buf = use_line ? line : out;
+			if (plane == 0) {
+				if (have_xmap) {
+					if (!ylut) {
+						uint32_t x = 0;
+						for (; x + 8 <= w; x += 8) {
+							out[x] = row[xmap[x]];
+							out[x + 1] = row[xmap[x + 1]];
+							out[x + 2] = row[xmap[x + 2]];
+							out[x + 3] = row[xmap[x + 3]];
+							out[x + 4] = row[xmap[x + 4]];
+							out[x + 5] = row[xmap[x + 5]];
+							out[x + 6] = row[xmap[x + 6]];
+							out[x + 7] = row[xmap[x + 7]];
+						}
+						for (; x < w; x++) {
+							out[x] = row[xmap[x]];
+						}
+					} else {
+						uint32_t x = 0;
+						for (; x + 8 <= w; x += 8) {
+							buf[x] = row[xmap[x]];
+							buf[x + 1] = row[xmap[x + 1]];
+							buf[x + 2] = row[xmap[x + 2]];
+							buf[x + 3] = row[xmap[x + 3]];
+							buf[x + 4] = row[xmap[x + 4]];
+							buf[x + 5] = row[xmap[x + 5]];
+							buf[x + 6] = row[xmap[x + 6]];
+							buf[x + 7] = row[xmap[x + 7]];
+						}
+						for (; x < w; x++) {
+							buf[x] = row[xmap[x]];
+						}
+#ifdef __aarch64__
+						neon_apply_lut256(buf, out, w, ylut, yt0, yt1, yt2, yt3);
+#else
+						for (uint32_t i = 0; i < w; i++) {
+							out[i] = ylut[buf[i]];
+						}
+#endif
+					}
+					continue;
+				}
+				for (uint32_t x = 0, sx_fp = dx / 2; x < w; x++, sx_fp += dx) {
+					uint32_t sx = turned ? src_w - 1 - (sx_fp >> 16) : (sx_fp >> 16);
+					unsigned v = row[sx];
+					buf[x] = ylut ? ylut[v] : (uint8_t)v;
+				}
+			} else {
+				const uint16_t *row16 = (const uint16_t *)row;
+				uint16_t *buf16 = (uint16_t *)buf;
+				if (have_xmap) {
+					if (!clut) {
+						uint16_t *out16 = (uint16_t *)out;
+						uint32_t x = 0;
+						for (; x + 8 <= w; x += 8) {
+							out16[x] = row16[xmap[x]];
+							out16[x + 1] = row16[xmap[x + 1]];
+							out16[x + 2] = row16[xmap[x + 2]];
+							out16[x + 3] = row16[xmap[x + 3]];
+							out16[x + 4] = row16[xmap[x + 4]];
+							out16[x + 5] = row16[xmap[x + 5]];
+							out16[x + 6] = row16[xmap[x + 6]];
+							out16[x + 7] = row16[xmap[x + 7]];
+						}
+						for (; x < w; x++) {
+							out16[x] = row16[xmap[x]];
+						}
+					} else {
+						uint32_t x = 0;
+						for (; x + 8 <= w; x += 8) {
+							buf16[x] = row16[xmap[x]];
+							buf16[x + 1] = row16[xmap[x + 1]];
+							buf16[x + 2] = row16[xmap[x + 2]];
+							buf16[x + 3] = row16[xmap[x + 3]];
+							buf16[x + 4] = row16[xmap[x + 4]];
+							buf16[x + 5] = row16[xmap[x + 5]];
+							buf16[x + 6] = row16[xmap[x + 6]];
+							buf16[x + 7] = row16[xmap[x + 7]];
+						}
+						for (; x < w; x++) {
+							buf16[x] = row16[xmap[x]];
+						}
+#ifdef __aarch64__
+						neon_apply_chroma_420v(buf, out, w * 2, clut);
+#else
+						for (uint32_t i = 0; i < w * 2; i++) {
+							out[i] = clut[buf[i]];
+						}
+#endif
+					}
+					continue;
+				}
+				for (uint32_t x = 0, sx_fp = dx / 2; x < w; x++, sx_fp += dx) {
+					uint32_t sx = turned ? src_w - 1 - (sx_fp >> 16) : (sx_fp >> 16);
+					if (clut) {
+						buf[2 * x] = clut[row[sx * 2]];
+						buf[2 * x + 1] = clut[row[sx * 2 + 1]];
+					} else {
+						buf16[x] = row16[sx];
+					}
+				}
+			}
+			if (use_line) {
+				memcpy(out, buf, j->width);
 			}
 		}
 	}
@@ -1393,6 +1774,19 @@ render_piece(void *context, size_t i)
 		isp_render_still_nv12(j->isp, j->f, j->raw, CVPixelBufferGetBaseAddressOfPlane(j->pb, 0),
 		    CVPixelBufferGetBytesPerRowOfPlane(j->pb, 0), CVPixelBufferGetBaseAddressOfPlane(j->pb, 1),
 		    CVPixelBufferGetBytesPerRowOfPlane(j->pb, 1), j->width, j->height, first, end, j->format == PF_420V);
+	} else if (j->shadow_y != NULL) {
+		isp_render_nv12(j->isp, j->f, j->raw, j->shadow_y, j->width, j->shadow_uv, j->width,
+		    j->width, j->height, first, end, j->format == PF_420V);
+		uint8_t *dy = CVPixelBufferGetBaseAddressOfPlane(j->pb, 0);
+		size_t dys = CVPixelBufferGetBytesPerRowOfPlane(j->pb, 0);
+		for (uint32_t row = first; row < end && row < j->height; row++) {
+			memcpy(dy + (size_t)row * dys, j->shadow_y + (size_t)row * j->width, j->width);
+		}
+		uint8_t *duv = CVPixelBufferGetBaseAddressOfPlane(j->pb, 1);
+		size_t duvs = CVPixelBufferGetBytesPerRowOfPlane(j->pb, 1);
+		for (uint32_t row = first / 2; row < end / 2 && row < j->height / 2; row++) {
+			memcpy(duv + (size_t)row * duvs, j->shadow_uv + (size_t)row * j->width, j->width);
+		}
 	} else {
 		isp_render_nv12(j->isp, j->f, j->raw, CVPixelBufferGetBaseAddressOfPlane(j->pb, 0), CVPixelBufferGetBytesPerRowOfPlane(j->pb, 0),
 		    CVPixelBufferGetBaseAddressOfPlane(j->pb, 1), CVPixelBufferGetBytesPerRowOfPlane(j->pb, 1), j->width, j->height, first, end,
@@ -1492,6 +1886,9 @@ typedef void (^pixel_buffer_handler)(CVPixelBufferRef, CMTime);
 static void
 let_go(struct output *out)
 {
+	out->video_range = false;
+	out->last_w = 0;
+	out->last_h = 0;
 	for (unsigned i = 0; i < HELD; i++) {
 		if (out->held[i] != NULL) {
 			CVPixelBufferRelease(out->held[i]);
@@ -1582,8 +1979,11 @@ deliver(struct stream *s, struct output *out, const struct isp *isp, const struc
 		return false;
 	}
 	pf = CVPixelBufferGetPixelFormatType(pb);
+	out->video_range = pf == PF_420V;
 	width = (uint32_t)CVPixelBufferGetWidth(pb);
 	height = (uint32_t)CVPixelBufferGetHeight(pb);
+	out->last_w = width;
+	out->last_h = height;
 	if (width == 0 || height == 0 || (pf != PF_420F && pf != PF_420V && pf != PF_BGRA)) {
 		if (out->delivered == 0 && out->said_shape == false) {
 			out->said_shape = true;
@@ -1622,9 +2022,17 @@ deliver(struct stream *s, struct output *out, const struct isp *isp, const struc
 	 */
 	const bool letterbox = false;
 	(void)letterbox_preview;
-	const bool sw_digital = !still_from_icp && !preview_hw_iq && isp->digital != 1;
+	const bool sw_digital = !still_from_icp && !preview_from_shadow && !preview_hw_iq && isp->digital != 1;
 	uint8_t luma[256];
-	bool remap = use_preview && (sw_digital || pf == PF_420V);
+	static uint8_t chroma_420v[256];
+	static bool chroma_420v_ready;
+	if (use_preview && !preview_from_shadow && pf == PF_420V && !chroma_420v_ready) {
+		for (unsigned i = 0; i < 256; i++) {
+			chroma_420v[i] = (uint8_t)(16 + (224 * i + 127) / 255);
+		}
+		chroma_420v_ready = true;
+	}
+	bool remap = use_preview && !preview_from_shadow && (sw_digital || pf == PF_420V);
 	if (remap) {
 		/* the IFE's luma is gamma encoded already: the digital gain approximated in linear light */
 		for (unsigned i = 0; i < sizeof(luma); i++) {
@@ -1652,29 +2060,59 @@ deliver(struct stream *s, struct output *out, const struct isp *isp, const struc
 		still_isp.turned = !isp->turned;
 		render_isp = &still_isp;
 	}
+	uint8_t *shadow_y = NULL, *shadow_uv = NULL;
+	if (!use_preview && !still && out == &s->out[0] && (pf == PF_420V || pf == PF_420F) &&
+	    !(width & 1) && !(height & 1) &&
+	    s->out[1].handler != NULL && s->out[1].config != NULL && s->out[1].enabled) {
+		size_t need = (size_t)width * height * 3 / 2;
+		if (need > cpu_shadow_cap) {
+			uint8_t *nb = realloc(cpu_shadow, need);
+			if (nb != NULL) {
+				cpu_shadow = nb;
+				cpu_shadow_cap = need;
+			}
+		}
+		if (cpu_shadow != NULL && cpu_shadow_cap >= need) {
+			shadow_y = cpu_shadow;
+			shadow_uv = cpu_shadow + (size_t)width * height;
+			cpu_shadow_w = width;
+			cpu_shadow_h = height;
+			cpu_shadow_pf = pf;
+		}
+	}
 	struct render_job job = { .isp = render_isp, .f = f, .raw = raw, .pb = pb, .format = pf, .width = width, .height = height,
-	    .pieces = 8, .still = still && pf != PF_BGRA, .letterbox = letterbox,
-	    .preview = use_preview ? preview : NULL, .preview_luma = remap ? luma : NULL };
+	    .pieces = height >= 48 ? 24 : 8, .still = still && pf != PF_BGRA, .letterbox = letterbox,
+	    .preview = use_preview ? preview : NULL, .preview_luma = remap ? luma : NULL,
+	    .preview_chroma = (use_preview && !preview_from_shadow && pf == PF_420V) ? chroma_420v : NULL,
+	    .shadow_y = shadow_y, .shadow_uv = shadow_uv };
 	uint64_t began = mach_absolute_time();
 
-	dispatch_apply_f(job.pieces, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), &job, render_piece);
-	/*
-	 * Under iOS 27 here the preview showed the picture in bands, the rest of each frame black, at 6.5 frames a second;
-	 * with one piece the whole picture, at 0.9. The pieces now count themselves, each with a release as it ends and
-	 * this thread with an acquire, and wait here if any is not done: with that the whole picture shows, at 8 a second
-	 * (logs/085827-run.log in hakios-sm7325) -- and the wait was never needed, dispatch_apply_f came back with every
-	 * piece done. What the bands were is then the order of the pieces' writes as the frame's next readers see them,
-	 * the window server and the kernel's display reading the same pages; the release and acquire put them in order.
-	 */
-	for (unsigned waited = 0; __atomic_load_n(&job.done, __ATOMIC_ACQUIRE) < job.pieces && waited < 1000; waited++) {
-		static int told;
+	if (use_preview && !letterbox) {
+		/*
+		 * Run the NEON / memcpy IFE preview path directly on the camera worker thread to avoid
+		 * 24-slice GCD wakeup & barrier stalls during video recording (especially 1080p60 / 4K30).
+		 */
+		render_preview(&job, job.preview, 0, job.height);
+	} else {
+		dispatch_apply_f(job.pieces, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), &job, render_piece);
+		/*
+		 * Under iOS 27 here the preview showed the picture in bands, the rest of each frame black, at 6.5 frames a second;
+		 * with one piece the whole picture, at 0.9. The pieces now count themselves, each with a release as it ends and
+		 * this thread with an acquire, and wait here if any is not done: with that the whole picture shows, at 8 a second
+		 * (logs/085827-run.log in hakios-sm7325) -- and the wait was never needed, dispatch_apply_f came back with every
+		 * piece done. What the bands were is then the order of the pieces' writes as the frame's next readers see them,
+		 * the window server and the kernel's display reading the same pages; the release and acquire put them in order.
+		 */
+		for (unsigned waited = 0; __atomic_load_n(&job.done, __ATOMIC_ACQUIRE) < job.pieces && waited < 1000; waited++) {
+			static int told;
 
-		if (waited == 0 && !told) {
-			told = 1;
-			say("%s: dispatch_apply came back with %u of %u pieces done: the rest waited for", out->name,
-			    __atomic_load_n(&job.done, __ATOMIC_ACQUIRE), job.pieces);
+			if (waited == 0 && !told) {
+				told = 1;
+				say("%s: dispatch_apply came back with %u of %u pieces done: the rest waited for", out->name,
+				    __atomic_load_n(&job.done, __ATOMIC_ACQUIRE), job.pieces);
+			}
+			usleep(200);
 		}
-		usleep(200);
 	}
 	{
 		static mach_timebase_info_data_t tb;
@@ -2307,12 +2745,15 @@ worker(void *context)
 	struct stream *s = stream_of(o);
 	struct hakios_camera_frame head;
 	struct isp isp;
-	struct isp_stats st;
+	struct isp_stats st = { 0 }, preview_stats = { 0 };
 	uint8_t *buffer = NULL;
-	size_t bytes = 0;
+	uint64_t prof_read = 0, prof_isp = 0, prof_deliv = 0, prof_frames = 0;
+	size_t bytes = 0, raw_cap = 0, preview_cap = 0;
 	uint32_t tuned_for = ~0u;
 	uint32_t switched_to = HAKIOS_CAMERA_NONE;
-	bool has_preview = false, preview_using_raw = false;
+	uint32_t ife_scale_sent = 0;
+	uint32_t fps_sent = 30u;
+	bool has_preview = false, preview_using_raw = false, ioctl_read_ok = true;
 	struct ife_iq_state ife_iq = { 0 };
 	float lux = -1, cct = -1;
 	struct af af = { 0 };
@@ -2324,6 +2765,7 @@ worker(void *context)
 	int device = open(HAKIOS_CAMERA_DEVICE, O_RDWR), failures = 0;
 
 	pthread_setname_np("hakios-camera");
+	pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
 	if (device < 0) {
 		if (errno == EIO) {
 			__atomic_store_n(&kernel_fault, true, __ATOMIC_RELEASE);
@@ -2390,25 +2832,106 @@ worker(void *context)
 				failures++;
 				continue;
 			}
-			bytes = head.header_bytes + (size_t)head.stride * head.height;
+			raw_cap = (size_t)head.stride * head.height;
+			preview_cap = 0;
+			has_preview = false;
 			if (head.preview_width >= 2 && !(head.preview_width & 1) && head.preview_height >= 2 &&
 			    !(head.preview_height & 1) && head.preview_stride >= head.preview_width) {
-				bytes += (size_t)head.preview_stride * head.preview_height * 3 / 2;
+				size_t pbytes = (size_t)head.preview_stride * head.preview_height * 3 / 2;
+				size_t max_ife = (size_t)4096 * 3008 * 3 / 2;
+				preview_cap = pbytes > max_ife ? pbytes : max_ife;
 				has_preview = true;
 			}
+			bytes = head.header_bytes + raw_cap + preview_cap;
 			buffer = malloc(bytes);
 			if (buffer == NULL) {
 				say("could not allocate %zu bytes for a camera frame", bytes);
 				break;
 			}
-			if (buffer == NULL) {
-				say("no memory for a frame of %zu bytes", bytes);
-				break;
-			}
 			say("frames of %ux%u from the kernel (the %s)", head.width, head.height, active->camera->name);
 			continue;
 		}
-		n = read(device, buffer, bytes);
+		pthread_mutex_lock(&active->lock);
+		bool graph_now = active->graph_running;
+		uint32_t out0_w = active->out[0].last_w, out0_h = active->out[0].last_h;
+		unsigned stills_now = active->stills_wanted + active->flash_stills;
+		double max_fps_now = active->max_fps;
+		pthread_mutex_unlock(&active->lock);
+		pthread_mutex_lock(&s->controls_lock);
+		bool af_now_peek = s->af_now;
+		pthread_mutex_unlock(&s->controls_lock);
+
+		uint32_t want_fps = (!active->camera->front && !active->camera->super_wide && max_fps_now >= 50.0) ? 60u : 30u;
+		__atomic_store_n(&g_target_fps, want_fps, __ATOMIC_RELEASE);
+		if (has_preview && head.width == 4000 && head.height == 3008 && graph_now && out0_w > 0) {
+			if (fps_sent != want_fps) {
+				struct hakios_camera_command fc = {
+					.command = HAKIOS_CAMERA_FPS, .a = want_fps,
+				};
+				if (write(device, &fc, sizeof(fc)) == (ssize_t)sizeof(fc)) {
+					say("stream: requesting %u fps sensor mode (max_fps=%.1f)", want_fps, max_fps_now);
+					fps_sent = want_fps;
+				}
+			}
+			uint32_t want_w, want_h;
+			if (stills_now == 0 && out0_w <= 1920) {
+				want_w = 1920u;
+				want_h = 1440u;
+			} else if (stills_now == 0 && out0_w <= 2304) {
+				want_w = 2304u;
+				want_h = 1728u;
+			} else {
+				want_w = 4000u;
+				want_h = 3008u;
+			}
+			if (ife_scale_sent != want_w) {
+				struct hakios_camera_command sc = {
+					.command = HAKIOS_CAMERA_IFE_SCALE, .a = want_w, .b = want_h,
+				};
+				if (write(device, &sc, sizeof(sc)) == (ssize_t)sizeof(sc)) {
+					ife_scale_sent = want_w;
+				}
+			}
+		}
+
+		bool recording_now = hakios_iris_movie_active();
+		unsigned a3_stride = recording_now ? (want_fps >= 50u ? 60u : 30u) : (want_fps >= 50u ? 30u : 15u);
+		bool next_3a = !graph_now || s->frames < 15 || af_now_peek || stills_now > 0 || (s->frames % a3_stride) == 0;
+		bool want_raw = !has_preview || !ife_iq.sent || preview_using_raw || next_3a || stills_now > 0;
+		bool crop_16_9 = has_preview && stills_now == 0 &&
+		    out0_w > 0 && out0_h > 0 && out0_w * 9 == out0_h * 16;
+		bool got_raw = true;
+
+		uint64_t t0 = mach_absolute_time();
+		if (ioctl_read_ok) {
+			struct hakios_camera_read req = {
+				.header = (uintptr_t)buffer,
+				.raw = want_raw ? (uintptr_t)(buffer + head.header_bytes) : 0,
+				.preview = has_preview ? (uintptr_t)(buffer + head.header_bytes + raw_cap) : 0,
+				.header_size = (uint32_t)head.header_bytes,
+				.raw_size = want_raw ? (uint32_t)raw_cap : 0,
+				.preview_size = has_preview ? (uint32_t)preview_cap : 0,
+				.flags = crop_16_9 ? HAKIOS_CAMERA_READ_CROP_16_9 : 0,
+			};
+			if (ioctl(device, HAKIOS_CAMERA_READ, &req) == 0) {
+				n = (ssize_t)bytes;
+				got_raw = want_raw;
+			} else if (errno == ENOTTY) {
+				ioctl_read_ok = false;
+				n = read(device, buffer, head.header_bytes + raw_cap +
+				    (has_preview ? (size_t)head.preview_stride * head.preview_height * 3 / 2 : 0));
+			} else {
+				n = -1;
+			}
+		} else {
+			size_t rbytes = head.header_bytes + raw_cap +
+			    (has_preview ? (size_t)head.preview_stride * head.preview_height * 3 / 2 : 0);
+			n = read(device, buffer, rbytes);
+			if (n == (ssize_t)rbytes) {
+				n = (ssize_t)bytes;
+			}
+		}
+		uint64_t t1 = mach_absolute_time();
 
 		const struct hakios_camera_frame *f = (const void *)buffer;
 
@@ -2436,7 +2959,7 @@ worker(void *context)
 		failures = 0;
 
 		const uint8_t *raw = buffer + f->header_bytes;
-		const uint8_t *preview = has_preview ? raw + (size_t)f->stride * f->height : NULL;
+		const uint8_t *preview = has_preview ? raw + raw_cap : NULL;
 		bool native_ife = preview != NULL && f->preview_width == f->width && f->preview_height == f->height;
 		struct hakios_camera_command c;
 
@@ -2480,6 +3003,8 @@ worker(void *context)
 			free(buffer);
 			buffer = NULL;
 			has_preview = false;
+			ife_scale_sent = 0;
+			fps_sent = 30u;
 			memset(&ife_iq, 0, sizeof(ife_iq));
 			switched_to = want;
 			continue;
@@ -2503,30 +3028,34 @@ worker(void *context)
 			}
 		}
 
-		isp_measure(&isp, f, raw, ae_spot ? window : NULL, &st);
-		struct isp_stats preview_stats = { 0 };
-		if (preview != NULL) {
-			isp_measure_preview(&isp, f, preview, ae_spot ? window : NULL, &preview_stats);
-			if (ife_iq.sent) {
-				preview_using_raw = false;
-			} else {
-				bool overbright = isp_preview_overbright(&st, &preview_stats, preview_using_raw);
-				if (overbright != preview_using_raw) {
-					say("preview: switching to %s (IFE/RAW10 mean %.0f/%.0f, near white %.1f%%/%.1f%%)",
-					    overbright ? "RAW10" : "IFE", preview_stats.mean[1], st.mean[1], 100 * preview_stats.near_white,
-					    100 * st.near_white);
-					preview_using_raw = overbright;
+		bool run_3a = got_raw && (!active->graph_running || s->frames < 15 || af_now ||
+		    active->stills_wanted > 0 || active->flash_stills > 0 || (s->frames % a3_stride) == 0);
+		if (run_3a) {
+			isp_measure(&isp, f, raw, ae_spot ? window : NULL, &st);
+			memset(&preview_stats, 0, sizeof(preview_stats));
+			if (preview != NULL) {
+				isp_measure_preview(&isp, f, preview, ae_spot ? window : NULL, &preview_stats);
+				if (ife_iq.sent) {
+					preview_using_raw = false;
+				} else {
+					bool overbright = isp_preview_overbright(&st, &preview_stats, preview_using_raw);
+					if (overbright != preview_using_raw) {
+						say("preview: switching to %s (IFE/RAW10 mean %.0f/%.0f, near white %.1f%%/%.1f%%)",
+						    overbright ? "RAW10" : "IFE", preview_stats.mean[1], st.mean[1], 100 * preview_stats.near_white,
+						    100 * st.near_white);
+						preview_using_raw = overbright;
+					}
 				}
 			}
+			isp_awb(&isp, &st);
+			/*
+			 * Slowly, a second or so: the colour temperature is guessed from the white balance, the tuning it
+			 * picks changes what the white balance sees, and the colour matrix makes every swing of it plain.
+			 */
+			lux = lux < 0 ? lux_index(&isp, f) : lux * 0.9f + lux_index(&isp, f) * 0.1f;
+			cct = cct < 0 ? colour_temperature(&isp) : cct * 0.97f + colour_temperature(&isp) * 0.03f;
+			isp_tune(&isp, lux, cct);
 		}
-		isp_awb(&isp, &st);
-		/*
-		 * Slowly, a second or so: the colour temperature is guessed from the white balance, the tuning it
-		 * picks changes what the white balance sees, and the colour matrix makes every swing of it plain.
-		 */
-		lux = lux < 0 ? lux_index(&isp, f) : lux * 0.9f + lux_index(&isp, f) * 0.1f;
-		cct = cct < 0 ? colour_temperature(&isp) : cct * 0.97f + colour_temperature(&isp) * 0.03f;
-		isp_tune(&isp, lux, cct);
 		isp.zoom = (f->sensor == sensor_tele && sensor_tele != HAKIOS_CAMERA_NONE) ? fmaxf(1.0f, eff_zoom / 3.11f) : eff_zoom;
 		isp.turned = f->upside_down;
 		float bias = log2f(requested_bias.gain / 256.0f);
@@ -2546,7 +3075,13 @@ worker(void *context)
 		bool exposure_arrived = isp.asked && f->sequence > isp.asked_sequence &&
 		    f->exposure_lines == isp.asked_lines && f->gain == isp.asked_gain && f->frame_lines == isp.asked_frame_lines;
 		/* Both preview paths share the RAW10 exposure used by still capture. */
-		if (!ae_locked && isp_ae(&isp, f, &st, &c) && write(device, &c, sizeof(c)) != (ssize_t)sizeof(c)) {
+		/* Camera.app requests video-range NV12 for movies (including
+		 * single-scaler WideBravo), full-range NV12 for photo preview. */
+		pthread_mutex_lock(&active->lock);
+		bool video = active->out[0].video_range;
+		pthread_mutex_unlock(&active->lock);
+		isp.max_frame_lines = (video || crop_16_9 || recording_now || want_fps >= 50u) ? f->frame_lines_min : 0;
+		if (run_3a && !ae_locked && isp_ae(&isp, f, &st, &c) && write(device, &c, sizeof(c)) != (ssize_t)sizeof(c)) {
 			isp.asked = false;
 		}
 		/* (nothing asked of the sensor that has not arrived, and nothing more asked: this frame is the exposure it is to be) */
@@ -2564,11 +3099,15 @@ worker(void *context)
 			isp.digital = fminf(16, fmaxf(1.0f / 16, auto_digital * exp2f(bias - locked_base_bias)));
 		}
 		if (preview != NULL) {
-			preview_hw_iq = ife_push_iq(device, &ife_iq, &isp);
+			if (run_3a || !ife_iq.sent) {
+				preview_hw_iq = ife_push_iq(device, &ife_iq, &isp);
+			}
 		} else {
 			preview_hw_iq = false;
 		}
-		af_frame(device, &af, f, raw, window, af_locked, af_now);
+		if (run_3a) {
+			af_frame(device, &af, f, raw, window, af_locked, af_now);
+		}
 		s->frames++;
 
 		CFDictionaryRef metadata = frame_metadata(&isp, f, &st, active->port, ae_locked, af_locked, af.state >= AF_CLIMB, applied_bias, eff_zoom);
@@ -2596,15 +3135,18 @@ worker(void *context)
 		struct hakios_camera_frame icp_f;
 		const uint8_t *icp = need_still_icp && !active->camera->front && f->width == 4000 && f->height == 3008 ?
 		    icp_still(&isp, f, raw, &icp_f) : NULL;
+		uint64_t t2 = mach_absolute_time();
 		pthread_mutex_lock(&active->lock);
 		if (active->graph_running) {
 			if (active->graph_first_seq == 0) {
 				active->graph_first_seq = f->sequence;
 				active->graph_started_at = mach_absolute_time();
+				prof_read = prof_isp = prof_deliv = prof_frames = 0;
 			}
 			active->graph_last_seq = f->sequence;
 			active->graph_frames++;
 		}
+		cpu_shadow_w = 0;
 		for (int i = 0; active->graph_running && i < OUTPUTS; i++) {
 			struct output *out = &active->out[i];
 
@@ -2625,19 +3167,41 @@ worker(void *context)
 			/* the CPU's stills where the IFE would blow out the same frame's highlights */
 			const uint8_t *processed = preview_using_raw || (still && !native_ife) ? NULL : preview;
 			still_from_icp = still && icp != NULL;
-			bool delivered = still_from_icp ? deliver(active, out, &isp, &icp_f, raw, icp, metadata) :
-			    deliver(active, out, &isp, f, raw, processed, metadata);
+			bool delivered;
+			if (!still && i > 0 && processed == NULL && cpu_shadow != NULL && cpu_shadow_w > 0) {
+				struct hakios_camera_frame sf = *f;
+				struct isp sisp = isp;
+				sf.preview_width = cpu_shadow_w;
+				sf.preview_height = cpu_shadow_h;
+				sf.preview_stride = cpu_shadow_w;
+				sisp.turned = false;
+				sisp.zoom = 1.0f;
+				preview_from_shadow = true;
+				delivered = deliver(active, out, &sisp, &sf, raw, cpu_shadow, metadata);
+				preview_from_shadow = false;
+			} else {
+				delivered = still_from_icp ? deliver(active, out, &isp, &icp_f, raw, icp, metadata) :
+				    deliver(active, out, &isp, f, raw, processed, metadata);
+			}
 			still_from_icp = false;
 			if (still && delivered) {
 				active->stills_wanted--;
 				say("the photograph is given (%llu so far, %s)", (unsigned long long)++active->stills_given, active->camera->name);
 			}
 		}
+		uint64_t t3 = mach_absolute_time();
+		if (active->graph_running) {
+			prof_read += t1 - t0;
+			prof_isp += t2 - t1;
+			prof_deliv += t3 - t2;
+			prof_frames++;
+		}
 		if (active->graph_running && active->graph_frames > 0 && active->graph_frames % 150 == 0) {
 			static mach_timebase_info_data_t tb;
 			if (tb.denom == 0) {
 				mach_timebase_info(&tb);
 			}
+			double tick_ms = (double)tb.numer / tb.denom / 1e6;
 			double secs = (double)(mach_absolute_time() - active->graph_started_at) * tb.numer / tb.denom / 1e9;
 			uint64_t deliv = active->out[0].delivered - active->graph_delivered_at_start;
 			uint64_t ref = active->out[0].refused - active->graph_refused_at_start;
@@ -2645,10 +3209,13 @@ worker(void *context)
 			uint64_t rcnt = active->out[0].render_count - active->graph_render_count_at_start;
 			uint64_t span = active->graph_last_seq >= active->graph_first_seq ? active->graph_last_seq - active->graph_first_seq + 1 : active->graph_frames;
 			uint64_t skipped = span > active->graph_frames ? span - active->graph_frames : 0;
-			say("preview: %.2f fps over %.2f s (%llu delivered, %llu skipped, %llu refused, seq %llu..%llu, render avg %.1f ms)",
+			double nprof = prof_frames > 0 ? (double)prof_frames : 1.0;
+			say("preview: %.2f fps over %.2f s (%llu delivered, %llu skipped, %llu refused, seq %llu..%llu, render avg %.1f ms; read %.1f isp %.1f deliv %.1f ms)",
 			    secs > 0 ? (double)deliv / secs : 0.0, secs, (unsigned long long)deliv, (unsigned long long)skipped,
 			    (unsigned long long)ref, (unsigned long long)active->graph_first_seq, (unsigned long long)active->graph_last_seq,
-			    rcnt > 0 ? (double)rns / (double)rcnt / 1e6 : 0.0);
+			    rcnt > 0 ? (double)rns / (double)rcnt / 1e6 : 0.0,
+			    prof_read * tick_ms / nprof, prof_isp * tick_ms / nprof, prof_deliv * tick_ms / nprof);
+			prof_read = prof_isp = prof_deliv = prof_frames = 0;
 		}
 		pthread_mutex_unlock(&active->lock);
 		if (other != NULL) {

@@ -12,6 +12,9 @@
 #include <string.h>
 #include <unistd.h>
 #include <sys/stat.h>
+#ifdef __aarch64__
+#include <arm_neon.h>
+#endif
 #include "camera_isp.h"
 
 #define WHITE           959             /* 1023 less the black level of 64 */
@@ -346,7 +349,7 @@ isp_ae(struct isp *isp, const struct hakios_camera_frame *f, const struct isp_st
 	}
 	ratio *= compensation;
 	ratio = ratio < 0.25 ? 0.25 : ratio > 4 ? 4 : ratio;
-	if (ratio > 0.94 && ratio < 1.06) {
+	if (ratio > 0.94 && ratio < 1.06 && f->frame_lines <= longest) {
 		return false;
 	}
 	want = now * pow(ratio, 0.7);
@@ -729,7 +732,7 @@ render_nv12_nearest(const struct isp *isp, const struct hakios_camera_frame *f, 
 	int32_t m[3][3];
 
 	crop(isp, f, width, height, &x0, &y0, &cw, &ch);
-	if ((cw < width && ch < height) || width == 0 || width > 8192 || cells_w < 2 || cells_h < 2) {
+	if ((cw * 5 < width * 4 && ch * 5 < height * 4) || width == 0 || width > 8192 || cells_w < 2 || cells_h < 2) {
 		return false;
 	}
 	cell_places(f->bayer, &r, &b);
@@ -808,7 +811,81 @@ render_nv12_nearest(const struct isp *isp, const struct hakios_camera_frame *f, 
 			}
 		}
 		int32_t sum[3] = { 0, 0, 0 };
-		for (uint32_t x = 0; x < width; x++) {
+		uint32_t x = 0;
+#ifdef __aarch64__
+		const int32x4_t v_zero = vdupq_n_s32(0), v_4095 = vdupq_n_s32(4095), v_255 = vdupq_n_s32(255);
+		const int32x4_t v_128 = vdupq_n_s32(128), v_oy = vdupq_n_s32(oy);
+		const int32_t m00 = m[0][0], m01 = m[0][1], m02 = m[0][2];
+		const int32_t m10 = m[1][0], m11 = m[1][1], m12 = m[1][2];
+		const int32_t m20 = m[2][0], m21 = m[2][1], m22 = m[2][2];
+		const int32_t k0 = k[0], k1 = k[1], k2 = k[2];
+		const int32_t k3 = k[3], k4 = k[4], k5 = k[5];
+		const int32_t k6 = k[6], k7 = k[7], k8 = k[8];
+		const int32_t uv_bias = (128 << 18) + (1 << 17) - 1;
+		for (; x + 4 <= width; x += 4) {
+			uint8_t pr[2][4], pg[2][4], pb[2][4];
+			for (int l = 0; l < 2; l++) {
+				const uint8_t *trow = top[l];
+				const int32_t (*q)[LSC_W] = rg[l];
+				int32_t R4[4], G4[4], B4[4];
+				for (int j = 0; j < 4; j++) {
+					uint32_t xi = x + (uint32_t)j;
+					const uint8_t *g0 = trow + col_byte[xi], *gl = g0 + f->stride;
+					uint8_t o = col_o[xi], seg = col_seg[xi];
+					int32_t fx = col_fx[xi];
+					int v0 = (g0[o] << 2 | (g0[4] >> (o * 2) & 3)) - 64;
+					int v1 = (g0[o + 1] << 2 | (g0[4] >> (o * 2 + 2) & 3)) - 64;
+					int v2 = (gl[o] << 2 | (gl[4] >> (o * 2) & 3)) - 64;
+					int v3 = (gl[o + 1] << 2 | (gl[4] >> (o * 2 + 2) & 3)) - 64;
+					int v[4] = { v0 < 0 ? 0 : v0, v1 < 0 ? 0 : v1, v2 < 0 ? 0 : v2, v3 < 0 ? 0 : v3 };
+					int32_t gr = q[0][seg] + (((q[0][seg + 1] - q[0][seg]) * fx) >> 12);
+					int32_t gg = q[1][seg] + (((q[1][seg + 1] - q[1][seg]) * fx) >> 12);
+					int32_t gb = q[2][seg] + (((q[2][seg + 1] - q[2][seg]) * fx) >> 12);
+					R4[j] = (v[r] * gr) >> 12;
+					G4[j] = ((v[g1] + v[g2]) * gg) >> 13;
+					B4[j] = (v[b] * gb) >> 12;
+				}
+				int32x4_t vR = vld1q_s32(R4), vG = vld1q_s32(G4), vB = vld1q_s32(B4);
+				int32x4_t oR = vshrq_n_s32(vmlaq_n_s32(vmlaq_n_s32(vmlaq_n_s32(v_128, vR, m00), vG, m01), vB, m02), 8);
+				int32x4_t oG = vshrq_n_s32(vmlaq_n_s32(vmlaq_n_s32(vmlaq_n_s32(v_128, vR, m10), vG, m11), vB, m12), 8);
+				int32x4_t oB = vshrq_n_s32(vmlaq_n_s32(vmlaq_n_s32(vmlaq_n_s32(v_128, vR, m20), vG, m21), vB, m22), 8);
+				oR = vminq_s32(vmaxq_s32(oR, v_zero), v_4095);
+				oG = vminq_s32(vmaxq_s32(oG, v_zero), v_4095);
+				oB = vminq_s32(vmaxq_s32(oB, v_zero), v_4095);
+				int32_t iR[4], iG[4], iB[4];
+				vst1q_s32(iR, oR);
+				vst1q_s32(iG, oG);
+				vst1q_s32(iB, oB);
+				int32_t gR[4], gG[4], gB[4];
+				for (int j = 0; j < 4; j++) {
+					pr[l][j] = isp->gamma[iR[j]];
+					pg[l][j] = isp->gamma[iG[j]];
+					pb[l][j] = isp->gamma[iB[j]];
+					gR[j] = pr[l][j];
+					gG[j] = pg[l][j];
+					gB[j] = pb[l][j];
+				}
+				if (yo[l] != NULL) {
+					int32x4_t vY = vshrq_n_s32(vmlaq_n_s32(vmlaq_n_s32(vmlaq_n_s32(v_oy, vld1q_s32(gR), k0), vld1q_s32(gG), k1), vld1q_s32(gB), k2), 16);
+					vY = vminq_s32(vmaxq_s32(vY, v_zero), v_255);
+					yo[l][x + 0] = (uint8_t)vgetq_lane_s32(vY, 0);
+					yo[l][x + 1] = (uint8_t)vgetq_lane_s32(vY, 1);
+					yo[l][x + 2] = (uint8_t)vgetq_lane_s32(vY, 2);
+					yo[l][x + 3] = (uint8_t)vgetq_lane_s32(vY, 3);
+				}
+			}
+			for (int j = 0; j < 4; j += 2) {
+				int32_t sr = pr[0][j] + pr[0][j + 1] + pr[1][j] + pr[1][j + 1];
+				int32_t sg = pg[0][j] + pg[0][j + 1] + pg[1][j] + pg[1][j + 1];
+				int32_t sb = pb[0][j] + pb[0][j + 1] + pb[1][j] + pb[1][j + 1];
+				int32_t cbv = (k3 * sr + k4 * sg + k5 * sb + uv_bias) >> 18;
+				int32_t crv = (k6 * sr + k7 * sg + k8 * sb + uv_bias) >> 18;
+				uvo[x + j] = (uint8_t)(cbv < 0 ? 0 : cbv > 255 ? 255 : cbv);
+				uvo[x + j + 1] = (uint8_t)(crv < 0 ? 0 : crv > 255 ? 255 : crv);
+			}
+		}
+#endif
+		for (; x < width; x++) {
 			const uint32_t cb = col_byte[x], o = col_o[x], seg = col_seg[x], fx = col_fx[x];
 
 			for (int l = 0; l < 2; l++) {
