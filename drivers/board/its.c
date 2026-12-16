@@ -567,6 +567,11 @@ hakios_its_sleep_mask(bool masked)
 	int error = 0;
 
 	lck_mtx_lock(&its_lock);
+	if (!its_on) {
+		/* (never switched on: no device asked for MSIs, as with wifi=0; no property table, nothing to mask) */
+		lck_mtx_unlock(&its_lock);
+		return 0;
+	}
 	for (unsigned i = 0; i < DEVICES_MAX; i++) {
 		struct its_device *d = &devices[i];
 		if (!d->used || !d->mapped) {
