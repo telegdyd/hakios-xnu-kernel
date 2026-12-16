@@ -672,6 +672,13 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 		onePlane = true;
 		lossless = true;
 	}
+	/* RenderBox uses lossless half-float RGBA for wide-colour widget layers.
+	 * Keep all four half floats in a linear plane that Metal can bind as RGBA16Float. */
+	if (format == '&RhA') {
+		format = 'RGhA';
+		onePlane = true;
+		lossless = true;
+	}
 	ew = dictNumber(props, "IOSurfaceElementWidth", 1);
 	eh = dictNumber(props, "IOSurfaceElementHeight", 1);
 	bpe = dictNumber(props, "IOSurfaceBytesPerElement", 0);
@@ -679,7 +686,7 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 	if (lossless) {
 		/* (the element geometry asked for is the compressed one's: plain pixels here) */
 		ew = eh = 1;
-		bpe = 4;
+		bpe = defaultBytesPerElement(format);
 	}
 	if (width > MINISURF_MAX_DIMENSION || height > MINISURF_MAX_DIMENSION || ew == 0 || eh == 0 || ew > 255 || eh > 255) {
 		return NULL;
@@ -715,6 +722,7 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 			s->release();
 			return NULL;
 		}
+		bool biplanar = wrapped == NULL && biplanarLayout(format, &hsub, &vsub, &wide);
 		for (uint32_t i = 0; i < planeCount; i++) {
 			OSDictionary * pd = OSDynamicCast(OSDictionary, planeInfo->getObject(i));
 			struct minisurf_plane * p = &s->planes[i];
@@ -738,19 +746,28 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 			p->bytesPerRow = dictNumber(pd, "IOSurfacePlaneBytesPerRow", 0);
 			if (p->bytesPerRow == 0) {
 				p->bytesPerRow = alignUp((uint64_t) ((p->width + pew - 1) / pew) * p->bytesPerElement, MINISURF_ROW_ALIGN);
+			} else if (biplanar && (p->bytesPerRow & (MINISURF_ROW_ALIGN - 1)) != 0) {
+				p->bytesPerRow = alignUp(p->bytesPerRow, MINISURF_ROW_ALIGN);
 			}
 			p->size = dictNumber(pd, "IOSurfacePlaneSize", 0);
-			if (p->size == 0) {
+			uint64_t minPlaneBytes = (uint64_t) p->bytesPerRow * ((p->height + peh - 1) / peh);
+			if (p->size == 0 || (biplanar && p->size < minPlaneBytes)) {
 				/* (in 64 bits: a stride of the caller's times the rows can pass 32) */
-				uint64_t planeBytes = (uint64_t) p->bytesPerRow * ((p->height + peh - 1) / peh);
-
-				if (planeBytes > MINISURF_MAX_ALLOC) {
+				if (minPlaneBytes > MINISURF_MAX_ALLOC) {
 					s->release();
 					return NULL;
 				}
-				p->size = (uint32_t) planeBytes;
+				p->size = (uint32_t) minPlaneBytes;
 			}
 			p->offset = dictNumber(pd, "IOSurfacePlaneOffset", dictNumber(pd, "IOSurfacePlaneBase", (uint32_t) needed));
+			if (biplanar) {
+				if ((uint64_t) p->offset < needed) {
+					p->offset = (uint32_t) needed;
+				}
+				if ((p->offset & (MINISURF_ROW_ALIGN - 1)) != 0) {
+					p->offset = alignUp(p->offset, MINISURF_ROW_ALIGN);
+				}
+			}
 			p->extendedPixels[0] = dictNumber(pd, "IOSurfacePlaneExtendedPixelsOnLeft", 0);
 			p->extendedPixels[1] = dictNumber(pd, "IOSurfacePlaneExtendedPixelsOnRight", 0);
 			p->extendedPixels[2] = dictNumber(pd, "IOSurfacePlaneExtendedPixelsOnTop", 0);
@@ -784,7 +801,7 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 		bpe = planeCount ? s->planes[0].bytesPerElement : defaultBytesPerElement(format);
 	}
 	bpr = dictNumber(props, "IOSurfaceBytesPerRow", 0);
-	if (lossless && bpr < (uint64_t) width * 4) {
+	if (lossless && bpr < (uint64_t) width * bpe) {
 		bpr = 0;
 	}
 	if (bpr == 0) {

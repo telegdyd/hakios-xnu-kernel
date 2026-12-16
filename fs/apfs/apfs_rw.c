@@ -75,9 +75,13 @@
 #include <miscfs/apfs/apfs_fsw.h>
 #include <miscfs/apfs/apfs_rw.h>
 
+/* Built into XNU, but the BSD view of kern/thread.h hides this prototype. */
+extern kern_return_t kernel_thread_start_priority(thread_continue_t, void *, integer_t, thread_t *);
+
 #define APFS_RW_HASH            4096u           /* chains of the node table, a power of two */
 #define APFS_RW_COMMIT_AGE_MS   1000            /* a transaction with changes is committed once this old */
 #define APFS_RW_IDLE_SECS       10              /* the committer's sleep with nothing to commit */
+#define APFS_RW_COMMIT_PRI      40              /* below SpringBoard (47) and display (54) */
 #define APFS_RW_KEEP_BLOCKS     16384           /* metadata blocks kept in memory between transactions (64 MB) */
 #define APFS_RW_DIRTY_MAX       4096            /* blocks a transaction may have changed before it is committed */
 #define APFS_RW_RESERVE         512             /* blocks an operation must find free (its metadata's worst case) */
@@ -143,6 +147,7 @@ struct apfs_rwnode {
 	uint32_t             n_state;
 	bool                 n_orphan;          /* its last name gone while it had this vnode: purged when that goes */
 	bool                 n_gone;            /* no inode any more */
+	bool                 n_write_seen;      /* sticky for the lifetime of this vnode */
 	/*
 	 * Where its blocks are, the last few runs VNOP_BLOCKMAP found (pblk 0: a hole), under rm_map_spin: the page
 	 * cache's I/O finds them without the mount's lock. Dropped whenever the extents change other than by a
@@ -516,8 +521,17 @@ rw_commit(struct apfs_rwmount *rm, bool push)
 static int
 rw_push_cb(vnode_t vp, __unused void *arg)
 {
-	if (vnode_isreg(vp) && ubc_getsize(vp) != 0) {
-		(void)ubc_msync(vp, 0, ubc_getsize(vp), NULL, UBC_PUSHDIRTY | UBC_SYNC);
+	off_t size;
+
+	if (!vnode_isreg(vp) || (size = ubc_getsize(vp)) == 0) {
+		return VNODE_RETURNED;
+	}
+	/* Mapped stores bypass cluster_write and can survive unmap. Never
+	 * clear write history on push: a racing write or deferred pageout
+	 * can leave dirty pages behind even after a synchronous push. */
+	if ((os_atomic_load(&NODE(vp)->n_write_seen, acquire) || ubc_was_mapped_writable(vp)) &&
+	    ubc_pages_resident(vp)) {
+		(void)ubc_msync(vp, 0, size, NULL, UBC_PUSHDIRTY | UBC_SYNC);
 	}
 	return VNODE_RETURNED;
 }
@@ -1614,6 +1628,7 @@ apfs_rw_write(struct vnop_write_args *ap)
 	{
 		uint64_t t0 = mach_absolute_time();
 
+		os_atomic_store(&node->n_write_seen, true, release);
 		error = cluster_write(vp, uio, size, MAX(size, end), size, (off_t)0, lflag);
 		rm->rm_t_cwrite += rw_us(t0);
 	}
@@ -2493,7 +2508,7 @@ apfs_rw_mount(mount_t mp, vnode_t devvp, const char *path, int volume, vfs_conte
 		thread_t th;
 
 		rm->rm_committer_on = true;
-		if (kernel_thread_start(rw_committer, rm, &th) == KERN_SUCCESS) {
+		if (kernel_thread_start_priority(rw_committer, rm, APFS_RW_COMMIT_PRI, &th) == KERN_SUCCESS) {
 			thread_deallocate(th);
 		} else {
 			rm->rm_committer_on = false;
