@@ -139,7 +139,7 @@ AREAS = [
     ('Sound, camera, haptics, flashlight', (B + 'adsp', B + 'audio', B + 'sound', B + 'speaker', B + 'guard', B + 'mic',
                                             B + 'virtio_sound', B + 'camera', B + 'haptic', B + 'torch')),
     ('Wi-Fi, Bluetooth and network', (B + 'wifi', B + 'wlfw', B + 'qmi', B + 'lx', B + 'sta', B + 'net', B + 'virtio_net',
-                                      B + 'apple80211', B + 'bt_uart', B + 'bt_wcn6750', B + 'bt_host', B + 'mpss', B + 'loc',
+                                      B + 'apple80211', B + 'bt_uart', B + 'bt_wcn6750', B + 'bt_qca6490', B + 'bt_host', B + 'mpss', B + 'loc',
                                       'iokit/Kernel/BoardWLAN', 'iokit/Kernel/BoardBluetooth', 'iokit/Kernel/MiniIONetworkStack')),
     ('Storage and file systems', (B + 'ufs', B + 'virtio_blk', B + 'sparse', B + 'image', B + 'apfs_check', 'bsd/miscfs/',
                                   'bsd/dev/memdev', 'bsd/vfs/', 'iokit/Kernel/BoardMedia')),

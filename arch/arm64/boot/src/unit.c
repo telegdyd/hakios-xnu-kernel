@@ -10,6 +10,9 @@
  * it), and two phones given different seeds never share one. Without a seed the loader takes a random one,
  * and the phone is another device at every boot.
  *
+ * The Bluetooth address is the exception: when the boot arguments carry a valid btmac=<12 hex digits>, that
+ * provisioned address is used instead of the seed's (unit_bluetooth_from_args() below; never printed).
+ *
  * Each value has the form a real one has:
  *   serial number   10 characters, digits and capital letters without I and O (the randomised serial
  *                   numbers Apple has given its devices since 2021)
@@ -117,6 +120,56 @@ unit_seed_from_args(const char *args, uint64_t *seed)
 			return 0;
 		}
 		*seed = value;
+		return 1;
+	}
+	return 0;
+}
+
+/*
+ * btmac=<12 hex digits> among the boot arguments, in display order (the first pair is the first byte):
+ * the six bytes in ADDRESS, 1. No btmac=, 0. One that is not 12 hex digits, all zero or multicast (the
+ * first byte's bit 0), -1. The value is never printed: the address is not to reach a log.
+ *
+ * A provisioned address (device-info/.../bt/bluetooth-address.bin, derived-android-serial-v1) wins over
+ * the seed's when valid; a bad btmac= leaves the seed's address in place.
+ */
+static int
+unit_bluetooth_from_args(const char *args, uint8_t address[6])
+{
+	static const char key[] = "btmac=";
+
+	for (const char *c = args; *c; c++) {
+		unsigned digits = 0, k = 0;
+		uint8_t value[6];
+
+		while (key[k] != '\0' && c[k] == key[k]) {
+			k++;
+		}
+		if ((c != args && c[-1] != ' ') || key[k] != '\0') {
+			continue;
+		}
+		for (c += sizeof(key) - 1; *c && *c != ' '; c++, digits++) {
+			unsigned d = *c >= '0' && *c <= '9' ? (unsigned)(*c - '0') :
+			    *c >= 'a' && *c <= 'f' ? (unsigned)(*c - 'a' + 10) :
+			    *c >= 'A' && *c <= 'F' ? (unsigned)(*c - 'A' + 10) : 16u;
+
+			if (d == 16 || digits >= 12) {
+				return -1;
+			}
+			if ((digits & 1u) == 0) {
+				value[digits / 2] = (uint8_t)(d << 4);
+			} else {
+				value[digits / 2] |= (uint8_t)d;
+			}
+		}
+		if (digits != 12) {
+			return -1;
+		}
+		if ((value[0] & 1u) != 0 ||
+		    (value[0] | value[1] | value[2] | value[3] | value[4] | value[5]) == 0) {
+			return -1;      /* multicast, or all zero */
+		}
+		memcpy(address, value, sizeof(value));
 		return 1;
 	}
 	return 0;

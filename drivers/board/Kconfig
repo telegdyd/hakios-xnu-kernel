@@ -338,6 +338,21 @@ config BT_WCN6750
 	  board/bt_host.c, the board's "bluetooth-wcn6750", bt=). What ran on the phone; bt_uart.c takes the wiring from
 	  the board instead.
 
+config BT_QCA6490
+	bool "A QCA6490's Bluetooth on QUP2 SE5, and Darwin's side of it"
+	default y
+	select QCOM_GENI
+	select QCOM_TLMM
+	select QCOM_RPMH
+	help
+	  The QCA6490 on the SM8450's QUP2 SE5 GENI UART: the shared radio's BT half powered through board/radio.c
+	  (the same four RPMh rails and XO clock as the Wi-Fi), the engine's GCC votes and RCG, the RPMh BCM "QUP2",
+	  the ROM reset/version, the speed change to 3.0 Mbaud, the rampatch and NVM from the small image's fw/
+	  (hpbtfwNN.tlv, hpnvNN[g].bXX or .bin), the address from /chosen, in-band sleep with the PDC wake path and
+	  the GENI UART handed to bluetoothd (board/bt_qca6490.c, board/bt_host.c, the board's "bluetooth-qca6490",
+	  bt=). The radio module is board/radio.c, shared with the Wi-Fi's PCIe driver; this driver never drives BT_EN
+	  or the XO clock itself.
+
 endmenu
 
 menu "The emulator (QEMU)"

@@ -515,9 +515,23 @@ done
 echo "/hakios/lib/libhakios-poster.dylib PosterBoard" >> $T/etc/inject.conf
 # CollectionsPoster, the WallpaperKit extension that draws the collections poster (src: components/wallpaper/inject_wallpaper.m)
 echo "/hakios/lib/libhakios-wallpaper.dylib CollectionsPoster" >> $T/etc/inject.conf
-# BlueTool: the job bluetoothd asks to boot its controller, which here the kernel boots (bsd/dev/board/bt_wcn6750.c, bt=2):
-# answered by the kernel's kern.hakios.bt_state (src: darwin/userland/inject_bluetool.c)
+# BlueTool: the job bluetoothd asks to boot its controller, which here the kernel boots itself (the board's
+# Bluetooth driver, bsd/dev/board/bt_qca6490.c on negroni: bt=2). Answered by kern.hakios.bt_state, and when the
+# controller is down the kernel is asked to bring it up again through a write to /dev/btwake
+# (src: darwin/userland/inject_bluetool.c)
 echo "/hakios/lib/libhakios-bluetool.dylib BlueTool" >> $T/etc/inject.conf
+# Bluetooth identity, keychain and preferences:
+# - bluetoothd and BlueTool are Apple's binaries in the system image. The ad hoc re-signing above walks $T, this
+#   small image, only: neither daemon is touched, so their signed identity, entitlements and keychain access
+#   groups (bluetoothd's com.apple.bluetooth among them) stay as Apple signed them for securityd.
+# - With var_apfs=1 (negroni's boot arguments) /private/var is the APFS data volume on the flash: Keychains/
+#   (securityd's database, where bluetoothd keeps Classic link keys and BLE LTKs) and
+#   preferences/SystemConfiguration/preferences.plist (SCPreferences/configd: the Bluetooth switch and the
+#   device name) are kept between boots. var_store_keychain=1 is only for the archive path (var_store=1 without
+#   var_apfs), which leaves /private/var/Keychains out unless asked for (src: init/var_store.c). Whether
+#   bluetoothd reaches its keychain items at runtime is unverified until a pair/reboot test.
+# Their jobs come from --rest like the other on-demand daemons (mkjobs.py's Darwin 26+/27 DENY no longer excludes
+# bluetoothd); OSLOG="com.apple.bluetoothd com.apple.BlueTool" (the labels, exactly) adds their os_log to the console.
 # SpringBoard: the Dynamic Island, round the camera's punch hole (boot-arg island=0: none; src: components/island/inject_island.c)
 # (ISLAND=1 only: for a phone whose camera hole is in the middle)
 [ "${ISLAND:-0}" != 1 ] || echo "/hakios/lib/libhakios-island.dylib SpringBoard" >> $T/etc/inject.conf

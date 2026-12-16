@@ -91,7 +91,9 @@ SKIP_PREFIX = ('usr/share/tokenizer/', 'usr/share/firmware/', 'usr/share/mecabra
     tuple(f'System/Library/{name}/' for name in SKIP_SYSTEM_LIBRARY)
 BIG_PROGRAM = 10 << 20           # daemons bigger than this (lskdd, ...) are not on the way to the screen
 # but locationd: Location Services are its (the switch in Settings turns back off without it), and the GPS feeds it
-BIG_WANTED = ('usr/libexec/locationd',)
+# bluetoothd is 13,160,160 bytes on 24B119. mkjobs.py omits its Mach services
+# if the executable is missing from the extracted root filesystem.
+BIG_WANTED = ('usr/libexec/locationd', 'usr/sbin/bluetoothd')
 # sound, outside the directories above: the virtual audio device, a plug-in that all of mediaserverd's
 # audio goes through, with its generic tunings (signal processing chains), and the system's own sounds.
 # Not the tunings of the IPSW's own models (11 MB for the iPhone 11's: they are for its speakers, not the
@@ -104,8 +106,15 @@ BIG_WANTED = ('usr/libexec/locationd',)
 # manager_createAirPlayHALDriver opens /System/Library/Audio/Plug-Ins/HAL/AirPlayHalogen.driver), and without it airplayd
 # crashed as it started, every 5 s -- its job was dropped then, and audiomxd asked launchd for its service in a loop
 # instead: a core and a half of the two kept busy for nothing, the phone at 85 C (logs of 25.11).
+# Bluetooth's audio HAL plug-in: bluetoothd publishes its XPC service and the audio server loads it to make
+# the A2DP/HFP endpoints (Step 8 of IOS27-BLUETOOTH.md). Without it, mediaserverd/audiomxd cannot route to a
+# connected headset even when the controller is up.
+# (AUDIO is matched before the size and extension rules, so the bundle is taken whole: its binary, Info.plist and
+# any XPCServices. com.apple.BTAudioHALPlugin.xpc is a Mach service of bluetoothd's own job, not a LaunchDaemon
+# of its own: mkjobs.py's Darwin 26+/27 DENY keeps com.apple.bluetoothd, so no extra job is named here.)
 AUDIO = ('Library/Audio/Plug-Ins/', 'Library/Audio/Tunings/',
-         'System/Library/Audio/UISounds/', 'System/Library/Audio/Plug-Ins/HAL/AirPlayHalogen.driver/')
+         'System/Library/Audio/UISounds/', 'System/Library/Audio/Plug-Ins/HAL/AirPlayHalogen.driver/',
+         'System/Library/Audio/Plug-Ins/HAL/BTAudioHALPlugin.driver/')
 SKIP_AUDIO = ('System/Library/Audio/UISounds/nano/',)
 KEEP_LANG = ('en', 'Base', 'English', 'en_US', 'en_GB')
 

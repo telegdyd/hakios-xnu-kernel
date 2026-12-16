@@ -143,6 +143,7 @@ uint32_t crc32(uint32_t crc, const void *data, size_t size);    /* libkern/crc.h
  * kernel's, pid 0, which proc_find() finds as XNU's does */
 extern int fake_pid, fake_other_pid;
 int proc_selfpid(void);
+extern const char *fake_proc_name;      /* proc_selfname()'s answer: "wifid" unless a test sets it */
 struct proc *proc_find(int pid);
 void proc_rele(struct proc *p);
 /* ... and its credentials (sys/kauth.h): its user ID is fake_uid, 0 -- root -- unless a test says otherwise */

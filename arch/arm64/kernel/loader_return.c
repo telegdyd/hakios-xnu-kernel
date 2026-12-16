@@ -64,6 +64,8 @@ extern void hakios_s3908_quiesce(void);
 extern void hakios_buttons_quiesce(void);
 extern void hakios_torch_quiesce(void);
 extern void hakios_bt_wcn6750_quiesce(void);
+extern void hakios_bt_qca6490_quiesce(void);
+extern void hakios_radio_panic_quiesce(void);
 extern void hakios_backlight_quiesce(void);
 extern void hakios_display_power_quiesce(void);
 extern void hakios_fb_quiesce(void);
@@ -652,6 +654,9 @@ loader_return(void)
 		return;
 	}
 	quiescing = true;
+	/* Terminal radio handoff first: cached mappings only, enables low, no locks or waits. Nothing after this may
+	 * raise WLAN_EN or BT_EN again. PCIe still parks PERST below; its normal radio-down call is refused here. */
+	hakios_radio_panic_quiesce();
 	hakios_display_power_quiesce();
 	hakios_fb_quiesce();           /* the display controller off fb_flip's buffers: the loader's screen and a panic's seen */
 	hakios_bt_uart_quiesce();     /* Bluetooth enable low and its power/clock votes dropped */
@@ -660,6 +665,7 @@ loader_return(void)
 	hakios_adreno_quiesce();       /* the GPU block, if it was started, has tables in memory that is about to be reused */
 	hakios_wifi_quiesce();         /* the Wi-Fi DSP, if it still runs (a panic), is not left to itself */
 	hakios_bt_wcn6750_quiesce();   /* the WCN6750 (board/bt_wcn6750.c) held in reset, its UART stopped */
+	hakios_bt_qca6490_quiesce();   /* the QCA6490 (board/bt_qca6490.c) held in reset, its UART stopped */
 	hakios_adsp_quiesce();         /* nor the audio DSP */
 	hakios_mpss_quiesce();         /* nor the modem */
 	hakios_ddr_quiesce();          /* and the vote for the memory's bandwidth taken away */

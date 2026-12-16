@@ -27,6 +27,7 @@
 
 extern void hakios_bt_uart_init(void);
 extern void hakios_bt_wcn6750_init(void);
+extern void hakios_bt_qca6490_init(void);
 extern void hakios_scmi_perf_init(void);
 extern void hakios_prof_start(void);            /* osfmk/arm64/prof.c */
 extern void hakios_backlight_init(void);        /* bsd/dev/board/backlight.c */
@@ -162,6 +163,9 @@ hakios_drivers_init(void)
 	}
 	if (CONFIG_BT_WCN6750) {
 		hakios_bt_wcn6750_init();  /* boot-arg bt=N: a WCN6750 wired as redwood's, for bluetoothd */
+	}
+	if (CONFIG_BT_QCA6490) {
+		hakios_bt_qca6490_init();  /* on by itself: a QCA6490 on QUP2 SE5 (bt=0 off; bt=-1 looks) */
 	}
 
 	/* storage that is not the phone's own */

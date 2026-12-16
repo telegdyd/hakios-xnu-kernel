@@ -39,7 +39,7 @@
 	// and these, each a driver of one part wired the way one phone has it -- list one only if your phone
 	// has that part on the same pins and bus (drivers/board/board.h, Documentation/drivers.md):
 	// touch-goodix, touch-ft3658u, touch-ft5x06, touch-s3908, speaker-aw88261, speaker-tfa9874, haptic-aw86927, haptic-pm8350b, imu-lsm6dso, imu-bmi160, torch-pm8350c,
-	// camera-sm7325, camera-sm8450, video-iris2, wifi-wcn6750, wifi-qca6490, mic-wcd938x, modem-sm7325, modem-sm8450, bluetooth-wcn-uart, bluetooth-wcn6750
+	// camera-sm7325, camera-sm8450, video-iris2, wifi-wcn6750, wifi-qca6490, mic-wcd938x, modem-sm7325, modem-sm8450, bluetooth-wcn-uart, bluetooth-wcn6750, bluetooth-qca6490
 	// Documentation/features.md has what each needs written down first; tools/boards.py status NAME says it for
 	// this board.
 	features = <>;
@@ -437,6 +437,34 @@
 		// firmware = "fw-bt";          // the small image's directory with the controller's firmware (default fw)
 		// rampatch = "msbtfw11.mbn";   // the patch to its ROM, from the phone's own vendor/firmware (bt_fw=0: not sent)
 		// nvm = "msnv11.bin";          // its configuration, sent after the patch; without either the ROM runs as it is
+	// };
+
+	// A QCA6490's Bluetooth on a QUP GENI UART (feature "bluetooth-qca6490", drivers/board/bt_qca6490.c). The values
+	// below are the OnePlus 10 Pro's (QUP2 SE5, hsuart0): fill them in from the board's UART and Bluetooth radio nodes.
+	// On by itself: bt=0 turns it off, bt=-1 only reads and logs. The shared radio rails (BT_EN is the same radio's
+	// GPIO) and the XO clock belong to the radio module; this node names the UART's own wiring and clock votes.
+	// bluetooth {
+		// serial-engine = <0x00894000>; // the UART SE register page (qupv3_se20_4uart, hsuart0)
+		// wrapper = <0x008c0000>;       // its QUP2 wrapper common registers (qcom,qupv3_2_geni_se)
+		// clocks = <0x2e004 0x2e008 0x2e610>; // GCC halt offsets: m_ahb, s_ahb, SE (S5) CBCRs
+		// clock-source = <0x2e618>;     // GCC CMD_RCGR offset of the SE's RCG (DFS)
+		// vote-register = <0x62010>;    // GCC application processor votes
+		// votes = <0 1 2 3 9>;          // its bits: core, s_ahb, m_ahb, core_2x, s5
+		// uart-pins = <76 77 78 79>;    // TLMM CTS, RTS, TX, RX, in that order; the driver's pulls are fixed:
+		//                               // active CTS none, RTS pull-down, TX pull-up, RX none, 2 mA
+		// uart-function = <1>;          // TLMM alternate function (qup20) in the active and sleep states; the
+		//                               // sleep state muxes RX back to GPIO, default and shutdown all four to GPIO
+		// enable-gpio = <81>;           // TLMM BT_EN output (low: off, pulled down when off)
+		// sw-ctrl = <82>;               // TLMM SW_CTRL input (high: the controller is ready)
+		// xo-clk = <204>;               // TLMM XO_CLK output (the radio's shared 19.2 MHz pulse)
+		// interrupt = <619>;            // the UART's GIC INTID (GIC SPI 0x24b + 32)
+		// wake-pin = <79>;              // the UART's RX pin, muxed to GPIO for the controller's wake byte
+		// wake-pdc = <74>;              // that pin's number in the PDC (Linux's sm8450 map)
+		// wake-intid = <586>;           // the GIC INTID the PDC raises for it (SPI 554 + 32)
+		// bus-votes = "QUP2";           // RPMh BCM on the QUP's way to memory, by command database name (5000 kBps)
+		// firmware = "fw";              // the small image's directory with the controller's firmware (default fw)
+		// rampatch = "hpbtfw21.tlv";    // the patch to its ROM, from the phone's vendor/bt_firmware/image
+		// nvm-prefix = "hpnv21";        // the configuration files' prefix: hpnv21*, chosen by the controller's board ID
 	// };
 
 	// A WCN6750's Bluetooth wired as redwood has it (feature "bluetooth-wcn6750", drivers/board/bt_wcn6750.c): the

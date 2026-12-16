@@ -8,6 +8,7 @@
  *   transport-speed     4 bytes: the UART's speed it then asks for
  * and Settings' Bluetooth (BluetoothManager) attaches only once the service is there. The address is the one the
  * loader put into the device tree for MobileGestalt (/chosen mac-address-bluetooth0): the same in both places.
+ * Its value is never logged here (privacy): only where it came from.
  *
  * As HakiOS's MediaTek port and the OnePlus Nord 2 port of iOS built on it found (frxncyyy/ios-denniz, piece 0722,
  * Apple Public Source License 2.0).
@@ -83,8 +84,7 @@ board_bt_publish(void)
 	}
 	made->registerService();
 	published = made;
-	IOLog("bt: service \"bluetooth\" registered (address %02x:%02x:%02x:%02x:%02x:%02x, transport H4BC)\n", address[0], address[1],
-	    address[2], address[3], address[4], address[5]);
+	IOLog("bt: service \"bluetooth\" registered (local-mac-address from /chosen mac-address-bluetooth0, transport H4BC)\n");
 	return 0;
 }
 

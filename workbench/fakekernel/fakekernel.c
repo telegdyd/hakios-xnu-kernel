@@ -472,7 +472,7 @@ copyout(const void *from, user_addr_t to, size_t length)
 void
 proc_selfname(char *buffer, int size)
 {
-	snprintf(buffer, (size_t)size, "wifid");
+	snprintf(buffer, (size_t)size, "%s", fake_proc_name);
 }
 
 int
@@ -581,6 +581,7 @@ fake_dev_close(const char *name)
 /* ---- processes, sleeps on a channel, and what else of the kernel a storage driver uses ---- */
 
 int fake_pid = 100, fake_other_pid;
+const char *fake_proc_name = "wifid";
 
 int proc_selfpid(void) { return fake_pid; }
 int proc_pid(proc_t p __unused) { return fake_pid; }

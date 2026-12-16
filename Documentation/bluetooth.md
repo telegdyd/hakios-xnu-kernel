@@ -1,10 +1,12 @@
 # Bluetooth
 
-Bluetooth for Darwin on a Qualcomm phone whose controller is on a UART of the SoC (a WCN6750 and its kind): the
+Bluetooth for Darwin on a Qualcomm phone whose controller is on a UART of the SoC (a WCN6750 and its kind, and the QCA6490 of the OnePlus 10 Pro): the
 controller powered, identified and given its firmware by the kernel, then handed to Darwin's own bluetoothd, which takes
 it for one of Apple's. Kernel: `drivers/board/bt_uart.c` (the controller), `bt_host.c` (what bluetoothd opens),
 `bt_hci.h`, `bt_qca.h`, `bt_queue.h` (the parts that are plain data), `drivers/iokit/BoardBluetooth.cpp` (the service).
 On redwood the WCN6750 runs through its own driver, `bt_wcn6750.c` (below), with this `bt_host.c`: there it pairs keyboards and game controllers.
+On the OnePlus 10 Pro the QCA6490 runs through `bt_qca6490.c` and the shared `radio.c` (below), and `bt_host.c` adds
+client-follow power, crash recovery, access control and the runtime control nodes.
 
 ## How it fits together
 
@@ -14,7 +16,7 @@ bluetoothd (Darwin 27, as 16.7)
    │  PF_SYSTEM com.apple.uart.sk.bluetooth     → bt_host.c's kernel control: the channel's UUID (getsockopt
    │                                               0x40105412), the UART's termios kept and given back
    │  os_channel_create(UUID)                   → a Skywalk kernel pipe: whole H4 packets, one a slot
-   │  open /dev/btwake, /dev/btreset, /dev/btpoweroff (nothing behind them)
+   │  write /dev/btwake, /dev/btreset, /dev/btpoweroff (power-on/wake, reset, power-off through bt_host.c)
    ▼
 bt_host.c: a thread carrying packets
    │  what bluetoothd wrote (a line of bytes) → whole packets → answered here (bt_hci.h), or to the controller
@@ -27,8 +29,8 @@ bt_uart.c: the controller on the QUP GENI UART, 115200 baud, CTS/RTS
 
 What the bridge does when the two sides go at different speeds, or bluetoothd comes and goes:
 
-- **A full line.** What bluetoothd writes waits in a line of 16 KB until the controller takes it (115200 baud is about
-  11 KB/s). A packet the line has no room for stays in its slot of the channel, with those after it, in their order,
+- **A full line.** What bluetoothd writes waits in a line of 64 KB until the controller takes it (the QCA6490 link runs at
+  3.0 Mbit/s, about 300 KB/s raw; the generic UART starts at 115200). A packet the line has no room for stays in its slot of the channel, with those after it, in their order,
   and the channel is told once the line has drained; a write to the kernel control goes in whole or is refused
   (ENOBUFS). Nothing of a command or an ACL packet is thrown away for want of room.
 - **Turns.** The thread takes eight packets from the controller at most, then what bluetoothd wrote: a scan's reports
@@ -88,6 +90,10 @@ port of iOS built on it, APSL 2.0):
 | `0x04` | Read Local Supported Commands: the LE commands bluetoothd counts on, and the reporting above, said. |
 | `0x08` | The controller's own vendor events not handed on: bluetoothd would take them for Broadcom's. |
 | `0x10` | LE Read Periodic Advertiser List Size answered: after the one extended-advertising command of the initialisation, a controller may refuse legacy LE scanning. |
+| `0x20` | The controller's debug ACL stream (handle `0x2edc`) not handed on. |
+| `0x40` | Broadcom's multi-core LE scan commands (`0xfe37`/`0xfe29`) carried out as HCI extended scan (`0x2041`/`0x2042`) and their answers rewritten. |
+| `0x80` | Random addresses asked for an advertising set (`0x2035`) before the set exists kept and replayed when it is made (`0x2036`). |
+| `0x100` | Legacy LE commands translated to the extended LE set once extended commands are active; extended advertising reports split back to legacy reports (`bt_le_*` in `board/bt_hci.h`). |
 
 ## What the log says
 
@@ -120,6 +126,7 @@ What each failure means: [troubleshooting.md](troubleshooting.md), "Bluetooth". 
 | `workbench/bt_qca_test.c` | The firmware's files told apart, every byte in segments, which answers each mode leaves out, what an answer says. |
 | `workbench/bt_queue_test.c` | The line and the ring, held to a plain list over twenty thousand steps. |
 | `workbench/bt_host_test.c` | The kernel control, one socket at a time: a second refused while one is connected, and the first one's half-written packet reaching the controller whole; what comes from a socket that is not the connected one refused. |
+| `workbench/bt_qca6490_test.c` | The QCA6490 helpers: version/board-id/build-label parsing, GF/default NVM naming, NVM tags 2/17/27/161 made fit, TLV modes and QCA baud codes. |
 
 `bt_host.c` itself -- Skywalk, the kernel control, the nodes -- is the kernel's glue around those, and is compiled by the
 kernel's build only (`kernel/syntax-check.skip`); its kernel control is run on the host as well, with a Skywalk that
@@ -128,14 +135,106 @@ never opens a channel (`bt_host_test.c`).
 ## Not yet
 
 - Seen on a phone.
-- A faster UART (Qualcomm's baud rate command) and the controller's in-band sleep: 115200 baud carries keyboards, mice and
-  LE; audio would want more.
-- Who may talk to the controller: the kernel control is not CTL_FLAG_PRIVILEGED and the nodes are 0666, so a process
-  the sandbox lets reach them could send HCI commands, or take the kernel control (one socket at a time) or open the
-  channel before bluetoothd does. What bluetoothd
-  runs as on a phone, and what Apple's own driver asks of it, is to be seen before this is narrowed.
-- /dev/btwake and its fellows do nothing: bluetoothd opens and writes to them, and nothing is behind them. What it
-  writes is said in the log (`bt: bluetoothd wrote N bytes to /dev/btreset, the first ..`), the first forty times.
+- **On the generic `bt_uart.c` path** there is no faster UART and no in-band sleep; audio would want more. The runtime
+  power/wake/reset callbacks and crash recovery are used only where a controller driver supplies them (`bt_qca6490.c`
+  does; `bt_wcn6750.c` and `bt_uart.c` do not). The nodes `/dev/btwake`, `/dev/btreset` and `/dev/btpoweroff` are
+  meaningful with those callbacks, and the kernel control and nodes are now owned by `bluetoothd`'s runtime user
+  (uid/gid 501, mode 0600 for the nodes; the kernel control accepts root or `bluetoothd`/`BlueTool`/`hcitest`).
+
+## The QCA6490 on the OnePlus 10 Pro (`bt_qca6490.c`, `radio.c`)
+
+On a Darwin 27 RAM boot with the matching `bluetoothd`, launchd job and Bluetooth audio plug-in
+supplied by the ramdisk, the tester paired earphones and played music through them. Initial discovery
+felt slow. The separate four-second `blue_test scan` checks BLE only and does not time Classic inquiry.
+
+The OnePlus 10 Pro has a QCA6490 combo radio: Wi-Fi on PCIe0 and Bluetooth on QUP2 SE5 (`0x00894000`, wrapper
+`0x008c0000`, GIC INTID 619). The board's `bluetooth { }` node gives the engine, wrapper, pins 76-79 (`qup20`, 2 mA;
+CTS none, RTS pull-down, TX pull-up, RX none), `BT_EN` pin 81, `SW_CTRL` pin 82, `XO_CLK` pin 204, the GCC vote/RCG
+offsets, the RPMh BCM name `QUP2`, the PDC wake route (GPIO79 -> PDC pin 74 -> GIC INTID 586), and the firmware
+directory/names (`fw`, `hpbtfw21.tlv`, `hpnv21`). The feature is `bluetooth-qca6490` and the driver is **on by default**
+when that feature and `CONFIG_BT_QCA6490` are present; `bt=0` leaves it off and `bt=-1` only looks.
+
+### Darwin 27 image checks
+
+Put the phone's `hpbtfw21.tlv` and `hpnv21*` in `firmware/negroni/fw/` before building the small image.
+For an existing extraction, check that `rootfs/usr/sbin/bluetoothd` and
+`rootfs/System/Library/Audio/Plug-Ins/HAL/BTAudioHALPlugin.driver/` are present. Extract missing files
+from the same IPSW. On 24B119 the daemon exceeds the usual 10 MiB program limit. Without its executable,
+`mkjobs.py --rest` skips the job even when the source plist is present.
+
+Build the jobs before rebuilding the system image. Verify that `jobs26/com.apple.bluetoothd.plist`
+provides `com.apple.bluetooth.xpc` and that the launchd cache includes this job. A RAM boot that reuses
+an older system volume also reuses its launchd cache. If the controller passes HCI reset but powers
+down after three seconds without a client and `blue_test scan 10` reports “Bluetooth not supported”,
+check for the daemon and job before debugging the UART.
+
+### Shared radio power
+
+`board/radio.c` (API in `include/board/radio.h`) owns the QCA6490's power rails and enable pins for both Wi-Fi and
+Bluetooth. The six RPMh rails (smpe2, smpb11, smpb10, smpc1, smpb12, ldoe7) are resolved once and voted **on only**:
+no rail is ever voted off, including on failure, normal down or the panic/loader-return path (smpb12 is shared with
+UFS). The four shared BT rails are smpb11/smpc1/smpb12/ldoe7 at 966/1900/1350/2800 mV. Normal transitions are serialized
+by a sleepable mutex, RSC transactions use the bounded shared lock and are never held across XO/power delays, and an
+uncertain transaction stays quarantined. WLAN bring-up never drops `BT_EN` when Bluetooth owns it or the pin is high;
+with BT low it keeps the cold WLAN sequence and the 100 ms spacing. BT bring-up lowers only `BT_EN`, waits 50 ms plus
+500 ms when WLAN is low (temperature unknown), pulses XO for 200 us, raises `BT_EN`, holds XO 6 ms, waits 50 ms and
+checks `SW_CTRL`. Normal down lowers only the requested enable (BT waits 100 ms). `hakios_pcie.c` keeps PERST/CLKREQ
+and its own clock/PHY journal and calls this module for WLAN power. `hakios_radio_panic_quiesce()` is a terminal,
+lock-free path that only clears the enable output bits from cached mappings and blocks later normal ups.
+
+### UART, firmware and identity
+
+Before touching SE5 the driver casts the RPMh BCM `QUP2` vote (5000 kB/s, the SM8450 QUP core/2x need), sets the GCC
+APCS vote bits (core, s_ahb, m_ahb, core_2x, s5), treats hardware-gated AHB branches as running, and selects the S5 RCG
+DFS level/table entry for the baud rate (16 samples a bit). The controller starts at 115200 baud, 8N1, RTS/CTS FIFO
+mode, with the RX FIFO drained after power-up. The boot sequence sends HCI_Reset, `EDL_PATCH_GETVER` (`0xfc00`/`0x19`),
+switches to **3.0 Mbaud** with `0xfc48` code `0x0e` (3.2 Mbaud has no SM8450 clock level), streams the TLV rampatch in
+243-byte segments honoring its download mode (mode 3 acknowledges only the final segment), reads the board ID
+(`0xfc00`/`0x23`), selects `hpnv21[g].bXX` or `hpnv21[g].bin`, patches the NVM (tag 17 baud/IBS, tag 27 deep sleep,
+tag 2 address, tag 161 Wi-Fi coexistence bit), downloads it, turns controller logging off (`0xfc17`), resets, reads the
+build label, writes the address with `0xfc14` and verifies it with `HCI_Read_BD_ADDR` `0x1009`. The identity and
+firmware logs never print address bytes, only the source and the comparison result (the opt-in `bt_trace` packet-head
+log can still show packet bytes, so avoid it in shared logs).
+
+The firmware is packaged from the phone's `bluetooth` partition into `userland/fw-bt/` (the vendor files are not in
+the repository) and `userland/userland/build.sh` copies them to the small image's `fw/`. The Bluetooth address comes
+from one provisioned value: the loader accepts `btmac=<12 hex>` and uses it for `/chosen mac-address-bluetooth0`
+(never printing it), the registry `local-mac-address` reads the same property, and the driver uses those same six
+bytes for the NVM and `0xfc14`; a missing or invalid address fails bring-up instead of falling back to the NVM
+placeholder. The loader's `/product` node supplies `bluetooth` and `bluetooth-le` = true for MobileGestalt. Apple's
+`bluetoothd`/`BlueTool` keep their original signatures/entitlements; `/private/var` on the flash (`var_apfs=1`) keeps
+Keychains and SCPreferences (including the Bluetooth switch and device name) across boots.
+
+### Interrupts, wake, IBS and runtime control
+
+SE5's GIC SPI 619 is attached and unmasked only while the driver waits; RX and TX completion are interrupt-driven after
+bring-up. The `board_bt_controller` callbacks drive the whole H4 path for `bt_host.c`. Qualcomm in-band sleep bytes
+(`0xfe` SLEEP_IND, `0xfd` WAKE_IND, `0xfc` WAKE_ACK) are consumed only at packet boundaries: the host answers controller
+wakes, sends SLEEP_IND after 2000 ms of TX idle, and clears only the GCC APCS vote bits it added once both directions
+are asleep. A host TX while asleep ungates clocks and sends WAKE_IND (up to 3 x 100 ms waits for WAKE_ACK). Controller
+wake while gated uses GPIO79 as a PDC level-low wake (pin 74 -> GIC 586) and the drive restores the `qup20` mux on
+wake; if the PDC route cannot be set up the driver never gates the clocks. The weak `hakios_bt_qca6490_soc_suspend()`
+/ `_soc_resume()` hooks in the system sleep path put the RX pin in the wake state before sleep and restore it after.
+
+`bt_host.c` follows the client: `/dev/btwake`, `/dev/btreset` and `/dev/btpoweroff` request power-on/wake, a full
+reset/reload and power-off through a power worker; losing the last kernel-control/Skywalk client powers the BT half
+down after `bt_off_ms` (default 3000 ms) without touching Wi-Fi, and a later client brings it back with the full
+firmware reload and the same address. A failed controller answers HCI commands locally with status 0x03
+(Hardware Failure) rather than hanging bluetoothd (`bt_dead=0` gives EIO, `bt_dead=2` refuses new clients). A hardware
+error event (`0x10`) or the Qualcomm `0x0108` dump vendor event is inspected before vendor-event filtering; a bounded
+worker (at most 4 resets per boot, 5 s cooldown) cycles BT and reloads the firmware, leaving Wi-Fi alone. The BlueTool
+stand-in writes `/dev/btwake` and waits on `kern.hakios.bt_state` so later `boot`/`init` requests re-bring-up rather than
+assuming the first boot.
+
+### Audio and access
+
+The system image now includes `BTAudioHALPlugin.driver` alongside `HakiosAudio.driver`, and `bluetoothd`'s XPC service
+is allowed to start (it is a Mach service of bluetoothd's job); A2DP/AVRCP ACL traffic is carried by the enlarged
+64 KiB TX/RX queues and 4096-byte Skywalk slots (96 TX / 192 RX slots, 128 KiB/256 KiB kernel-control buffers). SCO/H4
+type 3 framing passes through end to end, but whether this firmware routes voice over HCI or only through the Android
+BTFM/SLIMbus path is not established; the latter would need an ADSP PCM route. The kernel control accepts root or
+`bluetoothd`/`BlueTool`/`hcitest`; `/dev/btwake`, `/dev/btreset` and `/dev/btpoweroff` are owned by uid/gid 501 mode
+0600. Runtime pairing, keychain use, persistence across reboot and call audio still need an on-phone test.
 
 ## The WCN6750 as redwood has it (`bt_wcn6750.c`)
 

@@ -5,10 +5,10 @@
  *  GCC GDSCR, PIPE_MUX, RCHNG, votes, CLKREF: slop 0120:118-130.
  *  GCC AUX XO rate: slop 0122:289-302. GCC BCR/PHY resets: 0120:160-164,177-204.
  *  TLMM GPIO output/config: slop 0120:140-144; eGPIO/CLKREQ: iOSPlus10 0262:83-118.
- *  BT_EN low / XO / WLAN_EN timing: 0262:127-153 (cnss2 power.c).
- *  Six RPMh resources/voltages: our live.dts:13859-13872, PMIC phandles;
- *   cmd-db lookup: slop 0109:37-91; TCS protocol: slop 0062:131-154,312-439,
- *   completed ACTIVE reuse / voltage-enable order: slop 0122:102-244.
+ *  Shared QCA6490 rails, TCS2/TCS0 votes and WLAN_EN/BT_EN/XO sequencing:
+ *   board/radio.c (six supplies: our live.dts:13859-13872; cmd-db: slop
+ *   0109:37-91; TCS protocol: slop 0062:131-154,312-439, completed ACTIVE
+ *   reuse / voltage-enable order: slop 0122:102-244).
  *  PARF RC, power, decode and halt: slop 0120:178-190, 0262:175-205.
  *  PHY writes INCLUDING power, reset, start: our live.dts:20833, in DT order.
  *  DBI RO enable, class, hotplug, bus, command: slop 0120:238-246.
@@ -17,15 +17,14 @@
  *  Endpoint BAR0 and decode/master: PCI config-space ABI; base/alignment from
  *   iOSPlus10 0261:306-359 and our live.dts:20788 ranges (2 MiB at 0x60400000).
  *  Failure host dump: iOSPlus10 0343:119-141. No read-clear chip registers.
- *  Down: reset pins first, disable decode/LTSSM, reverse register journal (shared
- *   GCC vote words: only the bits this driver set, re-read at down), then
- *   remove this client's rail enables in reverse order. Never restores GPIO
- *   output highs; never writes SMMU registers. Failed writes are journaled too.
+ *  Down: park PERST, reverse the register journal (shared GCC vote words: only
+ *   the bits this driver set, re-read at down), then release WLAN through
+ *   board/radio.c (which retains every rail and, on a normal down, writes no
+ *   XO). Never restores GPIO output highs; never writes SMMU registers.
+ *   Failed writes are journaled too.
  *
  * [V] DT addresses, PHY triples, supplies and GPIO numbers. [R] reference link
- * recipe/timing. [I] dedicated ACTIVE TCS2 reservation: current hakios SM8450
- * RSC writers use TCS0; checked under hakios_rsc_lock at claim. Keep this slot
- * exclusively ours until down so panic shutdown never needs that mutex.
+ * recipe/timing. Shared rails and enable GPIOs are owned by board/radio.c.
  * Every MMIO access uses the shared SEA-catching core primitive. A kernel
  * without that primitive fails closed (ENOTSUP), with no unguarded fallback.
  */
@@ -41,6 +40,7 @@
 #include <pexpert/pexpert.h>
 #include <sys/errno.h>
 #include <sys/board/pcie.h>
+#include <sys/board/radio.h>
 #include <sys/board/wifi.h>
 #include <sys/board/input.h>
 #include <sys/systm.h>
@@ -53,7 +53,6 @@
  * round 1 (2026-11-12). */
 extern vm_offset_t ml_io_map_unmappable(vm_offset_t, vm_size_t, unsigned int);
 #define MAP_IO(pa, size) ml_io_map_unmappable((pa), (size), VM_WIMG_IO)
-extern lck_mtx_t hakios_rsc_lock;
 extern int hakios_mmio_try_read32(const volatile void *, unsigned *) __attribute__((weak));
 extern int hakios_mmio_try_write32(volatile void *, unsigned) __attribute__((weak));
 extern kern_return_t thread_terminate(thread_t);
@@ -67,17 +66,6 @@ extern void loader_log_putc(char) __attribute__((weak));
 #define CFG_PA ((unsigned long)hakios_board()->pcie.config)
 #define BAR_PA ((unsigned long)hakios_board()->pcie.bar)
 #define BAR_SIZE 0x200000UL
-#define DB_PA ((unsigned long)hakios_board()->rpmh.cmd_db)        /* (soc: rpmh { cmd-db }) */
-#define DB_SIZE 0x20000u
-#define RSC_PA ((unsigned long)hakios_board()->rpmh.rsc)          /* (soc: rpmh { rsc }) */
-#define TCS_BASE 0xd00u
-#define TCS_STRIDE 0x2a0u
-#define TCS_OWN_SLOT 2u
-#define TCS_SHARED_SLOT 0u
-static unsigned tcs_slot = TCS_OWN_SLOT;
-#define TCS_SLOT tcs_slot
-#define TCS_BIT (1u << tcs_slot)
-#define TCS(reg) (TCS_BASE + tcs_slot * TCS_STRIDE + (reg))
 #define GDSCR 0x7b004
 #define PIPE_MUX 0x7b060
 #define RCHNG 0x7b048
@@ -88,7 +76,7 @@ static unsigned tcs_slot = TCS_OWN_SLOT;
 #define PIN(n) ((n) * 0x1000u)
 #define CHECK(call) do { int e_ = (call); if (e_) return e_; } while (0)
 
-static vm_offset_t gcc_vote, gcc_pcie, gcc_clkref, tlmm, parf, phy, dbi, cfg, db, rsc, bar;
+static vm_offset_t gcc_vote, gcc_pcie, gcc_clkref, tlmm, parf, phy, dbi, cfg, bar;
 /*
  * GCC is mapped only where this file touches it, as the other drivers do (speaker/goodix: the first 0x60000,
  * touch: single pages): mapping the whole 1 MiB block reset the phone at once in round 1 (2026-11-12, the
@@ -109,11 +97,12 @@ G(unsigned off)
 	say("pcie: GCC offset %#x is outside the mapped windows\n", off);
 	return 0;
 }
-static unsigned generation = 2, ncpt, rail_count;
-static bool started, linked, endpoint, tcs_owned, tcs_poisoned;
-static unsigned down_errors, up_count, down_count, rail_mask;
+static unsigned generation = 2;
+static bool started, linked, endpoint;
+static unsigned down_errors, up_count, down_count;
 /* Link sleep (hakios_pcie_sleep/wake): the journal entries from ctl_mark on are the controller's (clocks, GDSC,
- * PHY, DBI); those before are the rails' and pins'. Asleep: the controller is off, the radio powered, in M3. */
+ * PHY, DBI); those before are this driver's fixed pin configuration (CLKREQ). Asleep: the controller is off, the
+ * radio powered, in M3. */
 static unsigned ctl_mark;
 static bool drv_mode;
 static int drv_wake(void);
@@ -128,10 +117,6 @@ static struct pm_port {
  * also set by touch and the GPU); down clears only these bits, with a fresh read. */
 static struct { vm_offset_t address; unsigned old, mask; } undo[512];
 static unsigned undo_count;
-static struct { const char *name; unsigned mv, address; } rails[] = {
-	{ "smpe2", 1012, 0 }, { "smpb11", 966, 0 }, { "smpb10", 1800, 0 },
-	{ "smpc1", 1900, 0 }, { "smpb12", 1350, 0 }, { "ldoe7", 2800, 0 }
-};
 static const unsigned short phy_sequence[][3] = {
 	{ 0x240, 0x3, 0 },
 	{ 0x94, 0x8, 0 },
@@ -355,231 +340,27 @@ map_blocks(void)
 	if (!phy) phy = MAP_IO(PHY_PA, 0x2000);
 	if (!dbi) dbi = MAP_IO(DBI_PA, 0x2000);
 	if (!cfg) cfg = MAP_IO(CFG_PA, 0x1000);
-	step("0d map RSC");
-	if (!rsc) rsc = MAP_IO(RSC_PA, 0x10000);
-	step("0e map cmd-db");
-	if (!db) db = ml_io_map_unmappable(DB_PA, DB_SIZE, VM_WIMG_WCOMB);
 	step("0f all mapped");
-	return gcc_vote && gcc_pcie && gcc_clkref && tlmm && parf && phy && dbi && cfg && rsc && db ? 0 : ENOMEM;
+	return gcc_vote && gcc_pcie && gcc_clkref && tlmm && parf && phy && dbi && cfg ? 0 : ENOMEM;
 }
 static int
-db16(unsigned off, unsigned *v)
+prepare_clkreq(void)
 {
-	unsigned word;
-	if (off > DB_SIZE - 2 || (off & 1)) return EINVAL;
-	CHECK(rd(db + (off & ~3u), &word));
-	*v = (word >> (8 * (off & 2))) & 0xffff;
-	return 0;
-}
-static int
-resource(const char *name, unsigned *address)
-{
-	unsigned key[2] = { 0 }, magic;
-	for (unsigned i = 0; name[i] && i < 8; i++) key[i / 4] |= (unsigned)(unsigned char)name[i] << (8 * (i % 4));
-	CHECK(rd(db + 4, &magic));
-	if (magic != 0x0c0330db) return ENODEV;
-	for (unsigned s = 0; s < 8; s++) {
-		unsigned id, header, count, a, b, addr;
-		CHECK(db16(8 + 16 * s, &id));
-		CHECK(db16(10 + 16 * s, &header));
-		CHECK(db16(14 + 16 * s, &count));
-		if (id != 4) continue; /* VRM, not ARC or BCM */
-		if (count > 1024 || header > DB_SIZE - 144 || count > (DB_SIZE - 144 - header) / 24) return EINVAL;
-		for (unsigned j = 0; j < count; j++) {
-			unsigned e = 144 + header + 24 * j;
-			CHECK(rd(db + e, &a)); CHECK(rd(db + e + 4, &b));
-			if (a != key[0] || b != key[1]) continue;
-			CHECK(rd(db + e + 16, &addr));
-			if (!addr || (addr & 15)) return EINVAL;
-			*address = addr;
-			return 0;
-		}
-	}
-	return ENOENT;
-}
-static int
-tcs_idle(unsigned slot)
-{
-	unsigned base = TCS_BASE + slot * TCS_STRIDE, idle, control, enabled, waited;
-	CHECK(rd(rsc + base + 0x18, &idle));
-	CHECK(rd(rsc + base + 0x14, &control));
-	CHECK(rd(rsc + base + 0x1c, &enabled));
-	CHECK(rd(rsc + base + 0x10, &waited));
-	/* ABL leaves completed ACTIVE requests triggered (idle=1). Unwaited
-	 * commands have status 0x101, not the waited response's 0x10101. The
-	 * no-delay boot reaches this before touch/audio have recycled TCS0.
-	 * Keep refusing armed sleep/wake requests and incomplete responses. */
-	if (!idle || idle == ~0u || ((control & (1u << 24)) && !(control & (1u << 16))) || (enabled >> ncpt)) return EBUSY;
-	for (unsigned c = 0; c < ncpt; c++) if (enabled & (1u << c)) {
-		unsigned status;
-		CHECK(rd(rsc + base + 0x3c + 20 * c, &status));
-		unsigned complete = waited & (1u << c) ? 0x10100u : 0x100u;
-		if (status == ~0u || (status & complete) != complete) return EBUSY;
-	}
-	return 0;
-}
-static int
-claim_tcs(void)
-{
-	unsigned id, config;
-	CHECK(rd(rsc, &id)); CHECK(rd(rsc + 0x0c, &config));
-	ncpt = (config >> 27) & 31;
-	if (((id >> 16) & 255) < 1 || ((id >> 16) & 255) > 2 || config == ~0u ||
-	    ((config >> 12) & 63) < 7 || ncpt < 3 || ncpt > 16) return ENODEV;
-	/* Other in-tree SM8450 clients use slot 0. Never steal an armed sleep/wake
-	 * slot, nor an outstanding ACTIVE request matching one of our rails. */
-	for (unsigned s = 0; s < 3; s++) {
-		unsigned enabled;
-		CHECK(rd(rsc + TCS_BASE + s * TCS_STRIDE + 0x1c, &enabled));
-		int idle_error = tcs_idle(s);
-		if (!idle_error) continue;
-		if (idle_error != EBUSY) return idle_error;
-		for (unsigned c = 0; c < ncpt; c++) if (enabled & (1u << c)) {
-			unsigned a;
-			CHECK(rd(rsc + TCS_BASE + s * TCS_STRIDE + 0x34 + 20 * c, &a));
-			for (unsigned i = 0; i < 6; i++) if ((a & ~15u) == rails[i].address) return EBUSY;
-		}
-	}
-	CHECK(tcs_idle(TCS_SLOT));
-	tcs_owned = true;
-	return 0;
-}
-static int
-tcs_sync(unsigned off, unsigned v)
-{
-	unsigned old, actual;
-	CHECK(rd(rsc + off, &old));
-	CHECK(wr(rsc + off, v));
-	for (unsigned i = 0; i < 1000; i++) {
-		CHECK(rd(rsc + off, &actual));
-		if (actual == v) return 0;
-		delay(1);
-	}
-	return ETIMEDOUT;
-}
-static int vote_slot(unsigned index, bool on);
-/*
- * TCS 0 is the one the audio driver (board/adsp.c) and UEFI use, under hakios_rsc_lock: taken here with a bounded
- * try (100 ms), never by blocking, because hakios_pcie_down() runs on the panic path too; not had, the vote is not made.
- */
-static int
-vote(unsigned index, bool on)
-{
-	int error;
-	if (tcs_slot != TCS_SHARED_SLOT) return vote_slot(index, on);
-	for (unsigned tries = 0; !lck_mtx_try_lock(&hakios_rsc_lock); tries++) {
-		if (tries == 1000) {
-			say("pcie: TCS 0 sequencer lock busy for 100 ms\n");
-			return EBUSY;
-		}
-		delay(100);
-	}
-	error = vote_slot(index, on);
-	lck_mtx_unlock(&hakios_rsc_lock);
-	return error;
-}
-/* What the sequencer shows for the slot, on a vote that did not finish (all reads). */
-static void
-tcs_dump(const char *why)
-{
-	unsigned v[9] = { 0 };
-	(void)rd(rsc + TCS_BASE + 0, &v[0]); (void)rd(rsc + TCS_BASE + 4, &v[1]);
-	(void)rd(rsc + TCS(0x10), &v[2]); (void)rd(rsc + TCS(0x14), &v[3]); (void)rd(rsc + TCS(0x18), &v[4]);
-	(void)rd(rsc + TCS(0x1c), &v[5]); (void)rd(rsc + TCS(0x30), &v[6]); (void)rd(rsc + TCS(0x3c), &v[7]);
-	(void)rd(rsc + TCS(0x3c + 20), &v[8]);
-	say("pcie: TCS %u %s: irq enable %#x status %#x; wait %#x control %#x idle %#x enabled %#x; cmd0 msgid %#x status %#x, cmd1 status %#x\n",
-	    tcs_slot, why, v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8]);
-}
-static int
-vote_slot(unsigned index, bool on)
-{
-	unsigned address = rails[index].address, count = on ? 2 : 1;
-	unsigned offsets[2] = { on ? 0u : 4u, 4u }, values[2] = { on ? rails[index].mv : 0u, 1u };
-	unsigned irq, idle, status, mask = (1u << count) - 1;
-	if (!tcs_owned || tcs_poisoned) return EBUSY;
-	int ready = tcs_idle(TCS_SLOT);
-	if (ready) { tcs_dump("not reusable"); return ready; }
-	tcs_poisoned = true; /* do not recycle an uncertain transaction */
-	CHECK(tcs_sync(TCS(0x14), 0));
-	CHECK(tcs_sync(TCS(0x1c), 0));
-	CHECK(tcs_sync(TCS(0x10), 0));
-	CHECK(wr(rsc + TCS_BASE + 8, TCS_BIT));
-	CHECK(rd(rsc + TCS_BASE + 4, &irq));
-	if (irq & TCS_BIT) return EIO;
-	for (unsigned c = 0; c < count; c++) {
-		CHECK(tcs_sync(TCS(0x30 + 20 * c), 0x10108));
-		CHECK(tcs_sync(TCS(0x34 + 20 * c), address + offsets[c]));
-		CHECK(tcs_sync(TCS(0x38 + 20 * c), values[c]));
-	}
-	CHECK(tcs_sync(TCS(0x10), mask));
-	CHECK(tcs_sync(TCS(0x1c), mask));
-	CHECK(tcs_sync(TCS(0x14), 1u << 16));
-	/* IRQ completion status is polled; do not modify the shared IRQ-enable word.
-	 * IRQ_STATUS is latched independently of IRQ_ENABLE (rpmh-rsc layout). */
-	CHECK(wr(rsc + TCS(0x14), (1u << 16) | (1u << 24)));
-	bool done = false;
-	for (unsigned us = 0; us < 100000; us += 50) {
-		CHECK(rd(rsc + TCS_BASE + 4, &irq));
-		CHECK(rd(rsc + TCS(0x18), &idle));
-		done = (irq & TCS_BIT) && idle && idle != ~0u;
-		for (unsigned c = 0; c < count; c++) {
-			CHECK(rd(rsc + TCS(0x3c + 20 * c), &status));
-			done &= status != ~0u && (status & 0x10100) == 0x10100;
-		}
-		if (done) break;
-		delay(50);
-	}
-	if (!done) { tcs_dump("timed out"); return ETIMEDOUT; }
-	CHECK(tcs_sync(TCS(0x14), 0));
-	CHECK(tcs_sync(TCS(0x1c), 0));
-	CHECK(tcs_sync(TCS(0x10), 0));
-	CHECK(wr(rsc + TCS_BASE + 8, TCS_BIT));
-	tcs_poisoned = false;
-	if (on) rail_mask |= 1u << index;
-	else rail_mask &= ~(1u << index);
+	unsigned v;
+	step("4 gpio 95 (CLKREQ) function");
+	CHECK(rd(tlmm + PIN(95), &v));
+	CHECK(save_write(tlmm + PIN(95), 1u << 2 | 3u | ((v & (1u << 11)) ? 1u << 12 : 0)));
 	return 0;
 }
 static int
 power(void)
 {
-	unsigned v;
 	step("1 gpio 94 (PERST) low");
 	CHECK(gpio(94, false));
-	step("2 gpio 80 (WLAN_EN) low");
-	CHECK(gpio(80, false));
-	step("3 gpio 81 (BT_EN) low");
-	CHECK(gpio(81, false)); /* Bluetooth bring-up is separate; assert off. */
-	step("4 gpio 95 (CLKREQ) function");
-	CHECK(rd(tlmm + PIN(95), &v));
-	CHECK(save_write(tlmm + PIN(95), 1u << 2 | 3u | ((v & (1u << 11)) ? 1u << 12 : 0)));
-	step("5 cmd-db: the six rails");
-	for (unsigned i = 0; i < 6; i++) CHECK(resource(rails[i].name, &rails[i].address));
-	for (unsigned i = 0; i < 6; i++) step("5 %s at %#x", rails[i].name, rails[i].address);
-	step("6 claim TCS %u", TCS_SLOT);
-	lck_mtx_lock(&hakios_rsc_lock);
-	int error = claim_tcs();
-	lck_mtx_unlock(&hakios_rsc_lock);
-	if (error) return error;
-	for (unsigned i = 0; i < 6; i++) {
-		step("7 vote %s %u mV on (TCS %u, %u commands per slot)", rails[i].name, rails[i].mv, TCS_SLOT, ncpt);
-		rail_count = i + 1; /* uncertain enable is still ours to remove */
-		int verror = vote(i, true);
-		if (verror == ETIMEDOUT && tcs_slot == TCS_OWN_SLOT) {
-			say("pcie: TCS %u did not finish the vote: TCS %u from here on, under the sequencer lock (as board/adsp.c)\n",
-			    TCS_OWN_SLOT, TCS_SHARED_SLOT);
-			tcs_slot = TCS_SHARED_SLOT;
-			tcs_poisoned = false;
-			verror = vote(i, true);
-		}
-		CHECK(verror);
-	}
-	step("8 rails voted; gpio 204 (XO_CLK) low");
-	delay(100000);
-	CHECK(gpio(204, false)); delay(10000);
-	step("9 XO_CLK pulse, gpio 80 (WLAN_EN) high");
-	CHECK(gpio(204, true)); delay(200);
-	CHECK(gpio(80, true)); delay(6000);
-	CHECK(gpio(204, false)); delay(50000);
+	/* Shared rails, enable pins, XO pulse and BT_EN preservation live in
+	 * board/radio.c; CLKREQ is configured between enable-low and rail votes. */
+	step("2-9 shared radio WLAN up (rails retained, WLAN_EN, XO_CLK)");
+	CHECK(hakios_radio_wlan_up(prepare_clkreq));
 	step("10 power sequence done");
 	return 0;
 }
@@ -907,28 +688,32 @@ void
 hakios_pcie_down(unsigned rc)
 {
 	if (rc || !started) return;
-	/* No mutex, mapping, allocation or thread waits; safe when panic owns a lock.
-	 * GPIOs first: even if the endpoint no longer answers, stop its bus traffic. */
+	/* Normal thread-context teardown; no PCIe locks, mapping or allocation.
+	 * Panic handoff calls hakios_radio_panic_quiesce() first, so the radio
+	 * down below returns ESHUTDOWN without taking the radio mutex. PERST is
+	 * parked first: even if the endpoint no longer answers, stop its traffic. */
 	int errors = 0;
 	if (asleep && drv_mode) {
 		(void)drv_wake();       /* (the DSP gives the link back first; then the ordinary shutdown) */
 	}
 	if (asleep) {
-		/* the controller is already off (its journal undone), the endpoint in reset: only pins and rails remain */
+		/* the controller is already off (its journal undone), the endpoint in reset: only PERST and the radio release remain */
 		pm_owned = false;
 		asleep = false;
 	}
 	errors += !!pm_restore();
-	if (tlmm) { errors += !!gpio(94, false); errors += !!gpio(80, false); errors += !!gpio(204, false); }
+	if (tlmm) errors += !!gpio(94, false);
 	linked = endpoint = false;
 	while (undo_count) {
 		unsigned n = --undo_count;
 		errors += !!(undo[n].mask ? vote_clear(undo[n].address, undo[n].mask) :
 		    wr(undo[n].address, undo[n].old));
 	}
-	while (rail_count) errors += !!vote(--rail_count, false);
-	if (!tcs_poisoned) tcs_owned = false;
-	/* A timed-out TCS stays quarantined for the boot. Never clear or retrigger it. */
+	/* Endpoint shutdown and PCIe's own undo are done before WLAN is released.
+	 * The shared radio keeps every rail; ESHUTDOWN means terminal handoff
+	 * already forced WLAN_EN low, not a failed shutdown. */
+	int release = hakios_radio_down(HAKIOS_RADIO_WLAN);
+	if (release && release != ESHUTDOWN) errors++;
 	started = false;
 	down_errors += errors;
 	down_count++;
@@ -937,7 +722,9 @@ hakios_pcie_down(unsigned rc)
 }
 int hakios_pcie_down_status(void)
 {
-	return started ? EBUSY : down_errors || tcs_poisoned || rail_mask ? EIO : 0;
+	if (started) return EBUSY;
+	if (down_errors) return EIO;
+	return hakios_radio_down_status(HAKIOS_RADIO_WLAN);
 }
 
 /*
@@ -1521,12 +1308,13 @@ static int sysctl_pcie_power SYSCTL_HANDLER_ARGS
 {
 #pragma unused(arg1, arg2)
 	char text[320];
-	snprintf(text, sizeof(text), "started %u linked %u endpoint %u rails %#x tcs_owned %u tcs_poisoned %u down_errors %u ups %u downs %u down_status %d",
-	    started, linked, endpoint, rail_mask, tcs_owned, tcs_poisoned, down_errors, up_count, down_count, hakios_pcie_down_status());
+	snprintf(text, sizeof(text), "started %u linked %u endpoint %u radio %d down_errors %u ups %u downs %u down_status %d",
+	    started, linked, endpoint, hakios_radio_down_status(HAKIOS_RADIO_WLAN), down_errors, up_count, down_count,
+	    hakios_pcie_down_status());
 	return sysctl_handle_string(oidp, text, 0, req);
 }
 SYSCTL_PROC(_kern_hakios, OID_AUTO, pcie_power, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
-    NULL, 0, sysctl_pcie_power, "A", "Cached PCIe lifecycle and acknowledged rail enables");
+    NULL, 0, sysctl_pcie_power, "A", "Cached PCIe lifecycle; shared rails belong to board/radio.c");
 SYSCTL_STRING(_kern_hakios, OID_AUTO, pcie_pm, CTLFLAG_RD | CTLFLAG_LOCKED,
     pm_description, sizeof(pm_description), "PCIe power capabilities at last enumeration");
 static int pm_audit_request;
@@ -1601,13 +1389,15 @@ hakios_pcie_up(unsigned rc, struct hakios_pcie_link *link)
 	bzero(link, sizeof(*link));
 	if (rc) return ENODEV;
 	/* (where the blocks are is the SoC file's: one it does not name is not guessed at) */
-	if (PARF_PA == 0 || PHY_PA == 0 || DBI_PA == 0 || CFG_PA == 0 || BAR_PA == 0 || GCC_PA == 0 || TLMM_PA == 0 || RSC_PA == 0 ||
-	    DB_PA == 0) {
+	if (PARF_PA == 0 || PHY_PA == 0 || DBI_PA == 0 || CFG_PA == 0 || BAR_PA == 0 || GCC_PA == 0 || TLMM_PA == 0 ||
+	    hakios_board()->rpmh.rsc == 0 || hakios_board()->rpmh.cmd_db == 0 ||
+	    hakios_board()->rpmh.cmd_db_size < 144 || hakios_board()->rpmh.tcs_offset == 0) {
 		printf("pcie: the SoC file names no pcie { }, clocks { gcc }, pins { tlmm } or rpmh { rsc cmd-db }: no link\n");
 		return ENODEV;
 	}
 	if (started) return EBUSY;
-	if (down_errors || rail_mask) return EIO; /* uncertain shutdown: do not reuse */
+	if (down_errors) return EIO; /* uncertain shutdown: do not reuse */
+	if ((error = hakios_radio_down_status(HAKIOS_RADIO_WLAN)) != 0) goto failed;
 	static bool pm_args_read;
 	if (!pm_args_read) {
 		unsigned mode = 0;
@@ -1619,7 +1409,6 @@ hakios_pcie_up(unsigned rc, struct hakios_pcie_link *link)
 	if (generation != 1 && generation != 2) { error = EINVAL; goto failed; }
 	if (!hakios_mmio_try_read32 || !hakios_mmio_try_write32) { error = ENOTSUP; goto failed; }
 	/* RC0 is explicitly selected by the caller; no redwood auto-detection. */
-	if (tcs_poisoned) { error = EBUSY; goto failed; }
 	step_pause_ms = 0;
 	if (PE_parse_boot_argn("pcie_pause", &step_pause_ms, sizeof(step_pause_ms)) && step_pause_ms > 10000) step_pause_ms = 10000;
 	step("0 C2 up: rc 0, pcie_gen %u", generation);
@@ -1629,7 +1418,7 @@ hakios_pcie_up(unsigned rc, struct hakios_pcie_link *link)
 	if ((error = power())) goto failed;
 	ctl_mark = undo_count;
 	asleep = false;
-	hakios_wifi_stage(1, "rails", true, "pcie: rails (6 incl ant switch), BT_EN low, wlan_en high");
+	hakios_wifi_stage(1, "rails", true, "pcie: PERST low, shared radio WLAN up (six rails retained), CLKREQ function");
 	stage = 2;
 	if ((error = clocks_phy()) || (error = train(link))) goto failed;
 	hakios_wifi_stage(2, "link", true, "pcie: link up gen %u x%u", link->gen, link->width);

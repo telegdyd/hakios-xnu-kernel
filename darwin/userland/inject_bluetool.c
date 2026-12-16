@@ -4,27 +4,39 @@
  *
  * On an iPhone 11 BlueTool boots the Broadcom module: it asks MobileGestalt who made the Wi-Fi (kMGQWifiVendor, from the
  * AppleOLYHAL service of Apple's Wi-Fi driver), picks that module's boot script and firmware, and sends them down the
- * UART. This phone's Bluetooth is a WCN6750's, which the kernel brings up itself -- powered, given the phone's own
- * patch and NVM, and handed to Darwin (board/bt_wcn6750.c) -- and there is no AppleOLYHAL: MobileGestalt waits for it
- * five seconds at a time, BlueTool says "No WiFi" and asks again, and bluetoothd, waiting for the answer to its "boot"
- * on its own queue, answers nobody meanwhile -- Settings hung in -[CBXpcConnection _sendBarrier] once it went to the
- * background (logs/141813-run.log in hakios-sm7325).
+ * UART. This phone's Bluetooth is a QCA6490 on the board's own driver (drivers/board/bt_qca6490.c on negroni; the
+ * WCN6750's bt_wcn6750.c on redwood), which the kernel brings up itself -- powered, given the phone's own firmware and
+ * NVM, and handed to Darwin -- and there is no AppleOLYHAL: MobileGestalt waits for it five seconds at a time, BlueTool
+ * says "No WiFi" and asks again, and bluetoothd, waiting for the answer to its "boot" on its own queue, answers nobody
+ * meanwhile -- Settings hung in -[CBXpcConnection _sendBarrier] once it went to the background (logs/141813-run.log in
+ * hakios-sm7325).
  *
  * So in this process com.apple.BlueTool answers by what the kernel did (sysctl kern.hakios.bt_state):
- *   {"script": "boot" or "init", "btaddress"}  result 0 once the controller is Darwin's (state 2) -- waited for while
- *                                              its bring-up is under way (state 1), a minute at most -- else 1, which
- *                                              bluetoothd takes for a failed boot;
- *   {"script": "deepsleep"}                    result 0: the controller sleeps by itself between packets (Qualcomm's
- *                                              in-band sleep, which the kernel answers), and stays powered;
+ *   {"script": "boot" or "init", "btaddress"}  result 0 once the controller is Darwin's (state 2). While it is not,
+ *                                              the kernel is asked to power the controller on or bring it up again by a
+ *                                              byte written to /dev/btwake (the kernel's node: the board's driver runs
+ *                                              the QCA6490 sequence), then state 2 is waited for, a minute at most. A
+ *                                              failed bring-up (state -1) is asked again during that wait, not taken for
+ *                                              the end; result 1 only after the minute, which bluetoothd takes for a
+ *                                              failed boot;
+ *   {"script": "deepsleep"}                    result 0: with the controller up (state 2) the kernel's in-band sleep
+ *                                              (IBS) state machine handles it between packets and the controller stays
+ *                                              powered. It is not a power-on request: when the controller is off or
+ *                                              failed, nothing is written to /dev/btwake;
  *   {"script": anything else}                  result 0, said;
  *   {"command": ...}                           output "", said.
  * It has to be the job's own process: launchd starts only a platform binary there. BlueTool's own main never runs
  * (the constructor does not return); in any other process this does nothing.
  *
+ * /dev/btwake is owned by mobile, mode 0600 (BlueTool runs as mobile): its write is the same request a phone's
+ * bluetoothd makes when the stack is switched on. No address, seed or serial number is ever logged here.
+ *
  * After the MediaTek port's (darwin-redwood, x6826b: userland/src/inject.c, bluetool_serves), which answered success
  * whatever the controller's state.
  */
 #include <dispatch/dispatch.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -74,7 +86,10 @@ say(const char *format, ...)
 	}
 }
 
-/* the kernel's controller: 0 none, 1 coming up, 2 Darwin's, 3 identified only, -1 failed (board/bt_wcn6750.c); -2 no such sysctl */
+/*
+ * the kernel's controller: 0 none, 1 coming up, 2 Darwin's, 3 identified only, -1 failed (the board's Bluetooth
+ * driver, drivers/board/bt_qca6490.c on negroni; bt_wcn6750.c on redwood); -2 no such sysctl
+ */
 static int
 bt_state(void)
 {
@@ -84,20 +99,96 @@ bt_state(void)
 	return sysctlbyname("kern.hakios.bt_state", &state, &size, NULL, 0) == 0 ? state : -2;
 }
 
-/* boot and init: done by the kernel -- 0 once the controller is Darwin's, 1 when it is not and will not be */
+/*
+ * Ask the kernel for power-on or bring-up of the controller: one byte to /dev/btwake, which the board's driver turns
+ * into a (re)start of the QCA6490 sequence. 0 when the byte went, -1 otherwise (errno says why). The node is the
+ * kernel's; this process only writes to it.
+ */
+static int
+wake_request(void)
+{
+	static const uint8_t request = 1;
+	int fd = open("/dev/btwake", O_WRONLY | O_CLOEXEC);
+	ssize_t written;
+	int error;
+
+	if (fd < 0) {
+		return -1;
+	}
+	written = write(fd, &request, sizeof(request));
+	error = written == (ssize_t)sizeof(request) ? 0 : written < 0 ? errno : EIO;
+	(void)close(fd);
+	if (error != 0) {
+		errno = error;
+		return -1;
+	}
+	return 0;
+}
+
+/*
+ * boot and init: done by the kernel -- 0 once the controller is Darwin's, 1 when it is not after the minute given.
+ * When it is not up (state != 2) the kernel is asked to bring it up through /dev/btwake; a failed bring-up (-1) or
+ * a node that was not there yet is asked again every two seconds, bounded by the same minute. Retries wait while
+ * the kernel says it is already coming up (1).
+ */
 static int64_t
 booted(const char *script)
 {
 	int state = bt_state();
+	int asked = 0;          /* /dev/btwake written at least once */
+	int failed = 0;         /* the last request failed, and its error was said */
+	unsigned waited;
 
-	for (unsigned waited = 0; state == 1 && waited < 600; waited++) {
+	if (state != 2) {
+		if (wake_request() == 0) {
+			asked = 1;
+			say("hakios: BlueTool: \"%s\": asked the kernel for Bluetooth bring-up (/dev/btwake); kern.hakios.bt_state %d\n",
+			    script, state);
+		} else {
+			failed = 1;
+			say("hakios: BlueTool: \"%s\": /dev/btwake: %s; retrying while waiting (kern.hakios.bt_state %d)\n", script,
+			    strerror(errno), state);
+		}
+	}
+	for (waited = 0; state != 2 && waited < 600; waited++) {
 		usleep(100000);
 		state = bt_state();
+		if (state == 2) {
+			break;
+		}
+		if (state != 1 && (waited + 1) % 20 == 0) {
+			if (wake_request() == 0) {
+				if (!asked || failed) {
+					say("hakios: BlueTool: \"%s\": asked the kernel again (/dev/btwake); kern.hakios.bt_state %d\n",
+					    script, state);
+				}
+				asked = 1;
+				failed = 0;
+			} else if (!failed) {
+				failed = 1;
+				say("hakios: BlueTool: \"%s\": /dev/btwake: %s\n", script, strerror(errno));
+			}
+		}
 	}
 	say("hakios: BlueTool: \"%s\": the kernel's controller is %s (kern.hakios.bt_state %d)\n", script,
 	    state == 2 ? "Darwin's: done" : state == 1 ? "still coming up after a minute" : state == 3 ? "identified only (bt=1)" :
 	    state == -1 ? "powered down after a failed bring-up" : "not there", state);
 	return state == 2 ? 0 : 1;
+}
+
+/* deepsleep: result 0 either way; only with the controller up is there anything for the kernel's IBS to sleep */
+static int64_t
+deepsleep(const char *script)
+{
+	int state = bt_state();
+
+	if (state == 2) {
+		say("hakios: BlueTool: \"%s\": the kernel's in-band sleep handles it; the controller stays powered\n", script);
+	} else {
+		say("hakios: BlueTool: \"%s\": the controller is not up (kern.hakios.bt_state %d): nothing to sleep, no wake asked\n",
+		    script, state);
+	}
+	return 0;
 }
 
 /*
@@ -122,6 +213,8 @@ answer(xpc_connection_t peer, xpc_object_t message)
 
 		if (strcmp(script, "boot") == 0 || strcmp(script, "init") == 0) {
 			result = booted(script);
+		} else if (strcmp(script, "deepsleep") == 0) {
+			result = deepsleep(script);
 		} else {
 			say("hakios: BlueTool: \"%s\": nothing to do for the kernel's controller\n", script);
 		}

@@ -32,6 +32,29 @@ entropy(uint8_t *out, unsigned length)
  */
 static int starts_with(const char *s, const char *prefix);
 
+/* TEXT into OUT (SIZE bytes) with the value of every btmac= token masked: an address is never printed */
+static void
+redact_btmac(const char *text, char *out, size_t size)
+{
+	size_t n = 0;
+
+	for (const char *c = text; *c && n + 1 < size;) {
+		if ((c == text || c[-1] == ' ') && starts_with(c, "btmac=")) {
+			for (unsigned i = 0; i < 6 && n + 1 < size; i++) {
+				out[n++] = c[i];
+			}
+			c += 6;
+			while (*c && *c != ' ' && n + 1 < size) {
+				out[n++] = '*';
+				c++;
+			}
+		} else {
+			out[n++] = *c++;
+		}
+	}
+	out[n] = '\0';
+}
+
 /*
  * A core of the last kernel the firmware still says is on (the check at the end of run_kernel()): it runs that kernel's
  * code in the window the next kernel would be copied into, and would run the new one's bytes as its own. No kernel is
@@ -448,16 +471,32 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	{
 		const char *c = pi.cmdline;
 
-		for (; *c && n < BOOT_LINE_LENGTH - 1; c++) {
-			ba->commandLine[n++] = *c;
+		while (*c && n < BOOT_LINE_LENGTH - 1) {
+			/*
+			 * btmac= is the loader's: it goes into /chosen's mac-address-bluetooth0, and is left out
+			 * of the kernel's boot arguments (and so of every log line that repeats them).
+			 */
+			if ((c == pi.cmdline || c[-1] == ' ') && starts_with(c, "btmac=")) {
+				while (*c && *c != ' ') {
+					c++;
+				}
+				while (*c == ' ') {
+					c++;
+				}
+				continue;
+			}
+			ba->commandLine[n++] = *c++;
 		}
 		if (*c != 0) {
+			char tail[192];
+
 			/*
 			 * (what the loader decided from the whole line -- rd=, cpus=, ufs=, battery= -- the kernel would not be told past
 			 * the cut: a run that starts on a line it does not have is no run to read the log of)
 			 */
+			redact_btmac(c, tail, sizeof(tail));
 			print("the boot arguments are %u characters past the %u the kernel takes, from \"%s\": not started\n",
-			    (unsigned)str_len(c), BOOT_LINE_LENGTH - 1, c);
+			    (unsigned)str_len(c), BOOT_LINE_LENGTH - 1, tail);
 			return 0;
 		}
 	}
@@ -482,6 +521,15 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	unit_from_seed(unit_seed, &unit);
 	print("identity: serial number %s, ECID %x%s\n", unit.serial, unit.ecid,
 	    unit_given ? "" : " (a random one: another device at every boot; identity= keeps one, tools/identity.py)");
+	{
+		int btmac = unit_bluetooth_from_args(pi.cmdline, unit.bluetooth_address);
+
+		if (btmac > 0) {
+			print("identity: bluetooth address: provisioned for this phone (btmac=; the bytes are not shown)\n");
+		} else if (btmac < 0) {
+			print("identity: btmac= is not a usable address (12 hex digits, nonzero, unicast): the seed's is used\n");
+		}
+	}
 	struct identity_view id;
 
 	identity_choose(pi.identity, pi.identity_size, &id);
@@ -627,7 +675,20 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 
 	/* the product: screen class, artwork scale, name ... as on the real phone */
 	dt_begin(&w, "product");
-	dt_identity(&w, id.product.props, id.product.count, id.product.data);
+	/*
+	 * MobileGestalt has answered `bluetooth` and `bluetooth-le` from the device tree's /product node
+	 * since iOS 7: both must be 32-bit 1 (true) for Settings' Bluetooth row and CoreBluetooth's Classic
+	 * and LE support. The iPhone's own /product may carry one or both (bluetooth=true is in the saved
+	 * phone's log); skip any such property and write our own 32-bit 1 so a false/missing value in an
+	 * arbitrary identity cannot hide the radio. The rest of the product node is copied as before.
+	 */
+	for (uint32_t i = 0; i < id.product.count; i++) {
+		if (!str_eq(id.product.props[i].name, "bluetooth") && !str_eq(id.product.props[i].name, "bluetooth-le")) {
+			dt_prop(&w, id.product.props[i].name, id.product.data + id.product.props[i].offset, id.product.props[i].length);
+		}
+	}
+	dt_prop_u32(&w, "bluetooth", 1);
+	dt_prop_u32(&w, "bluetooth-le", 1);
 	/*
 	 * and its haptics: "closed-loop" (MobileGestalt's DeviceSupportsClosedLoopHaptics) makes Darwin play
 	 * its vibrations and feedbacks as waveforms on the "Actuator" audio device (the audio plug-in

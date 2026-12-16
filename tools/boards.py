@@ -187,11 +187,18 @@ BOARD_SCHEMA = {
                   'gpi_streams': ([int], False), 'se_index': (int, False), 'se_function': (int, False),
                   'clocks': ([int], False), 'vote_register': (int, False), 'votes': ([int], False),
                   'bus_votes': ([str], False)},
-    'bluetooth': {'serial_engine': (int, True), 'wrapper': (int, True), 'clocks': ([int], True),
-                  'clock_source': (int, True), 'vote_register': (int, True), 'votes': ([int], True),
-                  'uart_pins': ([int], True), 'uart_function': (int, True), 'enable_ppid': (int, True),
-                  'sw_ctrl': (int, True), 'supplies': ([str], True), 'supply_mv': ([int], True), 'rf_clock': (str, True),
-                  'firmware': (str, False), 'rampatch': (str, False), 'nvm': (str, False)},
+    # Bluetooth H4 on a GENI UART. The keys every wiring needs are checked by the variant's validator (below), the old
+    # PMIC-enabled "bluetooth-wcn-uart" or the QCA6490 "bluetooth-qca6490": all optional here so either node can omit the
+    # other's keys.
+    'bluetooth': {'serial_engine': (int, False), 'wrapper': (int, False), 'clocks': ([int], False),
+                  'clock_source': (int, False), 'vote_register': (int, False), 'votes': ([int], False),
+                  'uart_pins': ([int], False), 'uart_function': (int, False), 'enable_ppid': (int, False),
+                  'sw_ctrl': (int, False), 'supplies': ([str], False), 'supply_mv': ([int], False), 'rf_clock': (str, False),
+                  'firmware': (str, False), 'rampatch': (str, False), 'nvm': (str, False),
+                  # (bluetooth-qca6490, board/bt_qca6490.c): the SoC's own control pins, interrupts and bus votes
+                  'enable_gpio': (int, False), 'xo_clk': (int, False), 'interrupt': (int, False),
+                  'wake_pin': (int, False), 'wake_pdc': (int, False), 'wake_intid': (int, False),
+                  'bus_votes': ([str], False), 'nvm_prefix': (str, False)},
     'bt_wcn6750': {'serial_engine': (int, True), 'wrapper': (int, True)},
     'speaker': {'sda': (int, True), 'scl': (int, True), 'addresses': ([int], True), 'interrupts': ([int], False),
                 'resets': ([int], False), 'sound_pins': ([int], True), 'sound_function': (int, True), 'tdm': (int, False)},
@@ -229,6 +236,13 @@ BOARD_SCHEMA = {
     'uefi': {'fd_base': (U64, True), 'fd_size': (int, True), 'header_version': (int, False)},
     'boot': {'fastboot_product': (str, True), 'cpus': (int, True), 'bootargs': ([str], True)},
 }
+# What each Bluetooth wiring must give: the old PMIC-enabled WCN UART and the QCA6490 on QUP2 SE5.
+BLUETOOTH_WCN_UART_KEYS = ('serial_engine', 'wrapper', 'clocks', 'clock_source', 'vote_register', 'votes',
+                           'uart_pins', 'uart_function', 'enable_ppid', 'sw_ctrl', 'supplies', 'supply_mv', 'rf_clock')
+BLUETOOTH_QCA6490_KEYS = ('serial_engine', 'wrapper', 'clocks', 'clock_source', 'vote_register', 'votes',
+                          'uart_pins', 'uart_function', 'sw_ctrl', 'enable_gpio', 'xo_clk', 'interrupt',
+                          'wake_pin', 'wake_pdc', 'wake_intid', 'bus_votes', 'firmware', 'rampatch', 'nvm_prefix')
+BLUETOOTH_NEEDS = {'bluetooth-wcn-uart': BLUETOOTH_WCN_UART_KEYS, 'bluetooth-qca6490': BLUETOOTH_QCA6490_KEYS}
 # every key and section name with an underscore, as a word: what as_written() writes with dashes
 KEY_WITH_UNDERSCORE = re.compile(r'(?<![\w.])(' + '|'.join(sorted(
     {key for schema in (SOC_SCHEMA, BOARD_SCHEMA) for section, keys in schema.items() for key in list(keys) + [section]
@@ -252,7 +266,8 @@ FEATURE_NEEDS = {'bluetooth-wcn-uart': ('pins', 'clocks', 'rpmh', 'spmi'), 'virt
                  'imu-lsm6dso': ('pins',), 'imu-bmi160': ('pins',),
                  'adsp': ('rpmh', 'ipc'), 'wifi-wcn6750': ('rpmh', 'pins', 'spmi', 'ipc', 'smmu'), 'wifi-qca6490': ('rpmh', 'pins', 'smmu', 'clocks', 'pcie'), 'mic-wcd938x': ('pins', 'lpass'),
                  'modem-sm8450': ('rpmh', 'ipc', 'modem'),
-                 'bluetooth-wcn6750': ('pins', 'clocks', 'rpmh')}
+                 'bluetooth-wcn6750': ('pins', 'clocks', 'rpmh'),
+                 'bluetooth-qca6490': ('pins', 'clocks', 'rpmh')}
 # ... and the stream of the SMMU that a part's DMA comes in on: [stream ID, mask], from the device tree's iommus
 STREAM_OF = {'speaker-aw88261': 'audio_stream', 'speaker-tfa9874': 'audio_stream', 'wifi-wcn6750': 'wifi_stream', 'camera-sm7325': 'camera_stream',
              'camera-sm8450': 'camera_stream'}
@@ -298,11 +313,12 @@ FEATURE_BOOTARGS = {
     'modem-sm7325': 'modem=1',
     'modem-sm8450': 'modem_step=N goes up to step N and stops; modem=1 is all of it, the GNSS receiver for gpsd',
     'bluetooth-wcn6750': 'bt=-1 looks; bt=1 identifies the controller; bt=2 is Bluetooth for Darwin',
+    'bluetooth-qca6490': 'on by itself; bt=0 disables; bt=-1 looks',
 }
 # features that are a driver of one part as one phone has it wired, by the first word of their names
 PART_DRIVERS = ('bluetooth', 'touch', 'speaker', 'haptic', 'imu', 'torch', 'camera', 'wifi', 'mic', 'modem')
 # ... and of the board's own file
-FEATURE_NEEDS_OF_BOARD = {'bluetooth-wcn-uart': 'bluetooth', 'display-flip': 'display', 'display-power': 'display', 'gpu-a660': 'gpu', 'gpu-a730': 'gpu', 'gpu-dcvs': 'gpu', 'gpu-ifpc': 'gpu', 'gpu-slumber': 'gpu', 'adsp': 'adsp', 'buttons-pmic': 'buttons', 'torch-pm8350c': 'torch',
+FEATURE_NEEDS_OF_BOARD = {'bluetooth-wcn-uart': 'bluetooth', 'bluetooth-qca6490': 'bluetooth', 'display-flip': 'display', 'display-power': 'display', 'gpu-a660': 'gpu', 'gpu-a730': 'gpu', 'gpu-dcvs': 'gpu', 'gpu-ifpc': 'gpu', 'gpu-slumber': 'gpu', 'adsp': 'adsp', 'buttons-pmic': 'buttons', 'torch-pm8350c': 'torch',
                           'haptic-aw86927': 'haptic', 'haptic-pm8350b': 'haptic_pmic', 'speaker-aw88261': 'speaker', 'speaker-tfa9874': 'speaker', 'mic-wcd938x': 'mic', 'touch-goodix': 'touch',
                           'touch-ft3658u': 'touch', 'touch-ft5x06': 'touch_i2c', 'touch-s3908': 'touch_i2c', 'camera-sm7325': 'camera', 'camera-sm8450': 'camera',
                           'video-iris2': 'video', 'imu-lsm6dso': 'imu',
@@ -467,6 +483,9 @@ def feature_needs(feature, board, soc):
     amps = board.get('speaker')
     if isinstance(amps, dict) and any(key not in amps for key in SPEAKER_NEEDS.get(feature, ())):
         needs.append(' and '.join(key for key in SPEAKER_NEEDS[feature] if key not in amps) + ' in [speaker] of the board file')
+    bluetooth = board.get('bluetooth')
+    if isinstance(bluetooth, dict) and any(key not in bluetooth for key in BLUETOOTH_NEEDS.get(feature, ())):
+        needs.append(' and '.join(key for key in BLUETOOTH_NEEDS[feature] if key not in bluetooth) + ' in [bluetooth] of the board file')
     wired = board.get('touch_i2c')
     if feature == 'touch-ft5x06' and isinstance(wired, dict) and ('io_supply' in wired or 'analog_supply' in wired) and \
             'rpmh' not in soc:
@@ -541,6 +560,10 @@ def feature_requirements(feature):
         of_board['wifi'] = ['radio_model', 'dsp_memory', 'dsp_memory_size']
     if feature == 'wifi-qca6490':
         of_board['wifi'] = ['radio_model']
+    if feature == 'bluetooth-wcn-uart':
+        of_board['bluetooth'] = list(BLUETOOTH_WCN_UART_KEYS)
+    if feature == 'bluetooth-qca6490':
+        of_board['bluetooth'] = list(BLUETOOTH_QCA6490_KEYS)
     return of_soc, of_board
 
 
@@ -622,10 +645,14 @@ def status_text(name, board, soc):
     bt = board.get('bluetooth')
     if bt is not None:
         out.append('')
-        line('bluetooth firmware', f'{bt["rampatch"]}' + (f' and {bt["nvm"]}' if 'nvm' in bt else '') +
-             f' from the small image\'s {bt.get("firmware", "fw")}/, sent at bt=2 (bt_fw=0: not)' if 'rampatch' in bt else
-             'none named: bt=2 hands the controller over on its ROM (rampatch and nvm in bluetooth { }, from the phone\'s '
-             '/vendor/bt_firmware/image)')
+        if 'nvm_prefix' in bt:
+            line('bluetooth firmware', f'{bt.get("rampatch", "no rampatch")} and {bt["nvm_prefix"]}* from the small '
+                 f'image\'s {bt.get("firmware", "fw")}/, on by itself (bt=0: off; bt=-1: looks)')
+        else:
+            line('bluetooth firmware', f'{bt["rampatch"]}' + (f' and {bt["nvm"]}' if 'nvm' in bt else '') +
+                 f' from the small image\'s {bt.get("firmware", "fw")}/, sent at bt=2 (bt_fw=0: not)' if 'rampatch' in bt else
+                 'none named: bt=2 hands the controller over on its ROM (rampatch and nvm in bluetooth { }, from the phone\'s '
+                 '/vendor/bt_firmware/image)')
     out += ['', 'A feature that is on is started only with its boot argument, in brackets (Documentation/boot-args.md has',
             'them all); Documentation/porting.md, step 5, has the order to try them in and the log line that says each',
             'one worked.', '']
@@ -726,7 +753,19 @@ def camera_problems(where, cameras, problems):
             problems.add(where, f'{key} = {cameras[key]!r}: the name of one of its sensors ({", ".join(names)})')
 
 
-def bluetooth_problems(where, bt, problems):
+def bluetooth_problems(where, bt, problems, qca6490=None):
+    """The old PMIC-enabled WCN UART wiring (feature "bluetooth-wcn-uart"). With no feature context a node that has the
+    QCA6490's enable_gpio and none of the old enable_ppid is checked as that variant instead."""
+    if qca6490 is None:
+        qca6490 = 'enable_gpio' in bt and 'enable_ppid' not in bt
+    if qca6490:
+        bluetooth_qca6490_problems(where, bt, problems)
+        return
+    missing = [key for key in BLUETOOTH_WCN_UART_KEYS if key not in bt]
+    if missing:
+        for key in missing:
+            problems.add(where, f'"{key}" is missing (the bluetooth-wcn-uart wiring)')
+        return
     for key in ('serial_engine', 'wrapper'):
         if not 0 < bt[key] <= 0xffffffff or bt[key] & 0xfff:
             problems.add(where, f'{key} is a nonzero page address')
@@ -752,6 +791,50 @@ def bluetooth_problems(where, bt, problems):
             problems.add(where, f'{key} is a file or directory name of the small image: letters, digits, dot, dash, underscore')
     if ('nvm' in bt or 'firmware' in bt) and 'rampatch' not in bt:
         problems.add(where, 'nvm and firmware go with rampatch: the configuration is sent after the patch')
+
+
+def bluetooth_qca6490_problems(where, bt, problems):
+    """The QCA6490's Bluetooth on QUP2 SE5 (feature "bluetooth-qca6490", board/bt_qca6490.c): the UART's engine and
+    wrapper, its clocks and votes, pins, interrupts, RPMh BCMs and firmware names. No PMIC supply switching: the
+    shared radio rails are the radio module's."""
+    missing = [key for key in BLUETOOTH_QCA6490_KEYS if key not in bt]
+    if missing:
+        for key in missing:
+            problems.add(where, f'"{key}" is missing (the bluetooth-qca6490 wiring)')
+        return
+    old = [key for key in ('enable_ppid', 'supplies', 'supply_mv', 'rf_clock') if key in bt]
+    if old:
+        problems.add(where, 'the QCA6490 switches its radio through the shared rails, not ' + ', '.join(old))
+    for key in ('serial_engine', 'wrapper'):
+        if not 0 < bt[key] <= 0xffffffff or bt[key] & 0xfff:
+            problems.add(where, f'{key} is a nonzero page address')
+    offsets = bt['clocks'] + [bt['clock_source'], bt['vote_register']]
+    if len(bt['clocks']) != 3 or len(set(offsets)) != 5 or any(not 0 < n < 0x100000 or n & 3 for n in offsets):
+        problems.add(where, 'clocks, clock_source and vote_register are distinct aligned GCC offsets below 0x100000')
+    if len(bt['votes']) != 5 or len(set(bt['votes'])) != 5 or any(not 0 <= n < 32 for n in bt['votes']):
+        problems.add(where, 'votes are five distinct bit numbers, 0 to 31')
+    pins = bt['uart_pins'] + [bt['sw_ctrl'], bt['enable_gpio'], bt['xo_clk']]
+    if len(bt['uart_pins']) != 4 or len(set(pins)) != 7 or any(not 0 <= n <= 255 for n in pins):
+        problems.add(where, 'uart_pins (CTS RTS TX RX), sw_ctrl, enable_gpio and xo_clk are seven distinct TLMM pins, 0 to 255')
+    if not 0 <= bt['wake_pin'] <= 255:
+        problems.add(where, 'wake_pin is a TLMM pin, 0 to 255')
+    elif len(bt['uart_pins']) == 4 and bt['wake_pin'] != bt['uart_pins'][3]:
+        problems.add(where, 'wake_pin is the UART\'s RX pin (uart_pins[3]), the one muxed to a GPIO for wake')
+    if not 1 <= bt['uart_function'] <= 15:
+        problems.add(where, 'uart_function is a TLMM alternate function, 1 to 15')
+    if not 32 <= bt['interrupt'] < 1020:
+        problems.add(where, 'interrupt is the UART\'s GIC INTID: the SPI\'s number plus 32 (32 to 1019)')
+    if not 0 < bt['wake_pdc'] < 256:
+        problems.add(where, 'wake_pdc is the RX pin\'s number in the PDC (1 to 255)')
+    if not 32 <= bt['wake_intid'] < 1020:
+        problems.add(where, 'wake_intid is the GIC INTID that PDC pin raises: the SPI\'s number plus 32 (32 to 1019)')
+    votes = bt['bus_votes']
+    if not 1 <= len(votes) <= 3 or len(set(votes)) != len(votes) or \
+            any(not re.fullmatch(r'[A-Za-z0-9_]{1,8}', name) for name in votes):
+        problems.add(where, 'bus_votes are one to three distinct RPMh BCM names, 1 to 8 characters (the QUP\'s way to memory)')
+    for key in ('firmware', 'rampatch', 'nvm_prefix') + (('nvm',) if 'nvm' in bt else ()):
+        if not re.fullmatch(r'[A-Za-z0-9._-]{1,63}', bt[key]):
+            problems.add(where, f'{key} is a file or directory name of the small image: letters, digits, dot, dash, underscore')
 
 
 def load_soc(path, problems):
@@ -939,7 +1022,16 @@ def load(problems=None):
                                      'soc.dtsi [camera] has not that many')
         bt = data.get('bluetooth')
         if bt is not None:
-            bluetooth_problems(f'{rel} [bluetooth]', bt, problems)
+            features = data.get('features', [])
+            if 'bluetooth-qca6490' in features:
+                if 'bluetooth-wcn-uart' in features:
+                    problems.add(f'{rel} [bluetooth]', 'a board lists one Bluetooth wiring: "bluetooth-wcn-uart" or '
+                                 ' "bluetooth-qca6490", not both')
+                bluetooth_qca6490_problems(f'{rel} [bluetooth]', bt, problems)
+            elif 'bluetooth-wcn-uart' in features:
+                bluetooth_problems(f'{rel} [bluetooth]', bt, problems, qca6490=False)
+            else:
+                bluetooth_problems(f'{rel} [bluetooth]', bt, problems)
         touch = data.get('touch')
         if touch is not None:
             wires = list(touch['bus_pins']) + [touch['interrupt'], touch['reset']] + list(touch.get('vendor_pins', [])) + \
@@ -1291,7 +1383,11 @@ def table_text(socs, boards):
         ]
         # boot { bootargs }: what the board runs with, the kernel's own fallback for an argument the loader's command
         # line does not name (drivers/board/board.c: hakios_board_bootargs)
-        bootargs = board.get('boot', {}).get('bootargs', [])
+        # btmac= is loader-only and carries the provisioned Bluetooth address: the loader turns it into
+        # /chosen/mac-address-bluetooth0 and strips it from the kernel's command line. It must not be copied
+        # into the kernel table, where the board boot-argument fallback / kern.bootargs would expose it.
+        bootargs = [argument for argument in board.get('boot', {}).get('bootargs', [])
+                    if argument.split('=', 1)[0] != 'btmac']
         if bootargs:
             out.append(f'\t\t.bootargs = {c_string(" ".join(bootargs))},')
         if clocks:
@@ -1490,15 +1586,34 @@ def table_text(socs, boards):
                        f'.write_first = {own["write_first"]}ULL }},')
         bt = board.get('bluetooth')
         if bt:
-            out.append('\t\t.bluetooth = {')
-            for key in ('serial_engine', 'wrapper', 'clock_source', 'vote_register', 'uart_function', 'enable_ppid', 'sw_ctrl'):
-                out.append(f'\t\t\t.{key} = {bt[key]:#x},')
-            for key in ('clocks', 'votes', 'uart_pins', 'supply_mv'):
-                out.append(f'\t\t\t.{key} = {{ {", ".join(str(n) for n in bt[key])} }},')
-            out.append(f'\t\t\t.supply_count = {len(bt["supplies"])}, .supplies = {{ {", ".join(c_string(n) for n in bt["supplies"])} }},')
-            out.append(f'\t\t\t.rf_clock = {c_string(bt["rf_clock"])},')
-            files = ', '.join(f'.{key} = {c_string(bt[key])}' for key in ('firmware', 'rampatch', 'nvm') if key in bt)
-            out.append((f'\t\t\t{files},\n' if files else '') + '\t\t},')
+            clocks = (list(bt.get('clocks', [])) + [0, 0, 0])[:3]
+            votes = (list(bt.get('votes', [])) + [0] * 5)[:5]
+            pins = (list(bt.get('uart_pins', [])) + [0] * 4)[:4]
+            supplies = list(bt.get('supplies', []))[:8]
+            supply_mv = (list(bt.get('supply_mv', [])) + [0] * 8)[:8]
+            bus = list(bt.get('bus_votes', []))[:3]
+            out += [
+                '\t\t.bluetooth = {',
+                f'\t\t\t.serial_engine = {bt.get("serial_engine", 0):#x}, .wrapper = {bt.get("wrapper", 0):#x},',
+                f'\t\t\t.clocks = {{ {", ".join(str(n) for n in clocks)} }},',
+                f'\t\t\t.clock_source = {bt.get("clock_source", 0):#x}, .vote_register = {bt.get("vote_register", 0):#x},',
+                f'\t\t\t.votes = {{ {", ".join(str(n) for n in votes)} }},',
+                f'\t\t\t.uart_pins = {{ {", ".join(str(n) for n in pins)} }}, .uart_function = {bt.get("uart_function", 0)}, '
+                f'.sw_ctrl = {bt.get("sw_ctrl", 0)},',
+                f'\t\t\t.enable_ppid = {bt.get("enable_ppid", 0):#x}, .enable_gpio = {bt.get("enable_gpio", -1)}, '
+                f'.xo_clk = {bt.get("xo_clk", -1)}, .wake_pin = {bt.get("wake_pin", -1)},',
+                f'\t\t\t.interrupt = {bt.get("interrupt", 0)}, .wake_pdc = {bt.get("wake_pdc", 0)}, '
+                f'.wake_intid = {bt.get("wake_intid", 0)},',
+                f'\t\t\t.supply_count = {len(supplies)},' +
+                (f' .supplies = {{ {", ".join(c_string(n) for n in supplies)} }},' if supplies else ''),
+                *([f'\t\t\t.supply_mv = {{ {", ".join(str(n) for n in supply_mv)} }},'] if supplies else []),
+                f'\t\t\t.bus_vote_count = {len(bus)},' +
+                (f' .bus_votes = {{ {", ".join(c_string(n) for n in bus)} }},' if bus else ''),
+                *([f'\t\t\t.rf_clock = {c_string(bt["rf_clock"])},'] if 'rf_clock' in bt else []),
+                *[f'\t\t\t.{key} = {c_string(bt[key])},' for key in ('firmware', 'rampatch', 'nvm', 'nvm_prefix')
+                  if key in bt],
+                '\t\t},',
+            ]
         wcn = board.get('bt_wcn6750')
         if wcn:
             out.append(f'\t\t.bt_wcn6750 = {{ .serial_engine = {wcn["serial_engine"]:#x}, .wrapper = {wcn["wrapper"]:#x} }},')
@@ -1775,7 +1890,7 @@ def board_to_boot(boards, name=None):
 # PE_parse_boot_argn falls back on, and kern.bootargs shows): a command line holds 608 bytes with the loader's own words,
 # and a board's whole list on it left a run few to add before the kernel cut the line.
 LOADER_ARGS = ('bootcpu', 'cpus', 'cpumask', 'usb_net', 'battery', 'torch', 'cam', 'gamut', 'ufs', 'ufs_probe',
-               'ufs_write', 'ufs_native', 'loader_return_after', 'loader_stay', 'low_ram', '-v', 'serial', 'rd')
+               'ufs_write', 'ufs_native', 'loader_return_after', 'loader_stay', 'low_ram', '-v', 'serial', 'rd', 'btmac')
 
 
 def boot_arguments(board, more=()):

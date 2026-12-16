@@ -109,6 +109,9 @@ enum {
 	HAKIOS_HAS_MODEM_SM8450    = 1ull << 37,  /* an SM8450's modem, as the SoC file's modem { } places it: started, its
 	                                           * file systems, the SIM, the GNSS receiver; no data path (board/mpss.c,
 	                                           * board/nas.c, board/loc.c) */
+	HAKIOS_HAS_BLUETOOTH_QCA6490 = 1ull << 38, /* a QCA6490's Bluetooth on QUP2 SE5's UART, BT_EN on pin 81, as negroni
+	                                            * has it: the shared radio rails, the GENI UART, the controller's
+	                                            * firmware and Darwin's side of it (board/bt_qca6490.c, board/bt_host.c) */
 };
 
 /* how the panel's light is set (bsd/dev/board/backlight.c) */
@@ -451,12 +454,20 @@ struct hakios_board {
 		uint32_t clocks[3], clock_source, vote_register;
 		uint8_t votes[5], uart_pins[4], uart_function, sw_ctrl;
 		uint16_t enable_ppid;
+		/* (bluetooth-qca6490: board/bt_qca6490.c) the SoC's own control pins; -1: not given (the old WCN UART wiring
+		 * above switches the controller through enable_ppid instead) */
+		int16_t enable_gpio, xo_clk, wake_pin;
+		/* the UART's GIC INTID; the RX pin's PDC pin and its GIC INTID; 0: not given */
+		uint16_t interrupt, wake_pdc, wake_intid;
 		uint8_t supply_count;
 		const char *supplies[8], *rf_clock;
 		uint16_t supply_mv[8];
+		/* RPMh BCMs on the QUP's way to memory, by their command database names (at most three) */
+		uint8_t bus_vote_count;
+		const char *bus_votes[3];
 		/* the controller's firmware in the small image: its directory (NULL: "fw"), its patch and its configuration
 		 * (NULL: none, the controller runs its ROM) */
-		const char *firmware, *rampatch, *nvm;
+		const char *firmware, *rampatch, *nvm, *nvm_prefix;
 	} bluetooth;
 
 	/* a WCN6750's Bluetooth wired as redwood's (board: bt-wcn6750 { }, feature "bluetooth-wcn6750"): its UART's serial

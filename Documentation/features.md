@@ -49,6 +49,7 @@ the two the same. What each key means is in `arch/arm64/boot/dts/_template/soc.d
 | `video-iris2` | `video { }`; `clocks { }`; `rpmh { }`; `smmu { }` | `video { }`: `firmware`, `memory`, `memory-size` | `iris_probe=1 looks; iris=1 with cam=5 encodes the camera's photographs` |
 | `bluetooth-wcn6750` | `pins { }`; `clocks { }`; `rpmh { }` | `bt-wcn6750 { }`: `serial-engine`, `wrapper` | `bt=-1 looks; bt=1 identifies the controller; bt=2 is Bluetooth for Darwin` |
 | `modem-sm8450` | `rpmh { }`; `ipc { }`; `modem { }` | nothing | `modem_step=N goes up to step N and stops; modem=1 is all of it, the GNSS receiver for gpsd` |
+| `bluetooth-qca6490` | `pins { }`; `clocks { }`; `rpmh { }` | `bluetooth { }`: `serial-engine`, `wrapper`, `clocks`, `clock-source`, `vote-register`, `votes`, `uart-pins`, `uart-function`, `sw-ctrl`, `enable-gpio`, `xo-clk`, `interrupt`, `wake-pin`, `wake-pdc`, `wake-intid`, `bus-votes`, `firmware`, `rampatch`, `nvm-prefix` | `on by itself; bt=0 disables; bt=-1 looks` |
 
 The brightness (`backlight { }`), the thermal floors (`thermal { }`), the PMIC's clock (`rtc { }`, which
 needs `spmi { }` in the SoC file) and the partition that may be written (`storage { }`) are not

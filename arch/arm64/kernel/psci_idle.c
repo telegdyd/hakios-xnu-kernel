@@ -41,6 +41,10 @@ __attribute__((weak)) void
 hakios_rpmh_llcc_down(void)
 {
 }
+/* The Bluetooth UART's wake pin and controller sleep state, where the board has such a driver. Suspend runs
+ * before the GIC is masked (thread context, may sleep); resume runs after interrupts are back (thread context). */
+void hakios_bt_qca6490_soc_suspend(void) __attribute__((weak));
+void hakios_bt_qca6490_soc_resume(void) __attribute__((weak));
 
 #if defined(GENERIC_PSCI_SMP)
 
@@ -1220,6 +1224,9 @@ hakios_sleep_wait(uint32_t seconds, uint32_t *woken_by, uint64_t *asleep_ns, uin
 	processor = processor_array[boot];
 	thread_bind(processor);
 	thread_block(THREAD_CONTINUE_NULL);     /* (onto it) */
+	if (hakios_bt_qca6490_soc_suspend != NULL) {
+		hakios_bt_qca6490_soc_suspend();
+	}
 
 	/* (the LPIs too: the radio's MSIs, no wake source yet, ended every sleep at once; they stay pending) */
 	bool lpis_masked = !sleep_keep_lpis && hakios_its_sleep_mask != NULL;
@@ -1379,6 +1386,9 @@ hakios_sleep_wait(uint32_t seconds, uint32_t *woken_by, uint64_t *asleep_ns, uin
 
 	thread_bind(PROCESSOR_NULL);
 	thread_block(THREAD_CONTINUE_NULL);
+	if (hakios_bt_qca6490_soc_resume != NULL) {
+		hakios_bt_qca6490_soc_resume();
+	}
 	display_resume_policy();
 	*woken_by = by;
 	*asleep_ns = (now - start) / freq * NSEC_PER_SEC + (now - start) % freq * NSEC_PER_SEC / freq;

@@ -157,6 +157,17 @@ Qualcomm's protocol as Linux's `btqca.c` speaks it). The configuration is sent a
 UART. Without the names, or with `bt_fw=0`, the controller runs its ROM. There is no baud switch, and none of this has
 been seen on a phone yet. [bluetooth.md](bluetooth.md) has all of it.
 
+The OnePlus 10 Pro's QCA6490 uses the board feature `bluetooth-qca6490` (`board/bt_qca6490.c`): its QUP2 SE5 UART,
+TLMM pins, control GPIOs, clock votes, RPMh `QUP2` BCM vote, wake interrupt and firmware names all come from
+`bluetooth { }`. Boot defaults it on (no boot argument; `bt=0` disables, `bt=-1` looks). It powers the BT half through
+the shared `board/radio.c` owner, brings the controller from ROM to the 3.0 Mbaud image at 115200 then 3.0 Mbaud,
+patches the NVM for this host (the selected address, the chosen baud, IBS bits and the Wi-Fi coexistence bit), and
+hands it to `bt_host.c`. The UART is interrupt-driven, the in-band sleep state machine gates only the GCC vote bits
+the driver added (with a PDC wake route), and `/dev/btpoweroff`, `/dev/btreset` and `/dev/btwake` go through the power worker in
+`bt_host.c`. `bt_host.c` now also follows the client for power, bounds crash recovery, and restricts the kernel
+control and `/dev/bt*` nodes to `bluetoothd`/`BlueTool` (root or uid 501) instead of leaving them world-accessible.
+[bluetooth.md](bluetooth.md) has the driver's register-level details and the remaining phone-validation items.
+
 Validated against host register models only, including both wrapper sampling rates and H4 event forms.
 SM8845's Android DT describes a v8 SPMI arbiter: the shared helper (`board/spmi.h`) supports v5/v6, v7 (either of its
 two buses, `spmi { bus }`) and v8 where the SoC file has `spmi { channel-map }`, and rejects any other before any
@@ -179,6 +190,8 @@ driver's work (`cancel_work_sync`) as before.
 | `bsd/dev/board/bt_uart.c` | Qualcomm Bluetooth power, H4 identification, and the controller's packets through the UART. | `bluetooth-wcn-uart` / `bt=-1`, `bt=1`, `bt=2` | data (`bluetooth { }`, `pins { }`, `clocks { }`, `rpmh { }`, `spmi { }`); shared SPMI v5/v6 |
 | `bsd/dev/board/bt_host.c`, `bt_hci.h`, `iokit/Kernel/BoardBluetooth.cpp` | Darwin's side of Bluetooth: bluetoothd's service, nodes, Skywalk channel and kernel control; what is answered or changed between it and the controller. | `bt=2`, `bt_quirks=` | any controller a driver hands over (`include/board/bt.h`) |
 | `bsd/dev/board/bt_wcn6750.c`, `board/bt_wcn6750_qca.h` | A WCN6750's Bluetooth wired as redwood has it (serial engine 7 of the first QUP, BT_EN on pin 85): power through RPMh, the UART at 3.2 Mbit/s, the phone's patch and NVM, Qualcomm's in-band sleep answered; the controller handed to Darwin. What ran on the phone; `bt_uart.c` takes the wiring from the board instead. | `bluetooth-wcn6750` / `bt=2` | parts |
+| `bsd/dev/board/bt_qca6490.c`, `board/bt_qca6490_qca.h` | A QCA6490 on SM8450's QUP2 SE5 UART, wired as the OnePlus 10 Pro has it: shared-radio BT power, the GENI FIFO UART at 115200 then 3.0 Mbit/s, ROM identification, rampatch/NVM selection and HCI boot, IBS TX/RX/clock state, PDC RX wake, interrupt-driven RX/TX, runtime power/reset/wake callbacks for bt_host.c, and the loader quiesce/suspend hooks. | `bluetooth-qca6490` / default on; `bt=0` off, `bt=-1` look | part (SM8450 QUP2 SE5 and the OnePlus 10 Pro pins); all wiring, clock votes, BCM name, firmware names and wake route are data (`bluetooth { }`) |
+| `bsd/dev/board/radio.c`, `include/board/radio.h` | Shared QCA6490 radio power for WLAN and BT: the six retained RPMh rails, serialized WLAN_EN/BT_EN/XO_CLK sequencing, retention without rail-off votes, and the lockless terminal enable-low quiesce. | part of `wifi-qca6490` / `bluetooth-qca6490`; no boot argument | part (QCA6490 pins and SM8450 RPMh); board's `pins { }` and `rpmh { }` give the TLMM and RSC/cmd-db places |
 | `bsd/dev/board/hid.c`, `iokit/Kernel/MiniIOHIDResource.cpp` | The HID devices programs make through IOHIDUserDevice (bluetoothd's, for a keyboard or a game controller), to `/dev/hakios-hid` for backboardd. | — | any |
 | `bsd/dev/board/wifi.c`, `board/wlfw.c` | A WCN6750 on the SoC's Wi-Fi DSP: firmware load, bring-up. | `wifi-wcn6750` / `wifi=1` | part; the DSP's memory, the radio's pins and its supplies' names are data (`wifi { }`) |
 | `bsd/dev/board/wifi_pci.c`, `board/pcie.c`, `board/its.c`, `board/smmu_ctx.c`, `board/qrtr.c` | A QCA6490 on the first PCIe controller: its rails and enable pins, the link, an SMMU context for its memory, its interrupts through the GIC's ITS, MHI and ath11k's PCI path (`kernel/lx/src/lx_pci.c`, `lx_mhi.c`), the QRTR router under QMI. | `wifi-qca6490` / `wifi=1`, `wifi_join=` | part (SM8450's PCIe0 and the OnePlus 10 Pro's pins and supplies); the blocks' addresses are data (`pcie { }`, `platform { gic-its }`) |
