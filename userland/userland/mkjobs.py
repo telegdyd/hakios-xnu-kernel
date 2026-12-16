@@ -245,7 +245,7 @@ if DARWIN_VERSION and int(DARWIN_VERSION.group(1)) >= 26:
             'camerad', 'cameraispd', 'restore', 'jetsamproperties', 'usb', 'syncdefaultsd', 'osanalytics',
             # (com.apple.PerfPowerServices -- the power log -- spun one core at 100 % from boot to the end of
             # every run, saying nothing (cputop: 4.9 s of CPU in every 5 s), with the cores at 102-105 C; only Settings >
-            # Battery's charts miss it. ALLOW=PerfPowerServices to have it back.)
+            # Battery's charts miss it. root26-darwin.sh can explicitly name the primary job on Darwin 27.)
             'PerfPowerServices')
 
 # ALLOW="word ..." in the environment lets jobs through that DENY would stop: for trying one out
@@ -319,6 +319,12 @@ os.makedirs(dest, exist_ok=True)
 for label in labels:
     with open(f'{src}/{label}.plist', 'rb') as f:
         job = plistlib.load(f)
+    if label == 'com.apple.PerfPowerServices' and os.environ.get('POWERLOG') == '1':
+        if not DARWIN_VERSION or int(DARWIN_VERSION.group(1)) != 27:
+            raise SystemExit('POWERLOG=1 is only tested on Darwin 27')
+        # A first launch can exit while the telemetry databases are busy.
+        # Preserve the Mach endpoints and retry at the interval tested on Negroni.
+        job.update(KeepAlive=True, RunAtLoad=True, ThrottleInterval=12)
     job['StandardErrorPath'] = '/dev/console'
     # ... and the standard output with it, which launchd otherwise sends to /dev/null. That
     # default cost two nights of reading: the Metal driver says every one of its refusals with

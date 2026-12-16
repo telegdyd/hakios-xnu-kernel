@@ -387,11 +387,34 @@ rm -f "$ENT"
 # The audio server (audiomxd, Darwin 26's) with its output device above: volume, the slider in Control Center and the
 # sound of a timer depend on it. bluetoothd stays enabled: without it audiomxd asks for com.apple.bluetooth.xpc
 # thousands of times a second.
-# shellcheck disable=SC2086  # (JOBS is a list of labels)
+# BTAudioHALPlugin.driver is in the system image (select-system.py AUDIO) and the audio server loads it beside
+# HakiosAudio.driver: the two are separate HAL plug-ins, and no step here disables either. The plug-in's own
+# XPC service, com.apple.BTAudioHALPlugin.xpc, is one of bluetoothd's Mach services, so no separate job is added.
+# Name ScreenTimeAgent explicitly to preserve its app monitor and migration LaunchEvents.
+# Older software-rendered builds saw sustained CPU load. Keep an opt-out for regression tests.
+omit_jobs=()
+if [ "$BOARD" = negroni ] && [ "${SCREENTIME:-1}" = 1 ]; then
+	JOBS="$JOBS com.apple.ScreenTimeAgent"
+else
+	omit_jobs+=(com.apple.ScreenTimeAgent)
+fi
+# POWERLOG=1 requires the matching kernel argument exec_deny=pps_unused
+# (the default deny list contains only PerfPowerServices). Use a named job so
+# --rest does not strip KeepAlive or include PerfPowerServicesExtended.
+if [ "${POWERLOG:-0}" = 1 ]; then
+	JOBS="$JOBS com.apple.PerfPowerServices"
+else
+	omit_jobs+=(com.apple.PerfPowerServices)
+fi
 # locationd is allowed out of mkjobs.py's DENY: without its job Location Services never start (the toggle in
 # Settings does nothing, no app gets a position), and mkimage26 only puts /usr/libexec/locationd (40 MB) in the
 # image when a job names it. Its Mach services stay on demand (--rest), so it runs only when an app asks.
+# shellcheck disable=SC2086  # (JOBS is a list of labels)
 (cd "$US" && ALLOW="audio bluetooth locationd ${ALLOW:-}" ./mkjobs.py --rest "$S/rootfs" "$J" $JOBS)
+if [ "$BOARD" = negroni ] && { [ ! -s "$S/rootfs/usr/sbin/bluetoothd" ] || [ ! -s "$J/com.apple.bluetoothd.plist" ]; }; then
+	echo "root26-darwin.sh: missing bluetoothd or its launch job. Extract usr/sbin/bluetoothd and System/Library/LaunchDaemons/com.apple.bluetoothd.plist from the matching restore image and rebuild the system image." >&2
+	exit 1
+fi
 for job in "$J"/*audiomxd* "$J"/*bluetoothd*; do
 	if [ -e "$job" ]; then echo "  job $(basename "$job")"; fi
 done
@@ -400,18 +423,15 @@ done
 # Taken out of the job before that server existed: launchd kept the port, queued every request, and CoreAnimation
 # waited out libEDR's timeout (about 40 s) holding the lock its display thread needs. Out of the job with no server,
 # CoreAnimation asked libEDR for a client again each time it wanted the display's EDR state, 44 times a second.
-# Jobs that cost the phone more than they give it: ScreenTimeAgent (Screen Time) keeps a core busy all the
-# time on Darwin 27 here (ustacks=top: ~90 % of a core, touched or not) while the window server draws in
-# software. Without the job its Mach services are unknown and their clients fail at once.
 # airplayd: it needs /System/Library/Audio/Plug-Ins/HAL/AirPlayHalogen.driver, which this firmware has not got;
 # its endpoint manager fails, and stopping a UGL server that never started dies of a NULL (SIGSEGV), every 5 s.
 # The feature that has it run, AirPlay/airplayd, is off below: the audio server keeps the routes itself.
-# PerfPowerServices is refused by the kernel (its busy loop does not work here). Do not leave its
-# Mach services advertised: PLClientLogger's synchronous permission request otherwise waits forever.
+# Without the matching kernel option, advertising an unavailable Powerlog service
+# can stall PLClientLogger's synchronous permission request.
 # (airplayd stays: it died as it started for want of its audio plug-in, AirPlayHalogen.driver, which the system
 # image now has (select-system.py AUDIO); without the job audiomxd looked its service up in a loop, a core and a
 # half of audiomxd and launchd busy for nothing whenever anything looked for AirPlay routes.)
-for job in com.apple.ScreenTimeAgent com.apple.PerfPowerServices; do
+for job in "${omit_jobs[@]}"; do
 	rm -f "$J/$job.plist" && echo "  no job $job"
 done
 # The last migration: the first generation's var/ says 20F66 (16.5), so iOS 26 took itself for just updated
