@@ -586,6 +586,10 @@ prof_all_thread(__unused void *arg, __unused wait_result_t wr)
  *                                  frame pointer from the registers it last came into the kernel with (32 frames at
  *                                  most, 8 a line, N the first's number); shared cache addresses less the slide above.
  *                                  Read after the walk, the locks let go: a stack page may need to be brought in.
+ *   hang: s PID TID N: A B ...     a chain that ends before 6 frames (code built without frame pointers is under
+ *                                  it): the words of its stack, from SP up 4 KB, that point into the shared cache's
+ *                                  text or an image below, in order: a scan, so stale words show too.
+ *   hang: image PID ADDR PATH      that process's images outside the shared cache, where they were loaded.
  *   hang: end ...
  * Nothing waits for a lock it cannot have: the task list and each task's threads are taken with a try, and walked
  * without the lock when it stays held (read only; a thread that ends meanwhile could make it read freed memory, so
@@ -609,8 +613,14 @@ static volatile int hang_user_pid;      /* (kern.hakios.hang_dump=PID: this proc
 static task_t hang_user_task;
 static uint32_t hang_user_count;
 static struct {
-	uint64_t tid, pc, lr, fp;
+	uint64_t tid, pc, lr, fp, sp;
 } hang_user[HANG_USER_THREADS];
+#define HANG_IMAGES     64
+static struct {
+	uint64_t at;
+	char path[72];
+} hang_image[HANG_IMAGES];
+static uint32_t hang_image_count;
 static const char *volatile hang_why;
 static volatile uint32_t hang_asked;
 static bool hang_started;
@@ -832,6 +842,7 @@ hang_walk(bool lines)
 						hang_user[hang_user_count].pc = get_saved_state_pc(up);
 						hang_user[hang_user_count].lr = get_saved_state_lr(up);
 						hang_user[hang_user_count].fp = get_saved_state_fp(up);
+						hang_user[hang_user_count].sp = get_saved_state_sp(up);
 						hang_user_count++;
 					}
 				}
@@ -846,6 +857,59 @@ hang_walk(bool lines)
 	}
 }
 
+/* Whether a user address is code's: the shared cache's (its slide is the task's) or within 16 MB above an image */
+static bool
+hang_user_code(uint64_t a)
+{
+	uint64_t slide = hang_user_task->task_shared_region_slide;
+
+	if (a - slide >= 0x180000000ull && a - slide < 0x260000000ull) {
+		return true;
+	}
+	for (uint32_t k = 0; k < hang_image_count; k++) {
+		if (a > hang_image[k].at && a - hang_image[k].at < (16ull << 20)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+/* A stack scan of hang_user[i]: the words from its SP up 4 KB that point at code, 8 a line */
+static void
+hang_user_scan(uint32_t i)
+{
+	const uint64_t va = 0x0000007fffffffffull;
+	static uint64_t words[512];
+	char line[192];
+	int len = 0;
+	unsigned found = 0;
+	uint64_t sp = hang_user[i].sp & va;
+
+	if (sp == 0 || vm_map_read_user(hang_user_task->map, (vm_map_address_t)sp, words, sizeof(words)) != KERN_SUCCESS) {
+		return;
+	}
+	for (unsigned w = 0; w < 512 && found < 48; w++) {
+		uint64_t a = words[w] & va;
+
+		if ((a & 3) != 0 || !hang_user_code(a)) {
+			continue;
+		}
+		if (found % 8 == 0) {
+			if (len != 0) {
+				hakios_tl("%s\n", line);
+				delay(2000);
+			}
+			len = snprintf(line, sizeof(line), "hang: s %d %llu %u:", hang_user_pid, hang_user[i].tid, found);
+		}
+		len += snprintf(line + len, sizeof(line) - (size_t)len, " %llx", a);
+		found++;
+	}
+	if (len != 0) {
+		hakios_tl("%s\n", line);
+		delay(2000);
+	}
+}
+
 /* The user stacks hang_walk kept the registers of (hang_user_pid's threads), read now that no lock is held */
 static void
 hang_user_stacks(void)
@@ -854,6 +918,36 @@ hang_user_stacks(void)
 
 	if (hang_user_task == TASK_NULL) {
 		return;
+	}
+	/* the images outside the shared cache: dyld's all_image_infos (version, count, then the array of
+	 * { load address, path, mod date }) */
+	hang_image_count = 0;
+	if (hang_user_task->all_image_info_addr != 0) {
+		uint32_t head[2];
+		uint64_t array = 0;
+
+		if (vm_map_read_user(hang_user_task->map, hang_user_task->all_image_info_addr, head, sizeof(head)) == KERN_SUCCESS &&
+		    vm_map_read_user(hang_user_task->map, hang_user_task->all_image_info_addr + 8, &array, sizeof(array)) ==
+		    KERN_SUCCESS) {
+			for (uint32_t k = 0; k < head[1] && k < 2048 && hang_image_count < HANG_IMAGES; k++) {
+				uint64_t info[3];
+
+				if (vm_map_read_user(hang_user_task->map, array + 24 * k, info, sizeof(info)) != KERN_SUCCESS) {
+					break;
+				}
+				if (info[0] >= 0x180000000ull && info[0] < 0x300000000ull) {
+					continue;
+				}
+				hang_image[hang_image_count].at = info[0];
+				hang_image[hang_image_count].path[0] = 0;
+				(void)vm_map_read_user(hang_user_task->map, info[1], hang_image[hang_image_count].path,
+				    sizeof(hang_image[0].path) - 1);
+				hang_image[hang_image_count].path[sizeof(hang_image[0].path) - 1] = 0;
+				hakios_tl("hang: image %d %llx %s\n", hang_user_pid, info[0], hang_image[hang_image_count].path);
+				delay(2000);
+				hang_image_count++;
+			}
+		}
 	}
 	for (uint32_t i = 0; i < hang_user_count; i++) {
 		uint64_t chain[HANG_USER_FRAMES], fp = hang_user[i].fp & va;
@@ -883,6 +977,9 @@ hang_user_stacks(void)
 			}
 			hakios_tl("%s\n", line);
 			delay(2000);
+		}
+		if (n < 6) {
+			hang_user_scan(i);
 		}
 	}
 	task_deallocate(hang_user_task);
