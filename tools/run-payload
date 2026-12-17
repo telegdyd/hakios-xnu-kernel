@@ -1,0 +1,90 @@
+#!/usr/bin/env python3
+"""The payload a RAM run stages: a build's payload.bin, its line with a run's words added. So a RAM run boots what
+would be installed, and nothing else.
+
+  tools/run-payload BUILD OUT [NAME=VALUE ...] [--diagnostic NAME=VALUE ...]
+
+BUILD is a build directory of tools/build-image (or its name in ~/ncommon/images); tools/check-build BUILD --for ram
+should pass first (the runners run it). OUT is written. The words after OUT must be a run's (tools/boards.py RUN_WORDS:
+loader_return_after, loader_stay, epoch, io, sleep_test, NAME_test): a word that names one already on the line takes
+its place. Any other word changes what is booted, so it comes only by --diagnostic, and the run is then a diagnostic
+one (said on the last line). The payload's kernel, small image and identity are the build's, byte for byte.
+"""
+import argparse
+import hashlib
+import json
+import os
+import re
+import struct
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / 'tools'))
+import boards  # noqa: E402
+
+
+def die(text):
+    print(f'run-payload: {text}', file=sys.stderr)
+    sys.exit(1)
+
+
+def unpack(data):
+    entries, pos = {}, 8
+    if data[:4] != b'XNUP':
+        die('payload.bin is not an XNUP payload')
+    while pos + 24 <= len(data):
+        raw, size, _ = struct.unpack_from('<16sII', data, pos)
+        pos += 24
+        if raw == bytes(16):
+            return entries
+        entries[raw.split(b'\0', 1)[0].decode('ascii')] = data[pos:pos + size]
+        pos += (size + 15) & ~15
+    die('payload.bin has no end entry')
+
+
+def pack(entries):
+    body = b''.join(struct.pack('<16sII', n.encode(), len(d), 0) + d + bytes(-len(d) % 16)
+                    for n, d in entries.items()) + bytes(24)
+    return b'XNUP' + struct.pack('<I', len(body)) + body
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__.split('\n\n')[0],
+                                formatter_class=argparse.RawDescriptionHelpFormatter, epilog=__doc__)
+    p.add_argument('build')
+    p.add_argument('out')
+    p.add_argument('words', nargs='*')
+    p.add_argument('--diagnostic', action='append', default=[], metavar='NAME=VALUE')
+    options = p.parse_args()
+    build = Path(options.build).expanduser()
+    if not build.is_dir() and '/' not in options.build:
+        build = Path(os.environ.get('HAKIOS_IMAGES') or Path.home() / 'ncommon' / 'images') / options.build
+    record = build / 'build.json'
+    if not record.is_file():
+        die(f'{build} has no build.json: a RAM run boots a build of tools/build-image, never a hand-made payload')
+    want = json.loads(record.read_text())['files']['payload.bin']['sha256']
+    data = (build / 'payload.bin').read_bytes()
+    if hashlib.sha256(data).hexdigest() != want:
+        die(f'{build}/payload.bin is not the one the build made (tools/check-build)')
+    for word in options.words + options.diagnostic:
+        if not re.fullmatch(r'[A-Za-z0-9_-]+(=\S*)?', word):
+            die(f'"{word}" is not NAME or NAME=VALUE')
+    not_run = [w for w in options.words if not boards.run_word(w.split('=', 1)[0])]
+    if not_run:
+        die(f'not a run\'s word: {" ".join(not_run)} (tools/boards.py RUN_WORDS); a word that changes what is booted '
+            f'comes only by --diagnostic')
+    entries = unpack(data)
+    line = entries.get('cmdline', b'').rstrip(b'\0').decode('ascii').split()
+    words = {w.split('=', 1)[0]: w for w in line}
+    for word in options.words + options.diagnostic:
+        words[word.split('=', 1)[0]] = word
+    entries['cmdline'] = ' '.join(words.values()).encode() + b'\0'
+    Path(options.out).write_bytes(pack(entries))
+    added = options.words + options.diagnostic
+    print(f'run-payload: {options.out} from {build.name}' + (f', with {" ".join(added)}' if added else '') +
+          (' (DIAGNOSTIC: ' + ' '.join(options.diagnostic) + ')' if options.diagnostic else ''))
+
+
+if __name__ == '__main__':
+    main()

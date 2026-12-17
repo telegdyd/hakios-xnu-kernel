@@ -1,0 +1,41 @@
+# What every Darwin 27 build must hold before it goes on a phone: tools/check-build reads this list and refuses a
+# build that lacks any of it (the installer runs tools/check-build before it writes anything). A part of the system
+# that a phone needs as a phone goes on this list when it goes into the image.
+#
+#   IMAGE  CHECK   PATH  [MORE]
+#   IMAGE: small (the small image: ramdisk.apfs, the payload's ramdisk; on the phone under /hakios) or system
+#          (system.apfs, the read-only / on the flash). PATH is inside that image.
+#   file   PATH [BYTES]       a file, at least BYTES long
+#   dir    PATH               a folder with something in it
+#   absent PATH               nothing there
+#   line   PATH TEXT          a line of the file is TEXT, as it is
+#   inject LIBRARY PROCESS... /etc/inject.conf has a line for LIBRARY (its path on the phone) that names every PROCESS
+#                             (more are fine); the library itself must be in the small image too
+#
+# The board's own facts are not here: tools/check-build takes the kernel's words and the command line from the board's
+# board.dts, and the unit's identity from tools/identity.py.
+
+# The App Store and every program that signs with AMS Mescal (components/apple-id/src/, tools/sapd/README.md)
+small  inject /hakios/lib/libhakios-store.dylib    appstored amsaccountsd AppStore accountsd jetpackassetd
+small  inject /hakios/lib/libhakios-mescal.dylib   appstored itunesstored storekitd AppStore MobileStore
+small  inject /hakios/lib/libhakios-fairplay.dylib fairplayd.H2
+small  line   /var/hakios-store.conf  HAKIOS_MAKE_TYPES=1
+small  line   /var/hakios-store.conf  HAKIOS_FAKE_MEDIA_TOKEN=1
+small  line   /var/hakios-store.conf  HAKIOS_NO_APPSSO=1
+small  line   /var/hakios-store.conf  HAKIOS_FIX_ICONS=1
+
+# Apple ID sign-in: the keychain class, and the anisette data made through sapd
+small  inject /hakios/lib/libhakios-kc.dylib       akd accountsd itunesstored appstored AppStore
+small  inject /hakios/lib/libhakios-anisette.dylib akd AppStore itunesstored amsaccountsd accountsd appstored
+
+# sapd, the store's signer: in the system image, started by the image's job list (its state is the user's, on the data
+# volume, made by sapd itself)
+system file   /usr/local/sapd  30000000
+system dir    /usr/local/sapd-home/Library/Caches/ipatool/sap
+small  line   /etc/rc.jobs  /usr/local/sapd >> /var/sapd.log &
+
+# Battery usage (Settings > Battery)
+system file   /System/Library/LaunchDaemons/com.apple.PerfPowerServices.plist
+
+# A new data volume starts with the setup assistant: no "setup done" state in the image
+small  absent /var/mobile/Library/Preferences/com.apple.purplebuddy.plist

@@ -1915,6 +1915,17 @@ def board_to_boot(boards, name=None):
     return name, bootable[name]
 
 
+# The words of a RAM run, never of an installed system: tools/run-payload adds them to a build's payload when it is
+# staged, and tools/check-build refuses an installable payload that has one. loader_return_after=SECONDS: the kernel
+# gives the phone back to the loader after that long; loader_stay=1: the loader keeps a panic for get_staged;
+# epoch=SECONDS: the host's clock (init/init.c); io=, sleep_test= and any NAME_test=: a run's tests.
+RUN_WORDS = ('loader_return_after', 'loader_stay', 'epoch', 'io', 'sleep_test')
+
+
+def run_word(name):
+    return name in RUN_WORDS or name.endswith('_test')
+
+
 # The arguments the loader reads itself (arch/arm64/boot/src/run.c, unit.c) before the kernel runs: of a board's boot
 # { bootargs }, only these go on a command line. The kernel has the rest built in (the board table's .bootargs, which
 # PE_parse_boot_argn falls back on, and kern.bootargs shows): a command line holds 608 bytes with the loader's own words,

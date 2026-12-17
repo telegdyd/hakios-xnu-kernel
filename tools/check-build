@@ -1,0 +1,285 @@
+#!/usr/bin/env python3
+"""Check a build of tools/build-image before it goes on a phone: the installer and the RAM runners run this first, and
+go no further when it fails.
+
+  tools/check-build BUILD              for an install: every check below
+  tools/check-build BUILD --for ram    for a RAM run: the same, but for the system image (a RAM run boots what is on the
+                                       flash) and diagnostic switches (said, not refused)
+
+BUILD is a build directory (~/ncommon/images/<commit>-<package commit>/) or its name there.
+
+It refuses a build:
+  - without build.json, or not made by tools/build-image, or whose files are not the ones the record names (each
+    file's sha256 and size);
+  - whose commits are not in the repositories here (an image comes from commits only: tools/build-image refuses
+    uncommitted trees, and a record names their commits);
+  - made with a diagnostic switch (for an install);
+  - whose payload is not the build's kernel, small image and identity, or whose command line is not the board's
+    (board.dts' words the loader reads, and this phone's identity from tools/identity.py), or carries a RAM run's word;
+  - whose kernel does not carry the board's own words (board.dts boot { bootargs }, its board table);
+  - whose boot_a image does not hold the build's UEFI, loader and payload, or whose RAM boot image not its UEFI and
+    loader;
+  - that lacks anything darwin/image-contents lists (the App Store, sign-in, sapd, battery usage, ...).
+
+It reads the images itself (tools/apfs/apfs.py), so it works whatever made them. It says every failure, not only the
+first, and ends with one line: "check-build: BUILD passes for install|ram" or "check-build: BUILD FAILS: N problems".
+Run it on Linux (WSL), where the builds and the phone's identity are.
+"""
+import argparse
+import gzip
+import hashlib
+import json
+import os
+import struct
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / 'tools'))
+sys.path.insert(0, str(ROOT / 'tools' / 'apfs'))
+import apfs  # noqa: E402
+import boards  # noqa: E402
+
+CONTENTS = ROOT / 'darwin' / 'image-contents'
+FILES = ('kernel', 'loader.efi', 'ramdisk.apfs', 'identity', 'payload.bin', 'uefi.fd', 'ram-boot.img', 'boot_a.img',
+         'system.apfs')
+RAM_FILES = tuple(f for f in FILES if f != 'system.apfs')
+
+
+class Check:
+    def __init__(self):
+        self.problems = []
+
+    def __call__(self, ok, what):
+        if not ok:
+            self.problems.append(what)
+            print(f'  FAIL {what}', flush=True)
+        return ok
+
+    def ok(self, what):
+        print(f'  ok   {what}', flush=True)
+
+
+def sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, 'rb') as f:
+        for block in iter(lambda: f.read(1 << 20), b''):
+            h.update(block)
+    return h.hexdigest()
+
+
+def unpack(data):
+    """An XNUP payload's entries (arch/arm64/boot/mkpayload.py), or None."""
+    if len(data) < 32 or data[:4] != b'XNUP':
+        return None
+    end = 8 + struct.unpack_from('<I', data, 4)[0]
+    entries, pos = {}, 8
+    while pos + 24 <= min(end, len(data)):
+        raw, size, _ = struct.unpack_from('<16sII', data, pos)
+        pos += 24
+        if raw == bytes(16):
+            return entries
+        entries[raw.split(b'\0', 1)[0].decode('ascii', 'replace')] = data[pos:pos + size]
+        pos += (size + 15) & ~15
+    return None
+
+
+def image_files(image):
+    """A function PATH -> (inode or None), and the volume, of an APFS image."""
+    container = apfs.Container(str(image))
+    volume = apfs.pick_volume(container, None)
+
+    def at(path):
+        hit = volume.lookup(path)
+        return volume.inode(hit[0]) if hit is not None else None
+    return at, volume
+
+
+def contents(build, check, ram):
+    """darwin/image-contents, item by item."""
+    images = {'small': build / 'ramdisk.apfs', 'system': build / 'system.apfs'}
+    opened = {}
+    inject = None
+    for number, line in enumerate(CONTENTS.read_text().splitlines(), 1):
+        line = line.split('#', 1)[0].strip() if not line.lstrip().startswith('#') else ''
+        if not line:
+            continue
+        image, kind, rest = line.split(None, 2)
+        if image == 'system' and ram:
+            continue
+        if image not in images:
+            check(False, f'{CONTENTS.name}:{number}: no image "{image}"')
+            continue
+        if image not in opened:
+            opened[image] = image_files(images[image])
+        at, volume = opened[image]
+        where = f'{image} image'
+        if kind == 'inject':
+            library, *processes = rest.split()
+            if inject is None:
+                node = opened['small'][0]('/etc/inject.conf')
+                inject = [l.split() for l in node.contents().decode('utf-8', 'replace').splitlines()] if node else []
+            lines = [l for l in inject if l and l[0] == library]
+            missing = sorted(set(processes) - {p for l in lines for p in l[1:]})
+            inside = library[len('/hakios'):] if library.startswith('/hakios/') else library
+            node = opened['small'][0](inside)
+            if check(lines and not missing and node is not None and node.size > 0,
+                     f'inject.conf: {library} ' + ('in ' + ' '.join(processes) if lines and not missing else
+                                                   'NO LINE' if not lines else 'not in ' + ' '.join(missing)) +
+                     ('' if node is not None else f' (and no {inside} in the small image)')):
+                check.ok(f'inject.conf: {library} in {" ".join(processes)}')
+            continue
+        path, _, more = rest.partition(' ')
+        more = more.strip()
+        node = at(path)
+        if kind == 'file':
+            least = int(more or 1)
+            good = node is not None and node.is_reg and node.size >= least
+            if check(good, f'{where}: {path} ' + ('missing' if node is None else f'{node.size} bytes, not a file of '
+                                                                                 f'at least {least}')):
+                check.ok(f'{where}: {path} ({node.size} bytes)')
+        elif kind == 'dir':
+            hit = volume.lookup(path)
+            entries = list(volume.dir_entries(hit[0])) if hit is not None else []
+            if check(bool(entries), f'{where}: {path} ' + ('missing' if hit is None else 'empty')):
+                check.ok(f'{where}: {path} ({len(entries)} entries)')
+        elif kind == 'absent':
+            if check(node is None, f'{where}: {path} is there, and must not be'):
+                check.ok(f'{where}: no {path}')
+        elif kind == 'line':
+            text = node.contents().decode('utf-8', 'replace').splitlines() if node is not None else []
+            if check(more in [l.strip() for l in text],
+                     f'{where}: {path} ' + ('missing' if node is None else f'has no line "{more}"')):
+                check.ok(f'{where}: {path}: {more}')
+        else:
+            check(False, f'{CONTENTS.name}:{number}: no check "{kind}"')
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__.split('\n\n')[0],
+                                formatter_class=argparse.RawDescriptionHelpFormatter, epilog=__doc__)
+    p.add_argument('build')
+    p.add_argument('--for', dest='use', choices=('install', 'ram'), default='install')
+    options = p.parse_args()
+    ram = options.use == 'ram'
+    build = Path(options.build).expanduser()
+    if not build.is_dir() and '/' not in options.build:
+        build = Path(os.environ.get('HAKIOS_IMAGES') or Path.home() / 'ncommon' / 'images') / options.build
+    build = build.resolve()
+    check = Check()
+    print(f'check-build: {build} for {"a RAM run" if ram else "an install"}', flush=True)
+
+    # the record, and the files it names
+    record_path = build / 'build.json'
+    if not record_path.is_file():
+        print(f'check-build: {build} has no build.json: not a build of tools/build-image. Build one '
+              f'(tools/build-image BOARD); never copy, repack or hand-edit an image', file=sys.stderr)
+        sys.exit(1)
+    record = json.loads(record_path.read_text())
+    check(record.get('by') == 'tools/build-image', f'build.json says it was made by {record.get("by")!r}')
+    board = record.get('board', '')
+    files = record.get('files', {})
+    for name in (RAM_FILES if ram else FILES):
+        path = build / name
+        want = files.get(name)
+        if not check(want is not None, f'build.json names no {name}'):
+            continue
+        if not check(path.is_file(), f'{name} is missing'):
+            continue
+        size = path.stat().st_size
+        if check(size == want['size'] and sha256_file(path) == want['sha256'],
+                 f'{name} is not the file the build made (sha256 or size differ from build.json)'):
+            check.ok(f'{name} as recorded')
+
+    # the commits
+    package = Path(os.environ.get('HAKIOS_DEVICES') or ROOT.parent / 'packages') / board
+    for tree, key in ((ROOT, 'hakios-common'), (package, board)):
+        commit = record.get('sources', {}).get(key, '')
+        known = commit and subprocess.run(['git', '-C', str(tree), 'cat-file', '-e', f'{commit}^{{commit}}'],
+                                          capture_output=True).returncode == 0
+        if check(known, f'{key} commit {commit or "(none)"} is not in {tree}'):
+            check.ok(f'{key} at {commit[:12]}')
+
+    # diagnostic switches
+    diagnostic = record.get('diagnostic') or {}
+    if diagnostic or build.name.endswith('-diagnostic'):
+        what = 'built with diagnostic switches: ' + ' '.join(f'{k}={v}' for k, v in diagnostic.items())
+        if ram:
+            print(f'  note {what} (a RAM run may; an install may not)', flush=True)
+        else:
+            check(False, what + ': for RAM runs only, never for an install')
+    else:
+        check.ok('no diagnostic switch')
+
+    # the board: its words on the payload's line, its own in the kernel
+    os.environ.setdefault('HAKIOS_DEVICES', str(package.parent))
+    boards.MORE_DEVICES.append(package.parent)
+    _, found = boards.load()
+    if not check(board in found, f'boards.py does not know the board {board!r}'):
+        board_data = None
+    else:
+        board_data = found[board]
+    unit = subprocess.run([sys.executable, str(ROOT / 'tools' / 'identity.py'), board, '--words'],
+                          capture_output=True, text=True)
+    check(unit.returncode == 0 and 'identity=' in unit.stdout,
+          f'tools/identity.py {board} --words: {unit.stderr.strip() or "no identity="}')
+    payload = unpack((build / 'payload.bin').read_bytes()) if (build / 'payload.bin').is_file() else None
+    if check(payload is not None, 'payload.bin is not an XNUP payload'):
+        for entry, name in (('kernel', 'kernel'), ('ramdisk', 'ramdisk.apfs'), ('identity', 'identity')):
+            if check(entry in payload and (build / name).is_file() and payload[entry] == (build / name).read_bytes(),
+                     f'the payload\'s {entry} is not the build\'s {name}'):
+                check.ok(f'payload {entry} = {name}')
+        line = payload.get('cmdline', b'').rstrip(b'\0').decode('ascii', 'replace').split()
+        run = [w for w in line if boards.run_word(w.split('=', 1)[0])]
+        check(not run, 'the payload\'s line has a RAM run\'s words: ' + ' '.join(run))
+        if board_data is not None and unit.returncode == 0:
+            want = boards.boot_arguments(board_data, unit.stdout.split())
+            hidden = [w.split('=', 1)[0] + '=...' if w.startswith(('identity=', 'btmac=')) else w for w in want]
+            if check(line == want, 'the payload\'s line is not the board\'s and this phone\'s: ' +
+                     ' '.join(w.split('=', 1)[0] + '=...' if w.startswith(('identity=', 'btmac=')) else w
+                              for w in line) + f'; wanted {" ".join(hidden)}'):
+                check.ok('command line: ' + ' '.join(hidden))
+    if board_data is not None and (build / 'kernel').is_file():
+        own = ' '.join(w for w in board_data.get('boot', {}).get('bootargs', []) if w.split('=', 1)[0] != 'btmac')
+        if check(own and (own + '\0').encode() in (build / 'kernel').read_bytes(),
+                 f'the kernel does not carry the board\'s words ({own})'):
+            check.ok(f'kernel carries board.dts\' words ({len(own.split())})')
+
+    # boot_a and the RAM boot image: the build's UEFI, loader and payload in them
+    fd = (build / 'uefi.fd').read_bytes() if (build / 'uefi.fd').is_file() else None
+    loader = (build / 'loader.efi').read_bytes() if (build / 'loader.efi').is_file() else None
+    boot = (build / 'boot_a.img').read_bytes() if (build / 'boot_a.img').is_file() else b''
+    if check(boot[:8] == b'ANDROID!' and fd is not None, 'boot_a.img is not an Android boot image'):
+        size = struct.unpack_from('<I', boot, 8)[0]
+        try:
+            inner = gzip.decompress(boot[4096:4096 + size])
+        except OSError:
+            inner = b''
+        at = inner.find(fd)
+        if check(at >= 0, 'boot_a.img does not hold the build\'s UEFI (uefi.fd)'):
+            check.ok('boot_a holds uefi.fd')
+            menu = unpack(inner[at + len(fd):])
+            if check(menu is not None and payload is not None and menu.get('loader.efi') == loader and
+                     all(menu.get(k) == v for k, v in payload.items()),
+                     'boot_a.img\'s payload is not the build\'s payload and loader'):
+                check.ok('boot_a holds payload.bin and loader.efi')
+    ramboot = (build / 'ram-boot.img').read_bytes() if (build / 'ram-boot.img').is_file() else b''
+    if check(fd is not None and loader is not None and fd in ramboot and loader in ramboot,
+             'ram-boot.img does not hold the build\'s UEFI and loader'):
+        check.ok('ram-boot holds uefi.fd and loader.efi')
+
+    # what the system must hold
+    try:
+        contents(build, check, ram)
+    except (apfs.ApfsError, OSError, ValueError) as e:
+        check(False, f'reading the images: {e}')
+
+    if check.problems:
+        print(f'check-build: {build.name} FAILS: {len(check.problems)} problems', flush=True)
+        sys.exit(1)
+    print(f'check-build: {build.name} passes for {options.use}', flush=True)
+
+
+if __name__ == '__main__':
+    main()
