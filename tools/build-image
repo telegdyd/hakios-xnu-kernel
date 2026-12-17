@@ -18,7 +18,10 @@ What it refuses:
   - a checkout of this repository or of the board's package with changes or files git does not know (commit them);
   - an input that is not what the inputs file recorded;
   - any switch of the build's from the environment: the steps run with an environment of the build's own, and a
-    diagnostic switch only by --diagnostic.
+    diagnostic switch only by --diagnostic;
+  - to start when the host's disk (WSL's lives on C:, /mnt/c; tool host-disk DIR names another) would be left with
+    less than 30 GB free. It keeps the two newest builds and deletes older ones itself; a failed build keeps its
+    logs only.
 It never reads an earlier image, payload, small image or command line: each build makes all of them again (the
 compilers' own object directories are kept between builds, as caches).
 
@@ -45,6 +48,7 @@ What a build leaves (BUILD/):
   logs/             each step's output
 """
 import argparse
+import atexit
 import datetime
 import hashlib
 import json
@@ -72,7 +76,12 @@ INPUTS = {
     'vendor-boot': (('sha256',), "the phone's stock vendor_boot: the device tree ABL is given on a RAM run"),
     'sapd': (('tree',), "sapd-ios and its SAP files (tools/sapd/build-ios.sh): /usr/local/sapd of the system image"),
 }
-TOOLS = ('path', 'mkapfs', 'mu-venv')
+TOOLS = ('path', 'mkapfs', 'mu-venv', 'host-disk')
+
+# Room: the build's files go on the disk of the machine (WSL's disk is a file on the Windows drive, /mnt/c, which
+# grows with it). A build needs about BUILD_GB there and refuses to start when that would leave less than FLOOR_GB
+# free; it keeps the newest KEEP builds and deletes the older ones itself, and a failed build leaves only its logs.
+FLOOR_GB, BUILD_GB, KEEP = 30, 10, 2
 
 
 def say(text):
@@ -207,6 +216,14 @@ def boot_conf(package):
     return conf
 
 
+def check_room(disk, need_gb, what):
+    """Refuse to go on when the host's disk would be left with less than FLOOR_GB free."""
+    free = shutil.disk_usage(disk).free / 2**30
+    if free - need_gb < FLOOR_GB:
+        die(f'{disk} has {free:.1f} GB free; {what} needs about {need_gb} GB and {FLOOR_GB} GB are to stay free. '
+            f'Make room first (old builds in ~/ncommon/images go by themselves; the rest is for the owner to choose)')
+
+
 def sync_mirror(source, mirror, what):
     """The build mirror at the source checkout's commit, nothing else in it (files git ignores stay: build caches)."""
     if not (mirror / '.git').exists():
@@ -312,9 +329,14 @@ def main():
     images = Path(os.environ.get('HAKIOS_IMAGES') or Path.home() / 'ncommon' / 'images')
     final = images / name
     out = images / (name + '.part')
-    if out.exists():
-        shutil.rmtree(out)
+    images.mkdir(parents=True, exist_ok=True)
+    for left in images.glob('*.part'):          # (what an earlier build that failed or was stopped left)
+        shutil.rmtree(left)
+    disk = tools.get('host-disk', ['/mnt/c' if Path('/mnt/c').is_dir() else str(images)])[0]
+    check_room(disk, BUILD_GB, 'a build')
     out.mkdir(parents=True)
+    # a build that fails leaves its logs, not its work
+    atexit.register(lambda: shutil.rmtree(out / 'work', ignore_errors=True))
     say(f'building {board} into {final}')
 
     IOS = Path(inputs['ios']['path'])
@@ -422,6 +444,7 @@ def main():
     say('boot_a image built')
 
     # 9. the system image, sapd in it; it ends before the board's write-first block
+    check_room(disk, 8, 'the system image')
     build.run('system', ['python3', 'darwin/tools/mkimage26.py', '--prune', '--metal', out / 'system.apfs'],
               env=dict(darwin_env, LAUNCHDAEMONS=str(IOS / 'jobs26'), WORK=str(build.work / 'system-tree'),
                        SAPD_DIR=inputs['sapd']['path']))
@@ -450,6 +473,12 @@ def main():
         shutil.rmtree(final)
     out.rename(final)
     say(f'built {final}' + (' (DIAGNOSTIC: for RAM runs only)' if diagnostics else ''))
+    builds = sorted((d for d in images.iterdir() if d.is_dir() and (d / 'build.json').is_file()),
+                    key=lambda d: d.stat().st_mtime, reverse=True)
+    for old in builds[KEEP:]:
+        shutil.rmtree(old)
+        say(f'removed the older build {old.name} (the newest {KEEP} are kept)')
+    say(f'{disk}: {shutil.disk_usage(disk).free / 2**30:.1f} GB free')
 
 
 if __name__ == '__main__':
