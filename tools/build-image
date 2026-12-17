@@ -1,0 +1,455 @@
+#!/usr/bin/env python3
+"""The one way to build what goes on a phone: its firmware, loader, kernel, small image, system image and boot image,
+from committed trees and the inputs named in one file, with a record of what went in and what came out.
+
+  tools/build-image BOARD                       build, into ~/ncommon/images/<this commit>-<package commit>/
+  tools/build-image BOARD --diagnostic NAME=VALUE [...]
+                                                the same with a diagnostic switch of the small image (DIAGNOSTICS
+                                                below): for RAM runs only; the build is marked, and the installer
+                                                refuses it
+  tools/build-image BOARD --record-inputs       check what the inputs file names and write down what each is now
+                                                (after a deliberate change of one: a new IPSW, firmware, sapd build)
+  tools/build-image BOARD --show-inputs         what the inputs file names, and whether each is as recorded
+
+Run it on Linux (WSL). From a checkout on Windows (/mnt/...) it brings the build mirror (HAKIOS_BUILD_TREE, by default
+~/ncommon/hakios, and ~/ncommon/packages/BOARD beside it) to this checkout's commits and runs from there.
+
+What it refuses:
+  - a checkout of this repository or of the board's package with changes or files git does not know (commit them);
+  - an input that is not what the inputs file recorded;
+  - any switch of the build's from the environment: the steps run with an environment of the build's own, and a
+    diagnostic switch only by --diagnostic.
+It never reads an earlier image, payload, small image or command line: each build makes all of them again (the
+compilers' own object directories are kept between builds, as caches).
+
+The inputs: what cannot live in a repository (Apple's files, the phone's firmware, its stock images). They are named
+in $XDG_CONFIG_HOME/hakios/inputs/BOARD (~/.config/... by default), one a line:
+
+  NAME   PATH   CHECK            CHECK: sha256:HEX (a file), tree:HEX (a folder, every file's bytes), list:HEX (a
+                                 large folder: its files' names and sizes), git:COMMIT (a git tree's commit),
+                                 ipsw:HEX (an unpacked IPSW: its BuildManifest.plist), - (not recorded yet)
+  tool   NAME   VALUE            the build machine's tools: path DIR (put before PATH), mkapfs FILE, mu-venv DIR
+
+The inputs a board needs are INPUTS below. The unit's identity is not among them: tools/identity.py keeps it
+(~/.config/hakios/identity/), and the record says only that it was given.
+
+What a build leaves (BUILD/):
+  kernel, loader.efi, ramdisk.apfs (the small image), identity (which iPhone Darwin is told it is)
+  payload.bin       kernel, small image, identity and the board's command line: what the phone runs
+  uefi.fd           the phone's UEFI (Mu, prepared by the package's uefi/prepare-tree.py)
+  ram-boot.img      for RAM runs: fastboot boot it, and the loader takes payload.bin (with a run's words) over USB
+  boot_a.img        for the install: the Android/iOS menu, the UEFI, the loader and payload.bin, for boot_a
+  system.apfs       the system image for the phone's storage (darwin/tools/mkimage26.py)
+  build.json        the commits, the inputs, the diagnostic switches, the command line (private values left out),
+                    every file's sha256
+  logs/             each step's output
+"""
+import argparse
+import datetime
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+
+# The small image's switches that only diagnose (darwin/userland/root26-darwin.sh, inj26.sh): a build with any of them
+# is for a RAM run, never for an install. A product part is never a switch: it is always in the image.
+DIAGNOSTICS = ('WAITSTACK_SB', 'LAYERS', 'INJECT_MORE', 'EXTRA_BIN', 'CONSOLE_LOG', 'LOGGING_DEBUG', 'PRIVATE_LOG',
+               'SETTINGS_NUDE', 'RC_JOBS', 'STORE_FROM_VAR', 'SCREENTIME')
+
+# name: (kinds of check it may have, what it is)
+INPUTS = {
+    'ios': (('ipsw',), "the iOS restore image, unpacked (darwin/tools/unpack.sh): IOS of the Darwin builds"),
+    'rootfs': (('list',), "the parts of the restore image's system the flash needs ($IOS/rootfs, fetch-rootfs)"),
+    'mu': (('git',), "the Mu-Silicium tree at the package's pinned commit (uefi/SOURCE)"),
+    'firmware': (('tree',), "the phone's own firmware (GPU, Wi-Fi, DSP, camera, Bluetooth): firmware/BOARD/ of the build"),
+    'stock-boot': (('sha256',), "the phone's stock boot.img: the menu's Android side"),
+    'vendor-boot': (('sha256',), "the phone's stock vendor_boot: the device tree ABL is given on a RAM run"),
+    'sapd': (('tree',), "sapd-ios and its SAP files (tools/sapd/build-ios.sh): /usr/local/sapd of the system image"),
+}
+TOOLS = ('path', 'mkapfs', 'mu-venv')
+
+
+def say(text):
+    print(f'build-image: {text}', flush=True)
+
+
+def die(text):
+    print(f'build-image: {text}', file=sys.stderr, flush=True)
+    sys.exit(1)
+
+
+def git(tree, *args, check=True):
+    done = subprocess.run(['git', '-C', str(tree), *args], capture_output=True, text=True)
+    if check and done.returncode != 0:
+        die(f'git {" ".join(args)} in {tree}: {done.stderr.strip()}')
+    return done.stdout.strip()
+
+
+def clean_commit(tree, what):
+    """The commit of a checkout that has nothing uncommitted (and no file git does not know)."""
+    changes = git(tree, 'status', '--porcelain')
+    if changes:
+        die(f'{what} ({tree}) has uncommitted changes; an image is built from commits only:\n' + changes)
+    return git(tree, 'rev-parse', 'HEAD')
+
+
+def sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, 'rb') as f:
+        for block in iter(lambda: f.read(1 << 20), b''):
+            h.update(block)
+    return h.hexdigest()
+
+
+def tree_hash(path, contents):
+    """A folder's files, by name and either their bytes or their sizes; links by what they point at."""
+    h = hashlib.sha256()
+    for top, dirs, files in os.walk(path):
+        dirs.sort()
+        for name in sorted(files):
+            full = os.path.join(top, name)
+            rel = os.path.relpath(full, path)
+            if os.path.islink(full):
+                h.update(f'{rel}\0link\0{os.readlink(full)}\n'.encode())
+            elif contents:
+                h.update(f'{rel}\0{sha256_file(full)}\n'.encode())
+            else:
+                h.update(f'{rel}\0{os.path.getsize(full)}\n'.encode())
+    return h.hexdigest()
+
+
+def measure(kind, path):
+    path = Path(path)
+    if kind == 'sha256':
+        return sha256_file(path) if path.is_file() else None
+    if kind in ('tree', 'list'):
+        return tree_hash(path, kind == 'tree') if path.is_dir() else None
+    if kind == 'ipsw':
+        manifest = path / 'BuildManifest.plist'
+        return sha256_file(manifest) if manifest.is_file() else None
+    if kind == 'git':
+        return git(path, 'rev-parse', 'HEAD', check=False) or None if path.is_dir() else None
+    die(f'unknown check {kind}')
+
+
+def inputs_file(board):
+    config = Path(os.environ.get('XDG_CONFIG_HOME') or Path.home() / '.config')
+    return config / 'hakios' / 'inputs' / board
+
+
+def read_inputs(board):
+    path = inputs_file(board)
+    if not path.is_file():
+        die(f'no inputs file {path}: it names the inputs of {board} (tools/build-image --help), one a line')
+    inputs, tools = {}, {}
+    for number, line in enumerate(path.read_text().splitlines(), 1):
+        line = line.split('#', 1)[0].strip()
+        if not line:
+            continue
+        words = line.split()
+        # (a path may hold spaces: it is what lies between the first word and the last, or after a tool's name)
+        if words[0] == 'tool' and len(words) >= 3 and words[1] in TOOLS:
+            tools.setdefault(words[1], []).append(os.path.expanduser(line.split(None, 2)[2]))
+        elif len(words) >= 3 and words[0] in INPUTS:
+            words = [words[0], line.split(None, 1)[1].rsplit(None, 1)[0], words[-1]]
+            check = words[2]
+            kind = check.split(':', 1)[0] if check != '-' else INPUTS[words[0]][0][0]
+            if kind not in INPUTS[words[0]][0]:
+                die(f'{path}:{number}: {words[0]} is checked by {" or ".join(INPUTS[words[0]][0])}, not {kind}')
+            inputs[words[0]] = {'path': os.path.expanduser(words[1]), 'kind': kind,
+                                'want': None if check == '-' else check.split(':', 1)[1]}
+        else:
+            die(f'{path}:{number}: not NAME PATH CHECK nor tool NAME VALUE: {line}')
+    missing = [name for name in INPUTS if name not in inputs]
+    if missing:
+        die(f'{path} does not name ' + ', '.join(f'{n} ({INPUTS[n][1]})' for n in missing))
+    return path, inputs, tools
+
+
+def check_inputs(inputs, record=False, show=False):
+    bad = []
+    for name, entry in inputs.items():
+        have = measure(entry['kind'], entry['path'])
+        entry['have'] = have
+        state = ('missing' if have is None else 'as recorded' if have == entry['want'] else
+                 'not recorded' if entry['want'] is None else 'CHANGED')
+        if show or record or state != 'as recorded':
+            say(f'  {name:12} {entry["path"]}: {state}')
+        if state != 'as recorded':
+            bad.append(name)
+    return bad
+
+
+def write_inputs(path, inputs, tools):
+    lines = [f'# The inputs of tools/build-image (its --help), written by --record-inputs '
+             f'{datetime.date.today().isoformat()}', '']
+    for name, entry in inputs.items():
+        lines.append(f'{name:12} {entry["path"]}  {entry["kind"]}:{entry["have"]}')
+    lines.append('')
+    for name, values in tools.items():
+        lines += [f'tool {name:8} {value}' for value in values]
+    path.write_text('\n'.join(lines) + '\n')
+
+
+def boot_conf(package):
+    conf = {}
+    for line in (package / 'boot.conf').read_text().splitlines():
+        line = line.split('#', 1)[0].strip()
+        if line:
+            key, value = (part.strip() for part in line.split('=', 1))
+            conf[key] = value
+    return conf
+
+
+def sync_mirror(source, mirror, what):
+    """The build mirror at the source checkout's commit, nothing else in it (files git ignores stay: build caches)."""
+    if not (mirror / '.git').exists():
+        die(f'no build mirror {mirror} for {what}: git clone {source} {mirror}')
+    git(mirror, 'fetch', '-q', str(source), 'HEAD')
+    git(mirror, 'reset', '-q', '--hard', 'FETCH_HEAD')
+    git(mirror, 'clean', '-qfd')
+
+
+class Build:
+    def __init__(self, board, package, out, env, jobs):
+        self.board, self.package, self.out, self.env, self.jobs = board, package, out, env, jobs
+        self.logs = out / 'logs'
+        self.work = out / 'work'
+        self.logs.mkdir(parents=True)
+        self.work.mkdir()
+
+    def run(self, step, command, cwd=ROOT, env=None, log=None):
+        """A step's command, its output in logs/STEP.log; stops the build when it fails."""
+        log = self.logs / f'{log or step}.log'
+        with open(log, 'a') as f:
+            f.write(f'$ {" ".join(str(c) for c in command)}\n')
+            f.flush()
+            done = subprocess.run([str(c) for c in command], cwd=cwd, env=env or self.env, stdout=f,
+                                  stderr=subprocess.STDOUT)
+        if done.returncode != 0:
+            tail = log.read_text(errors='replace').splitlines()[-25:]
+            die(f'{step} failed ({log}):\n' + '\n'.join(tail))
+        return log.read_text(errors='replace')
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__.split('\n\n')[0],
+                                formatter_class=argparse.RawDescriptionHelpFormatter, epilog=__doc__)
+    p.add_argument('board')
+    p.add_argument('--diagnostic', action='append', default=[], metavar='NAME=VALUE')
+    p.add_argument('--record-inputs', action='store_true')
+    p.add_argument('--show-inputs', action='store_true')
+    p.add_argument('-j', '--jobs', type=int, default=os.cpu_count() or 4)
+    options = p.parse_args()
+    board = options.board
+    if not re.fullmatch(r'[a-z0-9_-]+', board):
+        die(f'"{board}" is not a board name')
+    diagnostics = {}
+    for word in options.diagnostic:
+        name, _, value = word.partition('=')
+        if name not in DIAGNOSTICS or not value:
+            die(f'--diagnostic {word}: one of {", ".join(DIAGNOSTICS)}, as NAME=VALUE')
+        diagnostics[name] = value
+
+    if sys.platform != 'linux':
+        die('run it on Linux (WSL): wsl bash -lc "tools/build-image ' + board + '" from this checkout')
+    packages = Path(os.environ.get('HAKIOS_DEVICES') or ROOT.parent / 'packages').resolve()
+    package = packages / board
+    if not (package / 'board.dts').is_file():
+        die(f'no package {package} (HAKIOS_DEVICES: the folder of the board packages)')
+
+    inputs_path, inputs, tools = read_inputs(board)
+    if options.record_inputs or options.show_inputs:
+        bad = check_inputs(inputs, record=options.record_inputs, show=True)
+        if options.record_inputs:
+            missing = [n for n in bad if inputs[n]['have'] is None]
+            if missing:
+                die('not there: ' + ', '.join(missing))
+            write_inputs(inputs_path, inputs, tools)
+            say(f'recorded in {inputs_path}')
+        return
+
+    # the commits: from a Windows checkout, into the build mirror, and the build goes on from there
+    if str(ROOT).startswith('/mnt/'):
+        for tree, what in ((ROOT, 'hakios-common'), (package, f'the {board} package')):
+            clean_commit(tree, what)
+            if (tree / '.githooks').is_dir():
+                git(tree, 'config', 'core.hooksPath', '.githooks')
+        mirror = Path(os.environ.get('HAKIOS_BUILD_TREE') or Path.home() / 'ncommon' / 'hakios')
+        sync_mirror(ROOT, mirror, 'hakios-common')
+        sync_mirror(package, mirror.parent / 'packages' / board, f'the {board} package')
+        say(f'build mirror {mirror} at {git(mirror, "log", "--oneline", "-1")}')
+        env = dict(os.environ, HAKIOS_DEVICES=str(mirror.parent / 'packages'),
+                   HAKIOS_BUILT_FROM=f'{ROOT} {package}')
+        os.execve(sys.executable, [sys.executable, str(mirror / 'tools' / 'build-image'), *sys.argv[1:]], env)
+
+    common = clean_commit(ROOT, 'hakios-common')
+    own = clean_commit(package, f'the {board} package')
+    bad = check_inputs(inputs)
+    if bad:
+        die(f'the inputs ({inputs_path}) are not as recorded: {", ".join(bad)}. Put back what was recorded, or, after '
+            f'a deliberate change, tools/build-image {board} --record-inputs')
+    pin = re.search(r'^revision\s+(\S+)', (package / 'uefi' / 'SOURCE').read_text(), re.M).group(1)
+    if inputs['mu']['have'] != pin:
+        die(f'the Mu tree {inputs["mu"]["path"]} is at {inputs["mu"]["have"]}, the package pins {pin} (uefi/SOURCE)')
+
+    sys.path.insert(0, str(ROOT / 'tools'))
+    os.environ['HAKIOS_DEVICES'] = str(packages)
+    import boards
+    _, found = boards.load()
+    if board not in found:
+        die(f'boards.py does not know {board}')
+    board_data = found[board]
+
+    name = f'{common[:12]}-{own[:12]}' + ('-diagnostic' if diagnostics else '')
+    images = Path(os.environ.get('HAKIOS_IMAGES') or Path.home() / 'ncommon' / 'images')
+    final = images / name
+    out = images / (name + '.part')
+    if out.exists():
+        shutil.rmtree(out)
+    out.mkdir(parents=True)
+    say(f'building {board} into {final}')
+
+    IOS = Path(inputs['ios']['path'])
+    if Path(inputs['rootfs']['path']).resolve() != (IOS / 'rootfs').resolve():
+        die(f'the rootfs input must be {IOS / "rootfs"}: mkimage26.py reads it there')
+    mu = Path(inputs['mu']['path'])
+    path = ':'.join([*tools.get('path', []), '/usr/local/sbin', '/usr/local/bin', '/usr/sbin', '/usr/bin', '/sbin',
+                     '/bin'])
+    env = {'HOME': str(Path.home()), 'USER': os.environ.get('USER', ''), 'LANG': 'C.UTF-8', 'PATH': path,
+           'HAKIOS_DEVICES': str(packages), 'HAKIOS_SYNC': '0'}
+    if 'mkapfs' in tools:
+        env['MKAPFS'] = tools['mkapfs'][0]
+    build = Build(board, package, out, env, options.jobs)
+
+    # 1. the board files
+    build.run('boards', ['python3', 'tools/boards.py', 'check'])
+    say('boards checked')
+
+    # 2. the kernel (with the Wi-Fi driver's layer first)
+    build.run('kernel', ['bash', 'kernel/lx/build.sh'])
+    log = build.run('kernel', ['bash', 'kernel/build.sh', f'-j{options.jobs}'])
+    found_kernel = re.findall(r'^build\.sh: kernel: (\S+) \(', log, re.M)
+    if not found_kernel:
+        die('the kernel build did not say where its kernel is (logs/kernel.log)')
+    shutil.copyfile(found_kernel[-1], out / 'kernel')
+    say(f'kernel {(out / "kernel").stat().st_size} bytes')
+
+    # 3. the loader: the package's boot.conf says where it and the payload sit. Built with the placeholder identity:
+    #    which iPhone Darwin is told it is comes with the payload (arch/arm64/boot/src/identity_given.c).
+    conf = boot_conf(package)
+    (ROOT / 'arch/arm64/boot/identity.h').unlink(missing_ok=True)
+    loader_env = dict(env, LOADER_BASE=conf['LOADER_IMAGE_BASE'], IDENTITY='/nonexistent',
+                      LOADER_CFLAGS=f'-DPAYLOAD_BASE={conf["PAYLOAD_BASE"]}ULL -DPAYLOAD_MAX_SIZE={conf["PAYLOAD_MAX"]}ULL '
+                                    f'-DLOADER_READ_ONLY={conf.get("READ_ONLY", "0")} '
+                                    f'-DLOADER_DARWIN_WRITE={conf.get("DARWIN_WRITE", "0")}')
+    build.run('loader', ['bash', 'arch/arm64/boot/build.sh'], env=loader_env)
+    shutil.copyfile(ROOT / 'arch/arm64/boot/loader.efi', out / 'loader.efi')
+    say('loader built')
+
+    # 4. the small image, with the phone's firmware in firmware/BOARD/ as the inputs file names it
+    firmware = ROOT / 'firmware' / board
+    if firmware.exists():
+        shutil.rmtree(firmware)
+    shutil.copytree(inputs['firmware']['path'], firmware, symlinks=True)
+    darwin_env = dict(env, IOS=str(IOS), DARWIN_LD='/nonexistent', BOARD=board, **diagnostics)
+    for script in ('inj26.sh', 'arcturus.sh', 'root26-darwin.sh'):
+        log = build.run('small-image', ['bash', f'darwin/userland/{script}'], env=darwin_env)
+    for refusal in ('NO FIRMWARE', 'no mkapfs'):
+        if refusal in log:
+            die(f'the small image: "{refusal}" (logs/small-image.log)')
+    shutil.copyfile(IOS / 'root26-darwin.apfs', out / 'ramdisk.apfs')
+    say(f'small image {(out / "ramdisk.apfs").stat().st_size} bytes')
+
+    # 5. the identity, and the payload with the board's command line: of board.dts' boot words those the loader reads
+    #    (the kernel has all of them built in), and the unit's identity
+    trees = sorted(IOS.glob('DeviceTree.*.im4p'))
+    if len(trees) != 1:
+        die(f'{IOS}: one DeviceTree.*.im4p wanted, found {len(trees)}')
+    build.run('payload', ['python3', 'arch/arm64/boot/mkidentity.py', '--blob', out / 'identity', trees[0]])
+    unit = subprocess.run(['python3', 'tools/identity.py', board, '--words'], cwd=ROOT, capture_output=True, text=True,
+                          check=True).stdout.split()
+    if not any(w.startswith('identity=') for w in unit):
+        die(f'tools/identity.py {board} --words gave no identity=')
+    words = boards.boot_arguments(board_data, unit)
+    build.run('payload', ['python3', 'arch/arm64/boot/mkpayload.py', '-o', out / 'payload.bin', f'kernel={out / "kernel"}',
+                          f'ramdisk={out / "ramdisk.apfs"}', f'identity={out / "identity"}', '--cmdline', ' '.join(words)])
+    say('payload built: ' + ' '.join(w.split('=')[0] + '=...' if w.startswith(('identity=', 'btmac=')) else w
+                                      for w in words))
+
+    # 6. the UEFI: the pinned Mu tree, its files as the commit has them, then the package's changes
+    platform = re.search(r'^platform\s+(\S+)', (package / 'uefi' / 'SOURCE').read_text(), re.M).group(1)
+    manager = 'Silicon/Silicium/SiliciumPkg/Library/BootManagerLib'
+    git(mu, 'checkout', '-q', '--', platform, manager)
+    git(mu, 'clean', '-qfd', '--', platform, manager)
+    left = git(mu, 'status', '--porcelain', '--ignore-submodules=all', '--untracked-files=no')
+    if left:
+        die(f'the Mu tree {mu} has changes outside what prepare-tree.py makes:\n{left}')
+    build.run('uefi', ['python3', package / 'uefi' / 'prepare-tree.py', mu, '--loader'])
+    venv = tools.get('mu-venv', [None])[0]
+    mu_env = dict(env, PATH=f'{venv}/bin:{env["PATH"]}', VIRTUAL_ENV=venv) if venv else env
+    mode = conf.get('UEFI_MODE', 'DEBUG')
+    build.run('uefi', [f'{venv}/bin/python3' if venv else 'python3', 'build_uefi.py', '-d', conf['UEFI_TARGET'],
+                       '-r', mode], cwd=mu, env=mu_env)
+    fd = mu / f'Build/{conf["UEFI_TARGET"]}Pkg/{mode}_CLANGPDB/FV/SILICIUM_UEFI.fd'
+    shutil.copyfile(fd, out / 'uefi.fd')
+    say('UEFI built')
+
+    # 7. the RAM runs' boot image: the UEFI and the loader, which stays and takes a payload over USB
+    build.run('ram-boot', ['python3', 'arch/arm64/boot/mkpayload.py', '-o', build.work / 'loader.xnup', '--usb',
+                           f'loader.efi={out / "loader.efi"}'])
+    build.run('ram-boot', ['python3', package / 'uefi' / 'pack-probe.py', '--mu', mu, '--vendor-boot',
+                           inputs['vendor-boot']['path'], '--output-dir', build.work / 'ram-boot', '--payload',
+                           build.work / 'loader.xnup', '--output', out / 'ram-boot.img', '--mode', mode])
+    if (out / 'uefi.fd').read_bytes() not in (build.work / 'ram-boot' / 'Image').read_bytes():
+        die('the RAM boot image does not hold this build\'s UEFI')
+    say('RAM boot image built')
+
+    # 8. the install's boot image: the menu, the UEFI, the loader and the payload
+    build.run('boot_a', ['python3', package / 'tools' / 'make-standalone.py', '--darwin27', '--payload', out / 'payload.bin',
+                         '--loader', out / 'loader.efi', '-o', build.work / 'standalone.bin'])
+    build.run('boot_a', ['python3', package / 'tools' / 'make-menu-image.py', '--stock-boot', inputs['stock-boot']['path'],
+                         '--payload', build.work / 'standalone.bin', '--mu', mu, '--default', 'ios', '--timeout', '10',
+                         '-o', build.work / 'boot_a.img'])
+    shutil.move(build.work / 'boot_a.img', out / 'boot_a.img')
+    say('boot_a image built')
+
+    # 9. the system image, sapd in it; it ends before the board's write-first block
+    build.run('system', ['python3', 'darwin/tools/mkimage26.py', '--prune', '--metal', out / 'system.apfs'],
+              env=dict(darwin_env, LAUNCHDAEMONS=str(IOS / 'jobs26'), WORK=str(build.work / 'system-tree'),
+                       SAPD_DIR=inputs['sapd']['path']))
+    room = board_data['storage']['write_first'] * 4096
+    size = (out / 'system.apfs').stat().st_size
+    if size > room:
+        die(f'the system image is {size} bytes, past write-first ({room})')
+    say(f'system image {size} bytes ({(room - size) // 2**20} MiB to spare)')
+
+    # 10. the record
+    shutil.rmtree(build.work)
+    record = {
+        'board': board,
+        'built': datetime.datetime.now(datetime.timezone.utc).isoformat(timespec='seconds'),
+        'by': 'tools/build-image',
+        'sources': {'hakios-common': common, board: own, 'from': os.environ.get('HAKIOS_BUILT_FROM', str(ROOT))},
+        'inputs': {n: {'path': e['path'], 'check': f'{e["kind"]}:{e["have"]}'} for n, e in inputs.items()},
+        'identity': 'given (tools/identity.py)',
+        'diagnostic': diagnostics,
+        'cmdline': [w.split('=')[0] + '=' if w.startswith(('identity=', 'btmac=')) else w for w in words],
+        'files': {f.name: {'sha256': sha256_file(f), 'size': f.stat().st_size}
+                  for f in sorted(out.iterdir()) if f.is_file()},
+    }
+    (out / 'build.json').write_text(json.dumps(record, indent=2) + '\n')
+    if final.exists():
+        shutil.rmtree(final)
+    out.rename(final)
+    say(f'built {final}' + (' (DIAGNOSTIC: for RAM runs only)' if diagnostics else ''))
+
+
+if __name__ == '__main__':
+    main()
