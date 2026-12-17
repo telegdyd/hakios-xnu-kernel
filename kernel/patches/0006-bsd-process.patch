@@ -1086,12 +1086,12 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +}
 +
 +/*
-+ * Boot-arg exec_deny=NAME[,NAME...] (default "PerfPowerServices"): programs of those file names are not started
-+ * (EPERM). Darwin 26's power log spun one core at 100 % from boot to the end of every run, saying nothing, with the cores at
-+ * 102-105 C; launchd starts it on demand for a Mach service, from a definition outside the image's job list (g2k48), so it
-+ * is refused here. exec_deny= (empty): nothing refused.
++ * Boot-arg exec_deny=NAME[,NAME...]: programs of those file names are not started (EPERM), for a diagnostic run. By
++ * default nothing is refused. It was made for Darwin 26's power log, PerfPowerServices, which spun one core at 100 %
++ * under the software renderer with the cores at 102-105 C; the power log (Settings > Battery) runs as on an iPhone
++ * now, and a misbehaving power log is a bug to fix.
 + */
-+static TUNABLE_STR(exec_deny_names, 128, "exec_deny", "PerfPowerServices");
++static TUNABLE_STR(exec_deny_names, 128, "exec_deny", "");
 +
 +static bool
 +exec_denied(struct image_params *imgp)

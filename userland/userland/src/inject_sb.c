@@ -2435,7 +2435,7 @@ hakios_springboard_init(void)
 	    NULL);
 	_dyld_register_func_for_add_image(image_added);         /* Siri's orb, whose framework comes late */
 	/* boot-arg setup=1: the setup assistant ("Hello") as on an iPhone, when the purplebuddy state says it is not done
-	 * (a new data volume: the small image carries no such state, root26-darwin.sh SETUP=1). Metal draws it, and
+	 * (a new data volume: the small image carries no such state, root26-darwin.sh; setup=1 is in the board's board.dts). Metal draws it, and
 	 * activation is answered above and by mobileactivationd (libhakios-mad). Without it: refused, as before. */
 	{
 		char args[1024] = { 0 };

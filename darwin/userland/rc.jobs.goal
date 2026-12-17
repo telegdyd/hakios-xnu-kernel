@@ -1,4 +1,4 @@
-# iOS 27 (RC_JOBS=darwin/userland/rc.jobs.goal root26-darwin.sh, with STOREFRONT=1 and wifi=1): both halves of
+# iOS 27 (RC_JOBS=darwin/userland/rc.jobs.goal root26-darwin.sh, with wifi=1): both halves of
 # what was asked, driven by the phone itself so that a dropped Wi-Fi link cannot turn a measurement into
 # a photograph of a lock screen.
 #

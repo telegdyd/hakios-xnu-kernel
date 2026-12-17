@@ -257,7 +257,7 @@ static const char *who = "store";
 /*
  * The computer the store's debugging helpers live on: the line sink (:8100), itsproxy (:8101), snipipe
  * (:8443). It moves with the network the phone is on, so it is a switch (HAKIOS_HOST in
- * /var/hakios-store.conf, STORE_CONF) and not a constant: with the old address compiled in, every one of
+ * /var/hakios-store.conf) and not a constant: with the old address compiled in, every one of
  * those was aimed at a machine that was no longer there. Unset, there is none: the sink, the proxy and the
  * SNI pipe stay off and everything goes out directly -- the signer itself runs on the phone (tools/sapd).
  */

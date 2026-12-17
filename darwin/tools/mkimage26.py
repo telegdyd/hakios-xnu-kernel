@@ -27,6 +27,8 @@ the jobs are in /System/Library/LaunchDaemons itself and in the launchd job cach
 System/Library/xpc/launchd.plist; without it /System/Library/LaunchDaemons leads to /hakios/LaunchDaemons,
 as on 16.5 (enough for the restore-mode boot of the first probes, not for a normal one).
 
+SAPD_DIR=DIR: the App Store's signer, sapd (tools/sapd/build-ios.sh's output): required, except with --min.
+
 PACSTRIP=FILE: the pacstrip the arm64e files go through, by default arch/arm64/tools/pacstrip (darwin/userland/env.sh builds it).
 """
 import importlib.util
@@ -505,27 +507,37 @@ def package_prefix():
           f'in /Applications, /bin/{{{",".join(SILEO_BIN)}}} into it')
 
 
-def modem_firmware():
+def sapd_files():
+    """SAPD_DIR, its sapd-ios and its sap-cache/: checked before anything is built (place_sapd())."""
+    sapd_dir = os.environ.get('SAPD_DIR')
+    if not sapd_dir:
+        raise SystemExit('mkimage26: SAPD_DIR is not set: the App Store\'s signer is part of the system '
+                         '(tools/sapd/build-ios.sh builds it)')
+    binary, cache = os.path.join(sapd_dir, 'sapd-ios'), os.path.join(sapd_dir, 'sap-cache')
+    if not os.path.isfile(binary) or not os.path.isdir(cache) or not os.listdir(cache):
+        raise SystemExit(f'mkimage26: SAPD_DIR={sapd_dir} has no sapd-ios and sap-cache/ (tools/sapd/build-ios.sh)')
+    return sapd_dir, binary, cache
+
+
+def place_sapd():
     """
-    MODEM_FW=DIR: the phone's modem firmware as /fw of the image, where the modem driver (boot-arg modem=1,
-    drivers/board/mpss.c) reads it: DIR/image is the phone's /vendor/firmware_mnt/image (with
-    /vendor/firmware's yupik_ipa_fws.* put in it), served to the modem over TFTP as /fw/image, and the modem's own
-    image, modem.mdt and its segments, is /fw/modem.* as well (85 MB: too much for the small image). The phone's
-    own files (firmware/BOARD/, never published).
+    SAPD_DIR (tools/sapd/build-ios.sh's output, never in a repository: it holds Apple's code): sapd, the App Store's
+    SAP/Mescal signer (components/apple-id/src/inject_mescal.m POSTs to it at 127.0.0.1:8099), at /usr/local/sapd,
+    and its SAP asset files under /usr/local/sapd-home, where sapd looks for them beside itself (HOME). A part of the
+    system, as the App Store is: a system image is not made without it. They are too big for the small image (the
+    loader takes kernel and RAM disk in one download of at most 62 MB), and read only is all sapd needs: its state,
+    the Apple ID session, is the user's, on the data volume. darwin/userland/root26-darwin.sh's job list starts it.
     """
-    src = os.environ.get('MODEM_FW')
-    if not src:
-        return
-    image = os.path.join(src, 'image')
-    if not os.path.isfile(os.path.join(image, 'modem.mdt')):
-        raise SystemExit(f'mkimage26: MODEM_FW={src} has no image/modem.mdt (the phone\'s /vendor/firmware_mnt/image)')
-    dst = os.path.join(WORK, 'fw')
-    shutil.copytree(image, os.path.join(dst, 'image'))
-    for name in sorted(os.listdir(image)):
-        if name.startswith('modem.'):
-            shutil.copy2(os.path.join(image, name), os.path.join(dst, name))
-    size = sum(os.path.getsize(os.path.join(d, f)) for d, _, fs in os.walk(dst) for f in fs)
-    print(f'mkimage26: the modem\'s firmware as /fw ({size / 1e6:.0f} MB)')
+    sapd_dir, binary, cache = sapd_files()
+    dst = os.path.join(WORK, 'usr/local/sapd')
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    shutil.copy2(binary, dst)
+    os.chmod(dst, 0o755)
+    home = os.path.join(WORK, 'usr/local/sapd-home/Library/Caches/ipatool/sap')
+    os.makedirs(os.path.dirname(home), exist_ok=True)
+    shutil.copytree(cache, home)
+    size = sum(os.path.getsize(os.path.join(d, f)) for d, _, fs in os.walk(os.path.join(WORK, 'usr/local')) for f in fs)
+    print(f'mkimage26: sapd and its SAP asset files at /usr/local/sapd ({size / 1e6:.0f} MB, from {sapd_dir})')
 
 
 def angels_placed():
@@ -578,6 +590,8 @@ def main():
     out = [a for a in sys.argv[1:] if not a.startswith('--')]
     if len(out) != 1:
         sys.exit(__doc__)
+    if not minimal:
+        sapd_files()
     if os.environ.get('WALLPAPER', 'stock') != 'stock':
         wallpaper_identifier(os.environ['WALLPAPER'])               # (a wrong name stops the build here, not after it)
     if not os.access(PACSTRIP, os.X_OK):                            # (and so does a missing pacstrip)
@@ -665,30 +679,12 @@ def main():
         trim_emoji()
     if not minimal:
         package_prefix()
-        modem_firmware()
     for name in sorted(os.listdir(CACHE)):
         if name.endswith(('.symbols', '.atlas')):
             continue
         os.link(os.path.join(CACHE, name), os.path.join(WORK, CACHE_DIR, name))
-    # SAPD_DIR (tools/sapd/build-ios.sh output): the on-phone SAP/Mescal signer (components/apple-id/src/inject_mescal.m POSTs to it at
-    # 127.0.0.1:8099). sapd and its 37 MB SAP asset cache are too big for the RAM ramdisk (the loader's
-    # kernel+ramdisk download buffer is 62 MB), so they ride here on the darwin flash instead. The system part
-    # is mounted read only, which is all sapd needs: readCache only reads when the files are present. rc.jobs
-    # (darwin/userland/root26-darwin.sh, STOREFRONT=1) starts it, and it sets HOME=/usr/local/sapd-home itself.
-    sapd_dir = os.environ.get('SAPD_DIR')
-    if sapd_dir:
-        binary, cache = os.path.join(sapd_dir, 'sapd-ios'), os.path.join(sapd_dir, 'sap-cache')
-        if os.path.isfile(binary) and os.path.isdir(cache):
-            dst = os.path.join(WORK, 'usr/local/sapd')
-            os.makedirs(os.path.dirname(dst), exist_ok=True)
-            shutil.copy2(binary, dst)
-            os.chmod(dst, 0o755)
-            home = os.path.join(WORK, 'usr/local/sapd-home/Library/Caches/ipatool/sap')
-            os.makedirs(os.path.dirname(home), exist_ok=True)
-            shutil.copytree(cache, home)
-            print(f'mkimage26: sapd + SAP cache placed at /usr/local/sapd (from {sapd_dir})')
-        else:
-            print(f'mkimage26: SAPD_DIR={sapd_dir} has no sapd-ios/sap-cache; sapd left out', file=sys.stderr)
+    if not minimal:
+        place_sapd()
     print(f'mkimage26: {len(chosen)} files ({stripped} arm64e Mach-Os rewritten by pacstrip), {lprojs} empty English '
           f'.lproj directories, cache from {CACHE}')
     subprocess.run([sys.executable, APFS, '-z', '-o', out[0], 'System=' + WORK], check=True)

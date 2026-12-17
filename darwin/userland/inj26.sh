@@ -52,14 +52,14 @@ $DYN -dynamiclib -install_name /hakios/lib/libhakios-camapp.dylib -lobjc -o "$O/
 # in SpringBoard too, through libhakios-sb.dylib), and has CoreBluetooth's barrier wait 100 ms at most, not for ever for
 # a bluetoothd that does not answer (darwin/userland/cb_barrier.c: Settings stopped as it went to the background)
 # the App Store's SAP (Mescal) signature, made by sapd on the phone (tools/sapd), and the storefront it answers with
-# (components/apple-id/src/inject_mescal.m and inject_store.c; root26-darwin.sh STOREFRONT=1 injects them into the store daemons)
+# (components/apple-id/src/inject_mescal.m and inject_store.c; root26-darwin.sh injects them into the store daemons)
 $DYN -dynamiclib -install_name /hakios/lib/libhakios-mescal.dylib -framework Foundation -lobjc -fobjc-arc -o "$O/libhakios-mescal.dylib" "$RN/../components/apple-id/src/inject_mescal.m"
 # ... and the one keychain class Apple ID sign-in cannot store on a phone with no passcode
-# (components/apple-id/src/inject_kc.c, 16.5's: it needs the prefix's MSHookFunction; root26-darwin.sh SIGNIN=1)
+# (components/apple-id/src/inject_kc.c, 16.5's: it needs the prefix's MSHookFunction)
 $DYN -O2 -fblocks -dynamiclib -install_name /hakios/lib/libhakios-kc.dylib -framework CoreFoundation \
 	-framework Security -lobjc -o "$O/libhakios-kc.dylib" "$RN/../components/apple-id/src/inject_kc.c"
 # StoreAMD + local Anisette + volumeStoreDownloadProduct shim for signed-in App Store downloads
-# (components/apple-id/src/inject_anisette.m; talks to on-device sapd at 127.0.0.1:8099; root26-darwin.sh SIGNIN=1)
+# (components/apple-id/src/inject_anisette.m; talks to on-device sapd at 127.0.0.1:8099)
 $DYN -dynamiclib -install_name /hakios/lib/libhakios-anisette.dylib -framework Foundation -lobjc -lz -fobjc-arc \
 	-o "$O/libhakios-anisette.dylib" "$RN/../components/apple-id/src/inject_anisette.m"
 $DYN -fblocks -dynamiclib -install_name /hakios/lib/libhakios-store.dylib -framework CoreFoundation -lobjc -lc++abi -framework Foundation -o "$O/libhakios-store.dylib" "$RN/../components/apple-id/src/inject_store.c"
@@ -86,7 +86,7 @@ $DYN -fblocks -I"$O" -dynamiclib -install_name /hakios/lib/libhakios-prof.dylib 
 	-framework Security -Wl,-undefined,dynamic_lookup -o "$O/libhakios-prof.dylib" "$RN/../components/apple-id/src/inject_profiled.c"
 # fairplayd.H2 declines to serve FairPlay on this SEP-less device and exits at once, so an AMS thread
 # blocks for ever on a FairPlay MIG RPC and the App Store bootstrap stalls behind it. Injected into
-# fairplayd.H2 (root26 STOREFRONT), this takes com.apple.fairplayd over and answers every routine with
+# fairplayd.H2, this takes com.apple.fairplayd over and answers every routine with
 # a MIG error, so every AMS FairPlay call fails fast and the catalog proceeds
 # (components/apple-id/first-generation/inject_fairplay.c).
 $DYN -fblocks -dynamiclib -install_name /hakios/lib/libhakios-fairplay.dylib -framework CoreFoundation -framework IOKit -lobjc -Wl,-undefined,dynamic_lookup -o "$O/libhakios-fairplay.dylib" "$RN/../components/apple-id/first-generation/inject_fairplay.c"

@@ -7,7 +7,7 @@ What Darwin 26 and 27 need to run on a Qualcomm phone. It is in two directories:
 
 Darwin itself is not here: it is unpacked on your machine from Apple's IPSW.
 
-For the App Store catalog, use the [tested `STORE_CONF` settings and ramdisk command](../tools/sapd/README.md#app-store-catalog).
+The App Store, its signer and Apple ID sign-in are part of every image: [tools/sapd/README.md](../tools/sapd/README.md#app-store-catalog) says how they fit together.
 
 **What the scripts need.** Everything for a boot of Darwin 27 is built from this repository, with:
 - the kernel built first (`kernel/build.sh`): `darwin/userland/env.sh` takes the cross compiler from it;

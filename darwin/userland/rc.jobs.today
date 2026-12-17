@@ -1,4 +1,4 @@
-# iOS 27 (RC_JOBS=ios/userland/rc.jobs.today STOREFRONT=1 wifi=1): open the App Store, dismiss the
+# iOS 27 (RC_JOBS=ios/userland/rc.jobs.today wifi=1): open the App Store, dismiss the
 # first-run "What's New" onboarding by tapping Continue (bottom-centre, ~0.5,0.93), and leave it on the
 # Today tab so the probe's screenshots (300/450/560 s) capture the rendered catalog rather than onboarding.
 /redwood/bin/net_test wifi

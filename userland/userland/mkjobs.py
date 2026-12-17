@@ -242,11 +242,10 @@ if DARWIN_VERSION and int(DARWIN_VERSION.group(1)) >= 26:
             'nfcd', 'biometrickitd', 'pearld', 'obliterat', 'storage_mounter', 'com.apple.fud', 'sepd', 'seputil',
             # (the cameras' hardware daemons; iOS 27's cameracaptured -- the capture stack and the flashlight's
             # server, mediaserverd's part on 16.5 -- is let through: ios/userland/inject_capture.c)
-            'camerad', 'cameraispd', 'restore', 'jetsamproperties', 'usb', 'syncdefaultsd', 'osanalytics',
-            # (com.apple.PerfPowerServices -- the power log -- spun one core at 100 % from boot to the end of
-            # every run, saying nothing (cputop: 4.9 s of CPU in every 5 s), with the cores at 102-105 C; only Settings >
-            # Battery's charts miss it. root26-darwin.sh can explicitly name the primary job on Darwin 27.)
-            'PerfPowerServices')
+            'camerad', 'cameraispd', 'restore', 'jetsamproperties', 'usb', 'syncdefaultsd', 'osanalytics')
+    # (com.apple.PerfPowerServices -- the power log, Settings > Battery -- was here: it spun one core at 100 % from boot
+    # to the end of every run under the software renderer, with the cores at 102-105 C. It runs as on an iPhone now,
+    # named by root26-darwin.sh; if it misbehaves again, that is a bug to fix, not a reason to leave it out.)
 
 # ALLOW="word ..." in the environment lets jobs through that DENY would stop: for trying one out
 DENY = tuple(word for word in DENY if word not in os.environ.get('ALLOW', '').split())
@@ -319,9 +318,7 @@ os.makedirs(dest, exist_ok=True)
 for label in labels:
     with open(f'{src}/{label}.plist', 'rb') as f:
         job = plistlib.load(f)
-    if label == 'com.apple.PerfPowerServices' and os.environ.get('POWERLOG') == '1':
-        if not DARWIN_VERSION or int(DARWIN_VERSION.group(1)) != 27:
-            raise SystemExit('POWERLOG=1 is only tested on Darwin 27')
+    if label == 'com.apple.PerfPowerServices':
         # A first launch can exit while the telemetry databases are busy.
         # Preserve the Mach endpoints and retry at the interval tested on Negroni.
         job.update(KeepAlive=True, RunAtLoad=True, ThrottleInterval=12)

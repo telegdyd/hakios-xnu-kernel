@@ -1,4 +1,4 @@
-# iOS 27 (RC_JOBS=darwin/userland/rc.jobs.probe STOREFRONT=1 wifi=1): open the App Store and LEAVE it hung at
+# iOS 27 (RC_JOBS=darwin/userland/rc.jobs.probe wifi=1): open the App Store and LEAVE it hung at
 # "Loading...", long enough that the store library's own minute-report (dump_threads) fires two or three
 # times while the stuck bootstrap thread is parked. No promise/os_log hooks this time -- just let it hang
 # and read which thread sits in mach_msg/semaphore_wait and what is under it. uiopen is fired several times

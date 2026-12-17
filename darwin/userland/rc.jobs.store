@@ -1,4 +1,4 @@
-# iOS 27 (RC_JOBS=darwin/userland/rc.jobs.store root26-darwin.sh, with STOREFRONT=1 and wifi=1): the App Store
+# iOS 27 (RC_JOBS=darwin/userland/rc.jobs.store root26-darwin.sh, with wifi=1): the App Store
 # opened by the phone itself. Three runs were lost to doing this from the computer instead: the router
 # throws this phone off Wi-Fi every five to eight minutes, so the unlock swipe and the open went into a
 # dead ssh and the screenshots were of a lock screen. Nothing here needs the network to be up at the

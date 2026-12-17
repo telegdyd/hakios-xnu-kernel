@@ -1,13 +1,9 @@
 /*
  * libhakios-setup.dylib: inside Setup (the setup assistant, "Hello"), the panes that cannot finish here left out.
  *
- * - Wi-Fi (BuddyWiFiController): the phone has no Wi-Fi of its own yet, and the pane waits for a network that never
- *   comes. Left out, as for a device that needs no network to go on; activation is answered on the phone itself
- *   (libhakios-mad in mobileactivationd), and the panes that want the network after it see none and offer to skip.
- *   Boot-arg setup_wifi=1 keeps it (for when Wi-Fi works).
- * - Appearance (Setup.BuddyAppearanceController, text and icons Default, Medium or Large): Continue did nothing, the
- *   assistant stopped there (run 000637, 3.12). Left out: the size stays Default, Settings > Display changes it.
- *   Boot-arg setup_appearance=1 keeps it.
+ * (Wi-Fi and Appearance run as on an iPhone: they were left out while the phone had no Wi-Fi, and while Appearance's
+ * Continue did nothing under the software renderer, run 000637, 3.12.)
+ *
  * - Activation (BuddyActivationFlow, ActivationController): "It may take a few minutes to activate your iPhone",
  *   for good, with no network to Apple's server (run 001054, 3.12). The phone is activated here already
  *   (mobileactivationd answers "Activated", libhakios-mad), so the flow is not needed. Boot-arg setup_activation=1
@@ -59,24 +55,6 @@ boot_arg_given(const char *word)
 }
 
 static bool
-wifi_not_needed(id self, SEL cmd)
-{
-	(void)self;
-	(void)cmd;
-	say("hakios: Setup: the Wi-Fi pane is not needed (no Wi-Fi here yet)\n");
-	return false;
-}
-
-static bool
-appearance_not_needed(id self, SEL cmd)
-{
-	(void)self;
-	(void)cmd;
-	say("hakios: Setup: the Appearance pane is not needed (Default)\n");
-	return false;
-}
-
-static bool
 activation_not_needed(id self, SEL cmd)
 {
 	(void)self;
@@ -118,8 +96,6 @@ leave_out(const char *class_name, bool class_method, const char *what, const cha
 __attribute__((constructor)) static void
 setup_init(void)
 {
-	leave_out("BuddyWiFiController", false, "Wi-Fi", "setup_wifi=1", (IMP)wifi_not_needed);
-	leave_out("_TtC5Setup25BuddyAppearanceController", false, "Appearance", "setup_appearance=1", (IMP)appearance_not_needed);
 	leave_out("BuddyActivationFlow", true, "activation flow", "setup_activation=1", (IMP)activation_not_needed);
 	leave_out("ActivationController", false, "activation", "setup_activation=1", (IMP)activation_not_needed);
 	leave_out("_TtC5Setup37BuddyPostActivationAppStateController", false, "partial setup", "setup_partial=1",

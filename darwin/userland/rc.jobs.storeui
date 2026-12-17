@@ -1,4 +1,4 @@
-# iOS 27 (RC_JOBS=ios/userland/rc.jobs.storeui root26-ios.sh, with STOREFRONT=1 and wifi=1): the
+# iOS 27 (RC_JOBS=ios/userland/rc.jobs.storeui root26-ios.sh, with wifi=1): the
 # network and SSH up, the phone unlocked, and then nothing on purpose. The App Store is opened,
 # killed and opened again from the computer over SSH, and the screen is taken by `xl screenshot`
 # while the run lasts -- for the questions that have to be asked of a store that is running, and
