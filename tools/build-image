@@ -7,6 +7,9 @@ from committed trees and the inputs named in one file, with a record of what wen
                                                 the same with a diagnostic switch of the small image (DIAGNOSTICS
                                                 below): for RAM runs only; the build is marked, and the installer
                                                 refuses it
+  tools/build-image BOARD --ram                 all but the system image (16 of a build's 21 minutes), for RAM runs,
+                                                which boot the system already on the flash: a kernel, loader or small
+                                                image change. Named ...-ram; the installer refuses it
   tools/build-image BOARD --record-inputs       check what the inputs file names and write down what each is now
                                                 (after a deliberate change of one: a new IPSW, firmware, sapd build)
   tools/build-image BOARD --show-inputs         what the inputs file names, and whether each is as recorded
@@ -20,7 +23,8 @@ What it refuses:
   - any switch of the build's from the environment: the steps run with an environment of the build's own, and a
     diagnostic switch only by --diagnostic;
   - to start when the host's disk (WSL's lives on C:, /mnt/c; tool host-disk DIR names another) has no room for the
-    build's files. It keeps the two newest builds and deletes older ones itself; a failed build keeps its logs only.
+    build's files. It keeps the two newest builds with a system image and the two newest --ram builds, and deletes
+    older ones itself; a failed build keeps its logs only.
 It never reads an earlier image, payload, small image or command line: each build makes all of them again (the
 compilers' own object directories are kept between builds, as caches).
 
@@ -41,7 +45,7 @@ What a build leaves (BUILD/):
   uefi.fd           the phone's UEFI (Mu, prepared by the package's uefi/prepare-tree.py)
   ram-boot.img      for RAM runs: fastboot boot it, and the loader takes payload.bin (with a run's words) over USB
   boot_a.img        for the install: the Android/iOS menu, the UEFI, the loader and payload.bin, for boot_a
-  system.apfs       the system image for the phone's storage (darwin/tools/mkimage26.py)
+  system.apfs       the system image for the phone's storage (darwin/tools/mkimage26.py); not in a --ram build
   build.json        the commits, the inputs, the diagnostic switches, the command line (private values left out),
                     every file's sha256
 At the end it runs tools/check-build on the build, as the installer and the RAM runners do before they use one.
@@ -260,6 +264,7 @@ def main():
                                 formatter_class=argparse.RawDescriptionHelpFormatter, epilog=__doc__)
     p.add_argument('board')
     p.add_argument('--diagnostic', action='append', default=[], metavar='NAME=VALUE')
+    p.add_argument('--ram', action='store_true')
     p.add_argument('--record-inputs', action='store_true')
     p.add_argument('--show-inputs', action='store_true')
     p.add_argument('-j', '--jobs', type=int, default=os.cpu_count() or 4)
@@ -325,7 +330,7 @@ def main():
         die(f'boards.py does not know {board}')
     board_data = found[board]
 
-    name = f'{common[:12]}-{own[:12]}' + ('-diagnostic' if diagnostics else '')
+    name = f'{common[:12]}-{own[:12]}' + ('-diagnostic' if diagnostics else '') + ('-ram' if options.ram else '')
     images = Path(os.environ.get('HAKIOS_IMAGES') or Path.home() / 'ncommon' / 'images')
     final = images / name
     out = images / (name + '.part')
@@ -333,7 +338,7 @@ def main():
     for left in images.glob('*.part'):          # (what an earlier build that failed or was stopped left)
         shutil.rmtree(left)
     disk = tools.get('host-disk', ['/mnt/c' if Path('/mnt/c').is_dir() else str(images)])[0]
-    check_room(disk, BUILD_GB, 'a build')
+    check_room(disk, 1 if options.ram else BUILD_GB, 'a build')
     out.mkdir(parents=True)
     # a build that fails leaves its logs, not its work
     atexit.register(lambda: shutil.rmtree(out / 'work', ignore_errors=True))
@@ -443,16 +448,17 @@ def main():
     shutil.move(build.work / 'boot_a.img', out / 'boot_a.img')
     say('boot_a image built')
 
-    # 9. the system image, sapd in it; it ends before the board's write-first block
-    check_room(disk, 7, 'the system image')
-    build.run('system', ['python3', 'darwin/tools/mkimage26.py', '--prune', '--metal', out / 'system.apfs'],
-              env=dict(darwin_env, LAUNCHDAEMONS=str(IOS / 'jobs26'), WORK=str(build.work / 'system-tree'),
-                       SAPD_DIR=inputs['sapd']['path']))
-    room = board_data['storage']['write_first'] * 4096
-    size = (out / 'system.apfs').stat().st_size
-    if size > room:
-        die(f'the system image is {size} bytes, past write-first ({room})')
-    say(f'system image {size} bytes ({(room - size) // 2**20} MiB to spare)')
+    # 9. the system image, sapd in it; it ends before the board's write-first block (not for --ram)
+    if not options.ram:
+        check_room(disk, 7, 'the system image')
+        build.run('system', ['python3', 'darwin/tools/mkimage26.py', '--prune', '--metal', out / 'system.apfs'],
+                  env=dict(darwin_env, LAUNCHDAEMONS=str(IOS / 'jobs26'), WORK=str(build.work / 'system-tree'),
+                           SAPD_DIR=inputs['sapd']['path']))
+        room = board_data['storage']['write_first'] * 4096
+        size = (out / 'system.apfs').stat().st_size
+        if size > room:
+            die(f'the system image is {size} bytes, past write-first ({room})')
+        say(f'system image {size} bytes ({(room - size) // 2**20} MiB to spare)')
 
     # 10. the record
     shutil.rmtree(build.work)
@@ -464,6 +470,7 @@ def main():
         'inputs': {n: {'path': e['path'], 'check': f'{e["kind"]}:{e["have"]}'} for n, e in inputs.items()},
         'identity': 'given (tools/identity.py)',
         'diagnostic': diagnostics,
+        'ram_only': options.ram,
         'cmdline': [w.split('=')[0] + '=' if w.startswith(('identity=', 'btmac=')) else w for w in words],
         'files': {f.name: {'sha256': sha256_file(f), 'size': f.stat().st_size}
                   for f in sorted(out.iterdir()) if f.is_file()},
@@ -472,20 +479,22 @@ def main():
     if final.exists():
         shutil.rmtree(final)
     out.rename(final)
-    say(f'built {final}' + (' (DIAGNOSTIC: for RAM runs only)' if diagnostics else ''))
+    say(f'built {final}' + (' (DIAGNOSTIC: for RAM runs only)' if diagnostics else '') +
+        (' (no system image: for RAM runs only)' if options.ram else ''))
     # the check the installer and the runners make, made at once: a build that would be refused is known now
     checked = subprocess.run([sys.executable, str(ROOT / 'tools' / 'check-build'), str(final), '--for',
-                              'ram' if diagnostics else 'install'], capture_output=True, text=True)
+                              'ram' if diagnostics or options.ram else 'install'], capture_output=True, text=True)
     (final / 'logs' / 'check-build.log').write_text(checked.stdout + checked.stderr)
     if checked.returncode != 0:
         die(f'tools/check-build refuses the build ({final / "logs" / "check-build.log"}):\n' +
             '\n'.join(l for l in checked.stdout.splitlines() if 'FAIL' in l))
     say(checked.stdout.strip().splitlines()[-1])
-    builds = sorted((d for d in images.iterdir() if d.is_dir() and (d / 'build.json').is_file()),
-                    key=lambda d: d.stat().st_mtime, reverse=True)
-    for old in builds[KEEP:]:
-        shutil.rmtree(old)
-        say(f'removed the older build {old.name} (the newest {KEEP} are kept)')
+    for ram_kind in (False, True):     # (a --ram build never pushes out the last builds with a system image)
+        builds = sorted((d for d in images.iterdir() if d.is_dir() and (d / 'build.json').is_file() and
+                         d.name.endswith('-ram') == ram_kind), key=lambda d: d.stat().st_mtime, reverse=True)
+        for old in builds[KEEP:]:
+            shutil.rmtree(old)
+            say(f'removed the older build {old.name} (the newest {KEEP} of its kind are kept)')
     say(f'{disk}: {shutil.disk_usage(disk).free / 2**30:.1f} GB free')
 
 

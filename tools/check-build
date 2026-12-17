@@ -13,7 +13,7 @@ It refuses a build:
     file's sha256 and size);
   - whose commits are not in the repositories here (an image comes from commits only: tools/build-image refuses
     uncommitted trees, and a record names their commits);
-  - made with a diagnostic switch (for an install);
+  - made with a diagnostic switch, or by --ram with no system image (for an install);
   - whose payload is not the build's kernel, small image and identity, or whose command line is not the board's
     (board.dts' words the loader reads, and this phone's identity from tools/identity.py), or carries a RAM run's word;
   - whose kernel does not carry the board's own words (board.dts boot { bootargs }, its board table);
@@ -211,6 +211,11 @@ def main():
             check(False, what + ': for RAM runs only, never for an install')
     else:
         check.ok('no diagnostic switch')
+    if record.get('ram_only') or build.name.endswith('-ram'):
+        if ram:
+            print('  note built by --ram: no system image (a RAM run boots the one on the flash)', flush=True)
+        else:
+            check(False, 'built by --ram: it has no system image, for RAM runs only, never for an install')
 
     # the board: its words on the payload's line, its own in the kernel
     os.environ.setdefault('HAKIOS_DEVICES', str(package.parent))
