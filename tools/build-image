@@ -19,9 +19,8 @@ What it refuses:
   - an input that is not what the inputs file recorded;
   - any switch of the build's from the environment: the steps run with an environment of the build's own, and a
     diagnostic switch only by --diagnostic;
-  - to start when the host's disk (WSL's lives on C:, /mnt/c; tool host-disk DIR names another) would be left with
-    less than 30 GB free. It keeps the two newest builds and deletes older ones itself; a failed build keeps its
-    logs only.
+  - to start when the host's disk (WSL's lives on C:, /mnt/c; tool host-disk DIR names another) has no room for the
+    build's files. It keeps the two newest builds and deletes older ones itself; a failed build keeps its logs only.
 It never reads an earlier image, payload, small image or command line: each build makes all of them again (the
 compilers' own object directories are kept between builds, as caches).
 
@@ -79,9 +78,9 @@ INPUTS = {
 TOOLS = ('path', 'mkapfs', 'mu-venv', 'host-disk')
 
 # Room: the build's files go on the disk of the machine (WSL's disk is a file on the Windows drive, /mnt/c, which
-# grows with it). A build needs about BUILD_GB there and refuses to start when that would leave less than FLOOR_GB
-# free; it keeps the newest KEEP builds and deletes the older ones itself, and a failed build leaves only its logs.
-FLOOR_GB, BUILD_GB, KEEP = 30, 8, 2      # (a build leaves about 7.3 GB: the system image 6.9)
+# grows with it). A build needs about BUILD_GB there and refuses to start without it; it keeps the newest KEEP builds
+# and deletes the older ones itself, and a failed build leaves only its logs.
+BUILD_GB, KEEP = 8, 2      # (a build leaves about 7.3 GB: the system image 6.9)
 
 
 def say(text):
@@ -217,10 +216,10 @@ def boot_conf(package):
 
 
 def check_room(disk, need_gb, what):
-    """Refuse to go on when the host's disk would be left with less than FLOOR_GB free."""
+    """Refuse to go on when the host's disk has no room for what comes next."""
     free = shutil.disk_usage(disk).free / 2**30
-    if free - need_gb < FLOOR_GB:
-        die(f'{disk} has {free:.1f} GB free; {what} needs about {need_gb} GB and {FLOOR_GB} GB are to stay free. '
+    if free < need_gb:
+        die(f'{disk} has {free:.1f} GB free; {what} needs about {need_gb} GB. '
             f'Make room first (old builds in ~/ncommon/images go by themselves; the rest is for the owner to choose)')
 
 
