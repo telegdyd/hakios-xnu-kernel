@@ -343,6 +343,29 @@ if [ -n "$XNU" ] && [ -f "$XNU/osfmk/corecrypto/cchmac.c" ] && [ -d "$XNU/EXTERN
 			failed=1
 		fi
 	fi
+	# the FairPlay crypter's pure core (drivers/iokit/fairplay_core.h): SINF/SUPP parsing, work/page keys and
+	# page decryption against independent vectors, and the load path with an instrumented allocator/reader
+	FAIRPLAY_SOURCES=("$HERE/fairplay_test.c" "$MINICRYPTO/mc_aes.c" "$MINICRYPTO/mc_digests.c")
+	for part in ccdigest_init ccdigest_update ccdigest_final_64be cc_clear cc_cmp_safe; do
+		FAIRPLAY_SOURCES+=("$XNU/osfmk/corecrypto/$part.c")
+	done
+	FAIRPLAY_FLAGS=(-std=gnu11 -Wall -Wextra -Werror -O2 -I"$WORK/kernel" -I"$MINICRYPTO" -I"$XNU/EXTERNAL_HEADERS"
+		-I"$XNU/osfmk/corecrypto" '-D__unused=__attribute__((unused))' -Wno-parentheses)
+	echo "== fairplay_test (host${SANITIZE[0]:+, sanitizers})"
+	if "$CC" "${FAIRPLAY_FLAGS[@]}" "${SANITIZE[@]}" "${FAIRPLAY_SOURCES[@]}" -o "$WORK/fairplay_test" && "$WORK/fairplay_test"; then
+		:
+	else
+		failed=1
+	fi
+	if command -v aarch64-linux-gnu-gcc > /dev/null && command -v qemu-aarch64 > /dev/null; then
+		echo "== fairplay_test (aarch64, qemu-aarch64)"
+		if aarch64-linux-gnu-gcc -static "${FAIRPLAY_FLAGS[@]}" -DCC_DIT_MAYBE_SUPPORTED=0 "${FAIRPLAY_SOURCES[@]}" -o "$WORK/fairplay_test.a64" &&
+		    qemu-aarch64 "$WORK/fairplay_test.a64"; then
+			:
+		else
+			failed=1
+		fi
+	fi
 else
 	echo "== (no kernel tree at ${XNU:-the place kernel/env.sh names}: minicrypto_test is left out)"
 fi

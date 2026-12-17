@@ -23,6 +23,8 @@ void BoardBacklightStart(IOService * display);
 /* arch/arm64/kernel/psci_smp.c: RequestPowerChange: the processors of screen_off_cores off while the display is off */
 extern "C" void psci_smp_display(bool on);
 void MiniFairPlayStart(void);
+/* FairPlayCrypter.c: the "com.apple.unfree" text crypter for App Store encrypted Mach-O text */
+extern "C" void hakios_fairplay_crypter_start(void);
 void MiniIOHIDResourceStart(void);
 void MiniIOReportStart(void);
 
