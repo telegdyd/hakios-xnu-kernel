@@ -836,6 +836,7 @@ extern void IOHIDEventSetIntegerValue(IOHIDEventRef event, uint32_t field, CFInd
 #define DIGITIZER_TOUCH                 0x2
 #define DIGITIZER_POSITION              0x4
 #define DIGITIZER_FROM_EDGE_TIP         0x800   /* not a change: this finger came in over an edge of the screen */
+#define DIGITIZER_TAP                   0x20000 /* not a change: the touch screen saw a tap (tap to wake, see wake_tap) */
 #define FIELD_IS_BUILT_IN               0x4
 #define FIELD_DIGITIZER_DISPLAY_INTEGRATED 0xb0019
 
@@ -897,7 +898,7 @@ service_copy_property(__unused void *target, void *refcon, __unused IOHIDService
 /*
  * What the window server last asked of the touch screen ("TouchDetectionMode"), in the low
  * byte: 1 = report touches; TOUCH_MODE_WAKE while the display is off and a tap is to wake it
- * -- which Apple's multitouch controller then does on its own; TOUCH_MODE_OFF = nothing at
+ * -- Apple's multitouch controller then reports only taps (see wake_tap); TOUCH_MODE_OFF = nothing at
  * all. (Seen: 0xff and 0xfe during the boot, 0x1 with the display on, 0x1fe after the lock
  * button.)
  */
@@ -1562,11 +1563,14 @@ ssc_motion_start_f(void *client)
 	ssc_motion_start((IOHIDEventSystemClientRef)client);
 }
 
-/* One frame of the touch screen: the hand, and under it every finger that is down or has just lifted. */
+/*
+ * One frame of the touch screen: the hand, and under it every finger that is down or has just lifted. MARK goes into the
+ * event mask of the hand and of the finger that changed (DIGITIZER_TAP).
+ */
 static void
-send_touch(IOHIDServiceClientRef screen, const struct hakios_touch *t)
+send_touch_marked(IOHIDServiceClientRef screen, const struct hakios_touch *t, uint32_t mark)
 {
-	uint32_t change = t->type == HAKIOS_TOUCH_MOVE ? DIGITIZER_POSITION : DIGITIZER_RANGE | DIGITIZER_TOUCH;
+	uint32_t change = (t->type == HAKIOS_TOUCH_MOVE ? DIGITIZER_POSITION : DIGITIZER_RANGE | DIGITIZER_TOUCH) | mark;
 	IOHIDEventRef hand, finger;
 	bool any = false;
 	unsigned f = t->finger;
@@ -1602,6 +1606,12 @@ send_touch(IOHIDServiceClientRef screen, const struct hakios_touch *t)
 	}
 	IOHIDVirtualServiceClientDispatchEvent(screen, hand);
 	CFRelease(hand);
+}
+
+static void
+send_touch(IOHIDServiceClientRef screen, const struct hakios_touch *t)
+{
+	send_touch_marked(screen, t, 0);
 }
 
 /*
@@ -2013,6 +2023,46 @@ hid_start(IOHIDEventSystemClientRef client)
 
 static unsigned skipped_moves;          /* (input_thread: moves a later one of the same finger made stale) */
 
+/*
+ * Tap to wake. With the display off and Tap to Wake on (Settings, Accessibility > Touch), SpringBoard asks the touch
+ * screen for TOUCH_MODE_WAKE, and an iPhone's multitouch controller then reports nothing but taps: a touch whose events,
+ * the hand's and the finger's, carry DIGITIZER_TAP besides DIGITIZER_TOUCH. SpringBoard's recognizer
+ * (SBFTapToWakeGestureRecognizer: -touchesEnded:withEvent: and -_isTapEvent: in SpringBoardFoundation) wakes the
+ * display on the lift of such a touch and of no other; whether a tap may wake it at all just then is SpringBoard's
+ * to say. Here the input thread is the controller: a tap is one finger, down and up within TAP_MAX_US, moving no
+ * further than TAP_SLOP (of 65535 across the screen, about 2 mm) on the way. A touch that lands within TAP_EDGE_SIDE
+ * of the left or right edge (the curved glass, about 6 mm) or TAP_EDGE_END of the top or bottom is not counted at all:
+ * it is the hand that holds the phone. Another finger meanwhile (a palm, a grip) spoils the tap.
+ */
+#define TAP_MAX_US      200000
+#define TAP_SLOP        1500
+#define TAP_EDGE_SIDE   5900            /* 9% of the width */
+#define TAP_EDGE_END    2000            /* 3% of the height */
+
+struct wake_tap {
+	uint32_t finger, x, y;
+	uint64_t down;                  /* the landing's time (mach_absolute_time) */
+	bool spoiled;                   /* not a tap after all */
+};
+
+static uint32_t
+distance(uint32_t a, uint32_t b)
+{
+	return a > b ? a - b : b - a;
+}
+
+/* a tap, as the controller reports one: down and up where it landed, both marked */
+static void
+send_tap(IOHIDServiceClientRef screen, const struct wake_tap *tap, uint64_t up)
+{
+	struct hakios_touch t = { .time = tap->down, .type = HAKIOS_TOUCH_DOWN, .finger = tap->finger, .x = tap->x, .y = tap->y };
+
+	send_touch_marked(screen, &t, DIGITIZER_TAP);
+	t.time = up;
+	t.type = HAKIOS_TOUCH_UP;
+	send_touch_marked(screen, &t, DIGITIZER_TAP);
+}
+
 static void *
 input_thread(__unused void *arg)
 {
@@ -2020,7 +2070,9 @@ input_thread(__unused void *arg)
 	IOHIDEventSystemClientRef client = NULL;
 	IOHIDServiceClientRef screen = NULL, buttons = NULL;
 	struct hakios_touch t;
-	unsigned count = 0, waking = 0;         /* waking: the fingers whose touch went into waking the display */
+	struct wake_tap tap = { .spoiled = true };
+	unsigned count = 0, waking = 0;         /* waking: the fingers that landed while the display was off (tap to wake) */
+	unsigned tapping = 0;                   /* of those, the ones away from the edges (see TAP_EDGE_SIDE) */
 	int device;
 
 	pthread_setname_np("hakios input");
@@ -2098,7 +2150,8 @@ input_thread(__unused void *arg)
 			say("hakios: input: %s: %s: opening it again\n", HAKIOS_TOUCH_DEVICE, got < 0 ? strerror(errno) :
 			    "not whole samples");
 			release_all(screen, buttons);
-			waking = 0;
+			waking = tapping = 0;
+			tap.spoiled = true;
 			close(device);
 			sleep(1);
 			if ((device = open_touch_device()) < 0) {
@@ -2133,20 +2186,54 @@ input_thread(__unused void *arg)
 				if (buttons != NULL) {
 					send_button(buttons, &t);
 				}
-			} else if (t.type == HAKIOS_TOUCH_DOWN && (touch_mode & 0xff) == TOUCH_MODE_WAKE && buttons != NULL) {
+			} else if (t.type == HAKIOS_TOUCH_DOWN && (touch_mode & 0xff) == TOUCH_MODE_WAKE) {
 				/*
-				 * The display is off and a tap is to wake it. The lock button is what wakes it here:
-				 * press it for the finger, and keep the rest of this touch to ourselves.
+				 * The display is off and a tap is to wake it (see wake_tap). Every touch now is ours, not the
+				 * window server's; whether it was a tap is known when it lifts (below).
 				 */
-				struct hakios_touch press = { .time = t.time, .type = HAKIOS_BUTTON_DOWN, .finger = HAKIOS_BUTTON_LOCK };
+				const unsigned bit = 1u << (t.finger & 31);
 
-				send_button(buttons, &press);
-				press.type = HAKIOS_BUTTON_UP;
-				send_button(buttons, &press);
-				waking |= 1u << (t.finger & 31);
+				if (t.x < TAP_EDGE_SIDE || t.x > 65535 - TAP_EDGE_SIDE || t.y < TAP_EDGE_END ||
+				    t.y > 65535 - TAP_EDGE_END) {
+					/* the curved glass under the hand that holds the phone: no tap, and no spoiler of one */
+				} else if (tapping == 0) {
+					tap = (struct wake_tap){ .finger = t.finger, .x = t.x, .y = t.y, .down = t.time, .spoiled = false };
+					tapping |= bit;
+				} else {
+					tap.spoiled = true;     /* a second finger: a palm or a grip, not a tap */
+					tapping |= bit;
+				}
+				waking |= bit;
 			} else if (waking & (1u << (t.finger & 31))) {
+				const unsigned bit = 1u << (t.finger & 31);
+
+				if (!(tapping & bit)) {
+					if (t.type == HAKIOS_TOUCH_UP) {
+						waking &= ~bit;
+					}
+					continue;       /* an edge touch: kept from the window server, and nothing more */
+				}
+				if (t.finger == tap.finger && !tap.spoiled &&
+				    (distance(t.x, tap.x) > TAP_SLOP || distance(t.y, tap.y) > TAP_SLOP)) {
+					tap.spoiled = true;     /* it moved: a swipe or a brush */
+					say("hakios: input: tap to wake: moved, not a tap\n");
+				}
 				if (t.type == HAKIOS_TOUCH_UP) {
-					waking &= ~(1u << (t.finger & 31));
+					waking &= ~bit;
+					tapping &= ~bit;
+					if (t.finger == tap.finger && !tap.spoiled) {
+						uint64_t held = micros(t.time) - micros(tap.down);
+
+						if (held > TAP_MAX_US) {
+							say("hakios: input: tap to wake: held %llu ms, not a tap\n", held / 1000);
+						} else if ((touch_mode & 0xff) != TOUCH_MODE_WAKE) {
+							say("hakios: input: tap to wake: the display woke meanwhile\n");
+						} else {
+							say("hakios: input: tap to wake: a tap at %u %u (%llu ms)\n", tap.x, tap.y, held / 1000);
+							send_tap(screen, &tap, t.time);
+						}
+					}
+					tap.spoiled = true;     /* one tap per touch, whichever finger lifts last */
 				}
 			} else {
 				send_touch(screen, &t);

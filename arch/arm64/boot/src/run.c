@@ -823,6 +823,16 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 		dt_prop_u32(&w, "camera-rear", 1);
 		dt_end(&w);
 	}
+	/*
+	 * Tap to wake. MobileGestalt's DeviceSupportsTapToWake (by which Settings shows Accessibility > Touch > Tap to Wake,
+	 * and SpringBoard asks the touch screen for taps while the display is off) is whether a node named multi-touch
+	 * under /arm-io has "ttw-supported", as the iPhone's touch controller has (/arm-io/spi1/multi-touch, empty).
+	 * The taps themselves are made in user space (userland/src/inject.c). Only the name and that property: no driver
+	 * matches it.
+	 */
+	dt_begin(&w, "multi-touch");
+	dt_prop(&w, "ttw-supported", "", 0);
+	dt_end(&w);
 	dt_begin(&w, "gic");
 	dt_prop_str(&w, "device_type", "interrupt-controller");
 	dt_prop_str(&w, "compatible", "arm,gic-v3");
