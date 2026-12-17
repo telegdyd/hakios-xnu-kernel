@@ -302,6 +302,7 @@ def main():
     sys.path.insert(0, str(ROOT / 'tools'))
     os.environ['HAKIOS_DEVICES'] = str(packages)
     import boards
+    boards.MORE_DEVICES.append(packages)     # (as boards.py's own command line takes HAKIOS_DEVICES)
     _, found = boards.load()
     if board not in found:
         die(f'boards.py does not know {board}')
