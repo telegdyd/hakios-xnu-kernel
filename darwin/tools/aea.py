@@ -6,6 +6,10 @@
   aea.py info IPSW MEMBER                an encrypted member's metadata and root header
   aea.py decrypt IPSW MEMBER OUT [N]     an encrypted member, decrypted and decompressed, into OUT
                                          (N: on from cluster N, OUT kept up to where it begins)
+  aea.py extract IPSW MEMBER OUT PATH... files of an encrypted disk image (APFS, raw or .dmg), copied into OUT
+                                         (PATH: a file or a folder, whole), without decrypting the rest: only the
+                                         segments the reads touch are fetched (from a URL some MB a file, not the
+                                         whole 8 GB image)
 
 IPSW is a local file or the URL of one on Apple's CDN; from a URL only the bytes asked for are fetched
 (HTTP range requests), so the 8 GB root file system of an IPSW is read once, while it is decrypted, and
@@ -351,8 +355,161 @@ def decrypt(source, name, out_path, start=0):
         sys.exit(f"aea: {written} bytes written, the archive says {info['file_size']}")
 
 
+class Image:
+    """An encrypted member read at any position, as decrypted and decompressed: the cluster headers are walked once
+    (a few KB each), then each read fetches, authenticates and decodes only the segments it touches."""
+    def __init__(self, source, name, cached=64):
+        f, meta, main, cluster_mac, info = open_archive(source, name)
+        if info['compression'] not in ('-', 'e', 'z') or info['checksum'] not in (0, 2):
+            sys.exit(f"aea: compression {info['compression']!r} or checksum {info['checksum']} is not done here")
+        self.f, self.size, self.cached = f, info['file_size'], cached
+        self.decoder = lzfse() if info['compression'] == 'e' else None
+        per, entry = info['segments_per_cluster'], 8 + (32 if info['checksum'] == 2 else 0)
+        self.starts, self.segments, self.cache = [], [], {}
+        at, cluster = 0, 0
+        while at < self.size:
+            ckey = hkdf(main, b'', b'AEA_CK' + struct.pack('<I', cluster), 32)
+            h_mac, h_aes, h_iv = key_material(ckey, b'AEA_CHEK')
+            block = f.read(entry * per + 32 + 32 * per)
+            headers, macs = block[:entry * per], block[entry * per:]
+            if not hmac.compare_digest(hmac.new(h_mac, macs + headers + struct.pack('<Q', len(macs)),
+                                                hashlib.sha256).digest(), cluster_mac):
+                sys.exit(f'aea: cluster {cluster} does not authenticate')
+            cluster_mac = macs[:32]
+            headers = ctr(headers, h_aes, h_iv)
+            prk, where = hkdf_extract(b'', ckey), f.at
+            for i in range(per):
+                usize, csize = struct.unpack_from('<II', headers, i * entry)
+                if usize:
+                    self.starts.append(at)
+                    self.segments.append((usize, where, csize, prk, i, macs[32 + 32 * i:64 + 32 * i],
+                                          headers[i * entry + 8:i * entry + 40] if entry > 8 else None, cluster))
+                at += usize
+                where += csize
+            f.seek(where)
+            cluster += 1
+        self.fetched = 0
+
+    def segment(self, k):
+        if k in self.cache:
+            return self.cache[k]
+        usize, where, csize, prk, i, mac, digest, cluster = self.segments[k]
+        self.f.seek(where)
+        data = self.f.read(csize)
+        self.fetched += csize
+        s_mac, s_aes, s_iv = key_material(prk, b'AEA_SK' + struct.pack('<I', i), extract=False)
+        if not hmac.compare_digest(hmac.new(s_mac, data + struct.pack('<Q', 0), hashlib.sha256).digest(), mac):
+            sys.exit(f'aea: segment {i} of cluster {cluster} does not authenticate')
+        plain = ctr(data, s_aes, s_iv)
+        if csize != usize:
+            if self.decoder is None:
+                plain = zlib.decompress(plain)
+            else:
+                buffer = ctypes.create_string_buffer(usize + 1)
+                if self.decoder.lzfse_decode_buffer(buffer, usize + 1, plain, len(plain), None) != usize:
+                    sys.exit(f'aea: segment {i} of cluster {cluster}: LZFSE')
+                plain = buffer.raw[:usize]
+        if digest is not None and hashlib.sha256(plain).digest() != digest:
+            sys.exit(f'aea: segment {i} of cluster {cluster}: checksum')
+        if len(self.cache) >= self.cached:
+            del self.cache[next(iter(self.cache))]
+        self.cache[k] = plain
+        return plain
+
+    def read(self, off, length):
+        import bisect
+        out = []
+        end = min(off + length, self.size)
+        while off < end:
+            k = bisect.bisect_right(self.starts, off) - 1
+            plain = self.segment(k)
+            piece = plain[off - self.starts[k]:end - self.starts[k]]
+            out.append(piece)
+            off += len(piece)
+        return b''.join(out)
+
+
+class _ImageFile:
+    """An Image as a file (seek, tell, read), for readers that want one"""
+    def __init__(self, image):
+        self.image, self.at = image, 0
+
+    def seek(self, at, whence=0):
+        self.at = at if whence == 0 else self.at + at if whence == 1 else self.image.size + at
+
+    def tell(self):
+        return self.at
+
+    def read(self, n=-1):
+        data = self.image.read(self.at, self.image.size - self.at if n < 0 else n)
+        self.at += len(data)
+        return data
+
+
+def extract(source, name, out, paths):
+    """Files of the member's APFS volume (a raw image, or one inside a .dmg) under OUT, each read through Image"""
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', 'tools', 'apfs'))
+    import apfs
+    import dmg
+    image = Image(source, name)
+    tail = image.read(image.size - 512, 512)
+    if tail[:4] == b'koly':
+        class RemoteDmg(dmg.Dmg):
+            def __init__(self):
+                self.path, self.f, self.file_size = name, _ImageFile(image), image.size
+                self._read_trailer()
+                self._read_plist()
+                self._cache_key = self._cache_buf = None
+        d = RemoteDmg()
+        parts = [p for p in dmg.read_gpt(d) if p.type_guid == dmg.APFS_PART_TYPE]
+        if not parts:
+            sys.exit('aea: no APFS partition in the image')
+
+        class Part:
+            size, path = parts[0].length, name
+            def read(self, off, length):
+                return d.read(parts[0].offset + off, length)
+            def close(self):
+                pass
+        opened = Part()
+    else:
+        opened = image
+        opened.path = name
+        opened.close = lambda: None
+    apfs.open_image = lambda _path: opened
+    volume = apfs.pick_volume(apfs.Container(name), None)
+    count = total = 0
+    for path in paths:
+        path = path.strip('/')
+        hit = volume.lookup('/' + path)
+        if hit is None:
+            sys.exit(f'aea: {path}: not in the image')
+        todo = [(path, hit[0])]
+        while todo:
+            rel, oid = todo.pop()
+            node = volume.inode(oid)
+            dest = os.path.join(out, rel)
+            if node.is_link:
+                if os.path.lexists(dest):
+                    os.remove(dest)
+                os.makedirs(os.path.dirname(dest), exist_ok=True)
+                os.symlink(node.symlink_target_bytes().decode('utf-8', 'surrogateescape'), dest)
+            elif node.is_dir:
+                os.makedirs(dest, exist_ok=True)
+                os.chmod(dest, node.mode & 0o7777 | 0o700)
+                todo += [(rel + '/' + n, fid) for n, fid, _ in volume.dir_entries(oid)]
+            elif node.is_reg:
+                os.makedirs(os.path.dirname(dest), exist_ok=True)
+                data = node.contents()
+                with open(dest, 'wb') as f:
+                    f.write(data)
+                os.chmod(dest, node.mode & 0o7777 | 0o600)
+                count, total = count + 1, total + len(data)
+    print(f'aea: {count} files, {total} bytes, into {out}; {image.fetched} bytes of the archive fetched')
+
+
 def main():
-    if len(sys.argv) < 3 or sys.argv[1] not in ('list', 'get', 'info', 'decrypt'):
+    if len(sys.argv) < 3 or sys.argv[1] not in ('list', 'get', 'info', 'decrypt', 'extract'):
         sys.exit(__doc__)
     source = Source(sys.argv[2])
     if sys.argv[1] == 'list':
@@ -365,6 +522,8 @@ def main():
         for key, value in meta.items():
             print(f'{key}: {value[:100]!r}')
         print(info)
+    elif sys.argv[1] == 'extract':
+        extract(source, sys.argv[3], sys.argv[4], sys.argv[5:])
     else:
         decrypt(source, sys.argv[3], sys.argv[4], int(sys.argv[5]) if len(sys.argv) > 5 else 0)
 
