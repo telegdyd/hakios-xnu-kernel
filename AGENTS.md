@@ -15,8 +15,10 @@ What goes on a phone is built one way, and checked before it is used. These rule
   (`tools/build-image BOARD --diagnostic NAME=VALUE`), and a diagnostic build is never installed.
 - RAM runs stage the build's own payload with a run's words added (`tools/run-payload`; `RUN_WORDS` in
   `tools/boards.py`). Installs and runs check the build with `tools/check-build` first.
-- Never place system files on a phone by hand, on the data volume or anywhere else. If the system needs a file, the
-  image carries it.
+- Putting a file on a phone by hand to try something (a library, a binary, a settings file) is fine: it saves a build
+  and a flash. It is a test, never the result. Once it works, the change goes into the repositories and into a build,
+  and the hand-placed copy comes off the phone: a copy left behind can hide the image's own and makes the phone differ
+  from what a build gives. Something is done only when a build, with nothing placed by hand, has it working.
 
 ## Private data and Apple's files
 
