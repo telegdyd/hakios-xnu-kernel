@@ -582,6 +582,10 @@ prof_all_thread(__unused void *arg, __unused wait_result_t wr)
  *        bits); K the kernel stack, return addresses as offsets from 0xfffffff000000000 (unslid: they are the
  *        kernel binary's own), or "c" and its continuation for a thread without a stack; PC,LR its user registers as
  *        it last came into the kernel (shared cache addresses: less the slide above).
+ *   hang: u PID TID N: A B ...     with kern.hakios.hang_dump=PID: that process's threads' user stacks, frame pointer by
+ *                                  frame pointer from the registers it last came into the kernel with (32 frames at
+ *                                  most, 8 a line, N the first's number); shared cache addresses less the slide above.
+ *                                  Read after the walk, the locks let go: a stack page may need to be brought in.
  *   hang: end ...
  * Nothing waits for a lock it cannot have: the task list and each task's threads are taken with a try, and walked
  * without the lock when it stays held (read only; a thread that ends meanwhile could make it read freed memory, so
@@ -599,6 +603,14 @@ static struct {
 	int16_t pri;
 } hang_was[HANG_THREADS], hang_now[HANG_THREADS];
 static uint32_t hang_was_count, hang_now_count;
+#define HANG_USER_THREADS       256
+#define HANG_USER_FRAMES        32
+static volatile int hang_user_pid;      /* (kern.hakios.hang_dump=PID: this process's user stacks too) */
+static task_t hang_user_task;
+static uint32_t hang_user_count;
+static struct {
+	uint64_t tid, pc, lr, fp;
+} hang_user[HANG_USER_THREADS];
 static const char *volatile hang_why;
 static volatile uint32_t hang_asked;
 static bool hang_started;
@@ -808,6 +820,21 @@ hang_walk(bool lines)
 			}
 			if (lines) {
 				hang_thread_line(th, pid, name);
+				if (pid == hang_user_pid && pid > 0 && hang_user_count < HANG_USER_THREADS) {
+					const arm_saved_state_t *up = th->machine.upcb;
+
+					if (hang_user_task == TASK_NULL) {
+						task_reference(task);
+						hang_user_task = task;
+					}
+					if (up != NULL && is_saved_state64(up)) {
+						hang_user[hang_user_count].tid = thread_tid(th);
+						hang_user[hang_user_count].pc = get_saved_state_pc(up);
+						hang_user[hang_user_count].lr = get_saved_state_lr(up);
+						hang_user[hang_user_count].fp = get_saved_state_fp(up);
+						hang_user_count++;
+					}
+				}
 			}
 		}
 		if (tlocked) {
@@ -817,6 +844,49 @@ hang_walk(bool lines)
 	if (locked) {
 		lck_mtx_unlock(&tasks_threads_lock);
 	}
+}
+
+/* The user stacks hang_walk kept the registers of (hang_user_pid's threads), read now that no lock is held */
+static void
+hang_user_stacks(void)
+{
+	const uint64_t va = 0x0000007fffffffffull;     /* (the PAC bits off) */
+
+	if (hang_user_task == TASK_NULL) {
+		return;
+	}
+	for (uint32_t i = 0; i < hang_user_count; i++) {
+		uint64_t chain[HANG_USER_FRAMES], fp = hang_user[i].fp & va;
+		unsigned n = 0;
+
+		chain[n++] = hang_user[i].pc & va;
+		chain[n++] = hang_user[i].lr & va;
+		while (n < HANG_USER_FRAMES && fp != 0 && (fp & 7) == 0) {
+			uint64_t frame[2];
+
+			if (vm_map_read_user(hang_user_task->map, (vm_map_address_t)fp, frame, sizeof(frame)) != KERN_SUCCESS ||
+			    (frame[1] & va) == 0) {
+				break;
+			}
+			chain[n++] = frame[1] & va;
+			if ((frame[0] & va) <= fp) {
+				break;
+			}
+			fp = frame[0] & va;
+		}
+		for (unsigned at = 0; at < n; at += 8) {
+			char line[192];
+			int len = snprintf(line, sizeof(line), "hang: u %d %llu %u:", hang_user_pid, hang_user[i].tid, at);
+
+			for (unsigned k = at; k < n && k < at + 8; k++) {
+				len += snprintf(line + len, sizeof(line) - (size_t)len, " %llx", chain[k]);
+			}
+			hakios_tl("%s\n", line);
+			delay(2000);
+		}
+	}
+	task_deallocate(hang_user_task);
+	hang_user_task = TASK_NULL;
 }
 
 static void
@@ -897,7 +967,10 @@ hang_dump(const char *why)
 	}
 
 	/* every thread */
+	hang_user_task = TASK_NULL;
+	hang_user_count = 0;
 	hang_walk(true);
+	hang_user_stacks();
 	absolutetime_to_nanoseconds(mach_absolute_time() - now, &ns);
 	hakios_tl("hang: end: %u threads, %llu ms\n", hang_now_count, ns / NSEC_PER_MSEC);
 }
@@ -918,6 +991,14 @@ hang_thread(__unused void *arg, __unused wait_result_t wr)
 }
 
 void hakios_hang_dump_request(const char *why);
+void hakios_hang_dump_user(int pid);
+
+/* (kern.hakios.hang_dump=PID: the next dump also walks that process's user stacks; 1 or 0: none) */
+void
+hakios_hang_dump_user(int pid)
+{
+	hang_user_pid = pid > 1 ? pid : 0;
+}
 
 /* (any context that may wake a thread: the buttons' thread, a sysctl) */
 void

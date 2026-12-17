@@ -550,6 +550,7 @@ SYSCTL_UINT(_kern_hakios, OID_AUTO, buttons_presses_down, CTLFLAG_RD | CTLFLAG_L
  */
 #define HANG_HOLD_NS            (2ull * NSEC_PER_SEC)
 extern void hakios_hang_dump_request(const char *why) __attribute__((weak));
+extern void hakios_hang_dump_user(int pid) __attribute__((weak));
 static bool hang_combo_fired;
 
 static void
@@ -579,13 +580,17 @@ hang_dump_sysctl SYSCTL_HANDLER_ARGS
 	if (error != 0 || req->newptr == USER_ADDR_NULL) {
 		return error;
 	}
+	if (hakios_hang_dump_user != NULL) {
+		hakios_hang_dump_user(value);
+	}
 	if (value != 0 && hakios_hang_dump_request != NULL) {
 		hakios_hang_dump_request("sysctl");
 	}
 	return 0;
 }
 SYSCTL_PROC(_kern_hakios, OID_AUTO, hang_dump, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
-    hang_dump_sysctl, "I", "1: every thread's state into the loader's log (the hang dump; both volume keys held 2 s too)");
+    hang_dump_sysctl, "I", "1: every thread's state into the loader's log (the hang dump; both volume keys held 2 s too); PID: and that "
+    "process's user stacks");
 
 static void
 quiet_log(const char *format, ...)
