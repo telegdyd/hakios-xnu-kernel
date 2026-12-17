@@ -1,0 +1,11 @@
+#!/bin/sh
+# Nothing private and nothing of Apple's enters this repository: tools/check-private.py on what the commit adds.
+# On by: git config core.hooksPath .githooks (tools/build-image sets it on every checkout it builds from)
+top=$(git rev-parse --show-toplevel)
+for py in python3 python; do
+	if "$py" -c '' >/dev/null 2>&1; then
+		exec "$py" "$top/tools/check-private.py" --staged
+	fi
+done
+echo "pre-commit: no Python to run tools/check-private.py with: the commit is refused" >&2
+exit 1

@@ -3,6 +3,11 @@
 
   tools/identity.py NAME          this phone's seed, made at random the first time and kept after: the boot
                                   argument identity=SEED, and what the loader makes of it
+  tools/identity.py NAME --bluetooth ADDRESS
+                                  keep the phone's provisioned Bluetooth address (12 hex digits, colons allowed)
+                                  beside its seed: the loader uses it instead of the seed's (btmac=)
+  tools/identity.py NAME --words  the boot line's words for this phone, for the build: identity=SEED, and
+                                  btmac=ADDRESS when one is kept (the loader takes btmac= out of the kernel's line)
   tools/identity.py --seed SEED   what a seed gives
 
 The loader (arch/arm64/boot/src/unit.c) takes all of a unit's identity from one 64-bit seed: the serial number (10
@@ -10,7 +15,8 @@ characters, digits and capitals without I and O, as Apple's randomised ones), th
 the ECID (52 bits), the Wi-Fi and Bluetooth addresses (unicast, locally administered) and the boot manifest's
 hash. Given the same seed at every boot, the phone stays the same device to Darwin; without one it is another at
 each. A seed is kept per phone in $XDG_CONFIG_HOME/hakios/identity/NAME (~/.config/... by default), outside
-any checkout: it is this phone's own, and not for a repository.
+any checkout: it is this phone's own, and not for a repository. The provisioned Bluetooth address is kept the same
+way, in NAME.bluetooth; tools/check-private.py refuses any of these values in a commit.
 """
 import argparse
 import os
@@ -75,6 +81,36 @@ def seed_of(name, path=None):
     return seed
 
 
+def bluetooth_store(name):
+    return store(name).with_name(name + '.bluetooth')
+
+
+def bluetooth_of(name):
+    """The phone's provisioned Bluetooth address as 12 hex digits, or None."""
+    path = bluetooth_store(name)
+    return path.read_text().strip() if path.is_file() else None
+
+
+def keep_bluetooth(name, address):
+    value = address.replace(':', '').replace('-', '').lower()
+    if len(value) != 12 or any(c not in '0123456789abcdef' for c in value):
+        raise SystemExit('a Bluetooth address is 12 hex digits')
+    if int(value[:2], 16) & 1 or int(value, 16) == 0:
+        raise SystemExit('a Bluetooth address is unicast and not zero (the loader refuses another)')
+    path = bluetooth_store(name)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(value + '\n')
+    path.chmod(0o600)
+
+
+def words(name):
+    """The boot line's words for the phone: its seed, and its provisioned Bluetooth address when kept."""
+    line = [f'identity={seed_of(name):016x}']
+    if bluetooth_of(name):
+        line.append(f'btmac={bluetooth_of(name)}')
+    return ' '.join(line)
+
+
 def describe(seed):
     u = unit(seed)
 
@@ -93,13 +129,24 @@ def main(argv):
     p = argparse.ArgumentParser(description=__doc__.split('\n', 1)[0])
     p.add_argument('name', nargs='?', help='the phone (its package name)')
     p.add_argument('--seed', help='16 hex digits: say what this seed gives instead')
+    p.add_argument('--bluetooth', metavar='ADDRESS', help="keep the phone's provisioned Bluetooth address")
+    p.add_argument('--words', action='store_true', help="print the boot line's words for the phone")
     options = p.parse_args(argv)
+    if (options.bluetooth or options.words) and not options.name:
+        p.error("--bluetooth and --words need a phone's name")
     if options.seed is not None:
         if len(options.seed) != 16 or any(c not in '0123456789abcdefABCDEF' for c in options.seed):
             raise SystemExit('a seed is 16 hex digits')
         print(describe(int(options.seed, 16)))
+    elif options.bluetooth:
+        keep_bluetooth(options.name, options.bluetooth)
+        print(f'provisioned Bluetooth address kept in {bluetooth_store(options.name)}')
+    elif options.words:
+        print(words(options.name))
     elif options.name:
         print(describe(seed_of(options.name)))
+        if bluetooth_of(options.name):
+            print('  Bluetooth      provisioned (btmac=, kept beside the seed; the seed\'s is not used)')
         print(f'(kept in {store(options.name)})')
     else:
         p.error('a phone\'s name, or --seed')

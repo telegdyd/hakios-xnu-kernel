@@ -30,6 +30,9 @@ run() {
 
 echo "== the repository's own checks (tools/check-links.py, tools/components.py)"
 python3 "$HERE/tools_test.py" 2>&1 | tail -3 || failed=1
+echo "== nothing private and nothing of Apple's in the repository (tools/check-private.py)"
+python3 "$HERE/check_private_test.py" 2>&1 | tail -3 || failed=1
+"$HERE/../tools/check-private.py" --all || failed=1
 python3 "$HERE/maintainers_test.py" 2>&1 | tail -3 || failed=1
 python3 "$HERE/logcheck_test.py" 2>&1 | tail -3 || failed=1
 python3 "$HERE/phone_day_test.py" 2>&1 | tail -3 || failed=1

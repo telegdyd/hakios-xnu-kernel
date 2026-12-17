@@ -61,3 +61,16 @@ qemu-kernel.log
 
 # the board lock bench takes for a run (BOARD.lock at the top)
 /*.lock
+# never in a repository (tools/check-private.py refuses them in a commit as well): Apple's files, a phone's identity,
+# credentials and tokens
+*.ipa
+*.im4p
+*.img4
+*.dmg
+*.aea
+dyld_shared_cache*
+*.p12
+*.mobileprovision
+credentials.bin
+*.token
+identity/

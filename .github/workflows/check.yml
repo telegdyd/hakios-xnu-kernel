@@ -1,4 +1,6 @@
 # Everything that can be checked without a phone, on every push and pull request:
+#   tools/check-private.py
+#                     nothing private and nothing of Apple's in any pushed commit
 #   make check        lint, the board files and their generated table, the generated docs, the host
 #                     tests of the kernel's drivers (also under qemu-aarch64) and of the tools, and the loader
 #                     booted by a real UEFI in QEMU's virt machine (workbench/loader_boot_test.sh)
@@ -24,6 +26,20 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v5
+        with:
+          # (the whole history: every pushed commit is checked for what must never be published, not just the last)
+          fetch-depth: 0
+      - name: Nothing private or of Apple's in what was pushed (tools/check-private.py)
+        # (each commit of the push or the pull request; a new branch, whose push has no commit before it: its files)
+        env:
+          BEFORE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
+          AFTER: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+        run: |
+          if [ -n "$BEFORE" ] && git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+            tools/check-private.py --commits "$BEFORE..$AFTER"
+          else
+            tools/check-private.py --all
+          fi
       - name: Tools
         # (the runner's package mirror is not always there, and has been seen to hang: each try has four
         # minutes, and there are three before the job gives up)

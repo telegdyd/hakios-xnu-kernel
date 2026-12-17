@@ -50,6 +50,26 @@ class Identity(unittest.TestCase):
                 else:
                     os.environ['XDG_CONFIG_HOME'] = old
 
+    def test_the_provisioned_bluetooth_address_is_kept_beside_the_seed_and_joins_the_words(self):
+        with tempfile.TemporaryDirectory() as home:
+            old = os.environ.get('XDG_CONFIG_HOME')
+            os.environ['XDG_CONFIG_HOME'] = home
+            try:
+                seed = identity.seed_of('phone')
+                self.assertEqual(identity.words('phone'), f'identity={seed:016x}')
+                identity.keep_bluetooth('phone', '02:00:00:00:00:00')
+                kept = Path(home) / 'hakios/identity/phone.bluetooth'
+                self.assertEqual(kept.read_text(), '020000000000\n')
+                self.assertEqual(identity.words('phone'), f'identity={seed:016x} btmac=020000000000')
+                for bad in ('0211223344', '03112233445a', '000000000000', '02112233445g'):
+                    with self.assertRaises(SystemExit):
+                        identity.keep_bluetooth('phone', bad)
+            finally:
+                if old is None:
+                    del os.environ['XDG_CONFIG_HOME']
+                else:
+                    os.environ['XDG_CONFIG_HOME'] = old
+
     def test_what_it_says_of_a_seed(self):
         text = identity.describe(0x0123456789abcdef)
         self.assertIn('identity=0123456789abcdef', text)
