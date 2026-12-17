@@ -114,6 +114,25 @@ dt_identity(struct dt_writer *w, const struct identity_prop *props, uint32_t cou
 	}
 }
 
+/*
+ * The /product node's properties: the iPhone's through dt_identity() (so its gamut is sRGB), but for `bluetooth` and
+ * `bluetooth-le`, which MobileGestalt has answered from /product since iOS 7: both must be 32-bit 1 (true) for
+ * Settings' Bluetooth row and CoreBluetooth's Classic and LE support. The iPhone's own /product may carry one or both
+ * (bluetooth=true is in the saved phone's log); they are skipped and written as 32-bit 1, so a false or missing value
+ * in an arbitrary identity cannot hide the radio.
+ */
+static void
+dt_product(struct dt_writer *w, const struct identity_prop *props, uint32_t count, const unsigned char *data)
+{
+	for (uint32_t i = 0; i < count; i++) {
+		if (!str_eq(props[i].name, "bluetooth") && !str_eq(props[i].name, "bluetooth-le")) {
+			dt_identity(w, &props[i], 1, data);
+		}
+	}
+	dt_prop_u32(w, "bluetooth", 1);
+	dt_prop_u32(w, "bluetooth-le", 1);
+}
+
 /* One property of those copied from the iPhone's device tree, by name. */
 static void
 dt_identity_one(struct dt_writer *w, const struct identity_prop *props, uint32_t count, const unsigned char *data, const char *name)

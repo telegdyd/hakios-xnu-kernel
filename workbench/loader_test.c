@@ -276,6 +276,23 @@ identity(void)
 	walk(tree, "");
 	CHECK((s = found("/product", "artwork-display-gamut")) != NULL && s->length == 3 && memcmp(s->value, "P3", 3) == 0, "gamut=p3 leaves it");
 	CHECK(seen_count == count + 2 && (s = found("/product", "model")) != NULL && s->length == 11, "one property by its name, and only that one");
+
+	/* the /product node as run.c writes it: the same copy (its gamut sRGB), and Bluetooth on */
+	seen_count = 0;
+	gamut_p3 = 0;
+	w = (struct dt_writer){ .base = tree, .cur = tree };
+	dt_begin(&w, "product");
+	dt_product(&w, identity_product, count, identity_product_data);
+	dt_end(&w);
+	CHECK(walk(tree, "") == w.cur, "the product node reads back whole");
+	CHECK((s = found("/product", "artwork-display-gamut")) != NULL && s->length == 5 && strcmp((const char *)s->value, "sRGB") == 0,
+	    "the product node's gamut is the framebuffer's, not the iPhone's P3 (with P3 the screen is black)");
+	CHECK((s = found("/product", "artwork-scale-factor")) != NULL && s->length == 4 && memcmp(s->value, identity_product_data + 4, 4) == 0,
+	    "the product node's other properties are the iPhone's own bytes");
+	CHECK((s = found("/product", "bluetooth")) != NULL && s->length == 4 && *(const uint32_t *)s->value == 1 &&
+	    (s = found("/product", "bluetooth-le")) != NULL && s->length == 4 && *(const uint32_t *)s->value == 1,
+	    "bluetooth and bluetooth-le are 32-bit 1");
+	CHECK(seen_count == count + 3, "the table's properties, the two of Bluetooth and the node's name: %u of %u", seen_count, count + 3);
 }
 
 /* ---- the identity the payload carries (src/identity_given.c) --------------------------------------- */

@@ -698,20 +698,7 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 
 	/* the product: screen class, artwork scale, name ... as on the real phone */
 	dt_begin(&w, "product");
-	/*
-	 * MobileGestalt has answered `bluetooth` and `bluetooth-le` from the device tree's /product node
-	 * since iOS 7: both must be 32-bit 1 (true) for Settings' Bluetooth row and CoreBluetooth's Classic
-	 * and LE support. The iPhone's own /product may carry one or both (bluetooth=true is in the saved
-	 * phone's log); skip any such property and write our own 32-bit 1 so a false/missing value in an
-	 * arbitrary identity cannot hide the radio. The rest of the product node is copied as before.
-	 */
-	for (uint32_t i = 0; i < id.product.count; i++) {
-		if (!str_eq(id.product.props[i].name, "bluetooth") && !str_eq(id.product.props[i].name, "bluetooth-le")) {
-			dt_prop(&w, id.product.props[i].name, id.product.data + id.product.props[i].offset, id.product.props[i].length);
-		}
-	}
-	dt_prop_u32(&w, "bluetooth", 1);
-	dt_prop_u32(&w, "bluetooth-le", 1);
+	dt_product(&w, id.product.props, id.product.count, id.product.data);    /* (its gamut sRGB, Bluetooth on) */
 	/*
 	 * and its haptics: "closed-loop" (MobileGestalt's DeviceSupportsClosedLoopHaptics) makes Darwin play
 	 * its vibrations and feedbacks as waveforms on the "Actuator" audio device (the audio plug-in
