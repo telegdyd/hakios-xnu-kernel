@@ -226,3 +226,127 @@ claim_low_ram(uint64_t base, uint64_t gap, uint64_t gap_size)
 	print("RAM below the window too: from %x, %d MB, but for %d MB at %x\n", base, (win_base - base - gap_size) >> 20, gap_size >> 20, gap);
 	return 1;
 }
+
+/*
+ * The board's RAM below 4 GB (loader { low-ram }, PLAT->low_ram): ranges far below the kernel's memory that the firmware
+ * keeps nothing of its own in. Each is claimed all or none, and only when the firmware calls all of it free (one
+ * descriptor or several) and it is clear of the payload and the low DMA memory, which go first; one line each says so.
+ * Claimed once, like the window: what the next run finds is what was claimed. low4g[] has what was claimed, ranges that
+ * meet made one, for /chosen hakios,low-ram (run.c); low4g_count -1: not yet tried.
+ */
+static struct {
+	uint64_t base, size;
+} low4g[LOW_RAM_MAX];
+static int low4g_count = -1;
+
+/*
+ * The pieces of [at, end) in the firmware's descriptors of free memory (at most 16), or 0 with *not_free the first page
+ * that is in none: each piece is claimed by itself, as claim_low_ram()'s.
+ */
+static int
+low4g_pieces(const uint8_t *map, uint64_t map_size, uint64_t desc_size, uint64_t at, uint64_t end, uint64_t (*piece)[2],
+    uint64_t *not_free)
+{
+	int pieces = 0;
+
+	while (at < end) {
+		uint64_t found = 0;
+
+		for (uint64_t off = 0; off < map_size; off += desc_size) {
+			const efi_memory_descriptor *d = (const efi_memory_descriptor *)(map + off);
+			uint64_t hi = d->phys_start + (d->pages << 12);
+
+			if (d->type == EfiConventionalMemory && d->phys_start <= at && hi > at) {
+				found = hi < end ? hi : end;
+				break;
+			}
+		}
+		if (found == 0 || pieces == 16) {
+			*not_free = at;
+			return 0;
+		}
+		piece[pieces][0] = at;
+		piece[pieces++][1] = (found - at) >> 12;
+		at = found;
+	}
+	return pieces;
+}
+
+/* [pa, pa + n) lies all in one of the first `given` ranges below 4 GB that went to the kernel */
+static int
+in_low4g(uint64_t pa, uint64_t n, int given)
+{
+	for (int i = 0; i < given && i < low4g_count; i++) {
+		if (pa >= low4g[i].base && n <= low4g[i].size && pa - low4g[i].base <= low4g[i].size - n) {
+			return 1;
+		}
+	}
+	return 0;
+}
+
+static int
+claim_low_4g(int count, const uint64_t (*ranges)[2])
+{
+	static uint8_t map_buf[65536];
+	uint64_t map_size = sizeof(map_buf), map_key, desc_size;
+	uint32_t desc_ver;
+	uint64_t pay_lo = PAYLOAD_BASE, pay_hi = PAYLOAD_BASE + PAYLOAD_MAX_SIZE;
+
+	if (low4g_count >= 0) {
+		return low4g_count;
+	}
+	low4g_count = 0;
+	if (count <= 0) {
+		return 0;
+	}
+	if (EFI_ERROR(BS->get_memory_map(&map_size, map_buf, &map_key, &desc_size, &desc_ver))) {
+		print("GetMemoryMap failed: no RAM below 4 GB\n");
+		return 0;
+	}
+	for (int i = 0; i < count && i < LOW_RAM_MAX; i++) {
+		uint64_t base = ranges[i][0], size = ranges[i][1], end = base + size, at = 0, piece[16][2];
+		efi_status s = 0;
+		int pieces, claimed;
+
+		if (size == 0 || ((base | size) & (LOW_RAM_PAGE - 1)) != 0 || end > 0x100000000ULL || end < base ||
+		    (win_size != 0 && end > win_base) || (low_ram_base != 0 && end > low_ram_base)) {
+			print("RAM below 4 GB: %x, %d MB: not a range of 16 KB pages below the kernel's: not used\n", base, size >> 20);
+			continue;
+		}
+		if (base < pay_hi && end > pay_lo) {
+			print("RAM below 4 GB: %x, %d MB: over the payload at %x: not used\n", base, size >> 20, pay_lo);
+			continue;
+		}
+		if (low_dma != 0 && base < low_dma + LOW_DMA_SIZE && end > low_dma) {
+			print("RAM below 4 GB: %x, %d MB: over the low DMA memory at %x: not used\n", base, size >> 20, low_dma);
+			continue;
+		}
+		pieces = low4g_pieces(map_buf, map_size, desc_size, base, end, piece, &at);
+		if (pieces == 0) {
+			print("RAM below 4 GB: %x, %d MB: not free at %x: not used\n", base, size >> 20, at);
+			continue;
+		}
+		for (claimed = 0; claimed < pieces; claimed++) {
+			at = piece[claimed][0];
+			s = BS->allocate_pages(AllocateAddress, EfiLoaderData, piece[claimed][1], &at);
+			if (EFI_ERROR(s)) {
+				break;
+			}
+		}
+		if (claimed < pieces) {
+			print("RAM below 4 GB: %x, %d MB: the claim of %x failed (%x): not used\n", base, size >> 20, piece[claimed][0], s);
+			while (claimed-- > 0) {
+				BS->free_pages(piece[claimed][0], piece[claimed][1]);
+			}
+			continue;
+		}
+		print("RAM below 4 GB: %x, %d MB: claimed\n", base, size >> 20);
+		if (low4g_count > 0 && low4g[low4g_count - 1].base + low4g[low4g_count - 1].size == base) {
+			low4g[low4g_count - 1].size += size;
+		} else {
+			low4g[low4g_count].base = base;
+			low4g[low4g_count++].size = size;
+		}
+	}
+	return low4g_count;
+}

@@ -402,6 +402,87 @@ low_ram_claim_refused(void)
 	CHECK(freed_count == 2 && freed[0] == 0x840000000ULL && freed[1] == LOW_BASE, "the two before it given back: %u", freed_count);
 }
 
+/* ---- free RAM below 4 GB, ranges of their own (loader { low-ram }) ------------------------------------- */
+
+/* the phone's: 0xBAB00000 free since boot, 0xBB000000 on to 0xE0600000 freed by the firmware's table, in two descriptors */
+static void
+ram_below_4g_map(void)
+{
+	split_ram();
+	range(EfiConventionalMemory, 0xBAB00000ULL, 0xBB000000ULL);
+	range(EfiConventionalMemory, 0xBB000000ULL, 0xE0600000ULL);
+	range(0, 0xE0600000ULL, 0xE5700000ULL);                 /* the trusted VMs' */
+}
+
+/* all of it free: one range, claimed piece by piece after the window and the low DMA memory, once */
+static void
+ram_below_4g(void)
+{
+	static const uint64_t board[][2] = { { 0xBAB00000ULL, 0x25B00000ULL } };
+
+	ram_below_4g_map();
+	CHECK(choose() == 1 && claim_low_ram(LOW_BASE, LOW_GAP, LOW_GAP_SIZE) == 1 && claim_count == 5, "the window and the RAM below it");
+	CHECK(claim_low_4g(1, board) == 1 && low4g[0].base == 0xBAB00000ULL && low4g[0].size == 0x25B00000ULL, "taken: %s", said);
+	CHECK(claim_count == 7 && claims[5].at == 0xBAB00000ULL && claims[5].pages == 0x500 && claims[6].at == 0xBB000000ULL &&
+	    claims[6].pages == 0x25600, "in two claims, one a descriptor: %u", claim_count);
+	CHECK(claims[5].how == AllocateAddress && claims[5].kind == EfiLoaderData && claims[6].how == AllocateAddress, "at those addresses");
+	CHECK(said_times(": claimed") == 1, "one line says so: %s", said);
+	CHECK(claim_low_4g(1, board) == 1 && claim_count == 7 && maps_asked == 3, "the next run has it without another claim");
+	CHECK(in_low4g(0xBAB00000ULL, 0x25B00000ULL, 1) && in_low4g(0xE05FC000ULL, 0x4000, 1) && !in_low4g(0xE05FC000ULL, 0x4001, 1) &&
+	    !in_low4g(0xBAAFC000ULL, 0x8000, 1) && !in_low4g(0xBAB00000ULL, 0x4000, 0), "what lies in it");
+}
+
+/* ranges that meet become one; each of the others is left out for its own reason, and said */
+static void
+ram_below_4g_some_left_out(void)
+{
+	static const uint64_t board[][2] = {
+		{ 0x40000000ULL, 0x1000ULL },                   /* not in 16 KB pages */
+		{ 0x50000000ULL, 0x4000000ULL },                /* not free */
+		{ 0x90000000ULL, 0x4000000ULL },                /* the low DMA memory's */
+		{ PAYLOAD_BASE - 0x4000000ULL, 0x8000000ULL },  /* over the payload */
+		{ 0xBAB00000ULL, 0x500000ULL }, { 0xBB000000ULL, 0x25600000ULL },
+		{ 0xE0600000ULL, 0x4000ULL },                   /* the firmware's own */
+		{ 0xFFFFC000ULL, 0x8000ULL },                   /* past 4 GB */
+	};
+
+	ram_below_4g_map();
+	range(0, 0x50000000ULL, 0x54000000ULL);
+	range(EfiConventionalMemory, 0x90000000ULL, 0x98000000ULL);
+	range(EfiConventionalMemory, 0xA8000000ULL, 0xB8000000ULL);
+	CHECK(choose() == 1 && low_dma == 0x90000000ULL, "low DMA memory at %#llx", (unsigned long long)low_dma);
+	CHECK(claim_low_4g(8, board) == 1 && low4g[0].base == 0xBAB00000ULL && low4g[0].size == 0x25B00000ULL, "the two that meet, one: %s", said);
+	CHECK(claim_count == 4 && said_times(": claimed") == 2, "a claim each: %u", claim_count);
+	CHECK(said_times("16 KB pages below the kernel's") == 2 && said_times("not free at") == 2 && said_times("over the low DMA") == 1 &&
+	    said_times("over the payload") == 1, "and why the others are not: %s", said);
+}
+
+/* the firmware refuses a piece: the pieces before it are given back, that range is not the kernel's */
+static void
+ram_below_4g_claim_refused(void)
+{
+	static const uint64_t board[][2] = { { 0xBAB00000ULL, 0x25B00000ULL } };
+
+	ram_below_4g_map();
+	CHECK(choose() == 1, "a window");
+	refuse_claim = 4;
+	CHECK(claim_low_4g(1, board) == 0 && low4g_count == 0, "not used");
+	CHECK(freed_count == 1 && freed[0] == 0xBAB00000ULL && strstr(said, "failed") != NULL, "the first given back: %u", freed_count);
+}
+
+/* a board that names none, or a firmware with no map: nothing */
+static void
+ram_below_4g_none(void)
+{
+	static const uint64_t board[][2] = { { 0xBAB00000ULL, 0x25B00000ULL } };
+
+	ram_below_4g_map();
+	CHECK(choose() == 1 && claim_low_4g(0, board) == 0 && claim_count == 2, "none named, none claimed");
+	low4g_count = -1;
+	map_status = EFI_ERROR_BIT | 2;
+	CHECK(claim_low_4g(1, board) == 0 && claim_count == 2 && strstr(said, "GetMemoryMap failed") != NULL, "nor without a map");
+}
+
 /* "physbase" in the payload (a testing aid): the window is put there, whatever the map says */
 static void
 forced_base(void)
@@ -474,6 +555,8 @@ main(int argc, char **argv)
 		{ "payload_in_the_middle", payload_in_the_middle }, { "ends_in_the_payload", ends_in_the_payload }, { "memory_map_said", memory_map_said },
 		{ "low_ram", low_ram }, { "low_ram_without_a_gap", low_ram_without_a_gap }, { "low_ram_in_use", low_ram_in_use },
 		{ "low_ram_that_does_not_fit", low_ram_that_does_not_fit }, { "low_ram_claim_refused", low_ram_claim_refused },
+		{ "ram_below_4g", ram_below_4g }, { "ram_below_4g_some_left_out", ram_below_4g_some_left_out },
+		{ "ram_below_4g_claim_refused", ram_below_4g_claim_refused }, { "ram_below_4g_none", ram_below_4g_none },
 	};
 
 	if (argc < 2) {

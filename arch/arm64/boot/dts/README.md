@@ -106,7 +106,9 @@ tools/boards.py compare renoir --dts device-tree.dts        # a board and its So
   that is not in the table gets no feature: nothing of a phone is touched on a machine nobody described.
 - `platforms.h`, the loader's, for the boards with a `loader { }` section. The loader tells them apart by
   the framebuffer address their UEFI reports. A board whose free RAM lies in more than one block names what is
-  below the largest (`ram-base`, `ram-gap`, `ram-gap-size`), and the kernel gets that too.
+  below the largest (`ram-base`, `ram-gap`, `ram-gap-size`), and the kernel gets that too. RAM below 4 GB that the
+  firmware keeps nothing in, far below the rest, is named range by range (`low-ram`); the kernel gets each range the
+  firmware calls free when it starts (`ram_below_4g=0`: none).
 - `user_boards.h`, what the libraries injected into Darwin's processes know of a board (`screen { }`).
   They read the board's name from `/chosen/darwin-board` in the registry.
 

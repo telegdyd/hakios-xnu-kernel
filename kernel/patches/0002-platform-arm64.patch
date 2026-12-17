@@ -49,28 +49,63 @@ diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
  
  #include <console/serial_protos.h>
  
-@@ -180,6 +183,8 @@ SECURITY_READ_ONLY_LATE(boolean_t) diversify_user_jop = TRUE;
+@@ -180,6 +183,12 @@ SECURITY_READ_ONLY_LATE(boolean_t) diversify_user_jop = TRUE;
  
  SECURITY_READ_ONLY_LATE(uint64_t) gDramBase;
  SECURITY_READ_ONLY_LATE(uint64_t) gDramSize;
 +SECURITY_READ_ONLY_LATE(uint64_t) gDramGapBase;        /* hakios: see mach/arm/vm_param.h */
 +SECURITY_READ_ONLY_LATE(uint64_t) gDramGapSize;
++SECURITY_READ_ONLY_LATE(uint64_t) gLowRamBase;         /* hakios: see mach/arm/vm_param.h */
++SECURITY_READ_ONLY_LATE(uint64_t) gLowRamEnd;
++SECURITY_READ_ONLY_LATE(unsigned int) gLowRamCount;
++SECURITY_READ_ONLY_LATE(struct hakios_low_ram) gLowRam[HAKIOS_LOW_RAM_MAX];
  SECURITY_READ_ONLY_LATE(ppnum_t)  pmap_first_pnum;
  
  SECURITY_READ_ONLY_LATE(bool) serial_console_enabled = false;
-@@ -345,7 +350,11 @@ arm_auxkc_init(void *mh, void *base)
+@@ -345,7 +354,42 @@ arm_auxkc_init(void *mh, void *base)
   */
  
  __startup_func
 +/* Bring-up checkpoints, see osfmk/arm64/loader_return.c */
 +extern void loader_checkpoint(uint64_t n);
 +
++/*
++ * hakios: the loader's /chosen hakios,low-ram, (address, size) pairs of 64 bits: RAM below the kernel's, far below it.
++ * Each in whole pages, in order, apart, all below the kernel's memory from phys_base, at most HAKIOS_LOW_RAM_MAX: a list
++ * that is not is not taken as RAM in part, it stops the boot here, where it is said what it was.
++ */
++static void
++hakios_low_ram_init(uint64_t const *pairs, unsigned int bytes, uint64_t phys_base)
++{
++	unsigned int n = bytes / (2 * sizeof(uint64_t));
++	bool good = n > 0 && n <= HAKIOS_LOW_RAM_MAX && bytes == n * 2 * sizeof(uint64_t);
++
++	for (unsigned int i = 0; good && i < n; i++) {
++		uint64_t base = pairs[2 * i], size = pairs[2 * i + 1];
++
++		good = size != 0 && ((base | size) & ARM_PGMASK) == 0 && base + size > base && base + size <= phys_base &&
++		    (i == 0 || base >= pairs[2 * i - 2] + pairs[2 * i - 1]);
++	}
++	if (!good) {
++		panic("%s: /chosen hakios,low-ram (%u bytes: %#llx %#llx ...) is not pairs of pages in order below %#llx",
++		    __func__, bytes, bytes >= 8 ? (unsigned long long)pairs[0] : 0ULL, bytes >= 16 ? (unsigned long long)pairs[1] : 0ULL,
++		    (unsigned long long)phys_base);
++	}
++	for (unsigned int i = 0; i < n; i++) {
++		gLowRam[i].base = pairs[2 * i];
++		gLowRam[i].size = pairs[2 * i + 1];
++	}
++	gLowRamCount = n;
++	gLowRamBase = gLowRam[0].base;
++	gLowRamEnd = gLowRam[n - 1].base + gLowRam[n - 1].size;
++}
++
  void
 +
  arm_init(
  	boot_args       *args)
  {
-@@ -356,9 +365,12 @@ arm_init(
+@@ -356,9 +400,12 @@ arm_init(
  	DTEntry chosen = NULL;
  	unsigned int dt_entry_size = 0;
  
@@ -83,7 +118,7 @@ diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
  
  	/* If kernel integrity is supported, use a constant copy of the boot args. */
  	const_boot_args = *args;
-@@ -368,7 +380,9 @@ arm_init(
+@@ -368,7 +415,9 @@ arm_init(
  	reset_vector_vaddr = (vm_offset_t) &LowResetVectorBase;
  #endif /* APPLEVIRTUALPLATFORM */
  
@@ -93,7 +128,7 @@ diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
  #if defined(HAS_APPLE_PAC)
  	/* bootstrap cpu process dependent key for kernel has been loaded by start.s */
  	BootCpuData.rop_key = ml_default_rop_pid();
-@@ -376,6 +390,7 @@ arm_init(
+@@ -376,6 +425,7 @@ arm_init(
  #endif /* defined(HAS_APPLE_PAC) */
  
  	PE_init_platform(FALSE, args); /* Get platform expert set up */
@@ -101,7 +136,7 @@ diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
  
  #if __arm64__
  	configure_timer_apple_regs();
-@@ -489,12 +504,16 @@ arm_init(
+@@ -489,12 +539,16 @@ arm_init(
  	 * preemption level is not really meaningful for the bootstrap thread.
  	 */
  	thread->machine.preemption_count = 0;
@@ -118,7 +153,7 @@ diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
  
  	/*
  	 * Initialize the timer callout world
-@@ -502,6 +521,7 @@ arm_init(
+@@ -502,6 +556,7 @@ arm_init(
  	timer_call_init();
  
  	cpu_init();
@@ -126,7 +161,7 @@ diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
  
  	processor_bootstrap();
  
-@@ -569,6 +589,17 @@ arm_init(
+@@ -569,6 +624,27 @@ arm_init(
  	gDramSize = *dram_size;
  	pmap_first_pnum = (ppnum_t)atop(gDramBase);
  
@@ -141,10 +176,20 @@ diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
 +		gDramGapSize = *dram_gap;
 +	}
 +
++	/* hakios: and RAM far below it (the VM's pages are numbered from the lowest of it: vm_page_find_canonical()) */
++	uint64_t const *low_ram;
++
++	if (SecureDTGetProperty(chosen, "hakios,low-ram", (void const **)&low_ram, &dt_entry_size) == kSuccess) {
++		hakios_low_ram_init(low_ram, dt_entry_size, args->physBase);
++		if (gLowRamBase < gDramBase) {
++			pmap_first_pnum = (ppnum_t)atop(gLowRamBase);
++		}
++	}
++
  	arm_vm_init(xmaxmem, args);
  
  	if (debug_boot_arg) {
-@@ -583,8 +614,11 @@ arm_init(
+@@ -583,8 +659,11 @@ arm_init(
  
  	/* Setup debugging output. */
  	const unsigned int serial_exists = serial_init();
@@ -156,7 +201,7 @@ diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
  
  	serialmode = 0;
  	if (PE_parse_boot_argn("serial", &serialmode, sizeof(serialmode))) {
-@@ -614,6 +648,7 @@ arm_init(
+@@ -614,6 +693,7 @@ arm_init(
  		}
  		serial_set_on_demand(on_demand);
  	}
@@ -164,7 +209,7 @@ diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
  	if (kern_feature_override(KF_SERIAL_OVRD)) {
  		serialmode = 0;
  	}
-@@ -624,7 +659,9 @@ arm_init(
+@@ -624,7 +704,9 @@ arm_init(
  		(void)switch_to_serial_console(); /* Switch into serial mode from video console */
  		disableConsoleOutput = FALSE;     /* Allow printfs to happen */
  	}
@@ -174,7 +219,7 @@ diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
  
  	/* setup console output */
  	PE_init_printf(FALSE);
-@@ -687,6 +724,7 @@ arm_init(
+@@ -687,6 +769,7 @@ arm_init(
  	 * against string vulnerabilities
  	 */
  	__stack_chk_guard &= ~(0xFFULL << 8);
@@ -182,7 +227,7 @@ diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
  	machine_startup(args);
  }
  
-@@ -696,6 +734,75 @@ arm_init(
+@@ -696,6 +779,75 @@ arm_init(
   *    Runs on S2R resume (all CPUs) and SMP boot (non-boot CPUs only).
   */
  
@@ -258,7 +303,7 @@ diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
  void
  arm_init_cpu(
  	cpu_data_t      *cpu_data_ptr,
-@@ -719,6 +826,10 @@ arm_init_cpu(
+@@ -719,6 +871,10 @@ arm_init_cpu(
  
  
  	machine_set_current_thread(cpu_data_ptr->cpu_active_thread);
@@ -269,7 +314,7 @@ diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
  
  #if APPLE_ARM64_ARCH_FAMILY
  	configure_late_apple_regs(false);
-@@ -750,6 +861,7 @@ arm_init_cpu(
+@@ -750,6 +906,7 @@ arm_init_cpu(
  
  #if __arm64__
  	wfe_timeout_init();
@@ -411,7 +456,35 @@ diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
  static bool alloc_asid(pmap_t pmap);
  static void free_asid(pmap_t pmap);
  static void flush_mmu_tlb_region_asid_async(vm_offset_t va, size_t length, pmap_t pmap, bool last_level_only, bool strong);
-@@ -4952,8 +4959,8 @@ pmap_page_protect_options_with_flush_range(
+@@ -1544,7 +1551,7 @@ pmap_set_xprr_perm(
+ {
+ 	pvh_assert_locked(pai);
+ 
+-	const vm_offset_t kva = phystokv(vm_first_phys + (pmap_paddr_t)ptoa(pai));
++	const vm_offset_t kva = phystokv(pai_to_pa(pai));
+ 	pt_entry_t * const ptep = pmap_pte(kernel_pmap, kva);
+ 
+ 	pmap_set_pte_xprr_perm(ptep, expected_perm, new_perm);
+@@ -2819,7 +2826,8 @@ pmap_init(
+ 	 *	structures for pages we allocate to be page tables in
+ 	 *	pmap_expand().
+ 	 */
+-	_vm_object_allocate(mem_size, pmap_object, VM_MAP_SERIAL_SPECIAL);
++	/* (hakios: and the offsets of the RAM below 4 GB after it, pmap_object_offset()) */
++	_vm_object_allocate(mem_size + (gLowRamEnd - gLowRamBase), pmap_object, VM_MAP_SERIAL_SPECIAL);
+ 	pmap_object->copy_strategy = MEMORY_OBJECT_COPY_NONE;
+ 
+ 	/*
+@@ -4120,7 +4128,7 @@ pmap_set_ptov_ap(unsigned int pai __unused, unsigned int ap __unused, boolean_t
+ {
+ #if __ARM_PTE_PHYSMAP__
+ 	pvh_assert_locked(pai);
+-	vm_offset_t kva = phystokv(vm_first_phys + (pmap_paddr_t)ptoa(pai));
++	vm_offset_t kva = phystokv(pai_to_pa(pai));
+ 	pt_entry_t *pte_p = pmap_pte(kernel_pmap, kva);
+ 
+ 	pt_entry_t tmplate = *pte_p;
+@@ -4952,8 +4960,8 @@ pmap_page_protect_options_with_flush_range(
  			}
  #endif
  			if (remove && (options & PMAP_OPTIONS_COMPRESSOR)) {
@@ -422,7 +495,7 @@ diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
  			}
  			goto protect_skip_pve_pass1;
  		}
-@@ -6028,7 +6035,11 @@ wimg_to_pte(unsigned int wimg, pmap_paddr_t pa)
+@@ -6028,7 +6036,11 @@ wimg_to_pte(unsigned int wimg, pmap_paddr_t pa)
  		pte |= ARM_PTE_NX | ARM_PTE_PNX;
  		break;
  	case VM_WIMG_WCOMB:
@@ -435,7 +508,7 @@ diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
  			pte = ARM_PTE_ATTRINDX(CACHE_ATTRINDX_WRITECOMB);
  		} else {
  #if HAS_FEAT_XS
-@@ -7235,7 +7246,8 @@ void
+@@ -7235,7 +7247,8 @@ void
  pmap_sync_page_attributes_phys(
  	ppnum_t pp)
  {
@@ -445,7 +518,7 @@ diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
  }
  
  #if CONFIG_COREDUMP
-@@ -7630,6 +7642,43 @@ pmap_is_modified(
+@@ -7630,6 +7643,43 @@ pmap_is_modified(
  	return phys_attribute_test(pn, PP_ATTR_MODIFIED);
  }
  
@@ -489,7 +562,20 @@ diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
  
  /*
   *	Set the reference bit on the specified physical page.
-@@ -8128,7 +8177,10 @@ arm_force_fast_fault_with_flush_range(
+@@ -7804,6 +7854,12 @@ pmap_disconnect(
+ boolean_t
+ pmap_has_managed_page(ppnum_t first, ppnum_t last)
+ {
++	/* hakios: or a range of the RAM below 4 GB in it */
++	for (unsigned int i = 0; i < gLowRamCount; i++) {
++		if (ptoa(last) >= gLowRam[i].base && ptoa(first) < gLowRam[i].base + gLowRam[i].size) {
++			return TRUE;
++		}
++	}
+ 	if (ptoa(first) >= vm_last_phys) {
+ 		return FALSE;
+ 	}
+@@ -8128,7 +8184,10 @@ arm_force_fast_fault_with_flush_range(
  		    ((options & PMAP_OPTIONS_FF_WIRED) == 0);
  
  		if (wiredskip) {
@@ -501,7 +587,7 @@ diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
  			goto fff_skip_pve_pass1;
  		}
  
-@@ -12243,7 +12295,8 @@ pmap_cs_lockdown_pages(vm_address_t kva, vm_size_t size, bool ppl_writable)
+@@ -12243,7 +12302,8 @@ pmap_cs_lockdown_pages(vm_address_t kva, vm_size_t size, bool ppl_writable)
  #if XNU_MONITOR
  	pmap_ppl_lockdown_pages(kva, size, PVH_FLAG_LOCKDOWN_CS, ppl_writable);
  #else
@@ -511,7 +597,7 @@ diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
  #endif
  }
  
-@@ -12253,7 +12306,8 @@ pmap_cs_unlockdown_pages(vm_address_t kva, vm_size_t size, bool ppl_writable)
+@@ -12253,7 +12313,8 @@ pmap_cs_unlockdown_pages(vm_address_t kva, vm_size_t size, bool ppl_writable)
  #if XNU_MONITOR
  	pmap_ppl_unlockdown_pages(kva, size, PVH_FLAG_LOCKDOWN_CS, ppl_writable);
  #else
@@ -554,6 +640,48 @@ diff --git a/osfmk/arm/pmap/pmap.h b/osfmk/arm/pmap/pmap.h
  #endif /* #ifndef ASSEMBLER */
  
  #if __ARM_KERNEL_PROTECT__
+diff --git a/osfmk/arm/pmap/pmap_data.c b/osfmk/arm/pmap/pmap_data.c
+--- a/osfmk/arm/pmap/pmap_data.c
++++ b/osfmk/arm/pmap/pmap_data.c
+@@ -634,8 +634,8 @@ pmap_data_bootstrap(void)
+ 	const uint32_t num_ptd_pages = ptd_root_table_n_ptds / ptd_per_page;
+ 	vm_size_t ptd_root_table_size = num_ptd_pages * PAGE_SIZE;
+ 
+-	/* Number of VM pages that span all of kernel-managed memory. */
+-	unsigned int npages = (unsigned int)atop(mem_size);
++	/* Number of VM pages that span all of kernel-managed memory (hakios: and the span of the RAM below 4 GB, pa_index()). */
++	unsigned int npages = (unsigned int)atop(mem_size) + (unsigned int)atop(gLowRamEnd - gLowRamBase);
+ 
+ 	/* The pv_head_table and pp_attr_table both have one entry per VM page. */
+ 	const vm_size_t pp_attr_table_size = npages * sizeof(pp_attr_t);
+@@ -1234,8 +1234,7 @@ pmap_enqueue_pages(vm_page_t list)
+ 	vm_object_lock(pmap_object);
+ 
+ 	_vm_page_list_foreach_consume(mem, &list) {
+-		const vm_object_offset_t offset =
+-		    (vm_object_offset_t) ((ptoa(VM_PAGE_GET_PHYS_PAGE(mem))) - gPhysBase);
++		const vm_object_offset_t offset = pmap_object_offset(ptoa(VM_PAGE_GET_PHYS_PAGE(mem)));
+ 
+ 		vm_page_insert_internal(mem, pmap_object, offset,
+ 		    VM_KERN_MEMORY_PTE, VMPI_NONE, &delayed_acct);
+@@ -1553,7 +1552,7 @@ pmap_pages_free(pmap_paddr_t pa, __assert_only unsigned size)
+ 		 * Remove the page from the pmap's VM object and return it back to the
+ 		 * VM's global free list of pages.
+ 		 */
+-		mem = vm_page_lookup(pmap_object, (pa - gPhysBase));
++		mem = vm_page_lookup(pmap_object, pmap_object_offset(pa));
+ 		assert(mem != VM_PAGE_NULL);
+ 		assert(VM_PAGE_WIRED(mem));
+ 		vm_page_lock_queues();
+@@ -2626,7 +2625,7 @@ pmap_remove_pv(
+ 	}
+ #endif /* PVH_FLAG_EXEC */
+ 	if (__improbable((pvh_flags & PVH_FLAG_FLUSH_NEEDED) && pvh_test_type(pvh, PVH_TYPE_NULL))) {
+-		pmap_flush_noncoherent_page((pmap_paddr_t)ptoa(pai) + vm_first_phys);
++		pmap_flush_noncoherent_page(pai_to_pa(pai));
+ 	}
+ 
+ 	*is_internal_p = is_internal;
 diff --git a/osfmk/arm/pmap/pmap_data.h b/osfmk/arm/pmap/pmap_data.h
 --- a/osfmk/arm/pmap/pmap_data.h
 +++ b/osfmk/arm/pmap/pmap_data.h
@@ -562,10 +690,58 @@ diff --git a/osfmk/arm/pmap/pmap_data.h b/osfmk/arm/pmap/pmap_data.h
  pa_valid(pmap_paddr_t pa)
  {
 -	return (pa >= vm_first_phys) && (pa < vm_last_phys);
-+	return (pa >= vm_first_phys) && (pa < vm_last_phys) && !is_dram_gap(pa);
++	return ((pa >= vm_first_phys) && (pa < vm_last_phys) && !is_dram_gap(pa)) || is_low_ram(pa);
  }
  
  /**
+@@ -98,9 +98,35 @@ pa_valid(pmap_paddr_t pa)
+ static inline unsigned int
+ pa_index(pmap_paddr_t pa)
+ {
++	if (__improbable(pa < vm_first_phys)) {
++		/* hakios: RAM below 4 GB (vm_param.h gLowRam): after the main span's pages, from its lowest range's start */
++		return (unsigned int)(atop(vm_last_phys - vm_first_phys) + atop(pa - gLowRamBase));
++	}
+ 	return (unsigned int)atop(pa - vm_first_phys);
+ }
+ 
++/* hakios: the physical address of a pa_index(), the main span's or one below 4 GB */
++static inline pmap_paddr_t
++pai_to_pa(unsigned int pai)
++{
++	const unsigned int main_pages = (unsigned int)atop(vm_last_phys - vm_first_phys);
++
++	if (__improbable(pai >= main_pages)) {
++		return gLowRamBase + ptoa((pmap_paddr_t)(pai - main_pages));
++	}
++	return vm_first_phys + ptoa((pmap_paddr_t)pai);
++}
++
++/*
++ * hakios: where a page table's page is in pmap_object: by its pa_index(), so that the RAM below 4 GB (below gPhysBase)
++ * has offsets of its own, past the main span's, which are what they were (pa - gPhysBase)
++ */
++static inline vm_object_offset_t
++pmap_object_offset(pmap_paddr_t pa)
++{
++	return (vm_object_offset_t)ptoa((vm_object_offset_t)pa_index(pa));
++}
++
+ /* See the definition of pv_head_table for more information. */
+ extern pv_entry_t **pv_head_table;
+ 
+diff --git a/osfmk/arm/pmap/pmap_ppl_interface.c b/osfmk/arm/pmap/pmap_ppl_interface.c
+--- a/osfmk/arm/pmap/pmap_ppl_interface.c
++++ b/osfmk/arm/pmap/pmap_ppl_interface.c
+@@ -139,7 +139,7 @@ pmap_release_ppl_pages_to_kernel(void)
+ 		 */
+ 		vm_object_lock(pmap_object);
+ 
+-		mem = vm_page_lookup(pmap_object, (pa - gPhysBase));
++		mem = vm_page_lookup(pmap_object, pmap_object_offset(pa));
+ 		assert(mem != VM_PAGE_NULL);
+ 		assert(VM_PAGE_WIRED(mem));
+ 
 diff --git a/osfmk/arm/rtclock.c b/osfmk/arm/rtclock.c
 --- a/osfmk/arm/rtclock.c
 +++ b/osfmk/arm/rtclock.c
@@ -597,7 +773,21 @@ diff --git a/osfmk/arm64/Makefile b/osfmk/arm64/Makefile
 diff --git a/osfmk/arm64/arm_vm_init.c b/osfmk/arm64/arm_vm_init.c
 --- a/osfmk/arm64/arm_vm_init.c
 +++ b/osfmk/arm64/arm_vm_init.c
-@@ -388,7 +388,7 @@ phystokv(pmap_paddr_t pa)
+@@ -366,10 +366,11 @@ typedef struct {
+ 	vm_size_t len;
+ } ptov_table_entry;
+ 
++/* (hakios: and one for each range of RAM below 4 GB, vm_param.h) */
+ #if HAS_MTE
+-#define PTOV_TABLE_SIZE 9
++#define PTOV_TABLE_SIZE (9 + HAKIOS_LOW_RAM_MAX)
+ #else /* HAS_MTE */
+-#define PTOV_TABLE_SIZE 8
++#define PTOV_TABLE_SIZE (8 + HAKIOS_LOW_RAM_MAX)
+ #endif /* HAS_MTE */
+ 
+ SECURITY_READ_ONLY_LATE(static ptov_table_entry)        ptov_table[PTOV_TABLE_SIZE];
+@@ -388,7 +389,7 @@ phystokv(pmap_paddr_t pa)
  			return pa - ptov_table[i].pa + ptov_table[i].va;
  		}
  	}
@@ -606,7 +796,7 @@ diff --git a/osfmk/arm64/arm_vm_init.c b/osfmk/arm64/arm_vm_init.c
  		panic("%s: illegal PA: 0x%llx; phys base 0x%llx, size 0x%llx", __func__,
  		    (unsigned long long)pa, (unsigned long long)gPhysBase, (unsigned long long)real_phys_size);
  	}
-@@ -413,7 +413,7 @@ phystokv_range(pmap_paddr_t pa, vm_size_t *max_len)
+@@ -413,7 +414,7 @@ phystokv_range(pmap_paddr_t pa, vm_size_t *max_len)
  	if (*max_len > len) {
  		*max_len = len;
  	}
@@ -615,7 +805,7 @@ diff --git a/osfmk/arm64/arm_vm_init.c b/osfmk/arm64/arm_vm_init.c
  		panic("%s: illegal PA: 0x%llx; phys base 0x%llx, size 0x%llx", __func__,
  		    (unsigned long long)pa, (unsigned long long)gPhysBase, (unsigned long long)real_phys_size);
  	}
-@@ -428,7 +428,8 @@ ml_static_vtop(vm_offset_t va)
+@@ -428,7 +429,8 @@ ml_static_vtop(vm_offset_t va)
  			return va - ptov_table[i].va + ptov_table[i].pa;
  		}
  	}
@@ -625,7 +815,26 @@ diff --git a/osfmk/arm64/arm_vm_init.c b/osfmk/arm64/arm_vm_init.c
  		panic("%s: illegal VA: %p; virt base 0x%llx, size 0x%llx", __func__,
  		    (void*)va, (unsigned long long)gVirtBase, (unsigned long long)gPhysSize);
  	}
-@@ -1545,6 +1546,27 @@ arm_vm_physmap_slide(ptov_table_entry *temp_ptov_table, vm_map_address_t orig_va
+@@ -1040,7 +1042,7 @@ arm_vm_page_granular_helper(vm_offset_t start, vm_offset_t _end, vm_offset_t va,
+ 		if ((pa + len) > real_avail_end) {
+ 			_end -= (pa + len - real_avail_end);
+ 		}
+-		assert((start - gVirtBase + gPhysBase - pa_offset) >= gPhysBase);
++		assert((start - gVirtBase + gPhysBase - pa_offset) >= gPhysBase || is_low_ram(start - gVirtBase + gPhysBase - pa_offset));
+ 
+ 		/* Round up to the nearest PAGE_SIZE boundary when creating mappings:
+ 		 * PAGE_SIZE may be a multiple of ARM_PGBYTES, and we don't want to leave
+@@ -1140,7 +1142,8 @@ arm_vm_page_granular_prot(vm_offset_t start, unsigned long size, pmap_paddr_t pa
+ 
+ 			tte2 = arm_kva_to_tte(align_start);
+ 
+-			if ((pa >= gPhysBase) && (pa < real_avail_end)) {
++			/* (hakios: a block of RAM below 4 GB is inside one of its ranges: only they are slid there) */
++			if (((pa >= gPhysBase) && (pa < real_avail_end)) || is_low_ram(pa)) {
+ 				tmplate = (pa & ARM_TTE_BLOCK_L2_MASK) | ARM_TTE_TYPE_BLOCK
+ 				    | ARM_TTE_VALID | ARM_TTE_BLOCK_AF | ARM_TTE_BLOCK_NX
+ 				    | ARM_TTE_BLOCK_AP(pte_prot_APX) | ARM_TTE_BLOCK_SH(SH_OUTER_MEMORY)
+@@ -1545,6 +1548,52 @@ arm_vm_physmap_slide(ptov_table_entry *temp_ptov_table, vm_map_address_t orig_va
  	++ptov_index;
  }
  
@@ -650,10 +859,35 @@ diff --git a/osfmk/arm64/arm_vm_init.c b/osfmk/arm64/arm_vm_init.c
 +	arm_vm_physmap_slide(temp_ptov_table, gap_end, segLOWEST - gap_end, AP_RWNA, granule);
 +}
 +
++/*
++ * hakios: the RAM below 4 GB (vm_param.h gLowRam), each range in the physical aperture by itself and nothing between
++ * them: that is the firmware's, TrustZone's and the hypervisor's, and a speculative read there can fault. Handed back to
++ * the VM through ml_static_mfree() in arm_vm_prot_finalize(), as the memory below the kernel is.
++ */
++static void
++arm_vm_physmap_slide_low_ram(ptov_table_entry *temp_ptov_table, unsigned granule)
++{
++	for (unsigned int i = 0; i < gLowRamCount; i++) {
++		arm_vm_physmap_slide(temp_ptov_table, gLowRam[i].base - gPhysBase + gVirtBase, gLowRam[i].size, AP_RWNA, granule);
++	}
++}
++
++/* hakios: what those ranges add up to */
++static uint64_t
++hakios_low_ram_total(void)
++{
++	uint64_t total = 0;
++
++	for (unsigned int i = 0; i < gLowRamCount; i++) {
++		total += gLowRam[i].size;
++	}
++	return total;
++}
++
  #if XNU_MONITOR
  
  SECURITY_READ_ONLY_LATE(static boolean_t) keep_linkedit = FALSE;
-@@ -1561,7 +1583,7 @@ arm_vm_physmap_init(boot_args *args)
+@@ -1561,7 +1610,7 @@ arm_vm_physmap_init(boot_args *args)
  	// in the physical aperture mappings.
  
  	// Slid region between gPhysBase and beginning of protected text
@@ -662,7 +896,16 @@ diff --git a/osfmk/arm64/arm_vm_init.c b/osfmk/arm64/arm_vm_init.c
  
  	// kext bootstrap segments
  #if !defined(KERNEL_INTEGRITY_KTRR) && !defined(KERNEL_INTEGRITY_CTRR) && !defined(KERNEL_INTEGRITY_PV_CTRR)
-@@ -1630,8 +1652,7 @@ arm_vm_physmap_init(boot_args *args)
+@@ -1607,6 +1656,8 @@ arm_vm_physmap_init(boot_args *args)
+ 	arm_vm_physmap_slide(temp_ptov_table, (args->topOfKernelData - gPhysBase + gVirtBase),
+ 	    real_avail_end - args->topOfKernelData, AP_RWNA, 0);
+ 
++	arm_vm_physmap_slide_low_ram(temp_ptov_table, 0);
++
+ 
+ #if HAS_MTE
+ 	arm_vm_physmap_tag_region_init(temp_ptov_table);
+@@ -1630,8 +1681,7 @@ arm_vm_physmap_init(boot_args *args)
  	bzero(temp_ptov_table, sizeof(temp_ptov_table));
  
  	// Will be handed back to VM layer through ml_static_mfree() in arm_vm_prot_finalize()
@@ -672,7 +915,16 @@ diff --git a/osfmk/arm64/arm_vm_init.c b/osfmk/arm64/arm_vm_init.c
  
  	arm_vm_page_granular_RWNX(end_kern, phystokv(args->topOfKernelData) - end_kern,
  	    ARM64_GRANULE_ALLOW_BLOCK | ARM64_GRANULE_ALLOW_HINT); /* Device Tree (if not locked down), RAM Disk (if present), bootArgs */
-@@ -1669,7 +1690,15 @@ arm_vm_prot_finalize(boot_args * args __unused)
+@@ -1639,6 +1689,8 @@ arm_vm_physmap_init(boot_args *args)
+ 	arm_vm_physmap_slide(temp_ptov_table, (args->topOfKernelData - gPhysBase + gVirtBase),
+ 	    real_avail_end - args->topOfKernelData, AP_RWNA, ARM64_GRANULE_ALLOW_BLOCK | ARM64_GRANULE_ALLOW_HINT); // rest of physmem
+ 
++	arm_vm_physmap_slide_low_ram(temp_ptov_table, ARM64_GRANULE_ALLOW_BLOCK | ARM64_GRANULE_ALLOW_HINT);
++
+ 	assert((temp_ptov_table[ptov_index - 1].va + temp_ptov_table[ptov_index - 1].len) <= physmap_end);
+ 
+ 	// Sort in descending order of segment length.  LUT traversal is linear, so largest (most likely used)
+@@ -1669,7 +1721,19 @@ arm_vm_prot_finalize(boot_args * args __unused)
  	 * should be immediately followed by XNU's TEXT segment
  	 */
  
@@ -686,10 +938,55 @@ diff --git a/osfmk/arm64/arm_vm_init.c b/osfmk/arm64/arm_vm_init.c
 +		ml_static_mfree(phystokv(gPhysBase), gDramGapBase - gPhysBase);
 +		ml_static_mfree(phystokv(gap_end), segLOWEST - gVirtBase + gPhysBase - gap_end);
 +	}
++	/* hakios: and the RAM below 4 GB, range by range */
++	for (unsigned int i = 0; i < gLowRamCount; i++) {
++		ml_static_mfree(phystokv(gLowRam[i].base), gLowRam[i].size);
++	}
  
  	/*
  	 * KTRR support means we will be mucking with these pages and trying to
-@@ -1972,6 +2001,8 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+@@ -1841,10 +1905,13 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+ 	 */
+ 	gPhysSize = mem_size = ((gPhysBase + args->memSize) & ~PAGE_MASK) - gPhysBase;
+ 	mem_actual = args->memSizeActual ? args->memSizeActual : mem_size;
++	/* hakios: the RAM below 4 GB is the kernel's as well: in the sizes the system is told, and in its physical aperture */
++	const uint64_t low_ram = hakios_low_ram_total();
++	mem_actual += low_ram;
+ 
+ 	if ((memory_size != 0) && (mem_size > memory_size)) {
+ 		mem_size = memory_size;
+-		max_mem_actual = memory_size;
++		max_mem_actual = memory_size + low_ram;
+ 	} else {
+ 		max_mem_actual = mem_actual;
+ 	}
+@@ -1872,9 +1939,9 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+ #if defined(ARM_LARGE_MEMORY)
+ 	static_memory_end = phystokv(args->topOfKernelData);
+ #else
+-	static_memory_end = physmap_base + mem_size;
++	static_memory_end = physmap_base + mem_size + low_ram;
+ #endif // ARM_LARGE_MEMORY
+-	physmap_end = physmap_base + real_phys_size;
++	physmap_end = physmap_base + real_phys_size + low_ram;
+ 
+ #if HAS_MTE
+ 	physmap_end += gDramSize / MTE_PAGES_PER_TAG_PAGE;
+@@ -1884,10 +1951,10 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+ #if defined(ARM_LARGE_MEMORY)
+ 	/* For large memory systems with no PPL such as virtual machines */
+ 	static_memory_end = phystokv(args->topOfKernelData);
+-	physmap_end = physmap_base + real_phys_size;
++	physmap_end = physmap_base + real_phys_size + low_ram;
+ #else
+-	static_memory_end = physmap_base + mem_size + (PTOV_TABLE_SIZE * ARM_TT_TWIG_SIZE); // worst possible case for block alignment
+-	physmap_end = physmap_base + real_phys_size + (PTOV_TABLE_SIZE * ARM_TT_TWIG_SIZE);
++	static_memory_end = physmap_base + mem_size + low_ram + (PTOV_TABLE_SIZE * ARM_TT_TWIG_SIZE); // worst possible case for block alignment
++	physmap_end = physmap_base + real_phys_size + low_ram + (PTOV_TABLE_SIZE * ARM_TT_TWIG_SIZE);
+ #endif // ARM_LARGE_MEMORY
+ #endif
+ 
+@@ -1972,6 +2039,8 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
  	 *   the so called physical aperture should be statically mapped
  	 */
  	init_ptpages(cpu_tte, gVirtBase, dynamic_memory_begin, TRUE, ARM_TTE_TABLE_AP(ARM_TTE_TABLE_AP_USER_NA));
@@ -698,14 +995,16 @@ diff --git a/osfmk/arm64/arm_vm_init.c b/osfmk/arm64/arm_vm_init.c
  
  #if defined(ARM_LARGE_MEMORY)
  	/*
-@@ -2222,7 +2253,9 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+@@ -2222,7 +2291,11 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
  	}
  
  	sane_size = mem_size - (avail_start - gPhysBase);
 -	max_mem = mem_size;
 +	/* hakios: and what lies below the kernel, which arm_vm_prot_finalize() gives to the VM: 800 MB of a OnePlus 10 Pro's */
 +	sane_size += arm_vm_kernelcache_phys_start - gPhysBase - gDramGapSize;
-+	max_mem = mem_size - gDramGapSize;
++	/* (hakios: and the RAM below 4 GB, which it frees too: counted wired until then, vm_page_bootstrap()) */
++	sane_size += low_ram;
++	max_mem = mem_size - gDramGapSize + low_ram;
  	vm_kernel_slid_base = segLOWESTTEXT;
  	// vm_kernel_slide is set by arm_init()->arm_slide_rebase_and_sign_image()
  	vm_kernel_stext = segTEXTB;
@@ -2656,7 +2955,7 @@ diff --git a/osfmk/console/video_console.c b/osfmk/console/video_console.c
 diff --git a/osfmk/mach/arm/vm_param.h b/osfmk/mach/arm/vm_param.h
 --- a/osfmk/mach/arm/vm_param.h
 +++ b/osfmk/mach/arm/vm_param.h
-@@ -347,7 +347,15 @@ __END_DECLS
+@@ -347,7 +347,42 @@ __END_DECLS
   */
  extern unsigned long            gVirtBase, gPhysBase, gPhysSize;
  
@@ -2669,10 +2968,47 @@ diff --git a/osfmk/mach/arm/vm_param.h b/osfmk/mach/arm/vm_param.h
 +extern uint64_t                 gDramGapBase, gDramGapSize;
 +#define is_dram_gap(addr)       (((uint64_t)(addr) - gDramGapBase) < gDramGapSize)
 +
-+#define isphysmem(a)            (((vm_address_t)(a) - gPhysBase) < gPhysSize && !is_dram_gap(a))
++/*
++ * hakios: RAM far below that, the kernel's too (the loader's /chosen hakios,low-ram: a phone's RAM below 4 GB that its
++ * firmware keeps nothing in). Ranges of their own in the physical aperture, nothing between them mapped; their pages
++ * are managed, indexed after the main span's (pmap_data.h pa_index()). gLowRamBase/End: the first range's start and the
++ * last one's end (both 0: none). Set once, in arm_init(), before arm_vm_init().
++ */
++#define HAKIOS_LOW_RAM_MAX      12
++struct hakios_low_ram {
++	uint64_t base, size;
++};
++extern uint64_t                 gLowRamBase, gLowRamEnd;
++extern unsigned int             gLowRamCount;
++extern struct hakios_low_ram    gLowRam[HAKIOS_LOW_RAM_MAX];
++static inline int
++is_low_ram(uint64_t addr)
++{
++	if (addr - gLowRamBase >= gLowRamEnd - gLowRamBase) {
++		return 0;
++	}
++	for (unsigned int i = 0; i < gLowRamCount; i++) {
++		if (addr - gLowRam[i].base < gLowRam[i].size) {
++			return 1;
++		}
++	}
++	return 0;
++}
++
++#define isphysmem(a)            ((((vm_address_t)(a) - gPhysBase) < gPhysSize && !is_dram_gap(a)) || is_low_ram(a))
  #define physmap_enclosed(a)     isphysmem(a)
  
  /*
+@@ -357,7 +392,8 @@ extern unsigned long            gVirtBase, gPhysBase, gPhysSize;
+  */
+ #include <stdint.h>
+ extern uint64_t                 gDramBase, gDramSize;
+-#define is_dram_addr(addr)      (((uint64_t)(addr) - gDramBase) < gDramSize)
++/* (hakios: and the RAM below 4 GB the kernel was given, which is not in that span) */
++#define is_dram_addr(addr)      ((((uint64_t)(addr) - gDramBase) < gDramSize) || is_low_ram(addr))
+ 
+ #endif /* MACH_KERNEL_PRIVATE */
+ 
 diff --git a/osfmk/prng/prng_random.c b/osfmk/prng/prng_random.c
 --- a/osfmk/prng/prng_random.c
 +++ b/osfmk/prng/prng_random.c

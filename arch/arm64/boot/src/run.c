@@ -143,10 +143,18 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	 */
 	uint64_t ram_base = phys_base, ram_gap = 0, ram_gap_size = 0;
 	int low_ram = PLAT->ram_base != 0;
+	/* and the board's RAM below 4 GB, ranges of their own (/chosen hakios,low-ram); "ram_below_4g=0": not that */
+	int below_4g = PLAT->low_ram_count > 0, low4g_n = 0;
 
 	for (const char *c = pi.cmdline; *c; c++) {
-		if (starts_with(c, "low_ram=0") && (c == pi.cmdline || c[-1] == ' ') && (c[9] == 0 || c[9] == ' ')) {
+		if (c != pi.cmdline && c[-1] != ' ') {
+			continue;
+		}
+		if (starts_with(c, "low_ram=0") && (c[9] == 0 || c[9] == ' ')) {
 			low_ram = 0;
+		}
+		if (starts_with(c, "ram_below_4g=0") && (c[14] == 0 || c[14] == ' ')) {
+			below_4g = 0;
 		}
 	}
 	if (low_ram && virt_base - KERNEL_VIRT_LOWEST < phys_base - PLAT->ram_base) {
@@ -157,6 +165,17 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 		ram_base = low_ram_base;
 		ram_gap = low_ram_gap;
 		ram_gap_size = low_ram_gap_size;
+	}
+	if (below_4g) {
+		/* (after the window's and the low DMA memory's choice: what they took first is not free for these) */
+		low4g_n = claim_low_4g(PLAT->low_ram_count, (const uint64_t (*)[2])PLAT->low_ram);
+		for (int i = 0; i < low4g_n; i++) {
+			if (low4g[i].base + low4g[i].size > ram_base) {
+				/* (the window or the RAM below it came lower than the board's ranges: not the kernel's to have twice) */
+				print("RAM below 4 GB: %x lies in the kernel's memory from %x: none used\n", low4g[i].base, ram_base);
+				low4g_n = 0;
+			}
+		}
 	}
 	uint64_t kern_lo = vm_lo + slide, kern_hi = (vm_hi + slide + PAGE_SIZE_MAX - 1) & ~(PAGE_SIZE_MAX - 1);
 	/* The ramdisk must sit inside the kernel's static mapping, i.e. below topOfKernelData. */
@@ -560,6 +579,10 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 		dt_prop_u64(&w, "dram-gap", ram_gap);
 		dt_prop_u64(&w, "dram-gap-size", ram_gap_size);
 	}
+	if (low4g_n > 0) {
+		/* RAM far below that, the kernel's too: (address, size) pairs of 64 bits, sorted (osfmk/arm/arm_init.c) */
+		dt_prop(&w, "hakios,low-ram", low4g, (uint32_t)(low4g_n * sizeof(low4g[0])));
+	}
 	dt_prop_u32(&w, "debug-enabled", 1);
 	/*
 	 * The iPhone's screen (identity.h, from its /product): what MobileGestalt answers "main screen scale" from,
@@ -877,6 +900,15 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 				    d->type == EfiLoaderData && (d->phys_start < low_ram_gap || d->phys_start >= low_ram_gap + low_ram_gap_size)) {
 					continue;
 				}
+				/* (or below 4 GB: a descriptor that is all the kernel's; one that has more of the loader's is cleaned) */
+				int kernels = 0;
+				for (int i = 0; i < low4g_n && d->type == EfiLoaderData; i++) {
+					kernels |= d->phys_start >= low4g[i].base &&
+					    d->phys_start + (d->pages << 12) <= low4g[i].base + low4g[i].size;
+				}
+				if (kernels) {
+					continue;
+				}
 				if ((d->type >= 1 && d->type <= 6) || d->type == 9 || d->type == 10) {
 					clean_mapped_dcache(d->phys_start, d->phys_start + (d->pages << 12));
 				}
@@ -978,8 +1010,9 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	 */
 	uint64_t ram_lo = ram_base, ram_size = phys_base - ram_base + win_size - PANIC_LOG_RESERVE;
 #define KERNEL_WORDS(p, n)      ((p) >= kern_lo && (p) <= kern_hi && (n) <= kern_hi - (p))
-#define IN_RAM(pa, n)           ((pa) >= ram_lo && (n) <= ram_size && (pa) - ram_lo <= ram_size - (n) && \
-	                         (ram_gap_size == 0 || (pa) + (n) <= ram_gap || (pa) >= ram_gap + ram_gap_size))
+#define IN_RAM(pa, n)           (((pa) >= ram_lo && (n) <= ram_size && (pa) - ram_lo <= ram_size - (n) && \
+	                         (ram_gap_size == 0 || (pa) + (n) <= ram_gap || (pa) >= ram_gap + ram_gap_size)) || \
+	                         in_low4g((pa), (n), low4g_n))
 	recording_data = NULL;
 	recording_len = 0;
 	if (kernel_live != NULL && kernel_live->recording != 0 && checkpoint != CHECKPOINT_SELFTEST &&

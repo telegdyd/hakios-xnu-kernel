@@ -27,6 +27,13 @@ struct platform {
 	 */
 	uint64_t ram_base, ram_gap, ram_gap_size;
 	/*
+	 * RAM below 4 GB the firmware keeps nothing of its own in (window.c, claim_low_4g()): far below the kernel's memory,
+	 * so it goes to the kernel as ranges of their own (/chosen hakios,low-ram). { base, size } each, sorted, apart, in
+	 * 16 KB pages; a range the firmware does not call free when the kernel starts is left out. low_ram_count 0: none.
+	 */
+	uint64_t low_ram[LOW_RAM_MAX][2];
+	int low_ram_count;
+	/*
 	 * The one partition of the phone's storage a write may reach, named "darwin": the port's own. Its
 	 * GPT entry as it was when the port was set up (the board file's storage { }); last_lba 0: the
 	 * board names none, and nothing is ever written.

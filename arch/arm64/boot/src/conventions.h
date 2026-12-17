@@ -16,6 +16,8 @@ struct payload_entry { char name[16]; uint32_t size; uint32_t reserved; };
 #define KERNEL_LINK_OFFSET  0x03000000ULL         /* kernel text sits 48 MB above the base */
 #define BASE_ALIGN          0x02000000ULL         /* 32 MB: L2 block size with 16K pages */
 #define MAX_MEM_SIZE        0x1F0000000ULL        /* 7.75 GB; the kernel's bootstrap page tables cover 8 */
+#define LOW_RAM_MAX         12                    /* ranges of RAM below 4 GB a board may name (loader { low-ram }); the kernel takes as many */
+#define LOW_RAM_PAGE        0x4000ULL             /* ... each in the kernel's 16 KB pages */
 /*
  * A root image too big for the payload area is placed here, at a fixed
  * offset inside the kernel's memory window, once; it then survives any

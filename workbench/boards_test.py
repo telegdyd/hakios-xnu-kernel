@@ -534,7 +534,7 @@ class Check(Sandbox):
         # (a word left off that the loader reads is lost at once: ufs_write=1 and usb_net=1 were, 30 November)
         read = set()
         for source in (ROOT / 'arch/arm64/boot').rglob('*.c'):
-            for word in re.findall(r'starts_with\(c, "(-?[a-z_]+)', source.read_text()):
+            for word in re.findall(r'starts_with\(c, "(-?[a-z0-9_]+)', source.read_text()):
                 read.add(word)
         self.assertEqual(sorted(read), sorted(boards.LOADER_ARGS))
 
@@ -1477,6 +1477,33 @@ class Generate(Sandbox):
                                (('\t\tram-base = /bits/ 64 <0x800000000>;\n', ''), 'ram-base alone')):
             path.write_text(plain.replace('\tloader {\n', ram.replace(*change)))
             self.assertIn(reason, self.problems())
+
+    def test_the_ram_below_4gb_reaches_the_loader(self):
+        self.assertNotIn('.low_ram', boards.platforms_text(*boards.load()))
+        path = self.dir / 'devices/phone/board.dts'
+        plain = path.read_text()
+        ram = ('\tloader {\n\t\tram-base = /bits/ 64 <0x800000000>;\n'
+               '\t\tlow-ram = /bits/ 64 <0xa0400000 0x6a00000 0xbab00000 0x25b00000>;\n')
+        path.write_text(plain.replace('\tloader {\n', ram))
+        self.assertEqual(self.problems(), '')
+        text = boards.platforms_text(*boards.load())
+        self.assertIn('.low_ram = { { 0xa0400000ULL, 0x6a00000ULL }, { 0xbab00000ULL, 0x25b00000ULL } },', text)
+        self.assertIn('.low_ram_count = 2,', text)
+        # (one pair a line, as numbers of 32 bits, is the same list)
+        path.write_text(plain.replace('\tloader {\n', '\tloader {\n\t\tlow-ram = <0xbab00000 0x25b00000>;\n'))
+        self.assertEqual(self.problems(), '')
+        self.assertIn('.low_ram = { { 0xbab00000ULL, 0x25b00000ULL } },', boards.platforms_text(*boards.load()))
+        for change, reason in (('<0xa0400000 0x6a00000 0xbab00000>', 'pairs <base size>'),
+                               ('<0xa0400000 0x6a02000 0xbab00000 0x25b00000>', 'multiples of 0x4000'),
+                               ('<0xa0400000 0 0xbab00000 0x25b00000>', 'no size 0'),
+                               ('<0xa0400000 0x6a00000 0xfff00000 0x200000>', 'below 4 GB'),
+                               ('<0xbab00000 0x25b00000 0xa0400000 0x6a00000>', 'in order of address'),
+                               ('<0xa0400000 0x1a800000 0xbab00000 0x25b00000>', 'none over another'),
+                               (' '.join(['<'] + ['0x%x 0x4000' % (0x80000000 + i * 0x8000) for i in range(13)]) + '>', 'one to 12 pairs')):
+            path.write_text(plain.replace('\tloader {\n', ram.replace('<0xa0400000 0x6a00000 0xbab00000 0x25b00000>', change.replace('< ', '<'))))
+            self.assertIn(reason, self.problems())
+        path.write_text(plain.replace('\tloader {\n', ram.replace('<0x800000000>', '<0xa0000000>')))
+        self.assertIn('below ram-base', self.problems())
 
     def test_user_space_gets_what_it_is_told_of_each_board(self):
         text = boards.user_boards_text(*boards.load())

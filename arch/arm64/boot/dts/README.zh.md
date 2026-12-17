@@ -108,7 +108,7 @@ tools/boards.py compare renoir --dts device-tree.dts        # a board and its So
 - `board_table.h`，内核的表。启动时内核查找加载器在 `/chosen/darwin-board` 中传来的名字。驱动通过 `hakios_board()`
   取得地址，并在启动前询问 `hakios_board_has(HAKIOS_HAS_...)`（`board/board.h` 列出了各个功能）。不在表中的板子
   没有任何功能：在没有人描述过的机器上，不会碰任何手机的东西。
-- `platforms.h`，加载器的表，包含有 `loader { }` section 的板子。加载器根据它们的 UEFI 报告的帧缓冲地址区分它们。空闲内存不止一块的板子写明最大一块之下的内存（`ram-base`、`ram-gap`、`ram-gap-size`），内核也会得到它。
+- `platforms.h`，加载器的表，包含有 `loader { }` section 的板子。加载器根据它们的 UEFI 报告的帧缓冲地址区分它们。空闲内存不止一块的板子写明最大一块之下的内存（`ram-base`、`ram-gap`、`ram-gap-size`），内核也会得到它。固件不占用的 4 GB 以下内存离其余内存很远，按段写明（`low-ram`）；内核启动时固件认为空闲的每一段都归内核（`ram_below_4g=0`：都不用）。
 - `user_boards.h`，注入 Darwin 进程的库对板子的了解（`screen { }`）。它们从注册表中的 `/chosen/darwin-board` 读取
   板子的名字。
 

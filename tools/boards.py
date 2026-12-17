@@ -66,6 +66,11 @@ class U64(int):
     """A number of up to 64 bits (an address the loader works with), where int means 32."""
 
 
+# loader { low-ram }: at most so many ranges (LOW_RAM_MAX, arch/arm64/boot/src/platform.h), in the kernel's pages
+LOW_RAM_MAX = 12
+LOW_RAM_PAGE = 0x4000
+
+
 # key: (type, required). Types: str, int (32-bit), U64, bool, [int] and so on; a tuple of strings is a choice.
 TSENS_MAX = 8   # HAKIOS_TSENS_MAX (drivers/board/board.h)
 CAMERA_CLOCKS = 8       # HAKIOS_CAMERA_CLOCKS (the same)
@@ -232,7 +237,7 @@ BOARD_SCHEMA = {
                 'write_first': (U64, True)},
     'loader': {'fb_base': (U64, False), 'log_other_cpu': (bool, False), 'uefi_charger': (bool, False),
                'firmware_quiet_at_once': (bool, False), 'usb_restart_after_run': (bool, False),
-               'ram_base': (U64, False), 'ram_gap': (U64, False), 'ram_gap_size': (U64, False)},
+               'ram_base': (U64, False), 'ram_gap': (U64, False), 'ram_gap_size': (U64, False), 'low_ram': ([U64], False)},
     'uefi': {'fd_base': (U64, True), 'fd_size': (int, True), 'header_version': (int, False)},
     'boot': {'fastboot_product': (str, True), 'cpus': (int, True), 'bootargs': ([str], True)},
 }
@@ -679,6 +684,9 @@ def check_table(where, table, schema, problems):
         elif isinstance(kind, tuple):
             if value not in kind:
                 problems.add(where, f'{key} = {value!r}: one of {", ".join(kind)}')
+        elif isinstance(kind, list) and kind[0] is U64:
+            if not isinstance(value, list) or any(type(v) is not int or not 0 <= v <= 0xffffffffffffffff for v in value):
+                problems.add(where, f'{key}: a list of addresses')
         elif isinstance(kind, list):
             if not isinstance(value, list) or any(type(v) is not kind[0] for v in value):
                 problems.add(where, f'{key}: a list of {kind[0].__name__}')
@@ -1243,6 +1251,21 @@ def load(problems=None):
                 problems.add(f'{rel} [loader]', 'ram-base, ram-gap and ram-gap-size are multiples of 0x2000000 (32 MB)')
             if any(ram) and (ram[0] == 0 or bool(ram[1]) != bool(ram[2]) or ram[1] and ram[1] <= ram[0]):
                 problems.add(f'{rel} [loader]', 'ram-base alone, or with ram-gap (above it) and ram-gap-size')
+            low = data['loader'].get('low_ram', [])
+            if 'low_ram' in data['loader'] and isinstance(low, list) and all(type(v) is int for v in low):
+                pairs = list(zip(low[0::2], low[1::2]))
+                if len(low) % 2 or not 0 < len(pairs) <= LOW_RAM_MAX:
+                    # (the loader's table and the kernel's: arch/arm64/boot/src/platform.h, osfmk/arm/arm_init.c)
+                    problems.add(f'{rel} [loader]', f'low-ram: one to {LOW_RAM_MAX} pairs <base size>')
+                elif any(value % LOW_RAM_PAGE for value in low) or any(size == 0 for _, size in pairs):
+                    problems.add(f'{rel} [loader]', "low-ram: bases and sizes are multiples of 0x4000 (the kernel's 16 KB "
+                                                    'page), no size 0')
+                elif any(base + size > 1 << 32 for base, size in pairs):
+                    problems.add(f'{rel} [loader]', 'low-ram: RAM below 4 GB (the window and ram-base are for the rest)')
+                elif any(b[0] < a[0] + a[1] for a, b in zip(pairs, pairs[1:])):
+                    problems.add(f'{rel} [loader]', 'low-ram: in order of address, none over another')
+                elif ram[0] and pairs[-1][0] + pairs[-1][1] > ram[0]:
+                    problems.add(f'{rel} [loader]', 'low-ram: below ram-base')
         cores = soc.get('platform', {}).get('cores')
         if isinstance(cores, int) and not 1 <= cores <= 8:
             # (the loader keeps a table of eight cores' MPIDRs, arch/arm64/boot/src/run.c, and HAKIOS's boards have eight)
@@ -1806,6 +1829,11 @@ def platforms_text(socs, boards):
         for key in ('ram_base', 'ram_gap', 'ram_gap_size'):
             if key in loader:
                 fields.append(f'.{key} = {loader[key]:#x}ULL')
+        low = loader.get('low_ram', [])
+        if low:
+            fields.append('.low_ram = { ' + ', '.join(f'{{ {base:#x}ULL, {size:#x}ULL }}'
+                                                       for base, size in zip(low[0::2], low[1::2])) + ' }')
+            fields.append(f'.low_ram_count = {len(low) // 2}')
         own = board.get('storage')
         if own:
             fields.append(f'.own = {{ .type = {c_guid(own["type_guid"])}, .unique = {c_guid(own["unique_guid"])},\n'
@@ -1890,7 +1918,7 @@ def board_to_boot(boards, name=None):
 # PE_parse_boot_argn falls back on, and kern.bootargs shows): a command line holds 608 bytes with the loader's own words,
 # and a board's whole list on it left a run few to add before the kernel cut the line.
 LOADER_ARGS = ('bootcpu', 'cpus', 'cpumask', 'usb_net', 'battery', 'torch', 'cam', 'gamut', 'ufs', 'ufs_probe',
-               'ufs_write', 'ufs_native', 'loader_return_after', 'loader_stay', 'low_ram', '-v', 'serial', 'rd', 'btmac')
+               'ufs_write', 'ufs_native', 'loader_return_after', 'loader_stay', 'low_ram', 'ram_below_4g', '-v', 'serial', 'rd', 'btmac')
 
 
 def boot_arguments(board, more=()):

@@ -12,6 +12,10 @@ tags yet, so the current work is one section.
   free RAM below it, with a hole in it that the firmware keeps (`loader { ram-base, ram-gap, ram-gap-size }`); the
   loader takes it when the firmware calls all of it free, `low_ram=0` leaves it out. On a OnePlus 10 Pro: 800 MB more.
   Every kernel is linked 1 GB higher for it. ([boards](arch/arm64/boot/dts/README.md))
+- **RAM below 4 GB, far below the kernel's.** A board file can name ranges of RAM below 4 GB that the firmware keeps
+  nothing in (`loader { low-ram }`, up to 12); the loader claims each one the firmware calls free and the kernel takes
+  them as RAM of its own, apart from the rest (`/chosen hakios,low-ram`). `ram_below_4g=0` leaves them out. On a
+  OnePlus 10 Pro: 603 MB more, the memory its UEFI no longer reserves for a hypervisor guest and memory tags.
 - **GPS on an SM8450 (`modem-sm8450`).** A board that lists it and says in its SoC file's `modem { }` where the
   modem's memory and its file buffer are gets the modem started with `modem=1`, its firmware read from the phone's own
   `modem` partition (a FAT volume), and the receiver given to gpsd with XTRA; no data path. Seen on a OnePlus 10 Pro:
