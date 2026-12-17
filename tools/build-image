@@ -81,7 +81,7 @@ TOOLS = ('path', 'mkapfs', 'mu-venv', 'host-disk')
 # Room: the build's files go on the disk of the machine (WSL's disk is a file on the Windows drive, /mnt/c, which
 # grows with it). A build needs about BUILD_GB there and refuses to start when that would leave less than FLOOR_GB
 # free; it keeps the newest KEEP builds and deletes the older ones itself, and a failed build leaves only its logs.
-FLOOR_GB, BUILD_GB, KEEP = 30, 10, 2
+FLOOR_GB, BUILD_GB, KEEP = 30, 8, 2      # (a build leaves about 7.3 GB: the system image 6.9)
 
 
 def say(text):
@@ -444,7 +444,7 @@ def main():
     say('boot_a image built')
 
     # 9. the system image, sapd in it; it ends before the board's write-first block
-    check_room(disk, 8, 'the system image')
+    check_room(disk, 7, 'the system image')
     build.run('system', ['python3', 'darwin/tools/mkimage26.py', '--prune', '--metal', out / 'system.apfs'],
               env=dict(darwin_env, LAUNCHDAEMONS=str(IOS / 'jobs26'), WORK=str(build.work / 'system-tree'),
                        SAPD_DIR=inputs['sapd']['path']))
