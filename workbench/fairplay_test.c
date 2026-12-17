@@ -373,9 +373,9 @@ test_page_keys(void)
 		uint64_t page;
 		const char *hex;
 	} vectors[] = {
-		{ 0, "ab49036bcc15f18e3272742bf50fc204" },
-		{ 17, "6464e6b38a045781e20a71d822144e12" },
-		{ 50996, "8ad4ec5876995139d0d6868a174099e4" },
+		{ 0, "e9b137f2f2f972db93dfb359720ffd92" },
+		{ 17, "96ab91aa1be15c7efb08bea4da2ebb8d" },
+		{ 50996, "73b46dbef2341b1001bbe64da2e1bba7" },
 	};
 	uint8_t wrapped[16], key[16];
 
@@ -594,7 +594,7 @@ test_load_and_decrypt(void)
 
 	/* Page 17 decrypted with the independently computed page key. */
 	{
-		const char *pk_hex = "6464e6b38a045781e20a71d822144e12";
+		const char *pk_hex = "96ab91aa1be15c7efb08bea4da2ebb8d";
 
 		for (int j = 0; j < 16; j++) {
 			unsigned v;

@@ -400,7 +400,7 @@ fp_finish(const uint8_t in[16], uint8_t out[16])
 	for (size_t r = 0; r < 4; r++) {
 		for (size_t pair = 0; pair < 4; pair++) {
 			uint32_t mixed = src[selectors[r][pair][0]] + src[selectors[r][pair][1]];
-			uint32_t x = mixed * mixed ^ (mixed >> 16) ^ round_constants[r];
+			uint32_t x = mixed * mixed ^ (mixed >> 16) ^ round_constants[pair];
 
 			dst[pair * 2] = x & 0xffffu;
 			dst[pair * 2 + 1] = x >> 16;
