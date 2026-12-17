@@ -348,6 +348,27 @@ low_ram(void)
 	CHECK(claim_low_ram(LOW_BASE, LOW_GAP, LOW_GAP_SIZE) == 1 && claim_count == 5, "the next run has it without another claim");
 }
 
+/*
+ * The hole as the RAM bank has it (IOS27-RAM-PLAN.md task 2): the firmware no longer reserves 0x830000000-0x83af00000,
+ * and only the 81 MB past the bank's end is not RAM. A hole in 16 KB pages, not 32 MB blocks: claimed all the same.
+ */
+static void
+low_ram_with_a_page_hole(void)
+{
+	range(EfiConventionalMemory, LOW_BASE, 0x83af00000ULL);
+	range(EfiConventionalMemory, 0x840000000ULL, 0x841000000ULL);
+	range(EfiConventionalMemory, 0x841000000ULL, 0x842000000ULL);
+	range(0, 0x97e000000ULL, 0x980000000ULL);
+	range(EfiConventionalMemory, 0x842000000ULL, 0x97e000000ULL);
+	CHECK(choose() == 1 && win_base == 0x842000000ULL, "%#llx", (unsigned long long)win_base);
+	sound();
+	CHECK(claim_low_ram(LOW_BASE, 0x83af00000ULL, 0x5100000ULL) == 1, "taken: %s", said);
+	CHECK((win_base - LOW_BASE - low_ram_gap_size) >> 20 == 975, "975 MB of it for the kernel");
+	CHECK(low_ram_gap == 0x83af00000ULL && low_ram_gap_size == 0x5100000ULL, "and kept");
+	CHECK(claim_count == 5 && claims[2].at == LOW_BASE && claims[2].pages == 0x3af00 && claims[3].at == 0x840000000ULL,
+	    "three claims: %u", claim_count);
+}
+
 /* no hole named: one range up to the window */
 static void
 low_ram_without_a_gap(void)
@@ -366,7 +387,8 @@ low_ram_that_does_not_fit(void)
 	static const uint64_t odd[][3] = {
 		{ 0, 0, 0 }, { LOW_BASE + 0x1000, LOW_GAP, LOW_GAP_SIZE }, { LOW_GAP, LOW_BASE, LOW_GAP_SIZE },
 		{ LOW_BASE, LOW_GAP, 0x20000000ULL }, { LOW_BASE, 0x850000000ULL, LOW_GAP_SIZE }, { 0x700000000ULL, LOW_GAP, LOW_GAP_SIZE },
-		{ LOW_BASE, LOW_GAP, ~0ULL & ~(BASE_ALIGN - 1) }, { 0x842000000ULL, 0, 0 },
+		{ LOW_BASE, LOW_GAP, ~0ULL & ~(BASE_ALIGN - 1) }, { 0x842000000ULL, 0, 0 }, { LOW_BASE + 0x4000, LOW_GAP, LOW_GAP_SIZE },
+		{ LOW_BASE, LOW_GAP + 0x1000, LOW_GAP_SIZE }, { LOW_BASE, LOW_GAP, LOW_GAP_SIZE - 0x1000 },
 	};
 
 	split_ram();
@@ -553,7 +575,8 @@ main(int argc, char **argv)
 		{ "longer_descriptors", longer_descriptors }, { "nothing_free", nothing_free }, { "firmware_says_no", firmware_says_no },
 		{ "no_low_memory", no_low_memory }, { "forced_base", forced_base }, { "up_to_the_payload", up_to_the_payload },
 		{ "payload_in_the_middle", payload_in_the_middle }, { "ends_in_the_payload", ends_in_the_payload }, { "memory_map_said", memory_map_said },
-		{ "low_ram", low_ram }, { "low_ram_without_a_gap", low_ram_without_a_gap }, { "low_ram_in_use", low_ram_in_use },
+		{ "low_ram", low_ram }, { "low_ram_with_a_page_hole", low_ram_with_a_page_hole },
+		{ "low_ram_without_a_gap", low_ram_without_a_gap }, { "low_ram_in_use", low_ram_in_use },
 		{ "low_ram_that_does_not_fit", low_ram_that_does_not_fit }, { "low_ram_claim_refused", low_ram_claim_refused },
 		{ "ram_below_4g", ram_below_4g }, { "ram_below_4g_some_left_out", ram_below_4g_some_left_out },
 		{ "ram_below_4g_claim_refused", ram_below_4g_claim_refused }, { "ram_below_4g_none", ram_below_4g_none },

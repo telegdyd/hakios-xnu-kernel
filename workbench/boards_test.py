@@ -1472,7 +1472,7 @@ class Generate(Sandbox):
         text = boards.platforms_text(*boards.load())
         for expected in ('.ram_base = 0x800000000ULL,', '.ram_gap = 0x830000000ULL,', '.ram_gap_size = 0x10000000ULL,'):
             self.assertIn(expected, text)
-        for change, reason in ((('<0x830000000>', '<0x831000000>'), 'multiples of 0x2000000'), (('<0x830000000>', '<0x7e0000000>'), 'ram-base alone'),
+        for change, reason in ((('<0x830000000>', '<0x830001000>'), 'multiple of 0x2000000'), (('<0x800000000>', '<0x801000000>'), 'multiple of 0x2000000'), (('<0x830000000>', '<0x7e0000000>'), 'ram-base alone'),
                                (('\t\tram-gap-size = <0x10000000>;\n', ''), 'ram-base alone'),
                                (('\t\tram-base = /bits/ 64 <0x800000000>;\n', ''), 'ram-base alone')):
             path.write_text(plain.replace('\tloader {\n', ram.replace(*change)))

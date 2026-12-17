@@ -155,7 +155,9 @@ choose_window(const struct payload_info *pi)
 /*
  * The board's free RAM below the window (BASE up to it, but for the GAP_SIZE bytes at GAP), claimed for the kernel too. All
  * of it or none: a firmware that has something of its own there leaves the kernel with the window alone, as a board that
- * names none. A range may lie in several of the firmware's descriptors, each of which is claimed by itself.
+ * names none. A range may lie in several of the firmware's descriptors, each of which is claimed by itself. BASE starts a
+ * 32 MB block, as the window does (the kernel's physical base); the hole is in 16 KB pages, the kernel's, which maps the
+ * two sides by themselves.
  */
 static int
 claim_low_ram(uint64_t base, uint64_t gap, uint64_t gap_size)
@@ -175,7 +177,7 @@ claim_low_ram(uint64_t base, uint64_t gap, uint64_t gap_size)
 	if (gap_size == 0) {
 		gap = win_base;
 	}
-	if (((base | gap | gap_size) & (BASE_ALIGN - 1)) != 0 || base >= gap || gap > win_base || gap_size > win_base - gap ||
+	if ((base & (BASE_ALIGN - 1)) != 0 || ((gap | gap_size) & (LOW_RAM_PAGE - 1)) != 0 || base >= gap || gap > win_base || gap_size > win_base - gap ||
 	    win_base + win_size - base > MAX_MEM_SIZE) {
 		print("RAM from %x, but for %x bytes at %x, does not go with a window at %x: not used\n", base, gap_size, gap, win_base);
 		return 0;

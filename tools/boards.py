@@ -1246,9 +1246,11 @@ def load(problems=None):
                 problems.add(rel, 'soc.dtsi [platform]: io_base must not be 0 (XNU then takes the '
                                   'machine for one without a SoC)')
             ram = [data['loader'].get(key, 0) for key in ('ram_base', 'ram_gap', 'ram_gap_size')]
-            if any(value % 0x2000000 for value in ram):
-                # (the kernel maps its memory in blocks of that size: arch/arm64/boot/src/window.c, claim_low_ram())
-                problems.add(f'{rel} [loader]', 'ram-base, ram-gap and ram-gap-size are multiples of 0x2000000 (32 MB)')
+            if ram[0] % 0x2000000 or any(value % LOW_RAM_PAGE for value in ram[1:]):
+                # (the kernel's physical base starts a block of that size; it maps the hole's two sides page by page:
+                # arch/arm64/boot/src/window.c, claim_low_ram())
+                problems.add(f'{rel} [loader]', 'ram-base is a multiple of 0x2000000 (32 MB), ram-gap and ram-gap-size '
+                                                "of 0x4000 (the kernel's 16 KB page)")
             if any(ram) and (ram[0] == 0 or bool(ram[1]) != bool(ram[2]) or ram[1] and ram[1] <= ram[0]):
                 problems.add(f'{rel} [loader]', 'ram-base alone, or with ram-gap (above it) and ram-gap-size')
             low = data['loader'].get('low_ram', [])
