@@ -37,5 +37,7 @@ small  line   /etc/rc.jobs  /usr/local/sapd >> /var/sapd.log &
 # Battery usage (Settings > Battery)
 system file   /System/Library/LaunchDaemons/com.apple.PerfPowerServices.plist
 
-# A new data volume starts with the setup assistant: no "setup done" state in the image
+# A new data volume starts with the setup assistant: no "setup done" state in the image, and the assistant itself
+# (Hello's swipe up launches it; without it the lock screen stays, as on 2026-12-17)
+system file   /Applications/Setup.app/Setup
 small  absent /var/mobile/Library/Preferences/com.apple.purplebuddy.plist
