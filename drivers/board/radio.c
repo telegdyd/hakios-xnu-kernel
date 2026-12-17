@@ -299,24 +299,15 @@ tcs_dump(const char *why)
 	    tcs_slot, why, v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8]);
 }
 
-/* ON only: voltage at resource+0, then enable=1 at resource+4. Never votes a rail off. */
+/* ON only: voltage at resource+0, then enable=1 at resource+4. Never votes a rail off.
+ * Called with the slot's IRQ_ENABLE bit set (vote_slot). */
 static int
-vote_slot(unsigned index)
+vote_send(unsigned index)
 {
 	unsigned address = rails[index].address, count = 2;
 	unsigned offsets[2] = { 0, 4 }, values[2] = { rails[index].mv, 1 };
 	unsigned irq, idle, status, mask = (1u << count) - 1;
 
-	if (!tcs_owned || tcs_poisoned) return EBUSY;
-	/* Quarantine even if the reuse check below refuses the slot: the rail vote this caller asked
-	 * for must not be tried again through a later transition after an uncertain transaction. */
-	tcs_poisoned = true;
-	int ready = tcs_idle(TCS_SLOT);
-	if (ready) { tcs_dump("not reusable"); return ready; }
-	CHECK(tcs_sync(TCS(0x14), 0));
-	CHECK(tcs_sync(TCS(0x1c), 0));
-	CHECK(tcs_sync(TCS(0x10), 0));
-	CHECK(wr(rsc + tcs_base + 8, TCS_BIT));
 	CHECK(rd(rsc + tcs_base + 4, &irq));
 	if (irq & TCS_BIT) return EIO;
 	for (unsigned c = 0; c < count; c++) {
@@ -327,8 +318,7 @@ vote_slot(unsigned index)
 	CHECK(tcs_sync(TCS(0x10), mask));
 	CHECK(tcs_sync(TCS(0x1c), mask));
 	CHECK(tcs_sync(TCS(0x14), 1u << 16));
-	/* IRQ completion status is polled; do not modify the shared IRQ-enable word.
-	 * IRQ_STATUS is latched independently of IRQ_ENABLE (rpmh-rsc layout). */
+	/* Completion is polled in IRQ_STATUS, which latches only for this slot's IRQ_ENABLE bit. */
 	CHECK(wr(rsc + TCS(0x14), (1u << 16) | (1u << 24)));
 	bool done = false;
 	for (unsigned us = 0; us < 100000; us += 50) {
@@ -349,6 +339,36 @@ vote_slot(unsigned index)
 	CHECK(wr(rsc + tcs_base + 8, TCS_BIT));
 	tcs_poisoned = false;
 	return 0;
+}
+
+/*
+ * One rail's vote through the owned slot, under hakios_rsc_lock. The sequencer latches a slot's
+ * IRQ_STATUS bit only while its IRQ_ENABLE bit is set (Linux rpmh-rsc enable_tcs_irq() for an
+ * active TCS; board/rpmh.h does the same for TCS 0); without it a finished vote looks unfinished.
+ * The bit is set for the transaction and the shared word put back as found; the GIC line stays
+ * masked, as for rpmh.h's TCS 0.
+ */
+static int
+vote_slot(unsigned index)
+{
+	unsigned irq_enable;
+	int error;
+
+	if (!tcs_owned || tcs_poisoned) return EBUSY;
+	/* Quarantine even if the reuse check below refuses the slot: the rail vote this caller asked
+	 * for must not be tried again through a later transition after an uncertain transaction. */
+	tcs_poisoned = true;
+	int ready = tcs_idle(TCS_SLOT);
+	if (ready) { tcs_dump("not reusable"); return ready; }
+	CHECK(tcs_sync(TCS(0x14), 0));
+	CHECK(tcs_sync(TCS(0x1c), 0));
+	CHECK(tcs_sync(TCS(0x10), 0));
+	CHECK(wr(rsc + tcs_base + 8, TCS_BIT));
+	CHECK(rd(rsc + tcs_base + 0, &irq_enable));
+	CHECK(wr(rsc + tcs_base + 0, irq_enable | TCS_BIT));
+	error = vote_send(index);
+	if (wr(rsc + tcs_base + 0, irq_enable) && !error) error = EIO;
+	return error;
 }
 
 static bool
@@ -551,16 +571,22 @@ out:
 	return error;
 }
 
+/* Under the transition lock: a transition in flight (the other half's up) marks its vote's
+ * slot and rail uncertain until RPMh answers; only a finished transition's state is reported. */
 int
 hakios_radio_down_status(unsigned mask)
 {
+	int error = 0;
+
 	if (!mask || (mask & ~HAKIOS_RADIO_ALL)) return EINVAL;
 	if (radio_terminal()) return 0; /* quiesce forced both enables low; normal use is refused */
-	if (uncertain || xo_uncertain || tcs_poisoned) return EIO;
-	for (unsigned i = 0; i < RAIL_COUNT; i++)
-		if (rails[i].uncertain) return EIO;
-	if (owners & mask) return EBUSY;
-	return 0;
+	lck_mtx_lock(&transition_lock);
+	if (radio_terminal()) goto out;
+	if (uncertain || xo_uncertain || tcs_poisoned || rails_uncertain()) error = EIO;
+	else if (owners & mask) error = EBUSY;
+out:
+	lck_mtx_unlock(&transition_lock);
+	return error;
 }
 
 void
