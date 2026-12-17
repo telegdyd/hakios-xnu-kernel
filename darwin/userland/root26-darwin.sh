@@ -262,6 +262,10 @@ sed_inplace -e 's|^l\t/usr/share/zoneinfo\t/private/var/db/timezone/zoneinfo$|l\
 # userland/userland/src/inject_sb.c); a data volume that has been through it keeps its own.
 cp -r "$US/var" "$T/var"
 rm -f "$T/var/mobile/Library/Preferences/com.apple.purplebuddy.plist"
+# ... nor the iOS 16 port's wirelessdisplay_max_count=0 (com.apple.coremedia): with it backboardd never starts its
+# virtual display service (com.apple.backboardd.virtualframebuffer), and the setup assistant's screen in SpringBoard
+# waits for that service forever, holding a lock its main thread needs ("Setting Language..." froze)
+rm -f "$T/var/mobile/Library/Preferences/com.apple.coremedia.plist"
 printf 'd\t755\t0\t0\t/private/var/root/Library/Preferences/ByHost\nd\t755\t501\t501\t/private/var/mobile/Library/Preferences/ByHost\n' >> "$T/etc/var.skel"
 (cd "$T/var" && find . -type f | sed 's|^\./||' | sort) | while read -r f; do
 	case $f in mobile/*) owner=501 ;; *) owner=0 ;; esac

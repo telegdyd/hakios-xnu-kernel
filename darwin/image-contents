@@ -41,3 +41,7 @@ system file   /System/Library/LaunchDaemons/com.apple.PerfPowerServices.plist
 # (Hello's swipe up launches it; without it the lock screen stays, as on 2026-12-17)
 system file   /Applications/Setup.app/Setup
 small  absent /var/mobile/Library/Preferences/com.apple.purplebuddy.plist
+
+# backboardd serves the virtual (AirPlay) displays, as on an iPhone: the setup assistant's screen in SpringBoard waits
+# on that service, and froze at "Setting Language..." while the old port's wirelessdisplay_max_count=0 stopped it
+small  absent /var/mobile/Library/Preferences/com.apple.coremedia.plist
