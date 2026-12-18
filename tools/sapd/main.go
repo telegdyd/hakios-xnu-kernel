@@ -79,11 +79,12 @@ func openKeyring() (keyring.Keyring, error) {
 	if ring != nil {
 		return ring, nil
 	}
+	// sapd's state belongs on the data volume, which is writable. The image's
+	// HOME (/usr/local/sapd-home) is read-only, so a fallback there silently
+	// loses the anisette state on every write and provisions a new MID each time.
 	dir := "/private/var/local/sapd/ipatool-keyring"
-	if _, err := os.Stat(dir); err != nil {
-		if home, err2 := os.UserHomeDir(); err2 == nil {
-			dir = filepath.Join(home, ".ipatool")
-		}
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return nil, err
 	}
 	pass := os.Getenv("SAPD_KEYRING_PASSPHRASE")
 	if pass == "" {

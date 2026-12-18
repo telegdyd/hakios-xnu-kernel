@@ -1350,6 +1350,44 @@ hook_aps_in_akd(void)
 	}
 }
 
+/*
+ * Piggybacking hands the 2FA code to Apple's circle/proximity handshake over push instead of
+ * submitting it with the account request. There is no circle/proximity channel here (no push
+ * token, no NEARBY handshake), so every code entered is rejected with "no handshake has been
+ * completed" and the prompt starts again. Force the legacy verification-code path by saying the
+ * server response does not allow piggybacking.
+ */
+static bool g_hooked_piggybacking = false;
+static BOOL
+imp_allow_piggybacking_no(id self, SEL _cmd)
+{
+	(void)self; (void)_cmd;
+	return NO;
+}
+
+static void
+hook_piggybacking_in_akd(void)
+{
+	if (g_hooked_piggybacking) return;
+	Class cls = objc_getClass("AKAuthenticationServerResponse");
+	if (!cls) return;
+	static const char * const sels[] = {
+		"allowPiggybacking",
+		"allowPiggybackingPresence",
+		"allowPiggybackingNonConnectableAdvertising",
+	};
+	int hooked = 0;
+	for (unsigned i = 0; i < sizeof(sels) / sizeof(sels[0]); i++) {
+		Method m = class_getInstanceMethod(cls, sel_registerName(sels[i]));
+		if (m) {
+			method_setImplementation(m, (IMP)imp_allow_piggybacking_no);
+			say("swizzled -[AKAuthenticationServerResponse %s] -> NO\n", sels[i]);
+			hooked++;
+		}
+	}
+	if (hooked > 0) g_hooked_piggybacking = true;
+}
+
 static bool g_hooked_rui = false;
 static void
 hook_remoteui_delegate(void)
@@ -1496,7 +1534,10 @@ on_image_added(const struct mach_header *hdr, intptr_t slide)
 		hook_remoteui_delegate();
 		hook_appstore_observer();
 	} else {
-		if (pn && strcmp(pn, "akd") == 0) hook_aps_in_akd();
+		if (pn && strcmp(pn, "akd") == 0) {
+			hook_aps_in_akd();
+			hook_piggybacking_in_akd();
+		}
 		scan_and_hook();
 	}
 }
@@ -1633,6 +1674,7 @@ hakios_anisette_init(void)
 			}
 		}
 		if (strcmp(pn, "akd") == 0) {
+			hook_piggybacking_in_akd();
 			Class plCls = objc_getClass("NSPropertyListSerialization");
 			if (plCls) {
 				Method mp = class_getClassMethod(plCls, sel_registerName("propertyListWithData:options:format:error:"));
