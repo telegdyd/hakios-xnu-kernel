@@ -7862,8 +7862,40 @@ new_afterUpdating(id self, SEL cmd, void *storefront)
  * is the finished one.
  */
 static id (*old_accountForMediaType)(id, SEL, void *, BOOL);
+static id answer_accountForMediaType(id self, SEL cmd, void *media_type, BOOL update_storefront);
+
+/*
+ * Never twice on one thread. Our answer asks -ams_localiTunesAccount for the account, and on iOS 27 that is
+ * itself AMS's -ams_localiTunesAccountForAccountMediaType:, which comes back here: with no local account yet
+ * (every new data volume) the two called each other until amsaccountsd's stack ran out -- signal 11 at
+ * every launch, so Setup's Data & Privacy step waited forever for a local account nobody could make. The
+ * inner call is AMS's own, which makes the local account as on an iPhone.
+ */
+static __thread unsigned in_accountForMediaType;
+
 static id
 new_accountForMediaType(id self, SEL cmd, void *media_type, BOOL update_storefront)
+{
+	id answer;
+
+	if (in_accountForMediaType != 0 && old_accountForMediaType != NULL) {
+		static bool said;
+
+		if (!said) {
+			said = true;
+			say("hakios: store: _ams_localiTunesAccountForAccountMediaType: asked again from inside our "
+			    "answer: left to AMS itself\n");
+		}
+		return old_accountForMediaType(self, cmd, media_type, update_storefront);
+	}
+	in_accountForMediaType++;
+	answer = answer_accountForMediaType(self, cmd, media_type, update_storefront);
+	in_accountForMediaType--;
+	return answer;
+}
+
+static id
+answer_accountForMediaType(id self, SEL cmd, void *media_type, BOOL update_storefront)
 {
 	Class promise_class = objc_getClass("AMSPromise");
 	id account, promise;
