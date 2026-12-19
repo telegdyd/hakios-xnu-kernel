@@ -892,6 +892,58 @@ rpmh_votes_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unuse
 SYSCTL_PROC(_kern_hakios, OID_AUTO, rpmh_votes, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0, rpmh_votes_sysctl, "A",
     "diag: this DRV's ARC and RPMh clock votes read back from RPMh, and each ARC's levels");
 
+/*
+ * kern.hakios.rpmh_vrm_votes: this DRV's own vote on each PMIC rail RPMh manages (the stock device tree's
+ * rpmh-regulator resources), read back: voltage, enable, mode. A rail on in the PMIC that no driver here
+ * votes for, with our vote on, is the boot loader's vote left standing; with ours off, another subsystem's.
+ * Over sweetd's 4 KB: read it with the phone's own sysctl.
+ */
+static const char *const rpmh_vrm_names[] = {
+	"smpb10", "smpb11", "smpb12", "ldob1", "ldob2", "ldob3", "ldob5", "ldob6", "ldob7", "ldob9",
+	"smpc1", "smpc10", "ldoc1", "ldoc2", "ldoc3", "ldoc4", "ldoc5", "ldoc6", "ldoc7", "ldoc8", "ldoc9",
+	"ldoc10", "ldoc11", "ldoc12", "ldoc13", "bobc1", "ldod1", "smpe1", "smpe2", "smpe3", "ldoe1", "ldoe2",
+	"ldoe3", "ldoe4", "ldoe5", "ldoe6", "ldoe7", "ldof1", "ldof2", "ldof4", "ldof5", "ldof6", "smph3", "ldoh2",
+	"ldoh3", "ldoh4",
+};
+
+static int
+rpmh_vrm_votes_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+{
+	static char text[6144];
+	int at = 0;
+
+	if (req->newptr != USER_ADDR_NULL) {
+		return EPERM;
+	}
+	if (req->oldptr == USER_ADDR_NULL) {
+		return SYSCTL_OUT(req, text, sizeof(text));
+	}
+	if (rsc_base == 0) {
+		return ENODEV;
+	}
+	at += snprintf(text + at, sizeof(text) - (size_t)at, "this DRV's (APSS) votes on the PMIC rails, read back: mV, enable, mode\n");
+	for (unsigned i = 0; i < sizeof(rpmh_vrm_names) / sizeof(rpmh_vrm_names[0]) && at < (int)sizeof(text) - 100; i++) {
+		uint16_t levels[16];
+		unsigned n = 0, kind = 0;
+		uint32_t address = rpmh_db_find(rpmh_vrm_names[i], levels, &n, &kind), mv = 0, en = 0, mode = 0, status = 0;
+		bool ok;
+
+		if (address == 0 || kind != CMD_DB_VRM) {
+			at += snprintf(text + at, sizeof(text) - (size_t)at, "%s: not a VRM in cmd-db\n", rpmh_vrm_names[i]);
+			continue;
+		}
+		rsc_lock();
+		ok = rpmh_read(address, &mv, &status) && rpmh_read(address + 4u, &en, &status) &&
+		    rpmh_read(address + 8u, &mode, &status);
+		rsc_unlock();
+		at += snprintf(text + at, sizeof(text) - (size_t)at, "%-7s %#x: %s%u mV enable %u mode %u\n", rpmh_vrm_names[i],
+		    address, ok ? "" : "(NO ANSWER) ", mv & 0x1fffu, en & 1u, mode & 7u);
+	}
+	return SYSCTL_OUT(req, text, strlen(text) + 1);
+}
+SYSCTL_PROC(_kern_hakios, OID_AUTO, rpmh_vrm_votes, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0,
+    rpmh_vrm_votes_sysctl, "A", "diag: this DRV's votes on the PMIC rails RPMh manages, read back (mV, enable, mode)");
+
 static bool
 gcc_map(void)
 {
