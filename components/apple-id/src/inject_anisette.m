@@ -6,6 +6,7 @@
  * HAKIOS_ANISETTE_URL in /var/hakios-store.conf), bypassing adid / FairPlayIOKit (-43004).
  */
 #import <Foundation/Foundation.h>
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <os/log.h>
@@ -25,6 +26,8 @@
 
 #define DEFAULT_ANISETTE_URL "http://127.0.0.1:8099/anisette"
 #define DEFAULT_AMD_URL "http://127.0.0.1:8099/amd"
+#define SAPD_URL "http://127.0.0.1:8099"
+#define DEFAULT_GUID @"02484B494F53"	/* sapd's own, config.HardwareID */
 #define DEFAULT_STORE_UA @"Configurator/2.21 (Macintosh; OS X 27.0.1; 26A434) AppleWebKit/0625.2.5.11.6"
 
 static os_unfair_lock g_lock = OS_UNFAIR_LOCK_INIT;
@@ -413,6 +416,51 @@ gunzip_data(NSData *inData)
 	return inData;
 }
 
+/* One request to sapd; its status, and its body in *out. */
+static long
+sapd_call(const char *path, NSString *method, NSData *body, double seconds, NSData *__autoreleasing *out)
+{
+	NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:[NSString stringWithFormat:@"%s%s", SAPD_URL, path]]];
+	req.HTTPMethod = method;
+	req.HTTPBody = body;
+	req.timeoutInterval = seconds;
+	__block long code = 0;
+	__block NSData *got = nil;
+	dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+	NSURLSession *sess = [NSURLSession sessionWithConfiguration:[NSURLSessionConfiguration ephemeralSessionConfiguration]];
+	[[sess dataTaskWithRequest:req completionHandler:^(NSData *d, NSURLResponse *r, NSError *e) {
+		(void)e;
+		code = [r isKindOfClass:[NSHTTPURLResponse class]] ? ((NSHTTPURLResponse *)r).statusCode : 0;
+		got = d;
+		dispatch_semaphore_signal(sem);
+	}] resume];
+	dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)((seconds + 5) * NSEC_PER_SEC)));
+	[sess finishTasksAndInvalidate];
+	if (out) *out = got;
+	return code;
+}
+
+/* The device the store is told about: the one sapd makes its proofs for, or the proof does not match the request. */
+static NSString *
+store_guid(void)
+{
+	static os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
+	static NSString *known;
+	os_unfair_lock_lock(&lock);
+	NSString *guid = known;
+	os_unfair_lock_unlock(&lock);
+	if (guid) return guid;
+	NSData *d = nil;
+	if (sapd_call("/guid", @"GET", nil, 90.0, &d) == 200 && d.length == 12) {
+		guid = [[NSString alloc] initWithData:d encoding:NSASCIIStringEncoding];
+	}
+	if (!guid) return DEFAULT_GUID;
+	os_unfair_lock_lock(&lock);
+	known = guid;
+	os_unfair_lock_unlock(&lock);
+	return guid;
+}
+
 static NSDictionary *
 load_store_session(void)
 {
@@ -451,7 +499,7 @@ load_store_session(void)
 			if (dsid.length > 0 && (pw.length > 0 || ckParts.count > 0)) {
 				NSMutableDictionary *res = [NSMutableDictionary dictionaryWithDictionary:@{
 					@"dsid": dsid,
-					@"guid": @"00155DB4023A",
+					@"guid": store_guid(),
 				}];
 				if (pw.length > 0) {
 					res[@"x_token"] = pw;
@@ -524,6 +572,77 @@ sapd_sign_b64(NSData *body)
 	return sig ? [sig base64EncodedStringWithOptions:0] : nil;
 }
 
+/*
+ * The store's own anisette (AMSAnisette type 2, X-Apple-AMD). auth/v1/native answers a device it does not know with
+ * X-Apple-AMD-Action "SP" and a challenge: AMS provisions through adid, which cannot finish it here, and the sign-in
+ * ends without a word. sapd provisions instead; AMS is given the retry action its own code gives, and sends the
+ * request again, which align_store_request then puts the proof on.
+ */
+#define ANISETTE_STORE 2
+
+static id
+ams_retry_action(const char *identifier)
+{
+	Class cls = objc_getClass("AMSURLAction");
+	id act = cls ? ((id (*)(id, SEL))objc_msgSend)((id)cls, sel_registerName("retryAction")) : nil;
+	void *sym = dlsym(RTLD_DEFAULT, identifier);
+	NSString *name = sym ? *(NSString *const __unsafe_unretained *)sym : nil;
+	if (act && name) ((void (*)(id, SEL, id))objc_msgSend)(act, sel_registerName("setRetryIdentifier:"), name);
+	return act;
+}
+
+static id (*orig_ams_provision)(id, SEL, id, long long, id, id);
+static id
+hook_ams_provision(id self, SEL _cmd, id data, long long type, id account, id bag)
+{
+	if (type != ANISETTE_STORE) return orig_ams_provision(self, _cmd, data, type, account, bag);
+	NSData *body = [data isKindOfClass:[NSData class]] ? [(NSData *)data base64EncodedDataWithOptions:0]
+	    : [[data description] dataUsingEncoding:NSUTF8StringEncoding];
+	NSData *why = nil;
+	long code = sapd_call("/amd-provision", @"POST", body, 240.0, &why);
+	if (code == 204) {
+		say("store anisette provisioned by sapd, the request goes again\n");
+		return ams_retry_action("AMSURLActionRetryIdAnisetteSP");
+	}
+	NSString *text = why.length ? [[NSString alloc] initWithData:why encoding:NSUTF8StringEncoding] : nil;
+	say("store anisette provisioning failed: status=%ld %s\n", code, text.UTF8String ?: "");
+	NSError *err = [NSError errorWithDomain:@"HakiosStoreAnisette" code:code
+	    userInfo:@{NSLocalizedDescriptionKey: text ?: @"sapd did not answer"}];
+	return ((id (*)(id, SEL, id))objc_msgSend)((id)objc_getClass("AMSURLAction"), sel_registerName("actionWithError:"), err);
+}
+
+static id (*orig_ams_erase)(id, SEL, long long, id);
+static id
+hook_ams_erase(id self, SEL _cmd, long long type, id account)
+{
+	if (type == ANISETTE_STORE) {
+		say("store anisette erased: sapd status=%ld\n", sapd_call("/amd-erase", @"POST", nil, 90.0, NULL));
+	}
+	return orig_ams_erase(self, _cmd, type, account);
+}
+
+static void
+hook_ams_anisette(void)
+{
+	static os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
+	Class cls = objc_getClass("AMSAnisette");
+	if (!cls) return;
+	Method mp = class_getClassMethod(cls, sel_registerName("_provisionMachineWithActionData:type:account:bag:"));
+	Method me = class_getClassMethod(cls, sel_registerName("_eraseProvisioningForType:account:"));
+	os_unfair_lock_lock(&lock);
+	bool first = orig_ams_provision == NULL && mp != NULL;
+	if (first) {
+		orig_ams_provision = (id (*)(id, SEL, id, long long, id, id))method_getImplementation(mp);
+		method_setImplementation(mp, (IMP)hook_ams_provision);
+	}
+	if (orig_ams_erase == NULL && me != NULL) {
+		orig_ams_erase = (id (*)(id, SEL, long long, id))method_getImplementation(me);
+		method_setImplementation(me, (IMP)hook_ams_erase);
+	}
+	os_unfair_lock_unlock(&lock);
+	if (first) say("hooked +[AMSAnisette _provisionMachineWithActionData:type:account:bag:] (erase %d)\n", me != NULL);
+}
+
 static __thread bool g_in_internal = false;
 static time_t g_last_auth_ok = 0;
 
@@ -544,6 +663,7 @@ align_store_request(NSURLRequest *req)
 	bool isPdEnt = ([host isEqualToString:@"pd.itunes.apple.com"] ||
 	                [host isEqualToString:@"entitlements.itunes.apple.com"]);
 	if (!isBuy && !isAuth && !isPdEnt) return nil;
+	hook_ams_anisette();	/* (AMS is loaded by now, and no answer has come yet) */
 
 	NSMutableURLRequest *m = [req mutableCopy];
 	/* Align auth.itunes.apple.com/auth/v1/native to Configurator/2.21 + matching guid + StoreAMD + ActionSignature */
@@ -564,7 +684,7 @@ align_store_request(NSURLRequest *req)
 			}
 			NSDictionary *sess = load_store_session();
 			NSString *guid = [sess[@"guid"] isKindOfClass:[NSString class]] && [sess[@"guid"] length] > 0
-			    ? sess[@"guid"] : @"00155DB4023A";
+			    ? sess[@"guid"] : store_guid();
 			say("auth/v1/native plist keys=%s origGuid=%s -> guid=%s\n",
 			    [[bd.allKeys componentsJoinedByString:@","] UTF8String] ?: "",
 			    [bd[@"guid"] description].UTF8String ?: "nil",
@@ -601,7 +721,7 @@ align_store_request(NSURLRequest *req)
 		[m setValue:DEFAULT_STORE_UA forHTTPHeaderField:@"User-Agent"];
 		NSDictionary *sess = load_store_session();
 		NSString *qguid = [sess[@"guid"] isKindOfClass:[NSString class]] && [sess[@"guid"] length] > 0
-		    ? sess[@"guid"] : @"00155DB4023A";
+		    ? sess[@"guid"] : store_guid();
 		if (isBuy && m.URL.query.length > 0 && [m.URL.query containsString:@"guid="]) {
 			NSURLComponents *uc = [NSURLComponents componentsWithURL:m.URL resolvingAgainstBaseURL:NO];
 			NSMutableArray *items = [NSMutableArray array];
@@ -661,7 +781,7 @@ align_store_request(NSURLRequest *req)
 			NSString *adamId = [bd[@"salableAdamId"] description];
 			NSDictionary *sess = load_store_session();
 			NSString *guid = [sess[@"guid"] isKindOfClass:[NSString class]] && [sess[@"guid"] length] > 0
-			    ? sess[@"guid"] : @"00155DB4023A";
+			    ? sess[@"guid"] : store_guid();
 			NSString *dlSf = [sess[@"storefront_download"] isKindOfClass:[NSString class]] && [sess[@"storefront_download"] length] > 0
 			    ? sess[@"storefront_download"] : nil;
 			if (!dlSf.length) {
@@ -1019,7 +1139,7 @@ hook_ams_decode(id self, SEL _cmd, id res, NSError *__autoreleasing *err)
 							g_in_internal = false;
 						}
 					}
-					NSMutableDictionary *live = [NSMutableDictionary dictionaryWithDictionary:@{@"dsid": dsid, @"guid": @"00155DB4023A"}];
+					NSMutableDictionary *live = [NSMutableDictionary dictionaryWithDictionary:@{@"dsid": dsid, @"guid": store_guid()}];
 					if (pt.length > 0) live[@"x_token"] = pt;
 					if ([resp isKindOfClass:[NSHTTPURLResponse class]]) {
 						NSDictionary *rh = ((NSHTTPURLResponse *)resp).allHeaderFields;
@@ -1080,13 +1200,13 @@ hook_ams_didRecvResp(id self, SEL _cmd, NSURLSession *sess, NSURLSessionDataTask
 		NSDictionary *hdrs = [resp isKindOfClass:[NSHTTPURLResponse class]] ? ((NSHTTPURLResponse *)resp).allHeaderFields : nil;
 		say("AMS resp status=%ld url=%s amdAction=%s hdrKeys=%s\n", sc,
 		    task.originalRequest.URL.absoluteString.UTF8String ?: "?",
-		    [hdrs[@"AMD-Action"] description].UTF8String ?: ([hdrs[@"amd-action"] description].UTF8String ?: "nil"),
+		    [hdrs[@"x-apple-amd-action"] description].UTF8String ?: "nil",
 		    hdrs ? [[hdrs.allKeys componentsJoinedByString:@","] UTF8String] : "nil");
 	} else if (sc >= 400 && [host hasSuffix:@"apple.com"]) {
 		NSDictionary *hdrs = [resp isKindOfClass:[NSHTTPURLResponse class]] ? ((NSHTTPURLResponse *)resp).allHeaderFields : nil;
 		say("AMS HTTP ERR %ld url=%s amd=%s\n", sc,
 		    task.originalRequest.URL.absoluteString.UTF8String ?: "?",
-		    [hdrs[@"AMD-Action"] description].UTF8String ?: ([hdrs[@"amd-action"] description].UTF8String ?: "nil"));
+		    [hdrs[@"x-apple-amd-action"] description].UTF8String ?: "nil");
 	}
 	if (orig_ams_didRecvResp) orig_ams_didRecvResp(self, _cmd, sess, task, resp, comp);
 }

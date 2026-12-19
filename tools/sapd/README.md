@@ -134,6 +134,19 @@ file, so it can find its asset files.
 `STORE_FROM_VAR=1`, a diagnostic for RAM runs, puts the store library in `/var/hakios` instead of `/hakios/lib`,
 so you can replace it over SSH between two launches of the App Store. The code is the same either way.
 
+### Media & Purchases sign-in
+
+The store answers `auth/v1/native` from a device it does not know with `X-Apple-AMD-Action: SP` and a challenge. AMS
+then provisions the store's own anisette and sends the request again with an `X-Apple-AMD` proof. `adid` cannot finish
+that on this phone, so `libhakios-anisette` gives the step to sapd:
+
+| Request | What it does |
+| --- | --- |
+| `POST /amd-provision` (the challenge, base64) | Provisions at `auth/v1/otp/1.5/finish` and keeps the state in the keyring as `anisette-v4`. `204` when done. |
+| `POST /amd-erase` | Forgets that state, for the store's `RP` action. |
+| `GET /amd?url=URL` | The `X-Apple-AMD` and `X-Apple-AMD-M` headers for a request, made from that state. |
+| `GET /guid` | The device the proofs are made for. The store's requests carry the same `guid`. |
+
 ### App Store catalog
 
 The store library's settings, which the image writes to `/var/hakios-store.conf`:

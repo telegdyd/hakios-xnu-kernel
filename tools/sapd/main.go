@@ -7,12 +7,14 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -25,6 +27,10 @@ import (
 
 const (
 	machineDSID        = ^uint64(1)
+	storeKBSyncDSID    = ^uint64(1)
+	storeProvisionURL  = "https://auth.itunes.apple.com/auth/v1/otp/1.5/finish"
+	storeUserAgent     = "Configurator/2.21 (Macintosh; OS X 27.0.1; 26A434) AppleWebKit/0625.2.5.11.6"
+	storeStateKey      = "anisette-v4"
 	anisetteClientInfo = "<MacBookPro13,3> <Mac OS X;10.12.6;16G29> <com.apple.AuthKit/1 (com.apple.akd/1.0)>"
 )
 
@@ -210,7 +216,7 @@ func handleAMD(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	item, err := kr.Get("anisette-v4")
+	item, err := kr.Get(storeStateKey)
 	if err != nil {
 		log.Printf("amd: keyring get anisette-v4 failed: %v", err)
 		http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -224,12 +230,107 @@ func handleAMD(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if len(updated) > 0 {
-		_ = kr.Set(keyring.Item{Key: "anisette-v4", Data: updated})
+		_ = kr.Set(keyring.Item{Key: storeStateKey, Data: updated})
 	}
 	amdCache[ep] = amdCacheEntry{hdrs: hdrs, at: time.Now()}
 	log.Printf("amd(%s) -> %d headers", ep, len(hdrs))
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(hdrs)
+}
+
+// provisionStore answers the store's X-Apple-AMD-Action "SP": the state it leaves in the keyring is what
+// handleAMD makes the X-Apple-AMD proof from. Caller must hold unicornMu.
+func provisionStore(ctx context.Context, challenge string) error {
+	kr, err := openKeyring()
+	if err != nil {
+		return err
+	}
+	// the machine's identity; the store's provisioning is kept apart from the one akd's anisette uses
+	ids, err := generateAnisette(ctx)
+	if err != nil {
+		return fmt.Errorf("machine identity: %w", err)
+	}
+	identity := make(http.Header)
+	for k, v := range ids {
+		identity.Set(k, v)
+	}
+	st, err := loadAnisetteState(ctx)
+	if err != nil {
+		return err
+	}
+	encoded, err := json.Marshal(st)
+	if err != nil {
+		return err
+	}
+	if adiBundle == nil {
+		b, err := assets.Load(ctx)
+		if err != nil {
+			return err
+		}
+		adiBundle = &b
+	}
+	hwID := resolveHardwareID(kr)
+	kbsync, err := machine.GenerateKBSync(ctx, *adiBundle, hwID, storeKBSyncDSID)
+	if err != nil {
+		return fmt.Errorf("kbsync: %w", err)
+	}
+	updated, err := storeauth.ProvisionStoreAnisette(ctx, storeauth.NewHTTPClient(nil), encoded, challenge,
+		storeProvisionURL, storeUserAgent, base64.StdEncoding.EncodeToString(kbsync), hwID, identity)
+	if err != nil {
+		return err
+	}
+	amdCache = map[string]amdCacheEntry{}
+	return kr.Set(keyring.Item{Key: storeStateKey, Data: updated})
+}
+
+func handleAMDProvision(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "POST only", http.StatusMethodNotAllowed)
+		return
+	}
+	challenge, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+	if err != nil || len(challenge) == 0 {
+		http.Error(w, "missing provisioning data", http.StatusBadRequest)
+		return
+	}
+	unicornMu.Lock()
+	defer unicornMu.Unlock()
+	start := time.Now()
+	if err := provisionStore(context.Background(), strings.TrimSpace(string(challenge))); err != nil {
+		log.Printf("amd-provision failed after %s: %v", time.Since(start).Round(time.Millisecond), err)
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	log.Printf("amd-provision: the store's anisette is provisioned (%s)", time.Since(start).Round(time.Millisecond))
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// handleAMDErase answers the store's "RP": the next request goes out without a proof and is told to provision.
+func handleAMDErase(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "POST only", http.StatusMethodNotAllowed)
+		return
+	}
+	unicornMu.Lock()
+	defer unicornMu.Unlock()
+	kr, err := openKeyring()
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	_ = kr.Remove(storeStateKey)
+	amdCache = map[string]amdCacheEntry{}
+	log.Printf("amd-erase: the store's anisette is gone")
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// handleGUID says which device the proofs are made for; the store's requests must carry the same guid.
+func handleGUID(w http.ResponseWriter, r *http.Request) {
+	unicornMu.Lock()
+	defer unicornMu.Unlock()
+	kr, _ := openKeyring()
+	w.Header().Set("Content-Type", "text/plain")
+	_, _ = io.WriteString(w, strings.ToUpper(hex.EncodeToString(resolveHardwareID(kr))))
 }
 
 func handleKBSync(w http.ResponseWriter, r *http.Request) {
@@ -431,6 +532,9 @@ func main() {
 	}()
 	http.HandleFunc("/sign", handleSign)
 	http.HandleFunc("/amd", handleAMD)
+	http.HandleFunc("/amd-provision", handleAMDProvision)
+	http.HandleFunc("/amd-erase", handleAMDErase)
+	http.HandleFunc("/guid", handleGUID)
 	http.HandleFunc("/kbsync", handleKBSync)
 	http.HandleFunc("/anisette", handleAnisette)
 	http.HandleFunc("/auth-cache-put", handleAuthCachePut)
