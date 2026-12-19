@@ -56,6 +56,7 @@
 #include <sys/proc.h>
 #include <sys/sysctl.h>
 #include <sys/uio.h>
+#include <sys/ubc.h>
 #include <sys/board/input.h>
 #include <libkern/crc.h>
 #include <vm/memory_types.h>
@@ -1012,6 +1013,42 @@ ufs_var_io(bool write, uint64_t offset, uint8_t *p, uint64_t len)
 	return error;
 }
 
+/*
+ * A request's pages, given a kernel address for this driver's copy (iOS's own storage moves them by DMA and maps
+ * nothing). A writable mapping in the kernel's pmap marks a page modified at once (pmap.c), and a page-out whose page
+ * comes back modified is kept dirty ("re-dirtied after we started the pageout", upl_commit_range) -- so every page this
+ * driver wrote stayed dirty and went out again at the next push: 17-25 MB/s with the screen off, a 16 MB file written
+ * ~20 times in 3 minutes (power round 15). So a write maps them read-only, and a read, which fills them with what is on
+ * the device, says so afterwards: not modified (not for B_PHYS, a program's own memory: its commit marks it dirty).
+ */
+extern void pmap_clear_modify(ppnum_t pn);
+
+static int
+ufs_map_pages(buf_t bp, caddr_t *mapped)
+{
+	return (buf_flags(bp) & B_READ) ? buf_map_range(bp, mapped) : buf_map_range_with_prot(bp, mapped, VM_PROT_READ);
+}
+
+static void
+ufs_unmap_pages(buf_t bp)
+{
+	upl_t upl = buf_upl(bp);
+
+	buf_unmap_range(bp);
+	if (upl != NULL && (buf_flags(bp) & (B_READ | B_PHYS)) == B_READ && buf_count(bp) != 0) {
+		upl_page_info_t *pl = ubc_upl_pageinfo(upl);
+		uint32_t first = buf_uploffset(bp) / PAGE_SIZE, last = (buf_uploffset(bp) + buf_count(bp) - 1) / PAGE_SIZE;
+
+		for (uint32_t i = first; pl != NULL && i <= last; i++) {
+			ppnum_t pn = upl_phys_page(pl, (int)i);
+
+			if (pn != 0) {
+				pmap_clear_modify(pn);
+			}
+		}
+	}
+}
+
 static void
 ufs_var_strategy(buf_t bp)
 {
@@ -1032,9 +1069,9 @@ ufs_var_strategy(buf_t bp)
 	 * the cluster layer splits one UPL into several requests and ufs_workers serves them at once, so two threads mapped
 	 * and unmapped the same UPL, a kernel mapping was left behind, and the page's free panicked (pmap_assert_free)
 	 */
-	if ((error = buf_map_range(bp, &mapped)) == 0) {
+	if ((error = ufs_map_pages(bp, &mapped)) == 0) {
 		error = ufs_var_io(!(buf_flags(bp) & B_READ), offset, (uint8_t *)mapped, len);
-		buf_unmap_range(bp);
+		ufs_unmap_pages(bp);
 	}
 	buf_setresid(bp, (uint32_t)(buf_count(bp) - (error ? 0 : len)));
 	if (error) {
@@ -1170,9 +1207,9 @@ ufs_serve(buf_t bp)
 	 * gives them one, as ufs_var_strategy() says why (for any other request it is buf_dataptr()), and
 	 * buf_unmap_range() takes it back in this thread before the request is done.
 	 */
-	if ((error = buf_map_range(bp, &mapped)) == 0) {
+	if ((error = ufs_map_pages(bp, &mapped)) == 0) {
 		error = ufs_read(part, offset, (uint8_t *)mapped, len);
-		buf_unmap_range(bp);
+		ufs_unmap_pages(bp);
 	}
 	buf_setresid(bp, (uint32_t)(buf_count(bp) - (error ? 0 : len)));
 	if (error) {
