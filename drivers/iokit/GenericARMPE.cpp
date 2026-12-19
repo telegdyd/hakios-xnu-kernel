@@ -856,6 +856,9 @@ alarmsRegister(IOService * pe)
 		keys[k]->release();
 	}
 	IOLog("GenericARMPE: powerd's alarms end the sleep (the wait's timer): 0x%x\n", r);
+	if (gSleepWakeHeard == NULL) {
+		gSleepWakeHeard = registerSleepWakeInterest(sleepWakeHeard, NULL, NULL);
+	}
 }
 
 /*
@@ -1002,6 +1005,48 @@ static struct {
 	uint64_t awake_ms;
 } gSleeps;
 static uint64_t gDarkWokeAt;            /* mach_absolute_time() at the last dark wake's end of sleepKernel(); 0: not dark */
+/*
+ * A dark wake's parts, from the root domain's messages (heard as a kernel sleep/wake client that answers at once):
+ * from the end of sleepKernel() to kIOMessageSystemHasPoweredOn, from there to the first kIOMessageCanSystemSleep (the
+ * idle timer: kMinimumTimeBeforeIdleSleep, 3 s after the processor's wake on iOS), from there to
+ * kIOMessageSystemWillSleep (the clients' answers), and from there to sleepKernel() (the drivers going down). Then, in
+ * sleepKernel() itself, the time before the wait (the radio's doze, PCIe, UFS, the records) in every sleep, and after
+ * the wait up to the dark wake's end of it. In kern.hakios.sleeps.
+ */
+static struct {
+	uint32_t n, prep_n;
+	uint64_t on_ms, can_ms, will_ms, down_ms, prep_ms, resume_ms;
+} gWakeParts;
+static uint64_t gPartOn, gPartCan, gPartWill, gWaitEndAt;
+static IONotifier * gSleepWakeHeard;
+
+static uint64_t
+absMs(uint64_t abs)
+{
+	uint64_t ns;
+
+	absolutetime_to_nanoseconds(abs, &ns);
+	return ns / NSEC_PER_MSEC;
+}
+
+static IOReturn
+sleepWakeHeard(void * target __unused, void * refCon __unused, UInt32 messageType, IOService * provider __unused,
+    void * messageArgument __unused, vm_size_t argSize __unused)
+{
+	uint64_t now = mach_absolute_time();
+
+	if (gDarkWokeAt == 0) {
+		return kIOReturnSuccess;
+	}
+	if (messageType == kIOMessageSystemHasPoweredOn && gPartOn == 0) {
+		gPartOn = now;
+	} else if (messageType == kIOMessageCanSystemSleep && gPartCan == 0) {
+		gPartCan = now;
+	} else if (messageType == kIOMessageSystemWillSleep) {
+		gPartWill = now;
+	}
+	return kIOReturnSuccess;       /* (and no time asked for: answered) */
+}
 /* kern.hakios.sleep_lpis: 1 (default) a dozing radio's MSIs wake the system; 0 masked while it sleeps (as step 1) */
 static uint32_t gSleepLpis = 1;
 SYSCTL_UINT(_kern_hakios, OID_AUTO, sleep_lpis, CTLFLAG_RW | CTLFLAG_LOCKED, &gSleepLpis, 0,
@@ -1127,7 +1172,7 @@ SYSCTL_PROC(_kern_hakios, OID_AUTO, sleep_test, CTLTYPE_INT | CTLFLAG_RW | CTLFL
 static int
 sleepsSysctl(__unused struct sysctl_oid * oidp, __unused void * arg1, __unused int arg2, struct sysctl_req * req)
 {
-	char text[2200];
+	char text[2600];
 	size_t at;
 
 	at = (size_t) snprintf(text, sizeof(text), "sleeps %u (refused %u, last error %d); woken by the test's timer %u, by an "
@@ -1163,6 +1208,13 @@ sleepsSysctl(__unused struct sysctl_oid * oidp, __unused void * arg1, __unused i
 		    "2 s %u, 3 s %u, 5 s %u, 10 s %u, 30 s %u, longer %u)", gSleeps.awake_n, gSleeps.awake_ms, gSleeps.awake_in[0],
 		    gSleeps.awake_in[1], gSleeps.awake_in[2], gSleeps.awake_in[3], gSleeps.awake_in[4], gSleeps.awake_in[5],
 		    gSleeps.awake_in[6]);
+	}
+	at = strlen(text);
+	if (at < sizeof(text)) {
+		(void) snprintf(text + at, sizeof(text) - at, "; its parts in %u: to powered on %llu ms, to can-sleep %llu, "
+		    "to will-sleep %llu, to the sleep %llu; in the sleep: before the wait %llu ms in %u sleeps, after it %llu",
+		    gWakeParts.n, gWakeParts.on_ms, gWakeParts.can_ms, gWakeParts.will_ms, gWakeParts.down_ms, gWakeParts.prep_ms,
+		    gWakeParts.prep_n, gWakeParts.resume_ms);
 	}
 	at = strlen(text);
 	if (at < sizeof(text)) {
@@ -1223,11 +1275,24 @@ GenericARMPE::sleepKernel(void)
 		gSleepingDeep = false;
 		return;
 	}
+	uint64_t enteredAt = mach_absolute_time();
+
 	gSleepTestSeconds = 0;
 	if (gDarkWokeAt != 0) {
 		static const uint32_t upTo[6] = { 1000, 2000, 3000, 5000, 10000, 30000 };
-		uint64_t awakeNs;
+		uint64_t awakeNs, now = mach_absolute_time();
 		uint32_t awakeMs, b = 0;
+
+		if (gPartOn >= gDarkWokeAt && gPartCan >= gPartOn && gPartWill >= gPartCan && now >= gPartWill) {
+			gWakeParts.n++;
+			gWakeParts.on_ms += absMs(gPartOn - gDarkWokeAt);
+			gWakeParts.can_ms += absMs(gPartCan - gPartOn);
+			gWakeParts.will_ms += absMs(gPartWill - gPartCan);
+			gWakeParts.down_ms += absMs(now - gPartWill);
+		}
+		if (gWaitEndAt != 0 && gDarkWokeAt >= gWaitEndAt) {
+			gWakeParts.resume_ms += absMs(gDarkWokeAt - gWaitEndAt);
+		}
 
 		absolutetime_to_nanoseconds(mach_absolute_time() - gDarkWokeAt, &awakeNs);
 		awakeMs = awakeNs / NSEC_PER_MSEC > UINT32_MAX ? UINT32_MAX : (uint32_t) (awakeNs / NSEC_PER_MSEC);
@@ -1307,7 +1372,11 @@ GenericARMPE::sleepKernel(void)
 	if (root != NULL) {
 		root->stop_watchdog_timer();    /* (the sleep/wake watchdog: as IOCPUSleepKernel() does around the sleep) */
 	}
+	gWakeParts.prep_n++;
+	gWakeParts.prep_ms += absMs(mach_absolute_time() - enteredAt);
 	error = hakios_sleep_wait(seconds, &by, &ns, &pets);
+	gWaitEndAt = mach_absolute_time();
+	gPartOn = gPartCan = gPartWill = 0;
 	if (root != NULL) {
 		root->start_watchdog_timer();
 	}

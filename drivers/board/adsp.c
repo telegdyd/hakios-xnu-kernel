@@ -3608,6 +3608,44 @@ static struct {
 	uint64_t period, second;
 } link_irq;
 
+/*
+ * What the DSP sends, by channel, and what came first after a doorbell with the screen off: a dark wake by the DSP
+ * (kern.hakios.sleeps: "by the DSP") is one of these. For QRTR, the sender and the QMI message of the last few.
+ * kern.hakios.adsp_rx.
+ */
+static uint32_t adsp_rx_n[CHANNELS], adsp_rx_first_off[CHANNELS], adsp_rx_smp2p_off, adsp_rx_empty_off;
+#define ADSP_QRTR_RING 12
+static struct { uint32_t node, port, type, msg; } adsp_qrtr_first[ADSP_QRTR_RING];
+static uint32_t adsp_qrtr_first_n;
+static const char * const adsp_channel_name[CHANNELS] = { "QRTR", "APR", "battery manager", "pcie_drv", "FastRPC" };
+
+static int
+sysctl_adsp_rx SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	char text[1024];
+	int at = 0;
+
+	at += snprintf(text + at, sizeof(text) - (size_t)at, "received:");
+	for (unsigned c = 0; c < CHANNELS; c++)
+		at += snprintf(text + at, sizeof(text) - (size_t)at, " %s %u", adsp_channel_name[c], adsp_rx_n[c]);
+	at += snprintf(text + at, sizeof(text) - (size_t)at, "; first after a doorbell, screen off:");
+	for (unsigned c = 0; c < CHANNELS; c++)
+		at += snprintf(text + at, sizeof(text) - (size_t)at, " %s %u", adsp_channel_name[c], adsp_rx_first_off[c]);
+	at += snprintf(text + at, sizeof(text) - (size_t)at, ", its state words %u, nothing %u; QRTR first (node:port type msg)",
+	    adsp_rx_smp2p_off, adsp_rx_empty_off);
+	for (uint32_t k = adsp_qrtr_first_n > ADSP_QRTR_RING ? adsp_qrtr_first_n - ADSP_QRTR_RING : 0;
+	    k < adsp_qrtr_first_n && at < (int)sizeof(text) - 32; k++) {
+		at += snprintf(text + at, sizeof(text) - (size_t)at, " %u:%u %u %#x", adsp_qrtr_first[k % ADSP_QRTR_RING].node,
+		    adsp_qrtr_first[k % ADSP_QRTR_RING].port, adsp_qrtr_first[k % ADSP_QRTR_RING].type,
+		    adsp_qrtr_first[k % ADSP_QRTR_RING].msg);
+	}
+	return SYSCTL_OUT(req, text, strlen(text) + 1);
+}
+SYSCTL_DECL(_kern_hakios);
+SYSCTL_PROC(_kern_hakios, OID_AUTO, adsp_rx, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, sysctl_adsp_rx, "A",
+    "what the audio DSP sent, by channel, and what came first after a doorbell with the screen off (a DSP wake)");
+
 /* In interrupt context. */
 static void
 link_irq_arrived(__unused void *context, uint32_t intid)
@@ -3761,12 +3799,17 @@ link_thread(__unused void *parameter, __unused wait_result_t result)
 	dsp_words(&last);
 	while (link_wanted) {
 		bool rung = link_wait(), found = false;
+		bool off_ring = rung && hakios_screen_off != NULL && hakios_screen_off();
 
 		doorbells();
 		link_irq_rearm();
 		if (dsp_words(&words) && memcmp(&words, &last, sizeof(words)) != 0) {
 			last = words;
 			found = true;
+			if (off_ring) {
+				adsp_rx_smp2p_off++;
+				off_ring = false;
+			}
 			dsp_listen(&words);
 			if ((dsp_state(&words) & DSP_FATAL) && !gave_up) {
 				gave_up = true;
@@ -3801,6 +3844,24 @@ link_thread(__unused void *parameter, __unused wait_result_t result)
 			if (packet == NULL) {
 				break;
 			}
+			adsp_rx_n[from]++;
+			if (off_ring) {
+				struct qrtr_header h;
+				uint32_t at = 0;
+
+				off_ring = false;
+				adsp_rx_first_off[from]++;
+				if (from == CHANNEL_QRTR && qrtr_frame(packet->data, packet->length, &h, &at) == QRTR_FRAME_OK) {
+					uint32_t k = adsp_qrtr_first_n++ % ADSP_QRTR_RING;
+
+					adsp_qrtr_first[k].node = h.from_node;
+					adsp_qrtr_first[k].port = h.from_port;
+					adsp_qrtr_first[k].type = h.type;
+					/* (a QMI datagram: type, transaction, then the message's id) */
+					adsp_qrtr_first[k].msg = at + 5 <= packet->length ?
+					    (uint32_t)packet->data[at + 3] | (uint32_t)packet->data[at + 4] << 8 : ~0u;
+				}
+			}
 			if (from == CHANNEL_QRTR) {
 				lck_mtx_lock(&qrtr_calling);
 				qrtr_input(packet->data, packet->length);
@@ -3820,6 +3881,9 @@ link_thread(__unused void *parameter, __unused wait_result_t result)
 		}
 		if (!rung && found) {
 			link_irq.net_found++;
+		}
+		if (off_ring) {
+			adsp_rx_empty_off++;
 		}
 		lck_mtx_lock(&qrtr_calling);
 		qrtr_fresh();
