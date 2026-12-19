@@ -832,6 +832,9 @@ alarmSetting(__unused OSObject * target, const OSSymbol * type, OSObject * value
 	return kIOReturnSuccess;
 }
 
+static IONotifier * gSleepWakeHeard;  /* (a dark wake's parts, below) */
+static IOReturn sleepWakeHeard(void *, void *, UInt32, IOService *, void *, vm_size_t);
+
 static void
 alarmsRegister(IOService * pe)
 {
@@ -1018,7 +1021,6 @@ static struct {
 	uint64_t on_ms, can_ms, will_ms, down_ms, prep_ms, resume_ms;
 } gWakeParts;
 static uint64_t gPartOn, gPartCan, gPartWill, gWaitEndAt;
-static IONotifier * gSleepWakeHeard;
 
 static uint64_t
 absMs(uint64_t abs)
