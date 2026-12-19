@@ -2,6 +2,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
@@ -55,6 +56,10 @@ var (
 	adiCache    map[string]string
 	adiCachedAt time.Time
 	adiBundle   *assets.Bundle
+	// The ADI stays open between codes, as adid does on an iPhone: opening one starts four emulated programs of
+	// Apple's (about 9 s of CPU, every minute or so while akd and familycircled ask), asking an open one is quick.
+	adiWarm   *machine.ModernADI
+	adiWarmID []byte
 
 	amdCache = map[string]amdCacheEntry{}
 
@@ -426,16 +431,12 @@ func generateAnisette(ctx context.Context) (map[string]string, error) {
 		}
 		adiBundle = &b
 	}
-	adi, err := machine.OpenModernADI(ctx, *adiBundle, st.Identifier, st.Provisioning)
+	start := time.Now()
+	mid, otp, err := requestOTP(ctx, st)
 	if err != nil {
 		return nil, err
 	}
-	defer func() { _ = adi.Close() }()
-	mid, otp, err := adi.RequestOTP(machineDSID)
-	if err != nil {
-		return nil, err
-	}
-	if updatedProv, serr := adi.State(); serr == nil && len(updatedProv) > 0 {
+	if updatedProv, serr := adiWarm.State(); serr == nil && len(updatedProv) > 0 {
 		st.Provisioning = updatedProv
 		if enc, merr := json.Marshal(st); merr == nil {
 			if kr, kerr := openKeyring(); kerr == nil {
@@ -445,8 +446,41 @@ func generateAnisette(ctx context.Context) (map[string]string, error) {
 	}
 	adiCache = buildAnisetteJSON(st, mid, otp)
 	adiCachedAt = time.Now()
-	log.Printf("anisette: generated OTP (rinfo=%d)", st.RoutingInfo)
+	log.Printf("anisette: generated OTP (rinfo=%d) (%s)", st.RoutingInfo, time.Since(start).Round(time.Millisecond))
 	return adiCache, nil
+}
+
+// requestOTP asks the open ADI for a code, opening it first when there is none or it belongs to another identity.
+// A failure closes it: the one retry opens a fresh ADI from the state in the keyring. Caller must hold adiMu.
+func requestOTP(ctx context.Context, st *anisetteState) ([]byte, []byte, error) {
+	for attempt := 0; ; attempt++ {
+		if adiWarm != nil && !bytes.Equal(adiWarmID, st.Identifier) {
+			closeWarmADI()
+		}
+		if adiWarm == nil {
+			adi, err := machine.OpenModernADI(ctx, *adiBundle, st.Identifier, st.Provisioning)
+			if err != nil {
+				return nil, nil, err
+			}
+			adiWarm, adiWarmID = adi, append([]byte(nil), st.Identifier...)
+		}
+		mid, otp, err := adiWarm.RequestOTP(machineDSID)
+		if err == nil {
+			return mid, otp, nil
+		}
+		closeWarmADI()
+		if attempt > 0 {
+			return nil, nil, err
+		}
+		log.Printf("anisette: the open ADI failed (%v); opening a fresh one", err)
+	}
+}
+
+func closeWarmADI() {
+	if adiWarm != nil {
+		_ = adiWarm.Close()
+	}
+	adiWarm, adiWarmID = nil, nil
 }
 
 func buildAnisetteJSON(st *anisetteState, mid, otp []byte) map[string]string {
