@@ -341,7 +341,7 @@ def main():
     for left in images.glob('*.part'):          # (what an earlier build that failed or was stopped left)
         shutil.rmtree(left)
     disk = tools.get('host-disk', ['/mnt/c' if Path('/mnt/c').is_dir() else str(images)])[0]
-    check_room(disk, 1 if options.ram else BUILD_GB, 'a build')
+    check_room(disk, 1 if options.kernel else BUILD_GB, 'a build')
     out.mkdir(parents=True)
     # a build that fails leaves its logs, not its work
     atexit.register(lambda: shutil.rmtree(out / 'work', ignore_errors=True))
