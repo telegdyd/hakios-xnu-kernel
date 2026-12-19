@@ -44,6 +44,10 @@ small  line   /etc/rc.jobs  /var/jb/bin/sh /var/jb/prep.sh &
 # Battery usage (Settings > Battery)
 system file   /System/Library/LaunchDaemons/com.apple.PerfPowerServices.plist
 
+# Signing out of the Apple Account: Settings asks backupd whether an iCloud restore is running before it turns Find My
+# off, and refuses the sign-out when nothing answers (userland/userland/mkjobs.py)
+system file   /System/Library/LaunchDaemons/com.apple.backupd.plist
+
 # A new data volume starts with the setup assistant: no "setup done" state in the image, and the assistant itself
 # (Hello's swipe up launches it; without it the lock screen stays, as on 2026-12-17)
 system file   /Applications/Setup.app/Setup
