@@ -54,7 +54,9 @@ size_t hakios_soc_lpm_mon_raw(char *buf, size_t size) __attribute__((weak));    
 size_t hakios_sleep_deep_one(char *buf, size_t size) __attribute__((weak));                             /* psci_idle.c */
 void hakios_wifi_rx_ours(void);                                                                         /* lx.c's lx_os_rx_ours() */
 int hakios_gpu_sleep_now(void) __attribute__((weak));                                                   /* BoardGPU.cpp */
-uint32_t hakios_adsp_wake_intid(void) __attribute__((weak));                                            /* adsp.c */
+uint32_t hakios_adsp_wake_intid(void) __attribute__((weak));
+extern "C" void hakios_adsp_note_sleep(void) __attribute__((weak));                                            /* adsp.c */
+extern "C" void hakios_adsp_note_wake(bool by_dsp) __attribute__((weak));                                            /* adsp.c */
 uint32_t hakios_usb_wake_intid(void) __attribute__((weak));                                             /* usb_net.c */
 int hakios_sound_sleep_prepare(void) __attribute__((weak));                                             /* sound.c */
 extern "C" void hakios_charger_arrived(void);
@@ -1376,8 +1378,14 @@ GenericARMPE::sleepKernel(void)
 	}
 	gWakeParts.prep_n++;
 	gWakeParts.prep_ms += absMs(mach_absolute_time() - enteredAt);
+	if (hakios_adsp_note_sleep != NULL) {
+		hakios_adsp_note_sleep();
+	}
 	error = hakios_sleep_wait(seconds, &by, &ns, &pets);
 	gWaitEndAt = mach_absolute_time();
+	if (hakios_adsp_note_wake != NULL) {
+		hakios_adsp_note_wake(hakios_adsp_wake_intid != NULL && by == hakios_adsp_wake_intid());
+	}
 	gPartOn = gPartCan = gPartWill = 0;
 	if (root != NULL) {
 		root->start_watchdog_timer();

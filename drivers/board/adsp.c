@@ -2207,6 +2207,33 @@ glink_pump(void)
  * One whole message to the DSP on a channel; waits up to five seconds for an intent of the DSP's that it fits, and
  * not at all once the DSP has said it has given up: a DSP that has died gives no intent back (board/wifi.c).
  */
+/*
+ * What the DSP is sent last before each sleep, and what it sends first after (kern.hakios.adsp_wakes): GenericARMPE.cpp
+ * marks the sleep (hakios_adsp_note_sleep) just before its wait and says after it whether the DSP woke it. Power round 15:
+ * 16 of 17 DSP-woken sleeps ended 115-889 ms after they began, each wake ~4 s awake.
+ */
+#define ADSP_SENT_RING 4
+#define ADSP_WAKE_RING 24
+static struct { uint64_t at; uint32_t channel, word[3]; } adsp_sent[ADSP_SENT_RING];
+static uint32_t adsp_sent_n;
+static struct adsp_wake_note {
+	uint64_t marked_at;
+	uint32_t sent_channel[2], sent_word[2][3], sent_ms[2];  /* the two last sends: channel, words, ms before the mark */
+	uint32_t got_channel, got_word[3], got_ms;              /* the first packet after the mark; got_channel CHANNELS: none yet */
+	uint32_t by_dsp, length;
+} adsp_wake[ADSP_WAKE_RING];
+static uint32_t adsp_wake_n;
+static volatile uint32_t adsp_wake_armed;                  /* 1 + the index of the note waiting for its first packet */
+
+static uint64_t
+adsp_abs_ms(uint64_t abs)
+{
+	uint64_t ns;
+
+	absolutetime_to_nanoseconds(abs, &ns);
+	return ns / NSEC_PER_MSEC;
+}
+
 static int
 glink_send(struct glink_channel *channel, const void *data, uint32_t length)
 {
@@ -2216,6 +2243,15 @@ glink_send(struct glink_channel *channel, const void *data, uint32_t length)
 	} header = { { GLINK_DATA, (uint16_t)channel->ours, 0 }, length, 0 };
 	bool asked = false, fits;
 	int found = -1;
+
+	{
+		uint32_t k = os_atomic_inc_orig(&adsp_sent_n, relaxed) % ADSP_SENT_RING;
+
+		adsp_sent[k].at = mach_absolute_time();
+		adsp_sent[k].channel = (uint32_t)(channel - glink.channel);
+		bzero(adsp_sent[k].word, sizeof(adsp_sent[k].word));
+		memcpy(adsp_sent[k].word, data, MIN(length, sizeof(adsp_sent[k].word)));
+	}
 
 	lck_mtx_lock(&glink_lock);
 	if (glink.up && length + sizeof(header) + 8 > glink.ours_size - GLINK_RESERVE) {
@@ -3614,10 +3650,65 @@ static struct {
  * kern.hakios.adsp_rx.
  */
 static uint32_t adsp_rx_n[CHANNELS], adsp_rx_first_off[CHANNELS], adsp_rx_smp2p_off, adsp_rx_empty_off;
+static const char * const adsp_channel_name[CHANNELS] = { "QRTR", "APR", "battery manager", "pcie_drv", "FastRPC" };
+
+void hakios_adsp_note_sleep(void);
+void
+hakios_adsp_note_sleep(void)
+{
+	uint32_t n = adsp_wake_n++, s = adsp_sent_n;
+	struct adsp_wake_note *w = &adsp_wake[n % ADSP_WAKE_RING];
+	uint64_t now = mach_absolute_time();
+
+	bzero(w, sizeof(*w));
+	w->marked_at = now;
+	w->got_channel = CHANNELS;
+	for (uint32_t i = 0; i < 2 && i < s; i++) {
+		uint32_t k = (s - 1 - i) % ADSP_SENT_RING;
+
+		w->sent_channel[i] = adsp_sent[k].channel;
+		memcpy(w->sent_word[i], adsp_sent[k].word, sizeof(w->sent_word[i]));
+		w->sent_ms[i] = (uint32_t)adsp_abs_ms(now - adsp_sent[k].at);
+	}
+	os_atomic_store(&adsp_wake_armed, n + 1, release);
+}
+
+void hakios_adsp_note_wake(bool by_dsp);
+void
+hakios_adsp_note_wake(bool by_dsp)
+{
+	if (adsp_wake_n != 0) {
+		adsp_wake[(adsp_wake_n - 1) % ADSP_WAKE_RING].by_dsp = by_dsp;
+	}
+}
+
+static int
+sysctl_adsp_wakes SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	char *text = kalloc_data(6144, Z_WAITOK | Z_ZERO | Z_NOFAIL);
+	int at = 0, error;
+	uint32_t n = adsp_wake_n;
+
+	for (uint32_t i = n > ADSP_WAKE_RING ? n - ADSP_WAKE_RING : 0; i < n && at < 6000; i++) {
+		struct adsp_wake_note *w = &adsp_wake[i % ADSP_WAKE_RING];
+		const char *gc = w->got_channel < CHANNELS ? adsp_channel_name[w->got_channel] : "none";
+
+		at += snprintf(text + at, 6144 - (size_t)at, "sleep %u%s: sent %s %08x %08x %08x %u ms before, %s %08x %08x %08x "
+		    "%u ms before; first after: %s %08x %08x %08x (%u bytes) %u ms after\n", i, w->by_dsp ? " WOKEN BY THE DSP" : "",
+		    adsp_channel_name[w->sent_channel[0] % CHANNELS], w->sent_word[0][0], w->sent_word[0][1], w->sent_word[0][2],
+		    w->sent_ms[0], adsp_channel_name[w->sent_channel[1] % CHANNELS], w->sent_word[1][0], w->sent_word[1][1],
+		    w->sent_word[1][2], w->sent_ms[1], gc, w->got_word[0], w->got_word[1], w->got_word[2], w->length, w->got_ms);
+	}
+	error = SYSCTL_OUT(req, text, (size_t)at + 1);
+	kfree_data(text, 6144);
+	return error;
+}
+SYSCTL_PROC(_kern_hakios, OID_AUTO, adsp_wakes, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, sysctl_adsp_wakes, "A",
+    "the last sleeps: what the DSP was sent last before each, and what it sent first after");
 #define ADSP_QRTR_RING 12
 static struct { uint32_t node, port, type, msg; } adsp_qrtr_first[ADSP_QRTR_RING];
 static uint32_t adsp_qrtr_first_n;
-static const char * const adsp_channel_name[CHANNELS] = { "QRTR", "APR", "battery manager", "pcie_drv", "FastRPC" };
 
 static int
 sysctl_adsp_rx SYSCTL_HANDLER_ARGS
@@ -3845,6 +3936,19 @@ link_thread(__unused void *parameter, __unused wait_result_t result)
 				break;
 			}
 			adsp_rx_n[from]++;
+			{
+				uint32_t armed = adsp_wake_armed;
+
+				if (armed != 0 && os_atomic_cmpxchg(&adsp_wake_armed, armed, 0, relaxed)) {
+					struct adsp_wake_note *w = &adsp_wake[(armed - 1) % ADSP_WAKE_RING];
+
+					w->got_channel = from;
+					w->length = packet->length;
+					bzero(w->got_word, sizeof(w->got_word));
+					memcpy(w->got_word, packet->data, MIN(packet->length, sizeof(w->got_word)));
+					w->got_ms = (uint32_t)adsp_abs_ms(mach_absolute_time() - w->marked_at);
+				}
+			}
 			if (off_ring) {
 				struct qrtr_header h;
 				uint32_t at = 0;
