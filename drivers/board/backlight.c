@@ -1304,6 +1304,8 @@ hakios_backlight_init(void)
  * or the display hardware powered down, bring MDSS/DSI and the panel back so fb_flip can return
  * to the panel's memory and the loader sees a lit display. One core, interrupts off.
  */
+extern void hakios_display_rails_leaving(void) __attribute__((weak));
+
 void
 hakios_display_power_quiesce(void)
 {
@@ -1311,6 +1313,9 @@ hakios_display_power_quiesce(void)
 		return;
 	}
 	if (!dp_regs_on()) {
+		if (hakios_display_rails_leaving != NULL) {
+			hakios_display_rails_leaving();         /* (MMCX and MXC back first: soc_sleep.c) */
+		}
 		dp_up();
 	}
 	if (dp_regs_on()) {

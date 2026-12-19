@@ -6660,14 +6660,34 @@ hakios_display_scan_video(void)
 	return scan_ready && scan_video;
 }
 
+extern bool hakios_display_hold(void) __attribute__((weak));
+extern void hakios_display_release(void) __attribute__((weak));
+static bool display_scan_start_held(void);
+
+/* (the display powered down is not touched: its clock controller then has no rail, MMCX at 0) */
 bool
 hakios_display_scan_start(void)
 {
-	uint32_t clock;
+	bool ok;
 
 	if (scan_ready) {
 		return true;
 	}
+	if (hakios_display_hold != NULL && !hakios_display_hold()) {
+		return false;
+	}
+	ok = display_scan_start_held();
+	if (hakios_display_hold != NULL) {
+		hakios_display_release();
+	}
+	return ok;
+}
+
+static bool
+display_scan_start_held(void)
+{
+	uint32_t clock;
+
 	if (!hakios_board_has(HAKIOS_HAS_DISPLAY_SCAN) || !display_layout_known()) {
 		return false;                   /* (the board does not say where) */
 	}
@@ -6706,15 +6726,28 @@ hakios_display_scan_start(void)
 bool
 hakios_display_scan(uint32_t *frame, uint32_t *line)
 {
+	bool held;
+
 	if (!scan_ready) {
+		return false;
+	}
+	/* the display powered down (its clock controller then has no rail: MMCX at 0) is not read at all */
+	held = hakios_display_hold == NULL || hakios_display_hold();
+	if (!held) {
 		return false;
 	}
 	if (dispcc.base == 0 || (rd(dispcc.base + DISPCC_MDSS_AHB_CBCR) & CBCR_OFF)) {
 		scan_ready = false;             /* somebody took the registers' clock: never read them again */
+		if (hakios_display_hold != NULL) {
+			hakios_display_release();
+		}
 		return false;
 	}
 	*line = rd(disp_intf.base + INTF_LINE_COUNT);
 	*frame = rd(disp_intf.base + INTF_FRAME_COUNT);
+	if (hakios_display_hold != NULL) {
+		hakios_display_release();
+	}
 	return true;
 }
 

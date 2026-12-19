@@ -508,6 +508,8 @@ floor_display_set(bool on)
 	floor_describe();
 }
 
+static void mm_display_set(bool on);
+
 void
 hakios_display_bandwidth(bool needed)
 {
@@ -515,6 +517,11 @@ hakios_display_bandwidth(bool needed)
 
 	__atomic_store_n(&floor_scanout, needed, __ATOMIC_RELEASE);
 	floor_display_set(needed || !screen_off);
+	if (needed) {
+		mm_display_set(true);
+	} else if (hakios_display_off != NULL && hakios_display_off()) {
+		mm_display_set(false);
+	}
 }
 
 static void
@@ -718,6 +725,24 @@ static uint32_t arc_cx = UINT32_MAX, arc_mmcx = UINT32_MAX, arc_collapse_on;
 static uint32_t arc_sleep_cfg[ARC_MAX], arc_floor[ARC_MAX];
 static char arc_text[4096];
 
+/*
+ * MMCX and MXC, the multimedia rails, voted for whoever needs them, as Linux's rpmhpd votes them for the
+ * power domains of the display, camera and video clock controllers (required-opps) and sends 0 once no
+ * driver needs them: stock Android leaves both off with the screen off. The display claims them at the
+ * boot loader's levels (what its clocks were set up for; read once) from the boot until it is powered
+ * down (hakios_display_bandwidth(false): its GDSCs collapsed, its PLLs off) and again before it comes
+ * back; a camera or video client claims NOM or more (hakios_cam_power_vote()). The vote is the larger
+ * claim. The three clock controllers' registers are in MMCX's power domain: with MMCX at 0 nothing
+ * reads them (mm_regs_powered()).
+ */
+enum { MM_MMCX, MM_MXC, MM_RAILS };
+static const char *const mm_names[MM_RAILS] = { "mmcx.lvl", "mxc.lvl" };
+static struct {
+	uint32_t address, display, camera, sent;
+} mm[MM_RAILS];
+static bool mm_ready, mm_failed, mm_display = true;
+static uint64_t mm_drops, mm_raises;
+
 static bool
 safe_rd32(vm_offset_t addr, uint32_t *out)
 {
@@ -741,6 +766,8 @@ safe_rd32(vm_offset_t addr, uint32_t *out)
 #endif
 }
 
+static bool mm_regs_powered(void);
+
 static bool
 arc_mm_off(void)
 {
@@ -749,6 +776,9 @@ arc_mm_off(void)
 
 	if (!arc_mm_readable || hakios_display_off == NULL || !hakios_display_off()) {
 		return false;
+	}
+	if (!mm_regs_powered()) {
+		return true;            /* (nobody claims MMCX: the display, camera and video blocks are all off) */
 	}
 	if (arc_dispcc != 0 && board != NULL && board->clocks.dispcc_mdss_gdscr != 0) {
 		bits |= rd(arc_dispcc + board->clocks.dispcc_mdss_gdscr);
@@ -985,7 +1015,9 @@ gcc_on_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused in
 		at += snprintf(text + at, sizeof(text) - (size_t)at, "gdsc %#07x %s %s (%#x)\n", gcc8450_gdscs[i].offset,
 		    gcc8450_gdscs[i].name, (v & (1u << 31)) ? "ON" : "off", v);
 	}
-	if (arc_dispcc != 0 && board != NULL && board->clocks.dispcc_mdss_gdscr != 0) {
+	if (!mm_regs_powered()) {
+		at += snprintf(text + at, sizeof(text) - (size_t)at, "dispcc, camcc, videocc: not read (MMCX at 0: off)\n");
+	} else if (arc_dispcc != 0 && board != NULL && board->clocks.dispcc_mdss_gdscr != 0) {
 		uint32_t v = rd(arc_dispcc + board->clocks.dispcc_mdss_gdscr);
 
 		at += snprintf(text + at, sizeof(text) - (size_t)at, "gdsc dispcc %#x mdss_gdsc %s (%#x)\n",
@@ -996,7 +1028,7 @@ gcc_on_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused in
 			    (w & (1u << 31)) ? "ON" : "off", w);
 		}
 	}
-	if (arc_mm_readable) {
+	if (arc_mm_readable && mm_regs_powered()) {
 		if (arc_camcc != 0) {
 			uint32_t c = rd(arc_camcc + arc_camcc_off);
 			at += snprintf(text + at, sizeof(text) - (size_t)at, "gdsc camcc %#x titan_top_gdsc %s (%#x)\n",
@@ -1081,8 +1113,8 @@ hakios_rpmh_llcc_down(void)
 		if (arc[arc_cx].sleep != arc_sleep_cfg[arc_cx]) {
 			v = arc[arc_cx].sleep;
 			arc_count.collapse_raised++;
-		} else if (arc_mmcx >= arc_n || arc[arc_mmcx].wake == 0 || arc[arc_mmcx].wake != arc_floor[arc_mmcx] ||
-		    arc[arc_mmcx].sleep != arc_sleep_cfg[arc_mmcx]) {
+		} else if (arc_mmcx >= arc_n || (mm_ready ? mm[MM_MMCX].camera != 0 : (arc[arc_mmcx].wake == 0 ||
+		    arc[arc_mmcx].wake != arc_floor[arc_mmcx] || arc[arc_mmcx].sleep != arc_sleep_cfg[arc_mmcx]))) {
 			v = arc[arc_cx].sleep;
 			arc_count.mmcx_held++;
 		} else {
@@ -2479,6 +2511,138 @@ hakios_soc_sleep_init(void)
 	}
 }
 
+/* ---- MMCX and MXC: the display's and the cameras' claims (above, at mm[]) ------------------------------------ */
+
+/* the clock controllers in MMCX's power domain may be read: MMCX voted above 0 (or not managed here) */
+static bool
+mm_regs_powered(void)
+{
+	return !mm_ready || __atomic_load_n(&mm[MM_MMCX].sent, __ATOMIC_ACQUIRE) != 0;
+}
+
+/* the addresses and the boot loader's levels, once (under rsc_lock()); false: not managed, the votes as they are */
+static bool
+mm_init_locked(void)
+{
+	if (mm_ready || mm_failed) {
+		return mm_ready;
+	}
+	for (unsigned i = 0; i < MM_RAILS; i++) {
+		uint16_t levels[16];
+		unsigned count = 0, kind = 0;
+		uint32_t status;
+
+		mm[i].address = rpmh_db_find(mm_names[i], levels, &count, &kind);
+		if (mm[i].address == 0 || kind != CMD_DB_ARC || !rpmh_read(mm[i].address, &mm[i].display, &status) ||
+		    mm[i].display >= count) {
+			tell("rpmh: %s cannot be read: MMCX and MXC left as the boot loader voted them\n", mm_names[i]);
+			mm_failed = true;
+			return false;
+		}
+		mm[i].sent = mm[i].display;
+	}
+	tell("rpmh: MMCX and MXC voted for their users: the display's levels %u and %u (the boot loader's)\n",
+	    mm[MM_MMCX].display, mm[MM_MXC].display);
+	mm_ready = true;
+	return true;
+}
+
+/*
+ * Send rail i's vote, the larger claim, where it changed (under rsc_lock(), or on the way out with the other
+ * cores stopped), and have the sleep driver's wake and sleep entries follow it. MMCX goes up before the
+ * display or a camera powers anything, and down only after.
+ */
+static bool
+mm_send_locked(unsigned i)
+{
+	uint32_t vote = MAX(mm_display ? mm[i].display : 0, mm[i].camera);
+
+	if (vote == mm[i].sent) {
+		return true;
+	}
+	if (hakios_rpmh_send_rsc(rsc_base, rsc_tcs_off, &mm[i].address, &vote, 1) != NULL) {
+		return false;
+	}
+	__atomic_store_n(&mm[i].sent, vote, __ATOMIC_RELEASE);
+	for (uint32_t n = 0; n < arc_n; n++) {
+		if (arc[n].address == mm[i].address) {
+			arc_floor[n] = arc_sleep_cfg[n] = arc[n].wake = arc[n].sleep = vote;
+			wr(SET_REG(ARC_WAKE_TCS, 0x38u + 20u * n), vote);
+			wr(SET_REG(ARC_SLEEP_TCS, 0x38u + 20u * n), vote);
+			ss_barrier();
+		}
+	}
+	return true;
+}
+
+/* the display's claim: on before it is powered up, off once it is powered down */
+static void
+mm_display_set(bool on)
+{
+	bool ok = true;
+
+	if (rsc_base == 0) {
+		return;
+	}
+	rsc_lock();
+	if (mm_init_locked() && mm_display != on) {
+		mm_display = on;
+		/* up: MXC first (the PLLs' rail), then MMCX; down the other way round */
+		for (unsigned k = 0; k < MM_RAILS; k++) {
+			ok = mm_send_locked(on ? MM_RAILS - 1u - k : k) && ok;
+		}
+		if (on) {
+			mm_raises++;
+		} else {
+			mm_drops++;
+		}
+		if (!ok) {
+			tell("rpmh: the display's MMCX/MXC claim %s: a vote not sent\n", on ? "raised" : "dropped");
+		}
+	}
+	rsc_unlock();
+}
+
+/*
+ * On the way back to the loader or out of a panic (one core, interrupts off), before the display is put
+ * back on for the loader: the display's claim again, without the lock (whoever held it may never let it go).
+ */
+void hakios_display_rails_leaving(void);
+
+void
+hakios_display_rails_leaving(void)
+{
+	if (!mm_ready || mm_display || rsc_base == 0) {
+		return;
+	}
+	mm_display = true;
+	(void)mm_send_locked(MM_MXC);
+	(void)mm_send_locked(MM_MMCX);
+}
+
+/* kern.hakios.mm_rails: the claims and what is sent */
+static int
+mm_rails_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+{
+	char text[320];
+	int at = 0;
+
+	if (!mm_ready) {
+		at = snprintf(text, sizeof(text), "not managed (%s)\n", mm_failed ? "a rail could not be read" :
+		    "the display has not powered down yet");
+	} else {
+		for (unsigned i = 0; i < MM_RAILS; i++) {
+			at += snprintf(text + at, sizeof(text) - (size_t)at, "%s: sent %u; display %s (%u), camera/video %u\n",
+			    mm_names[i], mm[i].sent, mm_display ? "claims" : "gave up", mm[i].display, mm[i].camera);
+		}
+		at += snprintf(text + at, sizeof(text) - (size_t)at, "display drops %llu, raises %llu\n",
+		    (unsigned long long)mm_drops, (unsigned long long)mm_raises);
+	}
+	return SYSCTL_OUT(req, text, (size_t)at + 1);
+}
+SYSCTL_PROC(_kern_hakios, OID_AUTO, mm_rails, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0, mm_rails_sysctl, "A",
+    "MMCX and MXC: the display's and the cameras' claims, and the vote sent");
+
 /* ---- the cameras' votes (camera-sm8450, video-iris2: board/camera_sm8450.c, camera_icp.c, iris.c) ---------- */
 
 static LCK_MTX_DECLARE(cam_power_lock, &soc_sleep_lck_grp);
@@ -2545,6 +2709,29 @@ cam_arc(const char *name, struct cam_arc_vote *saved, bool on)
 		return true;
 	}
 	rsc_lock();
+	if (mm_init_locked()) {
+		/* the claim (mm[]): NOM or more while a client has it, the display's claim kept apart */
+		unsigned i = strcmp(name, mm_names[MM_MMCX]) == 0 ? MM_MMCX : MM_MXC;
+		uint16_t levels[16];
+		unsigned count = 0, kind = 0, level = 0;
+
+		if (on) {
+			(void)rpmh_db_find(name, levels, &count, &kind);
+			while (level < count && levels[level] < 256) {
+				level++;
+			}
+			if (level == count) {
+				goto out;
+			}
+		}
+		mm[i].camera = on ? level : 0;
+		saved->changed = true;
+		ok = mm_send_locked(i);
+		if (ok) {
+			saved->changed = on;
+		}
+		goto out;
+	}
 	if (on) {
 		uint16_t levels[16];
 		unsigned count = 0, kind = 0, level = 0;
