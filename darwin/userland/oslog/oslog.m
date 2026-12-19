@@ -9,6 +9,10 @@
  *   oslog 'eventMessage CONTAINS "exception"'
  * One line per event: time, process[pid], type, subsystem:category, message.
  *
+ * oslog --since SECONDS [PREDICATE]: what the log store kept of the last SECONDS, then it ends -- what `log show` is on
+ * a Mac (OSLogEventStore / OSLogEventStream). The store keeps default, error and fault events only: info and debug are
+ * in the live stream alone. For what happened before anyone was listening.
+ *
  * oslog --boot: from the start of the run (a line of rc.jobs), for what happens once, as the system comes up, and is
  * gone by the time anyone can log in: with boot-arg oslog=NAME[,NAME...] the events of the processes whose name
  * contains one of the NAMEs go to /private/var/tmp/oslog-boot.txt; without the boot-arg it does nothing.
@@ -30,6 +34,18 @@
 @property (readonly) NSString *category;
 @property (readonly) NSDate *date;
 @property (readonly) unsigned char logType;
+@end
+@protocol OSLogEventStore
++ (id)localStore;
+- (void)prepareWithCompletionHandler:(void (^)(id source, NSError *error))handler;
+@end
+@protocol OSLogEventStoredStream
+- (instancetype)initWithSource:(id)source;
+- (void)setEventHandler:(void (^)(id<OSLogEventProxy> event))handler;
+- (void)setInvalidationHandler:(void (^)(void *stream, unsigned long reason, void *position))handler;
+- (void)setFilterPredicate:(NSPredicate *)predicate;
+- (void)setFlags:(unsigned long long)flags;
+- (void)activateStreamFromDate:(NSDate *)date;
 @end
 @protocol OSLogEventLiveStream
 - (instancetype)initWithLiveSource:(id)source;
@@ -82,6 +98,7 @@ main(int argc, char **argv)
 	@autoreleasepool {
 		NSPredicate *predicate = nil;
 		NSDateFormatter *clock = [NSDateFormatter new];
+		double since = -1;
 
 		if (argc > 1 && strcmp(argv[1], "--boot") == 0) {
 			predicate = boot_predicate();
@@ -92,8 +109,16 @@ main(int argc, char **argv)
 				return 1;
 			}
 		} else if (argc > 1) {
+			int at = 1;
+			if (strcmp(argv[1], "--since") == 0) {
+				if (argc < 3 || (since = atof(argv[2])) <= 0) {
+					fprintf(stderr, "oslog: --since SECONDS [PREDICATE]\n");
+					return 2;
+				}
+				at = 3;
+			}
 			@try {
-				predicate = [NSPredicate predicateWithFormat:@(argv[1])];
+				predicate = at < argc ? [NSPredicate predicateWithFormat:@(argv[at])] : nil;
 			} @catch (NSException *e) {
 				fprintf(stderr, "oslog: not a predicate: %s\n", e.reason.UTF8String);
 				return 2;
@@ -105,6 +130,35 @@ main(int argc, char **argv)
 		}
 		clock.dateFormat = @"HH:mm:ss.SSS";
 		setvbuf(stdout, NULL, _IOLBF, 0);
+		void (^print)(id<OSLogEventProxy>) = ^(id<OSLogEventProxy> e) {
+			printf("%s %s[%d] %s %s:%s %s\n", [clock stringFromDate:e.date].UTF8String, e.process.UTF8String ?: "?",
+			    e.processIdentifier, type_name(e.logType), e.subsystem.UTF8String ?: "", e.category.UTF8String ?: "",
+			    e.composedMessage.UTF8String ?: "");
+		};
+		if (since > 0) {
+			[[(Class<OSLogEventStore>)NSClassFromString(@"OSLogEventStore") localStore]
+			    prepareWithCompletionHandler:^(id source, NSError *error) {
+				if (source == nil) {
+					fprintf(stderr, "oslog: no log store: %s\n", error.description.UTF8String);
+					exit(1);
+				}
+				id<OSLogEventStoredStream> stream = [[NSClassFromString(@"OSLogEventStream") alloc] initWithSource:source];
+
+				[stream setFlags:0x3];
+				if (predicate != nil) {
+					[stream setFilterPredicate:predicate];
+				}
+				[stream setEventHandler:print];
+				/* (the end of the store: out at once, as the stream's own threads still run) */
+				[stream setInvalidationHandler:^(void *s, unsigned long reason, void *position) {
+					fflush(stdout);
+					_exit(0);
+				}];
+				[stream activateStreamFromDate:[NSDate dateWithTimeIntervalSinceNow:-since]];
+				(void)CFBridgingRetain(stream);
+			}];
+			dispatch_main();
+		}
 		[[(Class<OSLogEventLiveStore>)NSClassFromString(@"OSLogEventLiveStore") liveLocalStore]
 		    prepareWithCompletionHandler:^(id source, NSError *error) {
 			if (source == nil) {
@@ -118,11 +172,7 @@ main(int argc, char **argv)
 			if (predicate != nil) {
 				[stream setFilterPredicate:predicate];
 			}
-			[stream setEventHandler:^(id<OSLogEventProxy> e) {
-				printf("%s %s[%d] %s %s:%s %s\n", [clock stringFromDate:e.date].UTF8String, e.process.UTF8String ?: "?",
-				    e.processIdentifier, type_name(e.logType), e.subsystem.UTF8String ?: "", e.category.UTF8String ?: "",
-				    e.composedMessage.UTF8String ?: "");
-			}];
+			[stream setEventHandler:print];
 			[stream setInvalidationHandler:^(int reason, id info) {
 				fprintf(stderr, "oslog: the stream ended (%d)\n", reason);
 				exit(0);
