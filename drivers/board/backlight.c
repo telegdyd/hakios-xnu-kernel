@@ -286,6 +286,10 @@ static vm_offset_t dsi, gcc, dispcc;
 #include "mmio.h"
 #include "time.h"
 
+static vm_offset_t tlmm;                /* the SoC's pins, for the panel's reset and power pins (mapped when used) */
+#define HAKIOS_TLMM tlmm
+#include "tlmm.h"
+
 SYSCTL_DECL(_kern_hakios);
 #include "display_power.h"
 
@@ -752,6 +756,99 @@ apply_dark(void)
 
 extern void hakios_fb_panel_asleep(bool asleep) __attribute__((weak));
 
+/*
+ * The panel's own power (board: backlight { panel-reset, panel-enable, panel-supplies }), off while the display is, as
+ * Android's dsi_panel_power_off/on (with the screen off its supplies are off). Off after the sleep commands: reset
+ * held, the power pin low, the supplies off in the reverse order. On before the on-commands: the supplies in order,
+ * the power pin, the panel's reset sequence (qcom,mdss-dsi-reset-sequence: high 10 ms, low 5 ms, high 10 ms); then
+ * wake_panel() sends the whole on-command, as it does after a sleep. The run word panel_power=0: the panel only sleeps.
+ */
+extern bool hakios_panel_supply(const char *name, uint32_t mv, uint32_t mode, bool on, bool leaving) __attribute__((weak));
+
+static int panel_power_mode = -1;       /* -1 not decided yet; 0 the panel only sleeps; 1 its power goes off too */
+static bool panel_unpowered;            /* reset held and the supplies off: wake_panel() powers it up first */
+
+static bool
+panel_power_wanted(void)
+{
+	const struct hakios_board *board = hakios_board();
+
+	if (panel_power_mode < 0) {
+		uint32_t value = 1;
+
+		(void)PE_parse_boot_argn("panel_power", &value, sizeof(value));
+		panel_power_mode = value != 0 && hakios_panel_supply != NULL && board->backlight.panel_supplies[0].rpmh[0] != 0 &&
+		    board->backlight.panel_reset >= 0 && board->pins.tlmm != 0 ? 1 : 0;
+		if (panel_power_mode == 1) {
+			tlmm = ml_io_map(board->pins.tlmm, TLMM_SIZE);
+			say("backlight: the panel's power goes off with the display (reset pin %d %#x/%u, power pin %d %#x/%u)\n",
+			    board->backlight.panel_reset, rd(GPIO_CFG(board->backlight.panel_reset)),
+			    rd(GPIO_IO(board->backlight.panel_reset)) & 1, board->backlight.panel_enable,
+			    board->backlight.panel_enable >= 0 ? rd(GPIO_CFG(board->backlight.panel_enable)) : 0,
+			    board->backlight.panel_enable >= 0 ? rd(GPIO_IO(board->backlight.panel_enable)) & 1 : 0);
+		} else {
+			say("backlight: the panel only sleeps with the display off (%s)\n", value == 0 ? "panel_power=0" :
+			    "no panel supplies, reset pin or regulator path");
+		}
+	}
+	return panel_power_mode == 1;
+}
+
+static void
+panel_pin(int pin, bool high)
+{
+	if (pin >= 0) {
+		gpio_output((unsigned)pin, high, PULL_NONE, 8);         /* (the pins' "sde_dsi_active": 8 mA, no pull) */
+	}
+}
+
+/* true: every supply off as asked */
+static bool
+panel_power_off(void)
+{
+	const struct hakios_board *board = hakios_board();
+	bool ok = true;
+
+	panel_pin(board->backlight.panel_reset, false);
+	panel_pin(board->backlight.panel_enable, false);
+	panel_unpowered = true;                 /* (held in reset: its registers are gone, whatever the supplies did) */
+	for (int i = 1; i >= 0; i--) {
+		const __typeof__(board->backlight.panel_supplies[0]) *s = &board->backlight.panel_supplies[i];
+
+		if (s->rpmh[0] != 0 && !hakios_panel_supply(s->rpmh, s->mv, s->mode, false, false)) {
+			say("backlight: display off: the panel's supply %s did not go off\n", s->rpmh);
+			ok = false;
+		}
+	}
+	return ok;
+}
+
+/* true: every supply on as asked. spin: on the run's or a panic's way out (no lock, no sleeping) */
+static bool
+panel_power_on(bool spin)
+{
+	const struct hakios_board *board = hakios_board();
+	bool ok = true;
+
+	for (int i = 0; i < 2; i++) {
+		const __typeof__(board->backlight.panel_supplies[0]) *s = &board->backlight.panel_supplies[i];
+
+		if (s->rpmh[0] != 0 && !hakios_panel_supply(s->rpmh, s->mv, s->mode, true, spin)) {
+			say("backlight: display on: the panel's supply %s did not come on\n", s->rpmh);
+			ok = false;
+		}
+	}
+	panel_pin(board->backlight.panel_enable, true);
+	panel_pin(board->backlight.panel_reset, true);
+	hakios_wait_ms(10, spin);
+	panel_pin(board->backlight.panel_reset, false);
+	hakios_wait_ms(5, spin);
+	panel_pin(board->backlight.panel_reset, true);
+	hakios_wait_ms(10, spin);
+	panel_unpowered = false;
+	return ok;
+}
+
 static void
 sleep_panel(void)
 {
@@ -780,8 +877,14 @@ sleep_panel(void)
 	rc = rc != 0 ? rc : dsi_packet(0x05, &enter, 1, true, false);
 	sleep_ms(101);
 	panel_asleep = true;
-	say("backlight: display off: panel asleep in %llu ms (DCS 0x28 0x10 %s)\n", (unsigned long long)((now_us() - began) / 1000),
-	    rc == 0 ? "ok" : "FAILED");
+	if (panel_power_wanted()) {
+		bool off = panel_power_off();
+
+		dp_stat.panel_offs++;
+		dp_stat.panel_failed += off ? 0 : 1;
+	}
+	say("backlight: display off: panel asleep in %llu ms (DCS 0x28 0x10 %s%s)\n", (unsigned long long)((now_us() - began) / 1000),
+	    rc == 0 ? "ok" : "FAILED", panel_unpowered ? "; its power off" : "");
 }
 
 static void
@@ -790,6 +893,14 @@ wake_panel(bool spin)
 	uint64_t began = now_us();
 	uint32_t autorefresh = rd(intf + INTF_TEAR_AUTOREFRESH_CONFIG), sent = 0, failed = 0, i = 0, j = 0;
 	int first = 0;
+	bool powered = panel_unpowered;
+
+	if (powered) {
+		bool on = panel_power_on(spin);
+
+		dp_stat.panel_ons++;
+		dp_stat.panel_failed += on ? 0 : 1;
+	}
 
 	if (!(autorefresh & (1u << 31)) && (sleep_autorefresh & (1u << 31))) {
 		autorefresh = sleep_autorefresh;
@@ -844,8 +955,8 @@ wake_panel(bool spin)
 	if (hakios_fb_panel_asleep != NULL) {
 		hakios_fb_panel_asleep(false);
 	}
-	say("backlight: display on: panel woken in %llu ms (%u of %u packets%s, error %d; auto-refresh %#x; in 50 ms "
-	    "%u frames%s; CTL0 flush now %#x)\n", (unsigned long long)((now_us() - began) / 1000), sent,
+	say("backlight: display on: panel %s in %llu ms (%u of %u packets%s, error %d; auto-refresh %#x; in 50 ms "
+	    "%u frames%s; CTL0 flush now %#x)\n", powered ? "powered up" : "woken", (unsigned long long)((now_us() - began) / 1000), sent,
 	    (uint32_t)PANEL_ON_PACKETS, failed ? " FAILED" : "", first, autorefresh, frames,
 	    j ? ", auto-refresh re-armed" : "", dp_mdss != 0 ? rd(dp_mdss + 0x16018) : 0);
 }

@@ -161,7 +161,10 @@ BOARD_SCHEMA = {
     '': {'name': (str, True), 'description': (str, True), 'soc': (str, True), 'features': ([str], True)},
     'backlight': {'type': (('dcs', 'soft', 'none'), True), 'panel_mode': (('command', 'video'), False),
                   'min': (int, False), 'max': (int, False), 'restore': (int, False), 'bytes': (int, False),
-                  'byte_order': (('msb-first', 'lsb-first'), False)},
+                  'byte_order': (('msb-first', 'lsb-first'), False),
+                  # the panel's own power, switched off with the display as Android's dsi_panel_power_off: its reset pin
+                  # (active low), the pin that lets its power on, its RPMh supplies in the order they go on
+                  'panel_reset': (int, False), 'panel_enable': (int, False), 'panel_supplies': ([str], False)},
     'thermal': {'floor_mhz': ([int], False)},
     'cpu_idle': {'screen_off_cores': (int, False)},
     # channels, ires_ua: the rear LED's channels of the module and their current resolution (Android's camera-flash torch-source);
@@ -952,6 +955,13 @@ def load(problems=None):
                 problems.add(f'{rel} [backlight]', 'two bytes need "byte_order"')
             if 'max' in light and light.get('bytes') in (1, 2) and light['max'] >= 1 << (8 * light['bytes']):
                 problems.add(f'{rel} [backlight]', f'max does not fit in {light["bytes"]} byte(s)')
+            supplies = light.get('panel_supplies', [])
+            if len(supplies) > 2 or any(not (SUPPLY.fullmatch(s) and SUPPLY.fullmatch(s)[6]) for s in supplies):
+                problems.add(f'{rel} [backlight]', 'panel_supplies are at most two RPMh supplies, "ldoc12 1800mV hpm"')
+            if supplies and 'panel_reset' not in light:
+                problems.add(f'{rel} [backlight]', 'panel_supplies need panel_reset: a panel powered up again needs its reset')
+            if any(not 0 <= light.get(key, 0) <= 255 for key in ('panel_reset', 'panel_enable')):
+                problems.add(f'{rel} [backlight]', 'panel_reset and panel_enable are pins of the SoC, 0 to 255')
             soft = '; until they are found, type "soft" works without them (Documentation/porting.md, step 1)'
             for section in ('clocks', 'display'):
                 if section not in soc:
@@ -1444,6 +1454,10 @@ def table_text(socs, boards):
                 f'\t\t\t.type = {kind}, .video_mode = {int(light["panel_mode"] == "video")}, .bytes = {light["bytes"]},',
                 f'\t\t\t.lsb_first = {int(light.get("byte_order") == "lsb-first")}, .dsi = {soc["display"]["dsi0"]:#010x},',
                 f'\t\t\t.raw_min = {light["min"]}, .raw_max = {light["max"]}, .raw_restore = {light.get("restore", 0)},',
+                f'\t\t\t.panel_reset = {light.get("panel_reset", -1)}, .panel_enable = {light.get("panel_enable", -1)},',
+                '\t\t\t.panel_supplies = { ' + ', '.join(
+                    f'{{ {c_string(supply_of(s)[5])}, {supply_of(s)[2]}, {supply_of(s)[1]:#x} }}'
+                    for s in light.get('panel_supplies', [])) + ' },',
                 '\t\t},',
             ]
         else:
@@ -2157,7 +2171,8 @@ def new_board(name, soc_name, dts=None, panel=None, description=None, moved=Fals
     if light.get('panel'):
         out.comment(f'The panel: {light["panel"]}' + (f' ("{light["panel_name"]}")' if light.get('panel_name') else ''))
     out.node('backlight')
-    for key in ('type', 'panel_mode', 'min', 'max', 'restore', 'bytes', 'byte_order'):
+    for key in ('type', 'panel_mode', 'min', 'max', 'restore', 'bytes', 'byte_order', 'panel_reset', 'panel_enable',
+                'panel_supplies'):
         if key in light:
             out.prop(boardfile.property_line(key, light[key]))
     out.end()

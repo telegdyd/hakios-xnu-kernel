@@ -193,6 +193,17 @@ struct hakios_board {
 		uint32_t dsi;                   /* the DSI controller's registers */
 		uint32_t raw_min, raw_max;      /* the panel's numbers for the lowest and highest brightness */
 		uint32_t raw_restore;           /* what the panel is left at for the loader */
+		/*
+		 * The panel's own power, off while the display is (board: backlight { panel-reset, panel-enable,
+		 * panel-supplies }; Android's dsi_panel_power_off/on): its reset pin (active low), the pin that lets its
+		 * power on (-1: none), its supplies in the order they go on. No supplies: the panel only sleeps.
+		 */
+		int16_t panel_reset, panel_enable;
+		struct {
+			char rpmh[8];                   /* its name in the command database ("ldoc12"); "": none */
+			uint16_t mv;
+			uint8_t mode;                   /* 7 high power, 0xff left as it is */
+		} panel_supplies[2];
 	} backlight;
 
 	/* the Adreno's blocks (soc: adreno { }); what differs from one phone to the next is gpu { } below */

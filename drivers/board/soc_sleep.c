@@ -2936,3 +2936,42 @@ out:
 	rsc_unlock();
 	return error;
 }
+
+/*
+ * The panel's own supplies (board: backlight { panel-supplies }), switched with the panel's power by board/backlight.c as
+ * Android's dsi_panel_power_on/off: on at their set point (and mode, unless 0xff) before the panel's reset and
+ * on-commands, off after its sleep commands and reset. leaving: on the run's or a panic's way out (one core, interrupts
+ * off), without the lock. True: RPMh took the request and reads it back so.
+ */
+bool hakios_panel_supply(const char *name, uint32_t mv, uint32_t mode, bool on, bool leaving);
+
+bool
+hakios_panel_supply(const char *name, uint32_t mv, uint32_t mode, bool on, bool leaving)
+{
+	struct hakios_cam_rail actual = { 0 };
+	uint16_t levels[16];
+	unsigned count = 0, kind = 0;
+	uint32_t address, enable = on ? 1 : 0;
+	bool ok = false;
+
+	if (rsc_base == 0) {
+		return false;
+	}
+	if (!leaving) {
+		rsc_lock();
+	}
+	address = rpmh_db_find(name, levels, &count, &kind);
+	if (kind == CMD_DB_VRM && address != 0 && (address & 15) == 0) {
+		uint32_t settings[] = { address, address + 8 }, values[] = { mv, mode }, enable_address = address + 4;
+		int read_mode = mode == 0xff ? -1 : (int)mode;
+
+		ok = (!on || hakios_rpmh_send_rsc(rsc_base, rsc_tcs_off, settings, values, mode == 0xff ? 1 : 2) == NULL) &&
+		    hakios_rpmh_send_rsc(rsc_base, rsc_tcs_off, &enable_address, &enable, 1) == NULL &&
+		    cam_rail_read(address, read_mode, &actual) && actual.enable == enable &&
+		    (!on || (actual.voltage == mv && (read_mode < 0 || actual.mode == mode)));
+	}
+	if (!leaving) {
+		rsc_unlock();
+	}
+	return ok;
+}

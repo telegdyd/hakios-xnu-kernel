@@ -344,6 +344,7 @@ static bool dp_pll_off_flag[2], dp_gdsc_off_flag[2];
 static struct {
 	uint32_t downs, ups, refused, up_failed, mdss_diff, dsi_diff, phy_diff, lock_us_max, down_us_max, up_us_max;
 	uint32_t last_lock_us, cycles, cycle_frames, cycle_failed;
+	uint32_t panel_offs, panel_ons, panel_failed;   /* the panel's own power (board/backlight.c) */
 	char why[160], cycle[224];
 } dp_stat;
 
@@ -1040,14 +1041,16 @@ static int
 dp_stats_sysctl SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
-	char text[640];
+	char text[720];
 	int n = snprintf(text, sizeof(text), "display_power_down %u%s%s: off now %u; downs %u ups %u refused %u failed ups %u; "
 	    "max down %u us, up %u us, PLL lock %u us (last %u); registers not as before: MDSS %u DSI %u PHY/PLL %u; "
-	    "last reason: %s\ncycles %u (frames %u, failed %u): %s\n", dp_enabled() ? 1u : 0u, dp_broken ? " BROKEN" : "",
+	    "last reason: %s\ncycles %u (frames %u, failed %u): %s\npanel power: offs %u ons %u supply failures %u\n",
+	    dp_enabled() ? 1u : 0u, dp_broken ? " BROKEN" : "",
 	    dp_ready ? "" : " (not mapped yet)", dp_off, dp_stat.downs, dp_stat.ups, dp_stat.refused, dp_stat.up_failed,
 	    dp_stat.down_us_max, dp_stat.up_us_max, dp_stat.lock_us_max, dp_stat.last_lock_us, dp_stat.mdss_diff,
 	    dp_stat.dsi_diff, dp_stat.phy_diff, dp_stat.why[0] ? dp_stat.why : "-", dp_stat.cycles, dp_stat.cycle_frames,
-	    dp_stat.cycle_failed, dp_stat.cycle[0] ? dp_stat.cycle : "-");
+	    dp_stat.cycle_failed, dp_stat.cycle[0] ? dp_stat.cycle : "-", dp_stat.panel_offs, dp_stat.panel_ons,
+	    dp_stat.panel_failed);
 
 	return SYSCTL_OUT(req, text, (size_t)MIN(n, (int)sizeof(text) - 1) + 1);
 }
