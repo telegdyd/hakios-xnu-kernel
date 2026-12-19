@@ -57,7 +57,10 @@ HAKIOS_DEFINE_SAY(ml_get_interrupts_enabled())
 #define KEEP_CLIENTS            HAKIOS_RPMH_CLIENTS
 #define KEEP_SLEEP_TCS          3u
 #define KEEP_WAKE_TCS           5u
-#define KEEP_ACTIVE_ONLY        ((1u << HAKIOS_RPMH_CPU) | (1u << HAKIOS_RPMH_USB))
+/* clients whose votes the sleep set leaves out. Bluetooth's QUP core vote: a QUP BCM's vote runs the core clocks of all
+ * three QUP wrappers, and held through a system sleep it kept wrapper 0's running at every sleep set's ask, so CX never
+ * collapsed (power rounds 12-13); Linux drops it with the UART's runtime suspend, which a system sleep always follows */
+#define KEEP_ACTIVE_ONLY        ((1u << HAKIOS_RPMH_CPU) | (1u << HAKIOS_RPMH_USB) | (1u << HAKIOS_RPMH_BT))
 #define KEEP_ALL                ((1u << KEEP_CLIENTS) - 1u)
 
 #define ARC_SLEEP_TCS           4u

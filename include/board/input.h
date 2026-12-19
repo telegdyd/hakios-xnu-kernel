@@ -178,6 +178,7 @@ enum hakios_rpmh_client {
 	HAKIOS_RPMH_CAMERA,             /* a camera session: the multimedia rails and the camera's bandwidth */
 	HAKIOS_RPMH_IRIS,               /* the video codec while it encodes */
 	HAKIOS_RPMH_ICP,                /* the camera ICP's still service, beside a camera session */
+	HAKIOS_RPMH_BT,                 /* Bluetooth's UART: the QUP core clock while awake (never in the sleep set) */
 	HAKIOS_RPMH_CLIENTS
 };
 

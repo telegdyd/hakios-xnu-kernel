@@ -81,6 +81,7 @@
 #include <sys/errno.h>
 #include <sys/systm.h>
 #include <sys/board/bt.h>
+#include <sys/board/input.h>
 #include <sys/board/radio.h>
 
 #define HAKIOS_MMIO_SYNC        /* (each write reaches the device before the next line runs) */
@@ -91,6 +92,10 @@
 #include "cmd_db.h"
 #include "rpmh.h"
 #include "qcom_icc.h"
+
+/* (board/soc_sleep.c) the RPMh votes shared by the drivers: active, wake and sleep sets */
+extern bool hakios_rpmh_bw(enum hakios_rpmh_client client, const char *bcm, uint32_t vote_a, uint32_t vote_b)
+    __attribute__((weak));
 #include "bt_hci.h"
 #include "bt_qca6490_qca.h"
 
@@ -694,7 +699,6 @@ bcm_vote_all_locked(void)
 			all = false;
 			continue;
 		}
-		bcm.keepalive = true;
 		x = bcm_div(bcm_div((uint64_t)QUP_CORE_KBPS * bcm.width, 4u * 1u) * 1u, bcm.unit);
 		y = bcm_div(bcm_div((uint64_t)QUP_CORE_KBPS * bcm.width, 4u) * 1u, bcm.unit);
 		if (x == 0 && y == 0) {
@@ -706,6 +710,18 @@ bcm_vote_all_locked(void)
 		if (y > 0x3fffu) {
 			y = 0x3fffu;
 		}
+		/*
+		 * Through the shared votes where the board sleeps: there the vote is in the active and wake sets and not in
+		 * the sleep set, so a system sleep lets the QUP core clocks stop (a QUP BCM runs all three wrappers' core
+		 * clocks; held through sleep, CX never collapsed). Sent alone where there are none (or rpmh_sleep=0).
+		 */
+		if (hakios_board_has(HAKIOS_HAS_SOC_SLEEP) && hakios_rpmh_bw != NULL &&
+		    hakios_rpmh_bw(HAKIOS_RPMH_BT, name, (uint32_t)x, (uint32_t)y)) {
+			say("bt-qca6490: bcm: %s (avg = peak %u kB/s) x %u y %u ok, awake only\n", name, QUP_CORE_KBPS,
+			    (unsigned)x, (unsigned)y);
+			continue;
+		}
+		bcm.keepalive = true;
 		hakios_icc_raw(&bcm, (uint32_t)x, (uint32_t)y);
 		list[0] = &bcm;
 		hakios_rpmh_lock();
@@ -2695,6 +2711,17 @@ do_power_off_locked(void)
 		gcc_vote_wr(q.vote_register, gcc_vote_rd(q.vote_register) & ~q.votes_added);
 	}
 	q.clocks_up = false;
+	if (q.bcm_voted && hakios_board_has(HAKIOS_HAS_SOC_SLEEP) && hakios_rpmh_bw != NULL) {
+		/* the QUP core vote given back with the radio (where it was sent alone, it stays as before) */
+		const struct hakios_board *bb = hakios_board();
+
+		for (unsigned i = 0; i < bb->bluetooth.bus_vote_count && i < 3; i++) {
+			if (bb->bluetooth.bus_votes[i] != NULL && bb->bluetooth.bus_votes[i][0] != 0) {
+				(void)hakios_rpmh_bw(HAKIOS_RPMH_BT, bb->bluetooth.bus_votes[i], 0, 0);
+			}
+		}
+		q.bcm_voted = false;
+	}
 	if (q.radio_owned || q.radio_attempted) {
 		error = hakios_radio_down(HAKIOS_RADIO_BT);
 		if (error) {
