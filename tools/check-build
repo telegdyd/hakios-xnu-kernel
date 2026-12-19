@@ -5,6 +5,11 @@ go no further when it fails.
   tools/check-build BUILD              for an install: every check below
   tools/check-build BUILD --for ram    for a RAM run: the same, but for the system image (a RAM run boots what is on the
                                        flash) and diagnostic switches (said, not refused)
+  tools/check-build BUILD --for kernel --system SYSBUILD
+                                       for a kernel install (boot_a alone, the system image on the flash kept): every
+                                       check of an install, but BUILD needs no system image (a --kernel build is
+                                       fine), and what darwin/image-contents wants of the system image is read from
+                                       SYSBUILD's, the full build whose system image the flash holds
 
 BUILD is a build directory (~/ncommon/images/<commit>-<package commit>/) or its name there.
 
@@ -13,7 +18,8 @@ It refuses a build:
     file's sha256 and size);
   - whose commits are not in the repositories here (an image comes from commits only: tools/build-image refuses
     uncommitted trees, and a record names their commits);
-  - made with a diagnostic switch, or by --ram with no system image (for an install);
+  - made with a diagnostic switch, or by --kernel with no system image (for an install; for a kernel install, the
+    system build must be a full one, not diagnostic, its system image as recorded);
   - whose payload is not the build's kernel, small image and identity, or whose command line is not the board's
     (board.dts' words the loader reads, and this phone's identity from tools/identity.py), or carries a RAM run's word;
   - whose kernel does not carry the board's own words (board.dts boot { bootargs }, its board table);
@@ -96,9 +102,9 @@ def image_files(image):
     return at, volume
 
 
-def contents(build, check, ram):
-    """darwin/image-contents, item by item."""
-    images = {'small': build / 'ramdisk.apfs', 'system': build / 'system.apfs'}
+def contents(build, check, ram, system=None):
+    """darwin/image-contents, item by item (the system image's items from SYSTEM's, when given)."""
+    images = {'small': build / 'ramdisk.apfs', 'system': (system or build) / 'system.apfs'}
     opened = {}
     inject = None
     for number, line in enumerate(CONTENTS.read_text().splitlines(), 1):
@@ -160,15 +166,23 @@ def main():
     p = argparse.ArgumentParser(description=__doc__.split('\n\n')[0],
                                 formatter_class=argparse.RawDescriptionHelpFormatter, epilog=__doc__)
     p.add_argument('build')
-    p.add_argument('--for', dest='use', choices=('install', 'ram'), default='install')
+    p.add_argument('--for', dest='use', choices=('install', 'ram', 'kernel'), default='install')
+    p.add_argument('--system', metavar='SYSBUILD')
     options = p.parse_args()
     ram = options.use == 'ram'
-    build = Path(options.build).expanduser()
-    if not build.is_dir() and '/' not in options.build:
-        build = Path(os.environ.get('HAKIOS_IMAGES') or Path.home() / 'ncommon' / 'images') / options.build
-    build = build.resolve()
+    kernel = options.use == 'kernel'
+    if kernel != bool(options.system):
+        p.error('--system SYSBUILD goes with --for kernel, and only with it')
+
+    def find(name):
+        path = Path(name).expanduser()
+        if not path.is_dir() and '/' not in name:
+            path = Path(os.environ.get('HAKIOS_IMAGES') or Path.home() / 'ncommon' / 'images') / name
+        return path.resolve()
+    build = find(options.build)
     check = Check()
-    print(f'check-build: {build} for {"a RAM run" if ram else "an install"}', flush=True)
+    print(f'check-build: {build} for {"a RAM run" if ram else "a kernel install" if kernel else "an install"}',
+          flush=True)
 
     # the record, and the files it names
     record_path = build / 'build.json'
@@ -180,7 +194,7 @@ def main():
     check(record.get('by') == 'tools/build-image', f'build.json says it was made by {record.get("by")!r}')
     board = record.get('board', '')
     files = record.get('files', {})
-    for name in (RAM_FILES if ram else FILES):
+    for name in (RAM_FILES if ram or kernel else FILES):
         path = build / name
         want = files.get(name)
         if not check(want is not None, f'build.json names no {name}'):
@@ -211,11 +225,27 @@ def main():
             check(False, what + ': for RAM runs only, never for an install')
     else:
         check.ok('no diagnostic switch')
-    if record.get('ram_only') or build.name.endswith('-ram'):
-        if ram:
-            print('  note built by --ram: no system image (a RAM run boots the one on the flash)', flush=True)
+    # (ram_only, -ram: a --kernel build from before the option's rename)
+    if record.get('kernel_only') or record.get('ram_only') or build.name.endswith(('-kernel', '-ram')):
+        if ram or kernel:
+            print('  note built by --kernel: no system image (the one on the flash is kept)', flush=True)
         else:
-            check(False, 'built by --ram: it has no system image, for RAM runs only, never for an install')
+            check(False, 'built by --kernel: it has no system image; install it with install-boot-a.ps1 -KernelOnly')
+
+    # a kernel install: the full build whose system image the flash holds
+    system = None
+    if kernel:
+        system = find(options.system)
+        srec = json.loads((system / 'build.json').read_text()) if (system / 'build.json').is_file() else {}
+        sfile = srec.get('files', {}).get('system.apfs')
+        good = (srec.get('by') == 'tools/build-image' and srec.get('board') == board and not srec.get('diagnostic')
+                and sfile is not None and (system / 'system.apfs').is_file()
+                and (system / 'system.apfs').stat().st_size == sfile['size']
+                and sha256_file(system / 'system.apfs') == sfile['sha256'])
+        if check(good, f'{system.name} is not a full build of {board} with its system image as recorded'):
+            check.ok(f'system image from {system.name}')
+        else:
+            system = None
 
     # the board: its words on the payload's line, its own in the kernel
     os.environ.setdefault('HAKIOS_DEVICES', str(package.parent))
@@ -276,7 +306,8 @@ def main():
 
     # what the system must hold
     try:
-        contents(build, check, ram)
+        if not (kernel and system is None):
+            contents(build, check, ram, system)
     except (apfs.ApfsError, OSError, ValueError) as e:
         check(False, f'reading the images: {e}')
 

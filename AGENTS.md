@@ -8,9 +8,11 @@ What goes on a phone is built one way, and checked before it is used. These rule
 - Build what goes on a phone only with `tools/build-image BOARD`. It builds the firmware, loader, kernel, small image,
   payload, `boot_a` and system image from committed trees and the inputs named in `~/.config/hakios/inputs/BOARD`,
   into `~/ncommon/images/<commit>-<package commit>/` with `build.json`. Commit first: it refuses uncommitted changes.
-- `--ram` by default: a kernel, loader or small-image change is built with `tools/build-image BOARD --ram` and tried,
-  tested and measured by RAM run (the run boots the system already on the flash). A full build only for a system-image
-  change, or to install a change a RAM run has already verified; never a full build and an install just to test.
+- `--kernel` by default: a kernel, loader or small-image change is built with `tools/build-image BOARD --kernel` (no
+  system image) and tried, tested and measured by RAM run (the run boots the system already on the flash). Once it is
+  done, the same build is installed as a kernel install (`install-boot-a.ps1 -KernelOnly`: `boot_a` alone, over the
+  system image a full build put on the flash; `check-build --for kernel --system SYSBUILD`). A full build only for a
+  system-image change; never a full build and an install just to test.
 - Never copy, repack or hand-edit an image, a small image (ramdisk), a payload or a command line, and never make one
   from an earlier one. A change goes into the code or the board's `board.dts`, then into a new build.
 - A part of the system that the phone needs as a phone is always built in. It has no switch, and it goes on
