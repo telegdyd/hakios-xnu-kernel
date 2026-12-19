@@ -470,11 +470,28 @@ static bool clear_aop_rings;            /* nobody else listens on this block (no
  * which nobody waits for, and the ring would hold the doorbells' interrupt high for good (Linux's
  * IPCC handler clears every ring).
  */
+/* (kern.hakios.adsp_wakes, below: the first ring after the sleep's mark, and the last message to the AOP before it) */
+static volatile uint32_t adsp_ring_armed;                /* 1 + the note's index */
+#define ADSP_RING_LOG 24                                   /* (as ADSP_WAKE_RING) */
+static uint32_t adsp_ring_log[ADSP_RING_LOG][2];         /* by the note's index: who rang first, ms after the mark */
+static uint64_t adsp_ring_marked_at, adsp_aop_sent_at;
+static char adsp_aop_sent[48];
+
 static void
 doorbells(void)
 {
 	for (unsigned i = 0; i < 8; i++) {
 		uint32_t who = rd(ipcc.base + IPCC_RECEIVED);
+
+		uint32_t armed = adsp_ring_armed;
+
+		if (who != IPCC_NOBODY && armed != 0 && os_atomic_cmpxchg(&adsp_ring_armed, armed, 0u, relaxed)) {
+			uint64_t ns;
+
+			absolutetime_to_nanoseconds(mach_absolute_time() - adsp_ring_marked_at, &ns);
+			adsp_ring_log[(armed - 1) % ADSP_RING_LOG][0] = who;
+			adsp_ring_log[(armed - 1) % ADSP_RING_LOG][1] = (uint32_t)(ns / NSEC_PER_MSEC);
+		}
 
 		if (who != IPCC_NOBODY && who >> 16 == IPCC_AOP && clear_aop_rings) {
 			wr(ipcc.base + IPCC_CLEAR, who);
@@ -588,6 +605,8 @@ mailbox_send_opt(const char *text, bool quiet)
 		goto out;
 	}
 	strlcpy((char *)words, text, sizeof(words));
+	strlcpy(adsp_aop_sent, text, sizeof(adsp_aop_sent));
+	adsp_aop_sent_at = mach_absolute_time();
 	if (!quiet) {
 		printf("adsp: %u: about to tell the always-on processor \"%s\"\n", step, text);
 		snprintf(last_write, sizeof(last_write), "step %u sent the always-on processor a message", step);
@@ -1904,6 +1923,8 @@ static struct adsp_wake_note {
 	uint32_t got_channel, got_word[3], got_ms;              /* the first packet after the mark; got_channel CHANNELS: none yet */
 	uint32_t by_dsp, length;
 	uint32_t ctl_cmd, ctl_p1, ctl_p2, ctl_ms, ctl_n;        /* glink's own: the first after the mark, how many before the packet */
+	uint32_t ring_who, ring_ms, aop_ms;                     /* the first IPCC ring after the mark (client << 16 | signal) */
+	char aop[48];                                           /* the last message to the AOP before the mark, aop_ms before */
 } adsp_wake[ADSP_WAKE_RING];
 static uint32_t adsp_wake_n;
 static volatile uint32_t adsp_wake_armed;                  /* 1 + the index of the note waiting for its first packet */
@@ -3685,6 +3706,11 @@ hakios_adsp_note_sleep(void)
 		memcpy(w->sent_word[i], adsp_sent[k].word, sizeof(w->sent_word[i]));
 		w->sent_ms[i] = (uint32_t)adsp_abs_ms(now - adsp_sent[k].at);
 	}
+	strlcpy(w->aop, adsp_aop_sent, sizeof(w->aop));
+	w->aop_ms = adsp_aop_sent_at ? (uint32_t)adsp_abs_ms(now - adsp_aop_sent_at) : 0;
+	adsp_ring_log[n % ADSP_RING_LOG][0] = adsp_ring_log[n % ADSP_RING_LOG][1] = 0;
+	adsp_ring_marked_at = now;
+	os_atomic_store(&adsp_ring_armed, n + 1, release);
 	os_atomic_store(&adsp_wake_armed, n + 1, release);
 }
 
@@ -3708,15 +3734,20 @@ sysctl_adsp_wakes SYSCTL_HANDLER_ARGS
 
 	for (uint32_t i = n > ADSP_WAKE_RING ? n - ADSP_WAKE_RING : 0; i < n && (size_t)at < room - 512; i++) {
 		struct adsp_wake_note *w = &adsp_wake[i % ADSP_WAKE_RING];
-		const char *gc = w->got_channel < CHANNELS ? adsp_channel_name[w->got_channel] : "none";
+		const char *gc;
+
+		w->ring_who = adsp_ring_log[i % ADSP_RING_LOG][0];
+		w->ring_ms = adsp_ring_log[i % ADSP_RING_LOG][1];
+		gc = w->got_channel < CHANNELS ? adsp_channel_name[w->got_channel] : "none";
 
 		at += snprintf(text + at, room - (size_t)at, "sleep %u%s: sent %s %08x %08x %08x %u ms before, %s %08x %08x %08x "
 		    "%u ms before; first after: %s %08x %08x %08x (%u bytes) %u ms after; glink's own before it %u, the first %s %u %#x "
-		    "%u ms after\n", i, w->by_dsp ? " WOKEN BY THE DSP" : "",
+		    "%u ms after; first ring %#x %u ms after; the AOP told \"%s\" %u ms before\n", i, w->by_dsp ? " WOKEN BY THE DSP" : "",
 		    adsp_channel_name[w->sent_channel[0] % CHANNELS], w->sent_word[0][0], w->sent_word[0][1], w->sent_word[0][2],
 		    w->sent_ms[0], adsp_channel_name[w->sent_channel[1] % CHANNELS], w->sent_word[1][0], w->sent_word[1][1],
 		    w->sent_word[1][2], w->sent_ms[1], gc, w->got_word[0], w->got_word[1], w->got_word[2], w->length, w->got_ms,
-		    w->ctl_n, w->ctl_n ? glink_name((uint16_t)w->ctl_cmd) : "-", w->ctl_p1, w->ctl_p2, w->ctl_ms);
+		    w->ctl_n, w->ctl_n ? glink_name((uint16_t)w->ctl_cmd) : "-", w->ctl_p1, w->ctl_p2, w->ctl_ms, w->ring_who, w->ring_ms,
+		    w->aop, w->aop_ms);
 	}
 	at = MIN(at, (int)room - 1);    /* (snprintf says what it would have written) */
 	error = SYSCTL_OUT(req, text, (size_t)at + 1);
