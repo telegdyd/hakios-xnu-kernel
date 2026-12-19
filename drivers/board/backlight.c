@@ -764,6 +764,7 @@ extern void hakios_fb_panel_asleep(bool asleep) __attribute__((weak));
  * wake_panel() sends the whole on-command, as it does after a sleep. The run word panel_power=0: the panel only sleeps.
  */
 extern bool hakios_panel_supply(const char *name, uint32_t mv, uint32_t mode, bool on, bool leaving) __attribute__((weak));
+extern void hakios_modem_display(bool on) __attribute__((weak));     /* (board/mpss.c: the modem's reports filtered) */
 
 static int panel_power_mode = -1;       /* -1 not decided yet; 0 the panel only sleeps; 1 its power goes off too */
 static bool panel_unpowered;            /* reset held and the supplies off: wake_panel() powers it up first */
@@ -883,6 +884,9 @@ sleep_panel(void)
 		dp_stat.panel_offs++;
 		dp_stat.panel_failed += off ? 0 : 1;
 	}
+	if (hakios_modem_display != NULL) {
+		hakios_modem_display(false);
+	}
 	say("backlight: display off: panel asleep in %llu ms (DCS 0x28 0x10 %s%s)\n", (unsigned long long)((now_us() - began) / 1000),
 	    rc == 0 ? "ok" : "FAILED", panel_unpowered ? "; its power off" : "");
 }
@@ -954,6 +958,9 @@ wake_panel(bool spin)
 	wake_frames = frames;
 	if (hakios_fb_panel_asleep != NULL) {
 		hakios_fb_panel_asleep(false);
+	}
+	if (!spin && hakios_modem_display != NULL) {
+		hakios_modem_display(true);
 	}
 	say("backlight: display on: panel %s in %llu ms (%u of %u packets%s, error %d; auto-refresh %#x; in 50 ms "
 	    "%u frames%s; CTL0 flush now %#x)\n", powered ? "powered up" : "woken", (unsigned long long)((now_us() - began) / 1000), sent,

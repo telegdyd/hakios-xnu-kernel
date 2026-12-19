@@ -40,6 +40,9 @@ int hakios_nas_client_open(struct hakios_nas_client *client, const struct hakios
     void (*changed)(void *, const struct hakios_nas_state *), void *context);
 /* Get Serving System and Get Signal Info. Poll regularly until indications are configured. */
 int hakios_nas_client_poll(struct hakios_nas_client *client);
+/* The modem's own reports asked for, as Android's RIL (NAS Register Indications, 0x0003): the serving system's
+ * always, the signal's only when signal is set (Android's screen-off indication filter drops them). */
+int hakios_nas_client_indications(struct hakios_nas_client *client, bool signal);
 void hakios_nas_client_close(struct hakios_nas_client *client);
 
 #endif

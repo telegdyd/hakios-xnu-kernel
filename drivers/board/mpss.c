@@ -62,6 +62,7 @@
 #include <kern/clock.h>
 #include <kern/kalloc.h>
 #include <kern/locks.h>
+#include <kern/sched_prim.h>
 #include <kern/thread.h>
 #include <libkern/libkern.h>
 #include <os/atomic_private.h>
@@ -6744,6 +6745,13 @@ static volatile int gnss_wanted;
 #define GNSS_LINGER_US          (60ull * 1000 * 1000)
 static volatile uint64_t gnss_linger_until;     /* now_us(): the receiver is kept on until then */
 static volatile bool gnss_poke;                 /* gnss_advance() is wanted now, not at the NAS thread's next round */
+static int nas_event;                           /* the NAS thread waits on it: gnss_poke, the screen, the end */
+
+static void
+nas_wake(void)
+{
+	thread_wakeup((event_t)&nas_event);
+}
 static struct hakios_gnss_fix gnss_fix;          /* the last report, as kern.hakios.gnss gives it */
 static struct hakios_loc_state gnss_seen;        /* for kern.hakios.gnss_state */
 /* help for the receiver from kern.hakios.gnss_inject, sent from the NAS thread: the latest of each kind */
@@ -6836,7 +6844,7 @@ loc_changed(__unused void *context, const struct hakios_loc_state *state)
 			told_taken = x->parts_taken;
 			told_part = x->part_number;
 			told_part_status = x->part_status;
-			gnss_poke = true;       /* the next part, now */
+			gnss_poke = true; nas_wake();       /* the next part, now */
 		}
 		if (x->validity_status != told_validity || x->valid_from != told_from || x->valid_hours != told_hours) {
 			told_validity = x->validity_status;
@@ -7000,7 +7008,7 @@ sysctl_gnss_run SYSCTL_HANDLER_ARGS
 		gnss_linger_until = now_us() + GNSS_LINGER_US;
 	}
 	gnss_wanted = value != 0;
-	gnss_poke = true;
+	gnss_poke = true; nas_wake();
 	return 0;
 }
 
@@ -7069,7 +7077,7 @@ sysctl_gnss_inject SYSCTL_HANDLER_ARGS
 		error = EINVAL;
 	}
 	lck_mtx_unlock(&gnss_lock);
-	gnss_poke = error == 0;
+	gnss_poke = error == 0; nas_wake();
 	return error;
 }
 
@@ -7134,7 +7142,7 @@ sysctl_gnss_xtra SYSCTL_HANDLER_ARGS
 	if (data != NULL) {
 		kfree_data(data, size);
 	}
-	gnss_poke = error == 0;
+	gnss_poke = error == 0; nas_wake();
 	return error;
 }
 
@@ -7227,26 +7235,85 @@ modem_stats_find(void)
 	}
 }
 
-/* With modem=1: NAS asked every two seconds while the modem runs, on a thread of its own. */
+/*
+ * With modem=1: the modem's NAS reports, on a thread of its own, as Android's RIL has them: the modem registered once
+ * for its serving-system reports, and for its signal reports while the screen is on (Android's indication filter
+ * drops them with the screen off); asked again every two seconds while the screen is on, once when it comes on. With
+ * the screen off the thread sleeps until something is wanted of it: a GPS request, the screen, the end -- with a
+ * timer only while a GPS session, its XTRA or the modem's sleep record is pending.
+ */
 static volatile bool nas_wanted, nas_runs;
+static volatile bool nas_screen_on = true;
+static uint32_t nas_registers;
+
+/* kern.hakios.cellular_nas: what the NAS thread asked and what came back */
+static int
+sysctl_cellular_nas SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	char text[160];
+	int n = snprintf(text, sizeof(text), "screen %s; registrations %u, polls %u, messages back %u, changes %u\n",
+	    nas_screen_on ? "on" : "off", nas_registers, nas_polls, nas.answers, nas_changes);
+
+	return SYSCTL_OUT(req, text, (size_t)MIN(n, (int)sizeof(text) - 1) + 1);
+}
+SYSCTL_PROC(_kern_hakios, OID_AUTO, cellular_nas, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, sysctl_cellular_nas, "A",
+    "the modem's NAS reports: registrations, polls, messages back");
+
+/* board/backlight.c: the screen on or off */
+void hakios_modem_display(bool on);
+
+void
+hakios_modem_display(bool on)
+{
+	if (nas_screen_on != on) {
+		nas_screen_on = on;
+		nas_wake();
+	}
+}
 
 static void
 nas_thread(__unused void *parameter, __unused wait_result_t result)
 {
+	int told = -1;                          /* the signal reports asked for: -1 not yet, 0 off, 1 on */
+
 	while (nas_wanted) {
+		bool screen = nas_screen_on, timed;
+
 		modem_stats_find();
 		if (nas_opened && nas.connected) {
-			nas_polls += hakios_nas_client_poll(&nas) == 0;
+			if (told != (int)screen) {
+				if (hakios_nas_client_indications(&nas, screen) == 0) {
+					told = screen;
+					nas_registers++;
+				}
+				if (screen) {
+					nas_polls += hakios_nas_client_poll(&nas) == 0;
+				}
+			} else if (screen) {
+				nas_polls += hakios_nas_client_poll(&nas) == 0;
+			}
+		} else {
+			told = -1;
 		}
 		gnss_advance();
-		for (unsigned ms = 0; ms < 2000 && nas_wanted; ms += 100) {
-			sleep_ms(100);
-			/* gpsd asked for a session or gave help: at once, its sessions are short */
-			if (gnss_poke) {
-				gnss_poke = false;
-				gnss_advance();
-			}
+		timed = screen || !(nas_opened && nas.connected) || gnss_wanted || loc.running ||
+		    now_us() < gnss_linger_until || gnss_xtra != NULL || (modem_stats_at == 0 && modem_stats_looks < 60);
+		if (gnss_poke || !nas_wanted || nas_screen_on != screen) {
+			gnss_poke = false;
+			continue;
 		}
+		if (timed) {
+			assert_wait_timeout((event_t)&nas_event, THREAD_UNINT, 2000, NSEC_PER_MSEC);
+		} else {
+			assert_wait((event_t)&nas_event, THREAD_UNINT);
+		}
+		if (gnss_poke || !nas_wanted || nas_screen_on != screen) {
+			clear_wait(current_thread(), THREAD_AWAKENED);
+		} else {
+			thread_block(THREAD_CONTINUE_NULL);
+		}
+		gnss_poke = false;
 	}
 	nas_runs = false;
 	thread_terminate(current_thread());
@@ -7271,6 +7338,7 @@ nas_stop(void)
 {
 	if (nas_runs) {
 		nas_wanted = false;
+		nas_wake();
 		for (unsigned ms = 0; ms < 3000 && nas_runs; ms++) {
 			sleep_ms(1);
 		}

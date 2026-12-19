@@ -1,7 +1,8 @@
 /*
  * Small QMI NAS parser. Wire IDs and TLVs follow libqmi's qmi-service-nas.json:
  * Serving System (0x24), Get Signal Info (0x4f), Signal Info indication (0x51).
- * It only consumes reports. It never changes modem registration or radio power.
+ * Register Indications (0x0003) asks for the modem's own reports. It only consumes reports. It never changes modem
+ * registration or radio power.
  */
 #include <sys/board/nas.h>
 #include <sys/systm.h>
@@ -184,6 +185,22 @@ hakios_nas_client_poll(struct hakios_nas_client *client)
 		if (error != 0) return error;
 	}
 	return 0;
+}
+
+int
+hakios_nas_client_indications(struct hakios_nas_client *client, bool signal)
+{
+	/* QMI header (request, transaction, message 0x0003, length 8), then TLV 0x13 serving system events and
+	 * TLV 0x19 signal info, a byte each (libqmi qmi-service-nas.json "Register Indications") */
+	uint8_t request[15] = { 0, 0, 0, 0x03, 0x00, 8, 0, 0x13, 1, 0, 1, 0x19, 1, 0, 0 };
+
+	if (client == NULL || client->port == NULL || !client->connected) return -1;
+	client->transaction++;
+	if (client->transaction == 0) client->transaction++;
+	request[1] = (uint8_t)client->transaction;
+	request[2] = (uint8_t)(client->transaction >> 8);
+	request[14] = signal ? 1 : 0;
+	return client->transport->send(client->port, client->peer_node, client->peer_port, request, sizeof(request));
 }
 
 void
