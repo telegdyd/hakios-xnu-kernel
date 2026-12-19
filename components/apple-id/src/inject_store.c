@@ -4418,16 +4418,6 @@ new_should_mescal(id self, SEL cmd)
  * same bag (or the kept one), so the signature is made where AMS never asks for it.
  */
 /*
- * What appstored itself waits on. It logs "[Bag] Fetching current account", gets the account (null) and
- * never speaks again, and none of the hooks above are entered in it -- because it does not ask for the
- * local account at all: its binary names -[ACAccountStore ams_activeiTunesAccountForMediaType:] (and
- * ams_activeiTunesAccount). Those are answered here with the local account as it is, so the daemon stops
- * waiting and its XPC answers the App Store again.
- */
-static id (*old_active_account)(id, SEL);
-static id (*old_active_account_type)(id, SEL, void *);
-
-/*
  * The wait that holds the App Store. A thread of its own sits for ever in
  *   +[AMSSyncRestrictedRegionTask performSync] -> durationOfSyncRestrictedRegionValueFromBag:
  *   -> -[AMSBagValue valueWithError:] -> -[AMSPromise resultWithError:] -> resultBeforeDate:error:
@@ -6780,101 +6770,12 @@ put_storefront_on(id store, id account)
 	}
 }
 
-static id
-local_account_of(id store, const char *who)
-{
-	/* the original, not our own answer: this wants the account, whatever the door now hands out */
-	id account = old_local_itunes_account != NULL ? old_local_itunes_account(store,
-	    sel_registerName("ams_localiTunesAccount"))
-	    : ((id (*)(id, SEL))objc_msgSend)(store, sel_registerName("ams_localiTunesAccount"));
-	static int told;
-
-	{
-		/* What the database gives this process, said once whatever else happens. */
-		static bool counted;
-
-		if (!counted) {
-			id all = ((id (*)(id, SEL))objc_msgSend)(store, sel_registerName("accounts"));
-			id type = ((id (*)(id, SEL, id))objc_msgSend)(store,
-			    sel_registerName("accountTypeWithAccountTypeIdentifier:"),
-			    (id)CFSTR("com.apple.account.iTunesStore"));
-			long n = all != NULL ? ((long (*)(id, SEL))objc_msgSend)(all, sel_registerName("count")) : -1;
-			char text[200] = "?";
-
-			counted = true;
-			id of_type = type != NULL ? ((id (*)(id, SEL, id))objc_msgSend)(store,
-			    sel_registerName("accountsWithAccountType:"), type) : NULL;
-			long m = of_type != NULL ? ((long (*)(id, SEL))objc_msgSend)(of_type,
-			    sel_registerName("count")) : -1;
-			char two[260] = "?";
-
-			say("hakios: store: the accounts database gives this process %ld account(s), the iTunes "
-			    "type %s and %ld of that type: %.200s\n", n, type != NULL ? "is there" : "is MISSING",
-			    m, of_type != NULL ? text_of(of_type, two, sizeof(two)) : "(nil)");
-			(void)text;
-		}
-	}
-	if (account == NULL) {
-		const char *fake = knob("HAKIOS_FAKE_ACCOUNT");
-
-		if (fake != NULL && *fake != '0') {
-			account = fabricated_account(store);
-		}
-	} else {
-		put_storefront_on(store, account);
-	}
-
-	/*
-	 * ... and not only the first time. appstored's own log says "[ActiveAccountObserver] Initialized
-	 * with account: (null)" and then asks "[Bag] Fetching current account" for ever, while this door
-	 * answered it an account on the first call -- so either it asks again and gets something else, or
-	 * it never comes back here at all. One line cannot tell those apart; five can.
-	 */
-	if (told < 5) {
-		told++;
-		char text[260];
-
-		say("hakios: store(%s): %s answered at once (call %d), %s\n", who_i_am(), who, told,
-		    account != NULL ? text_of(account, text, sizeof(text)) : "nothing");
-	}
-	return account;
-}
-
-static id
-new_active_account(id self, SEL cmd)
-{
-	(void)cmd;
-	return local_account_of(self, "ams_activeiTunesAccount");
-}
-
-static id
-new_active_account_type(id self, SEL cmd, void *media_type)
-{
-	id account = local_account_of(self, "ams_activeiTunesAccountForMediaType:");
-	Class promise_class;
-	const char *bare;
-
-	(void)cmd, (void)media_type;
-	/*
-	 * On iOS 26/27 the caller is AppStoreKit's +[ASKClient getStorefrontIdentifierPromise:], which sends
-	 * the answer -continueWithBlock: and then -ams_storefront on what that resolves -- so this method
-	 * returns a Promise<ACAccount>, not the account. Answering with the bare account made
-	 * teach_account_to_be_a_promise's stand-in run and crash in the continuation block (objc_retain on a
-	 * bad block pointer, +[ASKClient getStorefrontIdentifierPromise:]_block_invoke, logs/034254-run.log).
-	 * A finished AMSPromise holding the local account lets Apple's own -continueWithBlock: copy and invoke
-	 * the block correctly. HAKIOS_ACTIVE_TYPE_ACCOUNT=1 returns the bare account (16.5 behaviour).
-	 */
-	bare = knob("HAKIOS_ACTIVE_TYPE_ACCOUNT");
-	if (bare != NULL && *bare != '0') {
-		return account;
-	}
-	promise_class = objc_getClass("AMSPromise");
-	if (promise_class == Nil) {
-		return account;
-	}
-	return ((id (*)(id, SEL, id))objc_msgSend)((id)promise_class, sel_registerName("promiseWithResult:"),
-	    account);
-}
+/*
+ * Which store account is active is Apple's to answer (-[ACAccountStore ams_activeiTunesAccount] and
+ * ams_activeiTunesAccountForMediaType:). This library once answered both with the local account, for an accountsd
+ * that did not reply. A sign-in makes its account active only when it finds none active, so with that answer the
+ * owner's account was never made active, and the App Store was signed out after every restart.
+ */
 
 /*
  * THE ANSWER THAT NEVER COMES. appstored's own log says what it is doing while the store shows
@@ -7960,8 +7861,7 @@ answer_accountForMediaType(id self, SEL cmd, void *media_type, BOOL update_store
 			account = fabricated_account(self);
 		}
 	} else {
-		/* here, where AMS really hands the account out -- not in local_account_of(), which the two
-		 * activeiTunesAccount hooks reach and this path does not */
+		/* here, where AMS really hands the account out */
 		put_storefront_on(self, account);
 	}
 	promise = promise_class != Nil ? ((id (*)(id, SEL, id))objc_msgSend)((id)promise_class,
@@ -8550,10 +8450,6 @@ static struct replacement replacements[] = {
 	  (IMP)new_accounts_type_options, (IMP *)&old_accounts_type_options, false },
 	{ "ACAccountStore", "visibleTopLevelAccountsWithAccountTypeIdentifiers:completion:", false,
 	  (IMP)new_visible_accounts_ids, (IMP *)&old_visible_accounts_ids, false },
-	{ "ACAccountStore", "ams_activeiTunesAccount", false, (IMP)new_active_account,
-	  (IMP *)&old_active_account, false },
-	{ "ACAccountStore", "ams_activeiTunesAccountForMediaType:", false, (IMP)new_active_account_type,
-	  (IMP *)&old_active_account_type, false },
 	{ "NSMutableURLRequest", "ams_addCookiesForAccount:clientInfo:bag:cleanupGlobalCookies:", false,
 	  (IMP)new_addCookiesBlocking, (IMP *)&old_addCookiesBlocking, false },
 	{ "ACAccountStore", "_updateStorefrontInLocalAccount:", false, (IMP)new_updateStorefront,
