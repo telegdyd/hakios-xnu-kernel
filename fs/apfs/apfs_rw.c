@@ -107,6 +107,7 @@ struct apfs_rwmount {
 	lck_mtx_t            rm_clock;          /* the writer's table of blocks (apfs_w's cache_lock) */
 	lck_mtx_t            rm_wake;           /* the committer's sleep */
 	lck_spin_t           rm_map_spin;       /* the nodes' n_map */
+	thread_t             rm_push_thread;    /* rw_commit()'s push of every file, while it runs */
 	struct apfs_dev      rm_dev;
 	struct apfs_w        rm_w;
 	struct apfs_wvol     rm_v;
@@ -459,7 +460,9 @@ rw_commit(struct apfs_rwmount *rm, bool push)
 	int error;
 
 	if (push) {
+		rm->rm_push_thread = current_thread();
 		(void)vnode_iterate(rm->rm_mp, 0, rw_push_cb, NULL);
+		rm->rm_push_thread = NULL;
 	}
 	lck_mtx_lock(&rm->rm_cmtx);
 	rw_lock(rm);
@@ -1728,6 +1731,85 @@ apfs_rw_blockmap(struct vnop_blockmap_args *ap)
 	return 0;
 }
 
+/*
+ * sysctl kern.apfs_rw_writers: the files the most file data was written for, and by which path -- rw_commit()'s push,
+ * another page-out (the pageout daemon, msync), the cluster layer's own (a close, an fsync, a write) -- and the program
+ * last seen writing. (Power round 15: the data volume took 17-25 MB/s with the screen off, programs dirtying ~60 KB/s.)
+ */
+#define RW_WTOP 32
+static struct rw_wtop {
+	uint64_t ino, bytes, n, commit, pageout, cluster;
+	char who[20];
+} rw_wtop[RW_WTOP];
+
+static void
+rw_wtop_note(struct apfs_rwmount *rm, struct apfs_rwnode *node, buf_t bp)
+{
+	uint64_t len = buf_count(bp);
+	int kind = rm->rm_push_thread == current_thread() ? 0 : (buf_flags(bp) & B_PAGEIO) ? 1 : 2, at = -1, low = 0;
+	char who[20];
+
+	proc_selfname(who, sizeof(who));
+	lck_spin_lock(&rm->rm_map_spin);
+	for (int i = 0; i < RW_WTOP; i++) {
+		if (rw_wtop[i].ino == node->n_id) {
+			at = i;
+			break;
+		}
+		if (rw_wtop[i].bytes < rw_wtop[low].bytes) {
+			low = i;
+		}
+	}
+	if (at < 0) {
+		at = low;       /* (the least: its count goes on from there, as a space-saving count does) */
+		rw_wtop[at].ino = node->n_id;
+		rw_wtop[at].commit = rw_wtop[at].pageout = rw_wtop[at].cluster = 0;
+	}
+	rw_wtop[at].bytes += len;
+	rw_wtop[at].n++;
+	if (kind == 0) {
+		rw_wtop[at].commit += len;
+	} else if (kind == 1) {
+		rw_wtop[at].pageout += len;
+	} else {
+		rw_wtop[at].cluster += len;
+	}
+	strlcpy(rw_wtop[at].who, who, sizeof(rw_wtop[at].who));
+	lck_spin_unlock(&rm->rm_map_spin);
+}
+
+static int
+apfs_rw_writers_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+{
+	char *buf = kalloc_data(4096, Z_WAITOK | Z_ZERO | Z_NOFAIL);
+	struct rw_wtop copy[RW_WTOP];
+	size_t used = 0;
+	int error;
+
+	lck_mtx_lock(&apfs_rw_list_lock);
+	if (apfs_rw_mounts != NULL) {
+		lck_spin_lock(&apfs_rw_mounts->rm_map_spin);
+		memcpy(copy, rw_wtop, sizeof(copy));
+		lck_spin_unlock(&apfs_rw_mounts->rm_map_spin);
+	} else {
+		bzero(copy, sizeof(copy));
+	}
+	lck_mtx_unlock(&apfs_rw_list_lock);
+	for (int i = 0; i < RW_WTOP && used < 3900; i++) {
+		if (copy[i].bytes != 0) {
+			used += (size_t)snprintf(buf + used, 4096 - used, "ino %llu: %llu KB in %llu (commit push %llu, page-out %llu, "
+			    "cluster %llu KB) by %s\n", copy[i].ino, copy[i].bytes >> 10, copy[i].n, copy[i].commit >> 10,
+			    copy[i].pageout >> 10, copy[i].cluster >> 10, copy[i].who);
+		}
+	}
+	error = SYSCTL_OUT(req, buf, used + 1);
+	kfree_data(buf, 4096);
+	return error;
+}
+
+SYSCTL_PROC(_kern, OID_AUTO, apfs_rw_writers, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
+    apfs_rw_writers_sysctl, "A", "the files the most data was written for, by which path");
+
 static int
 apfs_rw_strategy(struct vnop_strategy_args *ap)
 {
@@ -1735,7 +1817,12 @@ apfs_rw_strategy(struct vnop_strategy_args *ap)
 
 	/* (buf_strategy takes the arguments, not the buffer: it maps the logical block with VNOP_BLOCKMAP if need be) */
 	uint64_t t0 = mach_absolute_time();
-	int error = buf_strategy(node->n_mount->rm_devvp, ap);
+	int error;
+
+	if (!(buf_flags(ap->a_bp) & B_READ)) {
+		rw_wtop_note(node->n_mount, node, ap->a_bp);
+	}
+	error = buf_strategy(node->n_mount->rm_devvp, ap);
 
 	node->n_mount->rm_t_strategy += rw_us(t0);
 	node->n_mount->rm_n_strategy++;
