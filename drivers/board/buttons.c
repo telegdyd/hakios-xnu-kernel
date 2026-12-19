@@ -918,6 +918,70 @@ keys_wait(void)
 	keys_tap(&volume_up, (pin_bits & GPIO_IRQ_BIT) != 0);
 }
 
+/*
+ * kern.hakios.pmic_vregs: every regulator of every PMIC on the bus, as its own registers say (read only,
+ * through this system's observer): which PMIC (slave) and peripheral, its kind, STATUS1, ENABLE, MODE and
+ * the set point. "on" is STATUS1's ready bit. For comparing with what stock Android leaves on (its
+ * /sys/kernel/debug/regmap/0-0N/registers hold the same registers). Longer than sweetd's 4 KB: read it
+ * with the phone's own sysctl.
+ */
+static int
+pmic_vregs_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+{
+	static char text[16384];
+	static uint8_t seen[0x1000 / 8];
+	static const char *const kinds[0x23] = { [0x03] = "buck", [0x04] = "ldo", [0x1c] = "fts", [0x21] = "ult-ldo",
+		                                 [0x22] = "ult-buck" };
+	unsigned on = 0, all = 0;
+	int at = 0;
+
+	if (req->newptr != USER_ADDR_NULL) {
+		return EPERM;
+	}
+	if (req->oldptr == USER_ADDR_NULL) {
+		return SYSCTL_OUT(req, text, sizeof(text));
+	}
+	if (arb.channels == 0 || arb.observer == 0) {
+		at = snprintf(text, sizeof(text), "no PMIC arbiter mapped\n");
+		return SYSCTL_OUT(req, text, (size_t)at + 1);
+	}
+	bzero(seen, sizeof(seen));
+	for (uint32_t n = 0; n < arb.channels && at < (int)sizeof(text) - 128; n++) {
+		uint32_t map = hakios_spmi_channel_map(&arb, n);
+		uint16_t id = (uint16_t)SPMI_ID_OF(map);
+		vm_offset_t read = hakios_spmi_observer(&arb, n);
+		uint8_t head[2] = { 0, 0 }, status = 0, set[2] = { 0, 0 }, mode = 0, enable = 0;
+		const char *problem;
+
+		if (map == 0 || (seen[id / 8] & (1u << (id % 8))) != 0) {
+			continue;
+		}
+		seen[id / 8] |= (uint8_t)(1u << (id % 8));
+		hakios_spmi_lock();
+		problem = hakios_spmi_read(read, 0x04, head, 2);
+		if (problem == NULL && head[0] < 0x23 && kinds[head[0]] != NULL) {
+			if ((problem = hakios_spmi_read(read, 0x08, &status, 1)) == NULL &&
+			    (problem = hakios_spmi_read(read, 0x40, set, 2)) == NULL &&
+			    (problem = hakios_spmi_read(read, 0x45, &mode, 1)) == NULL) {
+				problem = hakios_spmi_read(read, 0x46, &enable, 1);
+			}
+		}
+		hakios_spmi_unlock();
+		if (problem != NULL || head[0] >= 0x23 || kinds[head[0]] == NULL) {
+			continue;
+		}
+		all++;
+		on += (status & 0x80) != 0;
+		at += snprintf(text + at, sizeof(text) - (size_t)at,
+		    "sid %u %#06x %-8s sub %#04x status %#04x enable %#04x mode %#04x %u mV %s\n", id >> 8, (id & 0xff) << 8,
+		    kinds[head[0]], head[1], status, enable, mode, (unsigned)set[1] << 8 | set[0], (status & 0x80) ? "ON" : "off");
+	}
+	at += snprintf(text + at, sizeof(text) - (size_t)at, "%u regulators, %u on\n", all, on);
+	return SYSCTL_OUT(req, text, (size_t)at + 1);
+}
+SYSCTL_PROC(_kern_hakios, OID_AUTO, pmic_vregs, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0, pmic_vregs_sysctl, "A",
+    "every PMIC regulator's state as its registers say: kind, STATUS1, ENABLE, MODE, set point (read only)");
+
 static void
 buttons_thread(void *parameter, __unused wait_result_t result)
 {
