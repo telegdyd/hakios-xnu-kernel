@@ -1026,6 +1026,8 @@ arc_enable(uint32_t mask)
 
 void hakios_rpmh_llcc_down(void);
 
+static bool arc_gate_voted(uint32_t cbcr, bool *held);
+
 void
 hakios_rpmh_llcc_down(void)
 {
@@ -1060,7 +1062,12 @@ hakios_rpmh_llcc_down(void)
 				}
 				continue;
 			}
-			if (arc_gcc != 0 && !(rd(arc_gcc + arc_gate[g]) & (1u << 31))) {
+			bool held;
+
+			if (!arc_gate_voted(arc_gate[g], &held)) {
+				held = arc_gcc != 0 && !(rd(arc_gcc + arc_gate[g]) & (1u << 31));
+			}
+			if (held) {
 				want = 0;
 				arc_count.gate[g]++;
 				break;
@@ -1249,9 +1256,12 @@ arc_describe(void)
 				name = gcc8450_branches[i].name;
 			}
 		}
-		at += snprintf(arc_text + at, sizeof(arc_text) - (size_t)at, "gate %#07x %s: held %llu, now %s\n",
+		bool voted = false, by_vote = arc_gate_voted(arc_gate[g], &voted);
+
+		at += snprintf(arc_text + at, sizeof(arc_text) - (size_t)at, "gate %#07x %s: held %llu, now %s%s\n",
 		    arc_gate[g], name, arc_count.gate[g],
-		    (arc_gcc != 0 && !(rd(arc_gcc + arc_gate[g]) & (1u << 31))) ? "RUNNING" : "stopped");
+		    (arc_gcc != 0 && !(rd(arc_gcc + arc_gate[g]) & (1u << 31))) ? "RUNNING" : "stopped",
+		    !by_vote ? "" : voted ? " (our vote set: holds)" : " (our vote clear: does not hold)");
 	}
 }
 
@@ -1455,6 +1465,31 @@ hakios_rpmh_arc_active(uint32_t address, uint32_t value)
 #define ARC_DEFAULT             "xo.lvl=0,mmcx.lvl=0,cx.lvl=@16"
 #define ARC_DEFAULT_NO_MMCX     "xo.lvl=0,cx.lvl=@16"
 #define ARC_DEFAULT_GATES       "0x87018,0x87064,0x870d4,0x49018,0x7b03c,0x7b028,0x24004,0x3300c,0x3314c,0x3328c"
+
+/*
+ * The QUP wrappers' core 2x branches are voted branches whose clock RPMh also runs while any QUP BCM is voted (all three
+ * wrappers' at once). The BCM votes of ours are awake only (Bluetooth's QUP2, touch's QUP0), so at an ask, which comes
+ * before the sleep set takes over, the branch runs for them and stops once it does. What holds it through a sleep is
+ * our vote bit in the GCC's word (gcc-sm8450.c), which these gates read in place of the branch (power round 14: Bluetooth's
+ * vote alone kept wrapper 0's running at 122 of the asks, every sleep without CX collapse).
+ */
+static bool
+arc_gate_voted(uint32_t cbcr, bool *held)
+{
+	static const struct { uint32_t cbcr, word, bit; } voted[] = {
+		{ 0x3300c, 0x62008, 9 },        /* qupv3_wrap0_core_2x_clk */
+		{ 0x3314c, 0x62008, 18 },       /* qupv3_wrap1_core_2x_clk */
+		{ 0x3328c, 0x62010, 3 },        /* qupv3_wrap2_core_2x_clk */
+	};
+
+	for (unsigned i = 0; i < sizeof(voted) / sizeof(voted[0]); i++) {
+		if (voted[i].cbcr == cbcr) {
+			*held = arc_gcc != 0 && (rd(arc_gcc + voted[i].word) & (1u << voted[i].bit)) != 0;
+			return true;
+		}
+	}
+	return false;
+}
 
 static void
 arc_default_start(void)
