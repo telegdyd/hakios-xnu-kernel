@@ -1105,9 +1105,10 @@ hook_ams_decode(id self, SEL _cmd, id res, NSError *__autoreleasing *err)
 				if (!dsid.length && [od[@"accountInfo"] isKindOfClass:[NSDictionary class]]) {
 					dsid = [od[@"accountInfo"][@"dsPersonId"] description];
 				}
-				say("auth/v1/native parsed: ptLen=%lu dsid=%s\n",
+				say("auth/v1/native parsed: ptLen=%lu dsid=%s keys=%s\n",
 				    (unsigned long)pt.length,
-				    dsid.UTF8String ?: "nil");
+				    dsid.length ? "given" : "nil",
+				    [[od.allKeys componentsJoinedByString:@","] UTF8String] ?: "");
 				if (dsid.length > 0) {
 					g_last_auth_ok = time(NULL);
 					/* Push valid auth/v1/native response to local sapd /auth-cache-put so duplicate silent calls replay in <1ms */
@@ -1160,7 +1161,8 @@ hook_ams_decode(id self, SEL _cmd, id res, NSError *__autoreleasing *err)
 							write(lfd, jd.bytes, jd.length);
 							close(lfd);
 							say("saved live native session (ptLen=%lu cookieLen=%lu dsid=%s)\n",
-							    (unsigned long)pt.length, (unsigned long)[live[@"cookie"] length], dsid.UTF8String);
+							    (unsigned long)pt.length, (unsigned long)[live[@"cookie"] length],
+							    dsid.length ? "given" : "nil");
 						}
 					}
 				}
@@ -1218,15 +1220,8 @@ hook_ams_didRecvData(id self, SEL _cmd, NSURLSession *sess, NSURLSessionDataTask
 	NSString *host = task.originalRequest.URL.host;
 	if ([host isEqualToString:@"auth.itunes.apple.com"] && data.length > 0) {
 		NSData *plain = gunzip_data(data);
-		NSString *s = [[NSString alloc] initWithData:plain encoding:NSUTF8StringEncoding];
-		if (s) {
-			NSString *one = [[s stringByReplacingOccurrencesOfString:@"\n" withString:@" "]
-			    stringByReplacingOccurrencesOfString:@"\r" withString:@" "];
-			if (one.length > 480) one = [one substringToIndex:480];
-			say("AMS auth data (%lu B): %s\n", (unsigned long)plain.length, one.UTF8String);
-		} else {
-			say("AMS auth binary data (%lu B)\n", (unsigned long)plain.length);
-		}
+		/* the size only: the reply holds the owner's name, address and tokens */
+		say("AMS auth data (%lu B)\n", (unsigned long)plain.length);
 	}
 	if (orig_ams_didRecvData) orig_ams_didRecvData(self, _cmd, sess, task, data);
 }
@@ -1311,10 +1306,7 @@ hook_dataTask_req_comp(id self, SEL _cmd, NSURLRequest *req, void (^comp)(NSData
 				} else {
 					NSString *s = [[NSString alloc] initWithData:plain encoding:NSUTF8StringEncoding];
 					if (s) {
-						NSString *one = [[s stringByReplacingOccurrencesOfString:@"\n" withString:@" "]
-						    stringByReplacingOccurrencesOfString:@"\r" withString:@" "];
-						if (one.length > 480) one = [one substringToIndex:480];
-						say("HTTP body: %s\n", one.UTF8String);
+						say("HTTP text body (%lu characters)\n", (unsigned long)s.length);
 					} else {
 						const uint8_t *b = (const uint8_t *)data.bytes;
 						char hex[128];
@@ -1553,85 +1545,56 @@ hook_appstore_complete(id self, SEL _cmd, NSURLSession *sess, NSURLSessionTask *
 		NSMutableArray *rparts = [NSMutableArray array];
 		for (NSString *k in rh) [rparts addObject:[NSString stringWithFormat:@"%@=%@", k, rh[k]]];
 		say("AppStore task FAIL sc=%ld auth=%s resp=[%s] url=%s\n", sc,
-		    auth ? auth.UTF8String : "nil",
+		    auth ? "given" : "nil",
 		    [[rparts componentsJoinedByString:@" | "] UTF8String] ?: "",
 		    u.absoluteString.UTF8String ?: "?");
 	}
 	if (orig_appstore_complete) orig_appstore_complete(self, _cmd, sess, task, err);
 }
 
-static void (*orig_task_resume)(id, SEL);
-static uint64_t g_next_amp_ns = 0;
-static os_unfair_lock g_amp_lock = OS_UNFAIR_LOCK_INIT;
-
-static void
-hook_task_resume(id self, SEL _cmd)
-{
-	NSURLSessionTask *t = (NSURLSessionTask *)self;
-	NSString *host = t.originalRequest.URL.host;
-	if (host && [host isEqualToString:@"amp-api-edge.apps.apple.com"] && t.state == NSURLSessionTaskStateSuspended) {
-		uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC);
-		uint64_t delay_ns = 0;
-		const uint64_t step_ns = 220ULL * 1000000ULL; /* 220ms spacing (~4.5 req/s) to stay under Fastly 429 burst limit */
-		os_unfair_lock_lock(&g_amp_lock);
-		if (g_next_amp_ns > now) {
-			delay_ns = g_next_amp_ns - now;
-			g_next_amp_ns += step_ns;
-		} else {
-			g_next_amp_ns = now + step_ns;
-		}
-		os_unfair_lock_unlock(&g_amp_lock);
-		if (delay_ns > 0) {
-			if (delay_ns > 4000ULL * 1000000ULL) delay_ns = 4000ULL * 1000000ULL;
-			dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)delay_ns),
-			    dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-				if (t.state == NSURLSessionTaskStateSuspended && orig_task_resume) {
-					orig_task_resume(self, _cmd);
-				}
-			});
-			return;
-		}
-	}
-	if (orig_task_resume) orig_task_resume(self, _cmd);
-}
-
+/*
+ * The store's catalog often answers 429 to a search, even after minutes of quiet, and then the page said "Cannot
+ * Connect". A refused request is the same as an accepted one but for its token, which is new each time. (The token
+ * service's other path takes a Private Access Token, which this phone cannot get.) So a refused request goes again.
+ * Few and slow tries: in turns of seven searches, 2 retries after 2 and 4 s drew 12 of 14 pages with 23 requests, 8
+ * retries within 10 s drew 12 of 14 with 52. It is no cure: in a later run 3 of 8 searches were refused four times.
+ * AMS lets a task be retried more than once only when each retry has an identifier of its own (-[AMSURLSession
+ * _retryTask:action:]), and 3 times at most.
+ */
 static void (*orig_proto_handle_resp_ch)(id, SEL, id, id, id);
 static void
 hook_proto_handle_resp_ch(id self, SEL _cmd, NSURLResponse *resp, NSURLSessionTask *task, void (^comp)(id))
 {
+	static const unsigned wait_ms[] = { 2000, 4000, 5000 };
+	static NSMutableDictionary<NSString *, NSNumber *> *refused;	/* by URL: how often in a row */
+	static os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
 	long sc = [resp isKindOfClass:[NSHTTPURLResponse class]] ? ((NSHTTPURLResponse *)resp).statusCode : 0;
-	NSString *host = task.originalRequest.URL.host;
-	if (sc == 429 && comp && host && [host hasSuffix:@"apps.apple.com"]) {
-		static NSMutableDictionary<NSString *, NSNumber *> *g_retry_counts = nil;
-		static os_unfair_lock g_rlock = OS_UNFAIR_LOCK_INIT;
-		NSString *key = task.originalRequest.URL.absoluteString ?: @"";
-		int cnt = 0;
-		os_unfair_lock_lock(&g_rlock);
-		if (!g_retry_counts) g_retry_counts = [NSMutableDictionary dictionary];
-		if (g_retry_counts.count > 128) [g_retry_counts removeAllObjects];
-		cnt = [g_retry_counts[key] intValue];
-		if (cnt < 3) {
-			g_retry_counts[key] = @(cnt + 1);
+	NSURL *u = task.originalRequest.URL;
+	Class cls = objc_getClass("AMSURLAction");
+	unsigned n = 0;
+
+	if (comp && cls && u && [u.host hasSuffix:@"apps.apple.com"]) {
+		NSString *key = u.absoluteString;
+		os_unfair_lock_lock(&lock);
+		if (!refused) refused = [NSMutableDictionary dictionary];
+		n = refused[key].unsignedIntValue;
+		if (sc == 429 && n < sizeof(wait_ms) / sizeof(wait_ms[0])) {
+			refused[key] = @(++n);
 		} else {
-			[g_retry_counts removeObjectForKey:key];
+			if (sc == 429) say("HTTP 429 on %s: given up after %u tries\n", u.path.UTF8String, n + 1);
+			[refused removeObjectForKey:key];
+			n = 0;
 		}
-		os_unfair_lock_unlock(&g_rlock);
-		if (cnt < 3) {
-			Class actCls = objc_getClass("AMSURLAction");
-			if (actCls && [actCls respondsToSelector:sel_registerName("retryAction")]) {
-				id act = ((id (*)(id, SEL))objc_msgSend)((id)actCls, sel_registerName("retryAction"));
-				if (act) {
-					NSString *p = task.originalRequest.URL.path ?: @"?";
-					uint64_t wait_ms = (cnt == 0) ? 2200ULL : 3000ULL;
-					say("AppStore auto-retrying HTTP 429 (%d/3, wait=%llums) on %s\n", cnt + 1, wait_ms, p.UTF8String);
-					dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(wait_ms * 1000000ULL)),
-					    dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-						comp(act);
-					});
-					return;
-				}
-			}
-		}
+		os_unfair_lock_unlock(&lock);
+	}
+	if (n > 0) {
+		id act = ((id (*)(id, SEL))objc_msgSend)((id)cls, sel_registerName("retryAction"));
+		((void (*)(id, SEL, id))objc_msgSend)(act, sel_registerName("setRetryIdentifier:"),
+		    [NSString stringWithFormat:@"HakiosCapacity%u", n]);
+		say("HTTP 429 on %s: again in %u ms (%u)\n", u.path.UTF8String, wait_ms[n - 1], n);
+		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(wait_ms[n - 1] * NSEC_PER_MSEC)),
+		    dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ comp(act); });
+		return;
 	}
 	if (orig_proto_handle_resp_ch) orig_proto_handle_resp_ch(self, _cmd, resp, task, comp);
 }
