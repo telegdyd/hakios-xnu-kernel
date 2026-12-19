@@ -731,7 +731,7 @@ fi
 # (then the package manager's prefix made ready, as 16.5's job lists did: prep.sh runs usr/libexec/firmware, which puts
 #  "firmware 27.2" and the cy+ packages into dpkg's database -- what most tweaks depend on ("Depends: firmware (>= 15.0)"),
 #  and which no job of iOS 27 ran, so apt called every such package not installable -- and registers the prefix's own
-#  applications; with the image made JB=0 there is no /var/jb, the exec fails and nothing else changes)
+#  applications; the prefix is in every system image, an input of tools/build-image)
 # (the job runner, init.c run_command, is not a shell: a line is words and an optional final "&", with ">> FILE"
 #  the one redirect; no "[ -x ]", no env prefix. sapd, the App Store's signer, is a plain program of the system image
 #  whose output is appended to /var; it sets its own HOME to /usr/local/sapd-home beside it, since the runner forces

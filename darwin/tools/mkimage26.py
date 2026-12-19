@@ -29,6 +29,9 @@ as on 16.5 (enough for the restore-mode boot of the first probes, not for a norm
 
 SAPD_DIR=DIR: the App Store's signer, sapd (tools/sapd/build-ios.sh's output): required, except with --min.
 
+JB=DIR: the package manager's prefix, Procursus with Sileo and ElleKit (root/var/jb of what
+components/tweaks/tools/mk-jb.sh fetches): required, except with --min.
+
 PACSTRIP=FILE: the pacstrip the arm64e files go through, by default arch/arm64/tools/pacstrip (darwin/userland/env.sh builds it).
 """
 import importlib.util
@@ -473,26 +476,35 @@ def default_wallpaper():
     print(f'mkimage26: the default wallpaper is Stripe {identifier}')
 
 
-JB = os.environ.get('JB') or REPO + '/components/tweaks/jb/root/var/jb'
 # what Sileo moves, copies and removes files with as root, from /bin (userland/build.sh's SILEO_BIN)
 SILEO_BIN = ('chmod', 'cp', 'mkdir', 'mv', 'rm')
 
 
+def jb_dir():
+    """JB, the package manager's prefix: checked before anything is built (package_prefix()). It is part of the
+    system, as sapd is: an image without it once came out of a checkout that had not fetched it, and said nothing."""
+    jb = os.environ.get('JB')
+    if not jb:
+        raise SystemExit('mkimage26: JB is not set: the package manager\'s prefix is part of the system '
+                         '(components/tweaks/tools/mk-jb.sh fetches it)')
+    if not os.path.isdir(os.path.join(jb, 'Applications', 'Sileo.app')):
+        raise SystemExit(f'mkimage26: JB={jb} has no Applications/Sileo.app (components/tweaks/tools/mk-jb.sh)')
+    return jb
+
+
 def package_prefix():
     """
-    The package manager's prefix, when components/tweaks/tools/mk-jb.sh has fetched one (JB=DIR for another, JB=0 for none):
+    The package manager's prefix, JB (components/tweaks/tools/mk-jb.sh fetches it):
     the Procursus bootstrap with Sileo and ElleKit in it, as /jb, which init grafts onto /private/var/jb at every
     boot (init/init.c; var_store leaves it out). Its applications are system applications here, in
     /Applications, where LaunchServices finds them by itself; and /bin gets the five programs Sileo runs from
     there as root, which iOS's /bin (df and ps) has not: without them every package Sileo downloaded stopped
     short of apt's archives ("Unable to fetch some archives"), as on 16.5.
     """
-    if os.environ.get('JB') == '0' or not os.path.isdir(JB):
-        return
     import glob
 
     dst = os.path.join(WORK, 'jb')
-    shutil.copytree(JB, dst, symlinks=True)
+    shutil.copytree(jb_dir(), dst, symlinks=True)
     apps = []
     for app in sorted(glob.glob(os.path.join(dst, 'Applications', '*.app'))):
         shutil.copytree(app, os.path.join(WORK, 'Applications', os.path.basename(app)), symlinks=True)
@@ -592,6 +604,7 @@ def main():
         sys.exit(__doc__)
     if not minimal:
         sapd_files()
+        jb_dir()
     if os.environ.get('WALLPAPER', 'stock') != 'stock':
         wallpaper_identifier(os.environ['WALLPAPER'])               # (a wrong name stops the build here, not after it)
     if not os.access(PACSTRIP, os.X_OK):                            # (and so does a missing pacstrip)

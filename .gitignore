@@ -36,7 +36,8 @@ darwin/userland/obj27/
 /devices/
 qemu-kernel.log
 
-# the package manager's prefix components/tweaks/tools/mk-jb.sh fetches (Procursus, Sileo, ElleKit): somebody else's packages
+# where components/tweaks/tools/mk-jb.sh fetched the package manager's prefix before it became an input of
+# tools/build-image (now ~/.local/share/hakios/jb): a copy left there is not read
 /components/tweaks/jb/
 
 # a phone's own files, taken from it or built from its firmware (arch/arm64/boot/mkboot.py, Documentation/porting.md): never published

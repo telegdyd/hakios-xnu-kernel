@@ -79,6 +79,8 @@ INPUTS = {
     'stock-boot': (('sha256',), "the phone's stock boot.img: the menu's Android side"),
     'vendor-boot': (('sha256',), "the phone's stock vendor_boot: the device tree ABL is given on a RAM run"),
     'sapd': (('tree',), "sapd-ios and its SAP files (tools/sapd/build-ios.sh): /usr/local/sapd of the system image"),
+    'jb': (('tree',), "the package manager's prefix, Procursus with Sileo and ElleKit: root/var/jb of what "
+                      "components/tweaks/tools/mk-jb.sh fetches: /jb of the system image"),
 }
 TOOLS = ('path', 'mkapfs', 'mu-venv', 'host-disk')
 
@@ -453,7 +455,7 @@ def main():
         check_room(disk, 7, 'the system image')
         build.run('system', ['python3', 'darwin/tools/mkimage26.py', '--prune', '--metal', out / 'system.apfs'],
                   env=dict(darwin_env, LAUNCHDAEMONS=str(IOS / 'jobs26'), WORK=str(build.work / 'system-tree'),
-                           SAPD_DIR=inputs['sapd']['path']))
+                           SAPD_DIR=inputs['sapd']['path'], JB=inputs['jb']['path']))
         room = board_data['storage']['write_first'] * 4096
         size = (out / 'system.apfs').stat().st_size
         if size > room:

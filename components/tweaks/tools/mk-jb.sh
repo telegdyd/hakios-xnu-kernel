@@ -1,5 +1,6 @@
 #!/bin/bash
-# Fetch what Sileo needs into jb/ (never in the repository, like fw-*): the Procursus bootstrap for
+# Fetch what Sileo needs into OUT (the first argument; by default ~/.local/share/hakios/jb, beside the
+# phones' firmware: never in the repository): the Procursus bootstrap for
 # Darwin and the Sileo package, both for arm64 and both "rootless" -- everything under /var/jb.
 #
 # Rootless is what fits this port: / is an APFS image that cannot be written to, and /private/var
@@ -8,20 +9,21 @@
 # Darwin 15 and up (dpkg 1.22.6, apt 2.9.4) and Sileo for Darwin 11 and up; the "1800" in the path is the
 # name of the distribution, not a demand for Darwin 18.
 #
-# What is left behind in jb/:
+# What is left behind in OUT:
 #   root/var/jb/...      the bootstrap with Sileo unpacked into it, as the phone will have it
 #   debs/                the packages it was made of, for a look
-# userland/userland/build.sh puts root/var/jb into the system image (as /jb, read only) and init copies it
-# to /private/var/jb at every boot.
+# root/var/jb is the jb input of tools/build-image (its inputs file: jb OUT/root/var/jb, then --record-inputs);
+# darwin/tools/mkimage26.py puts it into the system image (as /jb, read only) and init grafts it onto
+# /private/var/jb at every boot.
 set -e
 SUITE=1800                                              # the rootless distribution of Procursus
 SILEO=org.coolstar.sileo_2.5.1_iphoneos-arm64.deb
 MIRROR=https://apt.procurs.us
 ROOT=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)
-OUT=$ROOT/jb
+OUT=${1:-$HOME/.local/share/hakios/jb}
 mkdir -p "$OUT/debs"
 
-get() {                                                 # fetch into jb/, once
+get() {                                                 # fetch into OUT/debs, once
 	[ -s "$OUT/debs/$2" ] || curl -sL --fail -o "$OUT/debs/$2" "$1"
 }
 get "$MIRROR/bootstraps/$SUITE/bootstrap-iphoneos-arm64.tar.zst" bootstrap.tar.zst

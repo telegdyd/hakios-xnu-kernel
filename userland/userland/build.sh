@@ -828,8 +828,8 @@ if [ -n "$FLASHBOOT" ] && [ -f $CACHE/dyld_shared_cache_$ARCH ]; then
 	# the package manager's prefix, when ../components/tweaks/tools/mk-jb.sh has fetched one: /jb of the boot volume, which is
 	# /private/preboot/jb once the Darwin volume is the root -- the volume where a rootless jailbreak keeps its
 	# Procursus on an iPhone as well; init grafts it onto /var/jb (init/init.c, mount_writable)
-	if [ -d ../../components/tweaks/jb/root/var/jb ]; then
-		cp -a ../../components/tweaks/jb/root/var/jb flashboot/jb
+	if [ -d "${JB:-$HOME/.local/share/hakios/jb/root/var/jb}" ]; then
+		cp -a "${JB:-$HOME/.local/share/hakios/jb/root/var/jb}" flashboot/jb
 		mkdir -p flashboot/jb-rw        # where init mounts the prefix's writable copy (init/init.c)
 		# and what Sileo runs from /bin, for init to put over the Darwin volume's /bin (see the system image below)
 		mkdir -p flashboot/jb-bin
@@ -918,9 +918,9 @@ if [ -f $DARWIN_FW/system.manifest ] && [ -f $CACHE/dyld_shared_cache_$ARCH ] &&
 	# the package manager's prefix, when ../components/tweaks/tools/mk-jb.sh has fetched one: the Procursus bootstrap with
 	# Sileo in it, as /jb. It cannot live at /var/jb in the image -- /private/var is a memory
 	# filesystem made afresh at every boot -- so init copies it there (init/init.c, copy_tree).
-	if [ -d ../../components/tweaks/jb/root/var/jb ]; then
+	if [ -d "${JB:-$HOME/.local/share/hakios/jb/root/var/jb}" ]; then
 		rm -rf sysroot/jb
-		cp -a ../../components/tweaks/jb/root/var/jb sysroot/jb
+		cp -a "${JB:-$HOME/.local/share/hakios/jb/root/var/jb}" sysroot/jb
 		# the applications of the prefix are system applications here: LaunchServices builds its
 		# database afresh at every boot by walking /Applications, which is how their icons appear
 		for app in sysroot/jb/Applications/*.app; do

@@ -34,6 +34,13 @@ system file   /usr/local/sapd  30000000
 system dir    /usr/local/sapd-home/Library/Caches/ipatool/sap
 small  line   /etc/rc.jobs  /usr/local/sapd >> /var/sapd.log &
 
+# The package manager: Sileo in the Procursus prefix (components/tweaks/tools/mk-jb.sh fetches it, an input of
+# tools/build-image), which init grafts onto /var/jb and the image's job list makes ready at every boot
+system dir    /jb/Applications/Sileo.app
+system dir    /Applications/Sileo.app
+system file   /jb/prep.sh
+small  line   /etc/rc.jobs  /var/jb/bin/sh /var/jb/prep.sh &
+
 # Battery usage (Settings > Battery)
 system file   /System/Library/LaunchDaemons/com.apple.PerfPowerServices.plist
 
