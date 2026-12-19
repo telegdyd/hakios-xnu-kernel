@@ -25,7 +25,8 @@ What it refuses:
     diagnostic switch only by --diagnostic;
   - to start when the host's disk (WSL's lives on C:, /mnt/c; tool host-disk DIR names another) has no room for the
     build's files. It keeps the two newest builds with a system image and the two newest --kernel builds, and deletes
-    older ones itself; a failed build keeps its logs only.
+    older ones itself, but never the one whose system image the phone's flash holds (images/.installed-system, written
+    by the installer); a failed build keeps its logs only.
 It never reads an earlier image, payload, small image or command line: each build makes all of them again (the
 compilers' own object directories are kept between builds, as caches).
 
@@ -497,7 +498,11 @@ def main():
         builds = sorted((d for d in images.iterdir() if d.is_dir() and (d / 'build.json').is_file() and
                          d.name.endswith(('-kernel', '-ram')) == kernel_kind), key=lambda d: d.stat().st_mtime,
                         reverse=True)
-        for old in builds[KEEP:]:
+        # (the build whose system image the phone's flash holds, as the installer wrote it down, stays: a kernel
+        # install is checked against it)
+        installed = images / '.installed-system'
+        keep = installed.read_text().strip() if installed.is_file() else ''
+        for old in [d for d in builds[KEEP:] if d.name != keep]:
             shutil.rmtree(old)
             say(f'removed the older build {old.name} (the newest {KEEP} of its kind are kept)')
     say(f'{disk}: {shutil.disk_usage(disk).free / 2**30:.1f} GB free')
