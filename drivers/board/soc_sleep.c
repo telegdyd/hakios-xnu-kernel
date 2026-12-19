@@ -1546,8 +1546,12 @@ hakios_rpmh_arc_active(uint32_t address, uint32_t value)
 	}
 }
 
-#define ARC_DEFAULT             "xo.lvl=0,mmcx.lvl=0,cx.lvl=@16"
-#define ARC_DEFAULT_NO_MMCX     "xo.lvl=0,cx.lvl=@16"
+/*
+ * mx.lvl=0: the boot loader's MX vote (index 4) stayed through every sleep, MX not in the sleep set; Android's processors
+ * give it up asleep (screen off, awake: MX 792 mV there, 824 here, 2026-12-19). Awake it stays the floor.
+ */
+#define ARC_DEFAULT             "xo.lvl=0,mmcx.lvl=0,cx.lvl=@16,mx.lvl=0"
+#define ARC_DEFAULT_NO_MMCX     "xo.lvl=0,cx.lvl=@16,mx.lvl=0"
 #define ARC_DEFAULT_GATES       "0x87018,0x87064,0x870d4,0x49018,0x7b03c,0x7b028,0x24004,0x3300c,0x3314c,0x3328c"
 
 /*
