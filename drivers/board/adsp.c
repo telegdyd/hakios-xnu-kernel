@@ -3093,6 +3093,13 @@ SYSCTL_UINT(_kern_hakios, OID_AUTO, battmgr_kicks, CTLFLAG_RD | CTLFLAG_LOCKED, 
 static bool oplus_charger;              /* adsp { } oplus-charger */
 static bool current_positive_discharging;       /* adsp { } current-positive-discharging */
 static uint32_t pack_uah;               /* adsp { } pack-uah */
+/* the gauge's own charge counter and learnt full charge, as the last round read them (before pack-uah) */
+static uint32_t battmgr_gauge_uah, battmgr_gauge_full_uah;
+SYSCTL_UINT(_kern_hakios, OID_AUTO, battery_gauge_uah, CTLFLAG_RD | CTLFLAG_LOCKED, &battmgr_gauge_uah, 0,
+    "the fuel gauge's charge counter in its own units, uAh, as the last round read it (rounds every 10 s while awake): "
+    "two readings apart, against battery_gauge_full_uah, give the drain in between");
+SYSCTL_UINT(_kern_hakios, OID_AUTO, battery_gauge_full_uah, CTLFLAG_RD | CTLFLAG_LOCKED, &battmgr_gauge_full_uah, 0,
+    "the fuel gauge's learnt full charge in the counter's units, uAh");
 static const uint32_t battmgr_icl_steps[] = { 500, 900, 1200, 1350, 1500, 1750, 2000 };
 #define BATTMGR_ICL_MAX_MA      2000
 #define BATTMGR_FCC_MA          1100
@@ -3421,6 +3428,12 @@ battmgr_thread(__unused void *parameter, __unused wait_result_t result)
 				(void)battmgr_get(BATTMGR_BATTERY_GET, BATT_CHG_FULL, &full);
 				(void)battmgr_get(BATTMGR_BATTERY_GET, BATT_CHG_FULL_DESIGN, &design);
 				(void)battmgr_get(BATTMGR_BATTERY_GET, BATT_CYCLE_COUNT, &cycles);
+			}
+			if (charge > 0) {
+				battmgr_gauge_uah = charge;
+			}
+			if (full > 0) {
+				battmgr_gauge_full_uah = full;
 			}
 			b.percent_hundredths = (int32_t)capacity;
 			b.voltage_uv = (int32_t)volt;

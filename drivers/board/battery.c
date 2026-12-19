@@ -397,11 +397,11 @@ battery_poll(void)
  * and passed on to the power source that Darwin reads (iokit/Kernel/BoardBattery.cpp).
  */
 static int battery_design_uah, battery_cycles;  /* (and battery_full_uah, above) */
-static int battery_charge_uah;                  /* the gauge's charge counter as last reported (0 if unknown) */
+static int battery_charge_uah;                  /* the charge as last reported to Darwin (0 if unknown) */
 
 SYSCTL_INT(_kern_hakios, OID_AUTO, battery_charge_uah, CTLFLAG_RD | CTLFLAG_LOCKED,
-    &battery_charge_uah, 0, "the charge in the battery now, as the fuel gauge counts it, in uAh (0 if unknown): two readings "
-    "apart give the drain in between (the standby baseline, IOS27-CORE-POWER-PLAN.md)");
+    &battery_charge_uah, 0, "the charge in the battery now as Darwin is told it, in uAh (0 if unknown); where the board gives "
+    "pack-uah, the percentage of the pack (in 1 % steps): the gauge's own counter is battery_gauge_uah");
 
 SYSCTL_INT(_kern_hakios, OID_AUTO, battery_full_uah, CTLFLAG_RD | CTLFLAG_LOCKED,
     &battery_full_uah, 0, "the battery's full charge as the fuel gauge has learnt it, in uAh (0 if unknown)");
