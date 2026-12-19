@@ -963,7 +963,7 @@ wake_panel(bool spin)
 		hakios_modem_display(true);
 	}
 	say("backlight: display on: panel %s in %llu ms (%u of %u packets%s, error %d; auto-refresh %#x; in 50 ms "
-	    "%u frames%s; CTL0 flush now %#x)\n", powered ? "powered up" : "woken", (unsigned long long)((now_us() - began) / 1000), sent,
+	    "%u frames%s; CTL0 flush now %#x)\n", powered ? (spin ? "powered up for the loader" : "powered up") : "woken", (unsigned long long)((now_us() - began) / 1000), sent,
 	    (uint32_t)PANEL_ON_PACKETS, failed ? " FAILED" : "", first, autorefresh, frames,
 	    j ? ", auto-refresh re-armed" : "", dp_mdss != 0 ? rd(dp_mdss + 0x16018) : 0);
 }
