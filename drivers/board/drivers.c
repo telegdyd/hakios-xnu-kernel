@@ -29,6 +29,7 @@ extern void hakios_bt_uart_init(void);
 extern void hakios_bt_wcn6750_init(void);
 extern void hakios_bt_qca6490_init(void);
 extern void hakios_scmi_perf_init(void);
+extern void hakios_soc_qup_votes_unclaimed(void) __attribute__((weak));   /* board/soc_sleep.c */
 extern void hakios_prof_start(void);            /* osfmk/arm64/prof.c */
 extern void hakios_backlight_init(void);        /* bsd/dev/board/backlight.c */
 extern void hakios_thermal_init(void);          /* bsd/dev/board/thermal.c */
@@ -180,4 +181,9 @@ hakios_drivers_init(void)
 		hakios_apfs_check_init();  /* mounts and walks /dev/rvblk0 once userland has /private/var up */
 	}
 #endif
+
+	/* last: the QUP clocks the boot firmware left voted on that no driver claimed, given back (Linux's clk_disable_unused) */
+	if (hakios_soc_qup_votes_unclaimed != NULL) {
+		hakios_soc_qup_votes_unclaimed();
+	}
 }

@@ -92,6 +92,8 @@ HAKIOS_DEFINE_SAY(ml_get_interrupts_enabled())
 extern bool hakios_display_off(void) __attribute__((weak));
 extern bool hakios_screen_off(void) __attribute__((weak));
 extern bool hakios_ufs_power_down(void) __attribute__((weak));
+extern bool hakios_gcc_vote_lock(void) __attribute__((weak));       /* board.c: the GCC's vote words, shared */
+extern void hakios_gcc_vote_unlock(bool held) __attribute__((weak));
 __attribute__((weak)) bool
 hakios_pcie_drv_cx_ready(void)
 {
@@ -868,6 +870,70 @@ gcc_map(void)
 	return arc_gcc != 0;
 }
 
+/*
+ * The QUP clocks the boot firmware left voted on, given back at the end of the drivers' start, as Linux's clk_disable_unused()
+ * does at late init for every clock no driver claimed. Each QUP branch is a voted one (BRANCH_HALT_VOTED): it runs while any
+ * of the SoC's masters votes for it, and the application processor's votes are these words. Power round 12: QUP0's core,
+ * core 2x and engines 0 and 7 (7 is the debug console's UART) ran with the touch bus's own votes let go, so the sleep set
+ * found a running clock (ARC_DEFAULT_GATES) at every ask off the cable and never armed CX collapse. Rounds 8..11, with an
+ * older boot image, had found core 2x stopped. Claimed: the bits the board gives the touch bus and Bluetooth; nothing else
+ * of ours uses a QUP on these boards. Bits from gcc-sm8450.c: 0x62008 6..17 QUP0 (AHB 6/7, core 8, core 2x 9, engines
+ * 10..17), 18..28 QUP1 (core 2x 18, core 19, AHB 20/21, engines 22..28); 0x62010 0..10 QUP2 (core 0, AHB 1/2, core 2x 3,
+ * engines 4..10). The other bits of those words (PCIe's, ...) are not touched.
+ */
+#define GCC_VOTE_QUP01          0x62008u
+#define GCC_VOTE_QUP2           0x62010u
+#define QUP01_BITS              0x1fffffc0u     /* bits 6..28 */
+#define QUP2_BITS               0x000007ffu     /* bits 0..10 */
+
+static char qup_votes_line[200];
+
+static void
+qup_claim(uint32_t reg, const uint8_t *bits, unsigned n, uint32_t *claimed01, uint32_t *claimed2)
+{
+	for (unsigned i = 0; i < n; i++) {
+		if (bits[i] < 32 && reg == GCC_VOTE_QUP01) {
+			*claimed01 |= 1u << bits[i];
+		} else if (bits[i] < 32 && reg == GCC_VOTE_QUP2) {
+			*claimed2 |= 1u << bits[i];
+		}
+	}
+}
+
+void hakios_soc_qup_votes_unclaimed(void);
+void
+hakios_soc_qup_votes_unclaimed(void)
+{
+	const struct hakios_board *board = hakios_board();
+	uint32_t claimed01 = 0, claimed2 = 0, found01, found2, freed01, freed2;
+	bool held;
+
+	if (!hakios_board_has(HAKIOS_HAS_SOC_SLEEP) || board == NULL || !gcc_map()) {
+		return;
+	}
+	qup_claim(board->touch.vote_register, board->touch.vote, 5, &claimed01, &claimed2);
+	qup_claim(board->touch_i2c.vote_register, board->touch_i2c.votes, 5, &claimed01, &claimed2);
+	qup_claim(board->bluetooth.vote_register, board->bluetooth.votes, 5, &claimed01, &claimed2);
+	held = hakios_gcc_vote_lock != NULL && hakios_gcc_vote_lock();
+	found01 = rd(arc_gcc + GCC_VOTE_QUP01);
+	found2 = rd(arc_gcc + GCC_VOTE_QUP2);
+	freed01 = found01 & QUP01_BITS & ~claimed01;
+	freed2 = found2 & QUP2_BITS & ~claimed2;
+	if (freed01 != 0) {
+		wr(arc_gcc + GCC_VOTE_QUP01, found01 & ~freed01);
+	}
+	if (freed2 != 0) {
+		wr(arc_gcc + GCC_VOTE_QUP2, found2 & ~freed2);
+	}
+	ss_barrier();
+	if (hakios_gcc_vote_unlock != NULL) {
+		hakios_gcc_vote_unlock(held);
+	}
+	snprintf(qup_votes_line, sizeof(qup_votes_line), "QUP votes at the drivers' start: %#x %#x as found, claimed %#x %#x, "
+	    "given back %#x %#x", found01, found2, claimed01, claimed2, freed01, freed2);
+	tell("rpmh: %s (gcc 0x62008, 0x62010)\n", qup_votes_line);
+}
+
 static int
 gcc_on_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
 {
@@ -884,6 +950,9 @@ gcc_on_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused in
 	}
 	if (!gcc_map()) {
 		return ENODEV;
+	}
+	if (qup_votes_line[0] != 0) {
+		at += snprintf(text + at, sizeof(text) - (size_t)at, "%s\n", qup_votes_line);
 	}
 	at += snprintf(text + at, sizeof(text) - (size_t)at, "GCC branches running (halt register bit 31 clear):\n");
 	for (unsigned i = 0; i < sizeof(gcc8450_branches) / sizeof(gcc8450_branches[0]); i++) {
