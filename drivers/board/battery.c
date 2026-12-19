@@ -397,6 +397,11 @@ battery_poll(void)
  * and passed on to the power source that Darwin reads (iokit/Kernel/BoardBattery.cpp).
  */
 static int battery_design_uah, battery_cycles;  /* (and battery_full_uah, above) */
+static int battery_charge_uah;                  /* the gauge's charge counter as last reported (0 if unknown) */
+
+SYSCTL_INT(_kern_hakios, OID_AUTO, battery_charge_uah, CTLFLAG_RD | CTLFLAG_LOCKED,
+    &battery_charge_uah, 0, "the charge in the battery now, as the fuel gauge counts it, in uAh (0 if unknown): two readings "
+    "apart give the drain in between (the standby baseline, IOS27-CORE-POWER-PLAN.md)");
 
 SYSCTL_INT(_kern_hakios, OID_AUTO, battery_full_uah, CTLFLAG_RD | CTLFLAG_LOCKED,
     &battery_full_uah, 0, "the battery's full charge as the fuel gauge has learnt it, in uAh (0 if unknown)");
@@ -468,6 +473,9 @@ hakios_battery_report(const struct hakios_battery_state *b)
 	battery_charger_action = b->status;
 	if (b->full_uah > 0) {
 		battery_full_uah = b->full_uah;
+	}
+	if (b->charge_uah > 0) {
+		battery_charge_uah = b->charge_uah;
 	}
 	if (b->design_uah > 0) {
 		battery_design_uah = b->design_uah;
