@@ -954,6 +954,9 @@ gcc_on_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused in
 	if (qup_votes_line[0] != 0) {
 		at += snprintf(text + at, sizeof(text) - (size_t)at, "%s\n", qup_votes_line);
 	}
+	/* (the application processor's vote words now: a voted branch that runs with its bit here clear is another master's) */
+	at += snprintf(text + at, sizeof(text) - (size_t)at, "votes now: 0x62000 %#x, 0x62008 %#x, 0x62010 %#x\n",
+	    rd(arc_gcc + 0x62000u), rd(arc_gcc + GCC_VOTE_QUP01), rd(arc_gcc + GCC_VOTE_QUP2));
 	at += snprintf(text + at, sizeof(text) - (size_t)at, "GCC branches running (halt register bit 31 clear):\n");
 	for (unsigned i = 0; i < sizeof(gcc8450_branches) / sizeof(gcc8450_branches[0]); i++) {
 		uint32_t v = 0;
