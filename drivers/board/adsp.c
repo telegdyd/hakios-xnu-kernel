@@ -1889,6 +1889,34 @@ glink_put(const void *first, uint32_t first_length, const void *second, uint32_t
 	return true;
 }
 
+/*
+ * What the DSP is sent last before each sleep, and what it sends first after (kern.hakios.adsp_wakes): GenericARMPE.cpp
+ * marks the sleep (hakios_adsp_note_sleep) just before its wait and says after it whether the DSP woke it. Power round 15:
+ * 16 of 17 DSP-woken sleeps ended 115-889 ms after they began, each wake ~4 s awake.
+ */
+#define ADSP_SENT_RING 4
+#define ADSP_WAKE_RING 24
+static struct { uint64_t at; uint32_t channel, word[3]; } adsp_sent[ADSP_SENT_RING];
+static uint32_t adsp_sent_n;
+static struct adsp_wake_note {
+	uint64_t marked_at;
+	uint32_t sent_channel[2], sent_word[2][3], sent_ms[2];  /* the two last sends: channel, words, ms before the mark */
+	uint32_t got_channel, got_word[3], got_ms;              /* the first packet after the mark; got_channel CHANNELS: none yet */
+	uint32_t by_dsp, length;
+	uint32_t ctl_cmd, ctl_p1, ctl_p2, ctl_ms, ctl_n;        /* glink's own: the first after the mark, how many before the packet */
+} adsp_wake[ADSP_WAKE_RING];
+static uint32_t adsp_wake_n;
+static volatile uint32_t adsp_wake_armed;                  /* 1 + the index of the note waiting for its first packet */
+
+static uint64_t
+adsp_abs_ms(uint64_t abs)
+{
+	uint64_t ns;
+
+	absolutetime_to_nanoseconds(abs, &ns);
+	return ns / NSEC_PER_MSEC;
+}
+
 static const char *
 glink_name(unsigned command)
 {
@@ -1975,6 +2003,20 @@ glink_pump(void)
 			return;
 		}
 		glink.heard++;
+		if (message.command != GLINK_DATA && message.command != GLINK_DATA_MORE) {
+			uint32_t armed = adsp_wake_armed;
+
+			if (armed != 0) {
+				struct adsp_wake_note *w = &adsp_wake[(armed - 1) % ADSP_WAKE_RING];
+
+				if (w->ctl_n++ == 0) {
+					w->ctl_cmd = message.command;
+					w->ctl_p1 = message.param1;
+					w->ctl_p2 = message.param2;
+					w->ctl_ms = (uint32_t)adsp_abs_ms(mach_absolute_time() - w->marked_at);
+				}
+			}
+		}
 		if (glink.trace > 0 && message.command != GLINK_DATA && message.command != GLINK_DATA_MORE &&
 		    message.command != GLINK_INTENT && message.command != GLINK_DONE_REUSE) {
 			glink.trace--;
@@ -2207,33 +2249,6 @@ glink_pump(void)
  * One whole message to the DSP on a channel; waits up to five seconds for an intent of the DSP's that it fits, and
  * not at all once the DSP has said it has given up: a DSP that has died gives no intent back (board/wifi.c).
  */
-/*
- * What the DSP is sent last before each sleep, and what it sends first after (kern.hakios.adsp_wakes): GenericARMPE.cpp
- * marks the sleep (hakios_adsp_note_sleep) just before its wait and says after it whether the DSP woke it. Power round 15:
- * 16 of 17 DSP-woken sleeps ended 115-889 ms after they began, each wake ~4 s awake.
- */
-#define ADSP_SENT_RING 4
-#define ADSP_WAKE_RING 24
-static struct { uint64_t at; uint32_t channel, word[3]; } adsp_sent[ADSP_SENT_RING];
-static uint32_t adsp_sent_n;
-static struct adsp_wake_note {
-	uint64_t marked_at;
-	uint32_t sent_channel[2], sent_word[2][3], sent_ms[2];  /* the two last sends: channel, words, ms before the mark */
-	uint32_t got_channel, got_word[3], got_ms;              /* the first packet after the mark; got_channel CHANNELS: none yet */
-	uint32_t by_dsp, length;
-} adsp_wake[ADSP_WAKE_RING];
-static uint32_t adsp_wake_n;
-static volatile uint32_t adsp_wake_armed;                  /* 1 + the index of the note waiting for its first packet */
-
-static uint64_t
-adsp_abs_ms(uint64_t abs)
-{
-	uint64_t ns;
-
-	absolutetime_to_nanoseconds(abs, &ns);
-	return ns / NSEC_PER_MSEC;
-}
-
 static int
 glink_send(struct glink_channel *channel, const void *data, uint32_t length)
 {
@@ -3695,10 +3710,12 @@ sysctl_adsp_wakes SYSCTL_HANDLER_ARGS
 		const char *gc = w->got_channel < CHANNELS ? adsp_channel_name[w->got_channel] : "none";
 
 		at += snprintf(text + at, 6144 - (size_t)at, "sleep %u%s: sent %s %08x %08x %08x %u ms before, %s %08x %08x %08x "
-		    "%u ms before; first after: %s %08x %08x %08x (%u bytes) %u ms after\n", i, w->by_dsp ? " WOKEN BY THE DSP" : "",
+		    "%u ms before; first after: %s %08x %08x %08x (%u bytes) %u ms after; glink's own before it %u, the first %s %u %#x "
+		    "%u ms after\n", i, w->by_dsp ? " WOKEN BY THE DSP" : "",
 		    adsp_channel_name[w->sent_channel[0] % CHANNELS], w->sent_word[0][0], w->sent_word[0][1], w->sent_word[0][2],
 		    w->sent_ms[0], adsp_channel_name[w->sent_channel[1] % CHANNELS], w->sent_word[1][0], w->sent_word[1][1],
-		    w->sent_word[1][2], w->sent_ms[1], gc, w->got_word[0], w->got_word[1], w->got_word[2], w->length, w->got_ms);
+		    w->sent_word[1][2], w->sent_ms[1], gc, w->got_word[0], w->got_word[1], w->got_word[2], w->length, w->got_ms,
+		    w->ctl_n, w->ctl_n ? glink_name((uint16_t)w->ctl_cmd) : "-", w->ctl_p1, w->ctl_p2, w->ctl_ms);
 	}
 	error = SYSCTL_OUT(req, text, (size_t)at + 1);
 	kfree_data(text, 6144);
