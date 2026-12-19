@@ -42,11 +42,15 @@ var config = sap.Config{
 }
 
 var (
-	unicornMu sync.Mutex
+	// Two locks, so that a signature (10 ms) never waits for anisette or a proof (seconds): the App Store asks
+	// for both as it starts, and draws nothing until its signatures come.
+	signMu sync.Mutex // the signer
+	adiMu  sync.Mutex // the ADI machines, their state in the keyring and the caches of what they made
 
 	signer sap.ActionSigner
 
-	ring keyring.Keyring
+	ringMu sync.Mutex
+	ring   keyring.Keyring
 
 	adiCache    map[string]string
 	adiCachedAt time.Time
@@ -81,7 +85,33 @@ type anisetteState struct {
 	RoutingInfo  uint64
 }
 
+// lockedKeyring is a keyring both locks' holders may use at once.
+type lockedKeyring struct {
+	keyring.Keyring
+	mu sync.Mutex
+}
+
+func (k *lockedKeyring) Get(key string) (keyring.Item, error) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	return k.Keyring.Get(key)
+}
+
+func (k *lockedKeyring) Set(item keyring.Item) error {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	return k.Keyring.Set(item)
+}
+
+func (k *lockedKeyring) Remove(key string) error {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	return k.Keyring.Remove(key)
+}
+
 func openKeyring() (keyring.Keyring, error) {
+	ringMu.Lock()
+	defer ringMu.Unlock()
 	if ring != nil {
 		return ring, nil
 	}
@@ -107,7 +137,7 @@ func openKeyring() (keyring.Keyring, error) {
 	if err != nil {
 		return nil, err
 	}
-	ring = r
+	ring = &lockedKeyring{Keyring: r}
 	return ring, nil
 }
 
@@ -133,7 +163,7 @@ func resolveHardwareID(r keyring.Keyring) []byte {
 	return config.HardwareID
 }
 
-// get returns a live signer, (re)building it if needed. Caller must hold unicornMu.
+// get returns a live signer, (re)building it if needed. Caller must hold signMu.
 func get() (sap.ActionSigner, error) {
 	if signer != nil {
 		return signer, nil
@@ -158,8 +188,8 @@ func drop() {
 }
 
 func sign(body []byte) ([]byte, error) {
-	unicornMu.Lock()
-	defer unicornMu.Unlock()
+	signMu.Lock()
+	defer signMu.Unlock()
 	s, err := get()
 	if err != nil {
 		return nil, err
@@ -186,13 +216,14 @@ func handleSign(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
+	start := time.Now()
 	sig, err := sign(body)
 	if err != nil {
 		log.Printf("sign(%d bytes) failed: %v", len(body), err)
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	log.Printf("sign(%d bytes) -> signature %d bytes", len(body), len(sig))
+	log.Printf("sign(%d bytes) -> signature %d bytes (%s)", len(body), len(sig), time.Since(start).Round(time.Millisecond))
 	w.Header().Set("Content-Type", "application/octet-stream")
 	_, _ = w.Write(sig)
 }
@@ -203,8 +234,9 @@ func handleAMD(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "missing url", http.StatusBadRequest)
 		return
 	}
-	unicornMu.Lock()
-	defer unicornMu.Unlock()
+	start := time.Now()
+	adiMu.Lock()
+	defer adiMu.Unlock()
 	if ce, ok := amdCache[ep]; ok && time.Since(ce.at) < 30*time.Second {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(ce.hdrs)
@@ -233,13 +265,13 @@ func handleAMD(w http.ResponseWriter, r *http.Request) {
 		_ = kr.Set(keyring.Item{Key: storeStateKey, Data: updated})
 	}
 	amdCache[ep] = amdCacheEntry{hdrs: hdrs, at: time.Now()}
-	log.Printf("amd(%s) -> %d headers", ep, len(hdrs))
+	log.Printf("amd(%s) -> %d headers (%s)", ep, len(hdrs), time.Since(start).Round(time.Millisecond))
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(hdrs)
 }
 
 // provisionStore answers the store's X-Apple-AMD-Action "SP": the state it leaves in the keyring is what
-// handleAMD makes the X-Apple-AMD proof from. Caller must hold unicornMu.
+// handleAMD makes the X-Apple-AMD proof from. Caller must hold adiMu.
 func provisionStore(ctx context.Context, challenge string) error {
 	kr, err := openKeyring()
 	if err != nil {
@@ -293,8 +325,8 @@ func handleAMDProvision(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "missing provisioning data", http.StatusBadRequest)
 		return
 	}
-	unicornMu.Lock()
-	defer unicornMu.Unlock()
+	adiMu.Lock()
+	defer adiMu.Unlock()
 	start := time.Now()
 	if err := provisionStore(context.Background(), strings.TrimSpace(string(challenge))); err != nil {
 		log.Printf("amd-provision failed after %s: %v", time.Since(start).Round(time.Millisecond), err)
@@ -311,8 +343,8 @@ func handleAMDErase(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "POST only", http.StatusMethodNotAllowed)
 		return
 	}
-	unicornMu.Lock()
-	defer unicornMu.Unlock()
+	adiMu.Lock()
+	defer adiMu.Unlock()
 	kr, err := openKeyring()
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -326,16 +358,12 @@ func handleAMDErase(w http.ResponseWriter, r *http.Request) {
 
 // handleGUID says which device the proofs are made for; the store's requests must carry the same guid.
 func handleGUID(w http.ResponseWriter, r *http.Request) {
-	unicornMu.Lock()
-	defer unicornMu.Unlock()
 	kr, _ := openKeyring()
 	w.Header().Set("Content-Type", "text/plain")
 	_, _ = io.WriteString(w, strings.ToUpper(hex.EncodeToString(resolveHardwareID(kr))))
 }
 
 func handleKBSync(w http.ResponseWriter, r *http.Request) {
-	unicornMu.Lock()
-	defer unicornMu.Unlock()
 	kr, err := openKeyring()
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -441,8 +469,8 @@ func buildAnisetteJSON(st *anisetteState, mid, otp []byte) map[string]string {
 }
 
 func handleAnisette(w http.ResponseWriter, r *http.Request) {
-	unicornMu.Lock()
-	defer unicornMu.Unlock()
+	adiMu.Lock()
+	defer adiMu.Unlock()
 	out, err := generateAnisette(context.Background())
 	if err != nil {
 		log.Printf("anisette failed: %v", err)
@@ -516,19 +544,19 @@ func main() {
 		}
 	}
 	go func() {
-		unicornMu.Lock()
+		signMu.Lock()
 		if _, err := get(); err != nil {
 			log.Printf("warning: initial signer setup failed (will retry on first request): %v", err)
 		} else {
 			log.Printf("sapd: signer ready")
 		}
-		unicornMu.Unlock()
+		signMu.Unlock()
 
-		unicornMu.Lock()
+		adiMu.Lock()
 		if _, err := generateAnisette(context.Background()); err != nil {
 			log.Printf("warning: initial ADI warm-up failed (will retry on first /anisette): %v", err)
 		}
-		unicornMu.Unlock()
+		adiMu.Unlock()
 	}()
 	http.HandleFunc("/sign", handleSign)
 	http.HandleFunc("/amd", handleAMD)
