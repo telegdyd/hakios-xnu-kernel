@@ -3701,15 +3701,16 @@ static int
 sysctl_adsp_wakes SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
-	char *text = kalloc_data(6144, Z_WAITOK | Z_ZERO | Z_NOFAIL);
+	const size_t room = 12288;      /* (24 lines of ~340) */
+	char *text = kalloc_data(room, Z_WAITOK | Z_ZERO | Z_NOFAIL);
 	int at = 0, error;
 	uint32_t n = adsp_wake_n;
 
-	for (uint32_t i = n > ADSP_WAKE_RING ? n - ADSP_WAKE_RING : 0; i < n && at < 6000; i++) {
+	for (uint32_t i = n > ADSP_WAKE_RING ? n - ADSP_WAKE_RING : 0; i < n && (size_t)at < room - 512; i++) {
 		struct adsp_wake_note *w = &adsp_wake[i % ADSP_WAKE_RING];
 		const char *gc = w->got_channel < CHANNELS ? adsp_channel_name[w->got_channel] : "none";
 
-		at += snprintf(text + at, 6144 - (size_t)at, "sleep %u%s: sent %s %08x %08x %08x %u ms before, %s %08x %08x %08x "
+		at += snprintf(text + at, room - (size_t)at, "sleep %u%s: sent %s %08x %08x %08x %u ms before, %s %08x %08x %08x "
 		    "%u ms before; first after: %s %08x %08x %08x (%u bytes) %u ms after; glink's own before it %u, the first %s %u %#x "
 		    "%u ms after\n", i, w->by_dsp ? " WOKEN BY THE DSP" : "",
 		    adsp_channel_name[w->sent_channel[0] % CHANNELS], w->sent_word[0][0], w->sent_word[0][1], w->sent_word[0][2],
@@ -3717,8 +3718,9 @@ sysctl_adsp_wakes SYSCTL_HANDLER_ARGS
 		    w->sent_word[1][2], w->sent_ms[1], gc, w->got_word[0], w->got_word[1], w->got_word[2], w->length, w->got_ms,
 		    w->ctl_n, w->ctl_n ? glink_name((uint16_t)w->ctl_cmd) : "-", w->ctl_p1, w->ctl_p2, w->ctl_ms);
 	}
+	at = MIN(at, (int)room - 1);    /* (snprintf says what it would have written) */
 	error = SYSCTL_OUT(req, text, (size_t)at + 1);
-	kfree_data(text, 6144);
+	kfree_data(text, room);
 	return error;
 }
 SYSCTL_PROC(_kern_hakios, OID_AUTO, adsp_wakes, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, sysctl_adsp_wakes, "A",
