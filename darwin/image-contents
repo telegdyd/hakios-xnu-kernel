@@ -26,7 +26,7 @@ small  line   /var/hakios-store.conf  HAKIOS_FIX_ICONS=1
 
 # Apple ID sign-in: the keychain class, and the anisette data made through sapd
 small  inject /hakios/lib/libhakios-kc.dylib       akd accountsd itunesstored appstored AppStore
-small  inject /hakios/lib/libhakios-anisette.dylib akd AppStore itunesstored amsaccountsd accountsd appstored
+small  inject /hakios/lib/libhakios-anisette.dylib akd AppStore Setup itunesstored amsaccountsd accountsd appstored
 
 # sapd, the store's signer: in the system image, started by the image's job list (its state is the user's, on the data
 # volume, made by sapd itself)

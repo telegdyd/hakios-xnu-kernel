@@ -1354,8 +1354,13 @@ hook_aps_in_akd(void)
  * Piggybacking hands the 2FA code to Apple's circle/proximity handshake over push instead of
  * submitting it with the account request. There is no circle/proximity channel here (no push
  * token, no NEARBY handshake), so every code entered is rejected with "no handshake has been
- * completed" and the prompt starts again. Force the legacy verification-code path by saying the
- * server response does not allow piggybacking.
+ * completed" and the prompt starts again. Force the legacy verification-code server UI.
+ *
+ * The server decides from the authentication context whether to send the
+ * trustedDeviceSecondaryAuth action URL at all: a context that says it supports piggybacking
+ * gets a 409 with no "au" field, and disabling only the response getters afterwards leaves
+ * akd with no secondary action URL (-7005). Clear both the context capability and the response
+ * getters so Apple returns the legacy server-UI response.
  */
 static bool g_hooked_piggybacking = false;
 static BOOL
@@ -1365,26 +1370,37 @@ imp_allow_piggybacking_no(id self, SEL _cmd)
 	return NO;
 }
 
+static int
+swizzle_method_to_no(Class cls, const char *selname)
+{
+	Method m = class_getInstanceMethod(cls, sel_registerName(selname));
+	if (!m) return 0;
+	method_setImplementation(m, (IMP)imp_allow_piggybacking_no);
+	say("swizzled -[%s %s] -> NO\n", class_getName(cls), selname);
+	return 1;
+}
+
 static void
 hook_piggybacking_in_akd(void)
 {
 	if (g_hooked_piggybacking) return;
-	Class cls = objc_getClass("AKAuthenticationServerResponse");
-	if (!cls) return;
-	static const char * const sels[] = {
+	Class resp = objc_getClass("AKAuthenticationServerResponse");
+	Class ctx = objc_getClass("AKAppleIDAuthenticationContext");
+	if (!resp || !ctx) return;
+	static const char * const rsels[] = {
 		"allowPiggybacking",
 		"allowPiggybackingPresence",
 		"allowPiggybackingNonConnectableAdvertising",
 	};
+	static const char * const csels[] = {
+		"supportsPiggybacking",
+		"piggybackingForTrustedDevice",
+	};
 	int hooked = 0;
-	for (unsigned i = 0; i < sizeof(sels) / sizeof(sels[0]); i++) {
-		Method m = class_getInstanceMethod(cls, sel_registerName(sels[i]));
-		if (m) {
-			method_setImplementation(m, (IMP)imp_allow_piggybacking_no);
-			say("swizzled -[AKAuthenticationServerResponse %s] -> NO\n", sels[i]);
-			hooked++;
-		}
-	}
+	for (unsigned i = 0; i < sizeof(rsels) / sizeof(rsels[0]); i++)
+		hooked += swizzle_method_to_no(resp, rsels[i]);
+	for (unsigned i = 0; i < sizeof(csels) / sizeof(csels[0]); i++)
+		hooked += swizzle_method_to_no(ctx, csels[i]);
 	if (hooked > 0) g_hooked_piggybacking = true;
 }
 
@@ -1525,12 +1541,342 @@ hook_appstore_observer(void)
 	g_hooked_appstore_obs = true;
 }
 
+/*
+ * Setup (PurpleBuddy) Apple Account sign-in against setup.icloud.com:
+ *
+ * 1. setup.icloud.com validates sapd's anisette headers against the full client/device header set
+ *    (X-MMe-Client-Info, X-Apple-I-SRL-NO, X-Apple-I-TimeZone, X-Apple-Locale, X-Apple-I-Client-Time,
+ *    and X-Apple-I-MD*). Leaving the phone's iPhone client info in place returns HTTP 401 on
+ *    genericTermsUI, getPhoto, and reportTermsUIUserAction.
+ * 2. genericTermsUI returns HTTP 200 <xmlui action="dismiss"><clientInfo continue="true"/>
+ *    <serverInfo .../></xmlui>, and AAUIGenericTermsRemoteUI calls
+ *    _cleanUpAndDismissWithSuccess:NO agreeURL:nil serverInfo:nil on actionSignal == 1.
+ *    Note: parameter 5 of remoteUIController:didReceiveObjectModel:actionSignal: is a C pointer
+ *    (RUIActionSignal *), not an Objective-C object.
+ * 3. AALoginAccountRequest calls AADeviceProvisioningSession deviceProvisioningInfo (mid_data /
+ *    otp_data) and expects serverInfo from the terms response.
+ * 4. POST /setup/signin/v2/login returns HTTP 400 (x-apple-reason-code=3005), whereas
+ *    GET /setup/get_account_settings with the same Authorization, X-Apple-ADSID, X-Apple-GS-Token,
+ *    and sapd headers returns HTTP 200 with the real appleAccountInfo, tokens, and
+ *    com.apple.mobileme service data. AALoginAccountResponse bridges a non-200 login response
+ *    to that real get_account_settings payload so AppleAccount saves genuine iCloud data.
+ */
+static id g_setup_terms_server_info = nil;
+static BOOL g_setup_terms_continue = NO;
+static NSString *g_setup_gs_token = nil;
+static NSString *g_setup_adsid = nil;
+static NSString *g_setup_login_auth = nil;
+
+static bool g_hooked_setup_prov = false;
+static bool g_hooked_setup_terms = false;
+static bool g_hooked_setup_loginreq = false;
+static bool g_hooked_setup_loginresp = false;
+static bool g_hooked_setup_nsurl = false;
+
+static void
+setup_apply_sapd_headers(NSMutableURLRequest *req, BOOL includeGS)
+{
+	NSDictionary *j = fetch_anisette_json();
+	if (!j) return;
+	static NSArray *keys = nil;
+	if (!keys) {
+		keys = @[@"X-Apple-I-MD", @"X-Apple-I-MD-M", @"X-Apple-I-MD-RINFO",
+		         @"X-Apple-I-MD-LU", @"X-Apple-I-SRL-NO",
+		         @"X-Apple-I-Client-Time", @"X-MMe-Client-Info",
+		         @"X-Apple-I-TimeZone", @"X-Apple-Locale"];
+	}
+	for (NSString *k in keys) {
+		id v = j[k];
+		if (v) [req setValue:[v description] forHTTPHeaderField:k];
+	}
+	if (includeGS && g_setup_gs_token.length > 0) {
+		[req setValue:g_setup_gs_token forHTTPHeaderField:@"X-Apple-GS-Token"];
+	}
+}
+
+static NSDictionary *
+setup_hook_device_prov_info(id self, SEL _cmd)
+{
+	(void)self; (void)_cmd;
+	NSDictionary *j = fetch_anisette_json();
+	NSString *mid = j[@"X-Apple-I-MD-M"];
+	NSString *otp = j[@"X-Apple-I-MD"];
+	if (mid.length > 0 && otp.length > 0) {
+		return @{ @"mid_data": mid, @"otp_data": otp };
+	}
+	return nil;
+}
+
+static void (*orig_setup_rui_didReceive)(id, SEL, id, id, NSUInteger *);
+static void
+setup_hook_rui_didReceive(id self, SEL _cmd, id rui, id objectModel, NSUInteger *signal)
+{
+	if (objectModel) {
+		if ([objectModel respondsToSelector:sel_registerName("serverInfo")]) {
+			id sinfo = ((id (*)(id, SEL))objc_msgSend)(objectModel, sel_registerName("serverInfo"));
+			if (sinfo) g_setup_terms_server_info = [sinfo copy];
+		}
+		if ([objectModel respondsToSelector:sel_registerName("clientInfo")]) {
+			id cinfo = ((id (*)(id, SEL))objc_msgSend)(objectModel, sel_registerName("clientInfo"));
+			if ([cinfo isKindOfClass:[NSDictionary class]]) {
+				id cont = cinfo[@"continue"];
+				if (cont && ([[cont description] isEqualToString:@"true"] || [[cont description] isEqualToString:@"1"])) {
+					g_setup_terms_continue = YES;
+				}
+			}
+		}
+	}
+	if (orig_setup_rui_didReceive) orig_setup_rui_didReceive(self, _cmd, rui, objectModel, signal);
+}
+
+static void (*orig_setup_cleanup_terms)(id, SEL, BOOL, id, id);
+static void
+setup_hook_cleanup_terms(id self, SEL _cmd, BOOL success, id agreeURL, id serverInfo)
+{
+	id useInfo = serverInfo ? serverInfo : g_setup_terms_server_info;
+	if (!success && g_setup_terms_continue) {
+		say("Setup terms continue=true -> forcing success YES\n");
+		success = YES;
+	}
+	if (useInfo) {
+		id account = [self respondsToSelector:sel_registerName("account")]
+		    ? ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("account")) : nil;
+		if (account && [account respondsToSelector:sel_registerName("_aa_setTermsServerInfo:")]) {
+			((void (*)(id, SEL, id))objc_msgSend)(account, sel_registerName("_aa_setTermsServerInfo:"), useInfo);
+		}
+	}
+	if (orig_setup_cleanup_terms) orig_setup_cleanup_terms(self, _cmd, success, agreeURL, useInfo);
+}
+
+static NSMutableURLRequest *(*orig_setup_login_urlRequest)(id, SEL);
+static NSMutableURLRequest *
+setup_hook_login_urlRequest(id self, SEL _cmd)
+{
+	id cur = [self respondsToSelector:sel_registerName("serverInfo")]
+	    ? ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("serverInfo")) : nil;
+	if (!cur && g_setup_terms_server_info && [self respondsToSelector:sel_registerName("setServerInfo:")]) {
+		((void (*)(id, SEL, id))objc_msgSend)(self, sel_registerName("setServerInfo:"), g_setup_terms_server_info);
+	}
+	return orig_setup_login_urlRequest ? orig_setup_login_urlRequest(self, _cmd) : nil;
+}
+
+static NSData *
+setup_fetch_account_settings_login_body(void)
+{
+	if (!g_setup_login_auth.length || !g_setup_gs_token.length) {
+		return nil;
+	}
+	NSMutableURLRequest *r = [NSMutableURLRequest requestWithURL:
+	    [NSURL URLWithString:@"https://setup.icloud.com/setup/get_account_settings"]];
+	r.HTTPMethod = @"GET";
+	r.timeoutInterval = 15.0;
+	[r setValue:g_setup_login_auth forHTTPHeaderField:@"Authorization"];
+	if (g_setup_adsid.length > 0) [r setValue:g_setup_adsid forHTTPHeaderField:@"X-Apple-ADSID"];
+	setup_apply_sapd_headers(r, YES);
+
+	__block NSData *respData = nil;
+	__block long status = 0;
+	dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+	NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+	cfg.timeoutIntervalForRequest = 15.0;
+	NSURLSession *sess = [NSURLSession sessionWithConfiguration:cfg];
+	[[sess dataTaskWithRequest:r completionHandler:^(NSData *d, NSURLResponse *resp, NSError *e) {
+		(void)e;
+		status = [resp isKindOfClass:[NSHTTPURLResponse class]] ? ((NSHTTPURLResponse *)resp).statusCode : 0;
+		if (status == 200 && d.length > 0) respData = d;
+		dispatch_semaphore_signal(sem);
+	}] resume];
+	dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 18 * NSEC_PER_SEC));
+	[sess finishTasksAndInvalidate];
+
+	if (!respData.length) {
+		say("Setup get_account_settings failed: http=%ld\n", status);
+		return nil;
+	}
+	id pl = [NSPropertyListSerialization propertyListWithData:respData options:0 format:NULL error:nil];
+	if (![pl isKindOfClass:[NSDictionary class]]) {
+		return nil;
+	}
+	NSDictionary *settings = (NSDictionary *)pl;
+	NSDictionary *acctInfo = [settings[@"appleAccountInfo"] isKindOfClass:[NSDictionary class]] ? settings[@"appleAccountInfo"] : nil;
+	NSString *dsid = [acctInfo[@"dsPrsID"] description] ?: @"";
+	NSMutableDictionary *serviceData = [settings mutableCopy];
+	if ([settings[@"com.apple.mobileme"] isKindOfClass:[NSDictionary class]]) {
+		NSDictionary *mm = settings[@"com.apple.mobileme"];
+		for (NSString *mk in mm) {
+			if (!serviceData[mk]) serviceData[mk] = mm[mk];
+		}
+	}
+	NSDictionary *wrapped = @{
+		@"status": @0,
+		@"status-message": @"",
+		@"dsid": dsid,
+		@"delegates": @{
+			@"com.apple.mobileme": @{
+				@"status": @0,
+				@"status-message": @"",
+				@"service-data": serviceData,
+			}
+		}
+	};
+	NSData *out = [NSPropertyListSerialization dataWithPropertyList:wrapped
+	    format:NSPropertyListXMLFormat_v1_0 options:0 error:nil];
+	say("Setup bridged signin/v2/login -> get_account_settings 200 OK (in=%lu out=%lu)\n",
+	    (unsigned long)respData.length, (unsigned long)out.length);
+	return out;
+}
+
+static id (*orig_setup_login_resp_init)(id, SEL, id, id);
+static id
+setup_hook_login_resp_init(id self, SEL _cmd, NSHTTPURLResponse *resp, NSData *data)
+{
+	NSString *u = [resp isKindOfClass:[NSHTTPURLResponse class]] ? (resp.URL.absoluteString ?: @"") : @"";
+	long sc = [resp isKindOfClass:[NSHTTPURLResponse class]] ? (long)resp.statusCode : -1;
+	if (sc != 200 && [u hasPrefix:@"https://setup.icloud.com/setup/signin/v2/login"]) {
+		NSData *realData = setup_fetch_account_settings_login_body();
+		if (realData.length > 0) {
+			NSHTTPURLResponse *hr = [[NSHTTPURLResponse alloc] initWithURL:resp.URL
+			    statusCode:200 HTTPVersion:@"HTTP/1.1" headerFields:@{@"Content-Type": @"application/xml"}];
+			if (hr) {
+				return orig_setup_login_resp_init(self, _cmd, hr, realData);
+			}
+		}
+	}
+	return orig_setup_login_resp_init(self, _cmd, resp, data);
+}
+
+static bool
+setup_should_align_url(NSString *u)
+{
+	if (!u.length) return false;
+	return [u hasPrefix:@"https://setup.icloud.com/setup/iosbuddy/ui/genericTermsUI"] ||
+	       [u hasPrefix:@"https://setup.icloud.com/setup/iosbuddy/ui/reportTermsUIUserAction"] ||
+	       [u hasPrefix:@"https://setup.icloud.com/setup/signin/v2/login"] ||
+	       [u hasPrefix:@"https://setup.icloud.com/setup/account/getPhoto"];
+}
+
+static NSMutableURLRequest *
+setup_prepare_request(NSURLRequest *req)
+{
+	NSString *u = req.URL.absoluteString ?: @"";
+	if (!setup_should_align_url(u)) return nil;
+	NSString *gst = [req valueForHTTPHeaderField:@"X-Apple-GS-Token"];
+	if (gst.length > 0) g_setup_gs_token = [gst copy];
+	NSString *adsid = [req valueForHTTPHeaderField:@"X-Apple-ADSID"];
+	if (adsid.length > 0) g_setup_adsid = [adsid copy];
+	if ([u hasPrefix:@"https://setup.icloud.com/setup/signin/v2/login"]) {
+		NSString *auth = [req valueForHTTPHeaderField:@"Authorization"];
+		if (auth.length > 0) g_setup_login_auth = [auth copy];
+	}
+	NSMutableURLRequest *m = [req mutableCopy];
+	setup_apply_sapd_headers(m, YES);
+	if ([u hasPrefix:@"https://setup.icloud.com/setup/iosbuddy/ui/reportTermsUIUserAction"]) {
+		[m setValue:@"en-US" forHTTPHeaderField:@"Accept-Language"];
+	}
+	return m;
+}
+
+static id (*orig_setup_dataTask_req)(id, SEL, id);
+static id
+setup_hook_dataTask_req(id self, SEL _cmd, NSURLRequest *req)
+{
+	NSMutableURLRequest *m = setup_prepare_request(req);
+	return orig_setup_dataTask_req(self, _cmd, m ? m : req);
+}
+
+static id (*orig_setup_dataTask_req_comp)(id, SEL, id, id);
+static id
+setup_hook_dataTask_req_comp(id self, SEL _cmd, NSURLRequest *req, void (^comp)(NSData *, NSURLResponse *, NSError *))
+{
+	NSMutableURLRequest *m = setup_prepare_request(req);
+	return orig_setup_dataTask_req_comp(self, _cmd, m ? m : req, comp);
+}
+
+static void
+hook_setup_signin(void)
+{
+	if (!g_hooked_setup_prov) {
+		Class cls = objc_getClass("AADeviceProvisioningSession");
+		if (cls) {
+			Method m = class_getInstanceMethod(cls, sel_registerName("deviceProvisioningInfo"));
+			if (m) {
+				method_setImplementation(m, (IMP)setup_hook_device_prov_info);
+				g_hooked_setup_prov = true;
+				say("swizzled -[AADeviceProvisioningSession deviceProvisioningInfo]\n");
+			}
+		}
+	}
+	if (!g_hooked_setup_terms) {
+		Class cls = objc_getClass("AAUIGenericTermsRemoteUI");
+		if (cls) {
+			Method m1 = class_getInstanceMethod(cls, sel_registerName("remoteUIController:didReceiveObjectModel:actionSignal:"));
+			Method m2 = class_getInstanceMethod(cls, sel_registerName("_cleanUpAndDismissWithSuccess:agreeURL:serverInfo:"));
+			if (m1) {
+				orig_setup_rui_didReceive = (void (*)(id, SEL, id, id, NSUInteger *))method_getImplementation(m1);
+				method_setImplementation(m1, (IMP)setup_hook_rui_didReceive);
+			}
+			if (m2) {
+				orig_setup_cleanup_terms = (void (*)(id, SEL, BOOL, id, id))method_getImplementation(m2);
+				method_setImplementation(m2, (IMP)setup_hook_cleanup_terms);
+			}
+			if (m1 || m2) {
+				g_hooked_setup_terms = true;
+				say("swizzled AAUIGenericTermsRemoteUI terms hooks\n");
+			}
+		}
+	}
+	if (!g_hooked_setup_loginreq) {
+		Class cls = objc_getClass("AALoginAccountRequest");
+		if (cls) {
+			Method m = class_getInstanceMethod(cls, sel_registerName("urlRequest"));
+			if (m) {
+				orig_setup_login_urlRequest = (NSMutableURLRequest *(*)(id, SEL))method_getImplementation(m);
+				method_setImplementation(m, (IMP)setup_hook_login_urlRequest);
+				g_hooked_setup_loginreq = true;
+				say("swizzled -[AALoginAccountRequest urlRequest]\n");
+			}
+		}
+	}
+	if (!g_hooked_setup_loginresp) {
+		Class cls = objc_getClass("AALoginAccountResponse");
+		if (cls) {
+			Method m = class_getInstanceMethod(cls, sel_registerName("initWithHTTPResponse:data:"));
+			if (m) {
+				orig_setup_login_resp_init = (id (*)(id, SEL, id, id))method_getImplementation(m);
+				method_setImplementation(m, (IMP)setup_hook_login_resp_init);
+				g_hooked_setup_loginresp = true;
+				say("swizzled -[AALoginAccountResponse initWithHTTPResponse:data:]\n");
+			}
+		}
+	}
+	if (!g_hooked_setup_nsurl) {
+		Class cls = objc_getClass("NSURLSession");
+		if (cls) {
+			Method m1 = class_getInstanceMethod(cls, sel_registerName("dataTaskWithRequest:"));
+			Method m2 = class_getInstanceMethod(cls, sel_registerName("dataTaskWithRequest:completionHandler:"));
+			if (m1) {
+				orig_setup_dataTask_req = (id (*)(id, SEL, id))method_getImplementation(m1);
+				method_setImplementation(m1, (IMP)setup_hook_dataTask_req);
+			}
+			if (m2) {
+				orig_setup_dataTask_req_comp = (id (*)(id, SEL, id, id))method_getImplementation(m2);
+				method_setImplementation(m2, (IMP)setup_hook_dataTask_req_comp);
+			}
+			g_hooked_setup_nsurl = true;
+			say("swizzled Setup NSURLSession dataTask hooks\n");
+		}
+	}
+}
+
 static void
 on_image_added(const struct mach_header *hdr, intptr_t slide)
 {
 	(void)hdr; (void)slide;
 	const char *pn = getprogname();
-	if (pn && strcmp(pn, "AppStore") == 0) {
+	if (pn && strcmp(pn, "Setup") == 0) {
+		hook_remoteui_delegate();
+		hook_setup_signin();
+	} else if (pn && strcmp(pn, "AppStore") == 0) {
 		hook_remoteui_delegate();
 		hook_appstore_observer();
 	} else {
@@ -1549,12 +1895,19 @@ hakios_anisette_init(void)
 	const char *pn = getprogname();
 	if (!pn) return;
 	if (strcmp(pn, "akd") != 0 && strcmp(pn, "AppStore") != 0 &&
+	    strcmp(pn, "Setup") != 0 &&
 	    strcmp(pn, "itunesstored") != 0 && strcmp(pn, "amsaccountsd") != 0 &&
 	    strcmp(pn, "accountsd") != 0 && strcmp(pn, "appstored") != 0) {
 		return;
 	}
 	load_config();
 	say("loaded in %s (url=%s)\n", pn, g_url);
+	if (strcmp(pn, "Setup") == 0) {
+		hook_remoteui_delegate();
+		hook_setup_signin();
+		_dyld_register_func_for_add_image(on_image_added);
+		return;
+	}
 	if (strcmp(pn, "AppStore") == 0) {
 		hook_remoteui_delegate();
 		hook_appstore_observer();

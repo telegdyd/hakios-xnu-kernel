@@ -647,7 +647,7 @@ printf 'f\t644\t0\t0\t/private/var/hakios-store.conf\t/var/hakios-store.conf\n' 
 # Apple ID sign-in: the keychain class sign-in cannot store here (components/apple-id/src/inject_kc.c), and the
 # anisette data Apple's identity service asks for, made through sapd (components/apple-id/src/inject_anisette.m)
 echo "/hakios/lib/libhakios-kc.dylib akd accountsd itunesstored appstored AppStore" >> $T/etc/inject.conf
-echo "/hakios/lib/libhakios-anisette.dylib akd AppStore itunesstored amsaccountsd accountsd appstored" >> $T/etc/inject.conf
+echo "/hakios/lib/libhakios-anisette.dylib akd AppStore Setup itunesstored amsaccountsd accountsd appstored" >> $T/etc/inject.conf
 # The kernel matches executable names, not the build template's @apps token.
 python3 - "$T/etc/inject.conf" "$IOS/rootfs" <<'PY'
 import pathlib, plistlib, sys
