@@ -3721,6 +3721,77 @@ qrtr_control(const struct qrtr_header *header, const struct qrtr_control *contro
 }
 
 /* A message from the channel: one datagram. From the link's thread. */
+/*
+ * The modem's first datagram after each sleep's mark (kern.hakios.mpss_wakes; GenericARMPE.cpp marks it just before its
+ * wait). Power round 15: the sleeps counted as woken by the DSP were the modem's GLINK ring, 12-15 ms after the mark.
+ */
+#define MPSS_WAKE_RING 24
+static struct mpss_wake_note { uint32_t node, port, service, type, msg, length, ms; } mpss_wake[MPSS_WAKE_RING];
+static uint32_t mpss_wake_n;
+static volatile uint32_t mpss_wake_armed;                /* 1 + the note's index */
+static uint64_t mpss_wake_marked_at;
+
+void hakios_mpss_note_sleep(void);
+void
+hakios_mpss_note_sleep(void)
+{
+	uint32_t n = mpss_wake_n++;
+
+	bzero(&mpss_wake[n % MPSS_WAKE_RING], sizeof(mpss_wake[0]));
+	mpss_wake_marked_at = mach_absolute_time();
+	os_atomic_store(&mpss_wake_armed, n + 1, release);
+}
+
+static void
+mpss_wake_note(const struct qrtr_header *header, const uint8_t *data, uint32_t at, uint32_t length)
+{
+	uint32_t armed = mpss_wake_armed;
+
+	if (armed != 0 && os_atomic_cmpxchg(&mpss_wake_armed, armed, 0u, relaxed)) {
+		struct mpss_wake_note *w = &mpss_wake[(armed - 1) % MPSS_WAKE_RING];
+		uint64_t ns;
+
+		absolutetime_to_nanoseconds(mach_absolute_time() - mpss_wake_marked_at, &ns);
+		w->ms = (uint32_t)(ns / NSEC_PER_MSEC);
+		w->node = header->from_node;
+		w->port = header->from_port;
+		w->type = header->type;
+		w->length = header->size;
+		w->msg = (header->type == QRTR_DATA && (uint64_t)at + 5 <= length) ? (uint32_t)(data[at + 3] | data[at + 4] << 8) : ~0u;
+		w->service = ~0u;
+		for (unsigned i = 0; i < sizeof(qrtr_servers) / sizeof(qrtr_servers[0]); i++) {
+			if (qrtr_servers[i].there && qrtr_servers[i].node == header->from_node && qrtr_servers[i].port == header->from_port) {
+				w->service = qrtr_servers[i].service;
+				break;
+			}
+		}
+	}
+}
+
+static int
+sysctl_mpss_wakes SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	const size_t room = 4096;
+	char *text = kalloc_data(room, Z_WAITOK | Z_ZERO | Z_NOFAIL);
+	uint32_t n = mpss_wake_n;
+	int at = 0, error;
+
+	for (uint32_t i = n > MPSS_WAKE_RING ? n - MPSS_WAKE_RING : 0; i < n && (size_t)at < room - 160; i++) {
+		struct mpss_wake_note *w = &mpss_wake[i % MPSS_WAKE_RING];
+
+		at += snprintf(text + at, room - (size_t)at, "sleep %u: %u:%u service %d type %u msg %#x (%u bytes) %u ms after\n", i,
+		    w->node, w->port, (int)w->service, w->type, w->msg, w->length, w->ms);
+	}
+	at = MIN(at, (int)room - 1);
+	error = SYSCTL_OUT(req, text, (size_t)at + 1);
+	kfree_data(text, room);
+	return error;
+}
+SYSCTL_DECL(_kern_hakios);
+SYSCTL_PROC(_kern_hakios, OID_AUTO, mpss_wakes, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, sysctl_mpss_wakes, "A",
+    "the modem's first datagram after each of the last sleeps began");
+
 static void
 qrtr_input(const uint8_t *data, uint32_t length)
 {
@@ -3755,6 +3826,7 @@ qrtr_input(const uint8_t *data, uint32_t length)
 		return;
 	}
 	qrtr_in++;
+	mpss_wake_note(&header, data, at, length);
 	if (qrtr_peer == 0) {
 		qrtr_peer = header.from_node;
 	}
