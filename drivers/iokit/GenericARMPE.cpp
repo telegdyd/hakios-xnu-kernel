@@ -989,7 +989,7 @@ static struct {
 	uint32_t test_asks;             /* kern.hakios.sleep_test writes the root domain took */
 	int gpu;                        /* the GPU at the last sleep's start: 1 in slumber, 0 awake, -1 none */
 	uint32_t dark;                  /* wakes left dark (not the key's nor the test's: the display stays off) */
-	uint32_t by_dsp;                /* of those, by the audio DSP's doorbells (its battery manager: a charger plugged in) */
+	uint32_t by_ipcc;               /* of those, by the IPCC doorbells' interrupt: the audio DSP's, the modem's or the AOP's */
 	uint32_t by_alarm;              /* wakes at an alarm's time (powerd's scheduled wakes) */
 	uint32_t by_usb;                /* of those, by USB's event interrupt (the host's traffic, on the cable) */
 	uint32_t charger_lit;           /* a charger plugged in that lit the display (hakios_charger_arrived()) */
@@ -1198,14 +1198,14 @@ sleepsSysctl(__unused struct sysctl_oid * oidp, __unused void * arg1, __unused i
 	}
 	if (at < sizeof(text)) {
 		(void) snprintf(text + at, sizeof(text) - at, "; Wi-Fi at the last sleep's start: %s (dozed for %u sleeps); "
-		    "GPU %s; UFS %s; sound %s; %s; test sleeps asked %u; dark wakes %u (by the DSP %u, by USB %u); alarms %u; a charger lit it %u; LPIs %s", gSleeps.wifi_doze == 2 ? "dozing" : gSleeps.wifi_doze == -2 ? "none" :
+		    "GPU %s; UFS %s; sound %s; %s; test sleeps asked %u; dark wakes %u (by a doorbell of the DSP, the modem or the AOP %u, by USB %u); alarms %u; a charger lit it %u; LPIs %s", gSleeps.wifi_doze == 2 ? "dozing" : gSleeps.wifi_doze == -2 ? "none" :
 		    gSleeps.wifi_doze == -1 ? "no doze thread" : gSleeps.wifi_doze == -3 ? "not joined" : "awake", gSleeps.wifi_dozed,
 		    gSleeps.gpu == 1 ? "in slumber" : gSleeps.gpu == 0 ? "AWAKE" : "none",
 		    gSleeps.ufs == 1 ? "off" : gSleeps.ufs == -1 ? "none" : gSleeps.ufs_why == 1 ? "ON (busy)" :
 		    gSleeps.ufs_why == 2 ? "ON (not in Hibern8)" : "ON (power-down off)",
 		    gSleeps.sound == 1 ? "stopped" : gSleeps.sound == 0 ? "RUNNING" : "none",
 		    gSleeps.set_line[0] ? gSleeps.set_line : "sleep set: not read", gSleeps.test_asks, gSleeps.dark,
-		    gSleeps.by_dsp, gSleeps.by_usb, gSleeps.by_alarm, gSleeps.charger_lit, gSleeps.lpis_kept ? "live" : "masked");
+		    gSleeps.by_ipcc, gSleeps.by_usb, gSleeps.by_alarm, gSleeps.charger_lit, gSleeps.lpis_kept ? "live" : "masked");
 	}
 	at = strlen(text);
 	if (at < sizeof(text)) {
@@ -1545,10 +1545,10 @@ GenericARMPE::sleepKernel(void)
 		bool usb = hakios_usb_wake_intid != NULL && by == hakios_usb_wake_intid();
 
 		gSleeps.dark++;
-		gSleeps.by_dsp += dsp;
+		gSleeps.by_ipcc += dsp;
 		gSleeps.by_usb += usb;
 		root->claimSystemWakeEvent(this, kIOPMWakeEventSource,
-		    (by == 651 || by >= 8192) ? "hakios wifi wake" : dsp ? "hakios DSP wake" : usb ? "hakios USB wake" :
+		    (by == 651 || by >= 8192) ? "hakios wifi wake" : dsp ? "hakios IPCC wake" : usb ? "hakios USB wake" :
 		    "hakios wake source");
 		gDarkWokeAt = mach_absolute_time();
 	}

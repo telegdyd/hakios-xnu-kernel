@@ -5778,6 +5778,7 @@ static struct hakios_loc_client loc;      /* the modem's GNSS (QMI LOC), opened 
 static bool loc_opened;
 static void loc_changed(void *context, const struct hakios_loc_state *state);
 static void gnss_advance(void);
+static volatile bool nas_screen_on;                      /* (below: the screen, as backlight.c says it) */
 static struct hakios_qrtr_port *dms_port;
 static int modem_mode = -1;             /* kern.hakios.modem_mode: 0 online, 1 low power, -1 not asked yet */
 static uint32_t dms_node, dms_port_number;      /* where DMS is; 0: not seen */
@@ -7040,7 +7041,12 @@ gnss_advance(void)
 			    error == 0 ? "sent" : "NOT SENT");
 		}
 	}
-	bool wanted = gnss_wanted || now_us() < gnss_linger_until;
+	/*
+	 * (the minute past gpsd's stop only while the screen is on: with it off the receiver's report each second ended every
+	 * sleep 15-20 ms after it began, each a dark wake of ~4 s -- power round 15 --, and Android's HAL stops the receiver
+	 * when the framework does)
+	 */
+	bool wanted = gnss_wanted || (nas_screen_on && now_us() < gnss_linger_until);
 	if (wanted && !loc.running) {
 		int error = hakios_loc_client_start(&loc);
 		printf("loc: a session is asked for: %s\n", error == 0 ? "started" : "the request could not be sent");
