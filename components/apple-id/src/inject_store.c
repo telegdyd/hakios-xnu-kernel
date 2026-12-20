@@ -1386,7 +1386,7 @@ a_media_token(void)
  */
 static id (*old_fetchMediaToken)(id, SEL);
 static id
-new_fetchMediaToken(id self, SEL cmd)
+ask_for_media_token(id self, SEL cmd)
 {
 	const char *on = knob("HAKIOS_FAKE_MEDIA_TOKEN");
 	const char *me = who_i_am();
@@ -1498,6 +1498,87 @@ new_fetchMediaToken(id self, SEL cmd)
 		}
 		return ours;
 	}
+}
+
+/*
+ * THE TOKEN WE ALREADY HAVE (a workaround: the native path needs a Private Access Token, which needs Apple's
+ * attestation of a Secure Enclave this phone does not have). The App Store is on the bag's
+ * anonymousRateLimitingClientIds, so -fetchMediaToken reuses only a token from the Private Access Token store,
+ * which stays empty here. Its fallback (-_fetchTokenPromise:store:) saves the ordinary token it gets in
+ * -tokenStore, but hands it out again only while its throttler throttles: otherwise every search and every
+ * retry asks the token service for a new one, and when that answer is slow the search waits for it (or goes
+ * out with the storefront apiToken, above). A real iPhone reuses its Private Access Token while it is good;
+ * here the saved ordinary token is reused the same way, judged by Apple's own -_shouldReturnMediaToken: (valid
+ * and not expired; the token service issues it for 300 s). A token a server rejects is invalidated in that same
+ * store by AMS. Measured 2026-12-20, 8 searches: 22 token requests saved, one made; the 429s did not change
+ * (the server refuses a retry and accepts it with the same token). The idea is iTensor's (f69ec6a1), whose
+ * five-minute margin never let a 300 s token be used. HAKIOS_TOKEN_REUSE=0 turns it off.
+ */
+static id
+new_fetchMediaToken(id self, SEL cmd)
+{
+	const char *on = knob("HAKIOS_TOKEN_REUSE");
+	const char *me = who_i_am();
+	Class mutable = objc_getClass("AMSMutablePromise");
+	SEL cached = sel_registerName("cachedMediaToken:"), judge = sel_registerName("_shouldReturnMediaToken:");
+	SEL responds = sel_registerName("respondsToSelector:"), finish = sel_registerName("addFinishBlock:");
+	id store, saved, ours;
+	static bool said;
+
+	if ((on != NULL && *on == '0') || me == NULL || strcmp(me, "AppStore") != 0 || mutable == Nil ||
+	    !((bool (*)(id, SEL, SEL))objc_msgSend)(self, responds, cached) ||
+	    !((bool (*)(id, SEL, SEL))objc_msgSend)(self, responds, judge)) {
+		return ask_for_media_token(self, cmd);
+	}
+	store = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("tokenStore"));
+	saved = store != nil ? ((id (*)(id, SEL, id))objc_msgSend)(self, cached, store) : nil;
+	if (saved == nil || !((bool (*)(id, SEL, SEL))objc_msgSend)(saved, responds, finish)) {
+		return ask_for_media_token(self, cmd);
+	}
+	ours = ((id (*)(id, SEL))objc_msgSend)(((id (*)(Class, SEL))objc_msgSend)(mutable, sel_registerName("alloc")),
+	    sel_registerName("init"));
+	if (ours == nil) {
+		return ask_for_media_token(self, cmd);
+	}
+	/* (C: a block keeps no object alive, so the service and our promise are held until the answer is given) */
+	((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("retain"));
+	((id (*)(id, SEL))objc_msgSend)(ours, sel_registerName("retain"));
+	((void (*)(id, SEL, id))objc_msgSend)(saved, finish, (id)^(id optional, id error) {
+		id token = error == NULL && optional != NULL ? ((id (*)(id, SEL))objc_msgSend)(optional,
+		    sel_registerName("value")) : NULL;
+		id asked;
+
+		if (token != NULL && ((bool (*)(id, SEL, id))objc_msgSend)(self, judge, token)) {
+			if (!said) {
+				said = true;
+				say("hakios: store: fetchMediaToken -> the saved token while it is good\n");
+			}
+			((void (*)(id, SEL, id))objc_msgSend)(ours, sel_registerName("finishWithResult:"), token);
+			((void (*)(id, SEL))objc_msgSend)(ours, sel_registerName("release"));
+			((void (*)(id, SEL))objc_msgSend)(self, sel_registerName("release"));
+			return;
+		}
+		asked = ask_for_media_token(self, cmd);
+		if (asked == NULL || !((bool (*)(id, SEL, SEL))objc_msgSend)(asked, responds, finish)) {
+			id why = ((id (*)(Class, SEL, id, long, id))objc_msgSend)(objc_getClass("NSError"),
+			    sel_registerName("errorWithDomain:code:userInfo:"), (id)CFSTR("hakios.store"), 1, NULL);
+
+			((void (*)(id, SEL, id))objc_msgSend)(ours, sel_registerName("finishWithError:"), why);
+			((void (*)(id, SEL))objc_msgSend)(ours, sel_registerName("release"));
+			((void (*)(id, SEL))objc_msgSend)(self, sel_registerName("release"));
+			return;
+		}
+		((void (*)(id, SEL, id))objc_msgSend)(asked, finish, (id)^(id result, id why) {
+			if (result != NULL) {
+				((void (*)(id, SEL, id))objc_msgSend)(ours, sel_registerName("finishWithResult:"), result);
+			} else {
+				((void (*)(id, SEL, id))objc_msgSend)(ours, sel_registerName("finishWithError:"), why);
+			}
+			((void (*)(id, SEL))objc_msgSend)(ours, sel_registerName("release"));
+			((void (*)(id, SEL))objc_msgSend)(self, sel_registerName("release"));
+		});
+	});
+	return ((id (*)(id, SEL))objc_msgSend)(ours, sel_registerName("autorelease"));
 }
 
 /*

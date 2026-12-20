@@ -157,6 +157,7 @@ The store library's settings, which the image writes to `/var/hakios-store.conf`
 | `HAKIOS_FAKE_MEDIA_TOKEN=1` | Today asks for a media token before it builds any request. With no Apple ID and no Secure Enclave that request fails, and the page is never asked for. The library answers with a token it makes up, and the request goes out. |
 | `HAKIOS_NO_APPSSO=1` | CFNetwork's AppSSO check fails here (`-1000`), and jetpackassetd then never fetches the Today packs. The library tells every request in the processes it is loaded into to skip that check. |
 | `HAKIOS_FIX_ICONS=1` | amp-api sometimes answers with a placeholder `iconArtwork` next to a real `artwork`. The library points the placeholder at the real picture, so the lists show icons. |
+| `HAKIOS_TOKEN_REUSE=0` | Not in the image's settings: on unless set to 0. A workaround, since the native path needs a Private Access Token, which needs a Secure Enclave. Without one, AMS asks for a new media token for every search and retry. The library hands out the saved token while Apple's own check says it is good (300 s). |
 | `HAKIOS_HOST=ADDRESS` | Not in the image's settings. It names a computer running debugging helpers, which are not in this repository: a log sink on port 8100, a proxy on 8101 (with `HAKIOS_PROXY_HOSTS=1`) and an SNI pipe on 8443. If it is not set, all three are off and every request goes straight out. sapd never uses it. |
 
 Each process reads `/var/hakios-store.conf` only once. After you change the file, kill the processes
