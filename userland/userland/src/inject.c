@@ -1178,6 +1178,193 @@ static struct {
 	int wanted;                     /* what kern.hakios.sensors_wanted was last set to (-1: not yet) */
 } motion = { .wanted = -1, .near = -1 };
 
+/*
+ * Online hard-iron sphere calibration for raw uncalibrated magnetometers (e.g. mmc56x3x when the registry's
+ * fac_cal.bias is 0 and sns_mag_cal is absent). Keeps well-separated raw samples and fits a sphere by 4x4 linear
+ * least squares (Kasa's method): 2*bx*x + 2*by*y + 2*bz*z + c = x^2 + y^2 + z^2. Once a plausible Earth-field
+ * sphere (20..90 uT) is found, subtracts (bx, by, bz) before sending the event to locationd. Phones whose raw
+ * field is already within Earth-field range (< 100 uT) are passed through unchanged.
+ */
+#define MAG_CAL_MAX 64
+static struct {
+	double pts[MAG_CAL_MAX][3];
+	int count;
+	bool valid;
+	double bias[3];
+	double radius;
+	double last_logged[3];
+	int fits;
+} mag_cal;
+
+static bool
+mag_cal_solve_4x4(double a[4][5], double out[4])
+{
+	for (int col = 0; col < 4; col++) {
+		int pivot = col;
+		double best = fabs(a[col][col]);
+
+		for (int row = col + 1; row < 4; row++) {
+			double v = fabs(a[row][col]);
+
+			if (v > best) {
+				best = v;
+				pivot = row;
+			}
+		}
+		if (best < 1e-6) {
+			return false;
+		}
+		if (pivot != col) {
+			for (int k = col; k < 5; k++) {
+				double tmp = a[col][k];
+				a[col][k] = a[pivot][k];
+				a[pivot][k] = tmp;
+			}
+		}
+		for (int row = 0; row < 4; row++) {
+			double f;
+
+			if (row == col) {
+				continue;
+			}
+			f = a[row][col] / a[col][col];
+			for (int k = col; k < 5; k++) {
+				a[row][k] -= f * a[col][k];
+			}
+		}
+	}
+	for (int i = 0; i < 4; i++) {
+		out[i] = a[i][4] / a[i][i];
+	}
+	return true;
+}
+
+static void
+mag_cal_fit(void)
+{
+	double lo[3], hi[3], ata[4][5] = { { 0 } }, sol[4], bx, by, bz, r2, r, rms = 0;
+	int wide = 0;
+
+	if (mag_cal.count < 8) {
+		return;
+	}
+	for (int j = 0; j < 3; j++) {
+		lo[j] = hi[j] = mag_cal.pts[0][j];
+	}
+	for (int i = 1; i < mag_cal.count; i++) {
+		for (int j = 0; j < 3; j++) {
+			if (mag_cal.pts[i][j] < lo[j]) lo[j] = mag_cal.pts[i][j];
+			if (mag_cal.pts[i][j] > hi[j]) hi[j] = mag_cal.pts[i][j];
+		}
+	}
+	for (int j = 0; j < 3; j++) {
+		if (hi[j] - lo[j] >= 18.0) wide++;
+	}
+	if (wide < 2) {
+		return;
+	}
+	/* center the coordinates at the sample mean for numerical conditioning */
+	double mean[3] = { 0, 0, 0 };
+	for (int i = 0; i < mag_cal.count; i++) {
+		for (int j = 0; j < 3; j++) mean[j] += mag_cal.pts[i][j];
+	}
+	for (int j = 0; j < 3; j++) mean[j] /= mag_cal.count;
+	for (int i = 0; i < mag_cal.count; i++) {
+		double px = mag_cal.pts[i][0] - mean[0];
+		double py = mag_cal.pts[i][1] - mean[1];
+		double pz = mag_cal.pts[i][2] - mean[2];
+		double row[4] = { 2.0 * px, 2.0 * py, 2.0 * pz, 1.0 };
+		double rhs = px * px + py * py + pz * pz;
+
+		for (int p = 0; p < 4; p++) {
+			for (int q = 0; q < 4; q++) {
+				ata[p][q] += row[p] * row[q];
+			}
+			ata[p][4] += row[p] * rhs;
+		}
+	}
+	if (!mag_cal_solve_4x4(ata, sol)) {
+		return;
+	}
+	bx = sol[0];
+	by = sol[1];
+	bz = sol[2];
+	r2 = sol[3] + bx * bx + by * by + bz * bz;
+	if (r2 <= 0) {
+		return;
+	}
+	r = sqrt(r2);
+	if (r < 20.0 || r > 90.0) {
+		return;
+	}
+	for (int i = 0; i < mag_cal.count; i++) {
+		double dx = (mag_cal.pts[i][0] - mean[0]) - bx;
+		double dy = (mag_cal.pts[i][1] - mean[1]) - by;
+		double dz = (mag_cal.pts[i][2] - mean[2]) - bz;
+		double err = sqrt(dx * dx + dy * dy + dz * dz) - r;
+
+		rms += err * err;
+	}
+	rms = sqrt(rms / mag_cal.count);
+	if (rms > 15.0) {
+		return;
+	}
+	mag_cal.bias[0] = mean[0] + bx;
+	mag_cal.bias[1] = mean[1] + by;
+	mag_cal.bias[2] = mean[2] + bz;
+	mag_cal.radius = r;
+	mag_cal.valid = true;
+	mag_cal.fits++;
+	double shift = sqrt(pow(mag_cal.bias[0] - mag_cal.last_logged[0], 2) +
+	    pow(mag_cal.bias[1] - mag_cal.last_logged[1], 2) +
+	    pow(mag_cal.bias[2] - mag_cal.last_logged[2], 2));
+	if (mag_cal.fits == 1 || shift > 5.0) {
+		mag_cal.last_logged[0] = mag_cal.bias[0];
+		mag_cal.last_logged[1] = mag_cal.bias[1];
+		mag_cal.last_logged[2] = mag_cal.bias[2];
+		say("hakios: motion: magnetometer hard-iron bias (%.1f, %.1f, %.1f) uT, field %.1f uT (rms %.1f, %d pts)\n",
+		    mag_cal.bias[0], mag_cal.bias[1], mag_cal.bias[2], r, rms, mag_cal.count);
+	}
+}
+
+static void
+mag_cal_apply(double *x, double *y, double *z)
+{
+	double rx = *x, ry = *y, rz = *z;
+	double norm = sqrt(rx * rx + ry * ry + rz * rz);
+
+	if (!mag_cal.valid && norm < 100.0 && mag_cal.count == 0) {
+		/* already looks calibrated */
+		return;
+	}
+	if (mag_cal.count < MAG_CAL_MAX) {
+		bool far = true;
+
+		for (int i = 0; i < mag_cal.count; i++) {
+			double dx = rx - mag_cal.pts[i][0];
+			double dy = ry - mag_cal.pts[i][1];
+			double dz = rz - mag_cal.pts[i][2];
+
+			if (dx * dx + dy * dy + dz * dz < 36.0) {
+				far = false;
+				break;
+			}
+		}
+		if (far) {
+			mag_cal.pts[mag_cal.count][0] = rx;
+			mag_cal.pts[mag_cal.count][1] = ry;
+			mag_cal.pts[mag_cal.count][2] = rz;
+			mag_cal.count++;
+			mag_cal_fit();
+		}
+	}
+	if (mag_cal.valid) {
+		*x = rx - mag_cal.bias[0];
+		*y = ry - mag_cal.bias[1];
+		*z = rz - mag_cal.bias[2];
+	}
+}
+
 static float
 float_of(uint32_t bits)
 {
@@ -1437,6 +1624,9 @@ motion_tick(void)
 			}
 			if (motion.sensor[s] == NULL || motion.sensor_ours[s]->report_interval <= 0) {
 				continue;
+			}
+			if (s == 2) {
+				mag_cal_apply(&x, &y, &z);
 			}
 			event = s == 0 ? IOHIDEventCreateAccelerometerEvent(NULL, time, x, y, z, 0) :
 			    s == 1 ? IOHIDEventCreateGyroEvent(NULL, time, x, y, z, 0) : IOHIDEventCreateCompassEvent(NULL, time, x, y, z, 0);
