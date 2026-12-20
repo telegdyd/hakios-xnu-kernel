@@ -826,9 +826,10 @@ unsigned lx_os_pcie_sleep_mode(void) { return hakios_pcie_sleep_mode(); }
  * CX collapse unplugged, every wake answered).
  * wifi_doze=0: the radio never dozes (default 1: with the screen off, after 1 s without a frame).
  * wifi_ps=0: no station power save (default 1: the firmware sleeps between beacons). */
-static unsigned wifi_doze = 1, wifi_doze_idle_ms = 1000, wifi_ps = 1, wifi_doze_patterns = 0xf;
+static unsigned wifi_doze = 1, wifi_doze_idle_ms = 1000, wifi_ps = 1, wifi_doze_patterns = 0x1f;
 SYSCTL_UINT(_kern_hakios, OID_AUTO, wifi_doze_patterns, CTLFLAG_RW | CTLFLAG_LOCKED, &wifi_doze_patterns, 0,
-    "doze wake events: 1 unicast to us, 2 IPv6 solicited-node multicast, 4 disconnect, 8 GTK rekey failure");
+    "doze wake events: 1 unicast to us, 2 IPv6 solicited-node multicast, 4 disconnect, 8 GTK rekey failure, "
+    "16 the unicast only to the ports that may wake the system (Darwin's list; all of it when they do not fit)");
 unsigned lx_os_doze_patterns(void) { return wifi_doze_patterns; }
 /* a frame for us (not a group's) reached the host: the system stays awake a moment for its program (GenericARMPE.cpp) */
 extern void hakios_wifi_rx_ours(void) __attribute__((weak));
@@ -926,6 +927,43 @@ lx_os_wifi_ipv4(unsigned *be_addr)
 	ifnet_release(ifp);
 	return error;
 }
+/*
+ * The local ports that may wake the system, for IPv4 (inet6 0) or IPv6: Darwin's list for a network driver's wake filter
+ * (ifnet_get_local_ports_extended), as an iPhone's Wi-Fi driver programs its radio with it. Sockets bound to no address
+ * (listeners: sweetd, DHCP) are in it; a socket marked SO_NOWAKEFROMSLEEP is not, nor a TCP connection in TIME_WAIT or
+ * closing with nothing left to send (power round 16: the access point's frames that woke the phone with the screen off
+ * were mostly servers' FINs, RSTs and late ACKs for connections the phone had done with). The count, or -ENOSPC when
+ * there are more than capacity.
+ */
+int
+lx_os_wifi_wake_ports(int inet6, uint16_t *ports, unsigned capacity)
+{
+	ifnet_t ifp = NULL;
+	uint8_t *bits;
+	int count = 0;
+
+	if (ifnet_find_by_name("en0", &ifp) != 0 || ifp == NULL) return -ENXIO;
+	bits = kalloc_data(IP_PORTRANGE_BITFIELD_LEN, Z_WAITOK | Z_ZERO);
+	if (bits == NULL) {
+		ifnet_release(ifp);
+		return -ENOMEM;
+	}
+	if (ifnet_get_local_ports_extended(ifp, inet6 ? PF_INET6 : PF_INET,
+	    IFNET_GET_LOCAL_PORTS_WILDCARDOK | IFNET_GET_LOCAL_PORTS_ACTIVEONLY, bits) != 0) count = -EIO;
+	for (unsigned port = 1; count >= 0 && port < 65536; port++) {
+		if (bits[port >> 3] & (1u << (port & 7))) {
+			if ((unsigned)count == capacity) {
+				count = -ENOSPC;
+				break;
+			}
+			ports[count++] = (uint16_t)port;
+		}
+	}
+	kfree_data(bits, IP_PORTRANGE_BITFIELD_LEN);
+	ifnet_release(ifp);
+	return count;
+}
+
 /* Return the assigned unicast IPv6 addresses in wire format. */
 int
 lx_os_wifi_ipv6_addresses(uint8_t addresses[][16], unsigned capacity)

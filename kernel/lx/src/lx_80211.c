@@ -177,6 +177,7 @@ bool lx_mhi_in_fast_m3(void);
 unsigned lx_mhi_suspend_calls(void);
 int lx_bus_wow_undo(bool mhi_was_asked);	/* lx_bus.c */
 int lx_os_wifi_ipv6_addresses(uint8_t addresses[][16], unsigned capacity);
+int lx_os_wifi_wake_ports(int inet6, uint16_t *ports, unsigned capacity);
 void lx_os_rx_ours(void);	/* board/lx.h: a frame for us reached the host (the system stays awake a moment) */
 void lx_bus_wow_ns(struct ieee80211_vif *vif, const uint8_t addresses[][16], unsigned count);
 
@@ -191,6 +192,8 @@ void lx_bus_wow_ns(struct ieee80211_vif *vif, const uint8_t addresses[][16], uns
 #define DOZE_QUEUE 32
 #define DOZE_FRAME 1600
 #define DOZE_SOLICITED_MAX 4
+#define DOZE_PATTERNS_MAX 22		/* ath11k's (ATH11K_WOW_PATTERNS) */
+#define DOZE_PATTERN_LEN 58		/* to an IPv6 frame's destination port */
 static struct {
 	volatile int state;			/* 0 awake, 1 changing, 2 dozing */
 	volatile bool wanted;			/* back, asked for */
@@ -215,10 +218,11 @@ static struct {
 	char reason_name[8][24];
 	unsigned dozed_last_ms[8], dozed_n, patterns_used;
 	int solicited_patterns;			/* negative when the multicast prefix is used as a fallback */
+	int wake_ports;				/* ports given a pattern of their own; negative: all unicast wakes (patterns & 16 off, too many) */
 	uint8_t *queue;				/* DOZE_QUEUE * DOZE_FRAME */
 	struct cfg80211_wowlan wowlan;
-	struct cfg80211_pkt_pattern patterns[1 + DOZE_SOLICITED_MAX];
-	uint8_t pattern_bytes[1 + DOZE_SOLICITED_MAX][ETH_HLEN];
+	struct cfg80211_pkt_pattern patterns[DOZE_PATTERNS_MAX];
+	uint8_t pattern_bytes[DOZE_PATTERNS_MAX][DOZE_PATTERN_LEN], pattern_masks[DOZE_PATTERNS_MAX][(DOZE_PATTERN_LEN + 7) / 8];
 } doze;
 static const uint8_t no_network[ETH_ALEN];	/* the address of the network an interface has joined, while it has joined none */
 
@@ -3230,8 +3234,8 @@ doze_say(void)
 	    doze.lost_wakes, doze.instant, doze.reason_unspecified);
 	for (unsigned r = 0; r < 64 && at < (int)sizeof(extra) - 16; r++)
 		if (doze.reason_count[r]) at += snprintf(extra + at, sizeof(extra) - (size_t)at, ", %u x%u", r, doze.reason_count[r]);
-	at += snprintf(extra + at, sizeof(extra) - (size_t)at, "; patterns %#x; solicited patterns %d; reasons",
-	    doze.patterns_used, doze.solicited_patterns);
+	at += snprintf(extra + at, sizeof(extra) - (size_t)at, "; patterns %#x; solicited patterns %d; wake ports %d; reasons",
+	    doze.patterns_used, doze.solicited_patterns, doze.wake_ports);
 	for (unsigned k = doze.reason_n > 8 ? doze.reason_n - 8 : 0; k < doze.reason_n && at < (int)sizeof(extra) - 32; k++)
 		at += snprintf(extra + at, sizeof(extra) - (size_t)at, " %u:%s", doze.reason_last[k % 8], doze.reason_name[k % 8]);
 	at += snprintf(extra + at, sizeof(extra) - (size_t)at, "; dozed last ms");
@@ -3330,20 +3334,51 @@ doze_call_end(void)
 	lx_os_unlock();
 }
 
+/* A wake pattern: the bytes of an Ethernet frame from its start, and which of them count (a bit each). */
 static void
-doze_add_pattern(const uint8_t *address, unsigned length)
+doze_add(const uint8_t *bytes, const uint8_t *care, unsigned length)
 {
-	static const uint8_t address_mask[1] = { 0x3f }, prefix_mask[1] = { 0x07 };
 	unsigned index = doze.wowlan.n_patterns++;
 
 	/* Pad the backing buffer for ath11k's 802.3 to 802.11 conversion. */
 	memset(doze.pattern_bytes[index], 0, sizeof(doze.pattern_bytes[index]));
-	memcpy(doze.pattern_bytes[index], address, length);
+	memset(doze.pattern_masks[index], 0, sizeof(doze.pattern_masks[index]));
+	memcpy(doze.pattern_bytes[index], bytes, length);
+	memcpy(doze.pattern_masks[index], care, (length + 7) / 8);
 	doze.patterns[index] = (struct cfg80211_pkt_pattern){
-		.mask = length == 6 ? address_mask : prefix_mask,
+		.mask = doze.pattern_masks[index],
 		.pattern = doze.pattern_bytes[index],
-		.pattern_len = length,
+		.pattern_len = (int)length,
 	};
+}
+
+static void
+doze_add_pattern(const uint8_t *address, unsigned length)
+{
+	static const uint8_t address_mask[1] = { 0x3f }, prefix_mask[1] = { 0x07 };
+
+	doze_add(address, length == 6 ? address_mask : prefix_mask, length);
+}
+
+/* Unicast to us for a local port: IPv4's or IPv6's (no extension headers) TCP or UDP destination port. */
+static void
+doze_add_port(const uint8_t *mac, bool inet6, uint16_t port)
+{
+	uint8_t bytes[DOZE_PATTERN_LEN] = { 0 }, care[(DOZE_PATTERN_LEN + 7) / 8] = { 0 };
+	unsigned at = inet6 ? 14 + 40 + 2 : 14 + 20 + 2;
+
+	memcpy(bytes, mac, 6);
+	bytes[12] = inet6 ? 0x86 : 0x08;
+	bytes[13] = inet6 ? 0xdd : 0x00;
+	bytes[at] = (uint8_t)(port >> 8);
+	bytes[at + 1] = (uint8_t)port;
+	care[0] = 0x3f;				/* bytes 0-5 */
+	care[1] = 0x30;				/* 12, 13 */
+	if (!inet6) care[1] |= 0x40;		/* 14: IPv4 with no options (0x45) */
+	if (!inet6) bytes[14] = 0x45;
+	care[at / 8] |= (uint8_t)(1u << (at % 8));
+	care[(at + 1) / 8] |= (uint8_t)(1u << ((at + 1) % 8));
+	doze_add(bytes, care, at + 2);
 }
 
 static void
@@ -3361,6 +3396,23 @@ doze_patterns(struct lx_radio *radio)
 	doze.patterns_used = mask;
 	doze.solicited_patterns = count;
 	lx_bus_wow_ns(radio->vif, ipv6, count > 0 ? (unsigned)count : 0);
+	doze.wake_ports = -1;
+	if ((mask & 1) && (mask & 16)) {
+		/*
+		 * As an iPhone's radio: woken only for the ports that may wake the system (lx.c), one pattern each, beside the
+		 * solicited-node ones. More than fit: any unicast for us wakes, as before.
+		 */
+		unsigned room = DOZE_PATTERNS_MAX - ((mask & 2) ? (count < 0 ? 1u : (unsigned)count) : 0u);
+		uint16_t ports4[DOZE_PATTERNS_MAX], ports6[DOZE_PATTERNS_MAX];
+		int n4 = lx_os_wifi_wake_ports(0, ports4, room), n6 = n4 < 0 ? -1 : lx_os_wifi_wake_ports(1, ports6, room - (unsigned)n4);
+
+		if (n4 >= 0 && n6 >= 0) {
+			for (int i = 0; i < n4; i++) doze_add_port(radio->vif->addr, false, ports4[i]);
+			for (int i = 0; i < n6; i++) doze_add_port(radio->vif->addr, true, ports6[i]);
+			doze.wake_ports = n4 + n6;
+			mask &= ~1u;
+		}
+	}
 	if (mask & 1) doze_add_pattern(radio->vif->addr, 6);
 	if (mask & 2) {
 		uint8_t address[6] = { 0x33, 0x33, 0xff };
