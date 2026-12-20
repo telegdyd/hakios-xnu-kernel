@@ -1353,18 +1353,19 @@ mag_cal_fit(void)
 	}
 }
 
-static void
+static bool
 mag_cal_apply(double *x, double *y, double *z)
 {
 	double rx = *x, ry = *y, rz = *z;
 	double norm = sqrt(rx * rx + ry * ry + rz * rz);
+	bool send = true;
 
 	mag_cal.calls++;
 	if (!mag_cal.valid && norm < 100.0 && mag_cal.count == 0) {
 		/* already looks calibrated */
 		mag_cal.why = "passthrough";
 		if (mag_cal.calls % 50 == 1) mag_cal_dump(rx, ry, rz, *x, *y, *z);
-		return;
+		return true;
 	}
 	if (mag_cal.valid) {
 		double cx = rx - mag_cal.bias[0];
@@ -1373,6 +1374,7 @@ mag_cal_apply(double *x, double *y, double *z)
 		double cn = sqrt(cx * cx + cy * cy + cz * cz);
 
 		if (cn > 100.0 || cn < 10.0) {
+			send = false;
 			if (++mag_cal.out_of_range >= 25) {
 				/* bias shifted; reset and re-fit */
 				mag_cal.count = 0;
@@ -1409,12 +1411,16 @@ mag_cal_apply(double *x, double *y, double *z)
 		mag_cal.count = 0;
 		mag_cal.why = "reset_full";
 	}
-	if (mag_cal.valid) {
+	if (mag_cal.valid && send) {
 		*x = rx - mag_cal.bias[0];
 		*y = ry - mag_cal.bias[1];
 		*z = rz - mag_cal.bias[2];
+	} else if (norm > 120.0) {
+		/* never poison locationd with uncalibrated >120 uT vectors */
+		send = false;
 	}
 	if (mag_cal.calls % 50 == 1) mag_cal_dump(rx, ry, rz, *x, *y, *z);
+	return send;
 }
 
 static float
@@ -1677,8 +1683,8 @@ motion_tick(void)
 			if (motion.sensor[s] == NULL || motion.sensor_ours[s]->report_interval <= 0) {
 				continue;
 			}
-			if (s == 2) {
-				mag_cal_apply(&x, &y, &z);
+			if (s == 2 && !mag_cal_apply(&x, &y, &z)) {
+				continue;
 			}
 			event = s == 0 ? IOHIDEventCreateAccelerometerEvent(NULL, time, x, y, z, 0) :
 			    s == 1 ? IOHIDEventCreateGyroEvent(NULL, time, x, y, z, 0) : IOHIDEventCreateCompassEvent(NULL, time, x, y, z, 0);
