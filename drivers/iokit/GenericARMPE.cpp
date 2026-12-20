@@ -526,48 +526,26 @@ GenericARMPE::start(IOService * provider)
 			psci_idle_init();
 		}
 		/*
-		 * The slower cores (an L2 access penalty, the loader's "small-core") are started 28 seconds
-		 * later (boot-arg small_cores_after=S; 0: at once). With all seven from the start the lock
-		 * screen came 1.5 s later than with the four big ones alone (26.5-27.0 s after the kernel
-		 * began instead of 25.3-25.5: start-up's other work shares memory and cache with
-		 * SpringBoard's), while that work as a whole was done earlier (34 s instead of 38). With
-		 * the slower cores joining once the lock screen is there: 25.3 s and 36 s.
+		 * Every processor runs from its registration on (ml_processor_register() boots it). Until 20 December the slower
+		 * cores were to start 28 seconds later, for an earlier lock screen: of that only the wait below was left, and the
+		 * scheduler was told of its processors 28 s into every boot. Till then its policy between the clusters does not
+		 * exist (cpusReady()): no thread went from the fast cores' queue to the small ones, idle beside it.
 		 */
-		uint32_t later = 28;
-		static thread_call_t later_call;
-		static bool held;               /* (some core waits for that: not on a machine whose cores are all alike) */
-
-		PE_parse_boot_argn("small_cores_after", &later, sizeof(later));
 		cpus[boot]->run();
 		for (unsigned int number = 0; number < MAX_CPUS; number++) {
 			if (cpus[number] != NULL && number != (unsigned int)boot) {
-				if (later != 0 && ml_get_topology_info()->cpus[number].l2_access_penalty != 0) {
-					held = true;
-					continue;
-				}
 				cpus[number]->run();
 			}
 		}
-		/* the slower cores' start, if any wait; and, a moment after the last has started, how many run */
+		/*
+		 * Every processor has been started: the scheduler's own bookkeeping of which are powered may begin (as
+		 * AppleARMSMP says it), once each says it runs (cpusReady()). Until then it takes no request to power a core
+		 * down or up, and screen_off_cores (psci_smp.c) was a no-op: the cores stayed up with the display off.
+		 */
 		uint64_t deadline;
 
-		later_call = thread_call_allocate([](thread_call_param_t, thread_call_param_t) {
-			for (unsigned int number = 0; held && number < MAX_CPUS; number++) {
-				if (cpus[number] != NULL && ml_get_topology_info()->cpus[number].l2_access_penalty != 0) {
-					cpus[number]->run();
-				}
-			}
-			IOLog("GenericARMPE: %s%u processor%s running\n", held ? "the slower cores started too: " : "all started: ",
-			    processor_avail_count, processor_avail_count == 1 ? "" : "s");
-			/*
-			 * Every processor has been started: the scheduler's own bookkeeping of which are powered may begin (as
-			 * AppleARMSMP says it), once each says it runs (cpusReady()). Until then it takes no request to power a core
-			 * down or up, and screen_off_cores (psci_smp.c) was a no-op: the cores stayed up with the display off.
-			 */
-			cpusReady(NULL, NULL);
-		}, NULL);
-		clock_interval_to_deadline(held ? later : 1, NSEC_PER_SEC, &deadline);
-		thread_call_enter_delayed(later_call, deadline);
+		clock_interval_to_deadline(1, NSEC_PER_SEC, &deadline);
+		thread_call_enter_delayed(thread_call_allocate(cpusReady, NULL), deadline);
 		if (count > 1) {
 			IOLog("GenericARMPE: %u of %u processors are running\n", processor_avail_count, count);
 		}
