@@ -10,6 +10,7 @@
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <sys/proc_internal.h>
+#include <sys/sysctl.h>
 #include <kern/recount.h>
 #include <kern/thread.h>
 #include <kern/clock.h>
@@ -21,6 +22,12 @@
 
 extern void hakios_tl(const char *format, ...) __printflike(1, 2);
 extern task_t proc_task(proc_t);
+
+/* Who waited long in the kernel, and for what: the lines are osfmk/kern/sched_prim.c's (slow_wait_test=MS) */
+extern uint32_t sched_slow_wait_ms;
+SYSCTL_DECL(_kern_hakios);
+SYSCTL_UINT(_kern_hakios, OID_AUTO, slow_wait_ms, CTLFLAG_RW | CTLFLAG_LOCKED, &sched_slow_wait_ms, 0,
+    "a thread off its processor in the kernel this long says so in the loader's log (0: off)");
 
 struct cputop_entry {
 	int             pid;
