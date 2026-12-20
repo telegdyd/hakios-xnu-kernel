@@ -1140,42 +1140,48 @@ glink_pump_rx(void)
 			}
 			break;
 		}
-		case GLINK_INTENT_REQUEST:
-			glink_say(GLINK_INTENT_REQUEST_ACK, m.param1, 1, NULL, 0);
-			{
-				struct slpi_chan *c = ch_by_theirs(m.param1);
-				if (c != NULL) {
-					uint32_t pair[2] = { m.param2 ? m.param2 : 0x1000, ++c->our_next_id };
-					glink_say(GLINK_INTENT, c->ours, 1, pair, 8);
-				}
+		case GLINK_INTENT_REQUEST: {
+			struct slpi_chan *c = ch_by_theirs(m.param1);
+
+			if (c != NULL) {
+				uint32_t pair[2] = { m.param2 ? m.param2 : 0x1000, ++c->our_next_id };
+
+				glink_say(GLINK_INTENT, c->ours, 1, pair, 8);
+				glink_say(GLINK_INTENT_REQUEST_ACK, c->ours, 1, NULL, 0);
 			}
+			break;
+		}
+		case GLINK_READ_NOTIFY:
+			glink_ring();
 			break;
 		case GLINK_DATA:
 		case GLINK_DATA_MORE: {
 			struct slpi_chan *c = ch_by_theirs(m.param1);
 			uint32_t iid = m.param2;
 
-			if (c != NULL && piece > 0 && piece <= 65536) {
-				struct slpi_pkt *p = kalloc_data(sizeof(*p) + piece, Z_NOWAIT);
+			if (c != NULL) {
+				if (piece > 0 && piece <= 65536) {
+					struct slpi_pkt *p = kalloc_data(sizeof(*p) + piece, Z_NOWAIT);
 
-				c->rx_pkts++;
-				c->rx_bytes += piece;
-				if (c->rx_pkts <= 8) {
-					tell("slpi: glink: \"%s\" rx #%u (%u bytes, iid %u)\n", c->name, c->rx_pkts, piece, iid);
-				}
-				if (p != NULL) {
-					p->next = NULL;
-					p->len = piece;
-					glink_queue_peek(smem + gl.theirs, gl.theirs_size, tail, 16, p->data, piece);
-					if (c->tail != NULL) {
-						c->tail->next = p;
-					} else {
-						c->head = p;
+					c->rx_pkts++;
+					c->rx_bytes += piece;
+					if (c->rx_pkts <= 8) {
+						tell("slpi: glink: \"%s\" rx #%u (%u bytes, iid %u)\n", c->name, c->rx_pkts, piece, iid);
 					}
-					c->tail = p;
+					if (p != NULL) {
+						p->next = NULL;
+						p->len = piece;
+						glink_queue_peek(smem + gl.theirs, gl.theirs_size, tail, 16, p->data, piece);
+						if (c->tail != NULL) {
+							c->tail->next = p;
+						} else {
+							c->head = p;
+						}
+						c->tail = p;
+					}
 				}
+				glink_say(GLINK_DONE_REUSE, c->ours, iid, NULL, 0);
 			}
-			glink_say(GLINK_DONE_REUSE, m.param1, iid, NULL, 0);
 			break;
 		}
 		default:
