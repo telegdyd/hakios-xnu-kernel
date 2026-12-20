@@ -139,7 +139,8 @@ public:
     bool blit(const Texture& src, uint32_t srcLevel, render::BlitRect s, const Texture& dst, uint32_t dstLevel, render::BlitRect d, bool linear,
               const render::Options& options = render::Options{});
     // the compressed textures among B's sampled ones made current (Texture::staging); a draw and a dispatch do it first
-    bool freshen(const Bindings& b, const render::Options& options = {});
+    // GOES_ON: the work is a draw of the open pass, which is cut for the copies and goes on after them (OpenPass::goesOn)
+    bool freshen(const Bindings& b, const render::Options& options = {}, bool goesOn = false);
 private:
     bool blitInto(const Texture& src, uint32_t srcLevel, render::BlitRect s, const Texture& dst, uint32_t dstLevel, render::BlitRect d, bool linear,
                   const render::Options& options);
@@ -468,9 +469,10 @@ private:
         uint32_t area[4] = {~0u, ~0u, 0, 0};
         uint32_t written = 0, read = 0;
         uint32_t fetched = 0;       // READ, kept for a pass in sysmem too (CommandQueue::noteFetched)
-        // closed for a draw the tiles cannot replay, and the same pass going on in sysmem after it: what the tiles wrote
-        // is stored whatever the store action, as the rest of the pass draws on over it (a DontCare or memoryless
-        // attachment is undefined after the pass, not in the middle of it: CoreAnimation's path mask)
+        // closed in the middle -- for a draw the tiles cannot replay, or a copy a draw's texture needs first (freshen) --
+        // and the same pass going on after it: what the tiles wrote is stored whatever the store action, as the rest of
+        // the pass draws on over it (a DontCare or memoryless attachment is undefined after the pass, not in the middle
+        // of it: CoreAnimation's path mask)
         bool goesOn = false;
         // Both ways at once (setGmemMinDraws): the draws gathered for tiles in BODIES and, beside them, as a sysmem pass in
         // SYS_STREAM (its head included, deduplicated through REGS), the GMEM head held in HEAD_GMEM; closePass takes the

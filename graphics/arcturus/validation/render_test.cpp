@@ -7741,6 +7741,71 @@ TEST(an_attachment_a_pass_in_tiles_only_reads_stays_defined) {
     CHECK_EQ(r.fake->stats().faults, 0u);
 }
 
+// A draw whose compressed texture has new rows has them copied in first, in the middle of the pass: the pass goes on after
+// the copy, so what its tiles held of an attachment with no Store is stored there and loaded again. CoreAnimation's path
+// mask was lost at each new frame of a video (the App Store's previews, read through a compressed copy): noise around the
+// video's round corners.
+TEST(a_copy_in_the_middle_of_a_pass_in_tiles_keeps_what_the_pass_does_not_store) {
+    for (uint32_t mode : {0u, 1u}) {
+        DirectDrawState state(mode);
+        Rig r;
+        auto screen = target(r, 256, 512);
+        auto mask = target(r, 256, 512, kTextureUsageRenderTarget | kTextureUsageRead, PixelFormat::kR32Float);
+        TextureDesc cd;
+        cd.format = PixelFormat::kBGRA8Unorm;
+        cd.width = 256;
+        cd.height = 64;
+        cd.usage = kTextureUsageRead;
+        cd.compressed = true;
+        std::string why;
+        auto video = Texture::make(*r.gpu, cd, &why);
+        if (video == nullptr && why.find("this build has none") != std::string::npos) {
+            std::printf("       (no Mesa in this build: %s; the copy in a pass did not run)\n", why.c_str());
+            return;
+        }
+        CHECK(screen != nullptr && mask != nullptr && video != nullptr);
+        if (screen == nullptr || mask == nullptr || video == nullptr) return;
+        mask->buffer()->setGpuOnly(true);
+        const std::vector<uint8_t> rows(256 * 64 * 4, 0x55);
+        Sampler smp = nearestClamp();
+        Bindings frame;
+        frame.textures = {video.get()};
+        frame.samplers = {&smp};
+        const Program path{kernels::tri_flat_vs_air, kernels::tri_mrt1_fs_air, Linkage{}, "tri_mrt1"};   // (writes the mask alone)
+        Program fb{kernels::tri_flat_vs_air, kernels::tri_fb_fs_air, Linkage{}, "tri_fb"};
+        for (uint32_t i = 0; i < kMaxTextureSlots; i++) {
+            if (fb.fs.k.textures[i].fbTarget != 0) fb.fs.k.textures[i].fbTarget = 2;   // (reads [[color(1)]], the mask)
+        }
+        RenderPass a;
+        a.color0 = screen.get();
+        a.load = LoadAction::kLoad;
+        a.store = StoreAction::kStore;
+        a.more[0].texture = mask.get();
+        a.more[0].load = LoadAction::kClear;
+        a.more[0].store = StoreAction::kDontCare;
+        auto cb = r.queue->commandBuffer();
+        CHECK(cb->draw(path, a, wholeDraw(3), Bindings{}, Bindings{}));
+        a.more[0].load = LoadAction::kLoad;   // (the pass's later draws, its Clear spent)
+        for (int k = 0; k < 7; k++) CHECK(cb->draw(fb, a, wholeDraw(3), Bindings{}, Bindings{}));
+        CHECK(video->replace(0, 0, 256, 64, rows.data(), 256 * 4, &why));
+        CHECK(cb->draw(texProgram(), a, wholeDraw(6), Bindings{}, frame));
+        for (int k = 0; k < 7; k++) CHECK(cb->draw(fb, a, wholeDraw(3), Bindings{}, Bindings{}));
+        cb->commit();
+        cb->waitUntilCompleted();
+        CHECK(cb->status() == CommandBuffer::kCompleted);
+        if (cb->status() != CommandBuffer::kCompleted) std::printf("       %s | %s\n", cb->error().c_str(), r.fake->stats().lastFault.c_str());
+        CHECK_EQ(cb->counts().gmemPasses, 2u);
+        CHECK_EQ(cb->counts().tiles, 2u);
+        CHECK_EQ(r.fake->stats().ubwcCopies, 1u);
+        // each part loads both (the mask's Clear is a fill before the tiles); the part before the copy stores both, the
+        // one after it, which only reads the mask, the screen alone
+        CHECK_EQ(r.fake->stats().tileLoads, 4u);
+        CHECK_EQ(r.fake->stats().tileStores, 3u);
+        CHECK(!mask->buffer()->discarded());
+        CHECK_EQ(r.fake->stats().faults, 0u);
+    }
+}
+
 // A GPU-only multisample target resolved and not stored by a pass in tiles is undefined after it (Metal's contract):
 // the next frame's pass, which loads it (Maps' main pass: Load, then MultisampleResolve), loads nothing -- 23 MB of
 // samples a frame. Memory a processor may write (not GPU-only) is loaded as asked; and any write in between (a Clear of

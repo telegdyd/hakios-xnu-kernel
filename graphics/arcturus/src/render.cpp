@@ -5413,6 +5413,22 @@ bool appendDeduped(pm4::Stream& to, const pm4::Stream& from, CommandBuffer::RegS
 }
 
 
+// PASS, of a draw, is OPEN going on: the same attachments, levels, slices, stores and resolves, and no Clear, which begins a
+// pass (a pass's own Clear is its first draw's alone)
+static bool samePass(const RenderPass& open, const RenderPass& pass) {
+    bool same = open.color0 == pass.color0 && open.level == pass.level && open.slice == pass.slice && open.depth == pass.depth &&
+                open.depthLevel == pass.depthLevel && open.depthSlice == pass.depthSlice && open.stencil == pass.stencil &&
+                !(pass.stencil != nullptr && pass.stencilLoad == LoadAction::kClear) && pass.load != LoadAction::kClear &&
+                !(pass.depth != nullptr && pass.depthLoad == LoadAction::kClear) && pass.store == open.store &&
+                pass.depthStore == open.depthStore && pass.resolve == open.resolve && pass.resolveLevel == open.resolveLevel;
+    for (uint32_t i = 0; same && i < kMaxColorOutputs - 1; i++) {
+        const ColorAttachment &a = pass.more[i], &b = open.more[i];
+        same = a.texture == b.texture && a.level == b.level && a.slice == b.slice && a.store == b.store && a.resolve == b.resolve &&
+               a.resolveLevel == b.resolveLevel && (a.texture == nullptr || a.load != LoadAction::kClear);
+    }
+    return same;
+}
+
 bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const Draw& d, const Bindings& vsBindings, const Bindings& fsBindings,
                          const render::Options& requested) {
     noteDrawn(program.name);
@@ -5433,7 +5449,8 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
     drawprof::Clock clock;
     // A compressed texture whose rows this processor changed since the GPU last copied them in (Texture::staging): the
     // copy first, by the 2D engine into the UBWC layout, in a pass of its own before this draw's
-    if (!freshen(vsBindings, options) || !freshen(fsBindings, options)) return false;
+    const bool continues = open_ != nullptr && samePass(open_->pass, pass);
+    if (!freshen(vsBindings, options, continues) || !freshen(fsBindings, options, continues)) return false;
     std::string why;
     const ProgramMemo::StaticInfo* si = program.memo != nullptr ? &render::staticInfoOf(program) : nullptr;
     // the null texture's slot is the front end's, not the application's: the queue's texture goes there, over anything
@@ -5524,18 +5541,8 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
     // A draw into the open pass's attachments joins it: no batch start, no pass begin and no tail of its own, which a
     // pass per draw spent on every draw (the CCU flush and the cache flush waited for, each time). It joins when the
     // attachments are the same textures, it asks for no Clear (a Clear begins a pass), and the options are the same.
-    bool joins = open_ != nullptr && open_->pass.color0 == pass.color0 && open_->pass.level == pass.level && open_->pass.slice == pass.slice &&
-                 open_->pass.depth == pass.depth && open_->pass.depthLevel == pass.depthLevel && open_->pass.depthSlice == pass.depthSlice &&
-                 open_->pass.stencil == pass.stencil && !(pass.stencil != nullptr && pass.stencilLoad == LoadAction::kClear) &&
-                 pass.load != LoadAction::kClear &&
-                 !(pass.depth != nullptr && pass.depthLoad == LoadAction::kClear) && pass.store == open_->pass.store &&
-                 pass.depthStore == open_->pass.depthStore && pass.resolve == open_->pass.resolve && pass.resolveLevel == open_->pass.resolveLevel &&
-                 std::memcmp(&open_->options, &options, sizeof options) == 0;
-    for (uint32_t i = 0; joins && i < kMaxColorOutputs - 1; i++) {
-        const ColorAttachment &a = pass.more[i], &b = open_->pass.more[i];
-        joins = a.texture == b.texture && a.level == b.level && a.slice == b.slice && a.store == b.store && a.resolve == b.resolve &&
-                a.resolveLevel == b.resolveLevel && (a.texture == nullptr || a.load != LoadAction::kClear);
-    }
+    bool joins = continues && open_ != nullptr && std::memcmp(&open_->options, &options, sizeof options) == 0;
+    if (continues && open_ != nullptr && !joins) open_->goesOn = true;   // (closed below for its options alone)
     const bool alreadySysmem = joins && !open_->gmem && !open_->dual;
     std::string gmemWhy;
     bool tileable = false;
@@ -6169,10 +6176,11 @@ bool CommandBuffer::blit(const Texture& src, uint32_t srcLevel, render::BlitRect
 
 // the textures' compressed copies in, for a draw or a dispatch about to sample them (Texture::staging): each one whose
 // rows changed since the last copy, by the 2D engine, in a pass of its own before the work's
-bool CommandBuffer::freshen(const Bindings& b, const render::Options& options) {
+bool CommandBuffer::freshen(const Bindings& b, const render::Options& options, bool goesOn) {
     for (const Texture* t : b.textures) {
         if (t == nullptr || t->staging() == nullptr || !t->takeStale()) continue;
         const render::BlitRect all{0, 0, t->width(), t->height()};
+        if (goesOn && open_ != nullptr) open_->goesOn = true;
         if (!blitInto(*t->staging(), 0, all, *t, 0, all, false, options)) {
             t->markStale();
             return false;
