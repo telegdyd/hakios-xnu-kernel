@@ -929,8 +929,9 @@ struct slpi_chan {
 	bool asked, acked, open;
 	struct {
 		uint32_t id, size;
+		bool in_use;
 	} their_intents[MAX_INTENTS];
-	uint32_t their_count, our_next_id, tx_iid;
+	uint32_t their_count, our_next_id, tx_pkts, rx_pkts, rx_bytes;
 	struct {
 		uint32_t size, count;
 	} want[3];
@@ -1103,13 +1104,34 @@ glink_pump_rx(void)
 			struct slpi_chan *c = ch_by_theirs(m.param1);
 
 			if (c != NULL) {
+				uint32_t added = 0;
+
 				for (uint32_t k = 0; k < m.param2 && c->their_count < MAX_INTENTS; k++) {
 					uint32_t pair[2];
 
 					glink_queue_peek(smem + gl.theirs, gl.theirs_size, tail, 8 + 8 * k, pair, 8);
 					c->their_intents[c->their_count].size = pair[0];
 					c->their_intents[c->their_count].id = pair[1];
+					c->their_intents[c->their_count].in_use = false;
 					c->their_count++;
+					added++;
+				}
+				if (c->their_count <= 16) {
+					tell("slpi: glink: \"%s\" got %u intents (total %u)\n", c->name, added, c->their_count);
+				}
+			}
+			break;
+		}
+		case GLINK_DONE:
+		case GLINK_DONE_REUSE: {
+			struct slpi_chan *c = ch_by_theirs(m.param1);
+
+			if (c != NULL) {
+				for (uint32_t i = 0; i < c->their_count; i++) {
+					if (c->their_intents[i].id == m.param2) {
+						c->their_intents[i].in_use = false;
+						break;
+					}
 				}
 			}
 			break;
@@ -1132,6 +1154,11 @@ glink_pump_rx(void)
 			if (c != NULL && piece > 0 && piece <= 65536) {
 				struct slpi_pkt *p = kalloc_data(sizeof(*p) + piece, Z_NOWAIT);
 
+				c->rx_pkts++;
+				c->rx_bytes += piece;
+				if (c->rx_pkts <= 8) {
+					tell("slpi: glink: \"%s\" rx #%u (%u bytes, iid %u)\n", c->name, c->rx_pkts, piece, iid);
+				}
 				if (p != NULL) {
 					p->next = NULL;
 					p->len = piece;
@@ -1160,46 +1187,63 @@ glink_send(struct slpi_chan *c, const void *data, uint32_t len)
 {
 	uint32_t hdr[2] = { len, 0 };
 	uint32_t iid = 0;
+	int found = -1;
+	bool asked = false;
 
 	lck_mtx_lock(&glink_lock);
-	if (!gl.up || !c->open) {
-		lck_mtx_unlock(&glink_lock);
-		return ENOTCONN;
-	}
-	if (c->their_count > 0) {
-		uint32_t pick = 0;
-
+	for (unsigned waited = 0;; waited++) {
+		glink_pump_rx();
+		if (!gl.up || !c->open) {
+			lck_mtx_unlock(&glink_lock);
+			return ENOTCONN;
+		}
+		found = -1;
 		for (uint32_t i = 0; i < c->their_count; i++) {
-			if (c->their_intents[i].size >= len) {
-				pick = i;
-				break;
+			if (!c->their_intents[i].in_use && c->their_intents[i].size >= len) {
+				if (found < 0 || c->their_intents[i].size < c->their_intents[found].size) {
+					found = (int)i;
+				}
 			}
 		}
-		iid = c->their_intents[pick].id;
-	}
-	if (iid == 0) {
-		glink_say(GLINK_INTENT_REQUEST, c->ours, len, NULL, 0);
+		if (found >= 0) {
+			uint32_t head = smem_word(gl.desc + GLINK_OUR_HEAD);
+			uint32_t tail = smem_word(gl.desc + GLINK_OUR_TAIL);
+			uint32_t need = (16 + len + 7) & ~7u;
+
+			if (glink_queue_room(head, tail, gl.ours_size) >= need) {
+				break;
+			}
+		} else if (!asked) {
+			glink_say(GLINK_INTENT_REQUEST, c->ours, len, NULL, 0);
+			asked = true;
+		}
+		if (waited >= 5000) {
+			tell("slpi: glink: \"%s\" tx timeout (len %u, intents %u)\n", c->name, len, c->their_count);
+			lck_mtx_unlock(&glink_lock);
+			return found < 0 ? EAGAIN : ENOBUFS;
+		}
 		lck_mtx_unlock(&glink_lock);
-		return EAGAIN;
+		sleep_ms(1);
+		lck_mtx_lock(&glink_lock);
 	}
+	c->their_intents[found].in_use = true;
+	iid = c->their_intents[found].id;
 	{
 		struct glink_message m = { GLINK_DATA, c->ours, iid };
 		uint32_t head = smem_word(gl.desc + GLINK_OUR_HEAD);
-		uint32_t tail = smem_word(gl.desc + GLINK_OUR_TAIL);
 		uint32_t need = (16 + len + 7) & ~7u;
-		uint32_t moved;
 
-		if (glink_queue_room(head, tail, gl.ours_size) < need) {
-			lck_mtx_unlock(&glink_lock);
-			return ENOBUFS;
-		}
-		moved = glink_queue_put(smem + gl.ours, gl.ours_size, head, &m, sizeof(m), hdr, 8);
-		moved = (16 + glink_queue_put(smem + gl.ours, gl.ours_size, glink_queue_after(head, 16, gl.ours_size),
-		    data, len, NULL, 0));
-		(void)moved;
+		glink_queue_put(smem + gl.ours, gl.ours_size, head, &m, sizeof(m), hdr, 8);
+		glink_queue_put(smem + gl.ours, gl.ours_size, glink_queue_after(head, 16, gl.ours_size),
+		    data, len, NULL, 0);
+		hakios_barrier();
 		smem_poke(gl.desc + GLINK_OUR_HEAD, glink_queue_after(head, need, gl.ours_size));
 		hakios_barrier();
 		glink_ring();
+		c->tx_pkts++;
+		if (c->tx_pkts <= 8) {
+			tell("slpi: glink: \"%s\" tx #%u (%u bytes, iid %u)\n", c->name, c->tx_pkts, len, iid);
+		}
 	}
 	lck_mtx_unlock(&glink_lock);
 	return 0;
@@ -1541,21 +1585,50 @@ qrtr_publish_servreg(void)
 	qrtr_tx_raw(QRTR_NEW_SERVER, QRTR_CONTROL, qrtr_peer, QRTR_CONTROL, &c, sizeof(c));
 }
 
+static uint32_t qrtr_rx_logged;
+
 static void
 qrtr_rx(const uint8_t *data, uint32_t len)
 {
 	struct qrtr_header h;
 	uint32_t at = 0;
+	enum qrtr_frame_result fr = qrtr_frame(data, len, &h, &at);
 
-	if (qrtr_frame(data, len, &h, &at) != QRTR_FRAME_OK) {
+	if (fr != QRTR_FRAME_OK) {
+		if (qrtr_rx_logged++ < 16) {
+			tell("slpi: qrtr: bad frame (%d, len %u, byte0 %#x)\n", (int)fr, len, len ? data[0] : 0);
+		}
 		return;
 	}
+	if (qrtr_rx_logged++ < 24) {
+		tell("slpi: qrtr: rx type=%u from=%u:%#x to=%u:%#x size=%u\n",
+		    h.type, h.from_node, h.from_port, h.to_node, h.to_port, h.size);
+	}
+	if (h.type == QRTR_RESUME_TX) {
+		return;
+	}
+	if (h.confirm) {
+		struct qrtr_control resume = { .command = QRTR_RESUME_TX, .words = { h.to_node, h.to_port } };
+
+		qrtr_tx_raw(QRTR_RESUME_TX, h.to_port, h.from_node, h.from_port, &resume, sizeof(resume));
+	}
 	if (h.type == QRTR_HELLO) {
-		struct qrtr_control c = { .command = QRTR_HELLO, .words = { 0, 0, 0, 0 } };
+		struct qrtr_control c = { .command = QRTR_HELLO };
+
 		qrtr_peer = h.from_node;
 		if (!qrtr_hello_seen) {
 			qrtr_hello_seen = true;
-			qrtr_tx_raw(QRTR_HELLO, QRTR_CONTROL, qrtr_peer, QRTR_CONTROL, &c, 4);
+			qrtr_tx_raw(QRTR_HELLO, QRTR_CONTROL, qrtr_peer, QRTR_CONTROL, &c, sizeof(c));
+			qrtr_publish_servreg();
+		}
+		return;
+	}
+	if (h.type == QRTR_NEW_LOOKUP && h.size >= 12) {
+		struct qrtr_control c = { 0 };
+
+		memcpy(&c, data + at, h.size < sizeof(c) ? h.size : sizeof(c));
+		tell("slpi: qrtr: lookup svc=%u inst=%#x\n", c.words[0], c.words[1]);
+		if (c.words[0] == SERVREG_SERVICE && servreg_port != NULL) {
 			qrtr_publish_servreg();
 		}
 		return;
@@ -1687,7 +1760,9 @@ step_link(void)
 		gl.ch[c].asked = gl.ch[c].acked = gl.ch[c].open = false;
 		gl.ch[c].theirs = 0;
 		gl.ch[c].their_count = 0;
+		gl.ch[c].tx_pkts = gl.ch[c].rx_pkts = gl.ch[c].rx_bytes = 0;
 	}
+	servreg_load();
 	gl.up = true;
 	glink_say(GLINK_VERSION, GLINK_VERSION_1, gl.features, NULL, 0);
 	lck_mtx_unlock(&glink_lock);
@@ -1700,9 +1775,9 @@ step_link(void)
 	for (unsigned ms = 0; ms < 5000 && !gl.ch[CH_QRTR].open; ms++) {
 		sleep_ms(1);
 	}
-	tell("slpi: 9: GLINK agreed=%d IPCRTR=%s fastrpc=%s\n",
+	tell("slpi: 9: GLINK agreed=%d IPCRTR=%s fastrpc=%s others=%s,%s\n",
 	    gl.agreed, gl.ch[CH_QRTR].open ? "OPEN" : "closed",
-	    gl.ch[CH_FASTRPC].open ? "OPEN" : "closed");
+	    gl.ch[CH_FASTRPC].open ? "OPEN" : "closed", gl.others[0], gl.others[1]);
 	return gl.ch[CH_QRTR].open;
 }
 
@@ -1711,12 +1786,13 @@ step_qrtr(void)
 {
 	struct qrtr_control hello = { .command = QRTR_HELLO };
 
-	servreg_load();
-	qrtr_tx_raw(QRTR_HELLO, QRTR_CONTROL, 0xffffffffu, QRTR_CONTROL, &hello, 4);
+	if (!qrtr_hello_seen) {
+		qrtr_tx_raw(QRTR_HELLO, QRTR_CONTROL, 0xffffffffu, QRTR_CONTROL, &hello, sizeof(hello));
+	}
 	for (unsigned ms = 0; ms < 3000; ms += 50) {
 		sleep_ms(50);
 	}
-	tell("slpi: 10: QRTR hello=%s peer=%u\n", qrtr_hello_seen ? "yes" : "no", qrtr_peer);
+	tell("slpi: 10: QRTR hello=%s peer=%u rx_logged=%u\n", qrtr_hello_seen ? "yes" : "no", qrtr_peer, qrtr_rx_logged);
 	return qrtr_hello_seen;
 }
 
