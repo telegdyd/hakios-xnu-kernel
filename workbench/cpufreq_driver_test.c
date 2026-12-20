@@ -110,6 +110,46 @@ void hakios_tl(const char *format, ...) __printflike(1, 2);
 void hakios_tl(const char *format __unused, ...) {}
 
 /*
+ * The scheduler's side of a performance controller (osfmk/arm/machine_routines.h): the callbacks registered go over
+ * one thread group there is, and what that group was last told is kept.
+ */
+typedef enum { PERFCONTROL_CLASS_IDLE = 1, PERFCONTROL_CLASS_KERNEL, PERFCONTROL_CLASS_REALTIME, PERFCONTROL_CLASS_BACKGROUND,
+	PERFCONTROL_CLASS_UTILITY, PERFCONTROL_CLASS_NONUI, PERFCONTROL_CLASS_USER_INITIATED, PERFCONTROL_CLASS_UI,
+	PERFCONTROL_CLASS_ABOVEUI, PERFCONTROL_CLASS_MAX } perfcontrol_class_t;
+typedef struct thread_group_data { uint64_t thread_group_id; void *thread_group_data; uint32_t thread_group_size, thread_group_flags; } *thread_group_data_t;
+#define SCHED_PERFCONTROL_CALLBACKS_VERSION_3 3
+#define SCHED_PERFCONTROL_PREFERRED_CLUSTER_OVERRIDE_NONE UINT32_MAX
+#define SCHED_PERFCONTROL_PREFERRED_CLUSTER_MIGRATE_RUNNING 1
+#define SCHED_PERFCONTROL_PREFERRED_CLUSTER_MIGRATE_RUNNABLE 2
+struct sched_perfcontrol_callbacks { unsigned long version; void (*thread_group_init)(thread_group_data_t); };
+static uint64_t a_group[1];             /* the group's machine data, which the scheduler finds the group by */
+static _Atomic uint32_t told[PERFCONTROL_CLASS_MAX], told_times;
+
+static void
+sched_perfcontrol_thread_group_preferred_clusters_set(void *machine_data, uint32_t cluster, uint32_t *overrides, uint64_t options)
+{
+	if (machine_data != a_group || options != 3) {
+		fprintf(stderr, "MODEL: not the group's machine data, or threads left where they are\n");
+		abort();
+	}
+	for (int i = 0; i < PERFCONTROL_CLASS_MAX; i++) {
+		told[i] = overrides[i] != UINT32_MAX ? overrides[i] : cluster;
+	}
+	told_times++;
+}
+
+static void
+sched_perfcontrol_register_callbacks(struct sched_perfcontrol_callbacks *callbacks, unsigned long size_of_state)
+{
+	struct thread_group_data data = { .thread_group_id = 1, .thread_group_data = a_group };
+
+	if (callbacks->version != 3 || size_of_state != 0) {
+		abort();
+	}
+	callbacks->thread_group_init(&data);
+}
+
+/*
  * (cpu_gov=0 in every scenario that raises the clocks: the governor board/cpufreq.c starts after them looks at the
  * cores' load in a thread of its own, and here, where no core is ever busy, would take the rows down while a
  * scenario reads them. What is checked is what the driver sets at its start.)
@@ -468,7 +508,7 @@ governor_not_with_thermal(void)
 }
 
 /*
- * The small cores parked (park_small, on by default): the eight-core phone with cores 0 to 3 small, each core
+ * The small cores parked (park_small=1): the eight-core phone with cores 0 to 3 small, each core
  * as busy as fake_busy_pct says, and the parking thread looking every 0.4 ms (fake_delay_divisor 20). Without
  * cpufreq=1: parking touches no clock.
  */
@@ -503,7 +543,7 @@ parking_phone(const char *arguments, unsigned small)
 static void
 small_cores_parked(void)
 {
-	parking_phone("", 0x0f);
+	parking_phone("park_small=1", 0x0f);
 	WAIT_FOR(recommended() == 0xf0, 1000);
 	CHECK(recommended() == 0xf0, "the big ones only: %#x", recommended());
 	big_cores_busy(95);
@@ -522,7 +562,7 @@ small_cores_parked(void)
 static void
 small_cores_kept_parked(void)
 {
-	parking_phone("", 0x0f);
+	parking_phone("park_small=1", 0x0f);
 	WAIT_FOR(recommended() == 0xf0, 1000);
 	big_cores_busy(95);
 	fake_busy_pct[7] = 20;
@@ -530,20 +570,62 @@ small_cores_kept_parked(void)
 	CHECK(recommended() == 0xf0, "a big core has room: still parked: %#x", recommended());
 }
 
-/* park_small=0: never parked */
+/* by default: never parked */
 static void
 small_cores_not_parked(void)
 {
-	parking_phone("park_small=0", 0x0f);
+	parking_phone("", 0x0f);
 	usleep(200000);
 	CHECK(recommended() == ~0u, "the scheduler never told: %#x", recommended());
+	park_wanted = 1;                        /* (its sysctl) */
+	WAIT_FOR(recommended() == 0xf0, 1000);
+	CHECK(recommended() == 0xf0, "asked for: parked: %#x", recommended());
+	park_wanted = 0;
+	WAIT_FOR(recommended() == 0xff, 1000);
+	CHECK(recommended() == 0xff, "not any more: every core back: %#x", recommended());
+}
+
+/* which cores each class of thread is for (qos_place), as it is by default and as its sysctl changes it */
+static void
+classes_placed(void)
+{
+	parking_phone("", 0x0f);
+	WAIT_FOR(told_times == 1, 1000);
+	CHECK(told[PERFCONTROL_CLASS_UI] == 1 && told[PERFCONTROL_CLASS_ABOVEUI] == 1 && told[PERFCONTROL_CLASS_USER_INITIATED] == 1 &&
+	    told[PERFCONTROL_CLASS_NONUI] == 1, "the fast cores for the interface and the daemons");
+	CHECK(told[PERFCONTROL_CLASS_UTILITY] == 0 && told[PERFCONTROL_CLASS_BACKGROUND] == 0, "the small ones for the rest");
+	qos_place = 2;
+	WAIT_FOR(told_times == 2, 1000);
+	CHECK(told[PERFCONTROL_CLASS_UTILITY] == 1 && told[PERFCONTROL_CLASS_BACKGROUND] == 0, "2: background alone on the small ones");
+	qos_place = 0;
+	WAIT_FOR(told_times == 3, 1000);
+	CHECK(told[PERFCONTROL_CLASS_UI] == 0 && told[PERFCONTROL_CLASS_NONUI] == 0, "0: the boot processor's, a small one, for all");
+	usleep(100000);
+	CHECK(told_times == 3, "told only when it changes: %u times", told_times);
+}
+
+/* cores all alike, and qos_place=0: the scheduler is told nothing */
+static void
+classes_not_placed(void)
+{
+	parking_phone("", 0);
+	usleep(200000);
+	CHECK(told_times == 0, "told %u times", told_times);
+}
+
+static void
+classes_not_placed_if_asked(void)
+{
+	parking_phone("qos_place=0", 0x0f);
+	usleep(200000);
+	CHECK(told_times == 0, "told %u times", told_times);
 }
 
 /* a phone whose cores are all alike: nothing to park */
 static void
 nothing_to_park(void)
 {
-	parking_phone("", 0);
+	parking_phone("park_small=1", 0);
 	usleep(200000);
 	CHECK(recommended() == ~0u, "the scheduler never told: %#x", recommended());
 }
@@ -559,7 +641,8 @@ main(int argc, char **argv)
 		{ "governor_quiesced", governor_quiesced }, { "governor_leaves_a_shared_group", governor_leaves_a_shared_group },
 		{ "governor_not_with_thermal", governor_not_with_thermal }, { "small_cores_parked", small_cores_parked },
 		{ "small_cores_kept_parked", small_cores_kept_parked }, { "small_cores_not_parked", small_cores_not_parked },
-		{ "nothing_to_park", nothing_to_park },
+		{ "nothing_to_park", nothing_to_park }, { "classes_placed", classes_placed }, { "classes_not_placed", classes_not_placed },
+		{ "classes_not_placed_if_asked", classes_not_placed_if_asked },
 	};
 
 	if (argc < 2) {

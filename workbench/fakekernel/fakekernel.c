@@ -813,6 +813,7 @@ ml_get_topology_info(void)
 		topology.cpus[i].cpu_id = i;
 		topology.cpus[i].phys_id = i << 8;
 		topology.cpus[i].l2_access_penalty = (fake_small_cores >> i) & 1;
+		topology.cpus[i].cluster_id = !((fake_small_cores >> i) & 1);
 	}
 	return &topology;
 }

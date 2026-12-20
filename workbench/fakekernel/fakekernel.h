@@ -359,6 +359,7 @@ typedef struct {
 	uint32_t cpu_id;                /* the kernel's number of the core, its place here */
 	uint32_t phys_id;
 	uint32_t l2_access_penalty;     /* 0 on the big cores, as the kernel's own tables say of them */
+	uint32_t cluster_id;            /* 0: the small cores', 1: the big ones' (all 1 without small ones) */
 } ml_topology_cpu_t;
 typedef struct {
 	unsigned int num_cpus;

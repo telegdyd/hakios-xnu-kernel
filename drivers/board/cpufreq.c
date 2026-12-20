@@ -483,7 +483,58 @@ llcc_quiesce(void)
 }
 
 /*
- * The small cores parked while the big ones have room (boot-arg park_small=0: not). The scheduler of this kernel
+ * Which cores a thread is for (boot-arg qos_place=N, sysctl kern.hakios.qos_place). XNU's Edge scheduler keeps, for each
+ * thread group and class of thread, the cluster it prefers: a thread goes there, spills from the fast cores to the small
+ * ones when those are overloaded, and an idle fast core takes it back; from the small cores to the fast ones nothing
+ * spills. Apple's performance controller sets the preference. Without one it is the boot processor's cluster for
+ * everything, and that is a small core: the interface's and the daemons' threads waited in the small cores' queue with
+ * fast cores idle, until the small cores were parked (below) and the queue was emptied onto the fast ones, some 100 ms
+ * later, ten times a second (20 December: 1900 waits of 60 ms and more, ready to run, in 23 s of a boot). Set here as a
+ * performance controller does:
+ *   0  nothing set: everything prefers the boot processor's cluster
+ *   1  utility and background the small cores, everything else the fast ones
+ *   2  background alone the small cores
+ * With the display off it is 0 whatever is asked: the cores that are up then are the small ones.
+ */
+static uint32_t qos_place = 1;
+static uint32_t qos_placed, qos_fast_cluster, qos_small_cluster;
+
+static void
+qos_place_group(thread_group_data_t data)
+{
+	const uint32_t how = os_atomic_load(&qos_placed, relaxed);
+	uint32_t of_class[PERFCONTROL_CLASS_MAX];
+
+	for (int i = 0; i < PERFCONTROL_CLASS_MAX; i++) {
+		of_class[i] = SCHED_PERFCONTROL_PREFERRED_CLUSTER_OVERRIDE_NONE;
+	}
+	if (how != 0) {
+		of_class[PERFCONTROL_CLASS_BACKGROUND] = qos_small_cluster;
+	}
+	if (how == 1) {
+		of_class[PERFCONTROL_CLASS_UTILITY] = qos_small_cluster;
+	}
+	sched_perfcontrol_thread_group_preferred_clusters_set(data->thread_group_data, how != 0 ? qos_fast_cluster : qos_small_cluster, of_class,
+	    SCHED_PERFCONTROL_PREFERRED_CLUSTER_MIGRATE_RUNNING | SCHED_PERFCONTROL_PREFERRED_CLUSTER_MIGRATE_RUNNABLE);
+}
+
+/* Every thread group there is, and each made from now on (the registration goes over the ones there are) */
+static void
+qos_place_set(uint32_t how)
+{
+	static struct sched_perfcontrol_callbacks callbacks = {
+		.version = SCHED_PERFCONTROL_CALLBACKS_VERSION_3,
+		.thread_group_init = qos_place_group,
+	};
+
+	os_atomic_store(&qos_placed, how, relaxed);
+	sched_perfcontrol_register_callbacks(&callbacks, 0);
+}
+
+/*
+ * The small cores parked while the big ones have room (boot-arg park_small=1, sysctl kern.hakios.park_small; not by
+ * default since qos_place, which keeps the interface on the fast cores and leaves the small ones for the rest). It was
+ * made for the scheduler before Edge: what follows is of then. The scheduler of this kernel
  * (Clutch, on a configuration without SMT) treats every core alike, so the window server's and SpringBoard's threads
  * landed on the Cortex-A55s as often as anywhere, some two and a half times slower than on a Cortex-A78 -- the 16.5
  * kernel made each small core the SMT sibling of a big one, which Clutch refuses ("The clutch scheduler does not
@@ -508,7 +559,13 @@ extern void hakios_screen_pause_leeway(uint32_t on_ms, uint32_t off_ms, uint32_t
 static struct {
 	uint32_t looks, unparked, parks;        /* since the last line in the log */
 } park_stat;
-static bool park_wanted;
+static uint32_t park_wanted;
+SYSCTL_DECL(_kern_hakios);
+SYSCTL_UINT(_kern_hakios, OID_AUTO, park_small, CTLFLAG_RW | CTLFLAG_LOCKED, &park_wanted, 0,
+    "1: the small cores out of the scheduler's hands while the fast ones have room");
+SYSCTL_UINT(_kern_hakios, OID_AUTO, qos_place, CTLFLAG_RW | CTLFLAG_LOCKED, &qos_place, 0,
+    "0: every thread prefers the boot processor's cluster; 1: utility and background the small cores, the rest the fast; "
+    "2: background alone the small");
 
 /*
  * The speed of each group of cores by its load (boot-arg cpu_gov=0: every group at its top row all along, as
@@ -835,22 +892,27 @@ park_thread(void *arg __unused, wait_result_t wr __unused)
 		all |= 1u << i;
 		if (topology->cpus[i].l2_access_penalty == 0) {
 			big |= 1u << i;
+			qos_fast_cluster = topology->cpus[i].cluster_id;
+		} else {
+			qos_small_cluster = topology->cpus[i].cluster_id;
 		}
 	}
-	const bool parking = park_wanted && big != all && big != 0;
+	const bool unequal = big != all && big != 0;
+	const bool placing = unequal && qos_fast_cluster != qos_small_cluster;
 
-	if (!parking && !gov_on) {
+	if (!unequal && !gov_on) {
 		return;
 	}
 	nanoseconds_to_absolutetime(10 * NSEC_PER_SEC, &ten);
 	nanoseconds_to_absolutetime(GOV_HINT_MS * NSEC_PER_MSEC, &gov_hint_span);
-	parked = parking;
-	if (parking) {
+	parked = unequal && park_wanted != 0;
+	if (parked) {
 		sched_perfcontrol_update_recommended_cores(big);
 		park_stat.parks++;
-		printf("cpufreq: small cores %#x parked while the big ones (%#x) have room (park_small=0: not)\n", all & ~big, big);
+		printf("cpufreq: small cores %#x parked while the big ones (%#x) have room (park_small=1)\n", all & ~big, big);
 	}
 	for (;;) {
+		const bool parking = unequal && park_wanted != 0;
 		uint64_t now, least = 100;
 		uint32_t busy_of[32] = { 0 };
 
@@ -860,7 +922,11 @@ park_thread(void *arg __unused, wait_result_t wr __unused)
 		 * processor of screen-off-cores still up is a small one.
 		 */
 		const bool screen_off = hakios_screen_off();
+		const uint32_t place = screen_off ? 0 : MIN(qos_place, 2u);
 
+		if (placing && place != qos_placed) {
+			qos_place_set(place);
+		}
 		hakios_screen_pause_leeway(PARK_MS, 400, 600);
 		if (psci_smp_check_backlog != NULL) {
 			psci_smp_check_backlog();
@@ -899,9 +965,9 @@ park_thread(void *arg __unused, wait_result_t wr __unused)
 			lck_mtx_unlock(&cpufreq_lock);
 			hakios_soc_sleep_follow(khz, CPUFREQ_GROUPS);
 		}
-		if (!parking) {
+		if (!parking && !parked) {
 			/* (no parking: the governor alone) */
-		} else if (screen_off) {
+		} else if (screen_off || !parking) {
 			if (parked) {
 				sched_perfcontrol_update_recommended_cores(all);
 				parked = false;
@@ -939,7 +1005,7 @@ park_thread(void *arg __unused, wait_result_t wr __unused)
 				memset(gov[d].looks_at, 0, sizeof(gov[d].looks_at));
 			}
 			hakios_tl("tl: k %u looks (%u while the interface moved), %u times the small cores taken, %u times parked again, %s now;%s\n",
-			    park_stat.looks, gov_hinted, park_stat.unparked, park_stat.parks, !parking ? "never parked" : parked ? "parked" : "taken",
+			    park_stat.looks, gov_hinted, park_stat.unparked, park_stat.parks, !parking ? "not parked" : parked ? "parked" : "taken",
 			    rows);
 			gov_hinted = 0;
 			memset(&park_stat, 0, sizeof(park_stat));
@@ -951,12 +1017,11 @@ park_thread(void *arg __unused, wait_result_t wr __unused)
 static void
 park_start(void)
 {
-	uint32_t on = 1;
 	thread_t thread;
 
-	PE_parse_boot_argn("park_small", &on, sizeof(on));
-	park_wanted = on != 0;
-	if ((park_wanted || gov_on) && kernel_thread_start(park_thread, NULL, &thread) == KERN_SUCCESS) {
+	PE_parse_boot_argn("park_small", &park_wanted, sizeof(park_wanted));
+	PE_parse_boot_argn("qos_place", &qos_place, sizeof(qos_place));
+	if (kernel_thread_start(park_thread, NULL, &thread) == KERN_SUCCESS) {
 		thread_deallocate(thread);
 	}
 }
