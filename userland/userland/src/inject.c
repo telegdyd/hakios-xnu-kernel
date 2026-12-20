@@ -1185,16 +1185,20 @@ static struct {
  * sphere (20..90 uT) is found, subtracts (bx, by, bz) before sending the event to locationd. Phones whose raw
  * field is already within Earth-field range (< 100 uT) are passed through unchanged.
  */
-#define MAG_CAL_MAX 64
+#define MAG_CAL_MAX 32
 static struct {
 	double pts[MAG_CAL_MAX][3];
 	int count;
+	int next;
 	bool valid;
+	bool have_prev;
+	double prev_raw[3];
 	double bias[3];
 	double radius;
 	double rms;
 	double last_logged[3];
 	int fits;
+	int jumps;
 	int out_of_range;
 	uint32_t calls;
 	const char *why;
@@ -1205,8 +1209,8 @@ mag_cal_dump(double rx, double ry, double rz, double cx, double cy, double cz)
 {
 	FILE *f = fopen("/private/var/tmp/mag_cal.txt", "w");
 	if (f != NULL) {
-		fprintf(f, "calls=%u count=%d valid=%d fits=%d why=%s r=%.2f rms=%.2f raw=(%.2f,%.2f,%.2f) bias=(%.2f,%.2f,%.2f) cal=(%.2f,%.2f,%.2f)\n",
-		    mag_cal.calls, mag_cal.count, mag_cal.valid ? 1 : 0, mag_cal.fits, mag_cal.why,
+		fprintf(f, "calls=%u count=%d valid=%d fits=%d jumps=%d why=%s r=%.2f rms=%.2f raw=(%.2f,%.2f,%.2f) bias=(%.2f,%.2f,%.2f) cal=(%.2f,%.2f,%.2f)\n",
+		    mag_cal.calls, mag_cal.count, mag_cal.valid ? 1 : 0, mag_cal.fits, mag_cal.jumps, mag_cal.why,
 		    mag_cal.radius, mag_cal.rms, rx, ry, rz,
 		    mag_cal.bias[0], mag_cal.bias[1], mag_cal.bias[2], cx, cy, cz);
 		fclose(f);
@@ -1367,6 +1371,54 @@ mag_cal_apply(double *x, double *y, double *z)
 		if (mag_cal.calls % 50 == 1) mag_cal_dump(rx, ry, rz, *x, *y, *z);
 		return true;
 	}
+	/* Step-jump tracking: real rotation changes <15 uT per 20 ms tick; an offset jump is >25 uT. */
+	if (mag_cal.have_prev) {
+		double jx = rx - mag_cal.prev_raw[0];
+		double jy = ry - mag_cal.prev_raw[1];
+		double jz = rz - mag_cal.prev_raw[2];
+		double jn = sqrt(jx * jx + jy * jy + jz * jz);
+
+		if (jn > 25.0) {
+			mag_cal.jumps++;
+			if (mag_cal.valid) {
+				mag_cal.bias[0] += jx;
+				mag_cal.bias[1] += jy;
+				mag_cal.bias[2] += jz;
+			}
+			for (int i = 0; i < mag_cal.count; i++) {
+				mag_cal.pts[i][0] += jx;
+				mag_cal.pts[i][1] += jy;
+				mag_cal.pts[i][2] += jz;
+			}
+		}
+	}
+	mag_cal.prev_raw[0] = rx;
+	mag_cal.prev_raw[1] = ry;
+	mag_cal.prev_raw[2] = rz;
+	mag_cal.have_prev = true;
+
+	/* Sliding ring buffer of well-separated points: always fits the recent sphere. */
+	bool far = true;
+	for (int i = 0; i < mag_cal.count; i++) {
+		double dx = rx - mag_cal.pts[i][0];
+		double dy = ry - mag_cal.pts[i][1];
+		double dz = rz - mag_cal.pts[i][2];
+
+		if (dx * dx + dy * dy + dz * dz < 36.0) {
+			far = false;
+			break;
+		}
+	}
+	if (far) {
+		mag_cal.pts[mag_cal.next][0] = rx;
+		mag_cal.pts[mag_cal.next][1] = ry;
+		mag_cal.pts[mag_cal.next][2] = rz;
+		mag_cal.next = (mag_cal.next + 1) % MAG_CAL_MAX;
+		if (mag_cal.count < MAG_CAL_MAX) {
+			mag_cal.count++;
+		}
+		mag_cal_fit();
+	}
 	if (mag_cal.valid) {
 		double cx = rx - mag_cal.bias[0];
 		double cy = ry - mag_cal.bias[1];
@@ -1376,45 +1428,19 @@ mag_cal_apply(double *x, double *y, double *z)
 		if (cn > 100.0 || cn < 10.0) {
 			send = false;
 			if (++mag_cal.out_of_range >= 25) {
-				/* bias shifted; reset and re-fit */
+				/* gradual drift moved out of sphere; re-seed at current offset */
 				mag_cal.count = 0;
+				mag_cal.next = 0;
 				mag_cal.valid = false;
 				mag_cal.out_of_range = 0;
 				mag_cal.why = "reset_drift";
 			}
 		} else {
 			mag_cal.out_of_range = 0;
+			*x = cx;
+			*y = cy;
+			*z = cz;
 		}
-	}
-	if (mag_cal.count < MAG_CAL_MAX) {
-		bool far = true;
-
-		for (int i = 0; i < mag_cal.count; i++) {
-			double dx = rx - mag_cal.pts[i][0];
-			double dy = ry - mag_cal.pts[i][1];
-			double dz = rz - mag_cal.pts[i][2];
-
-			if (dx * dx + dy * dy + dz * dz < 36.0) {
-				far = false;
-				break;
-			}
-		}
-		if (far) {
-			mag_cal.pts[mag_cal.count][0] = rx;
-			mag_cal.pts[mag_cal.count][1] = ry;
-			mag_cal.pts[mag_cal.count][2] = rz;
-			mag_cal.count++;
-			mag_cal_fit();
-		}
-	} else if (!mag_cal.valid) {
-		/* full buffer failed to fit (e.g. offset drifted mid-capture); restart */
-		mag_cal.count = 0;
-		mag_cal.why = "reset_full";
-	}
-	if (mag_cal.valid && send) {
-		*x = rx - mag_cal.bias[0];
-		*y = ry - mag_cal.bias[1];
-		*z = rz - mag_cal.bias[2];
 	} else if (norm > 120.0) {
 		/* never poison locationd with uncalibrated >120 uT vectors */
 		send = false;
