@@ -1928,11 +1928,13 @@ static LCK_MTX_DECLARE(iris_lock, &iris_group);
 #define DEC_MAX_RAW         16u
 #define DEC_MAX_DPB         20u
 #define DEC_READY_RING      16u
+#define DEC_MAX_RETIRED     8u
 
 struct iris_dma_buf {
 	vm_offset_t kva;
 	uint32_t iova;
-	uint32_t size;
+	uint32_t size;       /* whole pages */
+	uint32_t asked;      /* as asked for, and as the firmware is told */
 	bool mapped;
 };
 
@@ -1984,6 +1986,8 @@ struct iris_dec_session {
 	struct iris_dma_buf comv;
 	struct iris_dma_buf non_comv;
 	struct iris_dma_buf line;
+	/* Internal buffers a larger one replaced: the firmware's until it answers their release. */
+	struct iris_dma_buf retired[DEC_MAX_RETIRED];
 	struct iris_dma_buf dpb[DEC_MAX_DPB];
 	uint32_t dpb_count;
 	struct iris_dma_buf raw[DEC_MAX_RAW];
@@ -2158,6 +2162,7 @@ dec_alloc_buf(struct hakios_smmu_context *ctx, uint32_t *cursor, uint32_t limit,
 	buf->kva = kva;
 	buf->iova = iova;
 	buf->size = alloc_sz;
+	buf->asked = size;
 	buf->mapped = true;
 	return true;
 }
@@ -2179,6 +2184,20 @@ dec_free_buf(struct iris_dma_buf *buf)
 		buf->kva = 0;
 		buf->iova = 0;
 		buf->size = 0;
+		buf->asked = 0;
+	}
+}
+
+/* The firmware let go of the internal buffer at IOVA. */
+static void
+dec_released(struct iris_dec_session *d, uint64_t iova)
+{
+	for (unsigned i = 0; i < DEC_MAX_RETIRED; ++i) {
+		if (d->retired[i].kva && d->retired[i].iova == iova) {
+			dec_unmap_buf(d->core.smmu, &d->retired[i]);
+			dec_free_buf(&d->retired[i]);
+			return;
+		}
 	}
 }
 
@@ -2263,6 +2282,8 @@ dec_dispatch_msg(struct iris_dec_session *d, const uint32_t *words, unsigned cou
 					(void)hfi_queue_buffer(&d->core, HFI_BUF_RAW, b.index, HFI_PORT_RAW,
 					    d->raw[b.index].iova, d->raw_size, 0);
 				}
+			} else if (b.flags & HFI_BUF_FW_RELEASE) {
+				dec_released(d, b.address);
 			}
 		}
 		if (wait_cmd && words[1] == IRIS_SESSION_ID && type == wait_cmd) {
@@ -2503,24 +2524,33 @@ dec_handle_ipsc(struct iris_dec_session *d)
 	};
 	for (unsigned i = 0; i < 4; ++i) {
 		if (ints[i].b->size < ints[i].need) {
+			unsigned slot = 0;
+			while (slot < DEC_MAX_RETIRED && d->retired[slot].kva) {
+				++slot;
+			}
+			if (slot == DEC_MAX_RETIRED) {
+				iris_log("iris_dec: no room to replace buffer type %u\n", ints[i].type);
+				return false;
+			}
+			iris_log("iris_dec: buffer type %u grows from %u to %u bytes\n",
+			    ints[i].type, ints[i].b->asked, ints[i].need);
+			/* (the size it was queued with: the firmware refuses a release of any other, "signature mismatch") */
 			struct hfi_buffer rel = {
 				.type = ints[i].type, .index = 0, .address = ints[i].b->iova,
-				.buffer_size = ints[i].b->size, .flags = HFI_BUF_FLAG_RELEASE,
+				.buffer_size = ints[i].b->asked, .flags = HFI_BUF_FLAG_RELEASE,
 			};
 			if (!hfi_command(&d->core, IRIS_SESSION_ID, HFI_CMD_BUFFER, 1, HFI_PORT_BITSTREAM,
 			    HFI_PAYLOAD_STRUCT, &rel, sizeof(rel))) {
 				return false;
 			}
-			/* Allocate fresh larger buffer from cursor; old one stays mapped until teardown. */
 			struct iris_dma_buf fresh = { 0 };
 			if (!dec_alloc_buf(d->core.smmu, &d->next_media_iova, media_limit, ints[i].need, &fresh) ||
-			    !hfi_queue_buffer(&d->core, ints[i].type, 1, HFI_PORT_BITSTREAM, fresh.iova, ints[i].need, 0)) {
+			    !hfi_queue_buffer(&d->core, ints[i].type, 0, HFI_PORT_BITSTREAM, fresh.iova, ints[i].need, 0)) {
+				dec_unmap_buf(d->core.smmu, &fresh);
+				dec_free_buf(&fresh);
 				return false;
 			}
-			/* Keep old mapping until cleanup? No, we can unmap old after release; keep it simple:
-			 * initial open sizes generously when hint matches, and only reallocate here if needed. */
-			dec_unmap_buf(d->core.smmu, ints[i].b);
-			dec_free_buf(ints[i].b);
+			d->retired[slot] = *ints[i].b;
 			*ints[i].b = fresh;
 		}
 	}
@@ -2592,6 +2622,9 @@ dec_close_locked(struct iris_dec_session *d)
 	dec_unmap_buf(d->core.smmu, &d->comv);
 	dec_unmap_buf(d->core.smmu, &d->non_comv);
 	dec_unmap_buf(d->core.smmu, &d->line);
+	for (uint32_t i = 0; i < DEC_MAX_RETIRED; ++i) {
+		dec_unmap_buf(d->core.smmu, &d->retired[i]);
+	}
 
 	/* Release SMMU contexts, ARP, queues, and power */
 	ok = cleanup(&d->core) && ok;
@@ -2611,6 +2644,9 @@ dec_close_locked(struct iris_dec_session *d)
 	dec_free_buf(&d->comv);
 	dec_free_buf(&d->non_comv);
 	dec_free_buf(&d->line);
+	for (uint32_t i = 0; i < DEC_MAX_RETIRED; ++i) {
+		dec_free_buf(&d->retired[i]);
+	}
 
 	if (!ok) {
 		iris_result = -2;
