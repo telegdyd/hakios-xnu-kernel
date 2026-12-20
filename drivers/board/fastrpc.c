@@ -700,8 +700,9 @@ apps_std(uint32_t method, const struct buffers *in, uint8_t **out, const uint32_
 		}
 		opens++;
 		if (mode[0] == 'w' || mode[0] == 'a' || strchr(mode, '+') != NULL) {
-			refusals++;
-			tell("fastrpc: the DSP opens \"%s\" to write (\"%s\"): refused, files are read only here\n", theirs, mode);
+			if (refusals++ < 8) {
+				tell("fastrpc: the DSP opens \"%s\" to write (\"%s\"): refused, files are read only here\n", theirs, mode);
+			}
 			return AEE_EUNSUPPORTED;
 		}
 		if (theirs[0] != '/') {

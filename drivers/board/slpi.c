@@ -1116,8 +1116,8 @@ glink_pump_rx(void)
 					c->their_count++;
 					added++;
 				}
-				if (c->their_count <= 16) {
-					tell("slpi: glink: \"%s\" got %u intents (total %u)\n", c->name, added, c->their_count);
+				if (c->their_count <= 4) {
+					say("slpi: glink: \"%s\" got %u intents (total %u)\n", c->name, added, c->their_count);
 				}
 			}
 			break;
@@ -1165,8 +1165,8 @@ glink_pump_rx(void)
 
 					c->rx_pkts++;
 					c->rx_bytes += piece;
-					if (c->rx_pkts <= 8) {
-						tell("slpi: glink: \"%s\" rx #%u (%u bytes, iid %u)\n", c->name, c->rx_pkts, piece, iid);
+					if (c->rx_pkts <= 4) {
+						say("slpi: glink: \"%s\" rx #%u (%u bytes, iid %u)\n", c->name, c->rx_pkts, piece, iid);
 					}
 					if (p != NULL) {
 						p->next = NULL;
@@ -1269,8 +1269,8 @@ glink_send(struct slpi_chan *c, const void *data, uint32_t len)
 		hakios_barrier();
 		glink_ring();
 		c->tx_pkts++;
-		if (c->tx_pkts <= 8) {
-			tell("slpi: glink: \"%s\" tx #%u (%u bytes, iid %u)\n", c->name, c->tx_pkts, len, iid);
+		if (c->tx_pkts <= 4) {
+			say("slpi: glink: \"%s\" tx #%u (%u bytes, iid %u)\n", c->name, c->tx_pkts, len, iid);
 		}
 	}
 	lck_mtx_unlock(&glink_lock);
@@ -1628,8 +1628,8 @@ qrtr_rx(const uint8_t *data, uint32_t len)
 		}
 		return;
 	}
-	if (qrtr_rx_logged++ < 24) {
-		tell("slpi: qrtr: rx type=%u from=%u:%#x to=%u:%#x size=%u\n",
+	if (qrtr_rx_logged++ < 16) {
+		say("slpi: qrtr: rx type=%u from=%u:%#x to=%u:%#x size=%u\n",
 		    h.type, h.from_node, h.from_port, h.to_node, h.to_port, h.size);
 	}
 	if (h.type == QRTR_RESUME_TX) {
