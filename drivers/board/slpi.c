@@ -1225,6 +1225,8 @@ glink_send(struct slpi_chan *c, const void *data, uint32_t len)
 			uint32_t head = smem_word(gl.desc + GLINK_OUR_HEAD);
 			uint32_t tail = smem_word(gl.desc + GLINK_OUR_TAIL);
 			uint32_t free_n = 0, max_sz = 0;
+			struct smp2p w;
+			uint32_t st = dsp_words(&w) ? dsp_state(&w) : 0;
 
 			for (uint32_t i = 0; i < c->their_count; i++) {
 				if (!c->their_intents[i].in_use) {
@@ -1234,9 +1236,11 @@ glink_send(struct slpi_chan *c, const void *data, uint32_t len)
 					}
 				}
 			}
-			tell("slpi: glink: \"%s\" tx timeout (len %u, intents %u free %u max %u done %u room %u h=%u t=%u)\n",
-			    c->name, len, c->their_count, free_n, max_sz, c->done_cnt,
-			    glink_queue_room(head, tail, gl.ours_size), head, tail);
+			tell("slpi: glink: \"%s\" tx timeout (len %u, int %u free %u max %u done %u h=%u t=%u slpi_state=%#x)\n",
+			    c->name, len, c->their_count, free_n, max_sz, c->done_cnt, head, tail, st);
+			if (st & DSP_FATAL) {
+				show_crash_reason();
+			}
 			lck_mtx_unlock(&glink_lock);
 			return found < 0 ? EAGAIN : ENOBUFS;
 		}

@@ -650,6 +650,17 @@ apps_std(uint32_t method, const struct buffers *in, uint8_t **out, const uint32_
 		}
 		n = files[fd].at >= files[fd].size ? 0 : (uint32_t)MIN((uint64_t)size, files[fd].size - files[fd].at);
 		memcpy(out[1], files[fd].data + files[fd].at, n);
+		if (reads < 8) {
+			char preview[40];
+			uint32_t plen = MIN(n, (uint32_t)(sizeof(preview) - 1));
+
+			for (uint32_t i = 0; i < plen; i++) {
+				uint8_t ch = files[fd].data[files[fd].at + i];
+				preview[i] = (ch >= 32 && ch < 127) ? (char)ch : '.';
+			}
+			preview[plen] = 0;
+			tell("fastrpc: fread fd=%u req=%u got=%u eof=%u \"%s\"\n", fd, size, n, n < size, preview);
+		}
 		files[fd].at += n;
 		memcpy(out[0], &n, 4);
 		n = n < size;
