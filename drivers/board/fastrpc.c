@@ -542,6 +542,9 @@ is_dir(const char *dir)
 {
 	size_t n = strlen(dir);
 
+	if (strcmp(dir, "vendor/etc/sensors/config/") == 0 || strcmp(dir, "odm/etc/sensor/config/") == 0) {
+		return true;
+	}
 	for (const char *line = manifest; line != NULL && line < manifest + manifest_size;) {
 		if (strncmp(line, dir, n) == 0) {
 			return true;
