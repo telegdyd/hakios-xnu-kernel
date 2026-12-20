@@ -700,9 +700,12 @@ apps_std(uint32_t method, const struct buffers *in, uint8_t **out, const uint32_
 		files[slot].data = file_bytes(ours, &files[slot].size);
 		if (files[slot].data == NULL) {
 			if (missing++ < 128) {
-				tell("fastrpc: the DSP opens \"%s\": not here\n", theirs);
+				tell("fastrpc: the DSP opens \"%s\" (env \"%s\"): not here\n", theirs, variable);
 			}
 			return AEE_EFAILED;
+		}
+		if (opens <= 24) {
+			tell("fastrpc: opened \"%s\" (%llu bytes)\n", theirs, files[slot].size);
 		}
 		files[slot].used = true;
 		files[slot].at = 0;
@@ -823,7 +826,8 @@ apps_std(uint32_t method, const struct buffers *in, uint8_t **out, const uint32_
 			strlcat(ours, "/", sizeof(ours));
 			if (!is_dir(ours)) {
 				if (missing++ < 128) {
-					tell("fastrpc: the DSP asks after \"%s\": not here\n", theirs);
+					tell("fastrpc: stat \"%s\" (raw len %u): not here\n", theirs,
+					    in->n > 1 ? in->b[1].length : 0);
 				}
 				return AEE_EFAILED;
 			}
@@ -1131,7 +1135,7 @@ frpc_thread(__unused void *parameter, __unused wait_result_t result)
 		    handle_out == 1 ? apps_std(method, &in, out, out_length) :
 		    handle_out == 2 ? apps_mem(method, &in, out, out_length) : AEE_EUNSUPPORTED;
 		packed_length = pack(out_packed, NEXT_OUT, out, out_length, count_out);
-		if (calls == 1 || calls % 200 == 0) {
+		if (calls <= 16 || calls % 100 == 0) {
 			tell("fastrpc: %u calls of the DSP's served: %u files opened, %u reads, %u not here, %u refused\n", calls, opens, reads,
 			    missing, refusals);
 		}

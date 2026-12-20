@@ -931,7 +931,7 @@ struct slpi_chan {
 		uint32_t id, size;
 		bool in_use;
 	} their_intents[MAX_INTENTS];
-	uint32_t their_count, our_next_id, tx_pkts, rx_pkts, rx_bytes;
+	uint32_t their_count, our_next_id, tx_pkts, rx_pkts, rx_bytes, done_cnt;
 	struct {
 		uint32_t size, count;
 	} want[3];
@@ -1127,9 +1127,13 @@ glink_pump_rx(void)
 			struct slpi_chan *c = ch_by_theirs(m.param1);
 
 			if (c != NULL) {
+				c->done_cnt++;
 				for (uint32_t i = 0; i < c->their_count; i++) {
-					if (c->their_intents[i].id == m.param2) {
+					if (c->their_intents[i].in_use && c->their_intents[i].id == m.param2) {
 						c->their_intents[i].in_use = false;
+						if (m.command == GLINK_DONE) {
+							c->their_intents[i].size = 0;
+						}
 						break;
 					}
 				}
@@ -1218,7 +1222,21 @@ glink_send(struct slpi_chan *c, const void *data, uint32_t len)
 			asked = true;
 		}
 		if (waited >= 5000) {
-			tell("slpi: glink: \"%s\" tx timeout (len %u, intents %u)\n", c->name, len, c->their_count);
+			uint32_t head = smem_word(gl.desc + GLINK_OUR_HEAD);
+			uint32_t tail = smem_word(gl.desc + GLINK_OUR_TAIL);
+			uint32_t free_n = 0, max_sz = 0;
+
+			for (uint32_t i = 0; i < c->their_count; i++) {
+				if (!c->their_intents[i].in_use) {
+					free_n++;
+					if (c->their_intents[i].size > max_sz) {
+						max_sz = c->their_intents[i].size;
+					}
+				}
+			}
+			tell("slpi: glink: \"%s\" tx timeout (len %u, intents %u free %u max %u done %u room %u h=%u t=%u)\n",
+			    c->name, len, c->their_count, free_n, max_sz, c->done_cnt,
+			    glink_queue_room(head, tail, gl.ours_size), head, tail);
 			lck_mtx_unlock(&glink_lock);
 			return found < 0 ? EAGAIN : ENOBUFS;
 		}
