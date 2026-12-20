@@ -99,7 +99,7 @@ diff --git a/bsd/conf/Makefile.template b/bsd/conf/Makefile.template
 diff --git a/bsd/conf/files b/bsd/conf/files
 --- a/bsd/conf/files
 +++ b/bsd/conf/files
-@@ -108,6 +108,78 @@ bsd/dev/munge.c 			optional config_requires_u32_munging
+@@ -108,6 +108,79 @@ bsd/dev/munge.c 			optional config_requires_u32_munging
  bsd/dev/unix_startup.c			standard
  
  bsd/dev/monotonic.c         optional config_cpu_counters
@@ -174,11 +174,12 @@ diff --git a/bsd/conf/files b/bsd/conf/files
 +bsd/dev/board/camera_sm8450.c	standard
 +bsd/dev/board/camera_icp.c	standard
 +bsd/dev/board/iris.c		standard
++bsd/dev/board/slpi.c		standard
 +bsd/dev/board/apfs_check.c	optional apfs
  
  bsd/libkern/crc32.c			standard
  bsd/libkern/random.c			standard
-@@ -155,6 +227,57 @@ bsd/miscfs/devfs/devfs_vfsops.c		optional devfs
+@@ -155,6 +228,57 @@ bsd/miscfs/devfs/devfs_vfsops.c		optional devfs
  bsd/miscfs/mockfs/mockfs_fsnode.c	optional mockfs
  bsd/miscfs/mockfs/mockfs_vfsops.c	optional mockfs
  bsd/miscfs/mockfs/mockfs_vnops.c	optional mockfs
