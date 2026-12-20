@@ -4,8 +4,9 @@
  *
  * Registers hardware-accelerated 'hvc1' (frame + tiled HEIC) and 'avc1' (frame) decoders via
  * VTRegisterVideoDecoderWithInfo with higher rating than Apple's software decoders. Unsupported streams
- * (e.g. 10-bit HDR, > 4096 px, or a second concurrent session when Iris2 is busy) fall back cleanly to
- * Apple's software decoders (VCPHEVC / H264SW).
+ * (e.g. 10-bit HDR, > 4096 px, monochrome or 4:2:2/4:4:4 profiles, or a second concurrent session when Iris2 is
+ * busy) fall back cleanly to Apple's software decoders (VCPHEVC / H264SW), and so does a session whose first access
+ * unit Iris2 refuses.
  */
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreMedia/CoreMedia.h>
@@ -37,6 +38,10 @@
 
 #define VT_ERR_NOT_AVAILABLE    (-12906) /* kVTVideoDecoderNotAvailableNowErr */
 #define VT_ERR_MALFUNCTION      (-12911)
+#define VT_DECODE_ASYNC         (1u << 0) /* kVTDecodeFrame_EnableAsynchronousDecompression */
+#define VT_INFO_ASYNC           (1u << 0) /* kVTDecodeInfo_Asynchronous */
+#define VT_INFO_DROPPED         (1u << 1) /* kVTDecodeInfo_FrameDropped */
+#define IRIS_USE_SOFTWARE       1         /* iris_decode_one: hand this session to the software decoder */
 #define MAX_SESSIONS            16
 #define PENDING_SLOTS           64
 
@@ -77,6 +82,7 @@ struct dec_session {
 	uint32_t width, height;
 	int nal_len_size;
 	OSType pixel_fmt;
+	CMVideoFormatDescriptionRef fmt;  /* kept for a move to the software decoder */
 	CFTypeRef primaries, transfer, matrix;
 	uint8_t *extradata;
 	size_t extradata_size;
@@ -233,6 +239,7 @@ free_session(struct dec_session *s)
 		}
 		dispatch_release(s->emit_q);
 	}
+	if (s->fmt) CFRelease(s->fmt);
 	if (s->primaries) CFRelease(s->primaries);
 	if (s->transfer) CFRelease(s->transfer);
 	if (s->matrix) CFRelease(s->matrix);
@@ -311,6 +318,52 @@ is_8bit_format(CMVideoFormatDescriptionRef fmt)
 		    CFEqual(tf, kCMFormatDescriptionTransferFunction_ITU_R_2100_HLG)) {
 			return false;
 		}
+	}
+	return true;
+}
+
+/*
+ * Iris2 decodes 8-bit 4:2:0 HEVC (Main, Main 10, Main Still Picture) and H.264 Baseline, Main and High. Anything else,
+ * such as the monochrome Range Extensions stream an HEIC keeps its alpha in, the firmware refuses
+ * (H265_SPS_UNSUPPORTED_PROFILE): those go to the software decoder before a session is opened.
+ */
+static bool
+iris_supports_stream(CMVideoFormatDescriptionRef fmt, uint32_t codec, char *why, size_t why_len)
+{
+	CFDictionaryRef atoms = CMFormatDescriptionGetExtension(fmt,
+	    kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms);
+	if (!atoms || CFGetTypeID(atoms) != CFDictionaryGetTypeID()) {
+		return true;
+	}
+	CFDataRef cfg = CFDictionaryGetValue(atoms, codec == HAKIOS_IRIS_CODEC_HEVC ? CFSTR("hvcC") : CFSTR("avcC"));
+	if (!cfg || CFGetTypeID(cfg) != CFDataGetTypeID()) {
+		return true;
+	}
+	const uint8_t *b = CFDataGetBytePtr(cfg);
+	CFIndex n = CFDataGetLength(cfg);
+	if (codec == HAKIOS_IRIS_CODEC_HEVC) {
+		if (n < 23) {
+			snprintf(why, why_len, "short hvcC");
+			return false;
+		}
+		unsigned profile = b[1] & 0x1fu;
+		uint32_t compat = (uint32_t)b[2] << 24 | (uint32_t)b[3] << 16 | (uint32_t)b[4] << 8 | b[5];
+		unsigned chroma = b[16] & 3u, depth_y = (b[17] & 7u) + 8u, depth_c = (b[18] & 7u) + 8u;
+		/* general_profile_compatibility_flag[j] is bit 31 - j */
+		bool main_family = (profile >= 1 && profile <= 3) || (compat & (7u << 28)) != 0;
+		if (!main_family || chroma != 1 || depth_y != 8 || depth_c != 8) {
+			snprintf(why, why_len, "HEVC profile %u chroma %u depth %u/%u", profile, chroma, depth_y, depth_c);
+			return false;
+		}
+		return true;
+	}
+	if (n < 2) {
+		snprintf(why, why_len, "short avcC");
+		return false;
+	}
+	if (b[1] != 66 && b[1] != 77 && b[1] != 100) {
+		snprintf(why, why_len, "H.264 profile %u", b[1]);
+		return false;
 	}
 	return true;
 }
@@ -492,6 +545,11 @@ open_iris_session(struct dec_session *s, CMVideoFormatDescriptionRef fmt, bool i
 	    dim.height > (int)HAKIOS_IRIS_DEC_MAX_DIM || !is_8bit_format(fmt)) {
 		return false;
 	}
+	char why[64];
+	if (!iris_supports_stream(fmt, s->codec, why, sizeof(why))) {
+		say("hakios: irisdec: %s %dx%d%s: using software\n", why, dim.width, dim.height, is_tile ? " tile" : "");
+		return false;
+	}
 	uint8_t *extra = NULL;
 	size_t extra_sz = 0;
 	int nal_len = 4;
@@ -530,6 +588,7 @@ open_iris_session(struct dec_session *s, CMVideoFormatDescriptionRef fmt, bool i
 	s->extradata_size = extra_sz;
 	s->is_tile = is_tile;
 	s->hardware = true;
+	s->fmt = (CMVideoFormatDescriptionRef)CFRetain(fmt);
 	s->sent_extradata = (op.out_width != 0);
 	if (!is_tile) {
 		s->emit_q = dispatch_queue_create("com.hakios.irisdec.emit", DISPATCH_QUEUE_SERIAL);
@@ -594,18 +653,39 @@ is_usable_nv12_pb(CVPixelBufferRef pb, uint32_t w, uint32_t h)
 	       CVPixelBufferGetWidth(pb) >= w && CVPixelBufferGetHeight(pb) >= h;
 }
 
+/* Hand a frame (or a drop) to VideoToolbox now, after any frames still queued for earlier asynchronous requests. */
+static OSStatus
+emit_now(struct dec_session *s, emit_fn emit, void *req, uint32_t info, CVPixelBufferRef pb)
+{
+	void *vt_sess = s->vt_session;
+	dispatch_queue_t q = s->emit_q;
+	pthread_mutex_unlock(&g_lock);
+	if (q && !g_on_emit_q) {
+		dispatch_sync_f(q, NULL, noop_sync);
+	}
+	OSStatus est = emit(vt_sess, req, noErr, info, pb);
+	pthread_mutex_lock(&g_lock);
+	return est;
+}
+
+/*
+ * Decodes one access unit on Iris2. A frame is handed to VideoToolbox before this returns unless the caller allowed
+ * asynchronous decompression (an image decode never does: CMPhoto takes whatever was emitted when DecodeFrame returns,
+ * and a frame emitted later came out black). Returns IRIS_USE_SOFTWARE when Iris2 cannot decode a session's first
+ * access unit: the caller hands the session to the software decoder, which decodes this access unit and the rest.
+ */
 static OSStatus
 iris_decode_one(struct dec_session *s, void *request, CMSampleBufferRef sample,
-    bool is_tile, CVPixelBufferRef dst_pb, uint32_t *info_flags)
+    bool is_tile, CVPixelBufferRef dst_pb, uint32_t decode_flags, uint32_t *info_flags)
 {
 	if (info_flags) {
 		*info_flags = 0;
 	}
+	bool sync = is_tile || !s->emit_q || !(decode_flags & VT_DECODE_ASYNC);
 	size_t au_len = 0;
 	if (!sample_to_annexb(s, sample, !s->sent_extradata, &au_len)) {
-		return VT_ERR_MALFUNCTION;
+		return s->frames_decoded == 0 ? IRIS_USE_SOFTWARE : VT_ERR_MALFUNCTION;
 	}
-	s->sent_extradata = true;
 
 	uint64_t tag = ++s->next_tag;
 	store_pending_req(s, tag, request);
@@ -619,9 +699,11 @@ iris_decode_one(struct dec_session *s, void *request, CMSampleBufferRef sample,
 		own_pb = true;
 	}
 	if (!pb) {
+		(void)take_pending_req(s, tag);
 		return VT_ERR_MALFUNCTION;
 	}
 	if (CVPixelBufferLockBaseAddress(pb, 0) != kCVReturnSuccess) {
+		(void)take_pending_req(s, tag);
 		if (own_pb) CFRelease(pb);
 		return VT_ERR_MALFUNCTION;
 	}
@@ -642,12 +724,13 @@ iris_decode_one(struct dec_session *s, void *request, CMSampleBufferRef sample,
 	CVPixelBufferUnlockBaseAddress(pb, 0);
 	if (rc != 0) {
 		say("hakios: irisdec: session %u DEC_FRAME err=%d au=%zu\n", s->iris_id, io_err, au_len);
+		(void)take_pending_req(s, tag);
 		if (own_pb) CFRelease(pb);
-		return VT_ERR_MALFUNCTION;
+		return s->frames_decoded == 0 ? IRIS_USE_SOFTWARE : VT_ERR_MALFUNCTION;
 	}
+	s->sent_extradata = true;
 
 	emit_fn emit = is_tile ? vt_emit_tile : vt_emit_frame;
-	void *vt_sess = s->vt_session;
 	uint32_t iris_id = s->iris_id;
 	bool emitted_self = false;
 	if (fr.out_flags & HAKIOS_IRIS_DEC_OUT_FRAME) {
@@ -659,23 +742,22 @@ iris_decode_one(struct dec_session *s, void *request, CMSampleBufferRef sample,
 		uint64_t fnum = s->frames_decoded;
 		uint64_t out_ts = fr.out_timestamp;
 		if (fnum == 1) {
-			say("hakios: irisdec: session %u first %s decoded (%ux%u, %llu us, ts=%llu, own_pb=%d)\n",
+			say("hakios: irisdec: session %u first %s decoded (%ux%u, %llu us, ts=%llu, own_pb=%d%s)\n",
 			    iris_id, is_tile ? "tile" : "frame", fr.out_width, fr.out_height,
-			    (unsigned long long)fr.elapsed_us, (unsigned long long)out_ts, own_pb ? 1 : 0);
+			    (unsigned long long)fr.elapsed_us, (unsigned long long)out_ts, own_pb ? 1 : 0,
+			    sync ? "" : ", async");
 		}
 		bool more = (fr.out_flags & HAKIOS_IRIS_DEC_OUT_MORE) != 0;
-		if (is_tile || !s->emit_q) {
+		if (sync) {
 			if (emit_req == request) {
 				emitted_self = true;
 			}
-			pthread_mutex_unlock(&g_lock);
-			OSStatus est = emit(vt_sess, emit_req, noErr, 0, pb);
+			OSStatus est = emit_now(s, emit, emit_req, 0, pb);
 			if (own_pb) CFRelease(pb);
 			if (est != noErr && fnum <= 2) {
 				say("hakios: irisdec: session %u emit(%s) -> %d\n",
 				    iris_id, is_tile ? "tile" : "frame", (int)est);
 			}
-			pthread_mutex_lock(&g_lock);
 		} else {
 			if (!own_pb) CFRetain(pb);
 			enqueue_frame_emit(s, emit_req, noErr, pb, fnum == 1);
@@ -704,14 +786,12 @@ iris_decode_one(struct dec_session *s, void *request, CMSampleBufferRef sample,
 			s->frames_decoded++;
 			more = (fr.out_flags & HAKIOS_IRIS_DEC_OUT_MORE) != 0;
 			if (er2) {
-				if (is_tile || !s->emit_q) {
+				if (sync) {
 					if (er2 == request) {
 						emitted_self = true;
 					}
-					pthread_mutex_unlock(&g_lock);
-					emit(vt_sess, er2, noErr, 0, pb2);
+					(void)emit_now(s, emit, er2, 0, pb2);
 					CFRelease(pb2);
-					pthread_mutex_lock(&g_lock);
 				} else {
 					enqueue_frame_emit(s, er2, noErr, pb2, false);
 				}
@@ -728,11 +808,35 @@ iris_decode_one(struct dec_session *s, void *request, CMSampleBufferRef sample,
 			    au_len > 4 ? s->au_buf[4] : 0, au_len > 5 ? s->au_buf[5] : 0);
 		}
 		if (own_pb) CFRelease(pb);
+		if (sync && s->frames_decoded == 0) {
+			(void)take_pending_req(s, tag);
+			return IRIS_USE_SOFTWARE;
+		}
 	}
-	if (info_flags && !emitted_self) {
-		*info_flags = 1u; /* kVTDecodeInfo_Asynchronous */
+	if (!emitted_self && sync) {
+		/* A synchronous request gets its answer now: no picture came out of this access unit. */
+		if (take_pending_req(s, tag)) {
+			(void)emit_now(s, emit, request, VT_INFO_DROPPED, NULL);
+		}
+	} else if (info_flags && !emitted_self) {
+		*info_flags = VT_INFO_ASYNC;
 	}
 	return noErr;
+}
+
+/*
+ * Iris2 refused a session's first access unit: the session becomes a software one (VCPHEVC, whose instance this decoder
+ * is) for good. Called with g_lock held; returns with it released.
+ */
+static CMVideoFormatDescriptionRef
+iris_give_to_software(struct dec_session *s)
+{
+	say("hakios: irisdec: session %u: Iris2 refused the first access unit, using software\n", s->iris_id);
+	CMVideoFormatDescriptionRef fmt = s->fmt;
+	s->fmt = NULL;
+	close_iris(s);
+	pthread_mutex_unlock(&g_lock);
+	return fmt;
 }
 
 static OSStatus
@@ -744,9 +848,19 @@ iris_decode_frame(void *dec, void *request, CMSampleBufferRef sample, uint32_t d
 		pthread_mutex_unlock(&g_lock);
 		return sw_decode(dec, request, sample, decode_flags, info_flags);
 	}
-	OSStatus st = iris_decode_one(s, request, sample, s->is_tile, NULL, info_flags);
-	pthread_mutex_unlock(&g_lock);
-	return st;
+	OSStatus st = iris_decode_one(s, request, sample, s->is_tile, NULL, decode_flags, info_flags);
+	if (st == IRIS_USE_SOFTWARE && s->codec == HAKIOS_IRIS_CODEC_AVC) {
+		st = VT_ERR_MALFUNCTION; /* the instance is VCPHEVC's: H.264 cannot change decoder within a session */
+	}
+	if (st != IRIS_USE_SOFTWARE) {
+		pthread_mutex_unlock(&g_lock);
+		return st;
+	}
+	void *vt_session = s->vt_session;
+	CMVideoFormatDescriptionRef fmt = iris_give_to_software(s);
+	st = fmt ? sw_begin(dec, vt_session, fmt) : VT_ERR_MALFUNCTION;
+	if (fmt) CFRelease(fmt);
+	return st == noErr ? sw_decode(dec, request, sample, decode_flags, info_flags) : st;
 }
 
 static OSStatus
@@ -760,9 +874,16 @@ iris_decode_tile(void *dec, void *request, CMSampleBufferRef sample,
 		pthread_mutex_unlock(&g_lock);
 		return sw_decode_tile(dec, request, sample, a3, a4, dst_pb, tile_dims, decode_flags, info_flags);
 	}
-	OSStatus st = iris_decode_one(s, request, sample, true, dst_pb, info_flags);
-	pthread_mutex_unlock(&g_lock);
-	return st;
+	OSStatus st = iris_decode_one(s, request, sample, true, dst_pb, decode_flags, info_flags);
+	if (st != IRIS_USE_SOFTWARE) {
+		pthread_mutex_unlock(&g_lock);
+		return st;
+	}
+	void *vt_session = s->vt_session;
+	CMVideoFormatDescriptionRef fmt = iris_give_to_software(s);
+	st = fmt ? sw_begin_tile(dec, vt_session, fmt) : VT_ERR_MALFUNCTION;
+	if (fmt) CFRelease(fmt);
+	return st == noErr ? sw_decode_tile(dec, request, sample, a3, a4, dst_pb, tile_dims, decode_flags, info_flags) : st;
 }
 
 static OSStatus
