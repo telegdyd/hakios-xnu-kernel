@@ -1136,8 +1136,9 @@ frpc_thread(__unused void *parameter, __unused wait_result_t result)
 		    handle_out == 2 ? apps_mem(method, &in, out, out_length) : AEE_EUNSUPPORTED;
 		packed_length = pack(out_packed, NEXT_OUT, out, out_length, count_out);
 		if (calls <= 16 || calls % 100 == 0) {
-			tell("fastrpc: %u calls of the DSP's served: %u files opened, %u reads, %u not here, %u refused\n", calls, opens, reads,
-			    missing, refusals);
+			tell("fastrpc: call #%u: h=%u m=%u in=%u b0=%u b1=%u (%u opens, %u reads, %u miss, %u ref)\n",
+			    calls, handle_out, method, in.n, in.n > 0 ? in.b[0].length : 0,
+			    in.n > 1 ? in.b[1].length : 0, opens, reads, missing, refusals);
 		}
 	}
 out:
