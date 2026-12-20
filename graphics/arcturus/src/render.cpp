@@ -1480,7 +1480,7 @@ const ProgramMemo::StaticInfo& staticInfoOf(const Program& program) {
         bool valid = (vs.kind == kStageVertex && fs.kind == kStageFragment &&
                       checkStage(vs, &dummyWhy) && checkStage(fs, &dummyWhy) &&
                       vs.k.constlen + fs.k.constlen <= kMaxConstPipeline &&
-                      vs.clipMask == 0 && vs.cullMask == 0 && !vs.writesLayer && !vs.writesViewport &&
+                      !vs.writesLayer && !vs.writesViewport &&
                       fs.numColorOutputs <= kMaxColorOutputs &&
                       fs.stencilRefRegid == kRegidNone && !fs.writesStencilref &&
                       fs.sampleMaskRegid == kRegidNone && !fs.writesSmask &&
@@ -1664,10 +1664,11 @@ void emitVpcAndFsSteps(pm4::Stream& sVpc, pm4::Stream& sFs, const Stage& fs, con
             reg(sVpc, regSpVsVpcDstReg(i), spVsVpcDstReg(loc[0], loc[1], loc[2], loc[3]));
         }
         reg(sVpc, REG_A6XX_VPC_VS_PACK, vpcVsPack(link.maxLoc, link.positionLoc, link.psizeLoc));
-        reg(sVpc, REG_A6XX_VPC_VS_CLIP_CNTL, vpcVsClipCntl(0));
-        reg(sVpc, REG_A6XX_VPC_VS_CLIP_CNTL_V2, vpcVsClipCntl(0));
-        reg(sVpc, REG_A6XX_GRAS_VS_CL_CNTL, grasVsClCntl(0, 0));
-        reg(sVpc, REG_A6XX_PC_VS_OUT_CNTL, pcVsOutCntl(link.maxLoc, link.psizeLoc != kLocNone));
+        const uint32_t clipCull = link.clipMask | link.cullMask;
+        reg(sVpc, REG_A6XX_VPC_VS_CLIP_CNTL, vpcVsClipCntl(clipCull, link.clip0Loc, link.clip1Loc));
+        reg(sVpc, REG_A6XX_VPC_VS_CLIP_CNTL_V2, vpcVsClipCntl(clipCull, link.clip0Loc, link.clip1Loc));
+        reg(sVpc, REG_A6XX_GRAS_VS_CL_CNTL, grasVsClCntl(link.clipMask, link.cullMask));
+        reg(sVpc, REG_A6XX_PC_VS_OUT_CNTL, pcVsOutCntl(link.maxLoc, link.psizeLoc != kLocNone, false, false, false, clipCull));
         reg(sVpc, REG_A6XX_SP_VS_PRIMITIVE_CNTL, spVsPrimitiveCntl(link.cnt));
         reg(sVpc, REG_A6XX_VPC_VS_LAYER_CNTL, vpcVsLayerCntl());
         reg(sVpc, REG_A6XX_VPC_VS_LAYER_CNTL_V2, vpcVsLayerCntl());
@@ -3107,9 +3108,6 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
         return false;
     }
 
-    if (vs.clipMask != 0 || vs.cullMask != 0) {
-        return refuse(why, std::string(stageName(vs)) + " writes clip or cull distances: not served");
-    }
     if (vs.writesLayer || vs.writesViewport) {
         return refuse(why, std::string(stageName(vs)) + " writes a layer or viewport index: not served");
     }
@@ -3886,9 +3884,9 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
     if (memoHit) stream.appendWords(memo->words.data(), memo->words.size());
     // 12. the VPC link (tu6_emit_vpc, tu_pipeline.cc:890-1070; fd6 emit_vpc, fd6_program.cc:558-908) from render::link's
     // result: SP_VS_OUT_REG two entries a register, SP_VS_VPC_DST_REG four locations a register, VPC_VS_PACK (stride,
-    // position location, no point size), the clip and layer registers with every location 0xff and both _V2 copies,
-    // GRAS_VS_CL_CNTL and GRAS_VS_LAYER_CNTL 0, PC_VS_OUT_CNTL's stride, SP_VS_PRIMITIVE_CNTL.OUT, the eight interp and
-    // eight replace-mode registers all written (fd6's form, emit_interp_state :1365-1370; turnip writes none without
+    // position location, no point size), the clip registers with the VS's clip distances (0xff without), the layer ones
+    // with every location 0xff, both _V2 copies, GRAS_VS_LAYER_CNTL 0, PC_VS_OUT_CNTL's stride,
+    // SP_VS_PRIMITIVE_CNTL.OUT, the eight interp and eight replace-mode registers all written (fd6's form, emit_interp_state :1365-1370; turnip writes none without
     // varyings and a stale PS_REPL from the window server's RECTLIST blit would corrupt the first varying draw),
     // PC_PS_CNTL 0, and stream-out off as tu6_setup_streamout writes it (tu_pipeline.cc:496-512; type-4 here, not
     // CP_CONTEXT_REG_BUNCH)
@@ -3905,10 +3903,11 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
             reg(sVpc, regSpVsVpcDstReg(i), spVsVpcDstReg(loc[0], loc[1], loc[2], loc[3]));
         }
         reg(sVpc, REG_A6XX_VPC_VS_PACK, vpcVsPack(link.maxLoc, link.positionLoc, link.psizeLoc));
-        reg(sVpc, REG_A6XX_VPC_VS_CLIP_CNTL, vpcVsClipCntl(0));
-        reg(sVpc, REG_A6XX_VPC_VS_CLIP_CNTL_V2, vpcVsClipCntl(0));
-        reg(sVpc, REG_A6XX_GRAS_VS_CL_CNTL, grasVsClCntl(0, 0));
-        reg(sVpc, REG_A6XX_PC_VS_OUT_CNTL, pcVsOutCntl(link.maxLoc, link.psizeLoc != kLocNone));
+        const uint32_t clipCull = link.clipMask | link.cullMask;
+        reg(sVpc, REG_A6XX_VPC_VS_CLIP_CNTL, vpcVsClipCntl(clipCull, link.clip0Loc, link.clip1Loc));
+        reg(sVpc, REG_A6XX_VPC_VS_CLIP_CNTL_V2, vpcVsClipCntl(clipCull, link.clip0Loc, link.clip1Loc));
+        reg(sVpc, REG_A6XX_GRAS_VS_CL_CNTL, grasVsClCntl(link.clipMask, link.cullMask));
+        reg(sVpc, REG_A6XX_PC_VS_OUT_CNTL, pcVsOutCntl(link.maxLoc, link.psizeLoc != kLocNone, false, false, false, clipCull));
         reg(sVpc, REG_A6XX_SP_VS_PRIMITIVE_CNTL, spVsPrimitiveCntl(link.cnt));
         reg(sVpc, REG_A6XX_VPC_VS_LAYER_CNTL, vpcVsLayerCntl());
         reg(sVpc, REG_A6XX_VPC_VS_LAYER_CNTL_V2, vpcVsLayerCntl());

@@ -455,7 +455,31 @@ TEST(render_refuses_what_the_first_draw_does_not_serve_by_name) {
         }
         p = handProgram();
         p.vs.clipMask = 1;
-        refused(r, p, pass, d, "hand_vs writes clip or cull distances: not served");
+        refused(r, p, pass, d, "hand_vs clips by distances 0 to 3 and writes them to no full register");
+        // [[clip_distance]] [1] and [2]: linked last, their mask in the four registers turnip writes it to (tu6_emit_vpc)
+        for (uint32_t count = 1; count <= 2; count++) {
+            using namespace a6xx;
+            p = handProgram();
+            p.vs.outputs[p.vs.numOutputs++] = StageOutput{17, uint8_t(regid(2, 0)), 0, 0};   // VARYING_SLOT_CLIP_DIST0
+            p.vs.clipMask = uint8_t((1u << count) - 1);
+            p.link = Linkage{};
+            std::string lwhy;
+            CHECK(render::link(p.vs, p.fs, &p.link, &lwhy));
+            CHECK_EQ(p.link.clip0Loc, 4u);
+            CHECK_EQ(p.link.clip1Loc, 0xffu);
+            CHECK_EQ(p.link.maxLoc, 4 + count);
+            Encoded e(r, p, pass, d);
+            CHECK(e.ok);
+            if (!e.ok) std::printf("       %s\n", e.error.c_str());
+            const uint32_t mask = p.vs.clipMask;
+            CHECK_EQ(e.reg(REG_A6XX_VPC_VS_CLIP_CNTL), mask | 4u << 8 | 0xffu << 16);
+            CHECK_EQ(e.reg(REG_A6XX_VPC_VS_CLIP_CNTL_V2), mask | 4u << 8 | 0xffu << 16);
+            CHECK_EQ(e.reg(REG_A6XX_GRAS_VS_CL_CNTL), mask);
+            CHECK_EQ(e.reg(REG_A6XX_PC_VS_OUT_CNTL), (4 + count) | A6XX_PC_VS_OUT_CNTL_CLIP_MASK(mask));
+            CHECK_EQ(e.reg(REG_A6XX_SP_VS_PRIMITIVE_CNTL), 2u);
+            CHECK_EQ(e.reg(regSpVsOutReg(0)) >> 16, uint32_t(regid(2, 0)) | mask << 8);
+            for (uint32_t i = 0; i < 4; i++) CHECK_EQ(e.reg(regVpcVarDisable(i)), 0xffffffffu);   // (never an FS varying)
+        }
         p = handProgram();
         p.vs.writesLayer = 1;
         refused(r, p, pass, d, "hand_vs writes a layer or viewport index: not served");

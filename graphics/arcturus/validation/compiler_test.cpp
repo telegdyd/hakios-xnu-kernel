@@ -814,6 +814,36 @@ TEST(compiler_matches_the_stage_fixtures) {
             if (linked) CHECK(linked->program.link.psizeLoc != 0xffu);
         }
     }
+    // clip distances given as an array, the shape [[clip_distance]] always has in AIR: one and two (VectorKit's elevated
+    // fills and strokes, refused once: "an output (clipDistance), declared float, that arrives as an array of 1") and six,
+    // which take a second slot. Each has a register, a mask bit a distance and a place after the position; the varying
+    // beside the two keeps its own. On both chips.
+    for (uint32_t chip : {kChipA635.id, kChipA730.id}) {
+        if (!hasCompiler(chip)) continue;
+        struct { const char* vs; const char* fs; uint32_t count, positionLoc; } const cases[] = {
+            {"tri_clip1_vs", "tri_flat_fs", 1, 0}, {"tri_clip2_vs", "tri_color_fs", 2, 4}, {"tri_clip6_vs", "tri_flat_fs", 6, 0}};
+        for (const auto& c : cases) {
+            std::vector<uint8_t> vbc = bitcodeOf(c.vs), fbc = bitcodeOf(c.fs);
+            std::string why;
+            std::shared_ptr<CompiledStage> vs = vbc.empty() ? nullptr : compileStage(vbc.data(), vbc.size(), &why, {}, 0, nullptr, chip);
+            std::shared_ptr<CompiledStage> fs = fbc.empty() ? nullptr : compileStage(fbc.data(), fbc.size(), &why, {}, 0, nullptr, chip);
+            CHECK(vs != nullptr && fs != nullptr);
+            auto linked = vs && fs ? linkProgram(vs, fs, PixelFormat::kRGBA8Unorm, &why) : nullptr;
+            CHECK(linked != nullptr);
+            if (linked == nullptr) {
+                std::printf("       %s: %s\n", c.vs, why.c_str());
+                continue;
+            }
+            const Linkage& l = linked->program.link;
+            CHECK_EQ(uint32_t(vs->stage.clipMask), (1u << c.count) - 1);
+            CHECK_EQ(uint32_t(vs->stage.cullMask), 0u);
+            CHECK_EQ(l.positionLoc, c.positionLoc);
+            CHECK_EQ(l.clip0Loc, c.positionLoc + 4);
+            CHECK_EQ(l.clip1Loc, c.count > 4 ? c.positionLoc + 8 : 0xffu);
+            CHECK_EQ(l.maxLoc, c.positionLoc + 4 + c.count);
+            CHECK_EQ(l.clipMask, (1u << c.count) - 1);
+        }
+    }
     // AIR 2.3 writes no air.address_space on a buffer (MapKit's Clear::clear_vertex was refused at "a buffer in address
     // space 0"): the pointer's own address space says which kind it is. The constant one first, then its device twin,
     // which differs from it in the pointer alone -- a front end defaulting to either kind gets one of them wrong.

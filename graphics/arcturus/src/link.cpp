@@ -32,6 +32,7 @@ namespace {
 constexpr uint8_t kVaryingSlotPos = 0;
 constexpr uint8_t kVaryingSlotVar0 = 32;
 constexpr uint8_t kVaryingSlotPsiz = 12;   // gl_varying_slot's VARYING_SLOT_PSIZ: a VS's [[point_size]]
+constexpr uint8_t kVaryingSlotClipDist0 = 17;   // VARYING_SLOT_CLIP_DIST0: a VS's [[clip_distance]]s 0 to 3; 4 to 7 are CLIP_DIST1
 constexpr uint8_t kVaryingSlotPntc = 25;   // [[point_coord]] (compiler.cpp lowers it to this input), filled by the VPC
 // the VPC's locations: VPC_VAR_DISABLE's 4 x 32 bits (Linkage::varmask) and VPC_VARYING_INTERP_MODE's / PS_REPL_MODE's 8 x
 // 16 (Linkage::interpMode, psReplMode) -- what the stride, the position and the point size must fit in too
@@ -158,11 +159,14 @@ bool link(const Stage& vs, const Stage& fs, Linkage* out, std::string* why) {
     // takes linkage.varmask BEFORE the position is appended (fd6_program.cc:654-658); ir3_link_add would set the
     // position's bits too, so they are taken back after it
     uint32_t varyingsOnly[4] = {l.varmask[0], l.varmask[1], l.varmask[2], l.varmask[3]};
-    // (the position's four locations, and the point size's one after them, inside the VPC's too: past them linkAdd's
-    // varmask[] ran off its four words into positionLoc, and the stride past what the VPC has)
-    if (l.maxLoc + 4 + (vs.pointSizeRegid != a6xx::kRegidNone ? 1 : 0) > kMaxLocations) {
+    // (the position's four locations, and the point size's one and the clip distances' after them, inside the VPC's too:
+    // past them linkAdd's varmask[] ran off its four words into positionLoc, and the stride past what the VPC has)
+    const uint32_t clipCull = vs.clipMask | vs.cullMask;
+    const uint32_t clipLocs = lastBit(clipCull & 0xf) + lastBit(clipCull >> 4);
+    if (l.maxLoc + 4 + (vs.pointSizeRegid != a6xx::kRegidNone ? 1 : 0) + clipLocs > kMaxLocations) {
         return refuse(why, "the fragment stage's varyings take " + std::to_string(l.maxLoc) + " of the VPC's " + std::to_string(kMaxLocations) +
-                               " locations: no room left for the position" + (vs.pointSizeRegid != a6xx::kRegidNone ? " and the point size" : ""));
+                               " locations: no room left for the position" + (vs.pointSizeRegid != a6xx::kRegidNone ? " and the point size" : "") +
+                               (clipLocs != 0 ? " and the clip distances" : ""));
     }
     l.positionLoc = l.maxLoc;
     if (!linkAdd(l, kVaryingSlotPos, vs.positionRegid, 0xf, uint8_t(l.maxLoc))) {
@@ -178,6 +182,26 @@ bool link(const Stage& vs, const Stage& fs, Linkage* out, std::string* why) {
         }
         for (uint32_t i = 0; i < 4; i++) l.varmask[i] = varyingsOnly[i];
     }
+    // --- the clip and cull distances last, a vec4 slot of four at a time (tu6_emit_vpc, tu_pipeline.cc:949-962; the
+    // case of an FS that reads them too is not ported: Metal's cannot, and the front end refuses it). The clipper reads
+    // them from the VPC by VPC_VS_CLIP_CNTL's mask and locations: a mask bit whose register nothing writes is a GPU fault
+    // on the A7XX (ir3_compiler_nir.c, where it takes such bits back), so one here is refused.
+    for (uint32_t half = 0; half < 2 && (clipCull >> (4 * half)) != 0; half++) {
+        const uint32_t mask = (clipCull >> (4 * half)) & 0xf;
+        if (mask == 0) continue;
+        const int k = findOutput(vs, uint8_t(kVaryingSlotClipDist0 + half));
+        if (k < 0 || vs.outputs[k].regid == a6xx::kRegidNone || vs.outputs[k].half) {
+            return refuse(why, std::string(vs.k.name ? vs.k.name : "the vertex stage") + " clips by distances " + std::to_string(4 * half) + " to " +
+                                   std::to_string(4 * half + 3) + " and writes them to no full register");
+        }
+        (half == 0 ? l.clip0Loc : l.clip1Loc) = l.maxLoc;
+        if (!linkAdd(l, uint8_t(kVaryingSlotClipDist0 + half), vs.outputs[k].regid, uint8_t(mask), uint8_t(l.maxLoc))) {
+            return refuse(why, "the link holds " + std::to_string(kMaxStageOutputs) + " entries and has no room left for the clip distances");
+        }
+        for (uint32_t i = 0; i < 4; i++) l.varmask[i] = varyingsOnly[i];
+    }
+    l.clipMask = vs.clipMask;
+    l.cullMask = vs.cullMask;
     // --- the colour outputs: 0xf per target written (SP_FS_RENDER_COMPONENTS / RB_RENDER_COMPONENTS, tu_shader.cc:1877-1891)
     for (uint32_t i = 0; i < fs.numColorOutputs && i < kMaxColorOutputs; i++) {
         if (fs.colorRegid[i] != a6xx::kRegidNone) l.mrtComponents |= 0xfu << (i * 4);

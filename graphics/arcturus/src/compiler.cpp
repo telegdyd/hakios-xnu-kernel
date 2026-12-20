@@ -2687,11 +2687,21 @@ std::unique_ptr<CompiledProgram> linkProgram(std::shared_ptr<const CompiledStage
         if (V.pointSizeRegid != a6xx::kRegidNone) {
             ir3_link_add(&ml, VARYING_SLOT_PSIZ, uint8_t(V.pointSizeRegid), 0x1, uint8_t(ml.max_loc));
         }
+        // and the clip distances last, its own too (tu_pipeline.cc:949-962)
+        const uint8_t clipCull = V.clipMask | V.cullMask;
+        uint32_t clipLoc[2] = {0xff, 0xff};
+        for (unsigned half = 0; half < 2; half++) {
+            const uint32_t regid = ir3_find_output_regid(&mv, VARYING_SLOT_CLIP_DIST0 + half);
+            if (regid == a6xx::kRegidNone || ((clipCull >> (4 * half)) & 0xf) == 0) continue;
+            clipLoc[half] = ml.max_loc;
+            ir3_link_add(&ml, uint8_t(VARYING_SLOT_CLIP_DIST0 + half), uint8_t(regid), (clipCull >> (4 * half)) & 0xf, uint8_t(ml.max_loc));
+        }
         const Linkage& l = out->program.link;
         std::string differs;
         if (ml.cnt != l.cnt) differs = "cnt " + std::to_string(l.cnt) + " vs Mesa's " + std::to_string(ml.cnt);
         else if (ml.max_loc != l.maxLoc) differs = "maxLoc " + std::to_string(l.maxLoc) + " vs Mesa's " + std::to_string(ml.max_loc);
         else if (positionLoc != l.positionLoc) differs = "positionLoc " + std::to_string(l.positionLoc) + " vs Mesa's " + std::to_string(positionLoc);
+        else if (clipLoc[0] != l.clip0Loc || clipLoc[1] != l.clip1Loc) differs = "the clip distances' locations";
         for (uint32_t i = 0; differs.empty() && i < 4; i++) {
             if (varmask[i] != l.varmask[i]) differs = "varmask[" + std::to_string(i) + "]";
         }

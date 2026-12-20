@@ -2374,6 +2374,34 @@ bool FakeGpu::execDraw(const uint32_t* p, uint32_t count) {
             return false;
         }
     }
+    // the clip distances: one mask in the four registers that hold it, and for every bit a location the vertex stage
+    // writes inside the stride (the A7XX faults on a mask bit nothing writes; ir3_compiler_nir.c)
+    {
+        const uint32_t clip = reg(REG_A6XX_VPC_VS_CLIP_CNTL), cl = reg(REG_A6XX_GRAS_VS_CL_CNTL);
+        const uint32_t mask = fieldOf(clip, A6XX_VPC_VS_CLIP_CNTL_CLIP_MASK__MASK, A6XX_VPC_VS_CLIP_CNTL_CLIP_MASK__SHIFT);
+        const uint32_t rasterizer = fieldOf(cl, A6XX_GRAS_VS_CL_CNTL_CLIP_MASK__MASK, A6XX_GRAS_VS_CL_CNTL_CLIP_MASK__SHIFT) |
+                                    fieldOf(cl, A6XX_GRAS_VS_CL_CNTL_CULL_MASK__MASK, A6XX_GRAS_VS_CL_CNTL_CULL_MASK__SHIFT);
+        if (clip != reg(REG_A6XX_VPC_VS_CLIP_CNTL_V2) || rasterizer != mask ||
+            fieldOf(reg(REG_A6XX_PC_VS_OUT_CNTL), A6XX_PC_VS_OUT_CNTL_CLIP_MASK__MASK, A6XX_PC_VS_OUT_CNTL_CLIP_MASK__SHIFT) != mask) {
+            fault("VPC_VS_CLIP_CNTL, its V2, GRAS_VS_CL_CNTL and PC_VS_OUT_CNTL disagree about the clip distances");
+            return false;
+        }
+        for (uint32_t i = 0; i < 8; i++) {
+            if (((mask >> i) & 1) == 0) continue;
+            const uint32_t base = i < 4 ? fieldOf(clip, A6XX_VPC_VS_CLIP_CNTL_CLIP_DIST_03_LOC__MASK, A6XX_VPC_VS_CLIP_CNTL_CLIP_DIST_03_LOC__SHIFT)
+                                        : fieldOf(clip, A6XX_VPC_VS_CLIP_CNTL_CLIP_DIST_47_LOC__MASK, A6XX_VPC_VS_CLIP_CNTL_CLIP_DIST_47_LOC__SHIFT);
+            bool written = false;
+            for (uint32_t k = 0; k < d.vsOutCount && !written; k++) {
+                const uint32_t out = reg(regSpVsOutReg(k / 2)) >> (16 * (k % 2)), dst = (reg(regSpVsVpcDstReg(k / 4)) >> (8 * (k % 4))) & 0xff;
+                const uint32_t comps = fieldOf(out, A6XX_SP_VS_OUT_REG_A_COMPMASK__MASK, A6XX_SP_VS_OUT_REG_A_COMPMASK__SHIFT);
+                written = dst <= base + i % 4 && base + i % 4 < dst + 4 && ((comps >> (base + i % 4 - dst)) & 1) != 0;
+            }
+            if (base == kLocNone || base + i % 4 >= d.strideInVpc || !written) {
+                fault(text("clip distance %llu is enabled, and the vertex stage writes nothing at its location", i));
+                return false;
+            }
+        }
+    }
     uint32_t vpc0 = reg(REG_A6XX_VPC_CNTL_0);
     d.numNonPosVar = fieldOf(vpc0, A6XX_VPC_CNTL_0_NUMNONPOSVAR__MASK, A6XX_VPC_CNTL_0_NUMNONPOSVAR__SHIFT);
     {
