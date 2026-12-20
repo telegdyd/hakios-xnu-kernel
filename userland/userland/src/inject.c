@@ -1192,9 +1192,26 @@ static struct {
 	bool valid;
 	double bias[3];
 	double radius;
+	double rms;
 	double last_logged[3];
 	int fits;
-} mag_cal;
+	int out_of_range;
+	uint32_t calls;
+	const char *why;
+} mag_cal = { .why = "init" };
+
+static void
+mag_cal_dump(double rx, double ry, double rz, double cx, double cy, double cz)
+{
+	FILE *f = fopen("/private/var/tmp/mag_cal.txt", "w");
+	if (f != NULL) {
+		fprintf(f, "calls=%u count=%d valid=%d fits=%d why=%s r=%.2f rms=%.2f raw=(%.2f,%.2f,%.2f) bias=(%.2f,%.2f,%.2f) cal=(%.2f,%.2f,%.2f)\n",
+		    mag_cal.calls, mag_cal.count, mag_cal.valid ? 1 : 0, mag_cal.fits, mag_cal.why,
+		    mag_cal.radius, mag_cal.rms, rx, ry, rz,
+		    mag_cal.bias[0], mag_cal.bias[1], mag_cal.bias[2], cx, cy, cz);
+		fclose(f);
+	}
+}
 
 static bool
 mag_cal_solve_4x4(double a[4][5], double out[4])
@@ -1246,6 +1263,7 @@ mag_cal_fit(void)
 	int wide = 0;
 
 	if (mag_cal.count < 8) {
+		mag_cal.why = "need_pts";
 		return;
 	}
 	for (int j = 0; j < 3; j++) {
@@ -1261,6 +1279,7 @@ mag_cal_fit(void)
 		if (hi[j] - lo[j] >= 18.0) wide++;
 	}
 	if (wide < 2) {
+		mag_cal.why = "need_span";
 		return;
 	}
 	/* center the coordinates at the sample mean for numerical conditioning */
@@ -1284,6 +1303,7 @@ mag_cal_fit(void)
 		}
 	}
 	if (!mag_cal_solve_4x4(ata, sol)) {
+		mag_cal.why = "singular";
 		return;
 	}
 	bx = sol[0];
@@ -1291,10 +1311,13 @@ mag_cal_fit(void)
 	bz = sol[2];
 	r2 = sol[3] + bx * bx + by * by + bz * bz;
 	if (r2 <= 0) {
+		mag_cal.why = "neg_r2";
 		return;
 	}
 	r = sqrt(r2);
 	if (r < 20.0 || r > 90.0) {
+		mag_cal.radius = r;
+		mag_cal.why = "bad_r";
 		return;
 	}
 	for (int i = 0; i < mag_cal.count; i++) {
@@ -1306,14 +1329,17 @@ mag_cal_fit(void)
 		rms += err * err;
 	}
 	rms = sqrt(rms / mag_cal.count);
+	mag_cal.rms = rms;
+	mag_cal.radius = r;
 	if (rms > 15.0) {
+		mag_cal.why = "bad_rms";
 		return;
 	}
 	mag_cal.bias[0] = mean[0] + bx;
 	mag_cal.bias[1] = mean[1] + by;
 	mag_cal.bias[2] = mean[2] + bz;
-	mag_cal.radius = r;
 	mag_cal.valid = true;
+	mag_cal.why = "ok";
 	mag_cal.fits++;
 	double shift = sqrt(pow(mag_cal.bias[0] - mag_cal.last_logged[0], 2) +
 	    pow(mag_cal.bias[1] - mag_cal.last_logged[1], 2) +
@@ -1333,9 +1359,30 @@ mag_cal_apply(double *x, double *y, double *z)
 	double rx = *x, ry = *y, rz = *z;
 	double norm = sqrt(rx * rx + ry * ry + rz * rz);
 
+	mag_cal.calls++;
 	if (!mag_cal.valid && norm < 100.0 && mag_cal.count == 0) {
 		/* already looks calibrated */
+		mag_cal.why = "passthrough";
+		if (mag_cal.calls % 50 == 1) mag_cal_dump(rx, ry, rz, *x, *y, *z);
 		return;
+	}
+	if (mag_cal.valid) {
+		double cx = rx - mag_cal.bias[0];
+		double cy = ry - mag_cal.bias[1];
+		double cz = rz - mag_cal.bias[2];
+		double cn = sqrt(cx * cx + cy * cy + cz * cz);
+
+		if (cn > 100.0 || cn < 10.0) {
+			if (++mag_cal.out_of_range >= 25) {
+				/* bias shifted; reset and re-fit */
+				mag_cal.count = 0;
+				mag_cal.valid = false;
+				mag_cal.out_of_range = 0;
+				mag_cal.why = "reset_drift";
+			}
+		} else {
+			mag_cal.out_of_range = 0;
+		}
 	}
 	if (mag_cal.count < MAG_CAL_MAX) {
 		bool far = true;
@@ -1357,12 +1404,17 @@ mag_cal_apply(double *x, double *y, double *z)
 			mag_cal.count++;
 			mag_cal_fit();
 		}
+	} else if (!mag_cal.valid) {
+		/* full buffer failed to fit (e.g. offset drifted mid-capture); restart */
+		mag_cal.count = 0;
+		mag_cal.why = "reset_full";
 	}
 	if (mag_cal.valid) {
 		*x = rx - mag_cal.bias[0];
 		*y = ry - mag_cal.bias[1];
 		*z = rz - mag_cal.bias[2];
 	}
+	if (mag_cal.calls % 50 == 1) mag_cal_dump(rx, ry, rz, *x, *y, *z);
 }
 
 static float
