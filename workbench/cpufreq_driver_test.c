@@ -508,7 +508,7 @@ governor_not_with_thermal(void)
 }
 
 /*
- * The small cores parked (park_small=1): the eight-core phone with cores 0 to 3 small, each core
+ * The small cores parked (park_small, on by default): the eight-core phone with cores 0 to 3 small, each core
  * as busy as fake_busy_pct says, and the parking thread looking every 0.4 ms (fake_delay_divisor 20). Without
  * cpufreq=1: parking touches no clock.
  */
@@ -543,7 +543,7 @@ parking_phone(const char *arguments, unsigned small)
 static void
 small_cores_parked(void)
 {
-	parking_phone("park_small=1", 0x0f);
+	parking_phone("", 0x0f);
 	WAIT_FOR(recommended() == 0xf0, 1000);
 	CHECK(recommended() == 0xf0, "the big ones only: %#x", recommended());
 	big_cores_busy(95);
@@ -562,7 +562,7 @@ small_cores_parked(void)
 static void
 small_cores_kept_parked(void)
 {
-	parking_phone("park_small=1", 0x0f);
+	parking_phone("", 0x0f);
 	WAIT_FOR(recommended() == 0xf0, 1000);
 	big_cores_busy(95);
 	fake_busy_pct[7] = 20;
@@ -570,11 +570,11 @@ small_cores_kept_parked(void)
 	CHECK(recommended() == 0xf0, "a big core has room: still parked: %#x", recommended());
 }
 
-/* by default: never parked */
+/* park_small=0: never parked; and its sysctl */
 static void
 small_cores_not_parked(void)
 {
-	parking_phone("", 0x0f);
+	parking_phone("park_small=0", 0x0f);
 	usleep(200000);
 	CHECK(recommended() == ~0u, "the scheduler never told: %#x", recommended());
 	park_wanted = 1;                        /* (its sysctl) */
@@ -625,7 +625,7 @@ classes_not_placed_if_asked(void)
 static void
 nothing_to_park(void)
 {
-	parking_phone("park_small=1", 0);
+	parking_phone("", 0);
 	usleep(200000);
 	CHECK(recommended() == ~0u, "the scheduler never told: %#x", recommended());
 }

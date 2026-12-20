@@ -8,7 +8,7 @@ beside the code, so the file named in each heading has the full explanation.
 - Pass them with `--boot-arg NAME=VALUE` to the boot tool, or in the loader's command line.
 - An argument that is not given leaves its feature off unless the text says otherwise: drivers of a phone's
   hardware do nothing until asked.
-- 26 arguments have no comment naming them yet and show "—".
+- 26 arguments have no comment naming them yet and show "â€”".
 - To document an argument, write a comment with `name=` in it next to where it is read, then run `make docs`.
 - Apple's own boot arguments (`debug=`, `serial=`, `-v` ...) work as in any XNU and are not listed.
 
@@ -69,8 +69,8 @@ beside the code, so the file named in each heading has the full explanation.
 | Argument | What the source says |
 | --- | --- |
 | `buttons` | Only with boot-arg buttons=1, on a board that lists "buttons-pmic": where the arbiter is comes from the SoC file (spmi { }), which peripherals the keys are on from the board file (buttons { }). |
-| `buttons_irq` | — |
-| `buttons_steps` | buttons_steps=N stops after the first N: 1 map the arbiter and read its version (the first access to that block) 2 find the channels of the two peripherals (reads of the arbiter's tables) 3 ask each peripheral what it is (the first transfers on the bus) 4 read how the keys' inputs are set up, and wh… |
+| `buttons_irq` | â€” |
+| `buttons_steps` | buttons_steps=N stops after the first N: 1 map the arbiter and read its version (the first access to that block) 2 find the channels of the two peripherals (reads of the arbiter's tables) 3 ask each peripheral what it is (the first transfers on the bus) 4 read how the keys' inputs are set up, and whâ€¦ |
 | `touchscreen` | touchscreen=1, with no buttons= given: the keys too. |
 
 ### `bsd/dev/board/drivers.c`
@@ -89,7 +89,7 @@ beside the code, so the file named in each heading has the full explanation.
 
 | Argument | What the source says |
 | --- | --- |
-| `ft5x06_steps` | ft5x06_steps=N stops after the first N, and what was powered for them is powered off again: 1 the pins as they were found (reads of the pin controller only) 2 the chip held in reset and its supplies switched on (RPMh, the analog supply's pin) 3 the reset let go, and the chip waited for 4 its mode, i… |
+| `ft5x06_steps` | ft5x06_steps=N stops after the first N, and what was powered for them is powered off again: 1 the pins as they were found (reads of the pin controller only) 2 the chip held in reset and its supplies switched on (RPMh, the analog supply's pin) 3 the reset let go, and the chip waited for 4 its mode, iâ€¦ |
 | `ft5x06_trace` | ft5x06_trace=1: the first 40 touches' positions as the controller gives them, in the log. |
 | `touch_flip` | touch_flip=N bit 0 mirrors the touches left to right, bit 1 top to bottom (as the other touch drivers) |
 | `touchscreen` | touchscreen=-1 only looks: the pins as the firmware left them, and the identity read if the chip answers as it was left (unpowered or held in reset it does not, which is said). |
@@ -107,7 +107,7 @@ beside the code, so the file named in each heading has the full explanation.
 
 | Argument | What the source says |
 | --- | --- |
-| `touch_fast_us` | — |
+| `touch_fast_us` | â€” |
 | `touch_flip` | touch_flip: 1 = mirror left-right, 2 = mirror top-bottom |
 | `touch_lat` | With touch_lat=1 a line for every report read ("tl: c before US seen US read US": the look before, the look that found the line low, the report read), for measuring how long a touch takes to show (tools/latency.py). |
 | `touch_poll_us` | touch_poll_us=N: every N microseconds instead of 8000). |
@@ -122,14 +122,14 @@ beside the code, so the file named in each heading has the full explanation.
 | `gyro_hid` | gyro_hid=0 the accelerometer's samples are given as ever, but the gyroscope is not switched on: it stays powered down (CTRL2_G as the reset leaves it, 0), hw.sensors.gyro stays 0, no sample carries rates and backboardd's library makes no gyroscope service. |
 | `motion_hid` | motion_hid=0 the samples themselves are not given to Darwin's motion stack: hw.sensors.motion stays 0 and backboardd's library makes no accelerometer service; the orientation is given as ever. |
 | `orientation_hid` | orientation_hid=0 the orientation is followed and said all the same, but Darwin is not given it: hw.sensors.hid stays 0, backboardd's library makes no orientation service, and only the log hears of a turn, as before there was such a service. |
-| `sensors` | sensors=2 ... and, the identity being the LSM6DSO's, the chip reset (CTRL3_C), its output kept whole while it is read and the register address counting up across a read (BDU, IF_INC), and the accelerometer switched on at 104 Hz and the board's range (CTRL1_XL; the gyroscope too only for Darwin's mot… |
+| `sensors` | sensors=2 ... and, the identity being the LSM6DSO's, the chip reset (CTRL3_C), its output kept whole while it is read and the register address counting up across a read (BDU, IF_INC), and the accelerometer switched on at 104 Hz and the board's range (CTRL1_XL; the gyroscope too only for Darwin's motâ€¦ |
 
 ### `bsd/dev/board/input.c`
 
 | Argument | What the source says |
 | --- | --- |
 | `tl_console` | tl_console=1: into the kernel's console as well. |
-| `touch_lat` | touch_lat=1: for measuring how long a touch takes to reach the panel, a line for every sample posted ("tl: p TYPE FINGER X Y at US", the time in microseconds of mach_absolute_time), to be matched with the window server's lines about reading it (userland/src/inject.c), drawing (eagl.c) and the displa… |
+| `touch_lat` | touch_lat=1: for measuring how long a touch takes to reach the panel, a line for every sample posted ("tl: p TYPE FINGER X Y at US", the time in microseconds of mach_absolute_time), to be matched with the window server's lines about reading it (userland/src/inject.c), drawing (eagl.c) and the displaâ€¦ |
 
 ### `bsd/dev/board/ssc.c`
 
@@ -149,7 +149,7 @@ beside the code, so the file named in each heading has the full explanation.
 | --- | --- |
 | `fb_gpu` | fb_gpu=2: as the default, and the 2D engine's TPL1_2D_SRC_CNTL written for each present (turnip does; see below) |
 | `gpu_cached` | freedreno; boot-arg gpu_cached=1 makes them ordinary memory, pushed out of the cache whenever the GPU is given something to do: see submit()). |
-| `gpu_client_snapshot` | gpu_client_snapshot, default 1) The pixels as they are now, copied into memory of the GPU's own, rather than the program's pages themselves: iconservicesagent hands the window server an icon made around its own memory and then draws the next picture -- a label -- into that same memory, and the icons… |
+| `gpu_client_snapshot` | gpu_client_snapshot, default 1) The pixels as they are now, copied into memory of the GPU's own, rather than the program's pages themselves: iconservicesagent hands the window server an icon made around its own memory and then draws the next picture -- a label -- into that same memory, and the iconsâ€¦ |
 | `gpu_fair_ms` | gpu_fair_ms=N: the GPU has one ring and no preemption, so a program that hands it frame after frame (the wallpaper's 40-55 ms ones, widgets) has the window server's frames wait behind all of them. |
 | `gpu_irq_wait` | gpu_irq_wait=0: keep polling even with gpu_irq=1 (default 1: sleep on completion interrupts). |
 | `gpu_keep` | gpu_keep=0 (a test): none kept; gpu_keep=2: kept ones cleared when given again |
@@ -174,22 +174,22 @@ beside the code, so the file named in each heading has the full explanation.
 | `fb_queue` | By default two frames may wait (boot-arg fb_queue=1: one, as before): CoreAnimation draws on a clock of its own, and a SwapEnd held past its next tick makes that tick late, the clock going on from there (rc.jobs.fps: 28% of the frames over 16.7 ms with two, 33% with one). |
 | `fb_scan` | The panel's own refresh (boot-arg fb_scan, on by default; bsd/dev/board/adreno.c says where it is read from). |
 | `fb_scan_lead` | fb_scan_lead=US: the first lead from a frame's start to its target, 1000 to 8000 microseconds (default 2000) |
-| `fb_scanout` | fb_scanout (1 by default, with flipping): a frame that is the window server's one surface over the whole display, made in one piece for it (MiniIOSurfaceSetScanout), is not copied at all -- the pipe fetches the surface itself and its scaler stretches it to the panel, as Android's display driver show… |
+| `fb_scanout` | fb_scanout (1 by default, with flipping): a frame that is the window server's one surface over the whole display, made in one piece for it (MiniIOSurfaceSetScanout), is not copied at all -- the pipe fetches the surface itself and its scaler stretches it to the panel, as Android's display driver showâ€¦ |
 | `fb_small` | fb_small=0: the drawers anywhere, as before. |
 | `fb_threads` | fb_threads=N (1 to 8): so many processors scale a frame onto the panel together (see drawRows()). |
 | `fb_video` | fb_video=0: a video's layer (two planes, '420v' or '420f') drawn by the processors as before (fb_yuv). |
-| `fb_yuv` | fb_yuv=1: a swap layer of two planes ('420f', '420v': a video's frames, the camera's preview) is drawn as well, under the others, and the four-byte layers drawn after it in that swap are laid over it by their alpha (premultiplied, as CoreAnimation renders them). iOS hands a video to the display as a… |
+| `fb_yuv` | fb_yuv=1: a swap layer of two planes ('420f', '420v': a video's frames, the camera's preview) is drawn as well, under the others, and the four-byte layers drawn after it in that swap are laid over it by their alpha (premultiplied, as CoreAnimation renders them). iOS hands a video to the display as aâ€¦ |
 | `fbheight` | fbwidth= and fbheight= change the size reported (0: the panel's). |
 | `fbscale` | fbscale=N: the same points drawn at N pixels a point instead of the iPhone's own scale (fbscale=2 on an iPhone X's 375 x 812 points). |
 | `fbtrace` | fbtrace=N: log the first N calls of every selector (default 3). |
 | `fbwidth` | fbwidth= and fbheight= change the size reported (0: the panel's). |
-| `metal` | With boot-arg metal=1 the service names our Metal plug-in from the start: MetalPluginName "HakiosMetal", MetalPluginClassName "ArcturusDevice" (graphics/arcturus/runtime/ArcturusEngineCA.m, installed as /System/Library/Extensions/HakiosMetal.bundle), and a program that asks Metal for a device gets o… |
-| `rec_mb` | rec_secs=N [rec_start=S] [rec_mb=M]: from S seconds after the first frame, for N seconds, every frame that is shown is also kept -- one pixel of every REC_STEP in each direction, three bytes a pixel -- in a piece of memory of M megabytes (default 480, which is 520 frames) that is left in place when… |
+| `metal` | With boot-arg metal=1 the service names our Metal plug-in from the start: MetalPluginName "HakiosMetal", MetalPluginClassName "ArcturusDevice" (graphics/arcturus/runtime/ArcturusEngineCA.m, installed as /System/Library/Extensions/HakiosMetal.bundle), and a program that asks Metal for a device gets oâ€¦ |
+| `rec_mb` | rec_secs=N [rec_start=S] [rec_mb=M]: from S seconds after the first frame, for N seconds, every frame that is shown is also kept -- one pixel of every REC_STEP in each direction, three bytes a pixel -- in a piece of memory of M megabytes (default 480, which is 520 frames) that is left in place whenâ€¦ |
 | `rec_ring` | rec_ring=1: when the memory is full the recording does not stop but goes on over its oldest frames, so that what it holds at the end is the last of the run: for something that happens once in a long session, the run is ended right after it (five fingers) and the frames before it are there. |
-| `rec_secs` | rec_secs=N [rec_start=S] [rec_mb=M]: from S seconds after the first frame, for N seconds, every frame that is shown is also kept -- one pixel of every REC_STEP in each direction, three bytes a pixel -- in a piece of memory of M megabytes (default 480, which is 520 frames) that is left in place when… |
-| `rec_start` | rec_secs=N [rec_start=S] [rec_mb=M]: from S seconds after the first frame, for N seconds, every frame that is shown is also kept -- one pixel of every REC_STEP in each direction, three bytes a pixel -- in a piece of memory of M megabytes (default 480, which is 520 frames) that is left in place when… |
+| `rec_secs` | rec_secs=N [rec_start=S] [rec_mb=M]: from S seconds after the first frame, for N seconds, every frame that is shown is also kept -- one pixel of every REC_STEP in each direction, three bytes a pixel -- in a piece of memory of M megabytes (default 480, which is 520 frames) that is left in place whenâ€¦ |
+| `rec_start` | rec_secs=N [rec_start=S] [rec_mb=M]: from S seconds after the first frame, for N seconds, every frame that is shown is also kept -- one pixel of every REC_STEP in each direction, three bytes a pixel -- in a piece of memory of M megabytes (default 480, which is 520 frames) that is left in place whenâ€¦ |
 | `rec_step` | rec_step=N (2 to 8, default 3) keeps one pixel of every N instead of 3: N = 4 holds 1.8 times as many frames, 6 four times. |
-| `touch_lat` | touch_lat=1: a line for every swap handed over ("tl: s ID at US") and for every frame put on the panel ("tl: v ID ready US shown US done US": the GPU done with it, its beat come, the pixels in the panel's memory), in microseconds of mach_absolute_time, for measuring how long a touch takes to show (t… |
+| `touch_lat` | touch_lat=1: a line for every swap handed over ("tl: s ID at US") and for every frame put on the panel ("tl: v ID ready US shown US done US": the GPU done with it, its beat come, the pixels in the panel's memory), in microseconds of mach_absolute_time, for measuring how long a touch takes to show (tâ€¦ |
 
 ### `iokit/Kernel/MiniIOSurface.cpp`
 
@@ -207,7 +207,7 @@ beside the code, so the file named in each heading has the full explanation.
 | --- | --- |
 | `battery` | The battery, as the phone's resident UEFI reports it (feature battery-uefi). |
 | `battery_shared_pa` | battery_shared_pa=ADDRESS: the page the loader shares the charger's state in (the loader gives it) |
-| `battery_shown` | battery_shown=N (a test): iOS is shown N percent whatever the cell says, the rest (voltage, current, the charger, the temperature) as it is -- for iOS's own low-battery alert at 19, an alert to look at on purpose (the Metal plug-in's binning once left one out of most frames while a finger moved on i… |
+| `battery_shown` | battery_shown=N (a test): iOS is shown N percent whatever the cell says, the rest (voltage, current, the charger, the temperature) as it is -- for iOS's own low-battery alert at 19, an alert to look at on purpose (the Metal plug-in's binning once left one out of most frames while a finger moved on iâ€¦ |
 | `battery_time` | battery_time=0: nothing is averaged and nothing of it is said to Darwin, whose power source is then as it was before this (no TimeRemaining, AvgTimeToEmpty or AvgTimeToFull at all). |
 
 ### `bsd/dev/board/bench.c`
@@ -226,8 +226,8 @@ beside the code, so the file named in each heading has the full explanation.
 | `gov_hint_pct` | gov_hint_pct=N and sysctl kern.hakios.gov_hint_pct: another floor while the interface moves, 0 to 100 -- for an A/B in one boot, the governor taking a change at its next look) |
 | `l3` | The L3 cache's clock, for a look (boot-arg l3=1: raised to its top row; l3_probe=1: its table, the block's words that are not 0, and a load chasing through 2 MB -- past L2, inside L3 -- before and after). |
 | `l3_probe` | The L3 cache's clock, for a look (boot-arg l3=1: raised to its top row; l3_probe=1: its table, the block's words that are not 0, and a load chasing through 2 MB -- past L2, inside L3 -- before and after). |
-| `llcc` | llcc=1: a look (the block's version, its banks, each slice's attributes and state); llcc=2: the processors' slice (1) and the one of the SMMU's table walks (13) programmed as Linux does and activated, the GPU's two (11, 12) programmed only (activating those is the GPU's own business), and a load cha… |
-| `park_small` | The small cores parked while the big ones have room (boot-arg park_small=1, sysctl kern.hakios.park_small; not by default since qos_place, which keeps the interface on the fast cores and leaves the small ones for the rest). |
+| `llcc` | llcc=1: a look (the block's version, its banks, each slice's attributes and state); llcc=2: the processors' slice (1) and the one of the SMMU's table walks (13) programmed as Linux does and activated, the GPU's two (11, 12) programmed only (activating those is the GPU's own business), and a load chaâ€¦ |
+| `park_small` | The small cores parked while the big ones have room (boot-arg park_small=0, sysctl kern.hakios.park_small: not). |
 | `qos_place` | Which cores a thread is for (boot-arg qos_place=N, sysctl kern.hakios.qos_place). |
 | `thermal` | Not with thermal=2, which holds the rows back itself. |
 
@@ -272,7 +272,7 @@ beside the code, so the file named in each heading has the full explanation.
 | Argument | What the source says |
 | --- | --- |
 | `epoch` | says what time it was then -- the boot-arg epoch= (seconds since 1970, put there by the host scripts) or, failing that, the property boot-epoch of /chosen (the loader, from the firmware's clock) -- and the kernel's own timer counts from there. |
-| `iokit_busy` | iokit_busy=S: S seconds after this, the services that are still busy -- matching, starting or waiting -- with their busy count, and the registry root's. iOS's configd makes the network's default configuration only once the registry is quiet (its InterfaceNamer waits up to 300 s otherwise); this says… |
+| `iokit_busy` | iokit_busy=S: S seconds after this, the services that are still busy -- matching, starting or waiting -- with their busy count, and the registry root's. iOS's configd makes the network's default configuration only once the registry is quiet (its InterfaceNamer waits up to 300 s otherwise); this saysâ€¦ |
 | `machine_name` | machine_name=0: the plain "arm64" this used to be.) |
 | `syssleep` | syssleep: 1 (the default) the system sleeps by suspending to idle (sleepKernel()); 2 Apple's way, every processor but the boot one switched off and that one waiting in psci_smp.c (IOCPUSleepKernel()); 0 not at all (iokit/Kernel/IOPMrootDomain.cpp). |
 
@@ -280,7 +280,7 @@ beside the code, so the file named in each heading has the full explanation.
 
 | Argument | What the source says |
 | --- | --- |
-| `syssleep` | hakios: the system sleeps, in one of two ways (GenericARMPE::sleepKernel()), boot-arg syssleep: 1, the default: suspend to idle in place of IOCPUSleepKernel(), which with one processor came straight back out, again and again, and with more than one stopped for good, waiting for a processor to go tha… |
+| `syssleep` | hakios: the system sleeps, in one of two ways (GenericARMPE::sleepKernel()), boot-arg syssleep: 1, the default: suspend to idle in place of IOCPUSleepKernel(), which with one processor came straight back out, again and again, and with more than one stopped for good, waiting for a processor to go thaâ€¦ |
 
 ### `osfmk/arm64/psci_smp.c`
 
@@ -298,12 +298,12 @@ beside the code, so the file named in each heading has the full explanation.
 | `adsp_apr_wait` | adsp_apr_wait=N: for how many seconds (default 10) the core service is asked whether the audio services are up |
 | `adsp_irq` | adsp_irq=0: never taken (the millisecond look). |
 | `adsp_listen` | adsp_listen=N: for how many seconds (default 3) the services the DSP tells of are written down |
-| `adsp_new` | More boot-args: adsp_new=K (steps K on have not been seen to work, and wait adsp_pause=MS after each announcement, default 2200: what the loader needs to note the end of the log), adsp_wait=S (how long step 7 watches for "up", default 10), adsp_keep=1, adsp_again=1, adsp_return=1 (back to the loader… |
-| `adsp_pause` | More boot-args: adsp_new=K (steps K on have not been seen to work, and wait adsp_pause=MS after each announcement, default 2200: what the loader needs to note the end of the log), adsp_wait=S (how long step 7 watches for "up", default 10), adsp_keep=1, adsp_again=1, adsp_return=1 (back to the loader… |
+| `adsp_new` | More boot-args: adsp_new=K (steps K on have not been seen to work, and wait adsp_pause=MS after each announcement, default 2200: what the loader needs to note the end of the log), adsp_wait=S (how long step 7 watches for "up", default 10), adsp_keep=1, adsp_again=1, adsp_return=1 (back to the loaderâ€¦ |
+| `adsp_pause` | More boot-args: adsp_new=K (steps K on have not been seen to work, and wait adsp_pause=MS after each announcement, default 2200: what the loader needs to note the end of the log), adsp_wait=S (how long step 7 watches for "up", default 10), adsp_keep=1, adsp_again=1, adsp_return=1 (back to the loaderâ€¦ |
 | `adsp_step` | adsp_step=N performs steps 1 to N and stops; as with wifi_step, a step says what it is about to touch before it touches it, and a step that does not find what it needs ends the sequence. adsp=1 is all of them, on a thread beside the system's start. |
 | `adsp_wait` | each announcement, default 2200: what the loader needs to note the end of the log), adsp_wait=S (how long step 7 watches for "up", default 10), adsp_keep=1, adsp_again=1, adsp_return=1 (back to the loader when the steps are over). |
 | `audio_wait` | audio_wait=S: pause this many seconds (+15) before starting the sound path (for testing) |
-| `battmgr` | The properties' numbers are this phone's firmware's, read with battmgr=2 and checked against what Android shows at the same moment (dumpsys battery, /sys/class/power_supply/battery): up to 9 they are those of Linux's qcom_battmgr.c (sm8350), from there on one more property comes before the temperatu… |
+| `battmgr` | The properties' numbers are this phone's firmware's, read with battmgr=2 and checked against what Android shows at the same moment (dumpsys battery, /sys/class/power_supply/battery): up to 9 they are those of Linux's qcom_battmgr.c (sm8350), from there on one more property comes before the temperatuâ€¦ |
 | `battmgr_charge` | (battmgr_charge=0: not); nothing above 2000 mA is written. |
 | `battmgr_plug` | battmgr_plug=MS: the port looked at every MS milliseconds instead (100 to 5000); battmgr_plug=0: the rounds alone, as before. |
 | `battmgr_sink` | OTG off, as Android's oplus charger code does (battmgr_sink=0: not), and set again if it reads a source - it keeps the input limit at about 1 A until the operating system raises it, and a phone running iOS takes about that much itself: the battery stays where it is. |
@@ -321,14 +321,14 @@ beside the code, so the file named in each heading has the full explanation.
 
 | Argument | What the source says |
 | --- | --- |
-| `cam` | sensors, modes and frame headers are cam=5's, from the same tables in fw/, but nothing of the phone is touched: the frames are a colour chart made here -- eight bars (white, beige, red, yellow, green, cyan, blue, 18 % grey) over a grey ramp -- in RAW10 in the sensor's own Bayer order, as bright as t… |
+| `cam` | sensors, modes and frame headers are cam=5's, from the same tables in fw/, but nothing of the phone is touched: the frames are a colour chart made here -- eight bars (white, beige, red, yellow, green, cyan, blue, 18 % grey) over a grey ramp -- in RAW10 in the sensor's own Bayer order, as bright as tâ€¦ |
 | `cam_after` | cam_after=N: how many seconds after the start the camera is looked at (default 20: the system up first) |
 | `cam_fake` | cam_fake=1 (with cam=5; for QEMU): /dev/hakios-camera without the phone's camera. |
 | `cam_fake_fps` | cam_fake_fps: frames a second (default 5: QEMU's processor is slow). |
 | `cam_frames` | cam_frames=N: how many frames are taken, 1 to 300 (default 8) |
 | `cam_gain` | LINES, cam_gain=N (OV02B10: 0x22, 16 is 1x; |
 | `cam_keep_mb` | Memory in one piece for the host (cam_keep_mb, default 24: a 12-megapixel NV12 picture of cam=5, or two frames of cam=3 and cam=4 up to 12 MB each), taken now, while the system's memory still is in large pieces. |
-| `cam_mode` | table ("resN": boot-arg cam_mode=N, or the mode with the fewest pixels: the macro's 1600x1200 RAW10 on one lane at 665.6 Mbit/s, 30 frames a second; the wide one's 1920x1080 RAW10 on three C-PHY trios at 3.11 Gbit/s each, 120 frames a second); the sensor's CSIPHY, CSID-lite 0's RX from that PHY and… |
+| `cam_mode` | table ("resN": boot-arg cam_mode=N, or the mode with the fewest pixels: the macro's 1600x1200 RAW10 on one lane at 665.6 Mbit/s, 30 frames a second; the wide one's 1920x1080 RAW10 on three C-PHY trios at 3.11 Gbit/s each, 120 frames a second); the sensor's CSIPHY, CSID-lite 0's RX from that PHY andâ€¦ |
 | `cam_pattern` | The OV02B10's own colour bars (cam_pattern=1) are still taken for GBRG, as before: the module file says nothing of them. |
 | `cam_sensor` | cam_sensor=NAME picks one by its name in the board (the start of it, up to a dash, will do: "ultra"); without it, the board's test-sensor, and for cam=5 its darwin-sensor (the back camera; darwin-front, the front one). |
 | `cam_settle` | cam_settle=N sets it instead. |
@@ -363,7 +363,7 @@ beside the code, so the file named in each heading has the full explanation.
 
 | Argument | What the source says |
 | --- | --- |
-| `haptic` | haptic=5 ... configured and loaded as for 3, and instead of the effect the motor for Darwin until the run ends: what Darwin plays on its "Actuator" device (the HAL plug-in's, components/audio/audio_plugin.c: the system's feedbacks and vibrations, CoreHaptics' patterns, UIKit's feedbacks) is written… |
+| `haptic` | haptic=5 ... configured and loaded as for 3, and instead of the effect the motor for Darwin until the run ends: what Darwin plays on its "Actuator" device (the HAL plug-in's, components/audio/audio_plugin.c: the system's feedbacks and vibrations, CoreHaptics' patterns, UIKit's feedbacks) is writtenâ€¦ |
 | `haptic_effect` | and one short effect played (haptic_effect=N, default 1: Android's effect 0) |
 | `haptic_settle` | haptic_settle=N: how much of Darwin's waveform, in frames at 48 kHz, is heard before a tap starts (its loudness says the tap's gain); 256 (5.3 ms of waveform) unless said. 0: by the clock only, SETTLE_US after the waveform's first write. |
 | `haptic_tap_gain` | haptic_tap_gain=N with 5: every tap at this one gain (1..0x80, Android's; more is taken as 0x80), whatever Darwin's loudness, and as the shortest of Android's short waveforms (1..10, by their lengths in the file), started as soon as Darwin's waveform is heard. 0, the default: taps as above. |
@@ -379,7 +379,7 @@ beside the code, so the file named in each heading has the full explanation.
 | `mic_hold` | mic_hold=MS (a test): after each step that left the phone reset on the 10 Pro once (the codec out of reset, the LPASS's votes), that long with a line every 100 ms -- the last one says how long the phone lived on |
 | `mic_input` | mic_input=N: TX SMIC MUX1's input (1 SWR_MIC0, Android's; 0 ZERO, a test) |
 | `mic_main` | clipped tone at about the bus clock / 560, whatever the microphone hears (mic_main=1 shows it). |
-| `mic_secs` | The main microphone listened to for mic_secs seconds (default 10, at most 600) the way Android records from it: the codec set up as wcd938x_bind() and wcd938x_init_reg() set it up (its interrupts as edges, the mic biases' 2750 mV, its bias and sleep registers); the DSP's side (a stream read through… |
+| `mic_secs` | The main microphone listened to for mic_secs seconds (default 10, at most 600) the way Android records from it: the codec set up as wcd938x_bind() and wcd938x_init_reg() set it up (its interrupts as edges, the mic biases' 2750 mV, its bias and sleep registers); the DSP's side (a stream read throughâ€¦ |
 | `mic_slow` | mic_slow=1 (a test): every access to a block said before it is made, and a quarter of a second for the USB log to carry it away -- an access that hangs the bus resets the phone at once, and then this is its last line |
 | `mic_tap` | mic_tap=1 with haptic=5 (the vibration motor from 2 s to 3 s of listening, once in a run: the motor's 175.5 Hz in the samples) |
 | `mic_test` | the mic biases: the codec's clocks for them once, then each microphone's (mic_test=1: not switched on) |
@@ -390,7 +390,7 @@ beside the code, so the file named in each heading has the full explanation.
 | --- | --- |
 | `sound` | unless boot-arg sound=N asks for it, with adsp=1 (board/adsp.c), which starts the DSP and calls hakios_sound_dsp_up() once its audio services are up. |
 | `sound_below` | and holds back as it would there -- with sound_below=720 (the amplifiers at -90 dB) what it does at the loudest can be seen in the log and the recording without a sound. |
-| `sound_gain` | sound_gain eighths of a dB of gain (default and most 96, 12 dB: Darwin's own processing keeps its top that far under full scale), a high-pass filter, three averages of the power at the speakers and a peak limiter. sound_guard_as=N, for a test: the guard reckons the amplifiers N eighths of a dB under… |
+| `sound_gain` | sound_gain eighths of a dB of gain (default and most 96, 12 dB: Darwin's own processing keeps its top that far under full scale), a high-pass filter, three averages of the power at the speakers and a peak limiter. sound_guard_as=N, for a test: the guard reckons the amplifiers N eighths of a dB underâ€¦ |
 | `sound_guard_as` | sound_guard_as=N, for a test: the guard reckons the amplifiers N eighths of a dB under Android's level (louder than they are) and holds back as it would there -- with sound_below=720 (the amplifiers at -90 dB) what it does at the loudest can be seen in the log and the recording without a sound. |
 | `sound_idle` | sound_idle=S: idle seconds before stopping AR graph (0: never) |
 | `sound_pause` | sound_pause=MS: the pause after each step is said, for the loader to note it (default 1000; 0: none) |
@@ -406,7 +406,7 @@ beside the code, so the file named in each heading has the full explanation.
 
 | Argument | What the source says |
 | --- | --- |
-| `torch` | torch=3 ... no light at the start; the light for Darwin until the run ends: /dev/hakios-torch takes a level of 0 to 1000 (a 32-bit number; thousandths of Android's current, 0 off) and the module is set to it -- never above the board's torch-ma; a read gives what is lit now, then the level a photogra… |
+| `torch` | torch=3 ... no light at the start; the light for Darwin until the run ends: /dev/hakios-torch takes a level of 0 to 1000 (a 32-bit number; thousandths of Android's current, 0 off) and the module is set to it -- never above the board's torch-ma; a read gives what is lit now, then the level a photograâ€¦ |
 | `torch_max_s` | Limits, whatever asks: Android's current at most; with the boot-arg torch_max_s=N (1 to 3600), the light on for N s at a time at most, after which it stays off until it is asked for anew (0, then more). |
 | `torch_secs` | The light on once at Android's torch current for torch_secs (default 2), then off, every write read back |
 
@@ -455,8 +455,8 @@ beside the code, so the file named in each heading has the full explanation.
 
 | Argument | What the source says |
 | --- | --- |
-| `bt` | Levels, boot-arg bt=N: -1 reads and says (the engine, its clocks and their preset rates, the pins, the supplies in the command database), nothing written; 1 powers the controller, reads its version, and powers it down at the run's end; 2 does all of it and hands the controller to Darwin. bt_fw=0 han… |
-| `bt_baud` | The UART at 3.2 Mbit/s from the version on (bt_baud=115200: not), as Linux's hci_qca.c (qca_set_speed) has it for the WCN6750: the controller told (0xfc48, the speed's number), the host's RFR line held "not ready" while the speed changes so that nothing comes at the old one, the command sent whole a… |
+| `bt` | Levels, boot-arg bt=N: -1 reads and says (the engine, its clocks and their preset rates, the pins, the supplies in the command database), nothing written; 1 powers the controller, reads its version, and powers it down at the run's end; 2 does all of it and hands the controller to Darwin. bt_fw=0 hanâ€¦ |
+| `bt_baud` | The UART at 3.2 Mbit/s from the version on (bt_baud=115200: not), as Linux's hci_qca.c (qca_set_speed) has it for the WCN6750: the controller told (0xfc48, the speed's number), the host's RFR line held "not ready" while the speed changes so that nothing comes at the old one, the command sent whole aâ€¦ |
 | `bt_fw` | bt_fw=0 hands it over as its ROM runs, without the firmware. |
 | `bt_nvm` | bt_nvm=N: 1 (the default) the NVM made fit (bt_qca_nvm_fit); 2 the same with its deep sleep (tag 27) left as the phone's file has it; 0 no NVM at all, the controller on its patch's defaults -- for finding what of the controller's configuration the Wi-Fi of the same chip minds. |
 | `bt_nvm_file` | bt_nvm_file=NAME: another NVM of fw/ in its place (a bisection of what of it the Wi-Fi of the same chip minds) |
@@ -478,7 +478,7 @@ beside the code, so the file named in each heading has the full explanation.
 | `modem` | modem_step=N performs steps 1 to N and stops; modem=1 is all of them, on a thread beside the system's start, and the modem stays on, its network state asked every two seconds. |
 | `modem_apn` | modem_apn=NAME: a session to that APN instead of the default profile. |
 | `modem_buffer` | (The RMTFS buffer has its own argument, modem_buffer.) |
-| `modem_data_wait` | — |
+| `modem_data_wait` | â€” |
 | `modem_ipa` | Off unless modem_ipa=1 (valid, off) or 3 (on): with the entry the run of 23 October hung. |
 | `modem_ipa_fw` | modem_ipa_fw=0 leaves it out. |
 | `modem_ipa_fw_at` | modem_ipa_fw_at=ADDRESS chooses (0x8b700000 allows 0x1a000). |
@@ -490,18 +490,18 @@ beside the code, so the file named in each heading has the full explanation.
 | `modem_new` | More boot-args: modem_new=K, modem_pause=MS, |
 | `modem_online` | 11 talks QMI: DMS "operating mode online" (modem_online=0: not), then NAS "serving system" and "signal info" every second for modem_nas_wait seconds (default 30), or until the modem says it is registered and how strong the signal is |
 | `modem_pause` | More boot-args: modem_new=K, modem_pause=MS, |
-| `modem_rmtfs_delay` | — |
+| `modem_rmtfs_delay` | â€” |
 | `modem_step` | modem_step=N performs steps 1 to N and stops; modem=1 is all of them, on a thread beside the system's start, and the modem stays on, its network state asked every two seconds. |
 | `modem_wait` | modem_wait=S (step 7's watch, default 10), modem_listen=S (step 10, default 3), modem_again=1, |
-| `soc_cmd_db` | — |
-| `soc_imem` | — |
+| `soc_cmd_db` | â€” |
+| `soc_imem` | â€” |
 | `soc_ipa_fw` | on the first phone, something else on another SoC); soc_ipa_fw= overrides the name |
-| `soc_ipa_stream` | — |
-| `soc_ipa_stream_uc` | — |
-| `soc_mpss_mem` | — |
-| `soc_pas_ipa` | — |
-| `soc_pas_mpss` | — |
-| `soc_smem` | — |
+| `soc_ipa_stream` | â€” |
+| `soc_ipa_stream_uc` | â€” |
+| `soc_mpss_mem` | â€” |
+| `soc_pas_ipa` | â€” |
+| `soc_pas_mpss` | â€” |
+| `soc_smem` | â€” |
 
 ### `bsd/dev/board/net.c`
 
@@ -520,15 +520,15 @@ beside the code, so the file named in each heading has the full explanation.
 
 | Argument | What the source says |
 | --- | --- |
-| `wifi` | wifi=1 is all of it for whoever uses the phone: the steps that are needed (not the ones that only look), ath11k as step 15 for real, its station given to the rest of the kernel to ask (sys/board/sta.h: Darwin's Wi-Fi side does, through bsd/dev/board/apple80211.c), the network of fw/network joined if… |
+| `wifi` | wifi=1 is all of it for whoever uses the phone: the steps that are needed (not the ones that only look), ath11k as step 15 for real, its station given to the rest of the kernel to ask (sys/board/sta.h: Darwin's Wi-Fi side does, through bsd/dev/board/apple80211.c), the network of fw/network joined ifâ€¦ |
 | `wifi_again` | wifi_again=1 start the DSP although the one before it was shut down without having acknowledged a stop: THAT HAS RESET THE PHONE, twice of two |
 | `wifi_ask` | wifi_ask=1 step 14 also asks that service a question (its capabilities) and writes down the beginning of an answer |
-| `wifi_dirty` | A kernel that ends otherwise (or with wifi_dirty=1) leaves its match register for the stream valid, and a second one for the same stream is a conflict to the SMMU: the next kernel takes that one over, with its context, instead of adding one -- the stream sent to fault at once, as the tables it leads… |
+| `wifi_dirty` | A kernel that ends otherwise (or with wifi_dirty=1) leaves its match register for the stream valid, and a second one for the same stream is a conflict to the SMMU: the next kernel takes that one over, with its context, instead of adding one -- the stream sent to fault at once, as the tables it leadsâ€¦ |
 | `wifi_file` | wifi_file=0 with wifi=1: the network of fw/network is not joined at the start |
 | `wifi_fine` | wifi_fine=1 such a step waits like that before every single write and call |
 | `wifi_listen` | wifi_listen=S how long step 14 waits for the Wi-Fi firmware's service (default 3) |
 | `wifi_loud` | (wifi_loud=1 with it: nothing is kept back, for looking into a start that goes wrong.) The rest of this comment is about the steps one by one, wifi_step=N, which is how all this was found out. |
-| `wifi_lx` | With wifi_lx=2 and wifi_smmu=2, 100 words of ring set-up go into the registers of copy engines 0, 1, 2, 3, 4, 5 and 7 without an abort, 510 buffers are posted on each of the three receiving rings, and 9 ms later the firmware's first message is in a buffer of copy engine 2: HTC's "ready" (2 credits o… |
+| `wifi_lx` | With wifi_lx=2 and wifi_smmu=2, 100 words of ring set-up go into the registers of copy engines 0, 1, 2, 3, 4, 5 and 7 without an abort, 510 buffers are posted on each of the three receiving rings, and 9 ms later the firmware's first message is in a buffer of copy engine 2: HTC's "ready" (2 credits oâ€¦ |
 | `wifi_mac` | wifi_mac=A the radio's own address for the driver (hakios_wifi_radio_address() below; bench takes it from a file that is not in the repository) |
 | `wifi_new` | wifi_new=K steps K and later have not been seen to work (default: the last one) |
 | `wifi_pause` | wifi_pause=MS how long such a step waits after announcing a group of accesses (default 2200: the loader, watching from another core, notes the end of our log every two seconds, and after a silent reset that is all there is) |
@@ -550,7 +550,7 @@ beside the code, so the file named in each heading has the full explanation.
 | `wifi_join` | wifi_join=1 after the scan, join the network of wifi_ssid and wifi_psk (or of fw/network); default 1 when one is given |
 | `wifi_keep` | With wifi_keep it stays for wifid to join what it knows; only wifi_keep=0 takes it down, as after a successful chain. |
 | `wifi_mac` | wifi_mac=A an override of the radio's address, six hex bytes with colons (no group address, not zeros), used when the firmware has no valid per-radio address of its own: ath11k's order, then WMI READY's address, then a derived one |
-| `wifi_mhi_dump` | — |
+| `wifi_mhi_dump` | â€” |
 | `wifi_msi` | wifi_msi=1 one message-signalled interrupt vector instead of the 32 that are enabled before MHI powers up (lx_pci.c) |
 | `wifi_psk` | wifi_psk=PASS its WPA2 passphrase, 8 to 63 bytes; it is said in no line of any log |
 | `wifi_smmu` | and, on this path, wifi_smmu=translate (default) or bypass (a diagnosis: exact-SID bypass for SID 0x1c01), a string. |
@@ -605,7 +605,7 @@ beside the code, so the file named in each heading has the full explanation.
 | --- | --- |
 | `bootcpu` | With no loader core (no bootcpu= or ufs_native_write=1), only the data volume's window is written, through board/ufshc.c without touching the loader's mailbox; each BLOCK_OP_WRITE is flushed and read back before it returns. |
 | `ufs_bench` | ufs_bench=1: what one request through the loader costs, by size. |
-| `ufs_check` | ufs_check=1 reads, once at start, the partitions there are images of in the ROM's firmware-update/ (bluetooth, xbl, tz, ...) through the same path and prints an FNV-1a hash of as many bytes as each image has: tools/ufs-survey.py compares those with the images and with what the loader read itself bef… |
+| `ufs_check` | ufs_check=1 reads, once at start, the partitions there are images of in the ROM's firmware-update/ (bluetooth, xbl, tz, ...) through the same path and prints an FNV-1a hash of as many bytes as each image has: tools/ufs-survey.py compares those with the images and with what the loader read itself befâ€¦ |
 | `ufs_native` | ufs_native=1: through this kernel's own driver instead, its own transfer list in the controller for the run, if all is as expected; 2: only look; 3: a dry run -- the list in and out again, and in once more for the end of the run to take out, no command sent. |
 | `ufs_native_bench` | ufs_native_bench=1 (with ufs_native=1): what the flash gives with N reads in flight -- N threads each reading at random places of darwin, a size at a time -- MB/s and microseconds a read, for 1, 2, 4, 8, 16 and 31 threads. |
 | `ufs_native_check` | ufs_native_check=1: what this kernel's own driver reads is what the loader reads, byte for byte. |
@@ -613,21 +613,21 @@ beside the code, so the file named in each heading has the full explanation.
 | `ufs_shared_pa` | page (ufs_shared_pa=) with the table of partitions, a request and an answer, and a buffer; this driver writes a request -- which partition, which blocks -- and core 0 reads them with that driver's ReadBlocks into the buffer (xnuloader/loader.c, block_poll). |
 | `ufs_var_native` | Its writes through this kernel's own driver into that window alone (ufs_var_native=0 or |
 | `ufs_workers` | ufs_workers=N: the requests that do not wait (read-ahead) served by N threads of this driver's own, up to 16 (default 4); 0: each in the thread that asks, as before. |
-| `ufs_write` | With ufs_write=1 one character device alone takes writes -- /dev/rufs_darwin, the port's own partition -- and in it only whole blocks from UFS_WRITE_FIRST on, past the Darwin volume and both cryptexes that the build writes from the computer (tools/darwin-write.py); that is where the data volume of D… |
+| `ufs_write` | With ufs_write=1 one character device alone takes writes -- /dev/rufs_darwin, the port's own partition -- and in it only whole blocks from UFS_WRITE_FIRST on, past the Darwin volume and both cryptexes that the build writes from the computer (tools/darwin-write.py); that is where the data volume of Dâ€¦ |
 | `var_save_ms` | at most this long on the way out (var_save_ms=N) |
 
 ### `bsd/dev/board/ufshc.c`
 
 | Argument | What the source says |
 | --- | --- |
-| `ufs_auto_hibern8_ms` | — |
-| `ufs_clock_gating` | — |
+| `ufs_auto_hibern8_ms` | â€” |
+| `ufs_clock_gating` | â€” |
 | `ufs_native_buffer` | ufs_native_buffer=BYTES: each slot's buffer, whole blocks up to 4 MB (default 256 KB). |
 | `ufs_native_hang` | ufs_native_hang=N (a test of the loader's side): once N reads are done, the thread that has just rung a doorbell stops the kernel -- every processor spinning with interrupts off, this one included -- with reads in flight and this kernel's list in. |
 | `ufs_native_leave` | ufs_native_leave=1 (a test): the list left in at the end, for the loader |
 | `ufs_native_slots` | ufs_native_slots=N: how many slots carry reads, 1 to 31 (default 31). |
 | `ufs_native_spin` | ufs_native_spin=US: how long a waiter looks at its slot before it sleeps, at most 5000 (default 40) |
-| `ufs_power_down` | — |
+| `ufs_power_down` | â€” |
 
 ### `bsd/dev/board/virtio_blk.c`
 
@@ -657,7 +657,7 @@ beside the code, so the file named in each heading has the full explanation.
 
 | Argument | What the source says |
 | --- | --- |
-| `trace_attr` | hakios: boot-arg trace_attr=name[,name...] (p_comm) logs what such a process asks getattrlist, fgetattrlist and getattrlistbulk for and what it gets (common and extended-common attributes, options, the full path built for ATTR_CMN_FULLPATH): a newer userland asks for paths in ways this kernel may an… |
+| `trace_attr` | hakios: boot-arg trace_attr=name[,name...] (p_comm) logs what such a process asks getattrlist, fgetattrlist and getattrlistbulk for and what it gets (common and extended-common attributes, options, the full path built for ATTR_CMN_FULLPATH): a newer userland asks for paths in ways this kernel may anâ€¦ |
 
 ### `bsd/vfs/vfs_lookup.c`
 
@@ -672,7 +672,7 @@ beside the code, so the file named in each heading has the full explanation.
 
 | Argument | What the source says |
 | --- | --- |
-| `errtrace` | errtrace=NAME:ERRNO (hakios): every system call of a process named NAME that fails with ERRNO, said with its number and first four arguments -- which call it is that a daemon dies of ("Operation not supported by device" and no word of what was asked), to be made to work rather than the daemon kept f… |
+| `errtrace` | errtrace=NAME:ERRNO (hakios): every system call of a process named NAME that fails with ERRNO, said with its number and first four arguments -- which call it is that a daemon dies of ("Operation not supported by device" and no word of what was asked), to be made to work rather than the daemon kept fâ€¦ |
 | `systrace` | Bring-up aid: boot-arg systrace=1 logs every BSD system call that fails, |
 
 ### `bsd/dev/board/board.c`
@@ -685,7 +685,7 @@ beside the code, so the file named in each heading has the full explanation.
 
 | Argument | What the source says |
 | --- | --- |
-| `modem_ipa_data_trace` | — |
+| `modem_ipa_data_trace` | â€” |
 
 ### `bsd/dev/board/display_power.h`
 
@@ -735,12 +735,12 @@ beside the code, so the file named in each heading has the full explanation.
 
 | Argument | What the source says |
 | --- | --- |
-| `ddr_floor` | — |
-| `rpmh_cx_collapse` | — |
-| `rpmh_sets` | — |
-| `rpmh_sleep` | — |
-| `rpmh_sleep_arc` | — |
-| `rpmh_sleep_probe` | — |
+| `ddr_floor` | â€” |
+| `rpmh_cx_collapse` | â€” |
+| `rpmh_sets` | â€” |
+| `rpmh_sleep` | â€” |
+| `rpmh_sleep_arc` | â€” |
+| `rpmh_sleep_probe` | â€” |
 | `usb_sleep_vote` | usb_sleep_vote=0: USB's votes active-only, as before; 1 (default) the USB path's alone; 2 with the least DDR |
 
 ### `bsd/dev/board/tfa.c`
@@ -757,7 +757,7 @@ beside the code, so the file named in each heading has the full explanation.
 | `usb_net` | usb_net=1 (the loader leaves USB alone while the kernel owns its core: arch/arm64/boot/src/run.c). |
 | `usb_net_ip` | sys/board/net.h) as en2; it is given 192.168.7.2/24 here (usb_net_ip=, one uint32), the host 192.168.7.1/24 by hand. |
 | `usb_park` | ---- cable-out parking (usb_park=0/1/2; default 2 on soc-sleep) -------------------------------- |
-| `usb_park_trace` | — |
+| `usb_park_trace` | â€” |
 | `usb_phyguard` | usb_phyguard=1: the PHY's overrides watched and put back (usb { hsphy clkref }; phyguard_start()). |
 | `usb_stats` | usb_stats=1: the counters every 30 s. |
 
@@ -766,7 +766,7 @@ beside the code, so the file named in each heading has the full explanation.
 | Argument | What the source says |
 | --- | --- |
 | `applog` | Bring-up aid, boot-arg applog=1: what applications and other programs started without a terminal say is worth reading here. |
-| `exec_env` | exec_env=NAME:VAR=VALUE: one more environment variable for the programs of that file name -- for jobs whose definition is on the system image and cannot be changed from ours (bluetoothd's BT_HCI_TRANSPORT=H4: launchd took /usr/sbin/bluetoothd and its own job file whatever our LaunchDaemons said, run… |
+| `exec_env` | exec_env=NAME:VAR=VALUE: one more environment variable for the programs of that file name -- for jobs whose definition is on the system image and cannot be changed from ours (bluetoothd's BT_HCI_TRANSPORT=H4: launchd took /usr/sbin/bluetoothd and its own job file whatever our LaunchDaemons said, runâ€¦ |
 | `exec_log` | exec_log=NAME: the whole path each program of that file name is started from (which binary runs) |
 | `exec_swap` | exec_swap=NAME:PATH: a program of that file name is run from PATH instead -- for a job whose definition is on the system image (BlueTool: Apple's knows no Qualcomm chip, "result 10", run w83o2; ours, /hakios/bin/bluetool, answers for the chip the kernel brought up) |
 | `inject_print` | inject_print=1: and dyld says what it loads (does it take our library?) |
@@ -774,19 +774,19 @@ beside the code, so the file named in each heading has the full explanation.
 | `systrace` | Bring-up aid: with boot-arg systrace set, say which stage of an exec refused the image. |
 | `xpcproxy_idversion` | xpcproxy_idversion=1: a new version, as XNU. |
 
-### `bsd/kern/kern_newsysctl.c`
-
-| Argument | What the source says |
-| --- | --- |
-| `trace_sysctl` | hakios: boot-arg trace_sysctl=1 logs the names a process asks for that this kernel has not got ("sysctl: launchd[1] has no security.mac.foo"), the first 300 of them: a newer userland than the kernel looks up sysctls the kernel never had, and often abort()s on the answer. |
-
-### `bsd\kern\kern_minimac.c`
+### `bsd/kern/kern_minimac.c`
 
 | Argument | What the source says |
 | --- | --- |
 | `inject_strict` | inject_strict=1: backboardd may not go on without an inserted library (bit 0x20, "failed insertions allowed", cleared): dyld halts with its reason instead of dropping the library silently (and kern_exit.c logs the reason). |
 | `privs` | privs=0: only PRIV_WORK_INTERVAL, as before. |
 | `sandbox_blastdoor` | sandbox_blastdoor=0: no process is told it is sandboxed, as before (BlastDoor then stops at its start, and incoming messages are dropped). |
+
+### `bsd/kern/kern_newsysctl.c`
+
+| Argument | What the source says |
+| --- | --- |
+| `trace_sysctl` | hakios: boot-arg trace_sysctl=1 logs the names a process asks for that this kernel has not got ("sysctl: launchd[1] has no security.mac.foo"), the first 300 of them: a newer userland than the kernel looks up sysctls the kernel never had, and often abort()s on the answer. |
 
 ### `iokit/Kernel/BoardBacklight.cpp`
 
@@ -828,10 +828,10 @@ beside the code, so the file named in each heading has the full explanation.
 
 | Argument | What the source says |
 | --- | --- |
-| `hakios_pmu` | hakios_pmu=1 (or 2) beside hakios_prof=NAME: the core's own counters (the ARMv8 PMU, as Linux's perf reads them) read at each sample as well, and what they counted since the last sample of the same CPU added to the thread found there both times -- when it has not been switched out between them (its… |
+| `hakios_pmu` | hakios_pmu=1 (or 2) beside hakios_prof=NAME: the core's own counters (the ARMv8 PMU, as Linux's perf reads them) read at each sample as well, and what they counted since the last sample of the same CPU added to the thread found there both times -- when it has not been switched out between them (itsâ€¦ |
 | `hakios_prof` | A sampling profiler for one process (boot-arg hakios_prof=NAME, e.g. backboardd): about 1000 times a second each other CPU running a thread of that process is interrupted (cpu_xcall) and the PC it was at is counted -- the user PC, or the kernel PC when the thread was in the kernel. |
 | `hakios_prof_main` | hakios_prof_main=1: the process's main thread alone (its first: the task's oldest thread) -- SpringBoard's turn of 200 ms when an application opens, without its other threads' samples beside it |
-| `hakios_prof_secs` | Every hakios_prof_secs (default 10) the log gets the 60 commonest PCs ("dprof: PC count", user ones first marked u, kernel ones k) and the process's images outside the shared cache with their load addresses and the cache's slide, so the PCs can be named on the host (ipsw dyld a2s for the cache, nm f… |
+| `hakios_prof_secs` | Every hakios_prof_secs (default 10) the log gets the 60 commonest PCs ("dprof: PC count", user ones first marked u, kernel ones k) and the process's images outside the shared cache with their load addresses and the cache's slide, so the PCs can be named on the host (ipsw dyld a2s for the cache, nm fâ€¦ |
 | `hakios_prof_thread` | hakios_prof_thread=NAME keeps the samples to the process's thread of that name (backboardd's render thread is com.apple.coreanimation.display.primary). |
 
 ### `osfmk/arm64/psci_idle.c`
@@ -855,7 +855,7 @@ beside the code, so the file named in each heading has the full explanation.
 | `ustacks_count` | ustacks_count=N: so many times, then no more (0: for ever) |
 | `ustacks_ms` | ustacks=NAME ustacks_at=SECONDS [ustacks_ms=MILLISECONDS]: that long after boot (and then periodically) print where every thread of every process called NAME is -- pc, lr and the return addresses up the stack. |
 | `ustacks_threads` | ustacks_threads=N: only the first N (1: the main thread) |
-| `ustacks_tname` | ustacks_tname=TEXT: only the threads whose name has TEXT in it (ustacks_tname=coreanimation: the window server's render-server and its other threads), each line with the thread's name and, in the first, the time in microseconds of mach_absolute_time (as the "tl:" lines of tools/latency.py); the line… |
+| `ustacks_tname` | ustacks_tname=TEXT: only the threads whose name has TEXT in it (ustacks_tname=coreanimation: the window server's render-server and its other threads), each line with the thread's name and, in the first, the time in microseconds of mach_absolute_time (as the "tl:" lines of tools/latency.py); the lineâ€¦ |
 
 ### `osfmk/console/serial_console.c`
 
@@ -879,9 +879,9 @@ beside the code, so the file named in each heading has the full explanation.
 
 | Argument | What the source says |
 | --- | --- |
-| `fast_core_pri` | — |
-| `prime_core_pri` | — |
-| `slow_wait_test` | slow_wait_test=MS (sysctl kern.hakios.slow_wait_ms; 0: off): a thread of a process that was off its processor that long says so when it runs again, with what it waited there: blocked for what it had asked for (a lock, storage) queued ready to run, with no processor and the calls that led there (offs… |
+| `fast_core_pri` | â€” |
+| `prime_core_pri` | â€” |
+| `slow_wait_test` | slow_wait_test=MS (sysctl kern.hakios.slow_wait_ms; 0: off): a thread of a process that was off its processor that long says so when it runs again, with what it waited there: blocked for what it had asked for (a lock, storage) queued ready to run, with no processor and the calls that led there (offsâ€¦ |
 
 ### `osfmk/vm/vm_resident.c`
 

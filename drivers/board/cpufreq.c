@@ -532,9 +532,11 @@ qos_place_set(uint32_t how)
 }
 
 /*
- * The small cores parked while the big ones have room (boot-arg park_small=1, sysctl kern.hakios.park_small; not by
- * default since qos_place, which keeps the interface on the fast cores and leaves the small ones for the rest). It was
- * made for the scheduler before Edge: what follows is of then. The scheduler of this kernel
+ * The small cores parked while the big ones have room (boot-arg park_small=0, sysctl kern.hakios.park_small: not). With
+ * qos_place they are taken for what the fast cores have no room for, and nothing of the interface's waits on them. Edge
+ * alone would use them too early: with any work at all on the fast cores it puts the next thread on an idle small one,
+ * fast cores idle or not (sched_edge_migration_check()), and Control Center opened with 55 frames missed for 30. What
+ * follows is of the scheduler before Edge. The scheduler of this kernel
  * (Clutch, on a configuration without SMT) treats every core alike, so the window server's and SpringBoard's threads
  * landed on the Cortex-A55s as often as anywhere, some two and a half times slower than on a Cortex-A78 -- the 16.5
  * kernel made each small core the SMT sibling of a big one, which Clutch refuses ("The clutch scheduler does not
@@ -559,7 +561,7 @@ extern void hakios_screen_pause_leeway(uint32_t on_ms, uint32_t off_ms, uint32_t
 static struct {
 	uint32_t looks, unparked, parks;        /* since the last line in the log */
 } park_stat;
-static uint32_t park_wanted;
+static uint32_t park_wanted = 1;
 SYSCTL_DECL(_kern_hakios);
 SYSCTL_UINT(_kern_hakios, OID_AUTO, park_small, CTLFLAG_RW | CTLFLAG_LOCKED, &park_wanted, 0,
     "1: the small cores out of the scheduler's hands while the fast ones have room");
@@ -909,7 +911,7 @@ park_thread(void *arg __unused, wait_result_t wr __unused)
 	if (parked) {
 		sched_perfcontrol_update_recommended_cores(big);
 		park_stat.parks++;
-		printf("cpufreq: small cores %#x parked while the big ones (%#x) have room (park_small=1)\n", all & ~big, big);
+		printf("cpufreq: small cores %#x parked while the big ones (%#x) have room (park_small=0: not)\n", all & ~big, big);
 	}
 	for (;;) {
 		const bool parking = unequal && park_wanted != 0;
