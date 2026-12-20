@@ -1713,7 +1713,11 @@ static volatile bool link_wanted, link_runs;
 static void
 link_thread(__unused void *param, __unused wait_result_t wr)
 {
+	uint32_t idle_ticks = 0;
+
 	while (link_wanted) {
+		bool busy = false;
+
 		doorbells();
 		lck_mtx_lock(&glink_lock);
 		glink_pump_rx();
@@ -1734,6 +1738,7 @@ link_thread(__unused void *param, __unused wait_result_t wr)
 				if (p == NULL) {
 					break;
 				}
+				busy = true;
 				if (c == CH_QRTR) {
 					qrtr_rx(p->data, p->len);
 				} else if (c == CH_FASTRPC) {
@@ -1742,7 +1747,14 @@ link_thread(__unused void *param, __unused wait_result_t wr)
 				kfree_data(p, sizeof(*p) + p->len);
 			}
 		}
-		sleep_ms(1);
+		if (busy) {
+			idle_ticks = 0;
+		} else if (idle_ticks < 200) {
+			idle_ticks++;
+			delay_for_interval(100, NSEC_PER_USEC);
+		} else {
+			sleep_ms(1);
+		}
 	}
 	link_runs = false;
 	thread_terminate(current_thread());

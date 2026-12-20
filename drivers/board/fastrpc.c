@@ -466,11 +466,15 @@ frpc_call(uint32_t handle, uint32_t scalars, struct frpc_arg *args, bool kernel,
 	if (error != 0) {
 		return error;
 	}
-	while (!frpc.answered) {
+	for (uint32_t waited = 0; !frpc.answered; waited++) {
 		if (!frpc.wanted || !frpc_ops->open()) {
 			return ECANCELED;
 		}
-		sleep_ms(1);
+		if (waited < 50) {
+			delay_for_interval(100, NSEC_PER_USEC);
+		} else {
+			sleep_ms(1);
+		}
 	}
 	flush(pool, at);
 	for (uint32_t i = SCALARS_IN(scalars); i < n; i++) {
@@ -653,7 +657,7 @@ apps_std(uint32_t method, const struct buffers *in, uint8_t **out, const uint32_
 		}
 		n = files[fd].at >= files[fd].size ? 0 : (uint32_t)MIN((uint64_t)size, files[fd].size - files[fd].at);
 		memcpy(out[1], files[fd].data + files[fd].at, n);
-		if (reads < 8) {
+		if (reads < 2) {
 			char preview[40];
 			uint32_t plen = MIN(n, (uint32_t)(sizeof(preview) - 1));
 
@@ -718,7 +722,7 @@ apps_std(uint32_t method, const struct buffers *in, uint8_t **out, const uint32_
 			}
 			return AEE_EFAILED;
 		}
-		if (opens <= 24) {
+		if (opens <= 4) {
 			tell("fastrpc: opened \"%s\" (%llu bytes)\n", theirs, files[slot].size);
 		}
 		files[slot].used = true;
@@ -1149,7 +1153,7 @@ frpc_thread(__unused void *parameter, __unused wait_result_t result)
 		    handle_out == 1 ? apps_std(method, &in, out, out_length) :
 		    handle_out == 2 ? apps_mem(method, &in, out, out_length) : AEE_EUNSUPPORTED;
 		packed_length = pack(out_packed, NEXT_OUT, out, out_length, count_out);
-		if (calls <= 16 || calls % 100 == 0) {
+		if (calls == 1 || calls % 500 == 0) {
 			tell("fastrpc: call #%u: h=%u m=%u in=%u b0=%u b1=%u (%u opens, %u reads, %u miss, %u ref)\n",
 			    calls, handle_out, method, in.n, in.n > 0 ? in.b[0].length : 0,
 			    in.n > 1 ? in.b[1].length : 0, opens, reads, missing, refusals);
