@@ -4390,17 +4390,35 @@ hm_making_began(void)
 	return (hm_making){ hm_now(), hm_thread_cpu(), hm_print_seconds };
 }
 
+/* This thread's priority: the one it was given, and the one it has now (the scheduler's, or lent by who waits for it).
+ * The same wait is nothing on a thread that prepares shaders behind everything else, and a missed frame on the one that
+ * draws. */
+static void
+hm_thread_priority(int *given, int *now)
+{
+	thread_extended_info_data_t info = { 0 };
+	mach_msg_type_number_t count = THREAD_EXTENDED_INFO_COUNT;
+
+	*given = *now = -1;
+	if (thread_info(pthread_mach_thread_np(pthread_self()), THREAD_EXTENDED_INFO, (thread_info_t)&info, &count) == KERN_SUCCESS) {
+		*given = info.pth_priority;
+		*now = info.pth_curpri;
+	}
+}
+
 /* FUNCTIONS: when the functions' bitcode and constants were at hand and the core was called */
 static void
 hm_making_took(const hm_making *m, double functions, char *text, size_t size)
 {
 	const double wall = hm_now() - m->wall, cpu = hm_thread_cpu() - m->cpu, print = hm_print_seconds - m->print;
 	arcturus_engine_compile_timing t;
+	int given, current;
 
 	arcturus_engine_take_compile_timing(&t);
+	hm_thread_priority(&given, &current);
 	snprintf(text, size, "at %.3f s, %.1f ms, %.1f on a processor: functions %.1f, name %.1f, read %.1f, wait %.1f, compile %.1f, save %.1f, "
-		 "link %.1f, log %.1f; %u from memory, %u from flash, %u compiled", m->wall, wall * 1e3, cpu * 1e3, (functions - m->wall) * 1e3,
-		 t.name, t.read, t.wait, t.compile, t.save, t.link, print * 1e3, t.from_memory, t.from_flash, t.compiled);
+		 "link %.1f, log %.1f; %u from memory, %u from flash, %u compiled; priority %d, now %d", m->wall, wall * 1e3, cpu * 1e3, (functions - m->wall) * 1e3,
+		 t.name, t.read, t.wait, t.compile, t.save, t.link, print * 1e3, t.from_memory, t.from_flash, t.compiled, given, current);
 }
 
 - (id)hakiosRefuse:(NSError **)error what:(const char *)what why:(NSString *)why
@@ -4486,7 +4504,7 @@ hm_making_took(const hm_making *m, double functions, char *text, size_t size)
 				      why:[NSString stringWithFormat:@"%@: %s", [function name], arcturus_engine_error()]];
 	}
 	{
-		char took[256];
+		char took[320];
 
 		hm_making_took(&making, functions, took, sizeof(took));
 		hm_print("compiled %s: %u resources, %u threads a threadgroup at most, execution width %u, %u bytes of threadgroup memory; %s\n",
@@ -5014,7 +5032,7 @@ hm_linked_of(MTLRenderPipelineDescriptor *d, NSString *label, arcturus_engine_li
 				}
 			}
 		}
-		char took[256];
+		char took[320];
 		const double ms = (hm_now() - making.wall) * 1e3;
 
 		hm_making_took(&making, functions, took, sizeof(took));
