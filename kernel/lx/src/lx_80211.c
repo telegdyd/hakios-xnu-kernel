@@ -1130,7 +1130,7 @@ static struct {
 	unsigned long long left_at, enter_ns;
 	unsigned wake, n, more;
 	bool long_doze;		/* (the doze lasted 20 s or more: said whatever its number) */
-	char what[5][44];
+	char what[5][80];
 } after;
 static void
 after_note(const uint8_t *f, unsigned length)
@@ -1146,7 +1146,13 @@ after_note(const uint8_t *f, unsigned length)
 	type = (unsigned)f[12] << 8 | f[13];
 	n = snprintf(after.what[after.n], sizeof(after.what[0]), "+%llums %s %04x", (now - after.left_at) / 1000000ull,
 	    !(f[0] & 1) ? "us" : f[0] == 0xff ? "bc" : "mc", type);
-	if (type == 0x0800 && length >= 38)
+	/* (for ours, who sent it and, for TCP, its flags and length: power round 16 looks for who wakes the phone) */
+	if (type == 0x0800 && length >= 38 && !(f[0] & 1) && (f[14] & 15) == 5)
+		snprintf(after.what[after.n] + n, sizeof(after.what[0]) - (size_t)n, " p%u %u.%u.%u.%u:%u from %u.%u.%u.%u:%u%s%02x len %u",
+		    f[23], f[30], f[31], f[32], f[33], (unsigned)f[36] << 8 | f[37], f[26], f[27], f[28], f[29],
+		    (unsigned)f[34] << 8 | f[35], f[23] == 6 && length >= 48 ? " flags " : " -", f[23] == 6 && length >= 48 ? f[47] : 0,
+		    (unsigned)f[16] << 8 | f[17]);
+	else if (type == 0x0800 && length >= 38)
 		snprintf(after.what[after.n] + n, sizeof(after.what[0]) - (size_t)n, " p%u %u.%u.%u.%u:%u", f[23], f[30], f[31], f[32],
 		    f[33], (unsigned)f[36] << 8 | f[37]);
 	else if (type == 0x0806 && length >= 42)
@@ -1156,10 +1162,10 @@ after_note(const uint8_t *f, unsigned length)
 static void
 after_say(void)
 {
-	char line[300];
+	char line[520];
 	int at;
 
-	if (after.left_at == 0 || (after.wake > 16 && (after.wake & (after.wake - 1)) != 0 && !after.long_doze)) return;
+	if (after.left_at == 0 || (after.wake > 128 && (after.wake & (after.wake - 1)) != 0 && !after.long_doze)) return;
 	at = snprintf(line, sizeof(line), "lx: after wake %u the host received:", after.wake);
 	for (unsigned i = 0; i < after.n && at < (int)sizeof(line) - 48; i++)
 		at += snprintf(line + at, sizeof(line) - (size_t)at, " [%s]", after.what[i]);
@@ -3468,7 +3474,7 @@ doze_seen_say(unsigned wake, unsigned long long dozed_ms, unsigned reasons_befor
 	char line[600];
 	int at;
 
-	if (wake > 16 && (wake & (wake - 1)) != 0 && dozed_ms < DOZE_LONG_MS) return;
+	if (wake > 128 && (wake & (wake - 1)) != 0 && dozed_ms < DOZE_LONG_MS) return;
 	at = snprintf(line, sizeof(line), "lx: wake %u after %llu ms dozing; reason %s; the driver heard:", wake, dozed_ms,
 	    doze.reason_n != reasons_before ? doze.reason_name[(doze.reason_n - 1) % 8] : "(none)");
 	for (unsigned i = 0; i < doze_seen_n && at < (int)sizeof(line) - 48; i++) {
