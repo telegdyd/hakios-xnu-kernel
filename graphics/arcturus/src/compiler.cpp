@@ -6,13 +6,16 @@
 #include <cstdlib>
 #include <chrono>
 #include <cstring>
+#include <ctime>
 #include <dirent.h>
 #include <unistd.h>
 #include <condition_variable>
+#include <deque>
 #include <mutex>
 #include <map>
 #include <set>
 #include <thread>
+#include <unordered_map>
 #include <unordered_set>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -34,6 +37,13 @@ namespace arcturus::engine {
 
 namespace {
 thread_local std::vector<LinkedFunction> tLinked;   // LinkedScope's
+thread_local CompileTiming tTiming;                 // takeCompileTiming's
+}
+
+CompileTiming takeCompileTiming() {
+    const CompileTiming t = tTiming;
+    tTiming = CompileTiming{};
+    return t;
 }
 
 LinkedScope::LinkedScope(std::vector<LinkedFunction> functions) : saved_(std::move(tLinked)) { tLinked = std::move(functions); }
@@ -89,9 +99,18 @@ std::unique_ptr<CompiledStage> compileStage(const void*, size_t, std::string* wh
 
 std::unique_ptr<CompiledStage> compileStageCached(const void*, size_t, const FunctionConstants&, uint32_t, const KnownBuffer*, uint32_t, uint32_t) { return nullptr; }
 
+std::shared_ptr<const CompiledStage> compileStageShared(const void* bitcode, size_t size, std::string* why, const FunctionConstants& constants, uint32_t iboBase,
+                                                        const KnownBuffer* known, uint32_t chipId, uint32_t fbSamples) {
+    return compileStage(bitcode, size, why, constants, iboBase, known, chipId, fbSamples);
+}
+std::shared_ptr<const CompiledStage> compileStageCachedShared(const void*, size_t, const FunctionConstants&, uint32_t, const KnownBuffer*, uint32_t, uint32_t) { return nullptr; }
+std::shared_ptr<const CompiledKernel> compileAirShared(const void* bitcode, size_t size, std::string* why, const FunctionConstants& constants, uint32_t chipId) {
+    return compileAir(bitcode, size, why, constants, chipId);
+}
+
 const char* compilerBuild() { return "none"; }
 
-std::unique_ptr<CompiledProgram> linkProgram(std::shared_ptr<CompiledStage>, std::shared_ptr<CompiledStage>, PixelFormat, std::string* why) {
+std::unique_ptr<CompiledProgram> linkProgram(std::shared_ptr<const CompiledStage>, std::shared_ptr<const CompiledStage>, PixelFormat, std::string* why) {
     *why = "no compiler in this build: it is linked in with MESA_BUILD= (tools/compiler.mk), and was not";
     return nullptr;
 }
@@ -113,7 +132,8 @@ bool knownBufferControlBytes(const void*, size_t, const FunctionConstants&, uint
 std::string stageCacheFileName(const void*, size_t, const FunctionConstants&, uint32_t, const KnownBuffer*, uint32_t, uint32_t) { return {}; }
 
 bool knownBufferControlBytesCached(const void*, size_t, const FunctionConstants&, uint32_t, size_t, std::vector<uint8_t>*) { return false; }
-unsigned stageCachePrune() { return 0; }   // (no compiler, no stages of its own: nothing to take away)
+unsigned stageCachePrune(uint64_t) { return 0; }   // (no compiler, no stages of its own: nothing to take away)
+unsigned stageCachePruneOnce(const std::string&, uint64_t) { return 0; }
 
 #else
 
@@ -1676,7 +1696,21 @@ std::unique_ptr<CompiledStage> compileStageOnce(const void* bitcode, size_t size
 // What the compiler is, for the key: src/cache_build.cpp, a file of its own so that this file's object does not hold
 // it -- the Makefile hashes that object.
 extern const char* const kCacheBuild;
+extern const char* const kCacheGeneration;
 namespace {
+// adds what a block took to a part of this thread's CompileTiming
+class Timed {
+public:
+    explicit Timed(double* part) : part_(part), from_(std::chrono::steady_clock::now()) {}
+    ~Timed() { *part_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - from_).count(); }
+    Timed(const Timed&) = delete;
+    Timed& operator=(const Timed&) = delete;
+
+private:
+    double* const part_;
+    const std::chrono::steady_clock::time_point from_;
+};
+
 struct CacheWriter {
     std::string out;
     void raw(const void* p, size_t n) { out.append(static_cast<const char*>(p), n); }
@@ -1715,34 +1749,27 @@ struct CacheReader {
 };
 constexpr uint32_t kCacheMagic = 0x53434d48;   // "HMCS"
 
-// This build's generation of the cache: a hash of kCacheBuild and the layout of Stage, the first part of every stage's
-// file name. A stage compiled by another build can never be found again (its name mixes that build in), and with no
-// sign of it in the name it was never taken away either: /private/var/db/arcturus-engine-cache came to 6750 stages of 18
-// builds, 116 MB of the memory /private/var lives in (26.11), where this build's were some 2000. With the generation
-// first, stageCachePrune takes the others away.
-static uint32_t stageCacheGeneration() {
-    static uint32_t g = 0;
-    if (g == 0) {
-        uint32_t h = 2166136261u;
-        auto mix = [&](const void* p, size_t n) {
-            for (size_t i = 0; i < n; i++) h = (h ^ static_cast<const uint8_t*>(p)[i]) * 16777619u;
-        };
-        const uint32_t layout[2] = {uint32_t(sizeof(Stage)), uint32_t(sizeof(Kernel))};
-        mix(kCacheBuild, strlen(kCacheBuild));
-        mix(layout, sizeof(layout));
-        g = h | 1;
-    }
-    return g;
-}
+// This build's generation of the cache (src/cache_build.cpp), the first part of every file's name. A stage compiled by
+// another build can never be found again (its name mixes that build in), and with no sign of it in the name it was
+// never taken away either: /private/var/db/arcturus-engine-cache came to 6750 stages of 18 builds, 116 MB of the
+// memory /private/var lives in (26.11), where this build's were some 2000. With the generation first, stageCachePrune
+// takes the others away.
+static std::string stageCacheGeneration() { return std::string(kCacheGeneration, 8); }
 
-// The file name of a stage in the cache (no directory), "" when no cache is configured: the writable directory
-// ARCTURUS_ENGINE_CACHE, and the read-only ones ARCTURUS_ENGINE_CACHE_SEED (':' between them) -- stages compiled on an
-// earlier boot and put into the system image, looked in after the writable one and never written.
-std::string stageCacheName(const void* bitcode, size_t size, const FunctionConstants& constants, uint32_t iboBase, const KnownBuffer* known,
-                           uint32_t fbSamples) {
+// Whether there is a cache on the disk: the writable directory ARCTURUS_ENGINE_CACHE, or the read-only ones
+// ARCTURUS_ENGINE_CACHE_SEED (':' between them) -- stages compiled on an earlier boot and put into the system image,
+// looked in after the writable one and never written.
+bool cacheConfigured() {
     const char* dir = getenv("ARCTURUS_ENGINE_CACHE");
     const char* seed = getenv("ARCTURUS_ENGINE_CACHE_SEED");
-    if ((dir == nullptr || dir[0] == 0) && (seed == nullptr || seed[0] == 0)) return {};
+    return (dir != nullptr && dir[0] != 0) || (seed != nullptr && seed[0] != 0);
+}
+
+// What tells a stage from every other, cache or none: its file name in the cache (no directory), and its key among the
+// stages this process holds (compileStageShared)
+std::string stageKey(const void* bitcode, size_t size, const FunctionConstants& constants, uint32_t iboBase, const KnownBuffer* known,
+                     uint32_t fbSamples) {
+    const Timed timed(&tTiming.name);
     uint64_t h[2] = {0xcbf29ce484222325ull, 0x84222325cbf29ce4ull};
     auto mix = [&](const void* p, size_t n) {
         for (size_t i = 0; i < n; i++) {
@@ -1786,8 +1813,14 @@ std::string stageCacheName(const void* bitcode, size_t size, const FunctionConst
         }
     }
     char name[80];
-    snprintf(name, sizeof(name), "/%08x-%016llx%016llx.stage", stageCacheGeneration(), (unsigned long long)h[0], (unsigned long long)h[1]);
+    snprintf(name, sizeof(name), "/%s-%016llx%016llx.stage", stageCacheGeneration().c_str(), (unsigned long long)h[0], (unsigned long long)h[1]);
     return name;
+}
+
+// ...its file name, "" when no cache is configured
+std::string stageCacheName(const void* bitcode, size_t size, const FunctionConstants& constants, uint32_t iboBase, const KnownBuffer* known,
+                           uint32_t fbSamples) {
+    return cacheConfigured() ? stageKey(bitcode, size, constants, iboBase, known, fbSamples) : std::string();
 }
 
 // the writable cache's path for NAME, "" when there is none
@@ -1865,6 +1898,9 @@ bool cacheFileRead(const std::string& path, bool trusted, std::string* data) {
         fclose(f);
         return false;
     }
+    // (its time is when it was last used, to the day: what stageCachePrune takes away past the cache's limit is what has
+    // not been used for longest, not what was made first, which is what every boot draws with. A write a day, not a read)
+    if (!trusted && st.st_uid == geteuid() && time(nullptr) - st.st_mtime > 24 * 60 * 60) (void)futimens(fileno(f), nullptr);
     char chunk[65536];
     for (size_t n; (n = fread(chunk, 1, sizeof(chunk), f)) > 0;) data->append(chunk, n);
     fclose(f);
@@ -1941,9 +1977,13 @@ std::unique_ptr<CompiledStage> stageCacheLoad(const std::string& path, bool trus
 template <typename T>
 std::unique_ptr<T> cacheFind(const std::string& name, std::unique_ptr<T> (*load)(const std::string&, bool)) {
     if (name.empty()) return nullptr;
+    const Timed timed(&tTiming.read);
     const std::string cached = stageCacheWritable(name);
     if (!cached.empty()) {
-        if (std::unique_ptr<T> s = load(cached, false)) return s;
+        if (std::unique_ptr<T> s = load(cached, false)) {
+            tTiming.fromFlash++;
+            return s;
+        }
     }
     const char* seed = getenv("ARCTURUS_ENGINE_CACHE_SEED");
     for (const char* p = seed; p != nullptr && *p != 0;) {
@@ -1951,7 +1991,10 @@ std::unique_ptr<T> cacheFind(const std::string& name, std::unique_ptr<T> (*load)
         const std::string dir(p, colon != nullptr ? size_t(colon - p) : strlen(p));
         p = colon != nullptr ? colon + 1 : nullptr;
         if (dir.empty()) continue;
-        if (std::unique_ptr<T> s = load(dir + name, true)) return s;
+        if (std::unique_ptr<T> s = load(dir + name, true)) {
+            tTiming.fromFlash++;
+            return s;
+        }
     }
     return nullptr;
 }
@@ -1964,6 +2007,7 @@ class CompilingNow {
 public:
     explicit CompilingNow(const std::string& name) : name_(name) {
         if (name_.empty()) return;
+        const Timed timed(&tTiming.wait);
         std::unique_lock<std::mutex> lock(shared().mutex);
         while (!shared().names.insert(name_).second) {
             waited_ = true;
@@ -1996,13 +2040,66 @@ private:
     bool waited_ = false;
 };
 
+// The stages (T CompiledStage) or kernels (CompiledKernel) this process holds, by name: whatever a program still holds is
+// found again, and so are the last kKeptBytes of them made, held here -- a client may free one pipeline before it makes the
+// next like it. What a program has drawn with stays its own for as long as it lives: one let go here is only compiled or
+// read again if it is asked for again.
+template <typename T>
+class SharedTable {
+public:
+    std::shared_ptr<const T> find(const std::string& name) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const auto it = made_.find(name);
+        if (it == made_.end()) return nullptr;
+        std::shared_ptr<const T> held = it->second.lock();
+        if (held == nullptr) made_.erase(it);
+        else tTiming.fromMemory++;
+        return held;
+    }
+    // MADE under NAME, or the one another thread put there meanwhile
+    std::shared_ptr<const T> put(const std::string& name, std::unique_ptr<T> made) {
+        if (made == nullptr) return nullptr;
+        std::shared_ptr<const T> held = std::move(made);
+        std::deque<std::pair<std::shared_ptr<const T>, size_t>> gone;   // (freed after the lock is given back)
+        std::lock_guard<std::mutex> lock(mutex_);
+        std::weak_ptr<const T>& entry = made_[name];
+        if (std::shared_ptr<const T> other = entry.lock()) return other;
+        entry = held;
+        const size_t bytes = sizeof(T) + 4 * (held->words.size() + held->immediates.size()) + held->listing.size();
+        kept_.emplace_back(held, bytes);
+        keptBytes_ += bytes;
+        while (keptBytes_ > kKeptBytes && kept_.size() > 1) {
+            keptBytes_ -= kept_.front().second;
+            gone.push_back(std::move(kept_.front()));
+            kept_.pop_front();
+        }
+        // (the names of those no one holds any more, taken away each time the table has doubled)
+        if (made_.size() >= sweepAt_) {
+            for (auto it = made_.begin(); it != made_.end();) it = it->second.expired() ? made_.erase(it) : std::next(it);
+            sweepAt_ = std::max<size_t>(64, 2 * made_.size());
+        }
+        return held;
+    }
+
+private:
+    static constexpr size_t kKeptBytes = 2u << 20;
+    std::mutex mutex_;
+    std::unordered_map<std::string, std::weak_ptr<const T>> made_;
+    std::deque<std::pair<std::shared_ptr<const T>, size_t>> kept_;
+    size_t keptBytes_ = 0, sweepAt_ = 64;
+};
+template <typename T>
+SharedTable<T>& sharedTable() {
+    static SharedTable<T>* t = new SharedTable<T>;   // (never destroyed: a thread may compile while the process ends)
+    return *t;
+}
+
 // A compute kernel's file: beside the stages, under the hash of what made it -- the stage name's parts (the bitcode, the
 // constants, the linked functions, the chip, this build) and the [[stage_in]] layout the pipeline gives.
 constexpr uint32_t kKernelMagic = 0x4b434d48;   // "HMCK"
-std::string kernelCacheName(const void* bitcode, size_t size, const FunctionConstants& constants) {
-    std::string name = stageCacheName(bitcode, size, constants, 0, nullptr, 1);
-    if (name.size() <= 6) return {};
-    name.resize(name.size() - 6);
+std::string kernelKey(const void* bitcode, size_t size, const FunctionConstants& constants) {
+    std::string name = stageKey(bitcode, size, constants, 0, nullptr, 1);
+    name.resize(name.size() - strlen(".stage"));
     if (tStageIn != nullptr) {
         uint64_t h = 0xcbf29ce484222325ull;
         auto mix = [&](uint64_t v) {
@@ -2097,18 +2194,9 @@ std::string foldCacheName(const void* bitcode, size_t size, const FunctionConsta
 }
 
 bool foldCacheLoad(const std::string& path, bool trusted, size_t length, std::vector<uint8_t>* mask) {
-    FILE* f = fopen(path.c_str(), "rb");
-    if (f == nullptr) return false;
-    struct stat st;
-    if (!trusted && (fstat(fileno(f), &st) != 0 || !S_ISREG(st.st_mode) || (st.st_uid != geteuid() && st.st_uid != 0) ||
-                     (st.st_mode & (S_IWGRP | S_IWOTH)) != 0)) {
-        fclose(f);
-        return false;
-    }
-    uint8_t data[8 + 256 + 1];
-    const size_t n = fread(data, 1, sizeof(data), f);
-    fclose(f);
-    CacheReader r{data, data + n};
+    std::string data;
+    if (!cacheFileRead(path, trusted, &data)) return false;
+    CacheReader r{reinterpret_cast<const uint8_t*>(data.data()), reinterpret_cast<const uint8_t*>(data.data()) + data.size()};
     if (r.u32() != kFoldMagic || r.u32() != length || length > 256) return false;
     std::vector<uint8_t> m(length);
     if (!r.raw(m.data(), length) || r.p != r.end) return false;
@@ -2137,12 +2225,7 @@ void foldCacheSave(const std::string& name, const std::vector<uint8_t>& mask) {
     w.u32(kFoldMagic);
     w.u32(uint32_t(mask.size()));
     w.raw(mask.data(), mask.size());
-    const std::string tmp = path + "." + std::to_string(std::hash<std::thread::id>()(std::this_thread::get_id())) + ".tmp";
-    FILE* f = fopen(tmp.c_str(), "wb");
-    if (f == nullptr) return;
-    const bool written = fwrite(w.out.data(), 1, w.out.size(), f) == w.out.size();
-    fclose(f);
-    if (!written || rename(tmp.c_str(), path.c_str()) != 0) remove(tmp.c_str());
+    cacheFileWrite(path, w);
 }
 }  // namespace
 
@@ -2231,26 +2314,121 @@ bool knownBufferControlBytes(const void* bitcode, size_t size, const FunctionCon
 
 const char* compilerBuild() { return kCacheBuild; }
 
-// Every stage of the writable cache (ARCTURUS_ENGINE_CACHE) that is not of this build's generation, taken away: those of
-// other builds, and those named before the generation was in the name. How many went.
-unsigned stageCachePrune() {
+unsigned stageCachePrune(uint64_t limit) {
     const char* dir = getenv("ARCTURUS_ENGINE_CACHE");
     if (dir == nullptr || dir[0] == 0) return 0;
     DIR* d = opendir(dir);
     if (d == nullptr) return 0;
-    char mine[16];
-    snprintf(mine, sizeof(mine), "%08x-", stageCacheGeneration());
+    struct Filed {
+        std::string path;
+        uint64_t bytes;
+        time_t used;
+    };
+    std::vector<Filed> mine;
+    uint64_t total = 0;
     unsigned gone = 0;
+    const std::string generation = stageCacheGeneration() + "-";
+    const time_t now = time(nullptr);
     while (struct dirent* e = readdir(d)) {
-        const size_t n = strlen(e->d_name);
-        const bool ours = (n >= 6 && strcmp(e->d_name + n - 6, ".stage") == 0) || (n >= 7 && strcmp(e->d_name + n - 7, ".kernel") == 0);
-        if (!ours || strncmp(e->d_name, mine, 9) == 0) continue;
-        const std::string path = std::string(dir) + "/" + e->d_name;
-        if (unlink(path.c_str()) == 0) gone++;
+        const std::string name = e->d_name, path = std::string(dir) + "/" + name;
+        auto ends = [&](const char* with) {
+            const size_t n = strlen(with);
+            return name.size() >= n && name.compare(name.size() - n, n, with) == 0;
+        };
+        struct stat st;
+        if (ends(".tmp")) {
+            // (one being written now is seconds old: an hour-old one is of a process that ended while it wrote)
+            if (lstat(path.c_str(), &st) == 0 && now - st.st_mtime > 60 * 60 && unlink(path.c_str()) == 0) gone++;
+            continue;
+        }
+        if (!ends(".stage") && !ends(".kernel") && !ends(".fold")) continue;
+        if (name.compare(0, generation.size(), generation) != 0) {
+            if (unlink(path.c_str()) == 0) gone++;
+            continue;
+        }
+        if (lstat(path.c_str(), &st) != 0) continue;
+        mine.push_back(Filed{path, uint64_t(st.st_size), st.st_mtime});
+        total += uint64_t(st.st_size);
     }
     closedir(d);
+    if (total <= limit) return gone;
+    std::sort(mine.begin(), mine.end(), [](const Filed& a, const Filed& b) { return a.used < b.used; });
+    for (const Filed& f : mine) {
+        if (total <= limit / 4 * 3) break;
+        if (unlink(f.path.c_str()) != 0) continue;
+        total -= f.bytes;
+        gone++;
+    }
     return gone;
 }
+
+unsigned stageCachePruneOnce(const std::string& boot, uint64_t limit) {
+    const std::string mark = stageCacheWritable("/.cleaned"), now = stageCacheGeneration() + " " + boot;
+    if (mark.empty()) return 0;
+    std::string last;
+    if (cacheFileRead(mark, false, &last) && last == now) return 0;
+    CacheWriter w;
+    w.raw(now.data(), now.size());
+    cacheFileWrite(mark, w);
+    return stageCachePrune(limit);
+}
+
+namespace {
+// the stage filed under NAME ("": no cache), else compiled and filed there
+std::unique_ptr<CompiledStage> compileStageNamed(const std::string& name, const void* bitcode, size_t size, std::string* why, const FunctionConstants& constants,
+                                                uint32_t iboBase, const KnownBuffer* known, uint32_t fbSamples) {
+    if (std::unique_ptr<CompiledStage> s = stageCacheFind(name)) return s;
+    const std::string cached = stageCacheWritable(name);
+    CompilingNow now(cached);
+    if (now.waited()) {
+        if (std::unique_ptr<CompiledStage> s = stageCacheFind(name)) return s;
+    }
+    std::unique_ptr<CompiledStage> chosen;
+    {
+        const Timed timed(&tTiming.compile);
+        std::unique_ptr<CompiledStage> with = compileStageOnce(bitcode, size, why, constants, iboBase, known, fbSamples);
+        if (with == nullptr || with->stage.k.pvtmemSize == 0 || !theCompiler()->has_preamble) {
+            chosen = std::move(with);
+        } else {
+            theCompiler()->has_preamble = false;
+            std::string whyNot;
+            std::unique_ptr<CompiledStage> without = compileStageOnce(bitcode, size, &whyNot, constants, iboBase, known, fbSamples);
+            theCompiler()->has_preamble = true;
+            chosen = without != nullptr && preferWithoutPreamble(with->stage.k, without->stage.k) ? std::move(without) : std::move(with);
+        }
+    }
+    if (chosen != nullptr) tTiming.compiled++;
+    if (chosen != nullptr && !cached.empty()) {
+        const Timed timed(&tTiming.save);
+        stageCacheSave(cached, *chosen);
+    }
+    return chosen;
+}
+
+std::unique_ptr<CompiledKernel> compileAirNamed(const std::string& name, const void* bitcode, size_t size, std::string* why, const FunctionConstants& constants) {
+    if (std::unique_ptr<CompiledKernel> k = cacheFind(name, kernelCacheLoad)) return k;
+    const std::string cached = stageCacheWritable(name);
+    CompilingNow now(cached);
+    if (now.waited()) {
+        if (std::unique_ptr<CompiledKernel> k = cacheFind(name, kernelCacheLoad)) return k;
+    }
+    std::unique_ptr<CompiledKernel> k;
+    {
+        const Timed timed(&tTiming.compile);
+        k = compileAirOnce(bitcode, size, why, constants);
+    }
+    if (k != nullptr) tTiming.compiled++;
+    if (k != nullptr && !cached.empty()) {
+        const Timed timed(&tTiming.save);
+        kernelCacheSave(cached, *k);
+    }
+    return k;
+}
+
+bool compilerFor(std::string* why) {
+    return theCompiler() != nullptr || refuse(why, "ir3 has no compiler for the requested chip ID");
+}
+}  // namespace
 
 std::unique_ptr<CompiledStage> compileStageCached(const void* bitcode, size_t size, const FunctionConstants& constants, uint32_t iboBase,
                                                  const KnownBuffer* known, uint32_t chipId, uint32_t fbSamples) {
@@ -2259,53 +2437,45 @@ std::unique_ptr<CompiledStage> compileStageCached(const void* bitcode, size_t si
     return stageCacheFind(stageCacheName(bitcode, size, constants, iboBase, known, fbSamples));
 }
 
+std::shared_ptr<const CompiledStage> compileStageCachedShared(const void* bitcode, size_t size, const FunctionConstants& constants, uint32_t iboBase,
+                                                              const KnownBuffer* known, uint32_t chipId, uint32_t fbSamples) {
+    CompilerTarget target(chipId);
+    if (theCompiler() == nullptr) return nullptr;
+    const std::string name = stageKey(bitcode, size, constants, iboBase, known, fbSamples);
+    if (std::shared_ptr<const CompiledStage> s = sharedTable<CompiledStage>().find(name)) return s;
+    return sharedTable<CompiledStage>().put(name, stageCacheFind(cacheConfigured() ? name : std::string()));
+}
+
 std::unique_ptr<CompiledStage> compileStage(const void* bitcode, size_t size, std::string* why, const FunctionConstants& constants, uint32_t iboBase,
                                            const KnownBuffer* known, uint32_t chipId, uint32_t fbSamples) {
     CompilerTarget target(chipId);
-    if (theCompiler() == nullptr) {
-        refuse(why, "ir3 has no compiler for the requested chip ID");
-        return nullptr;
-    }
-    if (std::unique_ptr<CompiledStage> s = compileStageCached(bitcode, size, constants, iboBase, known, chipId, fbSamples)) return s;
-    const std::string name = stageCacheName(bitcode, size, constants, iboBase, known, fbSamples);
-    const std::string cached = stageCacheWritable(name);
-    CompilingNow now(cached);
-    if (now.waited()) {
-        if (std::unique_ptr<CompiledStage> s = stageCacheFind(name)) return s;
-    }
-    std::unique_ptr<CompiledStage> with = compileStageOnce(bitcode, size, why, constants, iboBase, known, fbSamples);
-    std::unique_ptr<CompiledStage> chosen;
-    if (with == nullptr || with->stage.k.pvtmemSize == 0 || !theCompiler()->has_preamble) {
-        chosen = std::move(with);
-    } else {
-        theCompiler()->has_preamble = false;
-        std::string whyNot;
-        std::unique_ptr<CompiledStage> without = compileStageOnce(bitcode, size, &whyNot, constants, iboBase, known, fbSamples);
-        theCompiler()->has_preamble = true;
-        chosen = without != nullptr && preferWithoutPreamble(with->stage.k, without->stage.k) ? std::move(without) : std::move(with);
-    }
-    if (chosen != nullptr && !cached.empty()) stageCacheSave(cached, *chosen);
-    return chosen;
+    if (!compilerFor(why)) return nullptr;
+    return compileStageNamed(stageCacheName(bitcode, size, constants, iboBase, known, fbSamples), bitcode, size, why, constants, iboBase, known, fbSamples);
+}
+
+std::shared_ptr<const CompiledStage> compileStageShared(const void* bitcode, size_t size, std::string* why, const FunctionConstants& constants, uint32_t iboBase,
+                                                        const KnownBuffer* known, uint32_t chipId, uint32_t fbSamples) {
+    CompilerTarget target(chipId);
+    if (!compilerFor(why)) return nullptr;
+    const std::string name = stageKey(bitcode, size, constants, iboBase, known, fbSamples);
+    if (std::shared_ptr<const CompiledStage> s = sharedTable<CompiledStage>().find(name)) return s;
+    return sharedTable<CompiledStage>().put(
+        name, compileStageNamed(cacheConfigured() ? name : std::string(), bitcode, size, why, constants, iboBase, known, fbSamples));
 }
 
 std::unique_ptr<CompiledKernel> compileAir(const void* bitcode, size_t size, std::string* why, const FunctionConstants& constants, uint32_t chipId) {
     CompilerTarget target(chipId);
-    if (theCompiler() == nullptr) {
-        refuse(why, "ir3 has no compiler for the requested chip ID");
-        return nullptr;
-    }
-    const std::string name = kernelCacheName(bitcode, size, constants), cached = stageCacheWritable(name);
-    if (std::unique_ptr<CompiledKernel> k = cacheFind(name, kernelCacheLoad)) return k;
-    CompilingNow now(cached);
-    if (now.waited()) {
-        if (std::unique_ptr<CompiledKernel> k = cacheFind(name, kernelCacheLoad)) return k;
-    }
-    std::unique_ptr<CompiledKernel> k = compileAirOnce(bitcode, size, why, constants);
-    if (k != nullptr && !cached.empty()) kernelCacheSave(cached, *k);
-    return k;
+    if (!compilerFor(why)) return nullptr;
+    return compileAirNamed(cacheConfigured() ? kernelKey(bitcode, size, constants) : std::string(), bitcode, size, why, constants);
 }
 
-
+std::shared_ptr<const CompiledKernel> compileAirShared(const void* bitcode, size_t size, std::string* why, const FunctionConstants& constants, uint32_t chipId) {
+    CompilerTarget target(chipId);
+    if (!compilerFor(why)) return nullptr;
+    const std::string name = kernelKey(bitcode, size, constants);
+    if (std::shared_ptr<const CompiledKernel> k = sharedTable<CompiledKernel>().find(name)) return k;
+    return sharedTable<CompiledKernel>().put(name, compileAirNamed(cacheConfigured() ? name : std::string(), bitcode, size, why, constants));
+}
 
 namespace {
 std::unique_ptr<CompiledStage> compileStageOnce(const void* bitcode, size_t size, std::string* why, const FunctionConstants& constants, uint32_t iboBase,
@@ -2394,8 +2564,9 @@ std::unique_ptr<CompiledStage> compileStageOnce(const void* bitcode, size_t size
 }
 }  // namespace
 
-std::unique_ptr<CompiledProgram> linkProgram(std::shared_ptr<CompiledStage> vs, std::shared_ptr<CompiledStage> fs, PixelFormat color0,
+std::unique_ptr<CompiledProgram> linkProgram(std::shared_ptr<const CompiledStage> vs, std::shared_ptr<const CompiledStage> fs, PixelFormat color0,
                                              std::string* why) {
+    const Timed timed(&tTiming.link);
     if (vs == nullptr || fs == nullptr) {
         refuse(why, "linkProgram needs a vertex and a fragment stage; one is missing");
         return nullptr;

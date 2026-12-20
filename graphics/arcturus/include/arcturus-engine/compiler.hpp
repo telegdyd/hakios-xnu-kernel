@@ -117,7 +117,7 @@ struct CompiledStage {
 // a VS and an FS linked for one colour format (render.hpp's Program), owning both stages
 struct CompiledProgram {
     Program program{};
-    std::shared_ptr<CompiledStage> vs, fs;
+    std::shared_ptr<const CompiledStage> vs, fs;   // (const: other programs may hold the same ones, compileStageShared)
     std::string name;   // "vs+fs"
 };
 
@@ -167,10 +167,38 @@ std::unique_ptr<CompiledStage> compileStage(const void* bitcode, size_t size, st
 std::unique_ptr<CompiledStage> compileStageCached(const void* bitcode, size_t size, const FunctionConstants& constants = {},
                                                  uint32_t iboBase = 0, const KnownBuffer* known = nullptr, uint32_t chipId = kChipA635.id,
                                                  uint32_t fbSamples = 1);
+// ...one copy for the process: the stage another program of this process holds, or held a moment ago, else as compileStage
+// and compileStageCached. The camera makes the same pipelines again and again (RemixDenoise's 44 times a session, 227 of
+// the 424 links of one run), each of them a file read and a copy of its own. Nothing of a pipeline is in a stage (its
+// blending, its vertex descriptor and what its draws keep are the Program's), so pipelines that differ in those share it.
+std::shared_ptr<const CompiledStage> compileStageShared(const void* bitcode, size_t size, std::string* why, const FunctionConstants& constants = {},
+                                                        uint32_t iboBase = 0, const KnownBuffer* known = nullptr, uint32_t chipId = kChipA635.id,
+                                                        uint32_t fbSamples = 1);
+std::shared_ptr<const CompiledStage> compileStageCachedShared(const void* bitcode, size_t size, const FunctionConstants& constants = {},
+                                                              uint32_t iboBase = 0, const KnownBuffer* known = nullptr,
+                                                              uint32_t chipId = kChipA635.id, uint32_t fbSamples = 1);
+// Where the time of this thread's compileStage, compileAir and linkProgram calls (and their shared forms) went, in
+// milliseconds, and where each stage or kernel came from: since the last takeCompileTiming, which starts again from zero
+struct CompileTiming {
+    double name = 0;      // hashing what makes the stage (its name in the cache)
+    double read = 0;      // the cache's files, found or not
+    double wait = 0;      // for another thread compiling the same one
+    double compile = 0;   // the front end and ir3
+    double save = 0;      // filing what was compiled
+    double link = 0;
+    uint32_t fromMemory = 0, fromFlash = 0, compiled = 0;
+};
+CompileTiming takeCompileTiming();
 // What the compiler is (the stage cache's key holds it): for whatever else is kept of what it says across boots
 const char* compilerBuild();
-// the stages of the writable cache (ARCTURUS_ENGINE_CACHE) of other builds taken away; how many (stageCacheGeneration)
-unsigned stageCachePrune();
+// The writable cache (ARCTURUS_ENGINE_CACHE) cleaned: the stages, kernels and control bytes of other builds
+// (src/cache_build.cpp: the generation), files left half written, and, when what is left is more than LIMIT bytes, the
+// ones longest unused until it is three quarters of that. How many files went.
+constexpr uint64_t kStageCacheLimit = 128ull << 20;
+unsigned stageCachePrune(uint64_t limit = kStageCacheLimit);
+// ...once a boot for the directory, whichever of the processes that share it comes first: BOOT names the boot (a file in
+// the directory says which one it was last cleaned in, and by which build). 0 when it was done already.
+unsigned stageCachePruneOnce(const std::string& boot, uint64_t limit = kStageCacheLimit);
 // Which bytes of the constant buffer at [[buffer(BINDING)]] (LENGTH of them) the function's control flow depends on: what
 // an if's or a loop's condition is computed from, and what a memory access's address is, followed back through the
 // arithmetic to reads of that buffer at constant offsets (*MASK: LENGTH bytes, 1 where so). Reads whose values only go
@@ -234,7 +262,7 @@ bool preferWithoutPreamble(const Kernel& with, const Kernel& without);
 // COLOR0's format. nullptr with *why: the refusals render.hpp names for a stage (attributes, several colour outputs,
 // depth/stencil/sample-mask writes, framebuffer fetch, buffers/textures/samplers in either stage, a varying the VS does
 // not write, a colour output class the format does not take, the pipeline constlen budget).
-std::unique_ptr<CompiledProgram> linkProgram(std::shared_ptr<CompiledStage> vs, std::shared_ptr<CompiledStage> fs, PixelFormat color0,
+std::unique_ptr<CompiledProgram> linkProgram(std::shared_ptr<const CompiledStage> vs, std::shared_ptr<const CompiledStage> fs, PixelFormat color0,
                                              std::string* why);
 
 // One AIR module (the bitcode of one function, as metallib.hpp hands it out, or a .bc) compiled for this chip.
@@ -242,5 +270,8 @@ std::unique_ptr<CompiledProgram> linkProgram(std::shared_ptr<CompiledStage> vs, 
 // "not a compute kernel", or that no compiler is in this build.
 std::unique_ptr<CompiledKernel> compileAir(const void* bitcode, size_t size, std::string* why, const FunctionConstants& constants = {},
                                          uint32_t chipId = kChipA635.id);
+// ...one copy for the process, as compileStageShared
+std::shared_ptr<const CompiledKernel> compileAirShared(const void* bitcode, size_t size, std::string* why, const FunctionConstants& constants = {},
+                                                       uint32_t chipId = kChipA635.id);
 
 }  // namespace arcturus::engine

@@ -131,7 +131,7 @@ struct arcturus_engine_library {
     MetalLibrary lib;
 };
 struct arcturus_engine_kernel {
-    std::shared_ptr<CompiledKernel> kernel;   // shared with every command buffer that dispatched it and has not completed
+    std::shared_ptr<const CompiledKernel> kernel;   // shared with every command buffer that dispatched it and has not completed, and with every kernel like it
 };
 struct arcturus_engine_queue {
     std::shared_ptr<CommandQueue> queue;   // (its command buffers hold it too: freed with the last of them)
@@ -356,7 +356,7 @@ arcturus_engine_kernel* arcturus_engine_kernel_compile_bitcode_constants(const v
 arcturus_engine_kernel* arcturus_engine_kernel_compile_for_device(arcturus_engine_device* d, const void* bitcode, size_t size, const arcturus_engine_constant* constants, unsigned count) {
     std::string why;
     uint32_t chip = d != nullptr && d->gpu->chipId() != 0 ? d->gpu->chipId() : kChipA635.id;
-    std::unique_ptr<CompiledKernel> k = compileAir(bitcode, size, &why, constantsOf(constants, count), chip);
+    std::shared_ptr<const CompiledKernel> k = compileAirShared(bitcode, size, &why, constantsOf(constants, count), chip);
     if (k == nullptr) {
         failed(why);
         return nullptr;
@@ -1317,7 +1317,7 @@ int arcturus_engine_cb_dispatch(arcturus_engine_cb* cb, arcturus_engine_kernel* 
 
 // --- the render path: a program of two stages, and one draw of it -------------------------------------------------------
 
-static arcturus_engine_program* programOf(std::shared_ptr<CompiledStage> vs, std::shared_ptr<CompiledStage> fs, unsigned colorPixelFormat) {
+static arcturus_engine_program* programOf(std::shared_ptr<const CompiledStage> vs, std::shared_ptr<const CompiledStage> fs, unsigned colorPixelFormat) {
     std::string why;
     std::unique_ptr<CompiledProgram> p = linkProgram(std::move(vs), std::move(fs), PixelFormat(colorPixelFormat), &why);
     if (p == nullptr) {
@@ -1412,7 +1412,7 @@ arcturus_engine_program* newProgram(arcturus_engine_device* d, const void* vsBit
                                  unsigned colorPixelFormat, unsigned samples) {
     std::string why;
     uint32_t chip = d != nullptr && d->gpu->chipId() != 0 ? d->gpu->chipId() : kChipA635.id;
-    std::unique_ptr<CompiledStage> vs = compileStage(vsBitcode, vsSize, &why, constantsOf(vsConstants, vsCount), 0, nullptr, chip);
+    std::shared_ptr<const CompiledStage> vs = compileStageShared(vsBitcode, vsSize, &why, constantsOf(vsConstants, vsCount), 0, nullptr, chip);
     if (vs == nullptr) {
         failed(why);
         return nullptr;
@@ -1426,8 +1426,8 @@ arcturus_engine_program* newProgram(arcturus_engine_device* d, const void* vsBit
         fsCount = 0;
     }
     // the FS's device buffers and images past the VS's in the one IBO table the two share
-    std::unique_ptr<CompiledStage> fs = compileStage(fsBitcode, fsSize, &why, constantsOf(fsConstants, fsCount), std::max(vs->stage.k.numSsbos, vs->stage.k.numIbos),
-                                                     nullptr, chip, samples);
+    std::shared_ptr<const CompiledStage> fs = compileStageShared(fsBitcode, fsSize, &why, constantsOf(fsConstants, fsCount),
+                                                                 std::max(vs->stage.k.numSsbos, vs->stage.k.numIbos), nullptr, chip, samples);
     if (fs == nullptr) {
         failed(why);
         return nullptr;
@@ -1482,9 +1482,10 @@ static arcturus_engine_program* specializeFor(arcturus_engine_program* base, con
     if (fold != nullptr) known.fold.assign(fold, fold + length);
     const Program& was = base->program->program;
     // (for the base's chip and sample count: its fetches read the base's targets)
-    std::unique_ptr<CompiledStage> fs =
-        cachedOnly ? compileStageCached(fsBitcode, fsSize, constantsOf(fsConstants, fsCount), was.fsIboBase, &known, base->program->vs->chipId, was.samples)
-                   : compileStage(fsBitcode, fsSize, &why, constantsOf(fsConstants, fsCount), was.fsIboBase, &known, base->program->vs->chipId, was.samples);
+    const uint32_t chip = base->program->vs->chipId;
+    std::shared_ptr<const CompiledStage> fs =
+        cachedOnly ? compileStageCachedShared(fsBitcode, fsSize, constantsOf(fsConstants, fsCount), was.fsIboBase, &known, chip, was.samples)
+                   : compileStageShared(fsBitcode, fsSize, &why, constantsOf(fsConstants, fsCount), was.fsIboBase, &known, chip, was.samples);
     if (fs == nullptr) {
         if (!cachedOnly) failed(why);
         return nullptr;
@@ -1507,6 +1508,21 @@ static arcturus_engine_program* specializeFor(arcturus_engine_program* base, con
 
 const char* arcturus_engine_compiler_build(void) { return compilerBuild(); }
 unsigned arcturus_engine_cache_prune(void) { return stageCachePrune(); }
+unsigned arcturus_engine_cache_prune_once(const char* boot) { return stageCachePruneOnce(boot != nullptr ? boot : ""); }
+
+void arcturus_engine_take_compile_timing(arcturus_engine_compile_timing* out) {
+    const CompileTiming t = takeCompileTiming();
+    if (out == nullptr) return;
+    out->name = t.name;
+    out->read = t.read;
+    out->wait = t.wait;
+    out->compile = t.compile;
+    out->save = t.save;
+    out->link = t.link;
+    out->from_memory = t.fromMemory;
+    out->from_flash = t.fromFlash;
+    out->compiled = t.compiled;
+}
 
 arcturus_engine_program* arcturus_engine_program_specialize_part(arcturus_engine_program* base, const void* fsBitcode, size_t fsSize,
                                                           const arcturus_engine_constant* fsConstants, unsigned fsCount, unsigned binding,

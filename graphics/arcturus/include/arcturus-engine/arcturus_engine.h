@@ -372,9 +372,18 @@ arcturus_engine_program *arcturus_engine_program_specialize_part(arcturus_engine
     const arcturus_engine_constant *fs_constants, unsigned fs_count, unsigned binding, const void *bytes, const uint8_t *fold, size_t length);
 /* what the compiler is (compiler.hpp: compilerBuild): a key for what is kept of its answers across boots */
 const char *arcturus_engine_compiler_build(void);
-/* the compiled stages of the writable cache (ARCTURUS_ENGINE_CACHE) that are of other builds of the compiler, taken away:
- * how many */
+/* the writable cache (ARCTURUS_ENGINE_CACHE) cleaned: what other builds of the compiler left, and past its size limit what
+ * has not been used for longest (compiler.hpp: stageCachePrune). How many files went */
 unsigned arcturus_engine_cache_prune(void);
+/* ...once a boot for each directory: BOOT names the boot. 0 when another process has done it */
+unsigned arcturus_engine_cache_prune_once(const char *boot);
+/* Where this thread's time making kernels and programs went since the last call, in milliseconds, and how many stages and
+ * kernels came from this process's memory, from the cache's files, and from the compiler (compiler.hpp: CompileTiming) */
+typedef struct arcturus_engine_compile_timing {
+    double name, read, wait, compile, save, link;
+    unsigned from_memory, from_flash, compiled;
+} arcturus_engine_compile_timing;
+void arcturus_engine_take_compile_timing(arcturus_engine_compile_timing *out);
 /* Which of the LENGTH bytes of the fragment function's constant buffer at [[buffer(BINDING)]] its control flow depends on
  * (compiler.hpp: knownBufferControlBytes): MASK gets LENGTH bytes, 1 where so. 0, or -1 with the reason. */
 int arcturus_engine_function_control_bytes(const void *fs_bitcode, size_t fs_size, const arcturus_engine_constant *fs_constants,

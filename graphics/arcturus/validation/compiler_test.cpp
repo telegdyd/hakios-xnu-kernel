@@ -5,6 +5,7 @@
 #include <atomic>
 #include <thread>
 #include <dirent.h>
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <algorithm>
@@ -1857,6 +1858,131 @@ TEST(a_compiled_kernel_comes_back_from_the_cache) {
     CHECK_EQ(stageCachePrune(), 0u);   // (this build's own)
     unsetenv("ARCTURUS_ENGINE_CACHE");
     for (const std::string& f : files()) remove(f.c_str());
+    rmdir(base);
+}
+
+// One copy of a stage or a kernel for the process (compileStageShared, compileAirShared): with no cache on the disk too,
+// for threads that ask at once, and held a while after the last program is gone; what differs in anything that makes a
+// stage is another one. And what takeCompileTiming says of where each came from.
+TEST(a_stage_two_programs_use_is_one_copy) {
+    if (!hasCompiler()) {
+        std::printf("       (no compiler in this build: nothing shared)\n");
+        return;
+    }
+    std::vector<uint8_t> bc = bitcodeOf("tri_flat_vs"), kernel = bitcodeOf("tg_arg");
+    CHECK(!bc.empty() && !kernel.empty());
+    if (bc.empty() || kernel.empty()) return;
+    unsetenv("ARCTURUS_ENGINE_CACHE");
+    unsetenv("ARCTURUS_ENGINE_CACHE_SEED");
+    std::string why;
+    // (a constant no function here declares: names of this test's own, whatever the tests before it made)
+    const FunctionConstants mine = {FunctionConstant{4071, 1}}, others = {FunctionConstant{4071, 2}};
+    takeCompileTiming();
+    CHECK(compileStageCachedShared(bc.data(), bc.size(), mine) == nullptr);
+    std::shared_ptr<const CompiledStage> first = compileStageShared(bc.data(), bc.size(), &why, mine);
+    CHECK(first != nullptr);
+    CompileTiming t = takeCompileTiming();
+    CHECK_EQ(t.compiled, 1u);
+    CHECK_EQ(t.fromMemory + t.fromFlash, 0u);
+    CHECK(t.compile > 0);
+    CHECK(compileStageShared(bc.data(), bc.size(), &why, mine) == first);
+    CHECK(compileStageCachedShared(bc.data(), bc.size(), mine) == first);
+    t = takeCompileTiming();
+    CHECK_EQ(t.fromMemory, 2u);
+    CHECK_EQ(t.compiled, 0u);
+    CHECK(t.compile == 0);
+    const CompiledStage* const was = first.get();
+    first.reset();
+    CHECK(compileStageShared(bc.data(), bc.size(), &why, mine).get() == was);   // (no program holds it: the table does)
+    CHECK(compileStageShared(bc.data(), bc.size(), &why, others).get() != was);
+    CHECK(compileStageShared(bc.data(), bc.size(), &why, mine, 1).get() != was);
+    auto gen7 = compileStageShared(bc.data(), bc.size(), &why, mine, 0, nullptr, kChipA730.id);
+    CHECK(gen7 != nullptr && gen7.get() != was && gen7->chipId == kChipA730.id);
+    auto alone = compileStage(bc.data(), bc.size(), &why, mine);   // (one of the caller's own, the same words)
+    CHECK(alone != nullptr && alone.get() != was && alone->words == was->words);
+    std::vector<std::shared_ptr<const CompiledKernel>> made(8);
+    {
+        std::vector<std::thread> threads;
+        for (auto& m : made) {
+            threads.emplace_back([&kernel, &mine, &m] {
+                std::string w;
+                m = compileAirShared(kernel.data(), kernel.size(), &w, mine);
+            });
+        }
+        for (std::thread& th : threads) th.join();
+    }
+    for (const auto& m : made) CHECK(m != nullptr && m == made[0]);
+    const uint8_t garbage[16] = {1, 2, 3};
+    CHECK(compileStageShared(garbage, sizeof garbage, &why) == nullptr);
+    CHECK(compileAirShared(garbage, sizeof garbage, &why) == nullptr);
+}
+
+// The writable cache cleaned (stageCachePrune): other builds' files of every kind go, this build's stay; a half written
+// one goes when it is old; past the limit the longest unused go first; a stage that is read is used; and once a boot.
+TEST(the_stage_cache_is_cleaned_of_other_builds_and_kept_to_its_limit) {
+    if (!hasCompiler()) {
+        std::printf("       (no compiler in this build: the cache did not run)\n");
+        return;
+    }
+    std::vector<uint8_t> bc = bitcodeOf("tri_flat_vs");
+    CHECK(!bc.empty());
+    if (bc.empty()) return;
+    char base[] = "/tmp/arcturus-engine-cache-test-XXXXXX";
+    CHECK(mkdtemp(base) != nullptr);
+    setenv("ARCTURUS_ENGINE_CACHE", base, 1);
+    unsetenv("ARCTURUS_ENGINE_CACHE_SEED");
+    const time_t day = 24 * 60 * 60;
+    auto put = [&](const std::string& name, size_t bytes, time_t age) {
+        const std::string path = std::string(base) + "/" + name;
+        FILE* f = fopen(path.c_str(), "wb");
+        CHECK(f != nullptr);
+        if (f == nullptr) return;
+        const std::string data(bytes, 'x');
+        CHECK_EQ(fwrite(data.data(), 1, bytes, f), bytes);
+        fclose(f);
+        const struct timespec at[2] = {{time(nullptr) - age, 0}, {time(nullptr) - age, 0}};
+        CHECK(utimensat(AT_FDCWD, path.c_str(), at, 0) == 0);
+    };
+    auto there = [&](const std::string& name) { return access((std::string(base) + "/" + name).c_str(), F_OK) == 0; };
+    std::string why;
+    CHECK(compileStage(bc.data(), bc.size(), &why) != nullptr);
+    const std::string stage = stageCacheFileName(bc.data(), bc.size(), {}, 0, nullptr).substr(1), generation = stage.substr(0, 9);
+    CHECK(there(stage));
+    for (const char* other : {"00000000-a.stage", "00000000-a.kernel", "00000000-a.fold", "0123456789abcdef.stage"}) put(other, 10, 0);
+    put("old.1.tmp", 10, day);
+    put("new.1.tmp", 10, 0);
+    put("notes.txt", 10, day);
+    put(generation + "a.fold", 10, day);
+    CHECK_EQ(stageCachePrune(), 5u);
+    CHECK(there(stage) && there("new.1.tmp") && there("notes.txt") && there(generation + "a.fold"));
+    CHECK(!there("00000000-a.fold") && !there("old.1.tmp") && !there("0123456789abcdef.stage"));
+    // past the limit: the longest unused first, down to three quarters of it
+    put(generation + "1.stage", 400000, 4 * day);
+    put(generation + "2.kernel", 400000, 3 * day);
+    put(generation + "3.stage", 400000, 2 * day);
+    CHECK_EQ(stageCachePrune(1000000), 2u);
+    CHECK(!there(generation + "1.stage") && !there(generation + "2.kernel") && there(generation + "3.stage") && there(stage));
+    // a stage read after more than a day counts as used now, so it outlives one made later
+    const std::string path = std::string(base) + "/" + stage;
+    const struct timespec old[2] = {{time(nullptr) - 9 * day, 0}, {time(nullptr) - 9 * day, 0}};
+    CHECK(utimensat(AT_FDCWD, path.c_str(), old, 0) == 0);
+    CHECK(compileStageCached(bc.data(), bc.size()) != nullptr);
+    struct stat st;
+    CHECK(stat(path.c_str(), &st) == 0 && time(nullptr) - st.st_mtime < 60);
+    CHECK_EQ(stageCachePrune(300000), 1u);   // (the 400000 bytes, two days old: enough)
+    CHECK(there(stage) && there(generation + "a.fold") && !there(generation + "3.stage"));
+    // once a boot, whoever asks; the next boot again
+    put("00000000-b.stage", 10, 0);
+    CHECK_EQ(stageCachePruneOnce("boot-1"), 1u);
+    put("00000000-c.stage", 10, 0);
+    CHECK_EQ(stageCachePruneOnce("boot-1"), 0u);
+    CHECK(there("00000000-c.stage"));
+    CHECK_EQ(stageCachePruneOnce("boot-2"), 1u);
+    unsetenv("ARCTURUS_ENGINE_CACHE");
+    if (DIR* dir = opendir(base)) {
+        while (dirent* e = readdir(dir)) remove((std::string(base) + "/" + e->d_name).c_str());
+        closedir(dir);
+    }
     rmdir(base);
 }
 

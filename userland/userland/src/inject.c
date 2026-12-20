@@ -3688,11 +3688,14 @@ warmup_in_the_background(void *context, bool flag)
 	});
 	say("hakios: CoreAnimation's shader warm-up goes on off the window server's main thread\n");
 	dispatch_async(queue, ^{
-		const uint64_t start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+		/* (when it began and what the whole process ran on the processors meanwhile: beside the Metal plug-in's
+		 * "linked" lines, which say when each pipeline began, what of the warm-up is theirs and what is waiting) */
+		const uint64_t start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW), ran = clock_gettime_nsec_np(CLOCK_PROCESS_CPUTIME_ID);
 
 		warmup_original(context, flag);
-		say("hakios: CoreAnimation's shader warm-up done in %.2f s\n",
-		    (double)(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start) / 1e9);
+		say("hakios: CoreAnimation's shader warm-up done in %.2f s from %.3f s, backboardd %.2f s on the processors meanwhile\n",
+		    (double)(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start) / 1e9, (double)start / 1e9,
+		    (double)(clock_gettime_nsec_np(CLOCK_PROCESS_CPUTIME_ID) - ran) / 1e9);
 	});
 }
 

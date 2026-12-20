@@ -115,7 +115,7 @@ out/ios/libarcturus-engine.a: $(CORE) src/fake_gpu.cpp src/iokit_transport.cpp s
 	@mkdir -p out/ios/obj
 	cd out/ios/obj && for f in $(CORE) src/fake_gpu.cpp src/iokit_transport.cpp; do \
 		$(IOS_CXX) $(IOS_CXXFLAGS) -I../../../include -c ../../../$$f || exit 1; done
-	cd out/ios/obj && $(IOS_CXX) $(IOS_CXXFLAGS) $(if $(strip $(MESA)),-DARCTURUS_ENGINE_CACHE_BUILD="\"$$(cat $(IOS_CACHE_INPUTS) \
+	cd out/ios/obj && $(IOS_CXX) $(IOS_CXXFLAGS) -I../../../include $(if $(strip $(MESA)),-DARCTURUS_ENGINE_CACHE_BUILD="\"$$(cat $(IOS_CACHE_INPUTS) \
 		| (sha256sum 2>/dev/null || shasum -a 256) | cut -c1-24)\"") -c ../../../src/cache_build.cpp
 	rm -f $@ && $(IOS_AR) $@ out/ios/obj/*.o
 

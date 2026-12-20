@@ -198,14 +198,19 @@ fi
 # Metal's compiled stages from an earlier boot (darwin/tools/arcturus-cache-pull.sh takes them off a running phone into
 # $OBJ/metal-cache-seed): /private/var starts empty at every boot here, and without them every pipeline and every
 # specialisation of CoreAnimation's uber shader is compiled again the first time a frame needs it, mid-gesture. The
-# plug-in looks in /hakios/share/arcturus-engine-cache after its own cache (ArcturusEngineCA.m: HM_CACHE_SEED); a stage of
-# another build of the compiler is never taken (its name has the build in it), only room.
+# plug-in looks in /hakios/share/arcturus-engine-cache after its own cache (ArcturusEngineCA.m: HM_CACHE_SEED). Only what
+# this plug-in can find goes in: the files whose names begin with its generation (src/cache_build.cpp, read out of it
+# here). Those of another build of the compiler are never found again: 326 of them went into every image for weeks.
 SEED=${ARCTURUS_CACHE_SEED:-${METAL_CACHE_SEED:-$OBJ/metal-cache-seed}}
-if [ -d "$SEED" ] && { [ -n "$(ls "$SEED"/*.stage 2> /dev/null)" ] || [ -n "$(ls "$SEED"/*.kernel 2> /dev/null)" ]; }; then
+if [ -d "$SEED" ] && [ -f "$OBJ/ArcturusEngine" ]; then
+	GENERATION=$(LC_ALL=C grep -a -o 'arcturus-cache-generation:[0-9a-f]\{8\}' "$OBJ/ArcturusEngine" | head -1 | cut -d: -f2)
+	[ -n "$GENERATION" ] || { echo "root26-darwin.sh: $OBJ/ArcturusEngine does not say its cache's generation (src/cache_build.cpp)" >&2; exit 1; }
 	mkdir -p "$T/share/arcturus-engine-cache"
-	cp "$SEED"/*.stage "$T/share/arcturus-engine-cache/" 2> /dev/null || true
-	cp "$SEED"/*.kernel "$T/share/arcturus-engine-cache/" 2> /dev/null || true
-	echo "  Arcturus: $(ls "$SEED"/*.stage "$SEED"/*.kernel 2>/dev/null | wc -l) compiled cache entries from an earlier boot ($(du -sh "$SEED" | cut -f1))"
+	find "$SEED" -maxdepth 1 -type f \( -name "$GENERATION-*.stage" -o -name "$GENERATION-*.kernel" -o -name "$GENERATION-*.fold" \) \
+		-exec cp {} "$T/share/arcturus-engine-cache/" \;
+	SEEDED=$(find "$T/share/arcturus-engine-cache" -type f | wc -l)
+	echo "  Arcturus: $SEEDED compiled cache entries from an earlier boot, of generation $GENERATION; $(($(find "$SEED" -maxdepth 1 -type f | wc -l) - SEEDED)) of other builds left out"
+	[ "$SEEDED" -gt 0 ] || rmdir "$T/share/arcturus-engine-cache"
 fi
 cp "$OBJ"/*.dylib "$T/lib/"
 # (the test tweak's filter beside it: a scenario copies both into /var/jb/usr/lib/TweakInject, components/tweaks/tweak_test.c)

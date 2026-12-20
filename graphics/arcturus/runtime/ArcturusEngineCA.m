@@ -88,6 +88,7 @@
 #import <Foundation/Foundation.h>
 #include <sys/sysctl.h>
 #include <sys/stat.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <pwd.h>
@@ -115,6 +116,8 @@
 
 static void hm_print(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 static int hm_print_fd = -1;    /* where hm_print writes: stderr, the console, or (metal_m2v=1) a copy of stderr kept aside */
+static double hm_now(void);
+static __thread double hm_print_seconds;   /* what this thread has spent writing its lines: part of what making a pipeline takes (hm_making) */
 
 /* To stderr, as one write: a launchd job's stderr is the console (userland/userland/mkjobs.py sets StandardErrorPath) and its
  * stdout is nowhere, so the window server's lines -- the client this plug-in is for -- reached no log while they went
@@ -153,7 +156,9 @@ hm_print(const char *fmt, ...)
 			}
 		}
 		hm_print_fd = fd;
+		const double from = hm_now();
 		(void)!write(fd, line, strlen(line));
+		hm_print_seconds += hm_now() - from;
 	}
 }
 
@@ -3639,17 +3644,25 @@ hm_shared_cache_parent(const char *dir)
 		}
 	}
 	setenv("ARCTURUS_ENGINE_LISTING", "0", 0);
-	/* (the window server, once a boot, takes away the stages of other builds of the compiler, in the background: they
-	 * can never be found again, and the cache lives in memory with the rest of /private/var) */
-	if (strcmp(getprogname(), "backboardd") == 0) {
+	/* (this user's directory cleaned once a boot, by whichever process comes to it first, in the background: what other
+	 * builds of the compiler left can never be found again, and past the cache's limit what has not been used for longest
+	 * goes. The window server alone did it, so only ever for its own user's) */
+	{
 		static dispatch_once_t pruned;
 
 		dispatch_once(&pruned, ^{
 			dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-				const unsigned gone = arcturus_engine_cache_prune();
+				char boot[64] = "";
+				size_t size = sizeof(boot) - 1;
+
+				if (sysctlbyname("kern.bootsessionuuid", boot, &size, NULL, 0) != 0) {
+					hm_print("the stage cache: no kern.bootsessionuuid (%s): not cleaned\n", strerror(errno));
+					return;
+				}
+				const unsigned gone = arcturus_engine_cache_prune_once(boot);
 
 				if (gone != 0) {
-					hm_print("the stage cache: %u stages of other builds of the compiler taken away\n", gone);
+					hm_print("the stage cache: %u files taken away (other builds', half written, or the longest unused)\n", gone);
 				}
 			});
 		});
@@ -4356,6 +4369,40 @@ hm_function_constants_declared(id function, arcturus_engine_constant *out, unsig
 	return n;
 }
 
+/* Where the time that making a pipeline takes goes, for its line in the log. Most are made in 1 to 3 ms, and one in fifty
+ * in 15 to 160 for the same functions, which the total alone does not explain. So: when it began (seconds since the boot,
+ * awake: the gaps between one and the next), the whole, what of it this thread ran on a processor (the rest it waited:
+ * for storage, a lock or a processor), and the parts. */
+typedef struct {
+	double wall, cpu, print;
+} hm_making;
+
+static double
+hm_thread_cpu(void)
+{
+	return (double)clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) / 1e9;
+}
+
+static hm_making
+hm_making_began(void)
+{
+	arcturus_engine_take_compile_timing(NULL);   /* (from zero) */
+	return (hm_making){ hm_now(), hm_thread_cpu(), hm_print_seconds };
+}
+
+/* FUNCTIONS: when the functions' bitcode and constants were at hand and the core was called */
+static void
+hm_making_took(const hm_making *m, double functions, char *text, size_t size)
+{
+	const double wall = hm_now() - m->wall, cpu = hm_thread_cpu() - m->cpu, print = hm_print_seconds - m->print;
+	arcturus_engine_compile_timing t;
+
+	arcturus_engine_take_compile_timing(&t);
+	snprintf(text, size, "at %.3f s, %.1f ms, %.1f on a processor: functions %.1f, name %.1f, read %.1f, wait %.1f, compile %.1f, save %.1f, "
+		 "link %.1f, log %.1f; %u from memory, %u from flash, %u compiled", m->wall, wall * 1e3, cpu * 1e3, (functions - m->wall) * 1e3,
+		 t.name, t.read, t.wait, t.compile, t.save, t.link, print * 1e3, t.from_memory, t.from_flash, t.compiled);
+}
+
 - (id)hakiosRefuse:(NSError **)error what:(const char *)what why:(NSString *)why
 {
 	hm_print("refused: %s: %s\n", what, [why UTF8String]);
@@ -4367,6 +4414,8 @@ hm_function_constants_declared(id function, arcturus_engine_constant *out, unsig
 
 - (id)hakiosPipelineForFunction:(id)function descriptor:(id)descriptor error:(NSError **)error
 {
+	const hm_making making = hm_making_began();
+	double functions = 0;
 	SEL bitcode = sel_getUid("bitcodeData");
 	NSData *air;
 	arcturus_engine_kernel *kernel;
@@ -4423,6 +4472,7 @@ hm_function_constants_declared(id function, arcturus_engine_constant *out, unsig
 				haveStageIn = stageIn.num_attributes != 0;
 			}
 		}
+		functions = hm_now();
 		kernel = arcturus_engine_kernel_compile_stage_in_for_device(_gpu, [air bytes], [air length], constants, count,
 									 haveStageIn ? &stageIn : NULL);
 		if (kernel != NULL) {
@@ -4435,10 +4485,69 @@ hm_function_constants_declared(id function, arcturus_engine_constant *out, unsig
 		return [self hakiosRefuse:error what:"a compute pipeline"
 				      why:[NSString stringWithFormat:@"%@: %s", [function name], arcturus_engine_error()]];
 	}
-	hm_print("compiled %s: %u resources, %u threads a threadgroup at most, execution width %u, %u bytes of threadgroup memory\n",
-		 arcturus_engine_kernel_name(kernel), arcturus_engine_kernel_resource_count(kernel), arcturus_engine_kernel_max_threads(kernel),
-		 arcturus_engine_kernel_execution_width(kernel), arcturus_engine_kernel_threadgroup_memory(kernel));
+	{
+		char took[256];
+
+		hm_making_took(&making, functions, took, sizeof(took));
+		hm_print("compiled %s: %u resources, %u threads a threadgroup at most, execution width %u, %u bytes of threadgroup memory; %s\n",
+			 arcturus_engine_kernel_name(kernel), arcturus_engine_kernel_resource_count(kernel), arcturus_engine_kernel_max_threads(kernel),
+			 arcturus_engine_kernel_execution_width(kernel), arcturus_engine_kernel_threadgroup_memory(kernel), took);
+	}
 	return [[ArcturusComputePipelineState alloc] initWithHakiosDevice:self kernel:kernel descriptor:descriptor];
+}
+
+/* The completion-handler forms make their pipeline on queues of the plug-in's own and call the handler from another: the
+ * caller goes on at once, as with Apple's, where each form used to compile (up to a second for a big function) on the
+ * thread that asked not to wait. The handler runs whatever happens: with the state, or with nil and the error, an
+ * exception on the way included -- a form left to the base class sends to a nil compiler, returns, and its handler never
+ * runs; a client building its pipelines asynchronously then waits for ever, the one failure no log shows.
+ * HM_MAKE_QUEUES at once, each pipeline to the queue with the least before it (a thread for each of some hundred
+ * compilations would take the processors and the memory from whoever is drawing). The handler is not run on them: one that
+ * makes another pipeline and waits for it there would wait for itself. MAKE and ANSWER keep what they name (the
+ * descriptor is the caller's to change after the call, so the callers here pass a copy). */
+#define HM_MAKE_QUEUES 3
+static void
+hm_make_in_background(id (^make)(id *reflection, NSError **error), void (^answer)(id state, id reflection, NSError *error))
+{
+	static dispatch_queue_t queues[HM_MAKE_QUEUES];
+	static int waiting[HM_MAKE_QUEUES];
+	static dispatch_once_t once;
+	unsigned least = 0;
+
+	dispatch_once(&once, ^{
+		for (unsigned i = 0; i < HM_MAKE_QUEUES; i++) queues[i] = dispatch_queue_create("hakios.metal.make-pipeline", DISPATCH_QUEUE_SERIAL);
+	});
+	for (unsigned i = 1; i < HM_MAKE_QUEUES; i++) {
+		if (__atomic_load_n(&waiting[i], __ATOMIC_RELAXED) < __atomic_load_n(&waiting[least], __ATOMIC_RELAXED)) least = i;
+	}
+	int *const mine = &waiting[least];
+	__atomic_fetch_add(mine, 1, __ATOMIC_RELAXED);
+	dispatch_async(queues[least], ^{
+		@autoreleasepool {
+			NSError *error = nil;
+			id reflection = nil, state = nil;
+
+			@try {
+				state = make(&reflection, &error);
+			} @catch (...) {
+				hm_print("refused: a pipeline asked for in the background: an exception while it was made\n");
+				state = nil;
+				error = nil;
+			}
+			if (state == nil && error == nil) {
+				error = [NSError errorWithDomain:@"ArcturusEngine" code:1
+							userInfo:@{ NSLocalizedDescriptionKey: @"the pipeline could not be made" }];
+			}
+			/* (the block holds the three until the handler has returned: a state the handler wants, it retains) */
+			dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+				@autoreleasepool {
+					answer(state, reflection, error);
+				}
+			});
+			[state release];
+		}
+		__atomic_fetch_sub(mine, 1, __ATOMIC_RELAXED);
+	});
 }
 
 /* The base class demands a descriptor; Apple's own -newComputePipelineStateWithFunction: builds a
@@ -4472,26 +4581,24 @@ hm_function_constants_declared(id function, arcturus_engine_constant *out, unsig
 
 - (void)newComputePipelineStateWithFunction:(id)function completionHandler:(MTLNewComputePipelineStateCompletionHandler)handler
 {
-	NSError *error = nil;
-	id state = [self newComputePipelineStateWithFunction:function error:&error];
-
-	if (handler != NULL) {
-		handler(state, error);
-	}
-	[state release];
+	hm_make_in_background(^id(id *reflection, NSError **error) {
+		(void)reflection;
+		return [self newComputePipelineStateWithFunction:function error:error];
+	}, ^(id state, id reflection, NSError *error) {
+		(void)reflection;
+		if (handler != NULL) handler(state, error);
+	});
 }
 
 - (void)newComputePipelineStateWithFunction:(id)function options:(MTLPipelineOption)options
 			  completionHandler:(MTLNewComputePipelineStateWithReflectionCompletionHandler)handler
 {
-	NSError *error = nil;
-	MTLComputePipelineReflection *reflection = nil;
-	id state = [self newComputePipelineStateWithFunction:function options:options reflection:&reflection error:&error];
-
-	if (handler != NULL) {
-		handler(state, reflection, error);
-	}
-	[state release];
+	hm_make_in_background(^id(id *reflection, NSError **error) {
+		return [self newComputePipelineStateWithFunction:function options:options
+							reflection:(MTLComputePipelineReflection **)reflection error:error];
+	}, ^(id state, id reflection, NSError *error) {
+		if (handler != NULL) handler(state, reflection, error);
+	});
 }
 
 - (id)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)descriptor options:(MTLPipelineOption)options
@@ -4514,14 +4621,15 @@ hm_function_constants_declared(id function, arcturus_engine_constant *out, unsig
 - (void)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)descriptor options:(MTLPipelineOption)options
 			    completionHandler:(MTLNewComputePipelineStateWithReflectionCompletionHandler)handler
 {
-	NSError *error = nil;
-	MTLComputePipelineReflection *reflection = nil;
-	id state = [self newComputePipelineStateWithDescriptor:descriptor options:options reflection:&reflection error:&error];
+	MTLComputePipelineDescriptor *asked = [descriptor copy];
 
-	if (handler != NULL) {
-		handler(state, reflection, error);
-	}
-	[state release];
+	hm_make_in_background(^id(id *reflection, NSError **error) {
+		return [self newComputePipelineStateWithDescriptor:asked options:options
+							  reflection:(MTLComputePipelineReflection **)reflection error:error];
+	}, ^(id state, id reflection, NSError *error) {
+		if (handler != NULL) handler(state, reflection, error);
+	});
+	[asked release];
 }
 
 /* --- render pipeline states: a vertex and a fragment function linked for one colour attachment --- */
@@ -4746,7 +4854,8 @@ hm_linked_of(MTLRenderPipelineDescriptor *d, NSString *label, arcturus_engine_li
 
 - (id)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor error:(NSError **)error
 {
-	const double linkBegan = hm_now();   /* (the "linked" line says how long making the pipeline took: a frame waits for it) */
+	const hm_making making = hm_making_began();   /* (the "linked" line says how long making the pipeline took: a frame waits for it) */
+	double functions = 0;
 	SEL bitcode = sel_getUid("bitcodeData");
 	NSString *why = [self hakiosRenderPipelineWhy:descriptor];
 	id vs, fs;
@@ -4796,6 +4905,7 @@ hm_linked_of(MTLRenderPipelineDescriptor *d, NSString *label, arcturus_engine_li
 		}
 		/* for the pipeline's sample count: a fragment function that reads a multisample target (VectorKit's roads,
 		 * shores and hillshade blend with what is under them by fetching it) reads its own sample of it */
+		functions = hm_now();
 		program = arcturus_engine_program_new_samples_for_device(_gpu, [vsAir bytes], [vsAir length], vsConstants, vsCount,
 								   fsAir != nil ? [fsAir bytes] : NULL, fsAir != nil ? [fsAir length] : 0, fsConstants,
 								   fsCount, linked, linkedCount, format, (unsigned)hm_target_samples([descriptor rasterSampleCount]));
@@ -4904,9 +5014,13 @@ hm_linked_of(MTLRenderPipelineDescriptor *d, NSString *label, arcturus_engine_li
 				}
 			}
 		}
-		hm_print("linked %s (%p) in %.1f ms for pixel format %u: the vertex stage binds %u resources, the fragment stage %u; fragment "
-			 "constants not 0:%s\n", arcturus_engine_program_name(program), (void *)program, (hm_now() - linkBegan) * 1e3, format,
-			 arcturus_engine_program_resource_count(program, 0), arcturus_engine_program_resource_count(program, 1), [set UTF8String]);
+		char took[256];
+		const double ms = (hm_now() - making.wall) * 1e3;
+
+		hm_making_took(&making, functions, took, sizeof(took));
+		hm_print("linked %s (%p) in %.1f ms for pixel format %u: the vertex stage binds %u resources, the fragment stage %u; %s; fragment "
+			 "constants not 0:%s\n", arcturus_engine_program_name(program), (void *)program, ms, format,
+			 arcturus_engine_program_resource_count(program, 0), arcturus_engine_program_resource_count(program, 1), took, [set UTF8String]);
 	}
 	{
 		ArcturusRenderPipelineState *state = [[ArcturusRenderPipelineState alloc] initWithHakiosDevice:self program:program descriptor:descriptor];
@@ -4931,33 +5045,34 @@ hm_linked_of(MTLRenderPipelineDescriptor *d, NSString *label, arcturus_engine_li
 	return state;
 }
 
-/* The handler forms are answered synchronously, inside the call: Metal promises only that the handler runs, not when,
- * and the earlier plug-in measured the alternative -- a form left to the base class sends to a nil compiler, returns,
- * and the handler never runs; a client building its pipelines asynchronously then waits for ever, the one failure no
- * log shows. The state is released after the handler, which has retained it if it wants it. */
+/* The handler forms: made in the background, the handler always run (hm_make_in_background) */
 - (void)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor
 			   completionHandler:(MTLNewRenderPipelineStateCompletionHandler)handler
 {
-	NSError *error = nil;
-	id state = [self newRenderPipelineStateWithDescriptor:descriptor error:&error];
+	MTLRenderPipelineDescriptor *asked = [descriptor copy];
 
-	if (handler != NULL) {
-		handler(state, error);
-	}
-	[state release];
+	hm_make_in_background(^id(id *reflection, NSError **error) {
+		(void)reflection;
+		return [self newRenderPipelineStateWithDescriptor:asked error:error];
+	}, ^(id state, id reflection, NSError *error) {
+		(void)reflection;
+		if (handler != NULL) handler(state, error);
+	});
+	[asked release];
 }
 
 - (void)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor options:(MTLPipelineOption)options
 			   completionHandler:(MTLNewRenderPipelineStateWithReflectionCompletionHandler)handler
 {
-	NSError *error = nil;
-	MTLRenderPipelineReflection *reflection = nil;
-	id state = [self newRenderPipelineStateWithDescriptor:descriptor options:options reflection:&reflection error:&error];
+	MTLRenderPipelineDescriptor *asked = [descriptor copy];
 
-	if (handler != NULL) {
-		handler(state, reflection, error);
-	}
-	[state release];
+	hm_make_in_background(^id(id *reflection, NSError **error) {
+		return [self newRenderPipelineStateWithDescriptor:asked options:options
+							 reflection:(MTLAutoreleasedRenderPipelineReflection *)reflection error:error];
+	}, ^(id state, id reflection, NSError *error) {
+		if (handler != NULL) handler(state, reflection, error);
+	});
+	[asked release];
 }
 
 /* The mesh and tile forms are _MTLDevice's own, and the mesh ones RE-ENTER the plain forms above on self with a render
