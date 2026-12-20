@@ -3402,11 +3402,22 @@ doze_patterns(struct lx_radio *radio)
 		 * As an iPhone's radio: woken only for the ports that may wake the system (lx.c), one pattern each, beside the
 		 * solicited-node ones. More than fit: any unicast for us wakes, as before.
 		 */
-		unsigned room = DOZE_PATTERNS_MAX - ((mask & 2) ? (count < 0 ? 1u : (unsigned)count) : 0u);
+		unsigned room = DOZE_PATTERNS_MAX - 1u - ((mask & 2) ? (count < 0 ? 1u : (unsigned)count) : 0u);
 		uint16_t ports4[DOZE_PATTERNS_MAX], ports6[DOZE_PATTERNS_MAX];
 		int n4 = lx_os_wifi_wake_ports(0, ports4, room), n6 = n4 < 0 ? -1 : lx_os_wifi_wake_ports(1, ports6, room - (unsigned)n4);
 
 		if (n4 >= 0 && n6 >= 0) {
+			/*
+			 * The access point's key handshake (EAPOL) as well: the keys are renewed by the host here (no GTK offload),
+			 * and a renewal the radio dropped while dozing had the access point leave us -- the first 30 min unplugged
+			 * with the ports alone lost the network (power round 16).
+			 */
+			uint8_t eapol[14] = { 0 }, care[2] = { 0x3f, 0x30 };
+
+			memcpy(eapol, radio->vif->addr, 6);
+			eapol[12] = 0x88;
+			eapol[13] = 0x8e;
+			doze_add(eapol, care, 14);
 			for (int i = 0; i < n4; i++) doze_add_port(radio->vif->addr, false, ports4[i]);
 			for (int i = 0; i < n6; i++) doze_add_port(radio->vif->addr, true, ports6[i]);
 			doze.wake_ports = n4 + n6;
