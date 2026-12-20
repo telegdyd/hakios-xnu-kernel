@@ -72,12 +72,24 @@ struct hakios_motion_ring {
 
 #ifdef KERNEL
 struct hakios_qrtr_ops;
-/* The audio DSP is up and linked: with boot-arg sensors=1, the sensors are asked for over its router. */
+struct hakios_fastrpc_ops {
+	bool (*open)(void);
+	int (*send)(const void *message, uint32_t length);
+	uint32_t stream;                /* apps SMMU stream id (ADSP: 0x1803, SLPI: 0x541) */
+	uint64_t stream_bits;           /* (stream & 0xf) << 32 */
+	uint64_t iova_base;             /* FastRPC SMMU address pool base (ADSP: 0x40000000, SLPI: 0x80000000) */
+	const char *lib_path;           /* search path for bare filenames (ADSP: "/usr/lib/qcom/adsp/", SLPI: "/usr/lib/qcom/slpi/") */
+};
+/* The audio DSP or SLPI is up and linked: the sensors are asked for over its router. */
 void hakios_ssc_dsp_up(const struct hakios_qrtr_ops *transport);
+void hakios_ssc_dsp_up_ex(const struct hakios_qrtr_ops *transport, bool from_slpi);
 /* Before the DSP goes: the streams stopped and the port given back. */
 void hakios_ssc_dsp_down(void);
-/* The sensors' domain on the audio DSP served its files over FastRPC (board/fastrpc.c, boot-arg sensors=1). */
+/* Screen off/on: pause everything except steps and raise to wake when off. */
+void hakios_ssc_display(bool on);
+/* The sensors' domain served its files over FastRPC (board/fastrpc.c). */
 void hakios_fastrpc_dsp_up(void);
+void hakios_fastrpc_dsp_up_ops(const struct hakios_fastrpc_ops *ops, bool from_slpi);
 void hakios_fastrpc_dsp_down(void);
 void hakios_fastrpc_input(const uint8_t *data, uint32_t length);        /* a message on its channel (the link's thread) */
 /* Its channel, "fastrpcglink-apps-dsp" (board/adsp.c). */

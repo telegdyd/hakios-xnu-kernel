@@ -72,15 +72,19 @@ static const struct {
 	const char *type;               /* the hub's data type */
 	const char *name;               /* ours, for the log */
 	bool on_change;                 /* reports when its value changes (514), not at a rate (513) */
+	bool wakeup;                    /* suspend delivery: WAKEUP (0) vs NO_WAKEUP (1) */
 } kinds[HAKIOS_MOTION_SENSORS] = {
-	[HAKIOS_MOTION_ACCEL] = { "accel", "accelerometer", false },
-	[HAKIOS_MOTION_GYRO] = { "gyro", "gyroscope", false },
-	[HAKIOS_MOTION_MAG] = { "mag", "magnetometer", false },
-	[HAKIOS_MOTION_LIGHT] = { "ambient_light", "light sensor", true },
-	[HAKIOS_MOTION_PROXIMITY] = { "proximity", "proximity sensor", true },
-	[HAKIOS_MOTION_STEPS] = { "pedometer", "step counter", true },
-	[HAKIOS_MOTION_PICKUP] = { "pickup", "pick-up gesture", true },
+	[HAKIOS_MOTION_ACCEL] = { "accel", "accelerometer", false, false },
+	[HAKIOS_MOTION_GYRO] = { "gyro", "gyroscope", false, false },
+	[HAKIOS_MOTION_MAG] = { "mag", "magnetometer", false, false },
+	[HAKIOS_MOTION_LIGHT] = { "ambient_light", "light sensor", true, false },
+	[HAKIOS_MOTION_PROXIMITY] = { "proximity", "proximity sensor", true, false },
+	[HAKIOS_MOTION_STEPS] = { "pedometer", "step counter", true, false },
+	[HAKIOS_MOTION_PICKUP] = { "pickup", "pick-up gesture", true, true },
 };
+
+static volatile bool display_on = true;
+static bool pickup_tried_tilt;          /* fallback lookup: "pickup" -> "tilt_to_wake" */
 
 /* what streams: the sensors' users say (kern.hakios.sensors_wanted); the orientation and the brightness at the start */
 static volatile uint32_t wanted = 1u << HAKIOS_MOTION_ACCEL | 1u << HAKIOS_MOTION_LIGHT | 1u << HAKIOS_MOTION_STEPS |
@@ -343,7 +347,7 @@ pr_id(const uint8_t *data, size_t length, uint64_t *low, uint64_t *high)
 
 /* One request to the hub: message MESSAGE to the sensor (LOW, HIGH), with BODY's bytes as its own. */
 static int
-ssc_request(uint64_t low, uint64_t high, uint32_t message, const uint8_t *body, size_t body_length)
+ssc_request_w(uint64_t low, uint64_t high, uint32_t message, const uint8_t *body, size_t body_length, bool wakeup)
 {
 	uint8_t id[24], who[8], wrapped[96], request[192], frame[224];
 	struct pb pid = { id, sizeof(id), 0, false }, pwho = { who, sizeof(who), 0, false };
@@ -358,7 +362,7 @@ ssc_request(uint64_t low, uint64_t high, uint32_t message, const uint8_t *body, 
 	pb_tag(&pwho, 1, 0);
 	pb_varint(&pwho, 1);                    /* the application processor */
 	pb_tag(&pwho, 2, 0);
-	pb_varint(&pwho, 0);                    /* wake it for these */
+	pb_varint(&pwho, wakeup ? 0 : 1);       /* 0 = WAKEUP, 1 = NO_WAKEUP */
 	if (body_length != 0) {
 		pb_bytes(&pwrapped, 2, body, body_length);
 	}
@@ -394,6 +398,12 @@ ssc_request(uint64_t low, uint64_t high, uint32_t message, const uint8_t *body, 
 	return ssc.transport->send(ssc.port, ssc.node, ssc.peer, frame, n);
 }
 
+static int
+ssc_request(uint64_t low, uint64_t high, uint32_t message, const uint8_t *body, size_t body_length)
+{
+	return ssc_request_w(low, high, message, body, body_length, false);
+}
+
 /* The lookup of data type TYPE: the default sensor of it; UPDATES: the hub tells again when that changes. */
 static int
 ask_lookup(const char *type, bool updates)
@@ -427,10 +437,10 @@ ask_stream(unsigned s, uint32_t rate_bits)
 	struct pb p = { body, sizeof(body), 0, false };
 
 	if (kinds[s].on_change) {
-		return ssc_request(ssc.sensor[s].low, ssc.sensor[s].high, MSG_ON_CHANGE, NULL, 0);
+		return ssc_request_w(ssc.sensor[s].low, ssc.sensor[s].high, MSG_ON_CHANGE, NULL, 0, kinds[s].wakeup);
 	}
 	pb_fixed(&p, 1, rate_bits, 4);
-	return ssc_request(ssc.sensor[s].low, ssc.sensor[s].high, MSG_STREAM, body, p.length);
+	return ssc_request_w(ssc.sensor[s].low, ssc.sensor[s].high, MSG_STREAM, body, p.length, kinds[s].wakeup);
 }
 
 /* ---- what the hub sends -------------------------------------------------------------------------------- */
@@ -492,7 +502,12 @@ lookup_event(const uint8_t *data, size_t length)
 		}
 	}
 	for (unsigned s = 0; s < HAKIOS_MOTION_SENSORS && type != NULL; s++) {
-		if (strlen(kinds[s].type) == type_length && memcmp(kinds[s].type, type, type_length) == 0) {
+		bool match = strlen(kinds[s].type) == type_length && memcmp(kinds[s].type, type, type_length) == 0;
+
+		if (!match && s == HAKIOS_MOTION_PICKUP && type_length == 12 && memcmp("tilt_to_wake", type, 12) == 0) {
+			match = true;
+		}
+		if (match) {
 			ssc.sensor[s].lookups++;
 			if (ids != 0 && !ssc.sensor[s].found) {
 				ssc.sensor[s].low = low;
@@ -500,7 +515,8 @@ lookup_event(const uint8_t *data, size_t length)
 				ssc.sensor[s].found = true;
 			}
 			if (ids != 0) {
-				tell("ssc: the hub's %s (\"%s\"): id %#llx %#llx\n", kinds[s].name, kinds[s].type, low, high);
+				tell("ssc: the hub's %s (\"%.*s\"): id %#llx %#llx\n", kinds[s].name, (int)type_length,
+				    (const char *)type, low, high);
 			}
 		}
 	}
@@ -668,8 +684,9 @@ sample_event(unsigned s, uint64_t hub_time, const uint8_t *data, size_t length)
 	lck_mtx_unlock(&ssc_lock);
 	if (s == HAKIOS_MOTION_LIGHT) {
 		long long millilux = milli(v[0]);
+		const char *source = ssc.sensor[s].name[0] != 0 ? ssc.sensor[s].name : "ssc";
 
-		hakios_als_report(millilux < 0 ? 0 : millilux > 0xffffffffll ? 0xffffffffu : (uint32_t)millilux, "stk3a5x");
+		hakios_als_report(millilux < 0 ? 0 : millilux > 0xffffffffll ? 0xffffffffu : (uint32_t)millilux, source);
 	}
 	if (count <= 2 && s == HAKIOS_MOTION_PROXIMITY) {
 		tell("ssc: proximity %u: %s (reading %u)\n", count, v[0] ? "near" : "far", v[1]);
@@ -898,7 +915,7 @@ follow_wanted(uint32_t *now_active)
 {
 	uint32_t *active_bits = now_active;
 
-	uint32_t want = wanted;
+	uint32_t want = display_on ? wanted : (wanted & (1u << HAKIOS_MOTION_STEPS | 1u << HAKIOS_MOTION_PICKUP));
 
 	for (unsigned s = 0; s < HAKIOS_MOTION_SENSORS; s++) {
 		bool on = (*active_bits >> s) & 1, should = ((want >> s) & 1) && ssc.sensor[s].found;
@@ -938,7 +955,7 @@ ssc_thread(__unused void *parameter, __unused wait_result_t result)
 		sleep_ms(10);
 	}
 	if (ssc.peer == 0) {
-		tell("ssc: no sensor hub (service %u) on the audio DSP's router after %u ms: no sensors\n", QMI_SSC, waited * 10);
+		tell("ssc: no sensor hub (service %u) on the DSP's router after %u ms: no sensors\n", QMI_SSC, waited * 10);
 		goto out;
 	}
 	/*
@@ -953,6 +970,12 @@ ssc_thread(__unused void *parameter, __unused wait_result_t result)
 			for (unsigned s = 0; s < HAKIOS_MOTION_SENSORS; s++) {
 				if (!ssc.sensor[s].found) {
 					ask_lookup(kinds[s].type, true);
+					if (s == HAKIOS_MOTION_PICKUP && round >= 2 && !pickup_tried_tilt) {
+						ask_lookup("tilt_to_wake", true);
+						pickup_tried_tilt = true;
+					} else if (s == HAKIOS_MOTION_PICKUP && pickup_tried_tilt) {
+						ask_lookup("tilt_to_wake", true);
+					}
 				}
 			}
 		}
@@ -985,12 +1008,12 @@ out:
 }
 
 void
-hakios_ssc_dsp_up(const struct hakios_qrtr_ops *transport)
+hakios_ssc_dsp_up_ex(const struct hakios_qrtr_ops *transport, bool from_slpi)
 {
 	uint32_t on = 0;
 	thread_t thread;
 
-	if (!PE_parse_boot_argn("sensors", &on, sizeof(on)) || on == 0) {
+	if (!PE_parse_boot_argn(from_slpi ? "slpi" : "sensors", &on, sizeof(on)) || on == 0) {
 		return;
 	}
 	if (transport == NULL || ssc.runs) {
@@ -999,7 +1022,7 @@ hakios_ssc_dsp_up(const struct hakios_qrtr_ops *transport)
 	ssc.transport = transport;
 	ssc.port = transport->open(ssc_receive, ssc_server, NULL);
 	if (ssc.port == NULL || transport->lookup(ssc.port, QMI_SSC, 1, 0) != 0) {
-		tell("ssc: no port on the audio DSP's router: no sensors\n");
+		tell("ssc: no port on the DSP's router: no sensors\n");
 		return;
 	}
 	ssc.motion.version = HAKIOS_MOTION_VERSION;
@@ -1010,6 +1033,18 @@ hakios_ssc_dsp_up(const struct hakios_qrtr_ops *transport)
 		return;
 	}
 	thread_deallocate(thread);
+}
+
+void
+hakios_ssc_dsp_up(const struct hakios_qrtr_ops *transport)
+{
+	hakios_ssc_dsp_up_ex(transport, false);
+}
+
+void
+hakios_ssc_display(bool on)
+{
+	display_on = on;
 }
 
 void

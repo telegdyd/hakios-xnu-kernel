@@ -35,6 +35,7 @@ extern void hakios_backlight_init(void);        /* bsd/dev/board/backlight.c */
 extern void hakios_thermal_init(void);          /* bsd/dev/board/thermal.c */
 extern void hakios_imu_init(void);              /* bsd/dev/board/imu.c */
 extern void hakios_rtc_init(void);              /* bsd/dev/board/rtc.c */
+extern void hakios_slpi_init(void);             /* bsd/dev/board/slpi.c */
 
 /* The touch screen: the driver of the controller this board has, if it lists one. */
 static void
@@ -132,6 +133,7 @@ hakios_drivers_init(void)
 	if (CONFIG_AUDIO_DSP) {
 		hakios_adsp_init();  /* boot-arg adsp=1: the audio DSP; sound, the microphones and the battery's details follow it */
 	}
+	hakios_slpi_init();             /* boot-arg slpi=1: the sensor processor (SLPI), FastRPC and SSC (board feature "sensors-slpi") */
 	if (CONFIG_MODEM_SM7325) {
 		hakios_mpss_init();  /* boot-arg modem=1: the modem started and linked (board feature "modem-sm7325") */
 	}

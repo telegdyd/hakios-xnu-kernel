@@ -44,6 +44,7 @@
 #include <sys/systm.h>
 #include <sys/board/audio.h>
 #include <sys/board/motion.h>
+#include "board.h"
 #include <vm/vm_kern.h>
 #include <vm/vm_kern_xnu.h>
 
@@ -152,11 +153,24 @@ put(struct block *b, uint32_t offset, uint32_t value)
 #define SMMU_FSR_ALL            0xc00001fe
 #define PTE                     (3ull | 1ull << 6 | 2ull << 8 | 1ull << 10 | 1ull << 11)       /* as board/sound.c's */
 
-#define FRPC_STREAM             0x1803
-#define FRPC_STREAM_BITS        (3ull << 32)    /* the stream's low bits (0x1803 & 0xf), where the DSP takes them from */
-#define FRPC_ADDRESSES          0x40000000ull   /* where our memory is in the stream's space */
+#define FRPC_DEFAULT_STREAM     0x1803u
+#define FRPC_DEFAULT_BITS       (3ull << 32)    /* the stream's low bits (0x1803 & 0xf), where the DSP takes them from */
+#define FRPC_DEFAULT_ADDR       0x40000000ull   /* where our memory is in the stream's space */
 #define POOL_PAGES              1024            /* 4 MB: the calls' arguments, and what the DSP asks for */
 #define CALL_BYTES              (512 * 1024)    /* the first of it: one call's arguments at a time */
+
+static const struct hakios_fastrpc_ops frpc_adsp_ops = {
+	.open = hakios_adsp_fastrpc_open,
+	.send = hakios_adsp_fastrpc_send,
+	.stream = FRPC_DEFAULT_STREAM,
+	.stream_bits = FRPC_DEFAULT_BITS,
+	.iova_base = FRPC_DEFAULT_ADDR,
+	.lib_path = "/usr/lib/qcom/adsp/",
+};
+static const struct hakios_fastrpc_ops *frpc_ops = &frpc_adsp_ops;
+#define FRPC_STREAM             (frpc_ops->stream)
+#define FRPC_STREAM_BITS        (frpc_ops->stream_bits)
+#define FRPC_ADDRESSES          (frpc_ops->iova_base)
 
 static struct {
 	bool found, on;
@@ -448,12 +462,12 @@ frpc_call(uint32_t handle, uint32_t scalars, struct frpc_arg *args, bool kernel,
 		.scalars = scalars, .address = dsp_address(pool), .size = (at + 4095) & ~(size_t)4095,
 	};
 	frpc.calls++;
-	error = hakios_adsp_fastrpc_send(&message, sizeof(message));
+	error = frpc_ops->send(&message, sizeof(message));
 	if (error != 0) {
 		return error;
 	}
 	while (!frpc.answered) {
-		if (!frpc.wanted || !hakios_adsp_fastrpc_open()) {
+		if (!frpc.wanted || !frpc_ops->open()) {
 			return ECANCELED;
 		}
 		sleep_ms(1);
@@ -677,7 +691,7 @@ apps_std(uint32_t method, const struct buffers *in, uint8_t **out, const uint32_
 			char joined[200];
 
 			snprintf(joined, sizeof(joined), "%s%s", strcmp(variable, "ADSP_AVS_CFG_PATH") == 0 ? "/vendor/etc/acdbdata/" :
-			    "/usr/lib/qcom/adsp/", theirs);
+			    (frpc_ops->lib_path != NULL ? frpc_ops->lib_path : "/usr/lib/qcom/adsp/"), theirs);
 			strlcpy(theirs, joined, sizeof(theirs));
 		}
 		if (!our_path(theirs, ours, sizeof(ours)) || (slot = file_slot()) < 0) {
@@ -685,7 +699,7 @@ apps_std(uint32_t method, const struct buffers *in, uint8_t **out, const uint32_
 		}
 		files[slot].data = file_bytes(ours, &files[slot].size);
 		if (files[slot].data == NULL) {
-			if (missing++ < 24) {
+			if (missing++ < 128) {
 				tell("fastrpc: the DSP opens \"%s\": not here\n", theirs);
 			}
 			return AEE_EFAILED;
@@ -706,7 +720,7 @@ apps_std(uint32_t method, const struct buffers *in, uint8_t **out, const uint32_
 			strlcat(ours, "/", sizeof(ours));
 		}
 		if (!is_dir(ours) || (slot = file_slot()) < 0) {
-			if (missing++ < 24) {
+			if (missing++ < 128) {
 				tell("fastrpc: the DSP opens the directory \"%s\": not here\n", theirs);
 			}
 			return AEE_EFAILED;
@@ -794,7 +808,8 @@ apps_std(uint32_t method, const struct buffers *in, uint8_t **out, const uint32_
 		if (theirs[0] != '/') {
 			char joined[200];
 
-			snprintf(joined, sizeof(joined), "/usr/lib/qcom/adsp/%s", theirs);
+			snprintf(joined, sizeof(joined), "%s%s", frpc_ops->lib_path != NULL ? frpc_ops->lib_path : "/usr/lib/qcom/adsp/",
+			    theirs);
 			strlcpy(theirs, joined, sizeof(theirs));
 		}
 		if (!our_path(theirs, ours, sizeof(ours))) {
@@ -807,7 +822,7 @@ apps_std(uint32_t method, const struct buffers *in, uint8_t **out, const uint32_
 		} else {
 			strlcat(ours, "/", sizeof(ours));
 			if (!is_dir(ours)) {
-				if (missing++ < 24) {
+				if (missing++ < 128) {
 					tell("fastrpc: the DSP asks after \"%s\": not here\n", theirs);
 				}
 				return AEE_EFAILED;
@@ -989,16 +1004,23 @@ frpc_thread(__unused void *parameter, __unused wait_result_t result)
 	int error;
 	unsigned waited;
 
-	for (waited = 0; waited < 15000 && frpc.wanted && !hakios_adsp_fastrpc_open(); waited += 10) {
+	for (waited = 0; waited < 15000 && frpc.wanted && !frpc_ops->open(); waited += 10) {
 		sleep_ms(10);
 	}
-	if (!hakios_adsp_fastrpc_open()) {
+	if (!frpc_ops->open()) {
 		tell("fastrpc: the DSP's channel \"fastrpcglink-apps-dsp\" is not open: the sensors' domain is not served\n");
 		goto out;
 	}
 	manifest = (char *)(uintptr_t)hakios_adsp_fw_file("sensors/manifest", &manifest_size);
 	if (manifest == NULL) {
 		tell("fastrpc: no /fw/sensors/manifest in the image: the sensors' domain has no files to read\n");
+	}
+	{
+		const struct hakios_board *board = hakios_board();
+
+		if (board != NULL && board->smmu.apps != 0) {
+			apps_smmu.phys = board->smmu.apps;
+		}
 	}
 	lck_mtx_lock(&hakios_smmu_lock);
 	if (kmem_alloc(kernel_map, &pool, POOL_PAGES * 4096, KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
@@ -1136,14 +1158,20 @@ out:
 }
 
 void
-hakios_fastrpc_dsp_up(void)
+hakios_fastrpc_dsp_up_ops(const struct hakios_fastrpc_ops *ops, bool from_slpi)
 {
 	uint32_t on = 0;
 	thread_t thread;
 
-	if (!PE_parse_boot_argn("sensors", &on, sizeof(on)) || on == 0 || frpc.runs) {
+	if (ops == NULL || frpc.runs) {
 		return;
 	}
+	if (!PE_parse_boot_argn(from_slpi ? "slpi" : "sensors", &on, sizeof(on)) || on == 0) {
+		return;
+	}
+	frpc_ops = ops;
+	pool_used = CALL_BYTES;
+	opens = reads = refusals = missing = 0;
 	frpc.wanted = true;
 	frpc.runs = true;
 	if (kernel_thread_start(frpc_thread, NULL, &thread) != KERN_SUCCESS) {
@@ -1151,6 +1179,12 @@ hakios_fastrpc_dsp_up(void)
 		return;
 	}
 	thread_deallocate(thread);
+}
+
+void
+hakios_fastrpc_dsp_up(void)
+{
+	hakios_fastrpc_dsp_up_ops(&frpc_adsp_ops, false);
 }
 
 void

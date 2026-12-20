@@ -132,6 +132,10 @@ SOC_SCHEMA = {
     # remoteproc-mss node), TrustZone's number for its image, and the buffer its files go through (rmtfs)
     'modem': {'memory': (int, True), 'memory_size': (int, True), 'pas': (int, False), 'rmtfs_buffer': (int, True),
               'rmtfs_nav': (int, False)},
+    # the sensor processor's place (sensors-slpi): reserved memory, PAS id, SMEM pid, IPCC client, SMP2P items, FastRPC
+    'slpi': {'memory': (int, True), 'memory_size': (int, True), 'pas': (int, False), 'pid': (int, False),
+             'ipcc_client': (int, False), 'smp2p_in': (int, False), 'smp2p_out': (int, False),
+             'crash_item': (int, False), 'fastrpc_stream': (int, False), 'fastrpc_iova': (int, False)},
     'rpmh': {'cmd_db': (int, True), 'cmd_db_size': (int, True), 'rsc': (int, True), 'tcs_offset': (int, True),
              'sleep_stats': (int, False), 'cx_monitor': (int, False),
              'camcc_gdsc': (int, False), 'videocc_gdsc': ([int], False)},
@@ -274,6 +278,7 @@ FEATURE_NEEDS = {'bluetooth-wcn-uart': ('pins', 'clocks', 'rpmh', 'spmi'), 'virt
                  'imu-lsm6dso': ('pins',), 'imu-bmi160': ('pins',),
                  'adsp': ('rpmh', 'ipc'), 'wifi-wcn6750': ('rpmh', 'pins', 'spmi', 'ipc', 'smmu'), 'wifi-qca6490': ('rpmh', 'pins', 'smmu', 'clocks', 'pcie'), 'mic-wcd938x': ('pins', 'lpass'),
                  'modem-sm8450': ('rpmh', 'ipc', 'modem'),
+                 'sensors-slpi': ('rpmh', 'ipc', 'smmu', 'slpi'),
                  'bluetooth-wcn6750': ('pins', 'clocks', 'rpmh'),
                  'bluetooth-qca6490': ('pins', 'clocks', 'rpmh')}
 # ... and the stream of the SMMU that a part's DMA comes in on: [stream ID, mask], from the device tree's iommus
@@ -320,6 +325,7 @@ FEATURE_BOOTARGS = {
     'mic-wcd938x': 'mic=N with adsp=1',
     'modem-sm7325': 'modem=1',
     'modem-sm8450': 'modem_step=N goes up to step N and stops; modem=1 is all of it, the GNSS receiver for gpsd',
+    'sensors-slpi': 'slpi_step=N stops after step N; slpi=1 starts the SLPI, FastRPC and SSC; sensors=1 starts iOS sensor services',
     'bluetooth-wcn6750': 'bt=-1 looks; bt=1 identifies the controller; bt=2 is Bluetooth for Darwin',
     'bluetooth-qca6490': 'on by itself; bt=0 disables; bt=-1 looks',
 }
@@ -1562,6 +1568,15 @@ def table_text(socs, boards):
             out.append(f'\t\t.modem = {{ .memory = {modem["memory"]:#010x}, .memory_size = {modem["memory_size"]:#x}, '
                        f'.pas = {modem.get("pas", 4)}, .rmtfs_buffer = {modem["rmtfs_buffer"]:#010x}, '
                        f'.rmtfs_nav = {modem.get("rmtfs_nav", 0)} }},')
+        slpi = soc.get('slpi')
+        if slpi:
+            out.append(f'\t\t.slpi = {{ .memory = {slpi["memory"]:#010x}, .memory_size = {slpi["memory_size"]:#x}, '
+                       f'.pas = {slpi.get("pas", 12)}, .pid = {slpi.get("pid", 3)}, '
+                       f'.ipcc_client = {slpi.get("ipcc_client", 4)}, '
+                       f'.smp2p_in = {slpi.get("smp2p_in", 481)}, .smp2p_out = {slpi.get("smp2p_out", 430)}, '
+                       f'.crash_item = {slpi.get("crash_item", 424)}, '
+                       f'.fastrpc_stream = {slpi.get("fastrpc_stream", 0x541):#x}, '
+                       f'.fastrpc_iova = {slpi.get("fastrpc_iova", 0x80000000):#010x} }},')
         rpmh = soc.get('rpmh')
         if rpmh:
             vgdsc = rpmh.get('videocc_gdsc', [])

@@ -112,6 +112,8 @@ enum {
 	HAKIOS_HAS_BLUETOOTH_QCA6490 = 1ull << 38, /* a QCA6490's Bluetooth on QUP2 SE5's UART, BT_EN on pin 81, as negroni
 	                                            * has it: the shared radio rails, the GENI UART, the controller's
 	                                            * firmware and Darwin's side of it (board/bt_qca6490.c, board/bt_host.c) */
+	HAKIOS_HAS_SENSORS_SLPI = 1ull << 39,      /* the sensor processor (SLPI): started, FastRPC registry served,
+	                                            * SSC sensor hub over QRTR (board/slpi.c, board/fastrpc.c, board/ssc.c) */
 };
 
 /* how the panel's light is set (bsd/dev/board/backlight.c) */
@@ -342,6 +344,18 @@ struct hakios_board {
 		uint32_t rmtfs_buffer;          /* 2.5 MB below 4 GB, reserved and unused, for its files' transfers */
 		uint8_t rmtfs_nav;              /* 1: the navigation side is let into that buffer as well */
 	} modem;
+
+	/* the sensor processor (soc: slpi { }, feature "sensors-slpi") */
+	struct {
+		uint32_t memory, memory_size;   /* its reserved memory (slpi_region) */
+		uint32_t pas;                   /* TrustZone's number for its image (12) */
+		uint32_t pid;                   /* its processor number in SMEM (3) */
+		uint32_t ipcc_client;           /* its IPCC client (4) */
+		uint32_t smp2p_in, smp2p_out;   /* SMP2P items: theirs, ours (481, 430) */
+		uint32_t crash_item;            /* SMEM crash reason item (424) */
+		uint32_t fastrpc_stream;        /* apps SMMU stream for FastRPC (0x541) */
+		uint32_t fastrpc_iova;          /* base of FastRPC IOVA pool (0x80000000) */
+	} slpi;
 
 	/* RPMh (soc: rpmh { }): the command database the firmware left, and this system's sequencer */
 	struct {
