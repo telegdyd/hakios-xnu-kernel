@@ -1416,16 +1416,29 @@ mag_cal_apply(double *x, double *y, double *z)
 	mag_cal.prev_raw[2] = rz;
 	mag_cal.have_prev = true;
 
-	/* Sliding ring buffer of well-separated points: always fits the recent sphere. */
+	/* Sliding ring buffer of well-separated points: always fits the recent sphere.
+	 * When already valid, skip adding points that jumped far outside the sphere so a multi-tick
+	 * offset shift never poisons the fit with two different DC offsets. */
 	bool far = true;
-	for (int i = 0; i < mag_cal.count; i++) {
-		double dx = rx - mag_cal.pts[i][0];
-		double dy = ry - mag_cal.pts[i][1];
-		double dz = rz - mag_cal.pts[i][2];
-
-		if (dx * dx + dy * dy + dz * dz < 144.0) {
+	if (mag_cal.valid) {
+		double cx = rx - mag_cal.bias[0];
+		double cy = ry - mag_cal.bias[1];
+		double cz = rz - mag_cal.bias[2];
+		double cn = sqrt(cx * cx + cy * cy + cz * cz);
+		if (cn > 85.0 || cn < 15.0) {
 			far = false;
-			break;
+		}
+	}
+	if (far) {
+		for (int i = 0; i < mag_cal.count; i++) {
+			double dx = rx - mag_cal.pts[i][0];
+			double dy = ry - mag_cal.pts[i][1];
+			double dz = rz - mag_cal.pts[i][2];
+
+			if (dx * dx + dy * dy + dz * dz < 144.0) {
+				far = false;
+				break;
+			}
 		}
 	}
 	if (far) {
@@ -1444,15 +1457,32 @@ mag_cal_apply(double *x, double *y, double *z)
 		double cz = rz - mag_cal.bias[2];
 		double cn = sqrt(cx * cx + cy * cy + cz * cz);
 
-		if (cn > 100.0 || cn < 10.0) {
+		if (cn > 85.0 || cn < 15.0) {
 			send = false;
-			if (++mag_cal.out_of_range >= 25) {
-				/* gradual drift moved out of sphere; re-seed at current offset */
-				mag_cal.count = 0;
-				mag_cal.next = 0;
-				mag_cal.valid = false;
+			if (++mag_cal.out_of_range >= 10) {
+				/* Multi-tick offset shift: re-center bias and sphere onto the current offset
+				 * instead of wiping valid=1 and dropping all magnetometer events. */
+				double target_r = mag_cal.radius >= 30.0 && mag_cal.radius <= 70.0 ? mag_cal.radius : 48.0;
+				double scale = cn > 1e-3 ? (target_r / cn) : 0.0;
+				double sx = cx * (1.0 - scale);
+				double sy = cy * (1.0 - scale);
+				double sz = cz * (1.0 - scale);
+
+				mag_cal.jumps++;
+				mag_cal.bias[0] += sx;
+				mag_cal.bias[1] += sy;
+				mag_cal.bias[2] += sz;
+				for (int i = 0; i < mag_cal.count; i++) {
+					mag_cal.pts[i][0] += sx;
+					mag_cal.pts[i][1] += sy;
+					mag_cal.pts[i][2] += sz;
+				}
 				mag_cal.out_of_range = 0;
-				mag_cal.why = "reset_drift";
+				mag_cal.why = "recenter";
+				*x = rx - mag_cal.bias[0];
+				*y = ry - mag_cal.bias[1];
+				*z = rz - mag_cal.bias[2];
+				send = true;
 			}
 		} else {
 			mag_cal.out_of_range = 0;
