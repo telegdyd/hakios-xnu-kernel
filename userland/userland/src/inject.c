@@ -1179,16 +1179,23 @@ static struct {
 } motion = { .wanted = -1, .near = -1 };
 
 /*
- * Fixed coarse DC offset removal for raw uncalibrated magnetometers (e.g. mmc56x3x when fac_cal.bias is 0
- * and sns_mag_cal is absent). locationd runs its own attitude-dependent Kalman filter to estimate hard-iron
- * bias, but rejects raw >150 uT fields and resets if our offset moves underneath it. Anchor once on the first
- * high-field sample so sent vectors stay rigid and within ~100 uT, re-anchoring only on a sustained >150 uT
- * excursion. Phones whose raw field is already < 100 uT pass through unchanged.
+ * One-shot hard-iron offset removal for raw uncalibrated magnetometers (e.g. mmc56x3x when fac_cal.bias is 0
+ * and sns_mag_cal is absent). Starts immediately with a fixed coarse offset (raw_0) so locationd never sees
+ * >150 uT or a startup blackout, collects well-separated points until a clean Earth-field sphere (35..65 uT,
+ * rms <= 5 uT, >= 40 uT span on all 3 axes) is found, snaps bias ONCE to that sphere center, and locks it so
+ * locationd's attitude-dependent KF calibrator sees a rigid ~49 uT field with no moving bias underneath it.
+ * Phones whose raw field is already < 100 uT pass through unchanged.
  */
 #define MAG_CAL_MAX 64
 static struct {
+	double pts[MAG_CAL_MAX][3];
+	int count;
+	int next;
 	bool valid;
+	bool locked;
 	double bias[3];
+	double radius;
+	double rms;
 	int fits;
 	int jumps;
 	int out_of_range;
@@ -1201,11 +1208,94 @@ mag_cal_dump(double rx, double ry, double rz, double cx, double cy, double cz)
 {
 	FILE *f = fopen("/private/var/tmp/mag_cal.txt", "w");
 	if (f != NULL) {
-		fprintf(f, "calls=%u valid=%d fits=%d jumps=%d why=%s raw=(%.2f,%.2f,%.2f) bias=(%.2f,%.2f,%.2f) cal=(%.2f,%.2f,%.2f)\n",
-		    mag_cal.calls, mag_cal.valid ? 1 : 0, mag_cal.fits, mag_cal.jumps, mag_cal.why,
-		    rx, ry, rz, mag_cal.bias[0], mag_cal.bias[1], mag_cal.bias[2], cx, cy, cz);
+		fprintf(f, "calls=%u count=%d valid=%d locked=%d fits=%d jumps=%d why=%s r=%.2f rms=%.2f raw=(%.2f,%.2f,%.2f) bias=(%.2f,%.2f,%.2f) cal=(%.2f,%.2f,%.2f)\n",
+		    mag_cal.calls, mag_cal.count, mag_cal.valid ? 1 : 0, mag_cal.locked ? 1 : 0, mag_cal.fits, mag_cal.jumps,
+		    mag_cal.why, mag_cal.radius, mag_cal.rms, rx, ry, rz,
+		    mag_cal.bias[0], mag_cal.bias[1], mag_cal.bias[2], cx, cy, cz);
 		fclose(f);
 	}
+}
+
+static bool
+mag_cal_solve_4x4(double a[4][5], double out[4])
+{
+	for (int col = 0; col < 4; col++) {
+		int pivot = col;
+		double best = fabs(a[col][col]);
+		for (int row = col + 1; row < 4; row++) {
+			double v = fabs(a[row][col]);
+			if (v > best) { best = v; pivot = row; }
+		}
+		if (best < 1e-6) return false;
+		if (pivot != col) {
+			for (int k = col; k < 5; k++) {
+				double tmp = a[col][k]; a[col][k] = a[pivot][k]; a[pivot][k] = tmp;
+			}
+		}
+		for (int row = 0; row < 4; row++) {
+			if (row == col) continue;
+			double f = a[row][col] / a[col][col];
+			for (int k = col; k < 5; k++) a[row][k] -= f * a[col][k];
+		}
+	}
+	for (int i = 0; i < 4; i++) out[i] = a[i][4] / a[i][i];
+	return true;
+}
+
+static void
+mag_cal_try_lock(void)
+{
+	double lo[3], hi[3], mean[3] = { 0, 0, 0 }, ata[4][5] = { { 0 } }, sol[4], bx, by, bz, r2, r, rms = 0;
+
+	if (mag_cal.count < 16) return;
+	for (int j = 0; j < 3; j++) lo[j] = hi[j] = mag_cal.pts[0][j];
+	for (int i = 0; i < mag_cal.count; i++) {
+		for (int j = 0; j < 3; j++) {
+			if (mag_cal.pts[i][j] < lo[j]) lo[j] = mag_cal.pts[i][j];
+			if (mag_cal.pts[i][j] > hi[j]) hi[j] = mag_cal.pts[i][j];
+			mean[j] += mag_cal.pts[i][j];
+		}
+	}
+	for (int j = 0; j < 3; j++) {
+		if (hi[j] - lo[j] < 40.0) return;
+		mean[j] /= mag_cal.count;
+	}
+	for (int i = 0; i < mag_cal.count; i++) {
+		double px = mag_cal.pts[i][0] - mean[0];
+		double py = mag_cal.pts[i][1] - mean[1];
+		double pz = mag_cal.pts[i][2] - mean[2];
+		double row[4] = { 2.0 * px, 2.0 * py, 2.0 * pz, 1.0 };
+		double rhs = px * px + py * py + pz * pz;
+		for (int p = 0; p < 4; p++) {
+			for (int q = 0; q < 4; q++) ata[p][q] += row[p] * row[q];
+			ata[p][4] += row[p] * rhs;
+		}
+	}
+	if (!mag_cal_solve_4x4(ata, sol)) return;
+	bx = sol[0]; by = sol[1]; bz = sol[2];
+	r2 = sol[3] + bx * bx + by * by + bz * bz;
+	if (r2 <= 0) return;
+	r = sqrt(r2);
+	if (r < 35.0 || r > 65.0) return;
+	for (int i = 0; i < mag_cal.count; i++) {
+		double dx = (mag_cal.pts[i][0] - mean[0]) - bx;
+		double dy = (mag_cal.pts[i][1] - mean[1]) - by;
+		double dz = (mag_cal.pts[i][2] - mean[2]) - bz;
+		double err = sqrt(dx * dx + dy * dy + dz * dz) - r;
+		rms += err * err;
+	}
+	rms = sqrt(rms / mag_cal.count);
+	if (rms > 5.0) return;
+	mag_cal.bias[0] = mean[0] + bx;
+	mag_cal.bias[1] = mean[1] + by;
+	mag_cal.bias[2] = mean[2] + bz;
+	mag_cal.radius = r;
+	mag_cal.rms = rms;
+	mag_cal.locked = true;
+	mag_cal.fits++;
+	mag_cal.why = "locked";
+	say("hakios: motion: magnetometer locked hard-iron bias (%.1f, %.1f, %.1f) uT, field %.1f uT (rms %.1f, %d pts)\n",
+	    mag_cal.bias[0], mag_cal.bias[1], mag_cal.bias[2], r, rms, mag_cal.count);
 }
 
 static bool
@@ -1231,23 +1321,41 @@ mag_cal_apply(double *x, double *y, double *z, uint64_t time, const struct hakio
 		mag_cal.bias[1] = ry;
 		mag_cal.bias[2] = rz;
 		mag_cal.valid = true;
-		mag_cal.fits = 1;
-		mag_cal.why = "fixed";
+		mag_cal.why = "coarse";
 		say("hakios: motion: magnetometer coarse offset (%.1f, %.1f, %.1f) uT\n", rx, ry, rz);
+	}
+	if (!mag_cal.locked) {
+		bool far = true;
+		for (int i = 0; i < mag_cal.count; i++) {
+			double dx = rx - mag_cal.pts[i][0];
+			double dy = ry - mag_cal.pts[i][1];
+			double dz = rz - mag_cal.pts[i][2];
+			if (dx * dx + dy * dy + dz * dz < 144.0) { far = false; break; }
+		}
+		if (far) {
+			mag_cal.pts[mag_cal.next][0] = rx;
+			mag_cal.pts[mag_cal.next][1] = ry;
+			mag_cal.pts[mag_cal.next][2] = rz;
+			mag_cal.next = (mag_cal.next + 1) % MAG_CAL_MAX;
+			if (mag_cal.count < MAG_CAL_MAX) mag_cal.count++;
+			mag_cal_try_lock();
+		}
 	}
 	double cx = rx - mag_cal.bias[0];
 	double cy = ry - mag_cal.bias[1];
 	double cz = rz - mag_cal.bias[2];
 	double cn = sqrt(cx * cx + cy * cy + cz * cz);
+	double lim = mag_cal.locked ? 120.0 : 150.0;
 
-	if (cn > 150.0) {
+	if (cn > lim) {
 		send = false;
 		if (++mag_cal.out_of_range >= 10) {
 			mag_cal.bias[0] = rx;
 			mag_cal.bias[1] = ry;
 			mag_cal.bias[2] = rz;
+			mag_cal.locked = false;
+			mag_cal.count = mag_cal.next = mag_cal.out_of_range = 0;
 			mag_cal.jumps++;
-			mag_cal.out_of_range = 0;
 			mag_cal.why = "reanchor";
 			say("hakios: motion: magnetometer re-anchored offset (%.1f, %.1f, %.1f) uT\n", rx, ry, rz);
 		}

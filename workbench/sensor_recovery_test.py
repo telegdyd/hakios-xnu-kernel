@@ -34,7 +34,7 @@ static void mach_timebase_info(mach_timebase_info_data_t *b) { b->numer = b->den
     ssc[ssc.index("struct stream_watch"):ssc.index("static void\nssc_thread")] + \
     inject[inject.index("#define MAG_CAL_MAX"):inject.index("static void\nmag_cal_dump")] + \
     "\n#define mag_cal_dump(...) ((void)0)\n" + \
-    inject[inject.index("static bool\nmag_cal_apply"):inject.index("/*\n * The orientation from", inject.index("mag_cal_apply"))] + r"""
+    inject[inject.index("static bool\nmag_cal_solve"):inject.index("/*\n * The orientation from", inject.index("mag_cal_apply"))] + r"""
 int main(void) {
     struct hakios_motion_ring ring = {0};
     struct stream_watch w[7] = {0};
@@ -85,7 +85,7 @@ int main(void) {
         assert(mag_cal_apply(&x,&y,&z,clock_ns,&ring));
         assert(sqrt(x*x + y*y + z*z) < 101.0);
     }
-    assert(mag_cal.valid && mag_cal.jumps == 0);
+    assert(mag_cal.valid && mag_cal.locked && fabs(mag_cal.radius - 50) < .01 && mag_cal.fits == 1 && mag_cal.jumps == 0);
     /* Rigid offset stays constant across pauses and normal rotations. */
     double bx0 = mag_cal.bias[0], by0 = mag_cal.bias[1], bz0 = mag_cal.bias[2];
     double x = bx0 + 40, y = by0 - 20, z = bz0 + 10;
