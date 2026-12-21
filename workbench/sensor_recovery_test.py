@@ -92,15 +92,15 @@ int main(void) {
     clock_ns += 5000000000ull;
     assert(mag_cal_apply(&x,&y,&z,clock_ns,&ring));
     assert(fabs(x - 40) < 1e-6 && fabs(y - (-20)) < 1e-6 && fabs(z - 10) < 1e-6);
-    /* Sustained >150 uT excursion re-anchors cleanly. */
+    /* External magnet (>150 uT excursion) is dropped without unlocking or moving the locked hard-iron bias. */
     for (int i = 0; i < 10; i++) {
         x = bx0 + 200; y = by0; z = bz0;
         assert(!mag_cal_apply(&x,&y,&z,clock_ns,&ring));
     }
-    assert(mag_cal.jumps == 1 && fabs(mag_cal.bias[0] - (bx0 + 200)) < 1e-6);
+    assert(mag_cal.locked && mag_cal.jumps == 0 && fabs(mag_cal.bias[0] - bx0) < 1e-6);
     x = NAN;
     assert(!mag_cal_apply(&x,&y,&z,clock_ns,&ring));
-    puts("PASS stream retries, display, single peer replacement, rigid coarse offset and re-anchor");
+    puts("PASS stream retries, display, single peer replacement, permanent Kasa hard-iron lock");
 }
 """
 source = "#define QMI_SSC 400\n" + source

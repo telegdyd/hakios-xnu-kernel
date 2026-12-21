@@ -1276,7 +1276,7 @@ mag_cal_try_lock(void)
 	r2 = sol[3] + bx * bx + by * by + bz * bz;
 	if (r2 <= 0) return;
 	r = sqrt(r2);
-	if (r < 30.0 || r > 70.0) return;
+	if (r < 35.0 || r > 60.0) return;
 	for (int i = 0; i < mag_cal.count; i++) {
 		double dx = (mag_cal.pts[i][0] - mean[0]) - bx;
 		double dy = (mag_cal.pts[i][1] - mean[1]) - by;
@@ -1285,7 +1285,7 @@ mag_cal_try_lock(void)
 		rms += err * err;
 	}
 	rms = sqrt(rms / mag_cal.count);
-	if (rms > 6.0) return;
+	if (rms > 3.5) return;
 	mag_cal.bias[0] = mean[0] + bx;
 	mag_cal.bias[1] = mean[1] + by;
 	mag_cal.bias[2] = mean[2] + bz;
@@ -1351,16 +1351,7 @@ mag_cal_apply(double *x, double *y, double *z, uint64_t time, const struct hakio
 
 	if (cn > lim) {
 		send = false;
-		if (++mag_cal.out_of_range >= 10) {
-			mag_cal.bias[0] = rx;
-			mag_cal.bias[1] = ry;
-			mag_cal.bias[2] = rz;
-			mag_cal.locked = false;
-			mag_cal.count = mag_cal.next = mag_cal.out_of_range = 0;
-			mag_cal.jumps++;
-			mag_cal.why = "reanchor";
-			say("hakios: motion: magnetometer re-anchored offset (%.1f, %.1f, %.1f) uT\n", rx, ry, rz);
-		}
+		mag_cal.out_of_range++;
 	} else {
 		mag_cal.out_of_range = 0;
 		*x = cx;
