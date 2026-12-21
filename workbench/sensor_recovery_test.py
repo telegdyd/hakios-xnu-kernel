@@ -34,7 +34,7 @@ static void mach_timebase_info(mach_timebase_info_data_t *b) { b->numer = b->den
     ssc[ssc.index("struct stream_watch"):ssc.index("static void\nssc_thread")] + \
     inject[inject.index("#define MAG_CAL_MAX"):inject.index("static void\nmag_cal_dump")] + \
     "\n#define mag_cal_dump(...) ((void)0)\n" + \
-    inject[inject.index("static bool\nmag_cal_solve"):inject.index("/*\n * The orientation from", inject.index("mag_cal_apply"))] + r"""
+    inject[inject.index("static bool\nmag_cal_apply"):inject.index("/*\n * The orientation from", inject.index("mag_cal_apply"))] + r"""
 int main(void) {
     struct hakios_motion_ring ring = {0};
     struct stream_watch w[7] = {0};
@@ -82,56 +82,25 @@ int main(void) {
         double a = i * .12, b = 1.4 * sin(.037 * i);
         double x = -270 + 50*cos(a)*cos(b), y = 110 + 50*sin(a)*cos(b), z = 260 + 50*sin(b);
         clock_ns += 20000000;
-        mag_cal_apply(&x,&y,&z,clock_ns,&ring);
+        assert(mag_cal_apply(&x,&y,&z,clock_ns,&ring));
+        assert(sqrt(x*x + y*y + z*z) < 101.0);
     }
-    assert(mag_cal.valid && fabs(mag_cal.radius - 50) < .01);
-    int jumps = mag_cal.jumps;
-    double x = -220, y = 110, z = 260;
+    assert(mag_cal.valid && mag_cal.jumps == 0);
+    /* Rigid offset stays constant across pauses and normal rotations. */
+    double bx0 = mag_cal.bias[0], by0 = mag_cal.bias[1], bz0 = mag_cal.bias[2];
+    double x = bx0 + 40, y = by0 - 20, z = bz0 + 10;
     clock_ns += 5000000000ull;
     assert(mag_cal_apply(&x,&y,&z,clock_ns,&ring));
-    assert(mag_cal.jumps == jumps && fabs(x - 50) < .01);
-    for (unsigned i = 1; i <= 20; i++) {
-        clock_ns += 20000000;
-        ring.count[1] = 4;
-        for (int j = 0; j < 4; j++) ring.sample[1][j].time = clock_ns - (3-j)*20000000;
-        x = -220 - i*6.0; y = 110 + i*7.0; z = 260 + i*1.5;
-        assert(mag_cal_apply(&x,&y,&z,clock_ns,&ring));
-        assert(fabs(x - 50) < .01 && fabs(y) < .01 && fabs(z) < .01);
+    assert(fabs(x - 40) < 1e-6 && fabs(y - (-20)) < 1e-6 && fabs(z - 10) < 1e-6);
+    /* Sustained >150 uT excursion re-anchors cleanly. */
+    for (int i = 0; i < 10; i++) {
+        x = bx0 + 200; y = by0; z = bz0;
+        assert(!mag_cal_apply(&x,&y,&z,clock_ns,&ring));
     }
-    assert(mag_cal.jumps == jumps + 20);
-    /* Stationary <8 uT noise spike + gradual return must not ratchet bias. */
-    double bx0 = mag_cal.bias[0], by0 = mag_cal.bias[1], bz0 = mag_cal.bias[2];
-    int j0 = mag_cal.jumps;
-    clock_ns += 20000000;
-    for (int j = 0; j < 4; j++) ring.sample[1][j].time = clock_ns - (3-j)*20000000;
-    x = bx0 + 50 + 5.0; y = by0; z = bz0;
-    assert(mag_cal_apply(&x,&y,&z,clock_ns,&ring));
-    clock_ns += 20000000;
-    for (int j = 0; j < 4; j++) ring.sample[1][j].time = clock_ns - (3-j)*20000000;
-    x = bx0 + 50 + 2.0; y = by0; z = bz0;
-    assert(mag_cal_apply(&x,&y,&z,clock_ns,&ring));
-    clock_ns += 20000000;
-    for (int j = 0; j < 4; j++) ring.sample[1][j].time = clock_ns - (3-j)*20000000;
-    x = bx0 + 50; y = by0; z = bz0;
-    assert(mag_cal_apply(&x,&y,&z,clock_ns,&ring));
-    assert(mag_cal.jumps == j0 && fabs(mag_cal.bias[0] - bx0) < 1e-6);
-    /* A full 64-point buffer poisoned by an older bias must recover via recent-24 fit. */
-    for (int i = 0; i < 40; i++) mag_cal.pts[i][0] += 30.0;
-    ring.sample[1][3].v[2] = 0x3f800000;
-    for (int i = 0; i < 400; ++i) {
-        double a = i * .15, b = 1.4 * sin(.041 * i);
-        x = -207 + 45*cos(a)*cos(b); y = -11 + 45*sin(a)*cos(b); z = 287 + 45*sin(b);
-        clock_ns += 20000000;
-        for (int j = 0; j < 4; j++) ring.sample[1][j].time = clock_ns - (3-j)*20000000;
-        mag_cal_apply(&x,&y,&z,clock_ns,&ring);
-    }
-    assert(mag_cal.valid && mag_cal.rms < 2.0 && fabs(mag_cal.bias[0] - (-207)) < 2.0);
-    ring.sample[1][3].v[2] = 0x3f800000;
-    assert(mag_gyro_state(&ring,clock_ns,80000000) == GYRO_TURNING);
-    assert(mag_gyro_state(&ring,clock_ns+100000000,80000000) == GYRO_UNKNOWN);
+    assert(mag_cal.jumps == 1 && fabs(mag_cal.bias[0] - (bx0 + 200)) < 1e-6);
     x = NAN;
     assert(!mag_cal_apply(&x,&y,&z,clock_ns,&ring));
-    puts("PASS stream retries, display, single peer replacement, calibration, pause and stationary bias ramp");
+    puts("PASS stream retries, display, single peer replacement, rigid coarse offset and re-anchor");
 }
 """
 source = "#define QMI_SSC 400\n" + source

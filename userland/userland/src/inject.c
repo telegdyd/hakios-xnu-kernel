@@ -1179,26 +1179,16 @@ static struct {
 } motion = { .wanted = -1, .near = -1 };
 
 /*
- * Online hard-iron sphere calibration for raw uncalibrated magnetometers (e.g. mmc56x3x when the registry's
- * fac_cal.bias is 0 and sns_mag_cal is absent). Keeps well-separated raw samples and fits a sphere by 4x4 linear
- * least squares (Kasa's method): 2*bx*x + 2*by*y + 2*bz*z + c = x^2 + y^2 + z^2. Once a plausible Earth-field
- * sphere (30..70 uT) is found, subtracts (bx, by, bz) before sending the event to locationd. Phones whose raw
- * field is already within Earth-field range (< 100 uT) are passed through unchanged.
+ * Fixed coarse DC offset removal for raw uncalibrated magnetometers (e.g. mmc56x3x when fac_cal.bias is 0
+ * and sns_mag_cal is absent). locationd runs its own attitude-dependent Kalman filter to estimate hard-iron
+ * bias, but rejects raw >150 uT fields and resets if our offset moves underneath it. Anchor once on the first
+ * high-field sample so sent vectors stay rigid and within ~100 uT, re-anchoring only on a sustained >150 uT
+ * excursion. Phones whose raw field is already < 100 uT pass through unchanged.
  */
 #define MAG_CAL_MAX 64
 static struct {
-	double pts[MAG_CAL_MAX][3];
-	int count;
-	int next;
 	bool valid;
-	bool have_prev;
-	double prev_raw[3];
-	uint64_t prev_time;
 	double bias[3];
-	double radius;
-	double rms;
-	double span[3];
-	double last_logged[3];
 	int fits;
 	int jumps;
 	int out_of_range;
@@ -1211,246 +1201,11 @@ mag_cal_dump(double rx, double ry, double rz, double cx, double cy, double cz)
 {
 	FILE *f = fopen("/private/var/tmp/mag_cal.txt", "w");
 	if (f != NULL) {
-		fprintf(f, "calls=%u count=%d valid=%d fits=%d jumps=%d why=%s r=%.2f rms=%.2f span=(%.1f,%.1f,%.1f) raw=(%.2f,%.2f,%.2f) bias=(%.2f,%.2f,%.2f) cal=(%.2f,%.2f,%.2f)\n",
-		    mag_cal.calls, mag_cal.count, mag_cal.valid ? 1 : 0, mag_cal.fits, mag_cal.jumps, mag_cal.why,
-		    mag_cal.radius, mag_cal.rms, mag_cal.span[0], mag_cal.span[1], mag_cal.span[2], rx, ry, rz,
-		    mag_cal.bias[0], mag_cal.bias[1], mag_cal.bias[2], cx, cy, cz);
+		fprintf(f, "calls=%u valid=%d fits=%d jumps=%d why=%s raw=(%.2f,%.2f,%.2f) bias=(%.2f,%.2f,%.2f) cal=(%.2f,%.2f,%.2f)\n",
+		    mag_cal.calls, mag_cal.valid ? 1 : 0, mag_cal.fits, mag_cal.jumps, mag_cal.why,
+		    rx, ry, rz, mag_cal.bias[0], mag_cal.bias[1], mag_cal.bias[2], cx, cy, cz);
 		fclose(f);
 	}
-}
-
-static bool
-mag_cal_solve_4x4(double a[4][5], double out[4])
-{
-	for (int col = 0; col < 4; col++) {
-		int pivot = col;
-		double best = fabs(a[col][col]);
-
-		for (int row = col + 1; row < 4; row++) {
-			double v = fabs(a[row][col]);
-
-			if (v > best) {
-				best = v;
-				pivot = row;
-			}
-		}
-		if (best < 1e-6) {
-			return false;
-		}
-		if (pivot != col) {
-			for (int k = col; k < 5; k++) {
-				double tmp = a[col][k];
-				a[col][k] = a[pivot][k];
-				a[pivot][k] = tmp;
-			}
-		}
-		for (int row = 0; row < 4; row++) {
-			double f;
-
-			if (row == col) {
-				continue;
-			}
-			f = a[row][col] / a[col][col];
-			for (int k = col; k < 5; k++) {
-				a[row][k] -= f * a[col][k];
-			}
-		}
-	}
-	for (int i = 0; i < 4; i++) {
-		out[i] = a[i][4] / a[i][i];
-	}
-	return true;
-}
-
-static bool
-mag_cal_fit_recent(int n, double *out_bx, double *out_by, double *out_bz, double *out_r, double *out_rms,
-    double out_span[3], const char **out_why)
-{
-	double lo[3], hi[3], ata[4][5] = { { 0 } }, sol[4], bx, by, bz, r2, r, rms = 0;
-	double mean[3] = { 0, 0, 0 };
-	int wide = 0, base = (mag_cal.next - n + MAG_CAL_MAX) % MAG_CAL_MAX;
-
-	if (n < 8) {
-		*out_why = "need_pts";
-		return false;
-	}
-	for (int j = 0; j < 3; j++) {
-		lo[j] = hi[j] = mag_cal.pts[base][j];
-	}
-	for (int i = 0; i < n; i++) {
-		const double *pt = mag_cal.pts[(base + i) % MAG_CAL_MAX];
-		for (int j = 0; j < 3; j++) {
-			if (pt[j] < lo[j]) lo[j] = pt[j];
-			if (pt[j] > hi[j]) hi[j] = pt[j];
-			mean[j] += pt[j];
-		}
-	}
-	for (int j = 0; j < 3; j++) {
-		out_span[j] = hi[j] - lo[j];
-		if (out_span[j] >= 25.0) wide++;
-		mean[j] /= n;
-	}
-	if (wide < 3) {
-		*out_why = "need_span";
-		return false;
-	}
-	/* center the coordinates at the sample mean for numerical conditioning */
-	for (int i = 0; i < n; i++) {
-		const double *pt = mag_cal.pts[(base + i) % MAG_CAL_MAX];
-		double px = pt[0] - mean[0];
-		double py = pt[1] - mean[1];
-		double pz = pt[2] - mean[2];
-		double row[4] = { 2.0 * px, 2.0 * py, 2.0 * pz, 1.0 };
-		double rhs = px * px + py * py + pz * pz;
-
-		for (int p = 0; p < 4; p++) {
-			for (int q = 0; q < 4; q++) {
-				ata[p][q] += row[p] * row[q];
-			}
-			ata[p][4] += row[p] * rhs;
-		}
-	}
-	if (!mag_cal_solve_4x4(ata, sol)) {
-		*out_why = "singular";
-		return false;
-	}
-	bx = sol[0];
-	by = sol[1];
-	bz = sol[2];
-	r2 = sol[3] + bx * bx + by * by + bz * bz;
-	if (r2 <= 0) {
-		*out_why = "neg_r2";
-		return false;
-	}
-	r = sqrt(r2);
-	*out_r = r;
-	if (r < 30.0 || r > 70.0) {
-		*out_why = "bad_r";
-		return false;
-	}
-	for (int i = 0; i < n; i++) {
-		const double *pt = mag_cal.pts[(base + i) % MAG_CAL_MAX];
-		double dx = (pt[0] - mean[0]) - bx;
-		double dy = (pt[1] - mean[1]) - by;
-		double dz = (pt[2] - mean[2]) - bz;
-		double err = sqrt(dx * dx + dy * dy + dz * dz) - r;
-
-		rms += err * err;
-	}
-	rms = sqrt(rms / n);
-	*out_rms = rms;
-	if (rms > 8.0) {
-		*out_why = "bad_rms";
-		return false;
-	}
-	*out_bx = mean[0] + bx;
-	*out_by = mean[1] + by;
-	*out_bz = mean[2] + bz;
-	*out_why = "ok";
-	return true;
-}
-
-static void
-mag_cal_fit(void)
-{
-	double nbx = 0, nby = 0, nbz = 0, r = mag_cal.radius, rms = mag_cal.rms, span[3] = { 0 };
-	const char *why = "init";
-	bool ok = mag_cal_fit_recent(mag_cal.count, &nbx, &nby, &nbz, &r, &rms, span, &why);
-
-	if (!ok && mag_cal.count > 24 && (strcmp(why, "bad_rms") == 0 || strcmp(why, "bad_r") == 0)) {
-		double rbx = 0, rby = 0, rbz = 0, rr = 0, rrms = 0, rspan[3] = { 0 };
-		const char *rwhy = "init";
-
-		if (mag_cal_fit_recent(24, &rbx, &rby, &rbz, &rr, &rrms, rspan, &rwhy)) {
-			double tmp[24][3];
-			int base = (mag_cal.next - 24 + MAG_CAL_MAX) % MAG_CAL_MAX;
-
-			for (int i = 0; i < 24; i++) {
-				memcpy(tmp[i], mag_cal.pts[(base + i) % MAG_CAL_MAX], sizeof(tmp[i]));
-			}
-			memcpy(mag_cal.pts, tmp, sizeof(tmp));
-			mag_cal.count = 24;
-			mag_cal.next = 24;
-			nbx = rbx;
-			nby = rby;
-			nbz = rbz;
-			r = rr;
-			rms = rrms;
-			memcpy(span, rspan, sizeof(span));
-			why = "ok";
-			ok = true;
-		}
-	}
-	memcpy(mag_cal.span, span, sizeof(mag_cal.span));
-	if (!ok) {
-		mag_cal.radius = r;
-		mag_cal.rms = rms;
-		mag_cal.why = why;
-		return;
-	}
-	if (mag_cal.valid) {
-		double bdiff = sqrt(pow(nbx - mag_cal.bias[0], 2) +
-		    pow(nby - mag_cal.bias[1], 2) + pow(nbz - mag_cal.bias[2], 2));
-		if (bdiff < 1.5 && mag_cal.rms <= rms) {
-			mag_cal.why = "locked";
-			return;
-		}
-		/* blend gently when updating an already-valid fit so locationd sees smooth field changes */
-		if (bdiff < 20.0) {
-			nbx = 0.7 * mag_cal.bias[0] + 0.3 * nbx;
-			nby = 0.7 * mag_cal.bias[1] + 0.3 * nby;
-			nbz = 0.7 * mag_cal.bias[2] + 0.3 * nbz;
-		}
-	}
-	mag_cal.rms = rms;
-	mag_cal.radius = r;
-	mag_cal.bias[0] = nbx;
-	mag_cal.bias[1] = nby;
-	mag_cal.bias[2] = nbz;
-	mag_cal.valid = true;
-	mag_cal.why = "ok";
-	mag_cal.fits++;
-	double shift = sqrt(pow(mag_cal.bias[0] - mag_cal.last_logged[0], 2) +
-	    pow(mag_cal.bias[1] - mag_cal.last_logged[1], 2) +
-	    pow(mag_cal.bias[2] - mag_cal.last_logged[2], 2));
-	if (mag_cal.fits == 1 || shift > 5.0) {
-		mag_cal.last_logged[0] = mag_cal.bias[0];
-		mag_cal.last_logged[1] = mag_cal.bias[1];
-		mag_cal.last_logged[2] = mag_cal.bias[2];
-		say("hakios: motion: magnetometer hard-iron bias (%.1f, %.1f, %.1f) uT, field %.1f uT (rms %.1f, %d pts)\n",
-		    mag_cal.bias[0], mag_cal.bias[1], mag_cal.bias[2], r, rms, mag_cal.count);
-	}
-}
-
-/* Classify only recent gyro samples preceding this magnetic sample. Missing data is unknown. */
-enum gyro_state { GYRO_UNKNOWN, GYRO_STILL, GYRO_TURNING };
-
-static float float_of(uint32_t bits);
-
-static enum gyro_state
-mag_gyro_state(const struct hakios_motion_ring *r, uint64_t time, uint64_t window)
-{
-	unsigned quiet = 0;
-	uint32_t count = r->count[1];
-
-	for (unsigned i = 0; i < MOTION_RING && i < count; i++) {
-		unsigned at = (count - 1 - i) % MOTION_RING;
-		uint64_t t = r->sample[1][at].time;
-		const uint32_t *v = r->sample[1][at].v;
-
-		if (t > time) {
-			continue;
-		}
-		if (time - t > window) {
-			break;
-		}
-		double x = float_of(v[0]), y = float_of(v[1]), z = float_of(v[2]);
-		if (!(x*x + y*y + z*z < 0.1 * 0.1)) {
-			return GYRO_TURNING;
-		}
-		quiet++;
-	}
-	return quiet >= 3 ? GYRO_STILL : GYRO_UNKNOWN;
 }
 
 static bool
@@ -1460,119 +1215,47 @@ mag_cal_apply(double *x, double *y, double *z, uint64_t time, const struct hakio
 	double norm = sqrt(rx * rx + ry * ry + rz * rz);
 	bool send = true;
 
-	static mach_timebase_info_data_t base;
+	(void)time;
+	(void)ring;
 	if (!isfinite(norm) || norm < 1e-3) {
 		return false;
 	}
-	if (!base.denom) {
-		mach_timebase_info(&base);
-	}
-	/* Across a pause or ring overrun the phone could have turned by any angle. */
-	uint64_t window = 80000000ull * base.denom / base.numer;
-	if (time < mag_cal.prev_time || time - mag_cal.prev_time > window) {
-		mag_cal.have_prev = false;
-		mag_cal.out_of_range = 0;
-	}
-	mag_cal.prev_time = time;
 	mag_cal.calls++;
-	if (!mag_cal.valid && !mag_cal.fits && norm < 100.0 && mag_cal.count == 0) {
-		/* already looks calibrated */
-		mag_cal.why = "passthrough";
-		if (mag_cal.calls % 50 == 1) mag_cal_dump(rx, ry, rz, *x, *y, *z);
-		return true;
-	}
-	/* At rest the field can barely rotate in 20 ms. Track a bias ramp one delta at a time.
-	 * During a turn do not absorb rotation into the bias. Keep the coarse threshold without gyro. */
-	if (mag_cal.have_prev) {
-		double jx = rx - mag_cal.prev_raw[0];
-		double jy = ry - mag_cal.prev_raw[1];
-		double jz = rz - mag_cal.prev_raw[2];
-		double jn = sqrt(jx * jx + jy * jy + jz * jz);
-
-		enum gyro_state gyro = mag_gyro_state(ring, time, window);
-
-		if ((gyro == GYRO_STILL && jn > 8.0) || (gyro == GYRO_UNKNOWN && jn > 25.0)) {
-			mag_cal.jumps++;
-			if (mag_cal.valid) {
-				mag_cal.bias[0] += jx;
-				mag_cal.bias[1] += jy;
-				mag_cal.bias[2] += jz;
-			}
-			for (int i = 0; i < mag_cal.count; i++) {
-				mag_cal.pts[i][0] += jx;
-				mag_cal.pts[i][1] += jy;
-				mag_cal.pts[i][2] += jz;
-			}
+	if (!mag_cal.valid) {
+		if (norm < 100.0) {
+			mag_cal.why = "passthrough";
+			if (mag_cal.calls % 50 == 1) mag_cal_dump(rx, ry, rz, *x, *y, *z);
+			return true;
 		}
+		mag_cal.bias[0] = rx;
+		mag_cal.bias[1] = ry;
+		mag_cal.bias[2] = rz;
+		mag_cal.valid = true;
+		mag_cal.fits = 1;
+		mag_cal.why = "fixed";
+		say("hakios: motion: magnetometer coarse offset (%.1f, %.1f, %.1f) uT\n", rx, ry, rz);
 	}
-	mag_cal.prev_raw[0] = rx;
-	mag_cal.prev_raw[1] = ry;
-	mag_cal.prev_raw[2] = rz;
-	mag_cal.have_prev = true;
+	double cx = rx - mag_cal.bias[0];
+	double cy = ry - mag_cal.bias[1];
+	double cz = rz - mag_cal.bias[2];
+	double cn = sqrt(cx * cx + cy * cy + cz * cz);
 
-	/* Sliding ring buffer of well-separated points: always fits the recent sphere.
-	 * Check separation only against the most recent 24 points so a full 64-point buffer
-	 * keeps sliding as the phone rotates instead of freezing on stale points. */
-	bool far = true;
-	if (mag_cal.valid) {
-		double cx = rx - mag_cal.bias[0];
-		double cy = ry - mag_cal.bias[1];
-		double cz = rz - mag_cal.bias[2];
-		double cn = sqrt(cx * cx + cy * cy + cz * cz);
-		if (cn > 85.0 || cn < 15.0) {
-			far = false;
-		}
-	}
-	if (far) {
-		int recent = mag_cal.count < 24 ? mag_cal.count : 24;
-		int base = (mag_cal.next - recent + MAG_CAL_MAX) % MAG_CAL_MAX;
-
-		for (int i = 0; i < recent; i++) {
-			const double *pt = mag_cal.pts[(base + i) % MAG_CAL_MAX];
-			double dx = rx - pt[0];
-			double dy = ry - pt[1];
-			double dz = rz - pt[2];
-
-			if (dx * dx + dy * dy + dz * dz < 144.0) {
-				far = false;
-				break;
-			}
-		}
-	}
-	if (far) {
-		mag_cal.pts[mag_cal.next][0] = rx;
-		mag_cal.pts[mag_cal.next][1] = ry;
-		mag_cal.pts[mag_cal.next][2] = rz;
-		mag_cal.next = (mag_cal.next + 1) % MAG_CAL_MAX;
-		if (mag_cal.count < MAG_CAL_MAX) {
-			mag_cal.count++;
-		}
-		mag_cal_fit();
-	}
-	if (mag_cal.valid) {
-		double cx = rx - mag_cal.bias[0];
-		double cy = ry - mag_cal.bias[1];
-		double cz = rz - mag_cal.bias[2];
-		double cn = sqrt(cx * cx + cy * cy + cz * cz);
-
-		if (cn > 85.0 || cn < 15.0) {
-			send = false;
-			if (++mag_cal.out_of_range >= 10) {
-				/* A single vector gives no direction for an unknown bias. Refit from
-				 * fresh orientations instead of projecting the disturbance onto a sphere. */
-				mag_cal.valid = false;
-				mag_cal.count = mag_cal.next = mag_cal.out_of_range = 0;
-				mag_cal.why = "refit";
-			}
-		} else {
-			mag_cal.out_of_range = 0;
-			*x = cx;
-			*y = cy;
-			*z = cz;
-		}
-	} else if (mag_cal.fits || norm > 120.0) {
-		/* Withhold uncalibrated high fields and all samples during a refit. */
+	if (cn > 150.0) {
 		send = false;
+		if (++mag_cal.out_of_range >= 10) {
+			mag_cal.bias[0] = rx;
+			mag_cal.bias[1] = ry;
+			mag_cal.bias[2] = rz;
+			mag_cal.jumps++;
+			mag_cal.out_of_range = 0;
+			mag_cal.why = "reanchor";
+			say("hakios: motion: magnetometer re-anchored offset (%.1f, %.1f, %.1f) uT\n", rx, ry, rz);
+		}
+	} else {
+		mag_cal.out_of_range = 0;
+		*x = cx;
+		*y = cy;
+		*z = cz;
 	}
 	if (mag_cal.calls % 50 == 1) mag_cal_dump(rx, ry, rz, *x, *y, *z);
 	return send;
