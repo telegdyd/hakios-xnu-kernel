@@ -94,6 +94,7 @@ public:
 OSDefineMetaClassAndStructors(AppleARMBacklight, IOService);
 
 static AppleARMBacklight * gBacklight;
+static IOService * gAlsCapability;
 
 void
 AppleARMBacklight::publish(uint32_t level)
@@ -336,10 +337,45 @@ AppleARMBacklight::setProperties(OSObject * properties)
 	return kIOReturnSuccess;
 }
 
+/*
+ * MobileGestalt's "ambient-light-sensor" queries IOServiceGetMatchingService() for
+ * {IOPropertyMatch: {PrimaryUsagePage: 0xff00, PrimaryUsage: 4}} (any IOService).
+ * Our ALS events come from userland IOHIDVirtualServiceClient (inject.c), which does
+ * not register a kernel IOService, so publish a plain IOService marker when sensors=1.
+ */
+static void
+publishAlsCapability(IOService * display)
+{
+	uint32_t sensors = 0;
+
+	if (gAlsCapability != NULL) {
+		return;
+	}
+	if (!PE_parse_boot_argn("sensors", &sensors, sizeof(sensors)) || sensors != 1) {
+		return;
+	}
+	IOService * als = OSTypeAlloc(IOService);
+	if (als == NULL || !als->init()) {
+		OSSafeReleaseNULL(als);
+		return;
+	}
+	als->setName("HakiosALS");
+	als->setProperty("PrimaryUsagePage", 0xff00ULL, 32);
+	als->setProperty("PrimaryUsage", 4ULL, 32);
+	if (!als->attach(display)) {
+		als->release();
+		return;
+	}
+	als->registerService();
+	gAlsCapability = als;
+	bl_say("backlight: HakiosALS published for MobileGestalt ambient-light-sensor\n");
+}
+
 /* MiniIOMobileFramebufferStart(): the service, under the display, once the display is up */
 void
 BoardBacklightStart(IOService * display)
 {
+	publishAlsCapability(display);
 	if (gBacklight != NULL || !hakios_backlight_native()) {
 		return;
 	}
