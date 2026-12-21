@@ -5659,6 +5659,46 @@ linked_name_of(struct air_ctx *c, const struct air_function *f)
    return NULL;
 }
 
+/* the linked function a call of the declared function F reaches, or NULL */
+static struct linked_fn *
+linked_callee(struct air_ctx *c, const struct air_function *f)
+{
+   const char *name = f->is_declaration && c->num_linked ? linked_name_of(c, f) : NULL;
+   for (unsigned i = 0; name && i < c->num_linked; i++) {
+      if (c->linked[i].name && !strcmp(c->linked[i].name, name))
+         return &c->linked[i];
+   }
+   return NULL;
+}
+
+/* one type in two modules: compared by shape, since each module has its own */
+static bool
+same_shape(const struct air_type *a, const struct air_type *b, unsigned depth)
+{
+   if (a == b)
+      return true;
+   if (!a || !b || !depth || a->kind != b->kind)
+      return false;
+   switch (a->kind) {
+   case AIR_TYPE_INT:
+      return a->bits == b->bits;
+   case AIR_TYPE_POINTER:
+      return a->addrspace == b->addrspace;
+   case AIR_TYPE_VECTOR:
+   case AIR_TYPE_ARRAY:
+      return a->count == b->count && same_shape(a->elem, b->elem, depth - 1);
+   case AIR_TYPE_STRUCT:
+      if (a->num_members != b->num_members)
+         return false;
+      for (unsigned i = 0; i < a->num_members; i++)
+         if (!same_shape(a->members[i], b->members[i], depth - 1))
+            return false;
+      return true;
+   default:
+      return true;
+   }
+}
+
 static bool
 linked_prepare_all(struct air_ctx *c)
 {
@@ -5705,26 +5745,35 @@ translate_callee(struct air_ctx *c, const struct air_function *f,
                  struct air_val **argv, bool *is_param)
 {
    /* a function the module declares and the pipeline links: the linked one */
-   if (f->is_declaration && c->num_linked) {
-      const char *name = linked_name_of(c, f);
-      for (unsigned i = 0; name && i < c->num_linked; i++) {
-         struct linked_fn *lf = &c->linked[i];
-         if (!lf->name || strcmp(lf->name, name))
-            continue;
-         if (lf->f->num_args != f->num_args) {
-            air_error(c, "linked: %s takes %u arguments where its caller passes %u", name,
-                      lf->f->num_args, f->num_args);
+   struct linked_fn *lf = linked_callee(c, f);
+   if (lf) {
+      /* It may take fewer than its caller passes, the caller's first ones: a
+       * stitched function has the inputs its graph names and no more, while
+       * RenderBox's custom effects pass custom_fn three textures always (an
+       * effect of Waze's reads two, and the third is undef). Which ones it
+       * takes is told by their types alone, so those must agree.
+       */
+      if (lf->f->num_args > f->num_args) {
+         air_error(c, "linked: %s takes %u arguments where its caller passes %u", lf->name,
+                   lf->f->num_args, f->num_args);
+         return NULL;
+      }
+      for (unsigned i = 0; lf->f->num_args < f->num_args && i < lf->f->num_args; i++) {
+         if (!same_shape(lf->f->args[i].type, f->args[i].type, 8)) {
+            air_error(c, "linked: %s takes %u arguments where its caller passes %u, and "
+                         "argument %u is of another type", lf->name, lf->f->num_args,
+                      f->num_args, i);
             return NULL;
          }
-         const struct air_module *saved_m = c->m;
-         struct air_global_plan *saved_plan = c->global_plan;
-         c->m = lf->m;
-         c->global_plan = lf->plan;
-         nir_function *fn = translate_callee(c, lf->f, argv, is_param);
-         c->m = saved_m;
-         c->global_plan = saved_plan;
-         return fn;
       }
+      const struct air_module *saved_m = c->m;
+      struct air_global_plan *saved_plan = c->global_plan;
+      c->m = lf->m;
+      c->global_plan = lf->plan;
+      nir_function *fn = translate_callee(c, lf->f, argv, is_param);
+      c->m = saved_m;
+      c->global_plan = saved_plan;
+      return fn;
    }
    /* A texture, sampler or buffer argument is not a value in this frontend: it
     * is resolved at translation time into a binding, and tex_handle wants an
@@ -6154,11 +6203,16 @@ air_call_in_module(struct air_ctx *c, const struct air_inst *in, const char *nam
       return air_error(c, "intrinsic: a call of %s with %u arguments, wanting %u", name,
                        in->num_operands - 1, f->num_args);
 
+   /* a linked function may take fewer than are passed (translate_callee): the
+    * rest are neither resolved nor passed */
+   const struct linked_fn *lf = linked_callee(c, f);
+   const unsigned num_args = lf ? MIN2(lf->f->num_args, f->num_args) : f->num_args;
+
    /* resolved in the CALLER's value map, which is the live one here */
    struct air_val **argv = rzalloc_array(c->mem_ctx, struct air_val *,
                                          MAX2(f->num_args, 1));
    bool *is_param = rzalloc_array(c->mem_ctx, bool, MAX2(f->num_args, 1));
-   for (unsigned i = 0; i < f->num_args; i++) {
+   for (unsigned i = 0; i < num_args; i++) {
       argv[i] = air_get(c, in->operands[i + 1]);
       if (!argv[i])
          return false;
@@ -6204,7 +6258,7 @@ air_call_in_module(struct air_ctx *c, const struct air_inst *in, const char *nam
     * inside each argument, in the order translate_callee made its parameters
     * (type_leaves): a struct or an array passed by value is not one NIR value.
     */
-   for (unsigned i = 0; i < f->num_args; i++) {
+   for (unsigned i = 0; i < num_args; i++) {
       if (!is_param[i]) {
          /* a bound pointer's byte offset, if it is a value: ptr_offset_to_pass.
           * Narrowed to the 32 bits air_ptr documents an offset as and the

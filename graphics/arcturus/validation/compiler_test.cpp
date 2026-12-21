@@ -1739,6 +1739,20 @@ TEST(a_stage_that_calls_a_function_it_only_declares_compiles_with_it_linked) {
         CHECK(s != nullptr);
         if (s == nullptr) std::printf("       %s\n", why.c_str());
     }
+    // a linked function may take the first of the caller's arguments and leave the rest (Waze's effect reads two of the three
+    // textures RenderBox passes), but not arguments of other types
+    {
+        LinkedScope scope({LinkedFunction{"custom_fn", bitcodeOf("linked_fn_first")}});
+        why.clear();
+        CHECK(compileStage(fs.data(), fs.size(), &why) != nullptr);
+        if (!why.empty()) std::printf("       %s\n", why.c_str());
+    }
+    {
+        LinkedScope scope({LinkedFunction{"custom_fn", bitcodeOf("linked_fn_other")}});
+        why.clear();
+        CHECK(compileStage(fs.data(), fs.size(), &why) == nullptr);
+        CHECK(why.find("argument 0 is of another type") != std::string::npos);
+    }
     {
         LinkedScope scope({LinkedFunction{"other_fn", fn}});
         why.clear();
