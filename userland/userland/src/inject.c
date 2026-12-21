@@ -1520,6 +1520,11 @@ motion_tick(void)
 				a[1] = y;
 				a[2] = z;
 				have_accel = true;
+			} else if (s == 1) {
+				/* IOHIDEventCreateGyroEvent takes degrees/s (SSC reports rad/s). */
+				x *= 180.0 / M_PI;
+				y *= 180.0 / M_PI;
+				z *= 180.0 / M_PI;
 			}
 			if (motion.sensor[s] == NULL || motion.sensor_ours[s]->report_interval <= 0) {
 				continue;
