@@ -546,7 +546,7 @@ def run(options):
 
     conf = boot_conf(package)
     mode = conf.get('UEFI_MODE', 'DEBUG')
-    darwin_env = dict(env, IOS=str(IOS), DARWIN_LD='/nonexistent', BOARD=board, **diagnostics)
+    darwin_env = dict(env, IOS=str(IOS), DARWIN_LD='/nonexistent', BOARD=board, HAKIOS_INJ_CACHE='1', **diagnostics)
 
     def build_userland():
         # 3. the loader: the package's boot.conf says where it and the payload sit. Built with the placeholder identity:
@@ -574,6 +574,7 @@ def run(options):
         say(f'small image {(out / "ramdisk.apfs").stat().st_size} bytes')
 
     def build_uefi(jobs):
+        import component_cache as cache
         # 5. the UEFI: the pinned Mu tree, its files as the commit has them, then the package's changes
         platform = re.search(r'^platform\s+(\S+)', (package / 'uefi' / 'SOURCE').read_text(), re.M).group(1)
         manager = 'Silicon/Silicium/SiliciumPkg/Library/BootManagerLib'
@@ -585,11 +586,24 @@ def run(options):
         build.run('prepare-uefi', ['python3', package / 'uefi' / 'prepare-tree.py', mu, '--loader'], log='uefi')
         venv = tools.get('mu-venv', [None])[0]
         mu_env = dict(env, PATH=f'{venv}/bin:{env["PATH"]}', VIRTUAL_ENV=venv) if venv else env
-        build.run('uefi', [f'{venv}/bin/python3' if venv else 'python3', 'build_uefi.py', '-d', conf['UEFI_TARGET'],
-                           '-r', mode], cwd=mu, env=dict(mu_env, HAKIOS_MU_JOBS=str(jobs)))
+        command = [f'{venv}/bin/python3' if venv else 'python3', 'build_uefi.py', '-d', conf['UEFI_TARGET'],
+                   '-r', mode]
+        mu_env = dict(mu_env, HAKIOS_MU_JOBS=str(jobs))
         fd = mu / f'Build/{conf["UEFI_TARGET"]}Pkg/{mode}_CLANGPDB/FV/SILICIUM_UEFI.fd'
+        stamp = fd.with_suffix('.hakios.json')
+        with timing.phase('uefi-inputs') as stats:
+            inputs_key = cache.mu_key(mu, pin, command, mu_env)
+            stats['hit'] = hit = cache.matches(cache.read(stamp).get('fd'), inputs_key, fd)
+        if not hit:
+            stamp.unlink(missing_ok=True)
+            build.run('uefi', command, cwd=mu, env=mu_env)
+            with timing.phase('uefi-record'):
+                if inputs_key == cache.mu_key(mu, pin, command, mu_env):
+                    cache.publish(stamp, {'fd': [inputs_key, cache.digest(fd)]})
+                else:
+                    say('Mu inputs changed during compilation; leaving UEFI uncached')
         shutil.copyfile(fd, out / 'uefi.fd')
-        say('UEFI built')
+        say('UEFI reused (verified)' if hit else 'UEFI built')
 
     with timing.phase('loader-small-image-uefi'):
         parallel_build(build.jobs, build_userland, build_uefi)

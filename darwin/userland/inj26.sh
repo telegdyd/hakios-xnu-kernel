@@ -12,6 +12,13 @@ sed_inplace() {
 BUILD=${BUILD:-$(python3 -c "import plistlib, sys; print(plistlib.load(open(sys.argv[1], 'rb'))['ProductBuildVersion'])" "$IOS/BuildManifest.plist")}
 O=$OBJ
 mkdir -p "$O" "$O/src"
+inj_cache=
+if [ "${HAKIOS_INJ_CACHE:-0}" = 1 ]; then
+	inj_cache="$RN/../tools/component_cache.py"
+	: > "$O/.inj26.commands"
+	queue_compile() { printf '%s\0' "$@" '' >> "$O/.inj26.commands"; }
+	DYN="queue_compile $DYN"
+fi
 cp "$US"/src/*.c "$O/src/"
 cp "$US"/src/*.h "$O/src/"
 cp -R "$US/src/board" "$O/src/"    # (the headers the libraries share with the kernel's drivers: board/input.h, ...)
@@ -146,8 +153,14 @@ ${DYN/xnu-clang/xnu-clang++} -std=c++17 -fvisibility=hidden -dynamiclib -install
 # (components/location/inject_locationd_gnss.c; linked two-level to CoreGPS for the one Swift function it replaces)
 $DYN -dynamiclib -install_name /hakios/lib/libhakios-locationd.dylib -framework CoreFoundation -o "$O/libhakios-locationd.dylib" \
 	"$RN/../components/location/inject_locationd_gnss.c" "$RN/../components/location/tbd/CoreGPS.tbd"
+if [ -n "$inj_cache" ]; then
+	python3 "$inj_cache" compile "$XNUDEPS" "$PACSTRIP" < "$O/.inj26.commands" > "$O/.inj26.hits"
+	echo "inj26: $(wc -l < "$O/.inj26.hits") verified signed outputs reused"
+fi
 for f in "$O"/*.dylib "$O/HakiosAudio"; do
+	if [ -n "$inj_cache" ] && grep -Fxq "${f##*/}" "$O/.inj26.hits"; then continue; fi
 	pac_strip "$f"
 	"$LDID" -S "$f"
 	echo "  $(basename "$f"): $(file -b "$f" | cut -c1-60)"
 done
+if [ -n "$inj_cache" ]; then python3 "$inj_cache" signed; fi
