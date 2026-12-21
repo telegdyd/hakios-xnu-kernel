@@ -272,7 +272,9 @@ surfaceMemoryClear(thread_call_param_t unused0 __unused, thread_call_param_t unu
  * a window of some 190 MB, taken in pages by then. Since the kernel's RAM below 4 GB is ranges of its own (IOS27-RAM-PLAN.md)
  * no piece is found in it at all: those pages are not among the ones contiguous memory is looked for in. A board that keeps
  * memory for them (display { scanout-memory }: reserved in the firmware's map, outside the kernel's) gives the pieces;
- * mapped write-combined everywhere, as that memory is no RAM of the kernel's (a default mapping of it is a device's).
+ * mapped copyback everywhere, as any surface's memory is: that memory is no RAM of the kernel's, so a default mapping of
+ * it is a device's, and so is a write-combined one (pmap.c: Device GRE outside the kernel's RAM, where bzero's DC ZVA and
+ * any unaligned access fault: "Unaligned kernel data abort", 170315's run).
  */
 #define SCANOUT_SLOTS   4
 static uint32_t gScanoutWidth, gScanoutHeight;
@@ -464,7 +466,7 @@ MiniIOSurfaceSetScanout(uint32_t width, uint32_t height)
 			}
 			phys = board + i * (uint64_t) bytes;
 			memory = IOMemoryDescriptor::withAddressRange(phys, bytes, kIODirectionInOut | kIOMemoryMapperNone, NULL);
-			map = memory != NULL ? memory->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapWriteCombineCache) : NULL;
+			map = memory != NULL ? memory->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapCopybackCache) : NULL;
 			if (map == NULL) {
 				IOLog("MiniIOSurface: scanout: the board's piece %u at %#llx cannot be mapped\n", i, (unsigned long long) phys);
 				OSSafeReleaseNULL(memory);
@@ -1587,9 +1589,9 @@ IOSurfaceRootUserClient::addRef(MiniIOSurface * surface)
 		fRefs = refs;
 		fRefCapacity = capacity;
 	}
-	/* (the board's scanout memory: write-combined, as the kernel's mapping of it) */
+	/* (the board's scanout memory: copyback, as the kernel's mapping of it; its default would be a device's) */
 	map = surface->memory->createMappingInTask(fTask, 0, kIOMapAnywhere |
-	    (surface->scanoutPhys != 0 && OSDynamicCast(IOBufferMemoryDescriptor, surface->memory) == NULL ? kIOMapWriteCombineCache : 0));
+	    (surface->scanoutPhys != 0 && OSDynamicCast(IOBufferMemoryDescriptor, surface->memory) == NULL ? kIOMapCopybackCache : 0));
 	if (map == NULL) {
 		IOLog("MiniIOSurface: cannot map surface %u (%u bytes) into the client\n", surface->sid, surface->info.allocSize);
 		return NULL;
