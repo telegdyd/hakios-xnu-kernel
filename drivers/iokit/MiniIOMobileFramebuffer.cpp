@@ -4787,8 +4787,9 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 					gScanout = 0;
 				}
 				fScanoutPeriods++;
-				fStatScanouts = 0;
 			}
+			/* (with the flips' count: five seconds the display's hardware was off for count no more toward the next) */
+			fStatScanouts = 0;
 			if (fFlipTried && (gFlipState == 1 || fStatFlips != 0)) {
 				IOLog("MiniIOMobileFramebuffer: fb_flip: %u flips (%u back to the panel's memory), %u frames not covering the "
 				    "panel; %u waited for the last flush to be taken, %llu us each; %u after the copy, %llu us each (%u "
