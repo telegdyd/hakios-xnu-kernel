@@ -1182,7 +1182,7 @@ static struct {
  * Online hard-iron sphere calibration for raw uncalibrated magnetometers (e.g. mmc56x3x when the registry's
  * fac_cal.bias is 0 and sns_mag_cal is absent). Keeps well-separated raw samples and fits a sphere by 4x4 linear
  * least squares (Kasa's method): 2*bx*x + 2*by*y + 2*bz*z + c = x^2 + y^2 + z^2. Once a plausible Earth-field
- * sphere (20..90 uT) is found, subtracts (bx, by, bz) before sending the event to locationd. Phones whose raw
+ * sphere (30..70 uT) is found, subtracts (bx, by, bz) before sending the event to locationd. Phones whose raw
  * field is already within Earth-field range (< 100 uT) are passed through unchanged.
  */
 #define MAG_CAL_MAX 64
@@ -1377,8 +1377,39 @@ mag_cal_fit(void)
 	}
 }
 
+/* Classify only recent gyro samples preceding this magnetic sample. Missing data is unknown. */
+enum gyro_state { GYRO_UNKNOWN, GYRO_STILL, GYRO_TURNING };
+
+static float float_of(uint32_t bits);
+
+static enum gyro_state
+mag_gyro_state(const struct hakios_motion_ring *r, uint64_t time, uint64_t window)
+{
+	unsigned quiet = 0;
+	uint32_t count = r->count[1];
+
+	for (unsigned i = 0; i < MOTION_RING && i < count; i++) {
+		unsigned at = (count - 1 - i) % MOTION_RING;
+		uint64_t t = r->sample[1][at].time;
+		const uint32_t *v = r->sample[1][at].v;
+
+		if (t > time) {
+			continue;
+		}
+		if (time - t > window) {
+			break;
+		}
+		double x = float_of(v[0]), y = float_of(v[1]), z = float_of(v[2]);
+		if (!(x*x + y*y + z*z < 0.1 * 0.1)) {
+			return GYRO_TURNING;
+		}
+		quiet++;
+	}
+	return quiet >= 3 ? GYRO_STILL : GYRO_UNKNOWN;
+}
+
 static bool
-mag_cal_apply(double *x, double *y, double *z, uint64_t time)
+mag_cal_apply(double *x, double *y, double *z, uint64_t time, const struct hakios_motion_ring *ring)
 {
 	double rx = *x, ry = *y, rz = *z;
 	double norm = sqrt(rx * rx + ry * ry + rz * rz);
@@ -1392,26 +1423,30 @@ mag_cal_apply(double *x, double *y, double *z, uint64_t time)
 		mach_timebase_info(&base);
 	}
 	/* Across a pause or ring overrun the phone could have turned by any angle. */
-	if (time < mag_cal.prev_time || time - mag_cal.prev_time > 80000000ull * base.denom / base.numer) {
+	uint64_t window = 80000000ull * base.denom / base.numer;
+	if (time < mag_cal.prev_time || time - mag_cal.prev_time > window) {
 		mag_cal.have_prev = false;
 		mag_cal.out_of_range = 0;
 	}
 	mag_cal.prev_time = time;
 	mag_cal.calls++;
-	if (!mag_cal.valid && norm < 100.0 && mag_cal.count == 0) {
+	if (!mag_cal.valid && !mag_cal.fits && norm < 100.0 && mag_cal.count == 0) {
 		/* already looks calibrated */
 		mag_cal.why = "passthrough";
 		if (mag_cal.calls % 50 == 1) mag_cal_dump(rx, ry, rz, *x, *y, *z);
 		return true;
 	}
-	/* Step-jump tracking: real rotation changes <15 uT per 20 ms tick; an offset jump is >25 uT. */
+	/* At rest the field can barely rotate in 20 ms. Track a bias ramp one delta at a time.
+	 * During a turn do not absorb rotation into the bias. Keep the coarse threshold without gyro. */
 	if (mag_cal.have_prev) {
 		double jx = rx - mag_cal.prev_raw[0];
 		double jy = ry - mag_cal.prev_raw[1];
 		double jz = rz - mag_cal.prev_raw[2];
 		double jn = sqrt(jx * jx + jy * jy + jz * jz);
 
-		if (jn > 25.0) {
+		enum gyro_state gyro = mag_gyro_state(ring, time, window);
+
+		if ((gyro == GYRO_STILL && jn > 4.0) || (gyro == GYRO_UNKNOWN && jn > 25.0)) {
 			mag_cal.jumps++;
 			if (mag_cal.valid) {
 				mag_cal.bias[0] += jx;
@@ -1473,30 +1508,12 @@ mag_cal_apply(double *x, double *y, double *z, uint64_t time)
 
 		if (cn > 85.0 || cn < 15.0) {
 			send = false;
-			if (cn > 1e-3 && ++mag_cal.out_of_range >= 10) {
-				/* Multi-tick offset shift: re-center bias and sphere onto the current offset
-				 * instead of wiping valid=1 and dropping all magnetometer events. */
-				double target_r = mag_cal.radius >= 30.0 && mag_cal.radius <= 70.0 ? mag_cal.radius : 48.0;
-				double scale = target_r / cn;
-				double sx = cx * (1.0 - scale);
-				double sy = cy * (1.0 - scale);
-				double sz = cz * (1.0 - scale);
-
-				mag_cal.jumps++;
-				mag_cal.bias[0] += sx;
-				mag_cal.bias[1] += sy;
-				mag_cal.bias[2] += sz;
-				for (int i = 0; i < mag_cal.count; i++) {
-					mag_cal.pts[i][0] += sx;
-					mag_cal.pts[i][1] += sy;
-					mag_cal.pts[i][2] += sz;
-				}
-				mag_cal.out_of_range = 0;
-				mag_cal.why = "recenter";
-				*x = rx - mag_cal.bias[0];
-				*y = ry - mag_cal.bias[1];
-				*z = rz - mag_cal.bias[2];
-				send = true;
+			if (++mag_cal.out_of_range >= 10) {
+				/* A single vector gives no direction for an unknown bias. Refit from
+				 * fresh orientations instead of projecting the disturbance onto a sphere. */
+				mag_cal.valid = false;
+				mag_cal.count = mag_cal.next = mag_cal.out_of_range = 0;
+				mag_cal.why = "refit";
 			}
 		} else {
 			mag_cal.out_of_range = 0;
@@ -1504,8 +1521,8 @@ mag_cal_apply(double *x, double *y, double *z, uint64_t time)
 			*y = cy;
 			*z = cz;
 		}
-	} else if (norm > 120.0) {
-		/* never poison locationd with uncalibrated >120 uT vectors */
+	} else if (mag_cal.fits || norm > 120.0) {
+		/* Withhold uncalibrated high fields and all samples during a refit. */
 		send = false;
 	}
 	if (mag_cal.calls % 50 == 1) mag_cal_dump(rx, ry, rz, *x, *y, *z);
@@ -1740,6 +1757,9 @@ motion_tick(void)
 				want |= 1 << s;
 			}
 		}
+		if (want & (1 << 2)) {
+			want |= 1 << 1;         /* Compass uses the gyro to distinguish bias changes from rotation. */
+		}
 		if (motion.proximity_ours != NULL && motion.proximity_ours->detection_mode > 0) {
 			want |= 1 << 4;         /* (the proximity sensor's light is on only while somebody detects) */
 		}
@@ -1772,7 +1792,7 @@ motion_tick(void)
 			if (motion.sensor[s] == NULL || motion.sensor_ours[s]->report_interval <= 0) {
 				continue;
 			}
-			if (s == 2 && !mag_cal_apply(&x, &y, &z, time)) {
+			if (s == 2 && !mag_cal_apply(&x, &y, &z, time, &r)) {
 				continue;
 			}
 			event = s == 0 ? IOHIDEventCreateAccelerometerEvent(NULL, time, x, y, z, 0) :

@@ -14,6 +14,7 @@ source = r"""
 #include <stdio.h>
 #include <string.h>
 #include "board/motion.h"
+#define MOTION_RING HAKIOS_MOTION_RING
 #define lck_mtx_lock(x) ((void)0)
 #define lck_mtx_unlock(x) ((void)0)
 #define __unused
@@ -33,8 +34,9 @@ static void mach_timebase_info(mach_timebase_info_data_t *b) { b->numer = b->den
     ssc[ssc.index("struct stream_watch"):ssc.index("static void\nssc_thread")] + \
     inject[inject.index("#define MAG_CAL_MAX"):inject.index("static void\nmag_cal_dump")] + \
     "\n#define mag_cal_dump(...) ((void)0)\n" + \
-    inject[inject.index("static bool\nmag_cal_solve"):inject.index("static float", inject.index("mag_cal_apply"))] + r"""
+    inject[inject.index("static bool\nmag_cal_solve"):inject.index("/*\n * The orientation from", inject.index("mag_cal_apply"))] + r"""
 int main(void) {
+    struct hakios_motion_ring ring = {0};
     struct stream_watch w[7] = {0};
     ssc_server(NULL, true, 400, 1, 0, 9, 13);
     wanted = 1;
@@ -80,17 +82,29 @@ int main(void) {
         double a = i * .12, b = 1.4 * sin(.037 * i);
         double x = -270 + 50*cos(a)*cos(b), y = 110 + 50*sin(a)*cos(b), z = 260 + 50*sin(b);
         clock_ns += 20000000;
-        mag_cal_apply(&x,&y,&z,clock_ns);
+        mag_cal_apply(&x,&y,&z,clock_ns,&ring);
     }
     assert(mag_cal.valid && fabs(mag_cal.radius - 50) < .01);
     int jumps = mag_cal.jumps;
     double x = -220, y = 110, z = 260;
     clock_ns += 5000000000ull;
-    assert(mag_cal_apply(&x,&y,&z,clock_ns));
+    assert(mag_cal_apply(&x,&y,&z,clock_ns,&ring));
     assert(mag_cal.jumps == jumps && fabs(x - 50) < .01);
+    for (unsigned i = 1; i <= 20; i++) {
+        clock_ns += 20000000;
+        ring.count[1] = 4;
+        for (int j = 0; j < 4; j++) ring.sample[1][j].time = clock_ns - (3-j)*20000000;
+        x = -220 - i*6.0; y = 110 + i*7.0; z = 260 + i*1.5;
+        assert(mag_cal_apply(&x,&y,&z,clock_ns,&ring));
+        assert(fabs(x - 50) < .01 && fabs(y) < .01 && fabs(z) < .01);
+    }
+    assert(mag_cal.jumps == jumps + 20);
+    ring.sample[1][3].v[2] = 0x3f800000;
+    assert(mag_gyro_state(&ring,clock_ns,80000000) == GYRO_TURNING);
+    assert(mag_gyro_state(&ring,clock_ns+100000000,80000000) == GYRO_UNKNOWN);
     x = NAN;
-    assert(!mag_cal_apply(&x,&y,&z,clock_ns));
-    puts("PASS stream retries, display, single peer replacement, calibration and pause");
+    assert(!mag_cal_apply(&x,&y,&z,clock_ns,&ring));
+    puts("PASS stream retries, display, single peer replacement, calibration, pause and stationary bias ramp");
 }
 """
 source = "#define QMI_SSC 400\n" + source

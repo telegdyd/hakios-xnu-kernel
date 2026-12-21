@@ -1057,6 +1057,20 @@ ssc_thread(__unused void *parameter, __unused wait_result_t result)
 		if (found < HAKIOS_MOTION_SENSORS && round < 36 && (last_lookup == 0 || now_ns() - last_lookup > 5000000000ull)) {
 			last_lookup = now_ns();
 			round++;
+			/* Probe vendor names once after registry startup. A tilt need not be a pickup,
+			 * and a rear light sensor must not drive the display. Log IDs without binding. */
+			if (round == 5) {
+				if (!ssc.sensor[HAKIOS_MOTION_LIGHT].found) {
+					ask_lookup("als", false);
+				}
+				if (!ssc.sensor[HAKIOS_MOTION_PROXIMITY].found) {
+					ask_lookup("prox", false);
+				}
+				if (!ssc.sensor[HAKIOS_MOTION_PICKUP].found) {
+					ask_lookup("tilt", false);
+				}
+				ask_lookup("mag_cal", false);
+			}
 			for (unsigned s = 0; s < HAKIOS_MOTION_SENSORS; s++) {
 				if (!(ssc.motion.found & (1u << s))) {
 					ask_lookup(kinds[s].type, true);
