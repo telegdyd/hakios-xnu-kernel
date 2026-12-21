@@ -30,7 +30,7 @@ small  inject /hakios/lib/libhakios-anisette.dylib akd AppStore Setup itunesstor
 
 # sapd, the store's signer: in the system image, started by the image's job list (its state is the user's, on the data
 # volume, made by sapd itself)
-system file   /usr/local/sapd  30000000
+system file   /usr/local/sapd  50000
 system dir    /usr/local/sapd-home/Library/Caches/ipatool/sap
 small  line   /etc/rc.jobs  /usr/local/sapd >> /var/sapd.log &
 
