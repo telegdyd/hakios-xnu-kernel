@@ -1203,19 +1203,6 @@ static struct {
 	const char *why;
 } mag_cal = { .why = "init" };
 
-static void
-mag_cal_dump(double rx, double ry, double rz, double cx, double cy, double cz)
-{
-	FILE *f = fopen("/private/var/tmp/mag_cal.txt", "w");
-	if (f != NULL) {
-		fprintf(f, "calls=%u count=%d valid=%d locked=%d fits=%d jumps=%d why=%s r=%.2f rms=%.2f raw=(%.2f,%.2f,%.2f) bias=(%.2f,%.2f,%.2f) cal=(%.2f,%.2f,%.2f)\n",
-		    mag_cal.calls, mag_cal.count, mag_cal.valid ? 1 : 0, mag_cal.locked ? 1 : 0, mag_cal.fits, mag_cal.jumps,
-		    mag_cal.why, mag_cal.radius, mag_cal.rms, rx, ry, rz,
-		    mag_cal.bias[0], mag_cal.bias[1], mag_cal.bias[2], cx, cy, cz);
-		fclose(f);
-	}
-}
-
 static bool
 mag_cal_solve_4x4(double a[4][5], double out[4])
 {
@@ -1314,7 +1301,6 @@ mag_cal_apply(double *x, double *y, double *z, uint64_t time, const struct hakio
 	if (!mag_cal.valid) {
 		if (norm < 100.0) {
 			mag_cal.why = "passthrough";
-			if (mag_cal.calls % 50 == 1) mag_cal_dump(rx, ry, rz, *x, *y, *z);
 			return true;
 		}
 		mag_cal.bias[0] = rx;
@@ -1358,7 +1344,6 @@ mag_cal_apply(double *x, double *y, double *z, uint64_t time, const struct hakio
 		*y = cy;
 		*z = cz;
 	}
-	if (mag_cal.calls % 50 == 1) mag_cal_dump(rx, ry, rz, *x, *y, *z);
 	return send;
 }
 
