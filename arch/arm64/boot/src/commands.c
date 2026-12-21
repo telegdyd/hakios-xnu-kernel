@@ -389,11 +389,19 @@ fb_command(char *cmd)
 			}
 			fb_reply("OKAY", "");
 		} else if (starts_with(cmd, "reboot-bootloader") || starts_with(cmd, "oem reboot-bootloader")) {
-			/*
-			 * Into the phone's own fastboot, as its bootloader does it (Qualcomm ABL, RebootDevice(FASTBOOT_MODE)):
-			 * a platform-specific reset with the data "RESET_PARAM" and the reason 2. Where Android is gone, a
-			 * plain restart ends on nothing that answers USB.
-			 */
+			const struct hakios_board *board = hakios_board();
+			if (board && board->reboot.sdam) {
+				const char *error = busy ? "a kernel is running" : prepare_fastboot_reset(board);
+				if (error) {
+					fb_reply("FAIL", error);
+					return;
+				}
+				fb_reply("OKAY", "");
+				BS->stall(200000);
+				ST->rt->reset_system(0 /* EfiResetCold */, 0, 0, NULL);
+				return;
+			}
+			/* Other firmware may implement Qualcomm's RESET_PARAM directly. */
 			static struct {
 				uint16_t name[12];
 				uint8_t reason;
