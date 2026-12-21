@@ -831,6 +831,12 @@ bool CommandBuffer::emitFlush(uint32_t flags, std::string* why) {
     // Never invalidate a CCU that still holds dirty lines (tu6_emit_flushes).
     if ((flags & kInvalCcuColor) && ccuColorDirty_) flags |= kFlushCcuColor;
     if ((flags & kInvalCcuDepth) && ccuDepthDirty_) flags |= kFlushCcuDepth;
+    if (namePasses_) {
+        sync_.hazardColor += !!(flags & kFlushCcuColor);
+        sync_.readColor += !!(flags & kReadColor);
+        sync_.hazardIdle += !!(flags & kFlushWfi);
+        sync_.readIdle += !!(flags & kReadIdle);
+    }
     const bool g7 = stream_.gen7();
     auto emitEv = [&](a6xx::vgt_event_type e) {
         if (g7) {
@@ -920,6 +926,7 @@ uint32_t CommandBuffer::hazardReadUche(const Bo* bo) const {
     if (d & kDirtyCcuDepth) flags |= kFlushCcuDepth | kInvalUche | kFlushWfi;
     if (d & kDirtySysmemForUche) flags |= kInvalUche | kFlushWfi;
     if (d & kDirtyUche) flags |= kInvalCche | kFlushWfi;
+    if (flags && namePasses_) flags |= kReadIdle | ((flags & kFlushCcuColor) ? uint32_t(kReadColor) : 0u);
     return flags;
 }
 
@@ -948,6 +955,7 @@ uint32_t CommandBuffer::hazardReadCp(const Bo* bo) const {
     if (d & kDirtyCcuColor) flags |= kFlushCcuColor | kFlushWfi | kFlushWaitMe;
     if (d & kDirtyCcuDepth) flags |= kFlushCcuDepth | kFlushWfi | kFlushWaitMe;
     if (d & kDirtySysmemForUche) flags |= kFlushWfi | kFlushWaitMe;
+    if (flags && namePasses_) flags |= kReadIdle | ((flags & kFlushCcuColor) ? uint32_t(kReadColor) : 0u);
     return flags;
 }
 
@@ -1303,6 +1311,7 @@ void CommandQueue::submit(std::shared_ptr<CommandBuffer> cb) {
         return;
     }
     cb->closePass();   // the last pass's tail
+    if (cb->namePasses_) cb->sync_.endColor = cb->ccuColorDirty_ || cb->drawsNeedEndCcu_;
     {
         std::string why;
         if (!cb->flushAllDirty(&why)) {
@@ -1315,6 +1324,26 @@ void CommandQueue::submit(std::shared_ptr<CommandBuffer> cb) {
     cb->stream_.waitMemWrites();
     cb->stream_.waitForIdle();
     const std::vector<uint32_t>& w = cb->stream_.words();
+    if (cb->namePasses_ && cb->stream_.gen7()) {
+        auto& s = cb->sync_;
+        for (size_t i = 0; i < w.size();) {
+            const auto h = pm4::decode(w[i]);
+            if (h.count >= w.size() - i) break;
+            if (h.kind == pm4::Header::kCommand) {
+                s.idle += h.opcode == pm4::kWaitForIdle;
+                s.reg += h.opcode == a6xx::CP_WAIT_REG_MEM;
+                s.mem += h.opcode == a6xx::CP_WAIT_MEM_GTE;
+                if (h.opcode == gen7::CP_EVENT_WRITE7 && h.count) {
+                    const unsigned ev = w[i + 1] & 255;
+                    s.color += ev == gen7::CCU_CLEAN_COLOR;
+                    s.depth += ev == gen7::CCU_CLEAN_DEPTH;
+                    s.cache += ev == gen7::CACHE_CLEAN;
+                    s.resolve += ev == gen7::CCU_RESOLVE_CLEAN;
+                }
+            }
+            i += 1 + h.count;
+        }
+    }
     // the stream as runs the GPU's IB_SIZE can count, cut between packets: one IB1 a run, run in order (a stream of
     // more than 2^20 words -- some thousands of draws in one command buffer -- was handed over as one, and the command
     // processor ran its size modulo 2^20)

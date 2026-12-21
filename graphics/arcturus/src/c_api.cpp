@@ -1008,6 +1008,13 @@ void arcturus_engine_cb_set_profile(arcturus_engine_cb* cb, int on) {
     cb->cb->setProfile(on != 0);
 }
 
+void arcturus_engine_cb_sync_summary(arcturus_engine_cb* cb, char* out, size_t size) {
+    syncOne(cb);
+    const auto& s = cb->cb->syncCounts();
+    snprintf(out, size, "color=%u depth=%u cache=%u idle=%u reg=%u mem=%u resolve=%u hazardColor=%u readColor=%u endColor=%u hazardIdle=%u readIdle=%u",
+             s.color, s.depth, s.cache, s.idle, s.reg, s.mem, s.resolve, s.hazardColor, s.readColor, s.endColor, s.hazardIdle, s.readIdle);
+}
+
 int arcturus_engine_cb_pass_time(arcturus_engine_cb* cb, unsigned i, unsigned* kind, unsigned* width, unsigned* height, unsigned* draws, double* us) {
     syncOne(cb);
     const std::vector<CommandBuffer::PassTime> t = cb->cb->passTimes();

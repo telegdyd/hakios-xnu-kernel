@@ -592,6 +592,7 @@ void arcturus_engine_cb_skip_refused(arcturus_engine_cb *cb, int on);
  * completed, pass I's kind (0 draw, 1 copy, 2 clear, 3 dispatch), target size, draws and microseconds; the count of
  * passes timed is returned, -1 for an I past them (any pointer may be NULL) */
 void arcturus_engine_cb_set_profile(arcturus_engine_cb *cb, int on);
+void arcturus_engine_cb_sync_summary(arcturus_engine_cb *cb, char *out, size_t size);
 int arcturus_engine_cb_pass_time(arcturus_engine_cb *cb, unsigned i, unsigned *kind, unsigned *width, unsigned *height, unsigned *draws, double *us);
 /* what CB holds so far (CommandBuffer::counts): passes opened, draws, dispatches, copies and clears; any pointer NULL */
 void arcturus_engine_cb_counts(arcturus_engine_cb *cb, unsigned *passes, unsigned *draws, unsigned *dispatches, unsigned *copies, unsigned *clears);

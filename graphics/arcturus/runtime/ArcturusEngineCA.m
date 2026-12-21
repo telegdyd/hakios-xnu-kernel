@@ -8666,6 +8666,9 @@ hm_fps_note(BOOL present, double gpu, double latency, arcturus_engine_cb *cb)
 					const int n = arcturus_engine_cb_pass_time(cb, 0, NULL, NULL, NULL, NULL, NULL);
 					if (n >= 3) {
 						buffer++;
+						char syncSummary[256];
+						arcturus_engine_cb_sync_summary(cb, syncSummary, sizeof(syncSummary));
+						hm_print("sources: sync %u %s\n", buffer, syncSummary);
 						hm_print("sources: buffer %u: %d passes (%u draws, %u dispatches, %u copies, %u clears), %.1f ms on the GPU\n", buffer, n,
 							 draws, dispatches, copies, clears, gpu * 1e3);
 					}

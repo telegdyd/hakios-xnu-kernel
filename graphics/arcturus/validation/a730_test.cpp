@@ -1793,6 +1793,7 @@ TEST(a730_cheap_pass_breaks_cc_pattern) {
         CHECK(makeSampler(SamplerDesc{}, &smp, &why));
 
         auto cb = queue->commandBuffer();
+        cb->setNamePasses(true);
         cb->setGmem(true);
         cb->setGmemMinDraws(56);
         RenderPass p1;
@@ -1843,6 +1844,13 @@ TEST(a730_cheap_pass_breaks_cc_pattern) {
         if (fake->stats().faults) std::printf("       fault(cheap=%d): %s\n", int(cheap), fake->stats().lastFault.c_str());
         CHECK_EQ(fake->stats().faults, 0u);
         *outWords = rec->last;
+        const auto& sync = cb->syncCounts();
+        CHECK_EQ(sync.color, countGen7Event(*outWords, gen7::CCU_CLEAN_COLOR));
+        CHECK_EQ(sync.idle, countOpcode(*outWords, pm4::kWaitForIdle));
+        if (cheap) {
+            CHECK_EQ(sync.readColor, 2u);  // fTex to D1, iTex to pass 3
+            CHECK(sync.readIdle >= sync.readColor);
+        }
         return cb->counts();
     };
 
@@ -1860,6 +1868,13 @@ TEST(a730_cheap_pass_breaks_cc_pattern) {
     CHECK_EQ(countsCheap.gmemPasses, 1u);
 
     const auto countsLegacy = runCC(false, &legacyWords, nullptr);
+    for (const auto* words : {&cheapWords, &legacyWords}) {
+        std::printf("       CC pattern (%s) color=%u depth=%u cache=%u idle=%u reg_mem=%u mem_gte=%u\n",
+                    words == &cheapWords ? "cheap" : "legacy",
+                    countGen7Event(*words, gen7::CCU_CLEAN_COLOR), countGen7Event(*words, gen7::CCU_CLEAN_DEPTH),
+                    countGen7Event(*words, gen7::CACHE_CLEAN), countOpcode(*words, pm4::kWaitForIdle),
+                    countOpcode(*words, a6xx::CP_WAIT_REG_MEM), countOpcode(*words, a6xx::CP_WAIT_MEM_GTE));
+    }
     CHECK(countOpcode(legacyWords, gen7::CP_THREAD_CONTROL) > 1u);
     CHECK(countOpcode(legacyWords, a6xx::CP_WAIT_REG_MEM) > 0u);
     CHECK(countOpcode(legacyWords, a6xx::CP_WAIT_MEM_GTE) > 0u);
@@ -1907,8 +1922,25 @@ TEST(a730_cheap_breaks_hazards_war_and_append) {
         CHECK(countOpcode(between, pm4::kWaitForIdle) >= 2u);   // pre-D2 WAR WFI + submit WFI
     }
 
-    // 2. append() with dirty CCU state in parent CB and child CB
     const Program flat{kernels::a730_tri_flat_vs_air, kernels::a730_tri_flat_fs_air, Linkage{}, "flat"};
+    // Independent sysmem targets can share one final clean, even past upstream's 16-target limit.
+    {
+        auto cb = queue->commandBuffer();
+        cb->setGmem(false);
+        std::shared_ptr<Texture> targets[17];
+        RenderPass p;
+        p.load = LoadAction::kDontCare;
+        for (auto& target : targets) {
+            target = a730Target(gpu, 64, 64);
+            CHECK(target != nullptr);
+            p.color0 = target.get();
+            CHECK(cb->draw(flat, p, a730Whole(64, 64), {}, {}));
+        }
+        finish(cb);
+        CHECK_EQ(fake->stats().faults, 0u);
+        CHECK_EQ(countGen7Event(rec->last, gen7::CCU_CLEAN_COLOR), 1u);
+    }
+    // 2. append() with dirty CCU state in parent CB and child CB
     {
         auto cb = queue->commandBuffer();
         cb->setGmem(false);

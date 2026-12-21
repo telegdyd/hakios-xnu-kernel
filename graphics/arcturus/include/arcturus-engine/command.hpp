@@ -187,6 +187,12 @@ public:
     // (each a pass of its own). What a frame's GPU time goes to is read off these beside the time (metal_fps).
     struct Counts { uint32_t passes = 0, draws = 0, dispatches = 0, copies = 0, clears = 0, gmemPasses = 0, tiles = 0, binnedPasses = 0; };   // (gmemPasses of the passes drawn in tiles, binnedPasses of those binned)
     const Counts& counts() const { return counts_; }
+    // Top-level A730 packets, counted before the stream is recycled (metal_fps=sources).
+    struct SyncCounts {
+        unsigned color = 0, depth = 0, cache = 0, idle = 0, reg = 0, mem = 0, resolve = 0;
+        unsigned hazardColor = 0, readColor = 0, hazardIdle = 0, readIdle = 0, endColor = 0;
+    };
+    const SyncCounts& syncCounts() const { return sync_; }
     // With profiling on, the command processor writes its always-on counter (CP_ALWAYS_ON_COUNTER, 19.2 MHz) at the start
     // of each pass and after its tail -- whose wait for idle makes the end the end -- for the first kMaxProfiled passes:
     // what each costs, beside what it was (a draw pass with its target's size and its draws, a copy, a clear, a
@@ -301,6 +307,7 @@ private:
     bool fail(const std::string& why);
     bool skipRefused_ = false;
     Counts counts_;
+    SyncCounts sync_;
     bool profile_ = false;
     bool namePasses_ = false;   // setNamePasses's
     bool tuning_ = false;     // setGmemTuned's (cleared by a failed stamp buffer too)
@@ -517,6 +524,9 @@ private:
         kWaitMemWrites = 1u << 7,
         kFlushWfi      = 1u << 8,
         kFlushWaitMe   = 1u << 9,
+        // Attribution only. OR across bindings so a shared barrier is counted once.
+        kReadColor     = 1u << 10,
+        kReadIdle      = 1u << 11,
     };
     struct BoHazard {
         uint8_t dirty = 0;
