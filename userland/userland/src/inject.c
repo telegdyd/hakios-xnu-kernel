@@ -1186,7 +1186,7 @@ static struct {
  * locationd's attitude-dependent KF calibrator sees a rigid ~49 uT field with no moving bias underneath it.
  * Phones whose raw field is already < 100 uT pass through unchanged.
  */
-#define MAG_CAL_MAX 64
+#define MAG_CAL_MAX 24
 static struct {
 	double pts[MAG_CAL_MAX][3];
 	int count;
@@ -1276,7 +1276,7 @@ mag_cal_try_lock(void)
 	r2 = sol[3] + bx * bx + by * by + bz * bz;
 	if (r2 <= 0) return;
 	r = sqrt(r2);
-	if (r < 35.0 || r > 65.0) return;
+	if (r < 30.0 || r > 70.0) return;
 	for (int i = 0; i < mag_cal.count; i++) {
 		double dx = (mag_cal.pts[i][0] - mean[0]) - bx;
 		double dy = (mag_cal.pts[i][1] - mean[1]) - by;
@@ -1285,7 +1285,7 @@ mag_cal_try_lock(void)
 		rms += err * err;
 	}
 	rms = sqrt(rms / mag_cal.count);
-	if (rms > 5.0) return;
+	if (rms > 6.0) return;
 	mag_cal.bias[0] = mean[0] + bx;
 	mag_cal.bias[1] = mean[1] + by;
 	mag_cal.bias[2] = mean[2] + bz;
@@ -1326,10 +1326,12 @@ mag_cal_apply(double *x, double *y, double *z, uint64_t time, const struct hakio
 	}
 	if (!mag_cal.locked) {
 		bool far = true;
-		for (int i = 0; i < mag_cal.count; i++) {
-			double dx = rx - mag_cal.pts[i][0];
-			double dy = ry - mag_cal.pts[i][1];
-			double dz = rz - mag_cal.pts[i][2];
+		int check = mag_cal.count < 12 ? mag_cal.count : 12;
+		for (int k = 1; k <= check; k++) {
+			int idx = (mag_cal.next - k + MAG_CAL_MAX) % MAG_CAL_MAX;
+			double dx = rx - mag_cal.pts[idx][0];
+			double dy = ry - mag_cal.pts[idx][1];
+			double dz = rz - mag_cal.pts[idx][2];
 			if (dx * dx + dy * dy + dz * dz < 144.0) { far = false; break; }
 		}
 		if (far) {
