@@ -957,7 +957,7 @@ struct slpi_chan {
 static struct {
 	uint32_t desc, ours, ours_size, theirs, theirs_size;
 	bool up, agreed, broken;
-	uint32_t features, trace;
+	uint32_t features, trace, alloc_wait, ack_wait, ctrl_full;
 	struct slpi_chan ch[CH_COUNT];
 	char others[4][32];
 	uint32_t others_n;
@@ -985,6 +985,7 @@ glink_say(uint16_t cmd, uint16_t p1, uint32_t p2, const void *extra, uint32_t ex
 	uint32_t moved;
 
 	if (glink_queue_room(head, tail, gl.ours_size) < need) {
+		gl.ctrl_full++;
 		return;
 	}
 	moved = glink_queue_put(smem + gl.ours, gl.ours_size, head, &m, sizeof(m), extra, extra_len);
@@ -1036,7 +1037,7 @@ ch_offer_intents(struct slpi_chan *c)
 }
 
 static void
-glink_pump_rx(void)
+glink_pump_rx(bool link_worker)
 {
 	for (unsigned iter = 0; iter < 64 && gl.up; iter++) {
 		uint32_t head = smem_word(gl.desc + GLINK_THEIR_HEAD);
@@ -1049,6 +1050,7 @@ glink_pump_rx(void)
 		if (unread < sizeof(m)) {
 			break;
 		}
+		hakios_barrier(); /* read the published head before the message */
 		glink_queue_peek(smem + gl.theirs, gl.theirs_size, tail, 0, &m, sizeof(m));
 		if (m.command == GLINK_DATA || m.command == GLINK_DATA_MORE) {
 			if (unread < 16) {
@@ -1178,25 +1180,40 @@ glink_pump_rx(void)
 			uint32_t iid = m.param2;
 
 			if (c != NULL) {
+				/* Reserve DONE_REUSE before consuming data. Only this mutex's
+				 * holder writes the TX queue. Retry with the RX tail unchanged. */
+				if (glink_queue_room(smem_word(gl.desc + GLINK_OUR_HEAD),
+				    smem_word(gl.desc + GLINK_OUR_TAIL), gl.ours_size) < sizeof(m)) {
+					gl.ack_wait++;
+					return;
+				}
 				if (piece > 0 && piece <= 65536) {
 					struct slpi_pkt *p = kalloc_data(sizeof(*p) + piece, Z_NOWAIT);
 
+					if (p == NULL) {
+						gl.alloc_wait++;
+						if (!link_worker) {
+							return;
+						}
+						p = kalloc_data(sizeof(*p) + piece, Z_WAITOK);
+						if (p == NULL) {
+							return;
+						}
+					}
 					c->rx_pkts++;
 					c->rx_bytes += piece;
 					if (c->rx_pkts <= 4) {
 						say("slpi: glink: \"%s\" rx #%u (%u bytes, iid %u)\n", c->name, c->rx_pkts, piece, iid);
 					}
-					if (p != NULL) {
-						p->next = NULL;
-						p->len = piece;
-						glink_queue_peek(smem + gl.theirs, gl.theirs_size, tail, 16, p->data, piece);
-						if (c->tail != NULL) {
-							c->tail->next = p;
-						} else {
-							c->head = p;
-						}
-						c->tail = p;
+					p->next = NULL;
+					p->len = piece;
+					glink_queue_peek(smem + gl.theirs, gl.theirs_size, tail, 16, p->data, piece);
+					if (c->tail != NULL) {
+						c->tail->next = p;
+					} else {
+						c->head = p;
 					}
+					c->tail = p;
 				}
 				glink_say(GLINK_DONE_REUSE, c->ours, iid, NULL, 0);
 			}
@@ -1220,7 +1237,7 @@ glink_send(struct slpi_chan *c, const void *data, uint32_t len)
 
 	lck_mtx_lock(&glink_lock);
 	for (unsigned waited = 0;; waited++) {
-		glink_pump_rx();
+		glink_pump_rx(false);
 		if (!gl.up || !c->open) {
 			lck_mtx_unlock(&glink_lock);
 			return ENOTCONN;
@@ -1760,7 +1777,7 @@ static volatile bool link_wanted, link_runs;
 static int
 sysctl_slpi_status SYSCTL_HANDLER_ARGS
 {
-	char line[256];
+	char line[384];
 	struct smp2p words;
 	struct slpi_chan *c = &gl.ch[CH_QRTR];
 
@@ -1770,9 +1787,11 @@ sysctl_slpi_status SYSCTL_HANDLER_ARGS
 	uint32_t awake = live ? smem_word(our_item + SMP2P_AT_VALUE(1)) : 0;
 	lck_mtx_lock(&glink_lock);
 	snprintf(line, sizeof(line), "started=%u state=%#x sleepstate=%#x link=%u open=%u tx=%u done=%u rx=%u "
-	    "intents=%u fastrpc_rx=%u glink_bells=%u smp2p_bells=%u",
+	    "intents=%u fastrpc_rx=%u glink_bells=%u smp2p_bells=%u "
+	    "frpc_tx=%u frpc_done=%u alloc_wait=%u ack_wait=%u ctrl_full=%u",
 	    dsp_started, state, awake, link_runs, c->open, c->tx_pkts, c->done_cnt, c->rx_pkts,
-	    c->their_count, gl.ch[CH_FASTRPC].rx_pkts, doorbell.glink, doorbell.smp2p);
+	    c->their_count, gl.ch[CH_FASTRPC].rx_pkts, doorbell.glink, doorbell.smp2p,
+	    gl.ch[CH_FASTRPC].tx_pkts, gl.ch[CH_FASTRPC].done_cnt, gl.alloc_wait, gl.ack_wait, gl.ctrl_full);
 	lck_mtx_unlock(&glink_lock);
 	return SYSCTL_OUT(req, line, strlen(line) + 1);
 }
@@ -1791,7 +1810,7 @@ link_thread(__unused void *param, __unused wait_result_t wr)
 
 		doorbells();
 		lck_mtx_lock(&glink_lock);
-		glink_pump_rx();
+		glink_pump_rx(true);
 		lck_mtx_unlock(&glink_lock);
 		for (unsigned c = 0; c < CH_COUNT; c++) {
 			for (;;) {

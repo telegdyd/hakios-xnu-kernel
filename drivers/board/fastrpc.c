@@ -44,6 +44,7 @@
 #include <sys/errno.h>
 #include <sys/param.h>
 #include <sys/systm.h>
+#include <sys/sysctl.h>
 #include <sys/board/audio.h>
 #include <sys/board/motion.h>
 #include "board.h"
@@ -122,7 +123,7 @@ put(struct block *b, uint32_t offset, uint32_t value)
 		return;
 	}
 	*(volatile uint32_t *)(b->base + offset) = value;
-	__asm__ volatile ("dsb sy");
+	__asm__ volatile ("dsb sy" ::: "memory");
 }
 
 #define SMMU_SCR0               0x000
@@ -257,9 +258,9 @@ space_on(void)
 		}
 	}
 	for (vm_offset_t line = space.tables; line < space.tables + (2 + thirds) * 4096; line += 64) {
-		__asm__ volatile ("dc civac, %0" : : "r" (line));
+		__asm__ volatile ("dc civac, %0" : : "r" (line) : "memory");
 	}
-	__asm__ volatile ("dsb sy");
+	__asm__ volatile ("dsb sy" ::: "memory");
 	table_root = kvtophys(space.tables) | (uint64_t)space.context << 48;
 	put(&apps_smmu_context, SMMU_CB_SCTLR, 0);
 	put(&apps_smmu_second, SMMU_CBA2R(space.context), SMMU_CBA2R_64_BIT);
@@ -339,9 +340,9 @@ static void
 flush(vm_offset_t from, size_t length)
 {
 	for (vm_offset_t line = from & ~(vm_offset_t)63; line < from + length; line += 64) {
-		__asm__ volatile ("dc civac, %0" : : "r" (line));
+		__asm__ volatile ("dc civac, %0" : : "r" (line) : "memory");
 	}
-	__asm__ volatile ("dsb sy");
+	__asm__ volatile ("dsb sy" ::: "memory");
 }
 
 /* ---- calls into the DSP --------------------------------------------------------------------------------- */
@@ -383,8 +384,28 @@ static struct {
 	volatile int32_t answer;
 	uint64_t context;               /* the call outstanding */
 	uint32_t sequence;
-	uint32_t calls, answers, strays;
+	uint32_t calls, answers, strays, short_rx, sent;
+	uint32_t handle, method, callback, operation;
+	int send_error;
 } frpc;
+
+/* A pending listener next2 is normal once the DSP has finished reading files. */
+static int
+sysctl_fastrpc_status SYSCTL_HANDLER_ARGS
+{
+	char line[320];
+
+#pragma unused(oidp, arg1, arg2)
+	snprintf(line, sizeof(line), "runs=%u calls=%u sent=%u answers=%u stray=%u short=%u error=%d "
+	    "ctx=%#llx answered=%u handle=%u method=%u callback=%u operation=%u",
+	    frpc.runs, frpc.calls, frpc.sent, frpc.answers, frpc.strays, frpc.short_rx, frpc.send_error,
+	    frpc.context, frpc.answered, frpc.handle, frpc.method, frpc.callback, frpc.operation);
+	return SYSCTL_OUT(req, line, strlen(line) + 1);
+}
+
+SYSCTL_DECL(_kern_hakios);
+SYSCTL_PROC(_kern_hakios, OID_AUTO, fastrpc_status, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
+    sysctl_fastrpc_status, "A", "FastRPC transport and last listener operation");
 
 /* An answer from the DSP {context, value}. From the DSP link's thread. */
 void
@@ -394,6 +415,7 @@ hakios_fastrpc_input(const uint8_t *data, uint32_t length)
 	int32_t value;
 
 	if (length < 12) {
+		frpc.short_rx++;
 		return;
 	}
 	memcpy(&context, data, 8);
@@ -402,7 +424,7 @@ hakios_fastrpc_input(const uint8_t *data, uint32_t length)
 		frpc.answer = value;
 		frpc.answer_context = context;
 		frpc.answers++;
-		__asm__ volatile ("dmb ish");
+		__asm__ volatile ("dmb ish" ::: "memory");
 		frpc.answered = true;
 	} else if (frpc.strays++ < 8) {
 		tell("fastrpc: an answer for context %#llx (value %d) while %#llx is outstanding\n", context, value, frpc.context);
@@ -463,11 +485,15 @@ frpc_call(uint32_t handle, uint32_t scalars, struct frpc_arg *args, bool kernel,
 		.process = kernel ? 0 : OUR_PROCESS, .thread = OUR_PROCESS + 1, .context = frpc.context, .handle = handle,
 		.scalars = scalars, .address = dsp_address(pool), .size = (at + 4095) & ~(size_t)4095,
 	};
+	frpc.handle = handle;
+	frpc.method = SCALARS_METHOD(scalars);
 	frpc.calls++;
 	error = frpc_ops->send(&message, sizeof(message));
+	frpc.send_error = error;
 	if (error != 0) {
 		return error;
 	}
+	frpc.sent++;
 	for (uint32_t waited = 0; !frpc.answered; waited++) {
 		if (!frpc.wanted || !frpc_ops->open()) {
 			return ECANCELED;
@@ -1141,6 +1167,8 @@ frpc_thread(__unused void *parameter, __unused wait_result_t result)
 			in.b[0].data += 4;              /* (the method's own words after its number) */
 			in.b[0].length -= 4;
 		}
+		frpc.callback = handle_out;
+		frpc.operation = method;
 		if (!out_sizes(handle_out, method, &in, count_out, sizes)) {
 			if (refusals++ < 16) {
 				tell("fastrpc: the DSP calls our handle %u method %u (scalars %#x): not served\n", handle_out, method, sc);
