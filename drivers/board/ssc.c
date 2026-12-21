@@ -65,6 +65,7 @@ extern void hakios_als_report(uint32_t millilux, const char *source);
 #define EVENT_CONFIG            768u            /* from a sensor: the stream as it runs */
 #define EVENT_SAMPLE            1025u
 #define EVENT_PROXIMITY         769u
+#define EVENT_OPLUS_STEPS       1028u
 
 #define RATE_50_HZ              0x42480000u     /* 50.0f */
 
@@ -190,7 +191,7 @@ magnitude(long long v)
 	return v < 0 ? -v : v;
 }
 
-/* A float's bits as thousandths, through integers: what printf can say (|value| below 2^31 / 1000). */
+/* A float's bits as thousandths, including a uint32 step total rounded up to 2^32. */
 static long long
 milli(uint32_t bits)
 {
@@ -198,11 +199,11 @@ milli(uint32_t bits)
 	uint64_t mantissa = (bits & 0x7fffff) | 0x800000;
 	long long value;
 
-	if (((bits >> 23) & 0xff) == 0) {
+	if (exponent < -40) {
 		return 0;
 	}
-	if (exponent > 30) {
-		value = 2147483647;
+	if (exponent > 32) {
+		value = 4294967296ll * 1000;
 	} else {
 		/* value = mantissa * 2^(exponent - 23); times 1000 */
 		int shift = exponent - 23;
@@ -791,6 +792,42 @@ proximity_event(uint64_t hub_time, const uint8_t *data, size_t length)
 	}
 }
 
+/* The Oplus pedometer reports a total in field 1 of event 1028. Leave event 775 alone.
+ * The motion ABI expects float bits. Round to nearest, ties to even, without using the FPU. */
+static uint32_t
+step_bits(uint32_t total)
+{
+	if (total == 0) {
+		return 0;
+	}
+	unsigned exponent = 31 - __builtin_clz(total);
+	uint32_t significand = total << (31 - exponent);
+	uint32_t rounded = significand >> 8;
+	uint32_t remainder = significand & 255;
+
+	if (remainder > 128 || (remainder == 128 && (rounded & 1))) {
+		rounded++;
+	}
+	/* Adding the leading one supplies the last bit of the exponent bias and handles carry. */
+	return ((exponent + 126) << 23) + rounded;
+}
+
+static void
+oplus_steps(uint64_t hub_time, const uint8_t *data, size_t length)
+{
+	struct pr r = { data, data + length };
+	uint64_t total;
+
+	if (length < 2 || length > 6 || *r.at++ != 8 || !pr_varint(&r, &total) || r.at != r.end || total > 0xffffffffu) {
+		ssc.bad++;
+		return;
+	}
+	uint32_t v[3] = { step_bits((uint32_t)total), 0, 0 };
+	lck_mtx_lock(&ssc_lock);
+	keep_sample(HAKIOS_MOTION_STEPS, hub_time, v, 0);
+	lck_mtx_unlock(&ssc_lock);
+}
+
 /* The events of one report {1 the sensor's id, 2 each event {1 message, 2 time, 3 bytes}}. */
 static void
 report(const uint8_t *data, size_t length)
@@ -838,6 +875,9 @@ report(const uint8_t *data, size_t length)
 					gesture_event((unsigned)s, (uint32_t)message, hub_time, body, body_length);
 				} else if (message == EVENT_PROXIMITY && s == HAKIOS_MOTION_PROXIMITY) {
 					proximity_event(hub_time, body, body_length);
+				} else if (s == HAKIOS_MOTION_STEPS && message == EVENT_OPLUS_STEPS &&
+				    strcmp(ssc.sensor[s].vendor, "oplus") == 0) {
+					oplus_steps(hub_time, body, body_length);
 				} else if (message == EVENT_SAMPLE) {
 					sample_event((unsigned)s, hub_time, body, body_length);
 				} else if (message == EVENT_ATTRIBUTES) {
@@ -1292,10 +1332,12 @@ sysctl_ssc_status SYSCTL_HANDLER_ARGS
 #pragma unused(oidp, arg1, arg2)
 	lck_mtx_lock(&ssc_lock);
 	snprintf(line, sizeof(line), "running=%u display=%u peer=%u:%u generation=%u wanted=%#x found=%#x active=%#x "
-	    "streaming=%#x txid=%u answers=%u refused=%u reports=%u bad=%u failures=%u errno=%d retries=%u",
+	    "streaming=%#x txid=%u answers=%u refused=%u reports=%u bad=%u failures=%u errno=%d retries=%u "
+	    "step_reports=%u steps=%lld pickups=%u",
 	    ssc.runs, display_on, ssc.node, ssc.peer, ssc.generation, wanted, ssc.motion.found, active,
 	    ssc.motion.streaming, ssc.transaction, ssc.answers, ssc.refusals, ssc.reports, ssc.bad,
-	    ssc.failures, ssc.last_error, ssc.retries);
+	    ssc.failures, ssc.last_error, ssc.retries, ssc.motion.sample[HAKIOS_MOTION_STEPS].count,
+	    milli(ssc.motion.sample[HAKIOS_MOTION_STEPS].v[0]) / 1000, ssc.motion.sample[HAKIOS_MOTION_PICKUP].count);
 	lck_mtx_unlock(&ssc_lock);
 	return SYSCTL_OUT(req, line, strlen(line) + 1);
 }
