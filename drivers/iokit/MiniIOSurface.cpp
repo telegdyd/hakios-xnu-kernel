@@ -124,6 +124,7 @@ static OSArray *        gBridgedKeys;
 static MiniIOSurface *  gSurfaceTable[MINISURF_TABLE_SIZE];     /* index = surface number; [0] unused */
 static uint32_t         gSurfaceNext = 1;
 extern "C" uint64_t     hakios_gpu_trim_all(void);     /* (BoardGPU.cpp) */
+extern "C" bool hakios_display_scanout_memory(uint64_t * base, uint64_t * size);    /* (drivers/board/board.c) */
 static uint32_t         gSurfaceCount;
 static uint64_t         gSurfaceBytes;
 static uint32_t         gSurfaceUnheld;         /* surfaces around client memory that could not be made (said a few times) */
@@ -268,13 +269,18 @@ surfaceMemoryClear(thread_call_param_t unused0 __unused, thread_call_param_t unu
  * The display's size, whose frames of the window server's are made in one piece below 4 GB (MiniIOSurfaceSetScanout), for the
  * display controller to fetch them itself: from pieces put aside as the display starts. Asked for when the window server
  * makes its surfaces, there was no such piece any more (213452-run.log, 214528-run.log) -- the kernel's memory below 4 GB is
- * a window of some 190 MB, taken in pages by then.
+ * a window of some 190 MB, taken in pages by then. Since the kernel's RAM below 4 GB is ranges of its own (IOS27-RAM-PLAN.md)
+ * no piece is found in it at all: those pages are not among the ones contiguous memory is looked for in. A board that keeps
+ * memory for them (display { scanout-memory }: reserved in the firmware's map, outside the kernel's) gives the pieces;
+ * mapped write-combined everywhere, as that memory is no RAM of the kernel's (a default mapping of it is a device's).
  */
 #define SCANOUT_SLOTS   4
 static uint32_t gScanoutWidth, gScanoutHeight;
 static IOLock * gScanoutLock;
 static struct {
-	IOBufferMemoryDescriptor *      memory;
+	IOMemoryDescriptor *            memory;
+	IOMemoryMap *                   map;            /* the board's memory: the kernel's mapping of it (NULL: a buffer's) */
+	uint8_t *                       kbase;
 	uint64_t                        phys;
 	bool                            busy;
 	bool                            lingering;     /* let go by its surface while somebody else still held the memory */
@@ -422,7 +428,7 @@ MiniIOSurface::free(void)
 		memory->release();
 		memory = NULL;
 	} else if (memory != NULL) {
-		surfaceMemoryBack(memory);
+		surfaceMemoryBack(OSRequiredCast(IOBufferMemoryDescriptor, memory));
 		memory = NULL;
 	}
 	OSObject::free();
@@ -441,23 +447,53 @@ MiniIOSurfaceSetScanout(uint32_t width, uint32_t height)
 		return 0;
 	}
 	gScanoutLock = IOLockAlloc();
-	for (unsigned i = 0; i < SCANOUT_SLOTS; i++) {
-		IOBufferMemoryDescriptor * memory = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
-		    kIODirectionInOut | kIOMemoryPhysicallyContiguous, bytes, 0x00000000fffff000ULL);
-		uint64_t phys = memory != NULL ? memory->getPhysicalSegment(0, NULL, kIOMemoryMapperNone) : 0;
+	uint64_t board = 0, room = 0;
+	const bool kept = hakios_display_scanout_memory(&board, &room) && (board & PAGE_MASK) == 0 && board + room <= 0x100000000ULL;
 
-		if (memory == NULL || phys == 0 || phys + bytes > 0x100000000ULL) {
-			IOLog("MiniIOSurface: scanout: no piece %u of %lu KB below 4 GB (%s %#llx)\n", i, (unsigned long) (bytes >> 10),
-			    memory == NULL ? "none given" : "given at", (unsigned long long) phys);
-			OSSafeReleaseNULL(memory);
-			break;
+	for (unsigned i = 0; i < SCANOUT_SLOTS; i++) {
+		IOMemoryDescriptor * memory = NULL;
+		IOMemoryMap * map = NULL;
+		uint8_t * kbase = NULL;
+		uint64_t phys = 0;
+
+		if (kept) {
+			if ((i + 1) * (uint64_t) bytes > room) {
+				IOLog("MiniIOSurface: scanout: no piece %u of %lu KB in the board's %llu KB at %#llx\n", i,
+				    (unsigned long) (bytes >> 10), (unsigned long long) (room >> 10), (unsigned long long) board);
+				break;
+			}
+			phys = board + i * (uint64_t) bytes;
+			memory = IOMemoryDescriptor::withAddressRange(phys, bytes, kIODirectionInOut | kIOMemoryMapperNone, NULL);
+			map = memory != NULL ? memory->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapWriteCombineCache) : NULL;
+			if (map == NULL) {
+				IOLog("MiniIOSurface: scanout: the board's piece %u at %#llx cannot be mapped\n", i, (unsigned long long) phys);
+				OSSafeReleaseNULL(memory);
+				break;
+			}
+			kbase = (uint8_t *) map->getVirtualAddress();
+		} else {
+			IOBufferMemoryDescriptor * buffer = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
+			    kIODirectionInOut | kIOMemoryPhysicallyContiguous, bytes, 0x00000000fffff000ULL);
+
+			phys = buffer != NULL ? buffer->getPhysicalSegment(0, NULL, kIOMemoryMapperNone) : 0;
+			if (buffer == NULL || phys == 0 || phys + bytes > 0x100000000ULL) {
+				IOLog("MiniIOSurface: scanout: no piece %u of %lu KB below 4 GB (%s %#llx)\n", i, (unsigned long) (bytes >> 10),
+				    buffer == NULL ? "none given" : "given at", (unsigned long long) phys);
+				OSSafeReleaseNULL(buffer);
+				break;
+			}
+			memory = buffer;
+			kbase = (uint8_t *) buffer->getBytesNoCopy();
 		}
 		gScanoutSlot[i].memory = memory;
+		gScanoutSlot[i].map = map;
+		gScanoutSlot[i].kbase = kbase;
 		gScanoutSlot[i].phys = phys;
 		made++;
 	}
-	IOLog("MiniIOSurface: scanout: %u pieces of %lu KB below 4 GB put aside for the window server's %ux%u frames, the first at %#llx\n",
-	    made, (unsigned long) (bytes >> 10), width, height, (unsigned long long) gScanoutSlot[0].phys);
+	IOLog("MiniIOSurface: scanout: %u pieces of %lu KB below 4 GB put aside for the window server's %ux%u frames, the first at %#llx%s\n",
+	    made, (unsigned long) (bytes >> 10), width, height, (unsigned long long) gScanoutSlot[0].phys,
+	    kept ? " (the board's)" : "");
 	gScanoutWidth = made != 0 ? width : 0;
 	gScanoutHeight = made != 0 ? height : 0;
 	return made;
@@ -887,17 +923,18 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 			}
 			for (unsigned i = 0; i < SCANOUT_SLOTS && s->memory == NULL; i++) {
 				if (gScanoutSlot[i].memory != NULL && !gScanoutSlot[i].busy &&
-				    gScanoutSlot[i].memory->getCapacity() >= (vm_size_t) PAGE_SIZE + alloc) {
+				    gScanoutSlot[i].memory->getLength() >= (vm_size_t) PAGE_SIZE + alloc) {
 					gScanoutSlot[i].busy = true;
 					s->memory = gScanoutSlot[i].memory;
 					s->memory->retain();
+					s->kbase = gScanoutSlot[i].kbase;
 					s->scanoutPhys = gScanoutSlot[i].phys;
 				}
 			}
 			IOLockUnlock(gScanoutLock);
 			if (s->memory != NULL) {
-				bzero(s->memory->getBytesNoCopy(), (size_t) PAGE_SIZE + alloc);
-				surfaceMemoryWriteBack(s->memory->getBytesNoCopy(), (vm_size_t) PAGE_SIZE + alloc);
+				bzero(s->kbase, (size_t) PAGE_SIZE + alloc);
+				surfaceMemoryWriteBack(s->kbase, (vm_size_t) PAGE_SIZE + alloc);
 			}
 			IOLog("MiniIOSurface: a %ux%u frame of the window server's (%u bytes): %s (%#llx)\n", width, height, alloc,
 			    s->scanoutPhys != 0 ? "in one piece, for the display controller" : "no piece put aside free, as any other",
@@ -918,7 +955,9 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 		*error = kIOReturnNoMemory;
 		return NULL;
 	}
-	s->kbase = (uint8_t *) s->memory->getBytesNoCopy();
+	if (s->kbase == NULL) {
+		s->kbase = (uint8_t *) OSRequiredCast(IOBufferMemoryDescriptor, s->memory)->getBytesNoCopy();
+	}
 	s->values = OSDictionary::withCapacity(4);
 	s->kpixels = s->kbase + PAGE_SIZE;
 	proc_name(proc_selfpid(), s->maker, sizeof(s->maker));
@@ -1548,7 +1587,9 @@ IOSurfaceRootUserClient::addRef(MiniIOSurface * surface)
 		fRefs = refs;
 		fRefCapacity = capacity;
 	}
-	map = surface->memory->createMappingInTask(fTask, 0, kIOMapAnywhere);
+	/* (the board's scanout memory: write-combined, as the kernel's mapping of it) */
+	map = surface->memory->createMappingInTask(fTask, 0, kIOMapAnywhere |
+	    (surface->scanoutPhys != 0 && OSDynamicCast(IOBufferMemoryDescriptor, surface->memory) == NULL ? kIOMapWriteCombineCache : 0));
 	if (map == NULL) {
 		IOLog("MiniIOSurface: cannot map surface %u (%u bytes) into the client\n", surface->sid, surface->info.allocSize);
 		return NULL;

@@ -177,6 +177,8 @@ struct hakios_board {
 		uint64_t splash_base;           /* board: loader { fb-base } (where cont_splash_region starts) */
 		uint32_t flip_memory;           /* board: memory of the firmware's below 4 GB nobody else uses, for a third */
 		uint32_t flip_memory_size;      /* fb_flip buffer (0: none) */
+		uint32_t scanout_memory;        /* board: memory below 4 GB, outside the kernel's, for the window server's frames */
+		uint32_t scanout_memory_size;   /* the display controller fetches itself (fb_scanout; 0: none) */
 		/* the source pipe the firmware left scanning out its framebuffer (an SSPP: its SRC0_ADDR is where the frame
 		 * is fetched from), the control path whose flush makes a new address take at the next refresh (CTL_FLUSH, the
 		 * pipe's bit), and the length of the firmware's reservation the framebuffer begins (board: screen
@@ -666,6 +668,7 @@ void hakios_board_bootargs_complete(char *line, size_t size);
 /* display-flip's data (MDSS, the panel's interface, the firmware's display memory); false without the feature */
 bool hakios_display_flip_data(uint64_t *mdss, uint64_t *intf, uint64_t *splash_size);
 bool hakios_display_flip_memory(uint64_t *base, uint64_t *size);
+bool hakios_display_scanout_memory(uint64_t *base, uint64_t *size);
 
 /*
  * The groups of cores with a clock of their own (soc: cpufreq { } domain_cores): how many there are, and

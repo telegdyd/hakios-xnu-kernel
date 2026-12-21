@@ -174,6 +174,25 @@ hakios_display_flip_memory(uint64_t *base, uint64_t *size)
 }
 
 /*
+ * For fb_scanout: memory below 4 GB, outside the kernel's, that the board keeps for the window server's frames (board
+ * display { scanout-memory, scanout-memory-size }): the kernel's own RAM below 4 GB is not in the pages that physically
+ * contiguous memory is found in. False when it names none.
+ */
+bool
+hakios_display_scanout_memory(uint64_t *base, uint64_t *size)
+{
+	const struct hakios_board *board = hakios_board();
+
+	if (board == NULL || !(board->features & HAKIOS_HAS_DISPLAY_FLIP) || board->display.scanout_memory == 0 ||
+	    board->display.scanout_memory_size == 0) {
+		return false;
+	}
+	*base = board->display.scanout_memory;
+	*size = board->display.scanout_memory_size;
+	return true;
+}
+
+/*
  * The cores' idle states for arch/arm64/kernel/psci_smp.c (feature cpu-idle): a core's power-down parameter and least
  * residency on the small and the other cores; the cluster's l3 and llcc states, parameter and least residency each (0:
  * not there); the processors switched off while the display is off; the SoC's cores. False without the feature.

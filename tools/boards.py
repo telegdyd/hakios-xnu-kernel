@@ -239,7 +239,8 @@ BOARD_SCHEMA = {
                'darwin_sensor': (str, False), 'darwin_front': (str, False), 'icp_memory': (int, False), 'icp_memory_size': (int, False)},
     'video': {'firmware': (str, True), 'memory': (int, True), 'memory_size': (int, True)},
     'screen': {'statusbar_leading_shift': (int, True), 'flip_region': (int, False)},
-    'display': {'splash_size': (int, True), 'flip_memory': (int, False), 'flip_memory_size': (int, False)},
+    'display': {'splash_size': (int, True), 'flip_memory': (int, False), 'flip_memory_size': (int, False),
+                'scanout_memory': (int, False), 'scanout_memory_size': (int, False)},
     'wifi': {'radio_model': (int, True), 'early_pool_mb': (int, False), 'dsp_memory': (int, False),
              'board_data': (str, False), 'regdb': (str, False),
              'dsp_memory_size': (int, False), 'pins': ([int], False), 'supplies': ([str], False)},
@@ -1463,6 +1464,8 @@ def table_text(socs, boards):
                        f'.splash_base = {board.get("loader", {}).get("fb_base", 0):#010x}ULL, '
                        f'.flip_memory = {board.get("display", {}).get("flip_memory", 0):#010x}, '
                        f'.flip_memory_size = {board.get("display", {}).get("flip_memory_size", 0):#x}, '
+                       f'.scanout_memory = {board.get("display", {}).get("scanout_memory", 0):#010x}, '
+                       f'.scanout_memory_size = {board.get("display", {}).get("scanout_memory_size", 0):#x}, '
                        f'.scanout_pipe = {shown.get("scanout_pipe", 0):#010x}, .ctl0 = {shown.get("ctl0", 0):#010x}, '
                        f'.scanout_flush_bit = {shown.get("scanout_flush_bit", 0)}, .flip_region = {flip:#x} }},')
         kind = {'dcs': 'HAKIOS_BACKLIGHT_DCS', 'soft': 'HAKIOS_BACKLIGHT_SOFT'}.get(light.get('type'), 'HAKIOS_BACKLIGHT_NONE')
