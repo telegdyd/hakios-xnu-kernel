@@ -1185,7 +1185,7 @@ static struct {
  * sphere (20..90 uT) is found, subtracts (bx, by, bz) before sending the event to locationd. Phones whose raw
  * field is already within Earth-field range (< 100 uT) are passed through unchanged.
  */
-#define MAG_CAL_MAX 32
+#define MAG_CAL_MAX 64
 static struct {
 	double pts[MAG_CAL_MAX][3];
 	int count;
@@ -1196,6 +1196,7 @@ static struct {
 	double bias[3];
 	double radius;
 	double rms;
+	double span[3];
 	double last_logged[3];
 	int fits;
 	int jumps;
@@ -1209,9 +1210,9 @@ mag_cal_dump(double rx, double ry, double rz, double cx, double cy, double cz)
 {
 	FILE *f = fopen("/private/var/tmp/mag_cal.txt", "w");
 	if (f != NULL) {
-		fprintf(f, "calls=%u count=%d valid=%d fits=%d jumps=%d why=%s r=%.2f rms=%.2f raw=(%.2f,%.2f,%.2f) bias=(%.2f,%.2f,%.2f) cal=(%.2f,%.2f,%.2f)\n",
+		fprintf(f, "calls=%u count=%d valid=%d fits=%d jumps=%d why=%s r=%.2f rms=%.2f span=(%.1f,%.1f,%.1f) raw=(%.2f,%.2f,%.2f) bias=(%.2f,%.2f,%.2f) cal=(%.2f,%.2f,%.2f)\n",
 		    mag_cal.calls, mag_cal.count, mag_cal.valid ? 1 : 0, mag_cal.fits, mag_cal.jumps, mag_cal.why,
-		    mag_cal.radius, mag_cal.rms, rx, ry, rz,
+		    mag_cal.radius, mag_cal.rms, mag_cal.span[0], mag_cal.span[1], mag_cal.span[2], rx, ry, rz,
 		    mag_cal.bias[0], mag_cal.bias[1], mag_cal.bias[2], cx, cy, cz);
 		fclose(f);
 	}
@@ -1280,9 +1281,10 @@ mag_cal_fit(void)
 		}
 	}
 	for (int j = 0; j < 3; j++) {
-		if (hi[j] - lo[j] >= 18.0) wide++;
+		mag_cal.span[j] = hi[j] - lo[j];
+		if (mag_cal.span[j] >= 25.0) wide++;
 	}
-	if (wide < 2) {
+	if (wide < 3) {
 		mag_cal.why = "need_span";
 		return;
 	}
@@ -1319,7 +1321,7 @@ mag_cal_fit(void)
 		return;
 	}
 	r = sqrt(r2);
-	if (r < 20.0 || r > 90.0) {
+	if (r < 30.0 || r > 70.0) {
 		mag_cal.radius = r;
 		mag_cal.why = "bad_r";
 		return;
@@ -1333,15 +1335,32 @@ mag_cal_fit(void)
 		rms += err * err;
 	}
 	rms = sqrt(rms / mag_cal.count);
-	mag_cal.rms = rms;
-	mag_cal.radius = r;
-	if (rms > 15.0) {
+	if (rms > 10.0) {
+		mag_cal.rms = rms;
+		mag_cal.radius = r;
 		mag_cal.why = "bad_rms";
 		return;
 	}
-	mag_cal.bias[0] = mean[0] + bx;
-	mag_cal.bias[1] = mean[1] + by;
-	mag_cal.bias[2] = mean[2] + bz;
+	double nbx = mean[0] + bx, nby = mean[1] + by, nbz = mean[2] + bz;
+	if (mag_cal.valid) {
+		double bdiff = sqrt(pow(nbx - mag_cal.bias[0], 2) +
+		    pow(nby - mag_cal.bias[1], 2) + pow(nbz - mag_cal.bias[2], 2));
+		if (bdiff < 1.5 && mag_cal.rms <= rms) {
+			mag_cal.why = "locked";
+			return;
+		}
+		/* blend gently when updating an already-valid fit so locationd sees smooth field changes */
+		if (bdiff < 20.0) {
+			nbx = 0.7 * mag_cal.bias[0] + 0.3 * nbx;
+			nby = 0.7 * mag_cal.bias[1] + 0.3 * nby;
+			nbz = 0.7 * mag_cal.bias[2] + 0.3 * nbz;
+		}
+	}
+	mag_cal.rms = rms;
+	mag_cal.radius = r;
+	mag_cal.bias[0] = nbx;
+	mag_cal.bias[1] = nby;
+	mag_cal.bias[2] = nbz;
 	mag_cal.valid = true;
 	mag_cal.why = "ok";
 	mag_cal.fits++;
@@ -1404,7 +1423,7 @@ mag_cal_apply(double *x, double *y, double *z)
 		double dy = ry - mag_cal.pts[i][1];
 		double dz = rz - mag_cal.pts[i][2];
 
-		if (dx * dx + dy * dy + dz * dz < 36.0) {
+		if (dx * dx + dy * dy + dz * dz < 144.0) {
 			far = false;
 			break;
 		}
