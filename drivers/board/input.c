@@ -173,7 +173,7 @@ count_fingers(uint32_t type, uint32_t finger)
 	}
 }
 
-extern void hakios_cpufreq_hint(void);         /* board/cpufreq.c */
+extern void hakios_cpufreq_touch_hint(void);   /* board/cpufreq.c */
 
 /* With touch_lock held. `when`: the sample's time (mach_absolute_time), 0 for now. */
 static void
@@ -181,7 +181,7 @@ touch_post_locked(uint32_t type, uint32_t finger, uint32_t x, uint32_t y, bool f
 {
 	struct hakios_touch *t;
 
-	hakios_cpufreq_hint();          /* (the interface is about to move: board/cpufreq.c GOV_HINT_MS) */
+	hakios_cpufreq_touch_hint();    /* (touch: raise big/prime at once -- board/cpufreq.c) */
 	if (touch_tail - touch_head == TOUCH_QUEUE) {
 		touch_head++;                   /* nobody reads: drop the oldest */
 	}

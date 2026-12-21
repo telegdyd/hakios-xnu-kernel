@@ -371,8 +371,11 @@ screenOffTestSysctl(__unused struct sysctl_oid * oidp, __unused void * arg1, __u
 SYSCTL_PROC(_kern_hakios, OID_AUTO, screen_off_test, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
     screenOffTestSysctl, "I", "test: 1 as if the display had gone off, 0 come on (processors, drivers' looks)");
 
+extern uint32_t psci_screen_off_steps;
 SYSCTL_UINT(_kern_hakios, OID_AUTO, screen_off_slow, CTLFLAG_RW | CTLFLAG_LOCKED, &hakios_screen_slow, 0,
     "the drivers' loops look less often while the display is off (screen_off_slow)");
+SYSCTL_UINT(_kern_hakios, OID_AUTO, screen_off_steps, CTLFLAG_RW | CTLFLAG_LOCKED, &psci_screen_off_steps, 0,
+    "1: bring screen-off cores back in steps (core 0, 4 small, +1 big, all) by sustained load; 0: old all-or-nothing rule");
 
 class GenericARMPE : public IODTPlatformExpert
 {
@@ -1246,7 +1249,7 @@ GenericARMPE::sleepKernel(void)
 	bool modemAsleep0 = false, modemAsleep1 = false, modemKnown = false;
 	char subsysLine[300], ddrLine[300];
 	uint64_t ms0[3] = { 0 }, ms1[3] = { 0 };
-	bool known, test = gSleepTestSeconds != 0, wifiRetry = false, rxWake = false;
+	bool known, test = gSleepTestSeconds != 0, wifiRetry = false;
 	int settle = -2;
 	unsigned rxMs = ~0u;
 	int alarm = -1;                 /* the alarm whose time ends this sleep (alarmNext()); -1: none */
@@ -1298,6 +1301,20 @@ GenericARMPE::sleepKernel(void)
 	gSleeps.sound = hakios_sound_sleep_prepare != NULL ? hakios_sound_sleep_prepare() : -1;
 	gSleeps.gpu = hakios_gpu_sleep_now != NULL ? hakios_gpu_sleep_now() : -1;
 	gSleeps.wifi_doze = lx_doze_for_sleep(5000);  /* (the firmware's not now takes ~1 s, then again 1 s later) */
+	rxMs = lx_rx_ours_ms != NULL ? lx_rx_ours_ms() : ~0u;
+	if (!test && gSleepRxWakeMs != 0 && rxMs < gSleepRxWakeMs) {
+		lx_doze_sleep_over();
+		gSleeps.rx_waits++;
+		gSleeps.dark++;
+		gPartOn = gPartCan = gPartWill = 0;
+		snprintf(line, sizeof(line), "sleep: aborted for a frame for us %u ms before (at doze): a dark wake\n", rxMs);
+		loader_log_line(line);
+		if (root != NULL) {
+			root->claimSystemWakeEvent(this, kIOPMWakeEventSource, "hakios wifi rx");
+		}
+		gDarkWokeAt = mach_absolute_time();
+		return;
+	}
 	hakios_sleep_keep_lpis(gSleeps.wifi_doze == 2 && gSleepLpis != 0);  /* (a dozing radio calls by MSI: a wake source) */
 	/* (storage last: what the radio and the GPU did may have written; its domain on keeps CX up the whole sleep) */
 	gSleeps.ufs = hakios_ufs_sleep_prepare != NULL ? hakios_ufs_sleep_prepare(1500, &gSleeps.ufs_why) : -1;
@@ -1333,19 +1350,25 @@ GenericARMPE::sleepKernel(void)
 	}
 	/*
 	 * Last: a frame for us that reached the host a moment ago waits for a program that has not run yet (the radio took it
-	 * while entering its doze). As Android's WLAN driver's wake lock after such a frame, which a suspend waits for: a
-	 * sleep of a second, then dark, so that the program runs (and holds the system awake if it has work).
+	 * while entering its doze, or while UFS/PCIe settled). Abort the sleep immediately instead of sleeping a second, wake
+	 * the radio, and claim a dark wake so the program runs at once.
 	 */
 	rxMs = lx_rx_ours_ms != NULL ? lx_rx_ours_ms() : ~0u;
 	if (!test && gSleepRxWakeMs != 0 && rxMs < gSleepRxWakeMs) {
-		seconds = 1;
-		alarm = -1;
-		wifiRetry = false;
-		rxWake = true;
+		lx_doze_sleep_over();
 		gSleeps.rx_waits++;
+		gSleeps.dark++;
+		gPartOn = gPartCan = gPartWill = 0;
+		snprintf(line, sizeof(line), "sleep: aborted for a frame for us %u ms before: a dark wake\n", rxMs);
+		loader_log_line(line);
+		if (root != NULL) {
+			root->claimSystemWakeEvent(this, kIOPMWakeEventSource, "hakios wifi rx");
+		}
+		gDarkWokeAt = mach_absolute_time();
+		return;
 	}
 	snprintf(line, sizeof(line), "sleep: the system sleeps%s%s; Wi-Fi %s; PCIe0 settled %s%d ms\n",
-	    alarm >= 0 ? " until an alarm: " : rxWake ? " a second: a frame for us came a moment ago" :
+	    alarm >= 0 ? " until an alarm: " :
 	    wifiRetry ? " for a while: Wi-Fi awake, again when it dozes" : seconds != 0 ? " (a test: its timer wakes it)" : "",
 	    alarm < 0 ? "" : alarm == kAlarmKinds ? kIOPMSettingDebugWakeRelativeKey : gAlarmKeys[alarm],
 	    gSleeps.wifi_doze == 2 ? "dozing" : gSleeps.wifi_doze == -3 ? "not joined" : "not dozing",
@@ -1483,14 +1506,7 @@ GenericARMPE::sleepKernel(void)
 	if (root == NULL) {
 		return;
 	}
-	if (by == 27 && rxWake) {
-		/* (a frame for us came as the sleep began: dark, so that its program runs) */
-		gSleeps.dark++;
-		snprintf(line, sizeof(line), "sleep: a second for a frame for us %u ms before: a dark wake\n", rxMs);
-		loader_log_line(line);
-		root->claimSystemWakeEvent(this, kIOPMWakeEventSource, "hakios wifi rx");
-		gDarkWokeAt = mach_absolute_time();
-	} else if (by == 27 && wifiRetry) {
+	if (by == 27 && wifiRetry) {
 		/* (the sleep cut short for the radio, awake at its start: dark, powerd sleeps again) */
 		gSleeps.dark++;
 		loader_log_line("sleep: cut short for Wi-Fi (awake at the start): a dark wake\n");

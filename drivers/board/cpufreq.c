@@ -554,7 +554,11 @@ qos_place_set(uint32_t how)
 #define PARK_CALM_TIMES         8               /* ... that many looks in a row (64 ms) */
 extern void sched_perfcontrol_update_recommended_cores(uint32_t recommended_cores);
 extern bool ml_cpu_idle_time(int cpu_id, uint64_t *idle);    /* osfmk/arm64/machine_routines.c (patches/0002) */
-extern void psci_smp_check_backlog(void) __attribute__((weak));    /* the same */
+extern void psci_smp_check_backlog(uint32_t avg_busy_pct) __attribute__((weak));    /* the same */
+extern uint32_t psci_smp_screen_off_level(void) __attribute__((weak));
+extern uint64_t psci_smp_screen_off_mask(void) __attribute__((weak));
+extern void psci_smp_screen_off_stats(uint64_t abs_out[4], uint32_t *levels_out, uint32_t *changes_out) __attribute__((weak));
+extern bool hakios_audio_active(void) __attribute__((weak));
 extern bool hakios_screen_off(void);                          /* arch/arm64/kernel/psci_smp.c */
 extern void hakios_screen_pause_leeway(uint32_t on_ms, uint32_t off_ms, uint32_t leeway_ms);
 
@@ -604,18 +608,28 @@ SYSCTL_UINT(_kern_hakios, OID_AUTO, qos_place, CTLFLAG_RW | CTLFLAG_LOCKED, &qos
 /* (boot-arg gov_hint_pct=N and sysctl kern.hakios.gov_hint_pct: another floor while the interface moves, 0 to 100 -- for
  * an A/B in one boot, the governor taking a change at its next look) */
 static uint32_t gov_hint_pct = GOV_HINT_PCT;
+static uint32_t gov_split = 1;
+static uint32_t screen_off_cap = 1;
 SYSCTL_DECL(_kern_hakios);
 SYSCTL_UINT(_kern_hakios, OID_AUTO, gov_hint_pct, CTLFLAG_RW | CTLFLAG_LOCKED, &gov_hint_pct, 0,
     "the governed groups' floor while the interface moves, in % of their top speed");
-static uint64_t gov_hint_at;            /* mach_absolute_time() of the last hint */
+SYSCTL_UINT(_kern_hakios, OID_AUTO, gov_split, CTLFLAG_RW | CTLFLAG_LOCKED, &gov_split, 0,
+    "1: instant touch boost + frame-slack floor on big/prime groups, load-only on small; 0: old flat floor");
+SYSCTL_UINT(_kern_hakios, OID_AUTO, screen_off_cap, CTLFLAG_RW | CTLFLAG_LOCKED, &screen_off_cap, 0,
+    "1: cap small group below its efficiency knee while screen is off (lifted on audio or big-core wake); 0: uncapped");
+static uint64_t gov_hint_at;            /* mach_absolute_time() of the last hint (touch or frame) */
+static uint64_t gov_touch_at;           /* mach_absolute_time() of the last touch hint */
 static uint64_t gov_hint_span;          /* GOV_HINT_MS in absolute time */
 static uint32_t gov_hinted;             /* looks under a hint since the last line in the log */
+static uint32_t gov_frame_late, gov_frame_good;
+static int gov_small_group = -1;
 static struct gov_group {
 	vm_offset_t base;               /* 0: not governed */
-	uint32_t rows, khz[GOV_ROWS], top, cap_row, row, down_looks, down_most;
+	uint32_t rows, khz[GOV_ROWS], top, cap_row, eff_row, row, down_looks, down_most;
 	uint32_t cores;                 /* the kernel's cores in it, by cpu number */
 	uint32_t hint_row;              /* the lowest row while the interface moves (gov_hint_pct) */
 	uint32_t hint_pct;              /* ...for that floor */
+	uint32_t frame_row, frame_ok;   /* frame-slack floor (gov_split=1) */
 	uint64_t looks_at[GOV_ROWS];    /* (for the log: how many looks at each row) */
 	uint32_t mv[GOV_ROWS];          /* each row's voltage, from the table's voltage words (0: not read) */
 	uint64_t at[2][GOV_ROWS];       /* time at each row, mach_absolute_time() units: [0] screen on, [1] off */
@@ -625,6 +639,7 @@ static LCK_GRP_DECLARE(cpufreq_lck_grp, "hakios-cpufreq");
 static LCK_MTX_DECLARE(cpufreq_lock, &cpufreq_lck_grp);
 /* kern.hakios.cpupower: time with the screen on and off, under the interface's floor (all since the boot) */
 static uint64_t cpw_on, cpw_off, cpw_moving;
+static uint32_t cpw_touch_boosts, cpw_frame_snaps;
 /*
  * EPSS's voltage table beside the frequency one (Linux qcom-cpufreq-hw.c: reg_volt_lut 0x200, bits 11:0 in mV). A
  * cycle's dynamic energy goes as the square of the voltage: the log gives each row's against the group's lowest, what
@@ -699,6 +714,9 @@ gov_start(void)
 		if (d >= 0) {
 			gov[d].cores |= 1u << i;
 			had[d]++;
+			if (topology->cpus[i].l2_access_penalty != 0 && gov_small_group < 0) {
+				gov_small_group = d;
+			}
 		}
 	}
 	for (uint32_t d = 0; d < CPUFREQ_GROUPS; d++) {
@@ -723,6 +741,7 @@ gov_start(void)
 		}
 		g->top = g->rows - 1;
 		g->cap_row = g->top;
+		g->eff_row = g->top;
 		if (layout == &cpufreq_hw_layouts[HAKIOS_CPUFREQ_EPSS]) {
 			char line[400];
 			size_t at = 0;
@@ -731,12 +750,22 @@ gov_start(void)
 				g->mv[row] = rd(g->base + EPSS_VOLT_TABLE + layout->row_size * row) & 0xfffu;
 			}
 			for (uint32_t row = 0; row < g->rows && g->mv[0] != 0 && at < sizeof(line) - 24; row++) {
-				at += (size_t)snprintf(line + at, sizeof(line) - at, " %u/%u/%u", g->khz[row] / 1000, g->mv[row],
-				    100u * g->mv[row] * g->mv[row] / (g->mv[0] * g->mv[0]));
+				uint32_t pct = 100u * g->mv[row] * g->mv[row] / (g->mv[0] * g->mv[0]);
+
+				at += (size_t)snprintf(line + at, sizeof(line) - at, " %u/%u/%u", g->khz[row] / 1000, g->mv[row], pct);
+				if ((int)d == gov_small_group && pct <= 125u) {
+					g->eff_row = row;
+				}
 			}
 			tell("cpufreq: group %u MHz/mV/energy a cycle (%% of row 0):%s\n", d, g->mv[0] != 0 ? line : " no voltages");
+			if ((int)d == gov_small_group && g->eff_row < g->top) {
+				tell("cpufreq: group %u screen-off cap: row %u (%u MHz, %u mV)\n", d, g->eff_row, g->khz[g->eff_row] / 1000,
+				    g->mv[g->eff_row]);
+			}
 		}
 		PE_parse_boot_argn("gov_hint_pct", &gov_hint_pct, sizeof(gov_hint_pct));
+		PE_parse_boot_argn("gov_split", &gov_split, sizeof(gov_split));
+		PE_parse_boot_argn("screen_off_cap", &screen_off_cap, sizeof(screen_off_cap));
 		gov_hint_row(g);
 		/* (an index into khz[] and looks_at[]: never past the table, whatever the register reads; Linux bounds it too) */
 		g->row = MIN(rd(g->base + layout->perf_state), g->top);
@@ -753,12 +782,72 @@ hakios_cpufreq_hint(void)
 	os_atomic_store(&gov_hint_at, mach_absolute_time(), relaxed);
 }
 
+/* Touch sample: raise big and fastest groups immediately (no wait for the 8 ms governor tick). */
+void
+hakios_cpufreq_touch_hint(void)
+{
+	const uint64_t now = mach_absolute_time();
+
+	os_atomic_store(&gov_hint_at, now, relaxed);
+	os_atomic_store(&gov_touch_at, now, relaxed);
+	if (!gov_on || os_atomic_load(&gov_split, relaxed) == 0) {
+		return;
+	}
+	if (!lck_mtx_try_lock(&cpufreq_lock)) {
+		return;
+	}
+	for (uint32_t d = 0; d < CPUFREQ_GROUPS; d++) {
+		struct gov_group *g = &gov[d];
+
+		if (g->base == 0 || (int)d == gov_small_group) {
+			continue;
+		}
+		g->frame_row = g->hint_row;
+		g->frame_ok = 0;
+		if (g->row < g->hint_row) {
+			gov_set(g, g->hint_row);
+			cpw_touch_boosts++;
+		}
+	}
+	lck_mtx_unlock(&cpufreq_lock);
+}
+
+/* Frame shown without requiring a touch: feed frame-slack control for big/fastest groups. */
+void
+hakios_cpufreq_frame_hint(uint32_t gap_us, uint32_t period_us, uint32_t gpu_wait_us)
+{
+	os_atomic_store(&gov_hint_at, mach_absolute_time(), relaxed);
+	if (!gov_on || os_atomic_load(&gov_split, relaxed) == 0 || period_us == 0) {
+		return;
+	}
+	/* Late: GPU wait exceeded half a frame, or inter-frame gap missed a 120 Hz beat (not steady 60 Hz / 10 Hz) or missed 60 Hz. */
+	const bool late = (gpu_wait_us > period_us / 2) ||
+	    (gap_us > period_us + 2000 && gap_us < 2 * period_us - 1500) ||
+	    (gap_us > 2 * period_us + 2000 && gap_us < 4 * period_us);
+
+	if (late) {
+		os_atomic_inc(&gov_frame_late, relaxed);
+	} else {
+		os_atomic_inc(&gov_frame_good, relaxed);
+	}
+}
+
 /* a look: BUSY the share of the last look each core was busy, in percent */
 static void
 gov_look(const uint32_t *busy)
 {
+	const bool screen_off = hakios_screen_off();
+	const uint64_t now = mach_absolute_time();
 	const uint64_t hint = os_atomic_load(&gov_hint_at, relaxed);
-	const bool moving = hint != 0 && mach_absolute_time() - hint < gov_hint_span;
+	const uint64_t touch = os_atomic_load(&gov_touch_at, relaxed);
+	const bool moving = hint != 0 && now - hint < gov_hint_span;
+	const bool touching = touch != 0 && now - touch < gov_hint_span;
+	const bool split = os_atomic_load(&gov_split, relaxed) != 0;
+	const bool cap_small = screen_off && os_atomic_load(&screen_off_cap, relaxed) != 0 &&
+	    !(hakios_audio_active != NULL && hakios_audio_active()) &&
+	    !(psci_smp_screen_off_level != NULL && psci_smp_screen_off_level() >= 2);
+	const uint32_t late_n = __atomic_exchange_n(&gov_frame_late, 0, __ATOMIC_RELAXED);
+	const uint32_t good_n = __atomic_exchange_n(&gov_frame_good, 0, __ATOMIC_RELAXED);
 
 	gov_hinted += moving;
 	lck_mtx_lock(&cpufreq_lock);
@@ -784,8 +873,43 @@ gov_look(const uint32_t *busy)
 		if (g->hint_pct != MIN(gov_hint_pct, 100u)) {
 			gov_hint_row(g);
 		}
-		if (moving && want < g->hint_row) {
-			want = g->hint_row;
+		if (!split) {
+			if (moving && want < g->hint_row) {
+				want = g->hint_row;
+			}
+		} else if ((int)d != gov_small_group) {
+			if (touching) {
+				g->frame_row = g->hint_row;
+				g->frame_ok = 0;
+				if (want < g->hint_row) {
+					want = g->hint_row;
+				}
+			} else if (moving) {
+				if (late_n != 0) {
+					if (g->frame_row < g->hint_row) {
+						cpw_frame_snaps++;
+					}
+					g->frame_row = g->hint_row;
+					g->frame_ok = 0;
+				} else if (good_n != 0) {
+					g->frame_ok += good_n;
+					if (g->frame_ok >= 4) {
+						g->frame_ok = 0;
+						if (g->frame_row > 0) {
+							g->frame_row--;
+						}
+					}
+				}
+				if (want < g->frame_row) {
+					want = g->frame_row;
+				}
+			} else {
+				g->frame_row = 0;
+				g->frame_ok = 0;
+			}
+		}
+		if (cap_small && (int)d == gov_small_group && want > g->eff_row) {
+			want = g->eff_row;
 		}
 		if (want >= g->row) {
 			gov_set(g, want);
@@ -856,9 +980,22 @@ cpupower_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused 
 	int error;
 
 	lck_mtx_lock(&cpufreq_lock);
-	at = (size_t)snprintf(text, sizeof(text), "screen on %llu.%llu s (the interface moving %llu.%llu s), off %llu.%llu s",
+	at = (size_t)snprintf(text, sizeof(text),
+	    "screen on %llu.%llu s (moving %llu.%llu s, touch_boosts %u, frame_snaps %u), off %llu.%llu s",
 	    cpupower_ds(cpw_on) / 10, cpupower_ds(cpw_on) % 10, cpupower_ds(cpw_moving) / 10, cpupower_ds(cpw_moving) % 10,
-	    cpupower_ds(cpw_off) / 10, cpupower_ds(cpw_off) % 10);
+	    cpw_touch_boosts, cpw_frame_snaps, cpupower_ds(cpw_off) / 10, cpupower_ds(cpw_off) % 10);
+	if (psci_smp_screen_off_stats != NULL && at < sizeof(text) - 96) {
+		uint64_t lvl_abs[4] = { 0 };
+		uint32_t lvls = 0, chg = 0;
+
+		psci_smp_screen_off_stats(lvl_abs, &lvls, &chg);
+		at += (size_t)snprintf(text + at, sizeof(text) - at, "; off_lvls (%u chg)", chg);
+		for (uint32_t l = 0; l < lvls && l < 4 && at < sizeof(text) - 24; l++) {
+			uint64_t ds = cpupower_ds(lvl_abs[l]);
+
+			at += (size_t)snprintf(text + at, sizeof(text) - at, " L%u:%llu.%llu", l, ds / 10, ds % 10);
+		}
+	}
 	for (uint32_t d = 0; d < CPUFREQ_GROUPS && at < sizeof(text) - 64; d++) {
 		if (gov[d].base == 0) {
 			continue;
@@ -930,10 +1067,9 @@ park_thread(void *arg __unused, wait_result_t wr __unused)
 			qos_place_set(place);
 		}
 		hakios_screen_pause_leeway(PARK_MS, 400, 600);
-		if (psci_smp_check_backlog != NULL) {
-			psci_smp_check_backlog();
-		}
 		now = mach_absolute_time();
+		uint64_t on_mask = (screen_off && psci_smp_screen_off_mask != NULL) ? psci_smp_screen_off_mask() : all;
+		uint32_t busy_sum = 0, busy_cnt = 0;
 		for (unsigned int i = 0; i < topology->num_cpus && i < MAX_CPUS && i < 32; i++) {
 			uint64_t idle = 0, busy;
 
@@ -943,9 +1079,16 @@ park_thread(void *arg __unused, wait_result_t wr __unused)
 			busy = (now - then) > (idle - idle_before[i]) ? (now - then) - (idle - idle_before[i]) : 0;
 			idle_before[i] = idle;
 			busy_of[i] = (uint32_t)MIN(100, 100 * busy / (now - then));
+			if ((on_mask >> i) & 1) {
+				busy_sum += busy_of[i];
+				busy_cnt++;
+			}
 			if ((big >> i) & 1) {
 				least = MIN(least, 100 * busy / (now - then));
 			}
+		}
+		if (psci_smp_check_backlog != NULL) {
+			psci_smp_check_backlog(busy_cnt != 0 ? busy_sum / busy_cnt : 0);
 		}
 		if (gov_on) {
 			cpupower_account(now - then, screen_off);

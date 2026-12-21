@@ -76,6 +76,7 @@ static LCK_GRP_DECLARE(audio_lck_grp, "hakios-audio");
 static LCK_MTX_DECLARE(audio_lock, &audio_lck_grp);
 
 static hakios_audio_sink_t audio_sink;
+static uint64_t audio_last_at;
 
 static uint8_t *rec_base;
 static bool rec_fed;                    /* boot-arg rec_sound_fed=1: what the guard let through is recorded, not what was written */
@@ -226,6 +227,7 @@ audio_play(const int16_t *frames, uint32_t count)
 	stretch_size_min = stretch_size_min == 0 || count < stretch_size_min ? count : stretch_size_min;
 	stretch_size_max = count > stretch_size_max ? count : stretch_size_max;
 	stretch_last = mach_absolute_time();
+	__atomic_store_n(&audio_last_at, stretch_last, __ATOMIC_RELAXED);
 	if (stretch_frames == 0) {
 		stretch_first = stretch_last;
 	}
@@ -243,6 +245,19 @@ audio_play(const int16_t *frames, uint32_t count)
 		thread_call_enter_delayed(report_call, deadline);
 	}
 	lck_mtx_unlock(&audio_lock);
+}
+
+bool
+hakios_audio_active(void)
+{
+	uint64_t last = __atomic_load_n(&audio_last_at, __ATOMIC_RELAXED);
+	uint64_t ns = 0;
+
+	if (last == 0) {
+		return false;
+	}
+	absolutetime_to_nanoseconds(mach_absolute_time() - last, &ns);
+	return ns < NSEC_PER_SEC;
 }
 
 void
