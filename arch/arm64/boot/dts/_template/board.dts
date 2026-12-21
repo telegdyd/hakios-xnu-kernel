@@ -17,6 +17,7 @@
 	// loader { }
 	// buttons-pmic    power and volume keys on the PMIC through the SPMI arbiter (buttons=1); needs buttons { },
 	// and spmi { } in the SoC file
+	// sensors-slpi    dedicated sensor processor (slpi=1 sensors=1), needs slpi, rpmh, ipc and smmu in soc.dtsi
 	// adsp            the audio DSP: sound, and the battery manager behind it (adsp=1); needs adsp { }
 	// display-scan    a command-mode panel: frames are written ahead of its readout, read from the DSI
 	// interface's counters (fb_scan); needs intf1 in the SoC file's display { }
@@ -56,6 +57,10 @@
 		// restore = <307>;             // qcom,mdss-brightness-init-level: the panel is left at this for the loader
 		// bytes = <2>;                 // 2 when max is above 255
 		// byte-order = "msb-first";    // "msb-first" when the node has qcom,mdss-dsi-bl-inverted-dbv, else "lsb-first"
+		// Optional panel power cycle. Use the panel's own pins and supply order.
+		// panel-reset = <3>;
+		// panel-enable = <90>;
+		// panel-supplies = "ldoc12 1800mV hpm", "ldoc13 3000mV hpm";
 	};
 
 	// The processors switched off while the display is off (feature cpu-idle): a bit per processor number, never the

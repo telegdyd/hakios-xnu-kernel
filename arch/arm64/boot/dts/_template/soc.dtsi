@@ -91,6 +91,21 @@
 		bar = <0x60400000>;             // in the memory window: BAR0
 	};
 
+	// Dedicated sensor processor (sensors-slpi). These SM8450 values are examples.
+	// Use the target's reserved memory, DSP identifiers and FastRPC mapping.
+	slpi {
+		memory = <0x87f00000>;          // slpi_region base after relocation
+		memory-size = <0x01a00000>;     // keep this range out of general memory
+		pas = <12>;                     // TrustZone peripheral ID
+		pid = <3>;                      // shared memory processor ID
+		ipcc-client = <4>;              // doorbell destination
+		smp2p-in = <481>;               // remote state item
+		smp2p-out = <430>;              // AP stop and sleepstate item
+		crash-item = <424>;             // crash reason
+		fastrpc-stream = <0x541>;       // apps SMMU stream ID
+		fastrpc-iova = <0x80000000>;    // base of the FastRPC DMA window
+	};
+
 	// The SMMU between the SoC's devices and memory, for the part drivers that give a device its addresses
 	// (the speakers' audio path, the cameras, Wi-Fi). The GPU's own is in adreno { }.
 	smmu {
