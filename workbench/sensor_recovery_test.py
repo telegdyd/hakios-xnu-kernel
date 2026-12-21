@@ -23,6 +23,8 @@ source = r"""
 #define say(...) ((void)0)
 #define ask_attributes(x) ((void)0)
 #define ask_stream(s,rate) (++starts, transport_error)
+#define RATE_50_HZ 0x42480000u
+#define RATE_200_HZ 0x43480000u
 #define ssc_request(...) (++stops, transport_error)
 static uint64_t clock_ns;
 static uint64_t now_ns(void) { return clock_ns; }

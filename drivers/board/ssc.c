@@ -68,6 +68,7 @@ extern void hakios_als_report(uint32_t millilux, const char *source);
 #define EVENT_OPLUS_STEPS       1028u
 
 #define RATE_50_HZ              0x42480000u     /* 50.0f */
+#define RATE_200_HZ             0x43480000u     /* 200.0f: CoreMotion CLSensorFusionService requests gyro at 5000 us and integrates with fixed dt */
 
 static LCK_GRP_DECLARE(ssc_lock_group, "hakios-ssc");
 static LCK_MTX_DECLARE(ssc_lock, &ssc_lock_group);       /* what the receive side writes and the rest reads */
@@ -1063,7 +1064,8 @@ follow_wanted(struct stream_watch watch[])
 		}
 		ssc.motion.streaming &= ~bit;
 		lck_mtx_unlock(&ssc_lock);
-		int error = should ? ask_stream(s, RATE_50_HZ) :
+		uint32_t rate = s == HAKIOS_MOTION_GYRO ? RATE_200_HZ : RATE_50_HZ;
+		int error = should ? ask_stream(s, rate) :
 		    ssc_request(ssc.sensor[s].low, ssc.sensor[s].high, MSG_DISABLE, NULL, 0);
 		lck_mtx_lock(&ssc_lock);
 		if (generation != ssc.generation) {
@@ -1086,7 +1088,8 @@ follow_wanted(struct stream_watch watch[])
 		w->samples = count;
 		w->deadline = now_ns() + (2000000000ull << w->misses);
 		if (!error && on != should && announce) {
-			tell("ssc: the %s %s\n", kinds[s].name, should ? (kinds[s].on_change ? "started (on change)" : "started at 50 Hz") : "stopped");
+			tell("ssc: the %s %s\n", kinds[s].name, should ? (kinds[s].on_change ? "started (on change)" :
+			    s == HAKIOS_MOTION_GYRO ? "started at 200 Hz" : "started at 50 Hz") : "stopped");
 		}
 	}
 }
