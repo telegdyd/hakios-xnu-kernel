@@ -26,7 +26,7 @@ extern const void *_dyld_get_shared_cache_range(size_t *length);
 #define CM_CAP_MASK_AT          0x1a877238cUL   /* mov x9, #0xfbff in CoreMotion capability dispatch_once block */
 #define CM_CAP_ONCE_AT          0x1ee1597b8UL   /* dispatch_once_t for capability table */
 #define CM_CAP_BITS_AT          0x1ee1597c0UL   /* cached 64-bit capability mask */
-#define CM_SPU_FUSION_BITS      0x2b0ULL        /* bits 4, 5, 7, 9: SPU 6-axis, 9-axis, always-on, 3-axis fusion */
+#define CM_SPU_FUSION_BITS      0x2f0ULL        /* bits 4, 5, 6, 7, 9: SPU 6/9/ao/3-axis fusion + CLCompass7 */
 #define CM_COMPASS_GEOMAG_AT    0x1a8765f30UL   /* CLCompassNotifier::CLCompassNotifier -> CLGeomagneticModelProvider */
 
 static void
@@ -80,8 +80,8 @@ cm_fusion_init(void)
 		return;
 	}
 	slide = (uintptr_t)cache - CM_CACHE_BASE;
-	/* Clear bits 4, 5, 7, 9 (0x2b0): mov x9, #0xfbff -> mov x9, #0xf94f */
-	cm_patch_word(CM_CAP_MASK_AT + slide, cap_was, 5, 0xd29f29e9);
+	/* Clear bits 4, 5, 6, 7, 9 (0x2f0): mov x9, #0xfbff -> mov x9, #0xf90f */
+	cm_patch_word(CM_CAP_MASK_AT + slide, cap_was, 5, 0xd29f21e9);
 	/* Skip CLGeomagneticModelProvider intersilo lookup (locationd-only; aborts in app processes): b +0x50 */
 	cm_patch_word(CM_COMPASS_GEOMAG_AT + slide, geomag_was, 5, 0x14000014);
 	/* If CoreMotion already initialized its capability table before our constructor ran, clear the bits in place. */
