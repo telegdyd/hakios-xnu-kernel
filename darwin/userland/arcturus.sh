@@ -19,10 +19,14 @@ export IOS_ARCH=arm64e
 # (every time: it copies the front end in again and ninja rebuilds what changed, so an edit of graphics/arcturus/tools/mesa/air
 # is in this plug-in)
 mkdir -p "$OBJ"
-"$M/tools/mk-mesa.sh" > "$OBJ/mk-mesa.log" 2>&1 || { tail -20 "$OBJ/mk-mesa.log" >&2; exit 1; }
-make -s -C "$M" ios MESA=1 IOS_ARCH=$IOS_ARCH XNUDEPS="$XNUDEPS" -j"$(nproc)"
+# Bash times the entire pipeline, including redirections and shell functions.
+TIMEFORMAT='arcturus: mesa %3R s'
+time "$M/tools/mk-mesa.sh" > "$OBJ/mk-mesa.log" 2>&1 || { tail -20 "$OBJ/mk-mesa.log" >&2; exit 1; }
+TIMEFORMAT='arcturus: driver %3R s'
+time make -s -C "$M" ios MESA=1 IOS_ARCH=$IOS_ARCH XNUDEPS="$XNUDEPS" -j"$(nproc)"
 # the archives the driver's compiler links, as graphics/arcturus/tools/compiler.mk lists them (ARCTURUS_ENGINE_IOS_MESA_LIBS)
-MESA_LIBS=$(make -s -C "$M" -f /dev/stdin IOS_ARCH=$IOS_ARCH XNUDEPS="$XNUDEPS" print <<'MK'
+TIMEFORMAT='arcturus: archives %3R s'
+time MESA_LIBS=$(make -s -C "$M" -f /dev/stdin IOS_ARCH=$IOS_ARCH XNUDEPS="$XNUDEPS" print <<'MK'
 include tools/compiler.mk
 print:
 	@echo $(ARCTURUS_ENGINE_IOS_MESA_LIBS)
@@ -34,11 +38,14 @@ M2V_LEFT=
 for f in open first_problem status formats variant_hook; do
 	M2V_LEFT="$M2V_LEFT -Wl,-U,_native_bridge_metal_$f"
 done
+TIMEFORMAT='arcturus: bundle %3R s'
 # shellcheck disable=SC2086  # (DYN, MESA_LIBS and M2V_LEFT are lists of words)
-$DYN -bundle -framework Foundation -framework IOKit -framework IOSurface -framework Metal -lobjc \
+time $DYN -bundle -framework Foundation -framework IOKit -framework IOSurface -framework Metal -lobjc \
 	-I"$M/include" -I"$M/runtime" -o "$OBJ/ArcturusEngine" "$M/runtime/ArcturusEngineCA.m" "$M/runtime/ca_paths.c" "$M/out/ios/libarcturus-engine.a" $MESA_LIBS -lc++ \
 	$M2V_LEFT
-pac_strip "$OBJ/ArcturusEngine"
-"$LDID" -S "$OBJ/ArcturusEngine"
+TIMEFORMAT='arcturus: pac_strip %3R s'
+time pac_strip "$OBJ/ArcturusEngine"
+TIMEFORMAT='arcturus: sign %3R s'
+time "$LDID" -S "$OBJ/ArcturusEngine"
 if [ "$(uname -s)" = Darwin ]; then SIZE=$(stat -f %z "$OBJ/ArcturusEngine"); else SIZE=$(stat -c %s "$OBJ/ArcturusEngine"); fi
 echo "  ArcturusEngine: $(file -b "$OBJ/ArcturusEngine" | cut -c1-60), $SIZE bytes"

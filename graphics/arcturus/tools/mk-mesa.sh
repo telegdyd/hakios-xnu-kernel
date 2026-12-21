@@ -99,7 +99,7 @@ BUILD=build-$IOS_ARCH
 ARCHIVES="src/compiler/air/libair.a $(awk '/^MESA_ARCHIVE_PATHS *=/ { on = 1; next }
 	on { line = $0; more = line ~ /\\[ \t]*$/; sub(/\\[ \t]*$/, "", line); print line; if (!more) exit }' \
 	"$HERE/kernels.mk" | tr -s ' \t\n' ' ')"
-ninja -C $BUILD $ARCHIVES > ninja-$IOS_ARCH.log
+ninja -d explain -C $BUILD $ARCHIVES > ninja-$IOS_ARCH.log 2>&1 || { tail -30 ninja-$IOS_ARCH.log >&2; exit 1; }
 for a in $ARCHIVES; do
 	[ -s $BUILD/$a ] || { echo "mk-mesa.sh: $BUILD/$a was not made (ninja-$IOS_ARCH.log)" >&2; exit 1; }
 done
