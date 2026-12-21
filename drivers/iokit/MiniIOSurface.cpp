@@ -125,6 +125,7 @@ static MiniIOSurface *  gSurfaceTable[MINISURF_TABLE_SIZE];     /* index = surfa
 static uint32_t         gSurfaceNext = 1;
 extern "C" uint64_t     hakios_gpu_trim_all(void);     /* (BoardGPU.cpp) */
 extern "C" bool hakios_display_scanout_memory(uint64_t * base, uint64_t * size);    /* (drivers/board/board.c) */
+extern "C" uint64_t hakios_scanout_base, hakios_scanout_end, hakios_scanout_stride;
 static uint32_t         gSurfaceCount;
 static uint64_t         gSurfaceBytes;
 static uint32_t         gSurfaceUnheld;         /* surfaces around client memory that could not be made (said a few times) */
@@ -450,7 +451,15 @@ MiniIOSurfaceSetScanout(uint32_t width, uint32_t height)
 	}
 	gScanoutLock = IOLockAlloc();
 	uint64_t board = 0, room = 0;
-	const bool kept = hakios_display_scanout_memory(&board, &room) && (board & PAGE_MASK) == 0 && board + room <= 0x100000000ULL;
+	const bool kept = hakios_display_scanout_memory(&board, &room) && (board & PAGE_MASK) == 0 &&
+	    board < 0x100000000ULL && room <= 0x100000000ULL - board;
+
+	if (kept) {
+		/* wimg_to_pte maps just the pixels of these slots uncached, through every descriptor. */
+		hakios_scanout_base = board;
+		hakios_scanout_stride = bytes;
+		__atomic_store_n(&hakios_scanout_end, board + MIN(room / bytes, SCANOUT_SLOTS) * bytes, __ATOMIC_RELEASE);
+	}
 
 	for (unsigned i = 0; i < SCANOUT_SLOTS; i++) {
 		IOMemoryDescriptor * memory = NULL;
@@ -1589,7 +1598,7 @@ IOSurfaceRootUserClient::addRef(MiniIOSurface * surface)
 		fRefs = refs;
 		fRefCapacity = capacity;
 	}
-	/* (the board's scanout memory: copyback, as the kernel's mapping of it; its default would be a device's) */
+	/* Copyback for the shared page as in the kernel. The pmap overrides the reserved pixels. */
 	map = surface->memory->createMappingInTask(fTask, 0, kIOMapAnywhere |
 	    (surface->scanoutPhys != 0 && OSDynamicCast(IOBufferMemoryDescriptor, surface->memory) == NULL ? kIOMapCopybackCache : 0));
 	if (map == NULL) {

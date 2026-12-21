@@ -444,7 +444,7 @@ diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
  #include <san/kasan.h>
  #include <sys/cdefs.h>
  
-@@ -128,6 +130,11 @@ _Static_assert(ARM_PGBYTES == PMAP_ROOT_ALLOC_SIZE, "Unexpected L1 Size");
+@@ -128,6 +130,15 @@ _Static_assert(ARM_PGBYTES == PMAP_ROOT_ALLOC_SIZE, "Unexpected L1 Size");
  
  extern u_int32_t random(void); /* from <libkern/libkern.h> */
  
@@ -453,10 +453,14 @@ diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
 +extern pmap_paddr_t hakios_normal_nc_lo, hakios_normal_nc_hi;
 +pmap_paddr_t hakios_normal_nc_lo, hakios_normal_nc_hi;
 +
++/* MiniIOSurface publishes the board's reserved slots before their first mapping. */
++extern uint64_t hakios_scanout_base, hakios_scanout_end, hakios_scanout_stride;
++uint64_t hakios_scanout_base, hakios_scanout_end, hakios_scanout_stride;
++
  static bool alloc_asid(pmap_t pmap);
  static void free_asid(pmap_t pmap);
  static void flush_mmu_tlb_region_asid_async(vm_offset_t va, size_t length, pmap_t pmap, bool last_level_only, bool strong);
-@@ -1544,7 +1551,7 @@ pmap_set_xprr_perm(
+@@ -1544,7 +1555,7 @@ pmap_set_xprr_perm(
  {
  	pvh_assert_locked(pai);
  
@@ -465,7 +469,7 @@ diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
  	pt_entry_t * const ptep = pmap_pte(kernel_pmap, kva);
  
  	pmap_set_pte_xprr_perm(ptep, expected_perm, new_perm);
-@@ -2819,7 +2826,8 @@ pmap_init(
+@@ -2819,7 +2830,8 @@ pmap_init(
  	 *	structures for pages we allocate to be page tables in
  	 *	pmap_expand().
  	 */
@@ -475,7 +479,7 @@ diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
  	pmap_object->copy_strategy = MEMORY_OBJECT_COPY_NONE;
  
  	/*
-@@ -4120,7 +4128,7 @@ pmap_set_ptov_ap(unsigned int pai __unused, unsigned int ap __unused, boolean_t
+@@ -4120,7 +4132,7 @@ pmap_set_ptov_ap(unsigned int pai __unused, unsigned int ap __unused, boolean_t
  {
  #if __ARM_PTE_PHYSMAP__
  	pvh_assert_locked(pai);
@@ -484,7 +488,7 @@ diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
  	pt_entry_t *pte_p = pmap_pte(kernel_pmap, kva);
  
  	pt_entry_t tmplate = *pte_p;
-@@ -4952,8 +4960,8 @@ pmap_page_protect_options_with_flush_range(
+@@ -4952,8 +4964,8 @@ pmap_page_protect_options_with_flush_range(
  			}
  #endif
  			if (remove && (options & PMAP_OPTIONS_COMPRESSOR)) {
@@ -495,7 +499,23 @@ diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
  			}
  			goto protect_skip_pve_pass1;
  		}
-@@ -6028,7 +6036,11 @@ wimg_to_pte(unsigned int wimg, pmap_paddr_t pa)
+@@ -5967,6 +5979,15 @@ wimg_to_pte(unsigned int wimg, pmap_paddr_t pa)
+ {
+ 	pt_entry_t pte;
+ 
++	/* Every alias of the reserved scanout pixels (including GPU handle mappings)
++	 * must be Normal non-cacheable. Leave each slot's shared state page cached
++	 * for the IOSurface atomics. BoardGPU orders pixel writes with a barrier. */
++	if (__improbable(pa < os_atomic_load(&hakios_scanout_end, acquire)) &&
++	    pa >= hakios_scanout_base &&
++	    (pa - hakios_scanout_base) % hakios_scanout_stride >= PAGE_SIZE) {
++		return ARM_PTE_ATTRINDX(CACHE_ATTRINDX_WRITECOMB) | ARM_PTE_NX | ARM_PTE_PNX;
++	}
++
+ 	switch (wimg & (VM_WIMG_MASK)) {
+ 	case VM_WIMG_IO:
+ 		// Map DRAM addresses with VM_WIMG_IO as Device-GRE instead of
+@@ -6028,7 +6049,11 @@ wimg_to_pte(unsigned int wimg, pmap_paddr_t pa)
  		pte |= ARM_PTE_NX | ARM_PTE_PNX;
  		break;
  	case VM_WIMG_WCOMB:
@@ -508,7 +528,7 @@ diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
  			pte = ARM_PTE_ATTRINDX(CACHE_ATTRINDX_WRITECOMB);
  		} else {
  #if HAS_FEAT_XS
-@@ -7235,7 +7247,8 @@ void
+@@ -7235,7 +7260,8 @@ void
  pmap_sync_page_attributes_phys(
  	ppnum_t pp)
  {
@@ -518,7 +538,7 @@ diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
  }
  
  #if CONFIG_COREDUMP
-@@ -7630,6 +7643,43 @@ pmap_is_modified(
+@@ -7630,6 +7656,43 @@ pmap_is_modified(
  	return phys_attribute_test(pn, PP_ATTR_MODIFIED);
  }
  
@@ -562,7 +582,7 @@ diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
  
  /*
   *	Set the reference bit on the specified physical page.
-@@ -7804,6 +7854,12 @@ pmap_disconnect(
+@@ -7804,6 +7867,12 @@ pmap_disconnect(
  boolean_t
  pmap_has_managed_page(ppnum_t first, ppnum_t last)
  {
@@ -575,7 +595,7 @@ diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
  	if (ptoa(first) >= vm_last_phys) {
  		return FALSE;
  	}
-@@ -8128,7 +8184,10 @@ arm_force_fast_fault_with_flush_range(
+@@ -8128,7 +8197,10 @@ arm_force_fast_fault_with_flush_range(
  		    ((options & PMAP_OPTIONS_FF_WIRED) == 0);
  
  		if (wiredskip) {
@@ -587,7 +607,7 @@ diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
  			goto fff_skip_pve_pass1;
  		}
  
-@@ -12243,7 +12302,8 @@ pmap_cs_lockdown_pages(vm_address_t kva, vm_size_t size, bool ppl_writable)
+@@ -12243,7 +12315,8 @@ pmap_cs_lockdown_pages(vm_address_t kva, vm_size_t size, bool ppl_writable)
  #if XNU_MONITOR
  	pmap_ppl_lockdown_pages(kva, size, PVH_FLAG_LOCKDOWN_CS, ppl_writable);
  #else
@@ -597,7 +617,7 @@ diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
  #endif
  }
  
-@@ -12253,7 +12313,8 @@ pmap_cs_unlockdown_pages(vm_address_t kva, vm_size_t size, bool ppl_writable)
+@@ -12253,7 +12326,8 @@ pmap_cs_unlockdown_pages(vm_address_t kva, vm_size_t size, bool ppl_writable)
  #if XNU_MONITOR
  	pmap_ppl_unlockdown_pages(kva, size, PVH_FLAG_LOCKDOWN_CS, ppl_writable);
  #else

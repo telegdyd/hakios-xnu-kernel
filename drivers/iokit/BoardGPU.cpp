@@ -2594,7 +2594,11 @@ HakiosGPUUserClient::surfaceBuffer(struct hakios_surface * request)
 
 	/* gpu_push_track: the pixels' physical pages, for the pmap's word on who has touched them (the memory is wired) */
 	uint32_t pageCount = (uint32_t) (size / PAGE_SIZE);
-	ppnum_t * pages = gGPUPushTrack ? IONew(ppnum_t, pageCount) : NULL;
+	/* The board's reserved scanout pixels are Normal non-cacheable in every CPU mapping
+	 * (wimg_to_pte). The barrier at the end of submit's push loop suffices. Contiguous
+	 * IOBuffer allocations from ordinary RAM still need the pmap watch. */
+	bool uncached = s->scanoutPhys != 0 && OSDynamicCast(IOBufferMemoryDescriptor, s->memory) == NULL;
+	ppnum_t * pages = gGPUPushTrack && !uncached ? IONew(ppnum_t, pageCount) : NULL;
 
 	for (uint32_t i = 0; pages != NULL && i < pageCount; i++) {
 		IOByteCount got = 0;
@@ -2620,7 +2624,7 @@ HakiosGPUUserClient::surfaceBuffer(struct hakios_surface * request)
 		MiniIOSurfaceDrop(s);
 	} else if ((b = newBuffer(s->memory, PAGE_SIZE, mapped, 0, &request->handle, 0, size)) != NULL) {
 		b->memory = memory;
-		b->kernel = s->kbase + PAGE_SIZE;
+		b->kernel = uncached ? NULL : s->kbase + PAGE_SIZE;
 		b->flushSize = size;
 		b->surface = s;
 		b->pages = pages;
@@ -2973,11 +2977,13 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 		bool reading = false;
 
 		for (uint32_t i = 0; i < request->nr_bos && !reading; i++) {
-			struct gpu_buffer * b = buffer(bos[i].handle);
 			uint32_t flags = bos[i].flags;
 
-			reading = b != NULL && b->surface != NULL && b->surface->shownReading != 0 &&
-			    ((flags & MSM_SUBMIT_BO_WRITE) != 0 || (flags & (MSM_SUBMIT_BO_READ | MSM_SUBMIT_BO_WRITE)) == 0);
+			if ((flags & (MSM_SUBMIT_BO_READ | MSM_SUBMIT_BO_WRITE)) == MSM_SUBMIT_BO_READ) {
+				continue;
+			}
+			struct gpu_buffer * b = buffer(bos[i].handle);
+			reading = b != NULL && b->surface != NULL && b->surface->shownReading != 0;
 		}
 		if (!reading) {
 			break;
@@ -3027,7 +3033,8 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 		 * (a buffer named again in the same submission is not pushed out again: one 256 MB buffer of the program's own named
 		 * 8192 times would be 2 TB pushed out of the cache, with the lock every program's GPU work waits for held all along)
 		 */
-		if (b == NULL || (bos[i].flags & GPU_SUBMIT_BO_TRACK) || b->flushed == fFlushes) {
+		if (b == NULL || (bos[i].flags & GPU_SUBMIT_BO_TRACK) || b->flushed == fFlushes ||
+		    (b->kernel == NULL && !b->client)) {
 			continue;
 		}
 		b->flushed = fFlushes;
@@ -3046,7 +3053,7 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 				b->seed = s->snapshotSeed;
 				b->pushed = began;
 				reason = GPU_PUSH_SEED;
-			} else if (b->pages != NULL && b->kernel != NULL && pushTouched(b, began)) {
+			} else if (b->pages != NULL && pushTouched(b, began)) {
 				continue;               /* (gpu_push_track: what programs touched, and nothing else, is out) */
 			} else if (seed == b->seed && !b->seen && began - b->pushed < again) {
 				continue;
@@ -3056,9 +3063,7 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 				b->seed = seed;
 				b->pushed = began;
 			}
-			if (b->kernel != NULL) {
-				gpuPushCounted(s->maker, reason, b->flushSize ? b->flushSize : b->size);
-			}
+			gpuPushCounted(s->maker, reason, b->flushSize ? b->flushSize : b->size);
 		} else if (b->client) {
 			/* the client's own pages are ordinary memory: out of the cache every time, by their physical addresses */
 			for (uint64_t offset = 0; offset < b->size;) {
@@ -3076,9 +3081,6 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 			continue;
 		} else if (!(b->flags & GPU_BUFFER_HOST) && (!b->seen || !gGPUCached)) {
 			continue;               /* (a kHakiosHost buffer is the program's cached memory: pushed out every time) */
-		}
-		if (b->kernel == NULL) {
-			continue;               /* (a buffer of no kernel mapping: write-combined for the program, nothing cached) */
 		}
 		hakios_gpu_to_memory(b->kernel, b->flushSize ? b->flushSize : b->size);
 		gGPUStat.flushed += b->flushSize ? b->flushSize : b->size;
