@@ -3,10 +3,14 @@ target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f3
 target triple = "air64-apple-ios16.5.0"
 
 define <4 x float> @custom_fn(<2 x float> %p, <4 x float> %c) local_unnamed_addr {
+  tail call void @llvm.experimental.noalias.scope.decl(metadata !8)
   %x = extractelement <2 x float> %p, i32 0
   %r = insertelement <4 x float> %c, float %x, i32 3
   ret <4 x float> %r
 }
+
+; (where an inlined function's noalias arguments begin to hold: Metal's compiler leaves these, and they do nothing)
+declare void @llvm.experimental.noalias.scope.decl(metadata)
 
 !air.version = !{!0}
 !air.language_version = !{!1}
@@ -20,3 +24,6 @@ define <4 x float> @custom_fn(<2 x float> %p, <4 x float> %c) local_unnamed_addr
 !5 = !{!6, !7}
 !6 = !{i32 0, !"air.visible_input", !"air.arg_type_name", !"float2", !"air.arg_name", !"position"}
 !7 = !{i32 1, !"air.visible_input", !"air.arg_type_name", !"float4", !"air.arg_name", !"color"}
+!8 = !{!9}
+!9 = distinct !{!9, !10, !"inlined: argument 0"}
+!10 = distinct !{!10, !"inlined"}

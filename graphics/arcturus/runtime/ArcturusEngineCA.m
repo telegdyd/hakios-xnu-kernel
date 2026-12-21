@@ -639,6 +639,7 @@ static OSType hm_xr_layout(IOSurfaceRef s, MTLPixelFormat f);   /* how an XR tex
 - (unsigned)hakiosStorageKind;   /* metal_fps=timeline: 0 a surface's, else 1 + its storage mode */
 - (BOOL)hakiosMemoryless;         /* asked for with MTLStorageModeMemoryless */
 - (void)hakiosKeepMemoryAs:(const unsigned *)shape;   /* its memory to hm_memoryless_give at dealloc, as a texture of SHAPE */
+- (void)hakiosReadThrough:(MTLTextureSwizzleChannels)swizzle;   /* a texture made with a swizzle (its _texture reads through it): what it answers */
 - (void)hakiosAskedSamples:(NSUInteger)count;   /* a multisample texture given fewer samples (hm_target_samples): the count it answers */
 @end
 
@@ -4757,8 +4758,9 @@ hm_set_vertex_descriptor(arcturus_engine_program *program, MTLVertexDescriptor *
 	if (![d isRasterizationEnabled]) {
 		return @"rasterizationEnabled is NO; a pipeline that rasterizes nothing has nothing to draw here (no stream-out)";
 	}
-	if ([d inputPrimitiveTopology] != MTLPrimitiveTopologyClassUnspecified && [d inputPrimitiveTopology] != MTLPrimitiveTopologyClassTriangle) {
-		return [NSString stringWithFormat:@"input primitive topology class %lu; triangles (3, or unspecified 0) are what step one draws",
+	/* points, lines and triangles are all drawn, and each draw names its own primitive: the class changes nothing here */
+	if ([d inputPrimitiveTopology] > MTLPrimitiveTopologyClassTriangle) {
+		return [NSString stringWithFormat:@"input primitive topology class %lu; Metal's are unspecified (0), point, line and triangle (3)",
 						  (unsigned long)[d inputPrimitiveTopology]];
 	}
 	if ([d maxVertexAmplificationCount] > 1) {
@@ -5339,11 +5341,18 @@ hm_compress_rt_ok(void)
 }
 
 static BOOL
+hm_swizzle_identity(MTLTextureSwizzleChannels s)
+{
+	return s.red == MTLTextureSwizzleRed && s.green == MTLTextureSwizzleGreen && s.blue == MTLTextureSwizzleBlue && s.alpha == MTLTextureSwizzleAlpha;
+}
+
+/* (one read through a swizzle is not: the core's swizzled texture is a second descriptor over plain rows) */
+static BOOL
 hm_compress(MTLTextureDescriptor *descriptor, MTLTextureUsage usage)
 {
 	if (!hm_compress_ok() || [descriptor textureType] != MTLTextureType2D || [descriptor mipmapLevelCount] != 1 || [descriptor sampleCount] != 1 ||
 	    ([descriptor pixelFormat] != MTLPixelFormatRGBA8Unorm && [descriptor pixelFormat] != MTLPixelFormatBGRA8Unorm) ||
-	    [descriptor width] * [descriptor height] < 65536) {
+	    [descriptor width] * [descriptor height] < 65536 || !hm_swizzle_identity([descriptor swizzle])) {
 		return NO;
 	}
 	if (usage == MTLTextureUsageShaderRead && [descriptor storageMode] == MTLStorageModeShared) {
@@ -5565,14 +5574,9 @@ hm_memoryless_give(arcturus_engine_texture *t, unsigned type, unsigned format, u
 							    "(lossless, 0, is what every texture here is)", (long)[descriptor compressionType]]);
 	}
 	swizzle = [descriptor swizzle];
-	if (swizzle.red != MTLTextureSwizzleRed || swizzle.green != MTLTextureSwizzleGreen || swizzle.blue != MTLTextureSwizzleBlue ||
-	    swizzle.alpha != MTLTextureSwizzleAlpha) {
-		return hm_refuse_texture([NSString stringWithFormat:@"a swizzle of (%u %u %u %u); only the identity (red 2, green 3, blue 4, "
-							    "alpha 5) is served: the descriptor's own swizzle field carries the format's channel "
-							    "order", swizzle.red, swizzle.green, swizzle.blue, swizzle.alpha]);
-	}
+	const BOOL swizzled = !hm_swizzle_identity(swizzle);
 	/* (a memoryless texture of one 1D or 2D slice: its memory from hm_memoryless_take, and back there at its dealloc) */
-	const BOOL memoryless = [descriptor storageMode] == MTLStorageModeMemoryless && !hm_compress(descriptor, usage) &&
+	const BOOL memoryless = [descriptor storageMode] == MTLStorageModeMemoryless && !hm_compress(descriptor, usage) && !swizzled &&
 				([descriptor textureType] == MTLTextureType2D || [descriptor textureType] == MTLTextureType1D);
 	const unsigned shape[5] = { (unsigned)[descriptor textureType], (unsigned)[descriptor pixelFormat], (unsigned)[descriptor width],
 				    (unsigned)[descriptor height], (unsigned)[descriptor mipmapLevelCount] };
@@ -5630,10 +5634,23 @@ hm_memoryless_give(arcturus_engine_texture *t, unsigned type, unsigned format, u
 							    (unsigned long)[descriptor height], (unsigned long)[descriptor pixelFormat],
 							    (unsigned long)usage, arcturus_engine_error()]);
 	}
+	/* a texture sampled through a swizzle from the start (Waze's: red red red green, a grey and its alpha in two channels): the same
+	 * memory through the core's swizzled descriptor. Copies, stores and drawing into it see its channels as they are */
+	if (swizzled) {
+		arcturus_engine_texture *plain = texture;
+
+		texture = arcturus_engine_texture_new_swizzled(plain, swizzle.red, swizzle.green, swizzle.blue, swizzle.alpha);
+		arcturus_engine_texture_free(plain);   /* (the swizzled texture keeps the memory) */
+		if (texture == NULL) {
+			return hm_refuse_texture([NSString stringWithFormat:@"a swizzle of (%u %u %u %u): %s", swizzle.red, swizzle.green,
+								    swizzle.blue, swizzle.alpha, arcturus_engine_error()]);
+		}
+	}
 	/* (private and memoryless memory is the GPU's alone: what a pass in tiles leaves undefined there is not loaded again) */
 	arcturus_engine_texture_set_gpu_only(texture, [descriptor storageMode] == MTLStorageModePrivate || memoryless);
 	ArcturusTexture *made = [[ArcturusTexture alloc] initWithHakiosDevice:self texture:texture descriptor:descriptor usage:usage];
 	if (memoryless && made != nil) [made hakiosKeepMemoryAs:shape];
+	if (swizzled) [made hakiosReadThrough:swizzle];
 	if (made != nil && [descriptor textureType] == MTLTextureType2DMultisample && hm_target_samples([descriptor sampleCount]) != [descriptor sampleCount]) {
 		[made hakiosAskedSamples:[descriptor sampleCount]];
 	}
@@ -6467,6 +6484,7 @@ HM_REFUSES_OUT_LOUD
 }
 - (NSUInteger)sampleCount           { return _askedSamples != 0 ? _askedSamples : arcturus_engine_texture_samples(_texture); }
 - (void)hakiosAskedSamples:(NSUInteger)count { _askedSamples = count; }
+- (void)hakiosReadThrough:(MTLTextureSwizzleChannels)swizzle { _swizzled = YES; _swizzle = swizzle; }
 - (BOOL)isFramebufferOnly           { return NO; }    /* every texture here can be read back and written by the processor */
 - (BOOL)allowGPUOptimizedContents   { return _allowGPUOptimizedContents; }
 - (id)parentTexture                 { return _parent; }

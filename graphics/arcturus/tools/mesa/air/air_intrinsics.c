@@ -1694,6 +1694,9 @@ llvm_op(struct air_ctx *c, const struct air_inst *in, const char *name)
     * carry them): it changes nothing a shader computes, so nothing either */
    if (!strcmp(name, "llvm.assume"))
       return true;
+   /* where an inlined function's noalias arguments begin to hold: a promise too */
+   if (!strcmp(name, "llvm.experimental.noalias.scope.decl"))
+      return true;
    if (!strncmp(name, "llvm.memcpy.", 12)) {
       /* a copy between two of our pointers, of a constant length */
       struct air_val *dst = air_get(c, in->operands[1]);

@@ -2657,8 +2657,15 @@ TEST(a_draw_refuses_a_vertex_fetch_it_cannot_serve_by_name) {
     p.vertexDescriptor.attributes[1].format = VertexFormat(41);   // UInt1010102Normalized
     refusedWith(p, vsb, 6, "tri_attr_vs_air: [[attribute(1)]] is MTLVertexFormat 41: the 1010102, RG11B10 and RGB9E5 formats are not served");
     p = attrProgram();
-    p.vertexDescriptor.layouts[0].step = VertexStep::kConstant;
-    refusedWith(p, vsb, 6, "tri_attr_vs_air: buffer 0 steps constantly: per-vertex and per-instance fetch are served");
+    p.vertexDescriptor.layouts[0].step = VertexStep(3);   // per patch
+    refusedWith(p, vsb, 6, "tri_attr_vs_air: buffer 0 steps in an unknown way (3): constant, per-vertex and per-instance fetch are served");
+    // a constant step's one element past the 8 bytes bound
+    p = attrProgram();
+    p.vertexDescriptor.attributes[1].bufferIndex = 1;
+    p.vertexDescriptor.layouts[1] = VertexLayout{0, VertexStep::kConstant, 0};
+    Bindings two = vsb;
+    two.buffers.push_back(Binding{vb.get(), 6 * 12 - 8});
+    refusedWith(p, two, 6, "tri_attr_vs_air: [[attribute(1)]] of vertex 0 ends at byte 12 of buffer 1; 8 are bound");
     p = attrProgram();
     p.vertexDescriptor.layouts[0].step = VertexStep::kPerInstance;
     p.vertexDescriptor.layouts[0].stepRate = 0;
@@ -4433,6 +4440,56 @@ TEST(an_indexed_or_instanced_draw_refuses_what_it_cannot_serve) {
     auto cb = drawOnce(r, inst, pass, many, render::Options{}, vsb);
     CHECK(cb->status() == CommandBuffer::kCompleted);
     CHECK_EQ(r.fake->stats().lastDraw.numInstances, 7u);
+}
+
+// A layout that steps constantly (Waze's roads: attributes a whole draw shares, set as a few bytes) gives every vertex
+// element 0: the decode is a per-vertex one and the fetch's stride 0, whatever stride the layout names, so one element is
+// all that need be bound -- plain, indexed and instanced, with the draw state written directly and as groups.
+TEST(a_constant_step_reads_element_0_for_every_vertex) {
+    using namespace a6xx;
+    const uint32_t before = render::drawState();
+    for (uint32_t state : {0u, 1u}) {
+        render::setDrawState(state);
+        Rig r;
+        auto t = target(r);
+        RenderPass pass;
+        pass.color0 = t.get();
+        const float xy[6][3] = {};
+        const uint8_t rgba[4] = {1, 2, 3, 4};
+        const uint16_t idx[6] = {0, 1, 2, 3, 4, 5};
+        auto vb = bufferWith(r, xy, sizeof xy);
+        auto one = bufferWith(r, rgba, sizeof rgba);
+        auto ib = bufferWith(r, idx, sizeof idx);
+        Bindings vsb;
+        vsb.buffers = {Binding{vb.get(), 0}, Binding{one.get(), 0}};
+        for (uint32_t stride : {0u, 4u, 16u}) {
+            Program p = attrProgram();
+            p.vertexDescriptor.attributes[1] = VertexAttribute{VertexFormat::kUChar4Normalized, 0, 1};
+            p.vertexDescriptor.layouts[1] = VertexLayout{stride, VertexStep::kConstant, 0};
+            Encoded e(r, p, pass, wholeDraw(6), render::Options{}, vsb);
+            CHECK(e.ok);
+            if (!e.ok) {
+                std::printf("       %s\n", e.error.c_str());
+                continue;
+            }
+            Draw indexed = wholeDraw(6);
+            indexed.indexBuffer = ib.get();
+            Draw many = wholeDraw(6);
+            many.instanceCount = 5;
+            for (const Draw& d : {wholeDraw(6), indexed, many}) {
+                auto cb = drawOnce(r, p, pass, d, render::Options{}, vsb);
+                CHECK(cb->status() == CommandBuffer::kCompleted);
+                if (cb->status() != CommandBuffer::kCompleted) std::printf("       %s\n", r.fake->stats().lastFault.c_str());
+            }
+            if (state == 0) {
+                CHECK_EQ(e.reg(regVfdFetchStride(0)), 12u);
+                CHECK_EQ(e.reg(regVfdFetchStride(1)), 0u);
+                CHECK_EQ(e.reg(vfdFetchSize(1)), 4u);
+                CHECK_EQ(e.reg(regVfdDecodeInstr(1)), vfdDecodeInstr(1, 0, false, FMT6_8_8_8_8_UNORM, WZYX, true));
+            }
+        }
+    }
+    render::setDrawState(before);
 }
 
 // --- an indexed constant buffer: an ldc through a UBO descriptor --------------------------------------------------------------

@@ -423,8 +423,9 @@ struct VertexFetch {
 
 // The VS's attributes against the descriptor and the VS's own [[buffer(n)]] table. Refused by name: an attribute the
 // descriptor does not describe, a format not served, an offset or stride past the 12-bit fields (a6xx.xml:4620-4634),
-// a step other than per vertex, a stride of 0, no buffer bound at the layout's index, and a fetch that reads past the
-// bound length for the draw's last vertex (Metal requires the bytes to be there; the GPU would read whatever follows).
+// a step Metal does not name, a stride of 0 (but for a constant step, which has no use for one), no buffer bound at the
+// layout's index, and a fetch that reads past the bound length for the draw's last vertex (Metal requires the bytes to be
+// there; the GPU would read whatever follows).
 bool vertexFetch(const Stage& vs, const VertexDescriptor& vd, const Draw& draw, const Bindings& b, VertexFetch* f, std::string* why) {
     std::memset(static_cast<void*>(f), 0, sizeof *f);
     auto name = [&]() { return std::string(stageName(vs)); };   // (built only for a refusal, DRAW-STATE-PLAN.md A2)
@@ -452,14 +453,19 @@ bool vertexFetch(const Stage& vs, const VertexDescriptor& vd, const Draw& draw, 
         }
         const VertexLayout& l = vd.layouts[a.bufferIndex];
         const bool perInstance = l.step == VertexStep::kPerInstance;
-        if (l.step != VertexStep::kPerVertex && !perInstance) {
-            return refuse(why, name() + ": buffer " + n(a.bufferIndex) + " steps " + (l.step == VertexStep::kConstant ? "constantly" : "in an unknown way") +
-                                   ": per-vertex and per-instance fetch are served");
+        // a constant step: every vertex of every instance reads element 0 (Waze's roads take what a tile's vertices share
+        // so). Fetched per vertex with VFD_FETCH_STRIDE 0, as turnip fetches a Vulkan binding of stride 0; the layout's own
+        // stride moves nothing
+        const bool constant = l.step == VertexStep::kConstant;
+        if (l.step != VertexStep::kPerVertex && !perInstance && !constant) {
+            return refuse(why, name() + ": buffer " + n(a.bufferIndex) + " steps in an unknown way (" + n(uint32_t(l.step)) +
+                                   "): constant, per-vertex and per-instance fetch are served");
         }
+        const uint32_t stride = constant ? 0 : l.stride;
         if (perInstance && l.stepRate == 0) {
             return refuse(why, name() + ": buffer " + n(a.bufferIndex) + " steps per instance at a rate of 0: Metal's step rate is 1 or more");
         }
-        if (l.stride == 0 || l.stride > 0xfff) {
+        if (!constant && (l.stride == 0 || l.stride > 0xfff)) {
             return refuse(why, name() + ": buffer " + n(a.bufferIndex) + "'s stride of " + n(l.stride) + ": 1 to 4095 bytes (VFD_FETCH_STRIDE holds 12 bits)");
         }
         if (a.bufferIndex >= b.buffers.size() || b.buffers[a.bufferIndex].buffer == nullptr) {
@@ -475,13 +481,14 @@ bool vertexFetch(const Stage& vs, const VertexDescriptor& vd, const Draw& draw, 
         // one the last vertex, which an indexed draw names only in its index buffer -- there the check is the GPU's own
         // (VFD_FETCH_SIZE bounds the fetch: an index past it reads zeros, robust-buffer style, not what follows)
         // (an indirect draw's counts are the GPU's to read: every attribute is bounded by the fetch size alone, as above)
-        if ((!perInstance && draw.indexBuffer != nullptr) || draw.indirect != nullptr) {
+        // (a constant one reads element 0 whatever the draw: always checked)
+        if (!constant && ((!perInstance && draw.indexBuffer != nullptr) || draw.indirect != nullptr)) {
             f->decode[loc] = vfdDecodeInstr(a.bufferIndex, a.offset, perInstance, fi->fmt6, fi->swap, fi->isFloat);
             f->stepRate[loc] = perInstance ? l.stepRate : 0;
         } else {
-            const uint64_t last = perInstance ? uint64_t(draw.baseInstance) + uint64_t(draw.instanceCount == 0 ? 0 : draw.instanceCount - 1) / l.stepRate
+            const uint64_t last = constant ? 0 : perInstance ? uint64_t(draw.baseInstance) + uint64_t(draw.instanceCount == 0 ? 0 : draw.instanceCount - 1) / l.stepRate
                                               : uint64_t(draw.vertexStart) + (draw.vertexCount == 0 ? 0 : draw.vertexCount - 1);
-            const uint64_t need = last * l.stride + a.offset + fi->bytes;
+            const uint64_t need = last * stride + a.offset + fi->bytes;
             if (need > bytes) {
                 return refuse(why, name() + ": [[attribute(" + n(loc) + ")]] of " + (perInstance ? "instance step " : "vertex ") + n(uint32_t(last)) + " ends at byte " +
                                        n(need) + " of buffer " + n(a.bufferIndex) + "; " + n(bytes) + " are bound");
@@ -496,7 +503,7 @@ bool vertexFetch(const Stage& vs, const VertexDescriptor& vd, const Draw& draw, 
         f->used[a.bufferIndex] = true;
         f->base[a.bufferIndex] = x.buffer->gpuAddress() + x.offset;
         f->size[a.bufferIndex] = uint32_t(std::min<uint64_t>(bytes, 0xffffffffu));
-        f->stride[a.bufferIndex] = l.stride;
+        f->stride[a.bufferIndex] = stride;
     }
     // the unused decode entries below the count: VFD_DEST_CNTL_INSTR writes no register (turnip :1606-1610)
     for (uint32_t loc = 0; loc < f->count; loc++) {
