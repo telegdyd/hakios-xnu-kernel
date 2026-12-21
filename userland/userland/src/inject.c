@@ -1262,43 +1262,44 @@ mag_cal_solve_4x4(double a[4][5], double out[4])
 	return true;
 }
 
-static void
-mag_cal_fit(void)
+static bool
+mag_cal_fit_recent(int n, double *out_bx, double *out_by, double *out_bz, double *out_r, double *out_rms,
+    double out_span[3], const char **out_why)
 {
 	double lo[3], hi[3], ata[4][5] = { { 0 } }, sol[4], bx, by, bz, r2, r, rms = 0;
-	int wide = 0;
+	double mean[3] = { 0, 0, 0 };
+	int wide = 0, base = (mag_cal.next - n + MAG_CAL_MAX) % MAG_CAL_MAX;
 
-	if (mag_cal.count < 8) {
-		mag_cal.why = "need_pts";
-		return;
+	if (n < 8) {
+		*out_why = "need_pts";
+		return false;
 	}
 	for (int j = 0; j < 3; j++) {
-		lo[j] = hi[j] = mag_cal.pts[0][j];
+		lo[j] = hi[j] = mag_cal.pts[base][j];
 	}
-	for (int i = 1; i < mag_cal.count; i++) {
+	for (int i = 0; i < n; i++) {
+		const double *pt = mag_cal.pts[(base + i) % MAG_CAL_MAX];
 		for (int j = 0; j < 3; j++) {
-			if (mag_cal.pts[i][j] < lo[j]) lo[j] = mag_cal.pts[i][j];
-			if (mag_cal.pts[i][j] > hi[j]) hi[j] = mag_cal.pts[i][j];
+			if (pt[j] < lo[j]) lo[j] = pt[j];
+			if (pt[j] > hi[j]) hi[j] = pt[j];
+			mean[j] += pt[j];
 		}
 	}
 	for (int j = 0; j < 3; j++) {
-		mag_cal.span[j] = hi[j] - lo[j];
-		if (mag_cal.span[j] >= 25.0) wide++;
+		out_span[j] = hi[j] - lo[j];
+		if (out_span[j] >= 25.0) wide++;
+		mean[j] /= n;
 	}
 	if (wide < 3) {
-		mag_cal.why = "need_span";
-		return;
+		*out_why = "need_span";
+		return false;
 	}
 	/* center the coordinates at the sample mean for numerical conditioning */
-	double mean[3] = { 0, 0, 0 };
-	for (int i = 0; i < mag_cal.count; i++) {
-		for (int j = 0; j < 3; j++) mean[j] += mag_cal.pts[i][j];
-	}
-	for (int j = 0; j < 3; j++) mean[j] /= mag_cal.count;
-	for (int i = 0; i < mag_cal.count; i++) {
-		double px = mag_cal.pts[i][0] - mean[0];
-		double py = mag_cal.pts[i][1] - mean[1];
-		double pz = mag_cal.pts[i][2] - mean[2];
+	for (int i = 0; i < n; i++) {
+		const double *pt = mag_cal.pts[(base + i) % MAG_CAL_MAX];
+		double px = pt[0] - mean[0];
+		double py = pt[1] - mean[1];
+		double pz = pt[2] - mean[2];
 		double row[4] = { 2.0 * px, 2.0 * py, 2.0 * pz, 1.0 };
 		double rhs = px * px + py * py + pz * pz;
 
@@ -1310,39 +1311,83 @@ mag_cal_fit(void)
 		}
 	}
 	if (!mag_cal_solve_4x4(ata, sol)) {
-		mag_cal.why = "singular";
-		return;
+		*out_why = "singular";
+		return false;
 	}
 	bx = sol[0];
 	by = sol[1];
 	bz = sol[2];
 	r2 = sol[3] + bx * bx + by * by + bz * bz;
 	if (r2 <= 0) {
-		mag_cal.why = "neg_r2";
-		return;
+		*out_why = "neg_r2";
+		return false;
 	}
 	r = sqrt(r2);
+	*out_r = r;
 	if (r < 30.0 || r > 70.0) {
-		mag_cal.radius = r;
-		mag_cal.why = "bad_r";
-		return;
+		*out_why = "bad_r";
+		return false;
 	}
-	for (int i = 0; i < mag_cal.count; i++) {
-		double dx = (mag_cal.pts[i][0] - mean[0]) - bx;
-		double dy = (mag_cal.pts[i][1] - mean[1]) - by;
-		double dz = (mag_cal.pts[i][2] - mean[2]) - bz;
+	for (int i = 0; i < n; i++) {
+		const double *pt = mag_cal.pts[(base + i) % MAG_CAL_MAX];
+		double dx = (pt[0] - mean[0]) - bx;
+		double dy = (pt[1] - mean[1]) - by;
+		double dz = (pt[2] - mean[2]) - bz;
 		double err = sqrt(dx * dx + dy * dy + dz * dz) - r;
 
 		rms += err * err;
 	}
-	rms = sqrt(rms / mag_cal.count);
-	if (rms > 10.0) {
-		mag_cal.rms = rms;
+	rms = sqrt(rms / n);
+	*out_rms = rms;
+	if (rms > 8.0) {
+		*out_why = "bad_rms";
+		return false;
+	}
+	*out_bx = mean[0] + bx;
+	*out_by = mean[1] + by;
+	*out_bz = mean[2] + bz;
+	*out_why = "ok";
+	return true;
+}
+
+static void
+mag_cal_fit(void)
+{
+	double nbx = 0, nby = 0, nbz = 0, r = mag_cal.radius, rms = mag_cal.rms, span[3] = { 0 };
+	const char *why = "init";
+	bool ok = mag_cal_fit_recent(mag_cal.count, &nbx, &nby, &nbz, &r, &rms, span, &why);
+
+	if (!ok && mag_cal.count > 24 && (strcmp(why, "bad_rms") == 0 || strcmp(why, "bad_r") == 0)) {
+		double rbx = 0, rby = 0, rbz = 0, rr = 0, rrms = 0, rspan[3] = { 0 };
+		const char *rwhy = "init";
+
+		if (mag_cal_fit_recent(24, &rbx, &rby, &rbz, &rr, &rrms, rspan, &rwhy)) {
+			double tmp[24][3];
+			int base = (mag_cal.next - 24 + MAG_CAL_MAX) % MAG_CAL_MAX;
+
+			for (int i = 0; i < 24; i++) {
+				memcpy(tmp[i], mag_cal.pts[(base + i) % MAG_CAL_MAX], sizeof(tmp[i]));
+			}
+			memcpy(mag_cal.pts, tmp, sizeof(tmp));
+			mag_cal.count = 24;
+			mag_cal.next = 24;
+			nbx = rbx;
+			nby = rby;
+			nbz = rbz;
+			r = rr;
+			rms = rrms;
+			memcpy(span, rspan, sizeof(span));
+			why = "ok";
+			ok = true;
+		}
+	}
+	memcpy(mag_cal.span, span, sizeof(mag_cal.span));
+	if (!ok) {
 		mag_cal.radius = r;
-		mag_cal.why = "bad_rms";
+		mag_cal.rms = rms;
+		mag_cal.why = why;
 		return;
 	}
-	double nbx = mean[0] + bx, nby = mean[1] + by, nbz = mean[2] + bz;
 	if (mag_cal.valid) {
 		double bdiff = sqrt(pow(nbx - mag_cal.bias[0], 2) +
 		    pow(nby - mag_cal.bias[1], 2) + pow(nbz - mag_cal.bias[2], 2));
@@ -1446,7 +1491,7 @@ mag_cal_apply(double *x, double *y, double *z, uint64_t time, const struct hakio
 
 		enum gyro_state gyro = mag_gyro_state(ring, time, window);
 
-		if ((gyro == GYRO_STILL && jn > 4.0) || (gyro == GYRO_UNKNOWN && jn > 25.0)) {
+		if ((gyro == GYRO_STILL && jn > 8.0) || (gyro == GYRO_UNKNOWN && jn > 25.0)) {
 			mag_cal.jumps++;
 			if (mag_cal.valid) {
 				mag_cal.bias[0] += jx;
@@ -1466,8 +1511,8 @@ mag_cal_apply(double *x, double *y, double *z, uint64_t time, const struct hakio
 	mag_cal.have_prev = true;
 
 	/* Sliding ring buffer of well-separated points: always fits the recent sphere.
-	 * When already valid, skip adding points that jumped far outside the sphere so a multi-tick
-	 * offset shift never poisons the fit with two different DC offsets. */
+	 * Check separation only against the most recent 24 points so a full 64-point buffer
+	 * keeps sliding as the phone rotates instead of freezing on stale points. */
 	bool far = true;
 	if (mag_cal.valid) {
 		double cx = rx - mag_cal.bias[0];
@@ -1479,10 +1524,14 @@ mag_cal_apply(double *x, double *y, double *z, uint64_t time, const struct hakio
 		}
 	}
 	if (far) {
-		for (int i = 0; i < mag_cal.count; i++) {
-			double dx = rx - mag_cal.pts[i][0];
-			double dy = ry - mag_cal.pts[i][1];
-			double dz = rz - mag_cal.pts[i][2];
+		int recent = mag_cal.count < 24 ? mag_cal.count : 24;
+		int base = (mag_cal.next - recent + MAG_CAL_MAX) % MAG_CAL_MAX;
+
+		for (int i = 0; i < recent; i++) {
+			const double *pt = mag_cal.pts[(base + i) % MAG_CAL_MAX];
+			double dx = rx - pt[0];
+			double dy = ry - pt[1];
+			double dz = rz - pt[2];
 
 			if (dx * dx + dy * dy + dz * dz < 144.0) {
 				far = false;

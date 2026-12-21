@@ -99,6 +99,33 @@ int main(void) {
         assert(fabs(x - 50) < .01 && fabs(y) < .01 && fabs(z) < .01);
     }
     assert(mag_cal.jumps == jumps + 20);
+    /* Stationary <8 uT noise spike + gradual return must not ratchet bias. */
+    double bx0 = mag_cal.bias[0], by0 = mag_cal.bias[1], bz0 = mag_cal.bias[2];
+    int j0 = mag_cal.jumps;
+    clock_ns += 20000000;
+    for (int j = 0; j < 4; j++) ring.sample[1][j].time = clock_ns - (3-j)*20000000;
+    x = bx0 + 50 + 5.0; y = by0; z = bz0;
+    assert(mag_cal_apply(&x,&y,&z,clock_ns,&ring));
+    clock_ns += 20000000;
+    for (int j = 0; j < 4; j++) ring.sample[1][j].time = clock_ns - (3-j)*20000000;
+    x = bx0 + 50 + 2.0; y = by0; z = bz0;
+    assert(mag_cal_apply(&x,&y,&z,clock_ns,&ring));
+    clock_ns += 20000000;
+    for (int j = 0; j < 4; j++) ring.sample[1][j].time = clock_ns - (3-j)*20000000;
+    x = bx0 + 50; y = by0; z = bz0;
+    assert(mag_cal_apply(&x,&y,&z,clock_ns,&ring));
+    assert(mag_cal.jumps == j0 && fabs(mag_cal.bias[0] - bx0) < 1e-6);
+    /* A full 64-point buffer poisoned by an older bias must recover via recent-24 fit. */
+    for (int i = 0; i < 40; i++) mag_cal.pts[i][0] += 30.0;
+    ring.sample[1][3].v[2] = 0x3f800000;
+    for (int i = 0; i < 400; ++i) {
+        double a = i * .15, b = 1.4 * sin(.041 * i);
+        x = -207 + 45*cos(a)*cos(b); y = -11 + 45*sin(a)*cos(b); z = 287 + 45*sin(b);
+        clock_ns += 20000000;
+        for (int j = 0; j < 4; j++) ring.sample[1][j].time = clock_ns - (3-j)*20000000;
+        mag_cal_apply(&x,&y,&z,clock_ns,&ring);
+    }
+    assert(mag_cal.valid && mag_cal.rms < 2.0 && fabs(mag_cal.bias[0] - (-207)) < 2.0);
     ring.sample[1][3].v[2] = 0x3f800000;
     assert(mag_gyro_state(&ring,clock_ns,80000000) == GYRO_TURNING);
     assert(mag_gyro_state(&ring,clock_ns+100000000,80000000) == GYRO_UNKNOWN);
