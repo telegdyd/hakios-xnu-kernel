@@ -14,8 +14,8 @@
 #
 # Mesa's release archive is taken from $XNUDEPS/build/mesa when it is there, else fetched from
 # archive.mesa3d.org; either way it is checked against the hash below. The sources are unpacked and patched
-# again whenever a patch changes; the front end is copied in at every run, so an edit of tools/mesa/air is
-# always in the next build. Needs meson, ninja, bison, flex, python3 with venv (Mako and PyYAML go into a
+# again whenever a patch changes; the front end is synchronized by content on every run.
+# Needs rsync, meson, ninja, bison, flex, python3 with venv (Mako and PyYAML go into a
 # private environment), llvm-ar.
 set -euo pipefail
 VERSION=25.0.7
@@ -54,18 +54,18 @@ if [ ! -d mesa-$VERSION ] || [ "$(cat mesa-$VERSION/.hakios-patches 2>/dev/null)
 	done
 	echo "$STAMP" > mesa-$VERSION/.hakios-patches
 fi
-# ours: copied in at every run (freedreno-darwin.patch's meson names src/hakios-drm, so it has to be there
-# for the build to be set up, though nothing of it is compiled here)
-rm -rf mesa-$VERSION/src/compiler/air mesa-$VERSION/src/hakios-drm
-cp -r "$HERE/mesa/air" mesa-$VERSION/src/compiler/air
-cp -r "$HERE/mesa/hakios-drm" mesa-$VERSION/src/hakios-drm
+# No -t: give even a reverted edit a fresh timestamp. Only these two trees are ours.
+rsync -rlc --delete "$HERE/mesa/air/" mesa-$VERSION/src/compiler/air/
+rsync -rlc --delete "$HERE/mesa/hakios-drm/" mesa-$VERSION/src/hakios-drm/
 
 if [ ! -x venv/bin/python3 ]; then
 	python3 -m venv venv
 	venv/bin/pip -q install mako pyyaml packaging
 fi
 export PATH=$B/venv/bin:$PATH
-cat > cross-$IOS_ARCH.ini <<INI
+CROSS=cross-$IOS_ARCH.ini
+trap 'rm -f "$CROSS.tmp"' EXIT
+cat > "$CROSS.tmp" <<INI
 [binaries]
 c = ['$CC', '-arch', '$IOS_ARCH', '-isysroot', '$SDK', '-D_DARWIN_C_SOURCE']
 cpp = ['$CC++', '-arch', '$IOS_ARCH', '-isysroot', '$SDK', '-D_DARWIN_C_SOURCE', '-fuse-cxa-atexit']
@@ -85,16 +85,33 @@ endian = 'little'
 [properties]
 needs_exe_wrapper = true
 INI
+if ! cmp -s "$CROSS.tmp" "$CROSS"; then
+	mv "$CROSS.tmp" "$CROSS"
+fi
 # set up as the OpenGL build of the first generation was (softpipe and freedreno behind OSMesa), which is the
 # configuration known to set up on this target; only the compiler's archives are built from it
 BUILD=build-$IOS_ARCH
-[ -f $BUILD/build.ninja ] || meson setup $BUILD mesa-$VERSION --cross-file cross-$IOS_ARCH.ini --wrap-mode=nofallback \
+# Meson caches compiler detection. Reconfigure from scratch if the machine
+# file or compiler changes, even if the command path stayed the same.
+CONFIG=$({
+	hash256 "$CROSS" "$CC" "$CC++" "$SDK/SDKSettings.plist" &&
+	"$CC" --version &&
+	"$CC++" --version &&
+	llvm-ar --version &&
+	echo "${XNU_SDK_VERSION:-16.5}"
+} | hash256 | cut -d' ' -f1)
+if [ ! -f "$BUILD/build.ninja" ] || [ "$(cat "$BUILD/.hakios-config" 2>/dev/null)" != "$CONFIG" ]; then
+	setup=()
+	if [ -f "$BUILD/build.ninja" ]; then setup=(--wipe); fi
+	meson setup "${setup[@]}" "$BUILD" mesa-$VERSION --cross-file "$CROSS" --wrap-mode=nofallback \
 	--prefix=/hakios --libdir=lib --buildtype=release -Db_ndebug=true \
 	-Dplatforms= -Dgallium-drivers=softpipe,freedreno -Dfreedreno-kmds=msm -Dvulkan-drivers= -Dglx=disabled \
 	-Degl=disabled -Dgbm=disabled -Dosmesa=true -Dllvm=disabled -Dshared-glapi=enabled -Dgles1=disabled \
 	-Dgles2=enabled -Dopengl=true -Dzstd=disabled -Dxmlconfig=disabled -Dexpat=disabled -Dshader-cache=disabled \
 	-Dvalgrind=disabled -Dlibunwind=disabled -Dglvnd=disabled -Dvideo-codecs= -Dtools= -Dgallium-vdpau=disabled \
 	-Dgallium-va=disabled -Dgallium-xa=disabled -Dlmsensors=disabled -Dbuild-tests=false > meson-setup-$IOS_ARCH.log
+	echo "$CONFIG" > "$BUILD/.hakios-config"
+fi
 # the archives tools/compiler.mk links, in its order (MESA_ARCHIVE_PATHS of tools/kernels.mk)
 ARCHIVES="src/compiler/air/libair.a $(awk '/^MESA_ARCHIVE_PATHS *=/ { on = 1; next }
 	on { line = $0; more = line ~ /\\[ \t]*$/; sub(/\\[ \t]*$/, "", line); print line; if (!more) exit }' \
