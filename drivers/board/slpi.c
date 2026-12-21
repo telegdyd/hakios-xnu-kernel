@@ -699,11 +699,11 @@ step_image(void)
 /* ---- step 6: our SMP2P item --------------------------------------------------------------------- */
 
 static bool
-our_item_make(uint32_t partition)
+make_item(uint32_t partition, uint32_t partition_size, uint32_t id, const uint32_t *words, uint32_t bytes)
 {
 	struct smem_partition header;
 	struct smem_entry entry;
-	const uint32_t item_size = (sizeof(struct smp2p) + 7) & ~7u, need_bytes = sizeof(entry) + item_size;
+	const uint32_t item_size = (bytes + 7) & ~7u, need_bytes = sizeof(entry) + item_size;
 	uint32_t owner = ~0u, at;
 	bool made = false;
 
@@ -723,23 +723,28 @@ our_item_make(uint32_t partition)
 		lck_mtx_unlock(&hakios_smem_alloc_lock);
 		return false;
 	}
-	if (!smem_peek(partition, &header, sizeof(header)) || header.free_uncached > header.free_cached ||
+	if (!smem_peek(partition, &header, sizeof(header)) || header.size != partition_size ||
+	    header.free_uncached > header.free_cached ||
 	    header.free_cached > header.size) {
 		goto out;
 	}
 	for (at = sizeof(header); at < header.free_uncached;) {
 		if (!smem_peek(partition + at, &entry, sizeof(entry)) || entry.canary != SMEM_CANARY ||
-		    entry.item == cfg.smp2p_out || entry.size > header.size) {
+		    entry.item == id || (uint64_t)at + sizeof(entry) + entry.padding_header + entry.size > header.free_uncached) {
 			break;
 		}
 		at += sizeof(entry) + entry.padding_header + entry.size;
 	}
-	if (at != header.free_uncached || at + need_bytes > header.free_cached) {
+	if (at != header.free_uncached || need_bytes > header.free_cached - at) {
 		goto out;
 	}
-	smem_poke(partition + at, SMEM_CANARY | cfg.smp2p_out << 16);
+	/* Publish only after the entire record is initialized, including reserved words and padding. */
+	for (uint32_t i = 0; i < item_size; i += 4) {
+		smem_poke(partition + at + sizeof(entry) + i, words && i < bytes ? words[i / 4] : 0);
+	}
+	smem_poke(partition + at, SMEM_CANARY | id << 16);
 	smem_poke(partition + at + 4, item_size);
-	smem_poke(partition + at + 8, item_size - (uint32_t)sizeof(struct smp2p));
+	smem_poke(partition + at + 8, item_size - (uint32_t)bytes);
 	smem_poke(partition + at + 12, 0);
 	hakios_barrier();
 	smem_poke(partition + __offsetof(struct smem_partition, free_uncached), at + need_bytes);
@@ -751,18 +756,38 @@ out:
 	return made;
 }
 
+/* Android's Oplus sensor-devinfo publishes board data separately from the FastRPC registry.
+ * Only create an absent item. Leave any boot firmware's existing record untouched. */
+static void
+oplus_sensor_info(const uint32_t *words)
+{
+	struct hakios_smem area = smem_area();
+	struct smem_item found;
+	uint32_t cl, size, part = hakios_smem_partition(&area, SMEM_GLOBAL, SMEM_GLOBAL, &cl, &size);
+	const uint32_t bytes = HAKIOS_OPLUS_SENSOR_WORDS * sizeof(uint32_t);
+
+	if (part && hakios_smem_items_of(&area, part, cl, &found, 1, 130)) {
+		tell("slpi: Oplus SMEM 130 already present (%u bytes), unchanged\n", found.size);
+	} else if (part && make_item(part, size, 130, words, bytes)) {
+		tell("slpi: Oplus SMEM 130 published (%u bytes, light and proximity)\n", bytes);
+	} else {
+		tell("slpi: cannot publish Oplus SMEM 130\n");
+	}
+}
+
 static bool
 step_our_item(void)
 {
 	uint32_t cl = 0, sz = 0, part = slpi_smem_partition(&cl, &sz), name[4] = { 0 };
 	struct smp2p ours;
+	const uint32_t partition_size = sz;
 
 	if (part == 0) {
 		return false;
 	}
 	our_item = slpi_smem_item(cfg.smp2p_out, &sz);
 	if (our_item == 0 || sz < sizeof(ours)) {
-		if (!our_item_make(part)) {
+		if (!make_item(part, partition_size, cfg.smp2p_out, NULL, sizeof(ours))) {
 			tell("slpi: 6: failed to allocate SMP2P item %u\n", cfg.smp2p_out);
 			return false;
 		}
@@ -794,6 +819,9 @@ step_our_item(void)
 	smp2p_agreed = smp2p_restart_acks = smp2p_restart_acked = false;
 	need_ipcc();
 	wr(ipcc_base + IPCC_SEND, cfg.ipcc_client << 16 | IPCC_SMP2P);
+	if (hakios_board()->slpi.oplus_alsps) {
+		oplus_sensor_info(hakios_board()->slpi.oplus_alsps);
+	}
 	say("slpi: 6: SMP2P item %u ready at %#lx\n", cfg.smp2p_out, (unsigned long)cfg.smem_phys + our_item);
 	return true;
 }

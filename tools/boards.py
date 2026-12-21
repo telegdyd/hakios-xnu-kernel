@@ -161,7 +161,10 @@ CAMERA_SENSOR = {'name': (str, True), 'chip': (CAMERA_CHIPS, True), 'cci': ([int
                  'vana': (SUPPLY, False), 'vdig': (SUPPLY, False), 'vio': (SUPPLY, False), 'vaux': (SUPPLY, False),
                  'focus_motor': (FOCUS_MOTORS, False), 'focus_supply': (FOCUS_SUPPLY, False), 'upside_down': (bool, False)}
 CAMERA_SENSORS_MOST = 4         # (struct hakios_board's room)
+OPLUS_ALSPS = {'hardware': 4, 'light_features': 10, 'prox_register': 2, 'prox_parameters': 23}
+
 BOARD_SCHEMA = {
+    'oplus_alsps': {**{k: ([int], True) for k in OPLUS_ALSPS}, 'prox_type': (int, True)},
     '': {'name': (str, True), 'description': (str, True), 'soc': (str, True), 'features': ([str], True)},
     'backlight': {'type': (('dcs', 'soft', 'none'), True), 'panel_mode': (('command', 'video'), False),
                   'min': (int, False), 'max': (int, False), 'restore': (int, False), 'bytes': (int, False),
@@ -1311,6 +1314,15 @@ def load(problems=None):
             elif domains is not None and domains[0] != cpufreq.get('epss'):
                 problems.add(rel, f'soc.dtsi [cpufreq]: domains begins at {domains[0]:#x}, epss is {cpufreq["epss"]:#x}: '
                                   f'the same, the first group\'s block')
+        if 'oplus_alsps' in data:
+            alsps = data['oplus_alsps']
+            if 'slpi' not in soc:
+                problems.add(rel, '[oplus_alsps] needs [slpi] in soc.dtsi')
+            for key, count in OPLUS_ALSPS.items():
+                if len(alsps.get(key, [])) != count:
+                    problems.add(rel, f'[oplus_alsps] {key} needs {count} cells')
+            if any(v > 255 for v in alsps.get('hardware', [])):
+                problems.add(rel, '[oplus_alsps] hardware fields must fit in bytes')
         thermal = data.get('thermal')
         if thermal is not None:
             if 'cpufreq' in soc and 'floor_mhz' not in thermal:
@@ -1570,13 +1582,26 @@ def table_text(socs, boards):
                        f'.rmtfs_nav = {modem.get("rmtfs_nav", 0)} }},')
         slpi = soc.get('slpi')
         if slpi:
+            alsps_init = ''
+            if 'oplus_alsps' in board:
+                # Oplus SMEM 130. One reserved word, 12 vectors of {id, two 46-word sources},
+                # 8 algorithms of 21 words. Only populate source 0 for light and proximity.
+                a = board['oplus_alsps']
+                hw = int.from_bytes(bytes(a['hardware']), 'little')
+                light, prox = 1 + 3 * 93, 1 + 4 * 93
+                # Source = packed hardware bytes, 10 register words, 25 parameters, 10 features.
+                fields = {light: [3, hw], light + 12 + 6: [1001],  # default gold reset scale
+                          light + 37: a['light_features'], prox: [4, hw, 2, *a['prox_register']],
+                          prox + 12: a['prox_parameters'], prox + 37: [a['prox_type']]}
+                values = ', '.join(f'[{i}] = ' + ', '.join(map(str, v)) for i, v in fields.items())
+                alsps_init = ', .oplus_alsps = (const uint32_t [HAKIOS_OPLUS_SENSOR_WORDS]){ ' + values + ' }'
             out.append(f'\t\t.slpi = {{ .memory = {slpi["memory"]:#010x}, .memory_size = {slpi["memory_size"]:#x}, '
                        f'.pas = {slpi.get("pas", 12)}, .pid = {slpi.get("pid", 3)}, '
                        f'.ipcc_client = {slpi.get("ipcc_client", 4)}, '
                        f'.smp2p_in = {slpi.get("smp2p_in", 481)}, .smp2p_out = {slpi.get("smp2p_out", 430)}, '
                        f'.crash_item = {slpi.get("crash_item", 424)}, '
                        f'.fastrpc_stream = {slpi.get("fastrpc_stream", 0x541):#x}, '
-                       f'.fastrpc_iova = {slpi.get("fastrpc_iova", 0x80000000):#010x} }},')
+                       f'.fastrpc_iova = {slpi.get("fastrpc_iova", 0x80000000):#010x}{alsps_init} }},')
         rpmh = soc.get('rpmh')
         if rpmh:
             vgdsc = rpmh.get('videocc_gdsc', [])

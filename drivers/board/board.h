@@ -345,6 +345,7 @@ struct hakios_board {
 		uint8_t rmtfs_nav;              /* 1: the navigation side is let into that buffer as well */
 	} modem;
 
+#define HAKIOS_OPLUS_SENSOR_WORDS (1 + 12 * 93 + 8 * 21)
 	/* the sensor processor (soc: slpi { }, feature "sensors-slpi") */
 	struct {
 		uint32_t memory, memory_size;   /* its reserved memory (slpi_region) */
@@ -355,6 +356,7 @@ struct hakios_board {
 		uint32_t crash_item;            /* SMEM crash reason item (424) */
 		uint32_t fastrpc_stream;        /* apps SMMU stream for FastRPC (0x541) */
 		uint32_t fastrpc_iova;          /* base of FastRPC IOVA pool (0x80000000) */
+		const uint32_t *oplus_alsps;    /* optional SMEM 130, 12 physical and 8 algorithm records */
 	} slpi;
 
 	/* RPMh (soc: rpmh { }): the command database the firmware left, and this system's sequencer */
