@@ -581,7 +581,15 @@ SYSCTL_UINT(_kern_hakios, OID_AUTO, gpu_irq_fallbacks, CTLFLAG_RD | CTLFLAG_LOCK
 static uint32_t gPresentState;
 SYSCTL_UINT(_kern_hakios, OID_AUTO, fb_gpu_state, CTLFLAG_RD | CTLFLAG_LOCKED, &gPresentState, 0, "fb_gpu: the GPU's present set up");
 static uint32_t gPresentTotal;
-SYSCTL_UINT(_kern_hakios, OID_AUTO, fb_gpu_presents, CTLFLAG_RD | CTLFLAG_LOCKED, &gPresentTotal, 0, "fb_gpu: frames put on the panel by the GPU");
+SYSCTL_UINT(_kern_hakios, OID_AUTO, fb_gpu_presents, CTLFLAG_RD | CTLFLAG_LOCKED, &gPresentTotal, 0,
+    "fb_gpu: frames the GPU drew put on the panel (its copy, or the window server's frame fetched as it is: fb_scanout)");
+
+/* fb_scanout: a frame of the window server's, drawn by the GPU, shown by the display controller itself (MiniIOMobileFramebuffer.cpp) */
+extern "C" void
+hakios_gpu_present_scanned(void)
+{
+	OSIncrementAtomic((SInt32 *) &gPresentTotal);
+}
 
 /*
  * gpu-dcvs (board/adreno.c): the worker that has the GPU's speed follow its load, every 50 ms (250 ms while it idles at

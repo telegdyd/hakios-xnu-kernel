@@ -458,6 +458,7 @@ enum { kRefusedNoPanel, kRefusedBlack, kRefusedOffPanel, kRefusedNotGPUDrawn, kR
  */
 extern "C" bool hakios_display_flip_data(uint64_t * mdss, uint64_t * intf, uint64_t * splash_size);
 extern "C" bool hakios_display_flip_memory(uint64_t * base, uint64_t * size);
+extern "C" void hakios_gpu_present_scanned(void);    /* (BoardGPU.cpp: kern.hakios.fb_gpu_presents) */
 __attribute__((weak)) extern "C" void hakios_backlight_display(bool on);
 extern "C" void psci_smp_display(bool on);  /* arch/arm64/kernel/psci_smp.c */
 __attribute__((weak)) extern "C" bool hakios_display_hold(void);
@@ -3948,6 +3949,7 @@ IOMobileFramebuffer::flipToSurface(MiniIOSurface * s)
 		mdssWrite(MDP_INTR_CLEAR, MDP_INTR_INTF1_UNDERRUN);
 	}
 	fStatScanouts++;
+	hakios_gpu_present_scanned();
 	flipSurfaceSet(s);
 	flipCommit(FLIP_SURFACE, phys, videoFlush);
 }
