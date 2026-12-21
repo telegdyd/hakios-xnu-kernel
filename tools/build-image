@@ -191,9 +191,31 @@ def git(tree, *args, check=True):
     return done.stdout.strip()
 
 
-def clean_commit(tree, what):
+def checkout_status(tree, phase):
+    args = ['status', '--porcelain', '--untracked-files=normal']
+    if phase is None:
+        return git(tree, *args)
+
+    # Switching from Windows Git to Linux Git can make the latter re-read every
+    # tracked file across DrvFS. Keep the common checkout's index native to Windows.
+    phase['status_git'] = 'git'
+    if not (re.match(r'^/mnt/[a-z]/', str(tree)) and (tree / '.git').is_dir() and shutil.which('git.exe')):
+        return git(tree, *args)
+    try:
+        path = subprocess.check_output(['wslpath', '-w', str(tree)], text=True).rstrip('\n')
+        done = subprocess.run(['git.exe', '-C', path, '-c', 'core.fsmonitor=false',
+                               '-c', 'core.untrackedCache=false', *args], capture_output=True, text=True)
+    except (OSError, subprocess.CalledProcessError):
+        return git(tree, *args)  # No WSL interop. Still require a full status.
+    phase['status_git'] = 'git.exe'
+    if done.returncode:
+        die(f'git.exe status in {tree}: {done.stderr.strip()}')
+    return done.stdout.strip()
+
+
+def clean_commit(tree, what, *, windows_phase=None):
     """The commit of a checkout that has nothing uncommitted (and no file git does not know)."""
-    changes = git(tree, 'status', '--porcelain')
+    changes = checkout_status(tree, windows_phase)
     if changes:
         die(f'{what} ({tree}) has uncommitted changes; an image is built from commits only:\n' + changes)
     return git(tree, 'rev-parse', 'HEAD')
@@ -445,8 +467,8 @@ def run(options):
     if str(ROOT).startswith('/mnt/'):
         commits = {}
         for tree, label in ((ROOT, 'common'), (package, 'package')):
-            with timing.phase('source-' + label + '-status'):
-                commits[label] = clean_commit(tree, label)
+            with timing.phase('source-' + label + '-status') as phase:
+                commits[label] = clean_commit(tree, label, windows_phase=phase if label == 'common' else None)
                 if (tree / '.githooks').is_dir():
                     git(tree, 'config', 'core.hooksPath', '.githooks')
         mirror = Path(os.environ.get('HAKIOS_BUILD_TREE') or Path.home() / 'ncommon' / 'hakios')
