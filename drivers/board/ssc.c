@@ -1,4 +1,5 @@
 /*
+ * ssc_probe=1 logs unfiltered light, proximity and gesture lookups without binding them and briefly requests tilt and mag_cal events.
  * slpi=1 selects the dedicated sensor processor on negroni. Its router hosts the hub and FastRPC serves the registry.
  *
  * The phone's sensors, from Qualcomm's sensor hub (SSC, "Snapdragon Sensor Core"): boot-arg sensors=1, with the
@@ -70,12 +71,16 @@ extern void hakios_als_report(uint32_t millilux, const char *source);
 static LCK_GRP_DECLARE(ssc_lock_group, "hakios-ssc");
 static LCK_MTX_DECLARE(ssc_lock, &ssc_lock_group);       /* what the receive side writes and the rest reads */
 
+/* Diagnostic services have no slot in the motion ABI. */
+enum { PROBE_MAG = HAKIOS_MOTION_SENSORS, PROBE_TILT, PROBE_LIGHT, PROBE_PROX, PROBE_WAKE, PROBE_PICKUP, SSC_COUNT };
+static uint32_t probe_enabled;
+
 static const struct {
 	const char *type;               /* the hub's data type */
 	const char *name;               /* ours, for the log */
 	bool on_change;                 /* reports when its value changes (514), not at a rate (513) */
 	bool wakeup;                    /* suspend delivery: WAKEUP (0) vs NO_WAKEUP (1) */
-} kinds[HAKIOS_MOTION_SENSORS] = {
+} kinds[SSC_COUNT] = {
 	[HAKIOS_MOTION_ACCEL] = { "accel", "accelerometer", false, false },
 	[HAKIOS_MOTION_GYRO] = { "gyro", "gyroscope", false, false },
 	[HAKIOS_MOTION_MAG] = { "mag", "magnetometer", false, false },
@@ -83,6 +88,12 @@ static const struct {
 	[HAKIOS_MOTION_PROXIMITY] = { "proximity", "proximity sensor", true, false },
 	[HAKIOS_MOTION_STEPS] = { "pedometer", "step counter", true, false },
 	[HAKIOS_MOTION_PICKUP] = { "pickup", "pick-up gesture", true, true },
+	[PROBE_MAG] = { "mag_cal", "mag_cal", true, false },
+	[PROBE_TILT] = { "tilt", "tilt", true, false },
+	[PROBE_LIGHT] = { "ambient_light", "all ambient_light", true, false },
+	[PROBE_PROX] = { "proximity", "all proximity", true, false },
+	[PROBE_WAKE] = { "tilt_to_wake", "all tilt_to_wake", true, false },
+	[PROBE_PICKUP] = { "pickup", "all pickup", true, false },
 };
 
 static volatile bool display_on = true;
@@ -109,7 +120,7 @@ static struct {
 		bool told;              /* its attributes were said */
 		uint32_t raw_said;      /* its unknown events said in full so far */
 		char name[40], vendor[40];
-	} sensor[HAKIOS_MOTION_SENSORS];
+	} sensor[SSC_COUNT];
 	struct hakios_motion motion;
 	struct hakios_motion_ring ring;
 } ssc;
@@ -425,7 +436,7 @@ ask_lookup(const char *type, bool updates)
 	pb_tag(&p, 2, 0);
 	pb_varint(&p, updates ? 1 : 0);
 	pb_tag(&p, 3, 0);
-	pb_varint(&p, 1);                       /* the default one only */
+	pb_varint(&p, (updates || !probe_enabled) ? 1 : 0); /* one-shot probes include non-default sensors */
 	return p.overflow ? EMSGSIZE : ssc_request(SSC_LOOKUP_ID, SSC_LOOKUP_ID, MSG_LOOKUP, body, p.length);
 }
 
@@ -459,7 +470,7 @@ ask_stream(unsigned s, uint32_t rate_bits)
 static int
 sensor_of(uint64_t low, uint64_t high)
 {
-	for (unsigned s = 0; s < HAKIOS_MOTION_SENSORS; s++) {
+	for (unsigned s = 0; s < SSC_COUNT; s++) {
 		if (ssc.sensor[s].found && ssc.sensor[s].low == low && ssc.sensor[s].high == high) {
 			return (int)s;
 		}
@@ -511,9 +522,12 @@ lookup_event(const uint8_t *data, size_t length)
 			tell("ssc: lookup \"%s\": %u sensor(s)%s\n", name, ids, ids ? "" : " (none)");
 		}
 	}
-	for (unsigned s = 0; s < HAKIOS_MOTION_SENSORS && type != NULL; s++) {
+	for (unsigned s = 0; s < (probe_enabled ? SSC_COUNT : HAKIOS_MOTION_SENSORS) && type != NULL; s++) {
 		bool match = strlen(kinds[s].type) == type_length && memcmp(kinds[s].type, type, type_length) == 0;
 
+		if (probe_enabled && (s == HAKIOS_MOTION_LIGHT || s == HAKIOS_MOTION_PROXIMITY || s == HAKIOS_MOTION_PICKUP)) {
+			continue;
+		}
 		if (!match && s == HAKIOS_MOTION_PICKUP && type_length == 12 && memcmp("tilt_to_wake", type, 12) == 0) {
 			match = true;
 		}
@@ -613,7 +627,11 @@ attributes_event(unsigned s, const uint8_t *data, size_t length)
 
 					while (pr_field(&e, &f3, &w3, &x3, &b3, &m3)) {
 						if (f3 == 4 && w3 == 1) {
-							single_shot = x3 == 2 ? single_shot | 1u << s : single_shot & ~(1u << s);
+							if (s >= HAKIOS_MOTION_SENSORS) {
+								tell("ssc: probe %s mode=%llu\n", kinds[s].name, x3);
+							} else {
+								single_shot = x3 == 2 ? single_shot | 1u << s : single_shot & ~(1u << s);
+							}
 						}
 					}
 				}
@@ -809,7 +827,13 @@ report(const uint8_t *data, size_t length)
 			ssc.events++;
 			if (low == SSC_LOOKUP_ID && high == SSC_LOOKUP_ID && message == EVENT_LOOKUP && body != NULL) {
 				lookup_event(body, body_length);
-			} else if ((s = sensor_of(low, high)) >= 0 && body != NULL) {
+			} else if ((s = sensor_of(low, high)) >= (int)HAKIOS_MOTION_SENSORS) {
+				if (message == EVENT_ATTRIBUTES && body != NULL) {
+					attributes_event((unsigned)s, body, body_length);
+				} else {
+					say_raw((unsigned)s, (uint32_t)message, body, body_length);
+				}
+			} else if (s >= 0 && body != NULL) {
 				if (s == HAKIOS_MOTION_PICKUP && message != EVENT_CONFIG && message != EVENT_ATTRIBUTES && message != 1022) {
 					gesture_event((unsigned)s, (uint32_t)message, hub_time, body, body_length);
 				} else if (message == EVENT_PROXIMITY && s == HAKIOS_MOTION_PROXIMITY) {
@@ -1031,7 +1055,7 @@ static void
 ssc_thread(__unused void *parameter, __unused wait_result_t result)
 {
 	unsigned found = 0, round = 0;
-	uint32_t generation = 0;
+	uint32_t generation = 0, queried = 0, subscribed = 0;
 	struct stream_watch watch[HAKIOS_MOTION_SENSORS] = { 0 };
 	uint64_t last_said = 0, last_lookup = 0;
 
@@ -1046,7 +1070,7 @@ ssc_thread(__unused void *parameter, __unused wait_result_t result)
 		if (generation != ssc.generation) {
 			generation = ssc.generation;
 			bzero(watch, sizeof(watch));
-			found = round = 0;
+			found = round = queried = subscribed = 0;
 			last_lookup = 0;
 		}
 		lck_mtx_unlock(&ssc_lock);
@@ -1059,7 +1083,12 @@ ssc_thread(__unused void *parameter, __unused wait_result_t result)
 			round++;
 			/* Probe vendor names once after registry startup. A tilt need not be a pickup,
 			 * and a rear light sensor must not drive the display. Log IDs without binding. */
-			if (round == 5) {
+			if (probe_enabled && (round == 5 || round == 8 || round == 12)) {
+				for (unsigned s = PROBE_MAG; s < SSC_COUNT; s++) {
+					ask_lookup(kinds[s].type, false);
+				}
+			}
+			if (round == 5 && !probe_enabled) {
 				if (!ssc.sensor[HAKIOS_MOTION_LIGHT].found) {
 					ask_lookup("als", false);
 				}
@@ -1072,6 +1101,9 @@ ssc_thread(__unused void *parameter, __unused wait_result_t result)
 				ask_lookup("mag_cal", false);
 			}
 			for (unsigned s = 0; s < HAKIOS_MOTION_SENSORS; s++) {
+				if (probe_enabled && (s == HAKIOS_MOTION_LIGHT || s == HAKIOS_MOTION_PROXIMITY || s == HAKIOS_MOTION_PICKUP)) {
+					continue;
+				}
 				if (!(ssc.motion.found & (1u << s))) {
 					ask_lookup(kinds[s].type, true);
 					if (s == HAKIOS_MOTION_PICKUP && round >= 2) {
@@ -1093,6 +1125,30 @@ ssc_thread(__unused void *parameter, __unused wait_result_t result)
 				tell("ssc: the %s is there (after %u s)\n", kinds[s].name, round * 5);
 			}
 		}
+		/* Keep diagnostic requests off the receive thread. Stop after the test window. */
+		for (unsigned s = PROBE_MAG; probe_enabled && s < SSC_COUNT; s++) {
+			uint32_t bit = 1u << s;
+			lck_mtx_lock(&ssc_lock);
+			bool ready = ssc.sensor[s].found && generation == ssc.generation;
+			uint64_t low = ssc.sensor[s].low, high = ssc.sensor[s].high;
+			lck_mtx_unlock(&ssc_lock);
+			if (!ready) {
+				continue;
+			}
+			if (!(queried & bit)) {
+				if (!ask_attributes(s)) {
+					queried |= bit;
+				}
+			} else if (s <= PROBE_TILT && round < 9 && !(subscribed & bit)) {
+				if (!ask_stream(s, 0)) {
+					subscribed |= bit;
+					tell("ssc: probe %s started\n", kinds[s].name);
+				}
+			} else if (round >= 9 && (subscribed & bit) && !ssc_request(low, high, MSG_DISABLE, NULL, 0)) {
+				subscribed &= ~bit;
+				tell("ssc: probe %s stopped\n", kinds[s].name);
+			}
+		}
 		follow_wanted(watch);
 		if (last_said == 0 || now_ns() - last_said > 60000000000ull) {
 			say_state(last_said == 0 ? "the first word" : "now");
@@ -1100,8 +1156,8 @@ ssc_thread(__unused void *parameter, __unused wait_result_t result)
 		}
 		sleep_ms(100);
 	}
-	for (unsigned s = 0; s < HAKIOS_MOTION_SENSORS && ssc.peer != 0; s++) {
-		if ((active >> s) & 1) {
+	for (unsigned s = 0; s < SSC_COUNT && ssc.peer != 0; s++) {
+		if (((active | subscribed) >> s) & 1) {
 			ssc_request(ssc.sensor[s].low, ssc.sensor[s].high, MSG_DISABLE, NULL, 0);
 		}
 	}
@@ -1127,6 +1183,7 @@ hakios_ssc_dsp_up_ex(const struct hakios_qrtr_ops *transport, bool from_slpi)
 	if (transport == NULL || ssc.runs) {
 		return;
 	}
+	PE_parse_boot_argn("ssc_probe", &probe_enabled, sizeof(probe_enabled));
 	ssc.transport = transport;
 	ssc.port = transport->open(ssc_receive, ssc_server, NULL);
 	if (ssc.port == NULL || transport->lookup(ssc.port, QMI_SSC, 1, 0) != 0) {

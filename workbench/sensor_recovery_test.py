@@ -29,7 +29,7 @@ static uint64_t now_ns(void) { return clock_ns; }
 static int starts, stops, transport_error;
 typedef struct { unsigned numer, denom; } mach_timebase_info_data_t;
 static void mach_timebase_info(mach_timebase_info_data_t *b) { b->numer = b->denom = 1; }
-""" + ssc[ssc.index("static const struct {"):ssc.index("static void say_raw")] + \
+""" + ssc[ssc.index("enum { PROBE_MAG"):ssc.index("static void say_raw")] + \
     ssc[ssc.index("static void\nssc_server"):ssc.index("/* ---- the thread")] + \
     ssc[ssc.index("struct stream_watch"):ssc.index("static void\nssc_thread")] + \
     inject[inject.index("#define MAG_CAL_MAX"):inject.index("static void\nmag_cal_dump")] + \
