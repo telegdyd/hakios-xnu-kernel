@@ -108,21 +108,38 @@ IOS_LIBS     += $(ARCTURUS_ENGINE_IOS_MESA_LIBS)
 # the compiled-stage cache's key (src/cache_build.cpp): what the compiler is made of -- the objects that make a stage
 # and the Mesa archives linked in -- and not when it was built, so that a cache kept on the phone across boots
 # (var_store) and the image's seeded stages outlive a rebuild of the plug-in that changed nothing of the compiler
-IOS_CACHE_INPUTS = compiler.o link.o texture.o $(abspath $(wildcard $(filter %.a,$(ARCTURUS_ENGINE_IOS_MESA_LIBS))))
+IOS_ARCHIVES = $(filter %.a,$(ARCTURUS_ENGINE_IOS_MESA_LIBS))
+IOS_CACHE_INPUTS = $(addprefix out/ios/obj/,compiler.o link.o texture.o) $(IOS_ARCHIVES)
 endif
 
-out/ios/libarcturus-engine.a: $(CORE) src/fake_gpu.cpp src/iokit_transport.cpp src/cache_build.cpp $(wildcard include/arcturus-engine/*.hpp) $(TABLES)
-	@mkdir -p out/ios/obj
-	cd out/ios/obj && for f in $(CORE) src/fake_gpu.cpp src/iokit_transport.cpp; do \
-		$(IOS_CXX) $(IOS_CXXFLAGS) -I../../../include -c ../../../$$f || exit 1; done
-	cd out/ios/obj && $(IOS_CXX) $(IOS_CXXFLAGS) -I../../../include $(if $(strip $(MESA)),-DARCTURUS_ENGINE_CACHE_BUILD="\"$$(cat $(IOS_CACHE_INPUTS) \
-		| (sha256sum 2>/dev/null || shasum -a 256) | cut -c1-24)\"") -c ../../../src/cache_build.cpp
-	rm -f $@ && $(IOS_AR) $@ out/ios/obj/*.o
+IOS_OBJECTS := $(sort $(patsubst src/%.cpp,out/ios/obj/%.o,$(HOST) src/iokit_transport.cpp))
+# Track the command as well as headers (including Mesa's -isystem headers).
+# Keep the stamp's mtime stable on identical builds.
+.PHONY: check-ios-config
+out/ios/obj/config: check-ios-config
+	@mkdir -p $(@D)
+	@printf '%s\n' '$(IOS_CXX)' '$(IOS_CXXFLAGS)' '$(IOS_AR)' '$(IOS_LIBS)' '$(IOS_OBJECTS)' > $@.tmp
+	@$(IOS_CXX) --version >> $@.tmp
+	@if test -n "$(strip $(MESA))" && test -f "$(IOS_MESA_BUILD)/.hakios-config"; then \
+		cat "$(IOS_MESA_BUILD)/.hakios-config" "$(IOS_MESA_SRC)/.hakios-patches" >> $@.tmp; fi
+	@if cmp -s $@.tmp $@; then rm -f $@.tmp; else mv $@.tmp $@; fi
+
+out/ios/obj/%.o: src/%.cpp out/ios/obj/config Makefile
+	$(IOS_CXX) $(IOS_CXXFLAGS) -Iinclude -MD -MP -c $< -o $@
+
+out/ios/obj/cache_build.o: src/cache_build.cpp $(IOS_CACHE_INPUTS) out/ios/obj/config Makefile
+	$(IOS_CXX) $(IOS_CXXFLAGS) -Iinclude -MD -MP $(if $(strip $(MESA)),-DARCTURUS_ENGINE_CACHE_BUILD="\"$$(cat $(IOS_CACHE_INPUTS) \
+		| (sha256sum 2>/dev/null || shasum -a 256) | cut -c1-24)\"") -c $< -o $@
+
+-include $(IOS_OBJECTS:.o=.d) out/ios/arcturus-engine-probe.d
+
+out/ios/libarcturus-engine.a: $(IOS_OBJECTS)
+	rm -f $@ && $(IOS_AR) $@ $(IOS_OBJECTS)
 
 # (and the front end's archive, as the host tests: a probe linked before the front end changed tests the old one)
 out/ios/arcturus-engine-probe: tools/probe.cpp out/ios/libarcturus-engine.a $(wildcard validation/fixtures/*.hpp validation/fixtures/a730/*.hpp) \
-		$(if $(strip $(MESA)),$(IOS_MESA_BUILD)/src/compiler/air/libair.a)
-	$(IOS_CXX) $(IOS_CXXFLAGS) -Iinclude -o $@ tools/probe.cpp out/ios/libarcturus-engine.a $(IOS_LIBS) \
+		$(IOS_ARCHIVES)
+	$(IOS_CXX) $(IOS_CXXFLAGS) -Iinclude -MD -MP -MF $@.d -MT $@ -o $@ tools/probe.cpp out/ios/libarcturus-engine.a $(IOS_LIBS) \
 		-framework IOKit -framework CoreFoundation -framework IOSurface
 
 # render_test on the phone, the fake GPU as on the host: the same encoding timed on both processors
