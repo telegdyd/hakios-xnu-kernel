@@ -720,7 +720,13 @@ static TUNABLE_WRITEABLE(uint32_t, gFlip, "fb_flip", 1);
 static TUNABLE_WRITEABLE(uint32_t, gVideo, "fb_video", 1);
 SYSCTL_UINT(_kern_hakios, OID_AUTO, fb_video, CTLFLAG_RW | CTLFLAG_LOCKED, &gVideo, 0,
     "fb_video: video layers shown by the display controller");
-static uint32_t gVideoState, gVideoFrames;
+static uint32_t gVideoState, gVideoFrames, gLayerDirect, gLayerBatch, gLayerMixed;
+SYSCTL_UINT(_kern_hakios, OID_AUTO, fb_layer_direct, CTLFLAG_RD | CTLFLAG_LOCKED, &gLayerDirect, 0,
+    "full-screen surfaces scanned directly over RGB underlays");
+SYSCTL_UINT(_kern_hakios, OID_AUTO, fb_layer_batch, CTLFLAG_RD | CTLFLAG_LOCKED, &gLayerBatch, 0,
+    "frames with multiple disjoint overlays copied together");
+SYSCTL_UINT(_kern_hakios, OID_AUTO, fb_layer_mixed, CTLFLAG_RD | CTLFLAG_LOCKED, &gLayerMixed, 0,
+    "frames with overlapping overlays blended after the GPU copy");
 SYSCTL_UINT(_kern_hakios, OID_AUTO, fb_video_state, CTLFLAG_RD | CTLFLAG_LOCKED, &gVideoState, 0,
     "fb_video: 0 not tried, 1 ready, 2 no room, 3 the mixers not as expected");
 SYSCTL_UINT(_kern_hakios, OID_AUTO, fb_video_frames, CTLFLAG_RD | CTLFLAG_LOCKED, &gVideoFrames, 0,
@@ -807,16 +813,18 @@ SYSCTL_UINT(_kern_hakios, OID_AUTO, fb_scanout, CTLFLAG_RW | CTLFLAG_LOCKED, &gS
 static uint32_t gFlipState;
 static const uint8_t * volatile gScreenBase;   /* the fb_flip buffer the controller reads (NULL: the panel's own memory) */
 static volatile uint32_t gScreenRowBytes;
-/* ... and the underlay the controller shows under it (underTake), for kern.hakios.screen to lay the frame over */
-static struct {
-	const uint8_t * pixels;         /* NULL: none */
-	uint32_t        pitch, sw, sh, dx, dy, dw, dh;
-} volatile gScreenUnder;
-/* ... or the window server's surface the controller shows itself, stretched to the panel (fb_scanout; pixels NULL: none) */
-static struct {
-	const uint8_t * pixels;         /* (the piece's memory is never given back: a surface let go meanwhile is still readable) */
-	uint32_t        pitch, width, height;
-} volatile gScreenSurface;
+/* Snapshot the plane addresses and geometry together. Their reserved memory stays mapped
+ * even if another frame replaces this one while sysctl copies rows out. */
+struct ScreenPlanes {
+	const uint8_t * frame;
+	uint32_t pitch, width, height;
+	const uint8_t * under;
+	uint32_t stride, sx, sy, sw, sh, dx, dy, dw, dh, chroma, chromaPitch;
+	bool full;
+};
+static ScreenPlanes gScreen;
+static LCK_SPIN_DECLARE(gScreenLock, &gFrameHistoryGroup);
+
 /*
  * Whether a layer the window server detaches to the display (an app's full-screen Metal layer under its frame, a video)
  * is put together by the GPU and the display controller here (fb_gpu on a board with display-flip): 1, and libhakios
@@ -1244,10 +1252,11 @@ public:
 	    struct MiniIOSurfacePresentVideo * v);
 	bool underTake(const struct MiniIOSurfacePresentLayer * l, int target, struct MiniIOSurfacePresentVideo * v);
 	uint32_t videoProgram(int buffer);
+	void publishScreen(int buffer, MiniIOSurface * surface);
 	void presenter(void);
 	static void presenterMain(void * self, wait_result_t result);
 	void reportFrameTimes(void);
-	void drawLayer(MiniIOSurface * s, const int32_t * src, const int32_t * dst);
+	void drawLayer(MiniIOSurface * s, const int32_t * src, const int32_t * dst, uint8_t * flip = NULL);
 	bool drawYUV(MiniIOSurface * s, const int32_t * src, const int32_t * dst);
 	void drawRows(const struct RowJob * job, int32_t y0, int32_t y1, uint32_t * blendRow);
 	void drawShare(const struct RowJob * job, unsigned share, uint32_t * blendRow);
@@ -2321,6 +2330,8 @@ sample_at(int64_t i, int64_t in, int64_t out)
  * out between N of them, each with rows of its own and a row of blending of its own.
  */
 struct RowJob {
+	uint8_t *       output;
+	uint32_t        pitch;
 	const uint8_t * pixels;
 	uint32_t        stride;
 	int32_t         sx, sy, sw, sh, px0, py0, px1, py1, cx0, cx1;
@@ -2346,7 +2357,7 @@ IOMobileFramebuffer::drawRows(const RowJob * job, int32_t y0, int32_t y1, uint32
 		if (y < 0 || (uint32_t) y >= fPanelHeight) {
 			continue;
 		}
-		to = (uint32_t *) ((fBackBuffer ? fBackBuffer : fBase) + (size_t) y * fRowBytes);
+		to = (uint32_t *) (job->output + (size_t) y * job->pitch);
 		if (job->unscaled) {
 			/* not scaled at all */
 			if (job->over) {
@@ -2674,6 +2685,26 @@ panelSpan(int32_t at, int32_t length, uint32_t display, uint32_t panel, int32_t 
 	return true;
 }
 
+static inline uint32_t
+yuvPixel(uint8_t luma, const uint8_t * uv, bool video)
+{
+	int32_t yv = luma, cb = uv[0] - 128, cr = uv[1] - 128;
+	int32_t r, g, b;
+
+	if (video) {
+		yv = (yv - 16) * 298 >> 8;
+		cb = cb * 255 / 224;
+		cr = cr * 255 / 224;
+	}
+	r = yv + (359 * cr >> 8);
+	g = yv - ((88 * cb + 183 * cr) >> 8);
+	b = yv + (454 * cb >> 8);
+	r = r < 0 ? 0 : r > 255 ? 255 : r;
+	g = g < 0 ? 0 : g > 255 ? 255 : g;
+	b = b < 0 ? 0 : b > 255 ? 255 : b;
+	return 0xff000000u | (uint32_t) r << 16 | (uint32_t) g << 8 | (uint32_t) b;
+}
+
 /*
  * fb_yuv: a rectangle of a two-plane YCbCr surface ('420f' full range, '420v' video range: luma, then interleaved
  * Cb Cr at half size each way) on the screen, by nearest neighbour, on this thread, BT.601 as CoreVideo's camera
@@ -2744,21 +2775,7 @@ IOMobileFramebuffer::drawYUV(MiniIOSurface * s, const int32_t * src, const int32
 		for (int32_t x = px0 > 0 ? px0 : 0; x < px1 && (uint32_t) x < fPanelWidth; x++) {
 			const int32_t column = sx + (int32_t) ((int64_t) (x - px0) * sw / (px1 - px0));
 			const int32_t c2 = (column / 2 < (int32_t) chroma->width ? column / 2 : (int32_t) chroma->width - 1) * 2;
-			int32_t yv = yl[column], cb = cl[c2] - 128, cr = cl[c2 + 1] - 128;
-			int32_t r, g, b;
-
-			if (video) {
-				yv = (yv - 16) * 298 >> 8;
-				cb = cb * 255 / 224;
-				cr = cr * 255 / 224;
-			}
-			r = yv + (359 * cr >> 8);
-			g = yv - ((88 * cb + 183 * cr) >> 8);
-			b = yv + (454 * cb >> 8);
-			r = r < 0 ? 0 : r > 255 ? 255 : r;
-			g = g < 0 ? 0 : g > 255 ? 255 : g;
-			b = b < 0 ? 0 : b > 255 ? 255 : b;
-			to[x] = 0xff000000u | (uint32_t) r << 16 | (uint32_t) g << 8 | (uint32_t) b;
+			to[x] = yuvPixel(yl[column], cl + c2, video);
 		}
 	}
 	return true;
@@ -2770,7 +2787,7 @@ IOMobileFramebuffer::drawYUV(MiniIOSurface * s, const int32_t * src, const int32
  * step, bilinear (or nearest neighbour: fb_filter=0).
  */
 void
-IOMobileFramebuffer::drawLayer(MiniIOSurface * s, const int32_t * src, const int32_t * dst)
+IOMobileFramebuffer::drawLayer(MiniIOSurface * s, const int32_t * src, const int32_t * dst, uint8_t * flip)
 {
 	int32_t sx = src[0], sy = src[1], sw = src[2], sh = src[3];
 	int32_t dx = dst[0], dy = dst[1], dw = dst[2], dh = dst[3];
@@ -2789,7 +2806,8 @@ IOMobileFramebuffer::drawLayer(MiniIOSurface * s, const int32_t * src, const int
 		dw = (int32_t) fWidth;
 		dh = (int32_t) fHeight;
 	}
-	if (sx < 0 || sy < 0 || (uint32_t) (sx + sw) > s->info.width || (uint32_t) (sy + sh) > s->info.height) {
+	if (sx < 0 || sy < 0 || (int64_t) sx + sw > s->info.width || (int64_t) sy + sh > s->info.height ||
+	    (int64_t) sx + sw > INT32_MAX || (int64_t) sy + sh > INT32_MAX) {
 		return;
 	}
 	/* (the rows read are in the surface's memory: its last row's last pixel, four bytes a pixel, is) */
@@ -2848,6 +2866,8 @@ IOMobileFramebuffer::drawLayer(MiniIOSurface * s, const int32_t * src, const int
 			fColumn[x] = (uint32_t) (sx + (int64_t) (x - px0) * sw / (px1 - px0));
 		}
 	}
+	job.output = flip ? flip : (fBackBuffer ? fBackBuffer : fBase);
+	job.pitch = flip ? fFlipRowBytes : fRowBytes;
 	job.pixels = s->pixels();
 	job.stride = s->info.bytesPerRow;
 	job.sx = sx;
@@ -2864,8 +2884,8 @@ IOMobileFramebuffer::drawLayer(MiniIOSurface * s, const int32_t * src, const int
 	job.cy1 = cy1;
 	job.filter = filter;
 	job.unscaled = px1 - px0 == sw && py1 - py0 == sh && px0 >= 0 && (uint32_t) px1 <= fPanelWidth;
-	job.target = fComposing ? 0 : fScanTarget;      /* (into RAM: no readout to keep pace with until the copy) */
-	job.over = fOver;
+	job.target = (flip || fComposing) ? 0 : fScanTarget;      /* (into RAM: no readout to keep pace with until the copy) */
+	job.over = flip != NULL || fOver;
 	if (fThreads <= 1 || fDiff || fHelpersStarted + 1 < fThreads) {
 		drawRows(&job, cy0, cy1, fBlendRow);
 		return;
@@ -3044,16 +3064,46 @@ surfaceHolds(const MiniIOSurface * s, uint64_t rows, uint64_t columns)
 	return (uint64_t) s->info.offset + (rows - 1) * s->info.bytesPerRow + columns * 4 <= s->info.allocSize;
 }
 
-/*
- * fb_gpu: the frame's layers onto the panel by the GPU, all of them or none (then the processors draw it, show()). The
- * rectangles are drawLayer()'s; a layer partly off the panel is not cut here, the processors draw that frame. A surface
- * no submission has named (drawn == 0) is one the processor drew: what it wrote may be in its cache yet, not in memory.
- */
+/* The blitter takes integer source edges. Keep fractional cuts on drawLayer's original sampling grid. */
+static bool
+clipAxis(int32_t & start, int32_t & size, int32_t at, int32_t length, uint32_t display, int64_t & lo, int64_t & hi,
+    uint32_t panel)
+{
+	int64_t left = lo < 0 ? -(int64_t) at * size : 0;
+	int64_t right = hi > panel ? ((int64_t) at + length - display) * size : 0;
+
+	if (left % length || right % length) {
+		return false;
+	}
+	start += (int32_t) (left / length);
+	size -= (int32_t) ((left + right) / length);
+	lo = lo < 0 ? 0 : lo;
+	hi = hi > panel ? panel : hi;
+	return size > 0;
+}
+
+/* The 2D engine copies, so only disjoint rectangles can share its transparent foreground. */
+static unsigned
+copyPrefix(const MiniIOSurfacePresentLayer * layers, unsigned count)
+{
+	for (unsigned i = 1; i < count; i++) {
+		const MiniIOSurfacePresentLayer & a = layers[i];
+		for (unsigned j = 0; j < i; j++) {
+			const MiniIOSurfacePresentLayer & b = layers[j];
+			if (a.dx < b.dx + b.dw && b.dx < a.dx + a.dw && a.dy < b.dy + b.dh && b.dy < a.dy + a.dh) {
+				return i;
+			}
+		}
+	}
+	return count;
+}
+
 bool
 IOMobileFramebuffer::showOnGPU(const uint8_t * swap, MiniIOSurface ** surfaces, int * target)
 {
 	bool full = false, black = false;
 	struct MiniIOSurfacePresentLayer layers[SWAP_LAYERS];
+	unsigned index[SWAP_LAYERS];
 	uint32_t set = swapWord(swap, SWAP_LAYERS_SET);
 	unsigned count = 0;
 	uint32_t fence;
@@ -3126,7 +3176,8 @@ IOMobileFramebuffer::showOnGPU(const uint8_t * swap, MiniIOSurface ** surfaces, 
 			dw = (int32_t) fWidth;
 			dh = (int32_t) fHeight;
 		}
-		if (sx < 0 || sy < 0 || (uint32_t) (sx + sw) > s->info.width || (uint32_t) (sy + sh) > s->info.height ||
+		if (sx < 0 || sy < 0 || (int64_t) sx + sw > s->info.width || (int64_t) sy + sh > s->info.height ||
+		    (int64_t) sx + sw > INT32_MAX || (int64_t) sy + sh > INT32_MAX ||
 		    !surfaceHolds(s, (uint32_t) (sy + sh), (uint32_t) (sx + sw))) {
 			continue;
 		}
@@ -3138,7 +3189,8 @@ IOMobileFramebuffer::showOnGPU(const uint8_t * swap, MiniIOSurface ** surfaces, 
 		if (qx1 <= qx0 || qy1 <= qy0 || qx1 <= 0 || qy1 <= 0 || qx0 >= fPanelWidth || qy0 >= fPanelHeight) {
 			continue;                       /* (nothing of it on the panel) */
 		}
-		if (qx0 < 0 || qy0 < 0 || qx1 > fPanelWidth || qy1 > fPanelHeight) {
+		if (!clipAxis(sx, sw, dx, dw, fWidth, qx0, qx1, fPanelWidth) ||
+		    !clipAxis(sy, sh, dy, dh, fHeight, qy0, qy1, fPanelHeight)) {
 			fStatRefused[kRefusedOffPanel]++;
 			return false;
 		}
@@ -3151,6 +3203,7 @@ IOMobileFramebuffer::showOnGPU(const uint8_t * swap, MiniIOSurface ** surfaces, 
 			PE_initialize_console(NULL, kPEGraphicsMode);
 			PE_initialize_console(NULL, kPEReleaseScreen);
 		}
+		index[count] = layer;
 		layers[count].surface = s;
 		layers[count].sx = (uint32_t) sx;
 		layers[count].sy = (uint32_t) sy;
@@ -3167,45 +3220,44 @@ IOMobileFramebuffer::showOnGPU(const uint8_t * swap, MiniIOSurface ** surfaces, 
 		fStatRefused[kRefusedNothing]++;
 		return false;
 	}
-	/*
-	 * Four-byte layers over one another: each one above the first goes over what is under it by its alpha
-	 * (premultiplied, as CoreAnimation renders them), and the 2D engine only copies. The window server hands a program's
-	 * own full-screen Metal surface to the display as the bottom layer and its own frame of everything else, with a
-	 * transparent hole where that surface shows, above it (Photos' grid: surface 828x1792 under backboardd's frame);
-	 * copied, the hole was black over the grid and only the frame's blurs, sampled from the surface, showed it. The
-	 * processors lay such a frame's layers by their alpha (show()).
-	 */
-	/*
-	 * Two of them: the bottom one (the program's surface) is an underlay of the display controller's -- copied by the
-	 * GPU into its video memory, scaled by a VIG pipe under the frame -- and the frame over it is blended by the mixers by
-	 * its alpha, as a video under it is (underTake()). Otherwise, or when that cannot be, the processors lay them.
-	 */
+	/* The bottom RGB surface or the YUV plane goes to VIG2/3. The other pipes carry the
+	 * premultiplied foreground. Only extend this path to display-space BGRA. */
 	bool under = false;
-
-	if (count == 2 && video == NULL && *target >= 0 && gVideo && underTake(&layers[0], *target, &v)) {
+	if (count > 1 || video != NULL) {
+		for (unsigned i = 0; i < count; i++) {
+			uint32_t fmt = layers[i].surface->info.pixelFormat;
+			if (fmt != 0 && fmt != FOURCC('B', 'G', 'R', 'A')) {
+				fStatRefused[kRefusedStacked]++;
+				return false;
+			}
+		}
+	}
+	if (count >= 2 && video == NULL && *target >= 0 && gVideo && underTake(&layers[0], *target, &v)) {
 		under = true;
 		video = layers[0].surface;
-		layers[0] = layers[1];
-		count = 1;
-		full = layers[0].dx == 0 && layers[0].dy == 0 && layers[0].dw == fPanelWidth && layers[0].dh == fPanelHeight;
-		black = black || !full;         /* (the frame transparent wherever the layer over the underlay is not) */
+		count--;
+		for (unsigned i = 0; i < count; i++) {
+			layers[i] = layers[i + 1];
+			index[i] = index[i + 1];
+		}
 		/* the half of the video memory the GPU is to write is the one the frame before last showed: that flip taken */
 		if (!flipTaken(FLIP_TAKEN_MS, false)) {
 			fVideoNext.valid = false;
 			fStatRefused[kRefusedStacked]++;
 			return false;
 		}
-	} else if (count > 1) {
+	} else if (count > 1 && video == NULL) {
 		fStatRefused[kRefusedStacked]++;
 		return false;
 	}
-	/*
-	 * fb_scanout: the frame is the window server's one surface, all of it over the whole panel, made in one piece for the
-	 * controller -- not copied: the flip after the swap points the pipes at it (flipToSurface). Not while something reads
-	 * the frame from a buffer (a recording, fb_diff) or a test's video goes under every frame.
-	 */
-	if (count == 1 && video == NULL && !black && full && *target >= 0 && gScanout && fFlipScanOK && fRecBase == NULL &&
-	    !fDiff && gVideoTest == 0) {
+	if (video != NULL && count != 0) {
+		full = layers[0].dx == 0 && layers[0].dy == 0 && layers[0].dw == fPanelWidth && layers[0].dh == fPanelHeight;
+		black = !full; /* transparent outside the foreground, including any gaps between overlays */
+	}
+	const unsigned copies = copyPrefix(layers, count);
+	/* A scanout slot can carry the foreground directly. Only the RGB underlay then needs a GPU copy. */
+	if (count == 1 && (video == NULL || under) && !black && full && *target >= 0 && gScanout && fFlipScanOK &&
+	    fRecBase == NULL && !fDiff && gVideoTest == 0) {
 		const struct MiniIOSurfacePresentLayer * l = &layers[0];
 		MiniIOSurface * s = l->surface;
 		const uint64_t at = MiniIOSurfaceScanoutAddress(s);
@@ -3216,6 +3268,18 @@ IOMobileFramebuffer::showOnGPU(const uint8_t * swap, MiniIOSurface ** surfaces, 
 		    s->info.height <= fPanelHeight * 4) {
 			fScanNext = MiniIOSurfaceCopy(s->sid);
 			if (fScanNext == s) {
+				if (under) {
+					fence = MiniIOSurfacePresent(NULL, 0, fFlipPhys[*target], fFlipRowBytes, fPanelWidth,
+					    fPanelHeight, &v, false);
+					if (fence == 0) {
+						MiniIOSurfaceDrop(fScanNext);
+						fScanNext = NULL;
+						fVideoNext.valid = false;
+						return false;
+					}
+					gLastPresent = fence;
+					fStatVideoFrames++;
+				}
 				fGPULayers = 0;
 				return true;
 			}
@@ -3284,7 +3348,7 @@ IOMobileFramebuffer::showOnGPU(const uint8_t * swap, MiniIOSurface ** surfaces, 
 	uint64_t phys = *target >= 0 ? fFlipPhys[*target] : fPanelPhys;
 	uint32_t rowBytes = *target >= 0 ? fFlipRowBytes : fRowBytes;
 
-	fence = MiniIOSurfacePresent(layers, count, phys, rowBytes, fPanelWidth, fPanelHeight, video != NULL ? &v : NULL, black);
+	fence = MiniIOSurfacePresent(layers, copies, phys, rowBytes, fPanelWidth, fPanelHeight, video != NULL ? &v : NULL, black);
 	if (held != NULL) {
 		MiniIOSurfaceDrop(held);        /* (the present holds it while the GPU reads it) */
 	}
@@ -3292,6 +3356,27 @@ IOMobileFramebuffer::showOnGPU(const uint8_t * swap, MiniIOSurface ** surfaces, 
 		fVideoNext.valid = false;
 		fStatRefused[kRefusedByGPU]++;
 		return false;
+	}
+	if (copies < count) {
+		/* Read only the completed off-screen buffer, before returning the swap. */
+		if (!MiniIOSurfacePresentDone(fence, FLIP_TAKEN_MS)) {
+			fVideoNext.valid = false;
+			return false;
+		}
+		for (unsigned i = copies; i < count; i++) {
+			int32_t src[4], dst[4];
+			MiniIOSurface * s = layers[i].surface;
+
+			memcpy(src, swap + SWAP_SOURCE(index[i]), sizeof(src));
+			memcpy(dst, swap + SWAP_DEST(index[i]), sizeof(dst));
+			OSIncrementAtomic((volatile SInt32 *) &s->shownReading);
+			drawLayer(s, src, dst, fFlipBase[*target]);
+			OSDecrementAtomic((volatile SInt32 *) &s->shownReading);
+		}
+		__builtin_arm_dsb(0xf);
+		gLayerMixed++;
+	} else if (copies > 1) {
+		gLayerBatch++;
 	}
 	fStatVideoFrames += video != NULL;
 	gLastPresent = fence;
@@ -3545,6 +3630,12 @@ IOMobileFramebuffer::videoSetUp(void)
 		gVideoState = 3;
 		return false;
 	}
+	if (fVideoRegionMap == NULL && fVideoRegionMemory == NULL) {
+		fVideoRegionMemory = IOMemoryDescriptor::withAddressRange(fVideoRegionPhys, fVideoRegionSize,
+		    kIODirectionInOut | kIOMemoryMapperNone, NULL);
+		fVideoRegionMap = fVideoRegionMemory != NULL ? fVideoRegionMemory->createMappingInTask(kernel_task, 0,
+		    kIOMapAnywhere | kIOMapWriteCombineCache) : NULL;
+	}
 	gVideoState = 1;
 	IOLog("MiniIOMobileFramebuffer: fb_video: videos by VIG2/VIG3 under the frame (stage %u of %u mixers, op %#x, blend "
 	    "%#x/%#x), from video memory %#llx on (%u parts of %llu bytes); scaler version %#x\n", stage, fVideoLMs,
@@ -3634,18 +3725,12 @@ IOMobileFramebuffer::underTake(const struct MiniIOSurfacePresentLayer * l, int t
 		return false;
 	}
 	uint64_t half = (fVideoRegionSize / 2) & ~0xfffULL;
-	uint32_t sw = l->sw & ~1u, sh = l->sh & ~1u;
+	uint32_t sw = l->sw, sh = l->sh;
 	uint32_t pitch = (sw * 4 + 63) & ~63u;
 
-	if (sw < 2 || sh < 2 || sw > 4096 || sh > 4096 || (uint64_t) pitch * sh > half || l->dw < 2 || l->dh < 2 ||
+	if ((sw & 1) || (sh & 1) || sw < 2 || sh < 2 || sw > 4096 || sh > 4096 || (uint64_t) pitch * sh > half || l->dw < 2 || l->dh < 2 ||
 	    sw > 4 * l->dw || sh > 4 * l->dh) {
 		return false;
-	}
-	if (fVideoRegionMap == NULL && fVideoRegionMemory == NULL) {
-		fVideoRegionMemory = IOMemoryDescriptor::withAddressRange(fVideoRegionPhys, fVideoRegionSize,
-		    kIODirectionInOut | kIOMemoryMapperNone, NULL);
-		fVideoRegionMap = fVideoRegionMemory != NULL ? fVideoRegionMemory->createMappingInTask(kernel_task, 0,
-		    kIOMapAnywhere | kIOMapWriteCombineCache) : NULL;
 	}
 	bzero(&f, sizeof(f));
 	f.valid = true;
@@ -3670,7 +3755,6 @@ IOMobileFramebuffer::underTake(const struct MiniIOSurfacePresentLayer * l, int t
 	v->sw = sw;
 	v->sh = sh;
 	fVideoNext = f;
-	fUnderNext ^= 1;
 	return true;
 }
 
@@ -3847,21 +3931,50 @@ IOMobileFramebuffer::videoProgram(int buffer)
 	fVideoOn = used != 0;
 	fVideoFull = used != 0 && f->full;
 	fVideoRGB = used != 0 && f->rgb;
-	if (fVideoRGB && fVideoRegionMap != NULL) {
-		gScreenUnder.pitch = f->lumaPitch;
-		gScreenUnder.sw = f->sw;
-		gScreenUnder.sh = f->sh;
-		gScreenUnder.dx = f->dx;
-		gScreenUnder.dy = f->dy;
-		gScreenUnder.dw = f->dw;
-		gScreenUnder.dh = f->dh;
-		gScreenUnder.pixels = (const uint8_t *) fVideoRegionMap->getVirtualAddress() + (f->phys - fVideoRegionPhys);
-	} else {
-		gScreenUnder.pixels = NULL;
+	if (fVideoRGB) {
+		fUnderNext ^= 1;
 	}
 	fVideoPipesOn = used;
 	gVideoFrames += used != 0;
 	return flush;
+}
+
+void
+IOMobileFramebuffer::publishScreen(int buffer, MiniIOSurface * surface)
+{
+	ScreenPlanes p = {};
+	const VideoFrame & f = fVideoNext;
+
+	if (surface != NULL) {
+		p.frame = surface->pixels();
+		p.pitch = surface->info.bytesPerRow;
+		p.width = surface->info.width;
+		p.height = surface->info.height;
+	} else if (buffer >= 0) {
+		p.frame = fFlipBase[buffer];
+		p.pitch = fFlipRowBytes;
+		p.width = fPanelWidth;
+		p.height = fPanelHeight;
+	}
+	if (fVideoOn && fVideoRegionMap != NULL && (f.rgb || buffer >= 0)) {
+		uint64_t phys = f.rgb ? f.phys : fVideoPhys[buffer];
+		p.under = (const uint8_t *) fVideoRegionMap->getVirtualAddress() + (phys - fVideoRegionPhys);
+		p.stride = f.lumaPitch;
+		p.sx = f.sx;
+		p.sy = f.sy;
+		p.sw = f.sw;
+		p.sh = f.sh;
+		p.dx = f.dx;
+		p.dy = f.dy;
+		p.dw = f.dw;
+		p.dh = f.dh;
+		p.chroma = f.chromaOffset;
+		p.chromaPitch = f.chromaPitch;
+		p.full = f.full;
+	}
+	lck_spin_lock(&gScreenLock);
+	gScreen = p;
+	lck_spin_unlock(&gScreenLock);
 }
 
 /* Whether the last flush has been taken, waiting so long at most. */
@@ -3910,7 +4023,7 @@ IOMobileFramebuffer::flipTo(int buffer)
 	}
 	uint32_t videoFlush = videoProgram(buffer);    /* (fb_video: the video of this frame, or none, with the same flush) */
 
-	gScreenSurface.pixels = NULL;
+	publishScreen(buffer, NULL);
 	gScreenRowBytes = stride;
 	gScreenBase = buffer >= 0 ? fFlipBase[buffer] : NULL;
 	fStatFlipsHome += buffer < 0;
@@ -3920,8 +4033,7 @@ IOMobileFramebuffer::flipTo(int buffer)
 
 /*
  * fb_scanout: the window server's surface S (held by the caller, the hold handed over) to the panel at the next refresh,
- * fetched by the flip pipes, each its columns, and stretched by their scalers; no video under it (fb_video: none in such
- * a frame). It stays held, its shownReading up, until a later flip has taken its place and is taken itself.
+ * fetched by the flip pipes and stretched by their scalers, optionally over a copied RGB underlay. It stays held, its shownReading up, until a later flip has taken its place and is taken itself.
  */
 void
 IOMobileFramebuffer::flipToSurface(MiniIOSurface * s)
@@ -3933,14 +4045,10 @@ IOMobileFramebuffer::flipToSurface(MiniIOSurface * s)
 	for (unsigned i = 0; i < fFlipPipeCount; i++) {
 		mdssWrite(fFlipPipe[i] + SSPP_SRC0_ADDR, (uint32_t) phys);
 	}
-	fVideoNext.valid = false;
-	uint32_t videoFlush = videoProgram(-1);        /* (a video or an underlay of the frame before: off with this flush) */
+	uint32_t videoFlush = videoProgram(fVideoNext.valid ? 0 : -1); /* RGB uses its own address */
 
 	gScreenBase = NULL;
-	gScreenSurface.pitch = s->info.bytesPerRow;
-	gScreenSurface.width = s->info.width;
-	gScreenSurface.height = s->info.height;
-	gScreenSurface.pixels = s->pixels();
+	publishScreen(-1, s);
 	if (fStatScanouts == 0 && fScanoutPeriods == 0) {
 		IOLog("MiniIOMobileFramebuffer: fb_scanout: first frame shown as it is: surface %u, %ux%u (rows of %u) at %#llx, "
 		    "stretched to %ux%u by %u pipes; interface underrun before it %s\n", s->sid, s->info.width, s->info.height,
@@ -3949,7 +4057,11 @@ IOMobileFramebuffer::flipToSurface(MiniIOSurface * s)
 		mdssWrite(MDP_INTR_CLEAR, MDP_INTR_INTF1_UNDERRUN);
 	}
 	fStatScanouts++;
-	hakios_gpu_present_scanned();
+	if (fVideoNext.valid) {
+		gLayerDirect++;
+	} else {
+		hakios_gpu_present_scanned();
+	}
 	flipSurfaceSet(s);
 	flipCommit(FLIP_SURFACE, phys, videoFlush);
 }
@@ -4216,7 +4328,6 @@ IOMobileFramebuffer::flipHome(void)
 	}
 	flush_dcache64((addr64_t) (uintptr_t) fBase, fRowBytes * fPanelHeight, FALSE);
 	flipPipesHome();
-	gScreenSurface.pixels = NULL;
 	for (unsigned i = 0; i < fFlipPipeCount; i++) {
 		mdssWrite(fFlipPipe[i] + SSPP_SRC0_ADDR, (uint32_t) fPanelPhys);
 		mdssWrite(fFlipPipe[i] + SSPP_SRC_YSTRIDE0, fFlipHomeStride[i]);
@@ -4688,7 +4799,9 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 		MiniIOSurface * s = fScanNext;
 
 		fScanNext = NULL;
-		if (fFlipPending && !flipTaken(FLIP_TAKEN_MS, true)) {
+		if (fVideoNext.valid && !MiniIOSurfacePresentDone(gLastPresent, FLIP_TAKEN_MS)) {
+			MiniIOSurfaceDrop(s);
+		} else if (fFlipPending && !flipTaken(FLIP_TAKEN_MS, true)) {
 			flipOff("a flush not taken in 100 ms");
 			MiniIOSurfaceDrop(s);
 		} else {
@@ -5698,49 +5811,45 @@ screenSysctl(struct sysctl_oid * oidp __unused, void * arg1 __unused, int arg2 _
 		req->oldidx = sizeof(h) + (size_t) h.rowBytes * h.height;
 		return 0;
 	}
-	const uint8_t * base = gScreenBase != NULL ? gScreenBase : (const uint8_t *) vinfo.v_baseaddr;
-	size_t rowBytes = gScreenBase != NULL ? gScreenRowBytes : vinfo.v_rowbytes;
-	int error = SYSCTL_OUT(req, &h, sizeof(h));
-	/* fb_scanout: the window server's surface the controller stretches to the panel, stretched here too (nearest pixel) */
-	const uint8_t * surface = gScreenSurface.pixels;
-
-	if (surface != NULL) {
-		const uint32_t pitch = gScreenSurface.pitch, sw = gScreenSurface.width, sh = gScreenSurface.height;
-		uint32_t * out = sw != 0 && sh != 0 ? (uint32_t *) IOMalloc(h.rowBytes) : NULL;
-
-		for (uint32_t y = 0; out != NULL && error == 0 && y < h.height; y++) {
-			const uint32_t * from = (const uint32_t *) (surface + (size_t) ((uint64_t) y * sh / h.height) * pitch);
-
-			for (uint32_t x = 0; x < h.width; x++) {
-				out[x] = from[(uint64_t) x * sw / h.width];
-			}
-			error = SYSCTL_OUT(req, (const void *) out, h.rowBytes);
-		}
-		if (out != NULL) {
-			IOFree(out, h.rowBytes);
-			return error;
+	lck_spin_lock(&gScreenLock);
+	ScreenPlanes p = gScreen;
+	lck_spin_unlock(&gScreenLock);
+	if (p.frame == NULL) {
+		p.frame = (const uint8_t *) vinfo.v_baseaddr;
+		p.pitch = vinfo.v_rowbytes;
+		p.width = h.width;
+		p.height = h.height;
+	}
+	bool scale = p.width != h.width || p.height != h.height;
+	uint32_t * row = NULL;
+	if (scale || p.under != NULL) {
+		row = (uint32_t *) IOMalloc(h.rowBytes);
+		if (row == NULL) {
+			return ENOMEM;
 		}
 	}
-	/* an underlay under the frame (underTake): the frame laid over it by its alpha, as the mixers do, nearest pixel */
-	const uint8_t * under = gScreenBase != NULL ? gScreenUnder.pixels : NULL;
-	uint32_t upitch = gScreenUnder.pitch, usw = gScreenUnder.sw, ush = gScreenUnder.sh, udx = gScreenUnder.dx;
-	uint32_t udy = gScreenUnder.dy, udw = gScreenUnder.dw, udh = gScreenUnder.dh;
-	uint32_t * row = under != NULL && udw != 0 && udh != 0 ? (uint32_t *) IOMalloc(h.rowBytes) : NULL;
-
+	int error = SYSCTL_OUT(req, &h, sizeof(h));
 	for (uint32_t y = 0; error == 0 && y < h.height; y++) {
-		const uint32_t * frame = (const uint32_t *) (base + (size_t) y * rowBytes);
+		const uint32_t * frame = (const uint32_t *) (p.frame + (size_t) ((uint64_t) y * p.height / h.height) * p.pitch);
+		bool under = p.under && y >= p.dy && y - p.dy < p.dh;
 
-		if (row == NULL || y < udy || y >= udy + udh) {
+		if (!scale && !under) {
 			error = SYSCTL_OUT(req, (const void *) frame, h.rowBytes);
 			continue;
 		}
-		const uint32_t * u = (const uint32_t *) (under + (size_t) ((uint64_t) (y - udy) * ush / udh) * upitch);
-
+		uint32_t uy = under ? p.sy + (uint64_t) (y - p.dy) * p.sh / p.dh : 0;
 		for (uint32_t x = 0; x < h.width; x++) {
-			uint32_t p = frame[x];
+			uint32_t pixel = frame[scale ? (uint64_t) x * p.width / h.width : x];
 
-			row[x] = x >= udx && x < udx + udw && (p >> 24) != 255 ?
-			    over(p, u[(uint64_t) (x - udx) * usw / udw] | 0xff000000u) : p;
+			if (under && x >= p.dx && x - p.dx < p.dw && (pixel >> 24) != 255) {
+				uint32_t ux = p.sx + (uint64_t) (x - p.dx) * p.sw / p.dw;
+				const uint8_t * u = p.under + (size_t) uy * p.stride;
+				uint32_t bg = p.chroma ? yuvPixel(u[ux], p.under + p.chroma +
+				    (size_t) (uy / 2) * p.chromaPitch + (ux & ~1u), !p.full) :
+				    ((const uint32_t *) u)[ux] | 0xff000000u;
+				pixel = over(pixel, bg);
+			}
+			row[x] = pixel;
 		}
 		error = SYSCTL_OUT(req, (const void *) row, h.rowBytes);
 	}
