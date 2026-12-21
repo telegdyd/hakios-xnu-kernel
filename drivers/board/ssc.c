@@ -1,4 +1,6 @@
 /*
+ * slpi=1 selects the dedicated sensor processor on negroni. Its router hosts the hub and FastRPC serves the registry.
+ *
  * The phone's sensors, from Qualcomm's sensor hub (SSC, "Snapdragon Sensor Core"): boot-arg sensors=1, with the
  * audio DSP up (adsp=1), on whose router the hub is QMI service 400. The hub knows them once its sensors' domain has
  * read its registry from us (board/fastrpc.c).
@@ -84,7 +86,6 @@ static const struct {
 };
 
 static volatile bool display_on = true;
-static bool pickup_tried_tilt;          /* fallback lookup: "pickup" -> "tilt_to_wake" */
 
 /* what streams: the sensors' users say (kern.hakios.sensors_wanted); the orientation and the brightness at the start */
 static volatile uint32_t wanted = 1u << HAKIOS_MOTION_ACCEL | 1u << HAKIOS_MOTION_LIGHT | 1u << HAKIOS_MOTION_STEPS |
@@ -97,6 +98,8 @@ static struct {
 	struct hakios_qrtr_port *port;
 	uint32_t node, peer;            /* the hub's node and port; peer 0: not there */
 	uint16_t transaction;
+	uint32_t generation, failures, retries;
+	int last_error;
 	volatile bool wanted, runs;
 	uint32_t answers, refusals, reports, events, bad;
 	struct {
@@ -395,7 +398,14 @@ ssc_request_w(uint64_t low, uint64_t high, uint32_t message, const uint8_t *body
 	frame[4] = 0;
 	frame[5] = (uint8_t)(n - 7);
 	frame[6] = (uint8_t)((n - 7) >> 8);
-	return ssc.transport->send(ssc.port, ssc.node, ssc.peer, frame, n);
+	int error = ssc.transport->send(ssc.port, ssc.node, ssc.peer, frame, n);
+	if (error != 0) {
+		ssc.last_error = error;
+		if (++ssc.failures <= 8) {
+			tell("ssc: message %u send failed: %d\n", message, error);
+		}
+	}
+	return error;
 }
 
 static int
@@ -508,12 +518,14 @@ lookup_event(const uint8_t *data, size_t length)
 			match = true;
 		}
 		if (match) {
+			lck_mtx_lock(&ssc_lock);
 			ssc.sensor[s].lookups++;
 			if (ids != 0 && !ssc.sensor[s].found) {
 				ssc.sensor[s].low = low;
 				ssc.sensor[s].high = high;
 				ssc.sensor[s].found = true;
 			}
+			lck_mtx_unlock(&ssc_lock);
 			if (ids != 0) {
 				tell("ssc: the hub's %s (\"%.*s\"): id %#llx %#llx\n", kinds[s].name, (int)type_length,
 				    (const char *)type, low, high);
@@ -830,7 +842,7 @@ ssc_receive(__unused void *context, __unused uint32_t node, __unused uint32_t po
 	uint32_t answer = 0;
 	bool answered = false;
 
-	if (length < 7) {
+	if (length < 7 || node != ssc.node || port != ssc.peer || !ssc.peer) {
 		return;
 	}
 	message = (uint16_t)(frame[3] | frame[4] << 8);
@@ -877,16 +889,24 @@ ssc_server(__unused void *context, bool arrived, uint32_t service, __unused uint
 	if (service != QMI_SSC) {
 		return;
 	}
+	lck_mtx_lock(&ssc_lock);
 	if (arrived && ssc.peer == 0) {
+		ssc.generation++;
 		ssc.node = node;
 		ssc.peer = port;
+		lck_mtx_unlock(&ssc_lock);
 		tell("ssc: the sensor hub is there (node %u port %u)\n", node, port);
 	} else if (!arrived && node == ssc.node && port == ssc.peer) {
 		ssc.peer = 0;
-		lck_mtx_lock(&ssc_lock);
+		ssc.generation++;
+		active = single_shot = 0;
+		bzero(ssc.sensor, sizeof(ssc.sensor));
+		ssc.motion.found = 0;
 		ssc.motion.streaming = 0;
 		lck_mtx_unlock(&ssc_lock);
 		tell("ssc: the sensor hub has gone\n");
+	} else {
+		lck_mtx_unlock(&ssc_lock);
 	}
 }
 
@@ -910,36 +930,98 @@ say_state(const char *when)
 }
 
 /* What streams follows what is wanted: a sensor started (at 50 Hz, or on change) or stopped, each as it changes. */
-static void
-follow_wanted(uint32_t *now_active)
-{
-	uint32_t *active_bits = now_active;
+struct stream_watch {
+	uint64_t deadline;
+	uint32_t samples;
+	unsigned misses;
+	bool stopping;
+};
 
+static void
+follow_wanted(struct stream_watch watch[])
+{
 	uint32_t want = display_on ? wanted : (wanted & (1u << HAKIOS_MOTION_STEPS | 1u << HAKIOS_MOTION_PICKUP));
 
 	for (unsigned s = 0; s < HAKIOS_MOTION_SENSORS; s++) {
-		bool on = (*active_bits >> s) & 1, should = ((want >> s) & 1) && ssc.sensor[s].found;
+		struct stream_watch *w = &watch[s];
+		uint32_t bit = 1u << s;
+		uint64_t now = now_ns();
 
-		if (on == should || ssc.peer == 0) {
+		lck_mtx_lock(&ssc_lock);
+		uint32_t generation = ssc.generation, count = ssc.motion.sample[s].count;
+		bool on = (active & bit) != 0, should = (want & bit) && ssc.sensor[s].found;
+		bool present = ssc.peer != 0, told = ssc.sensor[s].told;
+		lck_mtx_unlock(&ssc_lock);
+		if (!present) {
+			return;
+		}
+		if (!on && !should) {
+			*w = (struct stream_watch){ 0 };
 			continue;
 		}
-		if (should) {
-			if (!ssc.sensor[s].told) {
-				ask_attributes(s);
-				sleep_ms(20);
-			}
-			ask_stream(s, RATE_50_HZ);
-			lck_mtx_lock(&ssc_lock);
-			*active_bits |= 1u << s;
-			lck_mtx_unlock(&ssc_lock);
-		} else {
-			ssc_request(ssc.sensor[s].low, ssc.sensor[s].high, MSG_DISABLE, NULL, 0);
-			lck_mtx_lock(&ssc_lock);
-			*active_bits &= ~(1u << s);
-			ssc.motion.streaming &= ~(1u << s);
-			lck_mtx_unlock(&ssc_lock);
+		/* A config event can arrive without samples. Only periodic streams have a deadline. */
+		if (w->stopping && !should && now < w->deadline) {
+			continue;
 		}
-		if (!(single_shot & 1u << s) || ssc.sensor[s].raw_said == 0) {
+		if (on && should && !w->stopping) {
+			if (kinds[s].on_change) {
+				continue;
+			}
+			if (count != w->samples) {
+				w->samples = count;
+				w->misses = 0;
+				w->deadline = now + 2000000000ull;
+				continue;
+			}
+			if (now < w->deadline) {
+				continue;
+			}
+			ssc.retries++;
+			if (w->misses < 3) {
+				tell("ssc: no new %s samples at %u, requesting again (%u answers, %u reports)\n",
+				    kinds[s].name, count, ssc.answers, ssc.reports);
+			}
+		} else if (w->misses && now < w->deadline && !on) {
+			continue;
+		}
+		if (should && !told && !on) {
+			ask_attributes(s);
+			sleep_ms(20);
+		}
+		/* Reserve the bit before sending so an immediate single-shot event can clear it. */
+		lck_mtx_lock(&ssc_lock);
+		if (generation != ssc.generation) {
+			lck_mtx_unlock(&ssc_lock);
+			return;
+		}
+		if (should) {
+			active |= bit;
+		}
+		ssc.motion.streaming &= ~bit;
+		lck_mtx_unlock(&ssc_lock);
+		int error = should ? ask_stream(s, RATE_50_HZ) :
+		    ssc_request(ssc.sensor[s].low, ssc.sensor[s].high, MSG_DISABLE, NULL, 0);
+		lck_mtx_lock(&ssc_lock);
+		if (generation != ssc.generation) {
+			lck_mtx_unlock(&ssc_lock);
+			return;
+		}
+		if ((!should && !error) || (should && error && !on)) {
+			active &= ~bit;
+		}
+		bool announce = !(single_shot & bit) || ssc.sensor[s].raw_said == 0;
+		lck_mtx_unlock(&ssc_lock);
+		w->stopping = error && !should;
+		if (error || (on && should)) {
+			if (w->misses < 4) {
+				w->misses++;
+			}
+		} else {
+			w->misses = 0;
+		}
+		w->samples = count;
+		w->deadline = now_ns() + (2000000000ull << w->misses);
+		if (!error && on != should && announce) {
 			tell("ssc: the %s %s\n", kinds[s].name, should ? (kinds[s].on_change ? "started (on change)" : "started at 50 Hz") : "stopped");
 		}
 	}
@@ -948,32 +1030,37 @@ follow_wanted(uint32_t *now_active)
 static void
 ssc_thread(__unused void *parameter, __unused wait_result_t result)
 {
-	unsigned waited, found = 0, round = 0;
+	unsigned found = 0, round = 0;
+	uint32_t generation = 0;
+	struct stream_watch watch[HAKIOS_MOTION_SENSORS] = { 0 };
 	uint64_t last_said = 0, last_lookup = 0;
 
-	for (waited = 0; waited < 1000 && ssc.peer == 0 && ssc.wanted; waited++) {
-		sleep_ms(10);
-	}
-	if (ssc.peer == 0) {
-		tell("ssc: no sensor hub (service %u) on the DSP's router after %u ms: no sensors\n", QMI_SSC, waited * 10);
-		goto out;
-	}
 	/*
 	 * The hub knows its sensors only once its registry is read (board/fastrpc.c: some 35 s after the DSP is up, here):
 	 * they are looked up every 5 s for 3 minutes, with updates on, until all are found. Each that is found streams as
 	 * soon as it is wanted.
 	 */
 	while (ssc.wanted) {
+		lck_mtx_lock(&ssc_lock);
+		bool present = ssc.peer != 0;
+		if (generation != ssc.generation) {
+			generation = ssc.generation;
+			bzero(watch, sizeof(watch));
+			found = round = 0;
+			last_lookup = 0;
+		}
+		lck_mtx_unlock(&ssc_lock);
+		if (!present) {
+			sleep_ms(100);
+			continue;
+		}
 		if (found < HAKIOS_MOTION_SENSORS && round < 36 && (last_lookup == 0 || now_ns() - last_lookup > 5000000000ull)) {
 			last_lookup = now_ns();
 			round++;
 			for (unsigned s = 0; s < HAKIOS_MOTION_SENSORS; s++) {
-				if (!ssc.sensor[s].found) {
+				if (!(ssc.motion.found & (1u << s))) {
 					ask_lookup(kinds[s].type, true);
-					if (s == HAKIOS_MOTION_PICKUP && round >= 2 && !pickup_tried_tilt) {
-						ask_lookup("tilt_to_wake", true);
-						pickup_tried_tilt = true;
-					} else if (s == HAKIOS_MOTION_PICKUP && pickup_tried_tilt) {
+					if (s == HAKIOS_MOTION_PICKUP && round >= 2) {
 						ask_lookup("tilt_to_wake", true);
 					}
 				}
@@ -981,15 +1068,18 @@ ssc_thread(__unused void *parameter, __unused wait_result_t result)
 		}
 		found = 0;
 		for (unsigned s = 0; s < HAKIOS_MOTION_SENSORS; s++) {
+			lck_mtx_lock(&ssc_lock);
+			bool discovered = ssc.sensor[s].found && !(ssc.motion.found & (1u << s));
 			found += ssc.sensor[s].found;
-			if (ssc.sensor[s].found && !((ssc.motion.found >> s) & 1)) {
-				lck_mtx_lock(&ssc_lock);
+			if (discovered) {
 				ssc.motion.found |= 1u << s;
-				lck_mtx_unlock(&ssc_lock);
+			}
+			lck_mtx_unlock(&ssc_lock);
+			if (discovered) {
 				tell("ssc: the %s is there (after %u s)\n", kinds[s].name, round * 5);
 			}
 		}
-		follow_wanted(&active);
+		follow_wanted(watch);
 		if (last_said == 0 || now_ns() - last_said > 60000000000ull) {
 			say_state(last_said == 0 ? "the first word" : "now");
 			last_said = now_ns();
@@ -1002,7 +1092,6 @@ ssc_thread(__unused void *parameter, __unused wait_result_t result)
 		}
 	}
 	say_state("stopped");
-out:
 	ssc.runs = false;
 	thread_terminate(current_thread());
 }
@@ -1013,7 +1102,12 @@ hakios_ssc_dsp_up_ex(const struct hakios_qrtr_ops *transport, bool from_slpi)
 	uint32_t on = 0;
 	thread_t thread;
 
-	if (!PE_parse_boot_argn(from_slpi ? "slpi" : "sensors", &on, sizeof(on)) || on == 0) {
+	if (from_slpi) {
+		PE_parse_boot_argn("slpi", &on, sizeof(on));
+	} else {
+		PE_parse_boot_argn("sensors", &on, sizeof(on));
+	}
+	if (on == 0) {
 		return;
 	}
 	if (transport == NULL || ssc.runs) {
@@ -1061,7 +1155,12 @@ hakios_ssc_dsp_down(void)
 		ssc.transport->close(ssc.port);
 		ssc.port = NULL;
 	}
+	lck_mtx_lock(&ssc_lock);
 	ssc.peer = 0;
+	active = single_shot = 0;
+	bzero(ssc.sensor, sizeof(ssc.sensor));
+	ssc.motion.found = ssc.motion.streaming = 0;
+	lck_mtx_unlock(&ssc_lock);
 }
 
 static int
@@ -1114,7 +1213,25 @@ sysctl_motion_ring SYSCTL_HANDLER_ARGS
 	return error;
 }
 
+static int
+sysctl_ssc_status SYSCTL_HANDLER_ARGS
+{
+	char line[320];
+
+#pragma unused(oidp, arg1, arg2)
+	lck_mtx_lock(&ssc_lock);
+	snprintf(line, sizeof(line), "running=%u display=%u peer=%u:%u generation=%u wanted=%#x found=%#x active=%#x "
+	    "streaming=%#x txid=%u answers=%u refused=%u reports=%u bad=%u failures=%u errno=%d retries=%u",
+	    ssc.runs, display_on, ssc.node, ssc.peer, ssc.generation, wanted, ssc.motion.found, active,
+	    ssc.motion.streaming, ssc.transaction, ssc.answers, ssc.refusals, ssc.reports, ssc.bad,
+	    ssc.failures, ssc.last_error, ssc.retries);
+	lck_mtx_unlock(&ssc_lock);
+	return SYSCTL_OUT(req, line, strlen(line) + 1);
+}
+
 SYSCTL_DECL(_kern_hakios);
+SYSCTL_PROC(_kern_hakios, OID_AUTO, ssc_status, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
+    sysctl_ssc_status, "A", "SSC discovery, transport and stream state");
 SYSCTL_PROC(_kern_hakios, OID_AUTO, motion_ring, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_ANYBODY, NULL, 0,
     sysctl_motion_ring, "S,hakios_motion_ring", "every sensor's last samples (struct hakios_motion_ring, sys/board/motion.h)");
 SYSCTL_PROC(_kern_hakios, OID_AUTO, sensors_wanted, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_ANYBODY, NULL, 0,

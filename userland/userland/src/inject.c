@@ -1193,6 +1193,7 @@ static struct {
 	bool valid;
 	bool have_prev;
 	double prev_raw[3];
+	uint64_t prev_time;
 	double bias[3];
 	double radius;
 	double rms;
@@ -1377,12 +1378,25 @@ mag_cal_fit(void)
 }
 
 static bool
-mag_cal_apply(double *x, double *y, double *z)
+mag_cal_apply(double *x, double *y, double *z, uint64_t time)
 {
 	double rx = *x, ry = *y, rz = *z;
 	double norm = sqrt(rx * rx + ry * ry + rz * rz);
 	bool send = true;
 
+	static mach_timebase_info_data_t base;
+	if (!isfinite(norm) || norm < 1e-3) {
+		return false;
+	}
+	if (!base.denom) {
+		mach_timebase_info(&base);
+	}
+	/* Across a pause or ring overrun the phone could have turned by any angle. */
+	if (time < mag_cal.prev_time || time - mag_cal.prev_time > 80000000ull * base.denom / base.numer) {
+		mag_cal.have_prev = false;
+		mag_cal.out_of_range = 0;
+	}
+	mag_cal.prev_time = time;
 	mag_cal.calls++;
 	if (!mag_cal.valid && norm < 100.0 && mag_cal.count == 0) {
 		/* already looks calibrated */
@@ -1459,11 +1473,11 @@ mag_cal_apply(double *x, double *y, double *z)
 
 		if (cn > 85.0 || cn < 15.0) {
 			send = false;
-			if (++mag_cal.out_of_range >= 10) {
+			if (cn > 1e-3 && ++mag_cal.out_of_range >= 10) {
 				/* Multi-tick offset shift: re-center bias and sphere onto the current offset
 				 * instead of wiping valid=1 and dropping all magnetometer events. */
 				double target_r = mag_cal.radius >= 30.0 && mag_cal.radius <= 70.0 ? mag_cal.radius : 48.0;
-				double scale = cn > 1e-3 ? (target_r / cn) : 0.0;
+				double scale = target_r / cn;
 				double sx = cx * (1.0 - scale);
 				double sy = cy * (1.0 - scale);
 				double sz = cz * (1.0 - scale);
@@ -1758,7 +1772,7 @@ motion_tick(void)
 			if (motion.sensor[s] == NULL || motion.sensor_ours[s]->report_interval <= 0) {
 				continue;
 			}
-			if (s == 2 && !mag_cal_apply(&x, &y, &z)) {
+			if (s == 2 && !mag_cal_apply(&x, &y, &z, time)) {
 				continue;
 			}
 			event = s == 0 ? IOHIDEventCreateAccelerometerEvent(NULL, time, x, y, z, 0) :

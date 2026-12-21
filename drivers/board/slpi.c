@@ -33,6 +33,7 @@
 #include <stdarg.h>
 #include <sys/errno.h>
 #include <sys/systm.h>
+#include <sys/sysctl.h>
 #include <vm/memory_types.h>
 #include <vm/vm_kern.h>
 #include <vm/vm_kern_xnu.h>
@@ -85,6 +86,7 @@ extern bool hakios_adsp_mailbox_send(const char *text);
 #define DSP_STOP_ACK            (1u << 3)
 #define DSP_STOP                (1u << 0)
 #define OUR_ENTRY_STOP          "master-kernel"
+#define PROC_AWAKE              (1u << 12)  /* Qualcomm smp2p_sleepstate.c */
 #define OUR_ENTRY_SLEEP         "sleepstate"
 
 #define GLINK_INTENT_REUSE      (1u << 0)
@@ -785,6 +787,7 @@ step_our_item(void)
 	for (uint32_t w = 0; w < 4; w++) {
 		smem_poke(our_item + SMP2P_AT_NAME(1) + 4 * w, name[w]);
 	}
+	smem_poke(our_item + SMP2P_AT_VALUE(1), PROC_AWAKE);
 	smem_poke(our_item + SMP2P_AT_COUNTS, 16 | 2u << 16);
 	smem_poke(our_item + SMP2P_AT_VERSION, SMP2P_RESTART_ACKS << 8 | SMP2P_VERSION);
 	hakios_barrier();
@@ -793,6 +796,19 @@ step_our_item(void)
 	wr(ipcc_base + IPCC_SEND, cfg.ipcc_client << 16 | IPCC_SMP2P);
 	say("slpi: 6: SMP2P item %u ready at %#lx\n", cfg.smp2p_out, (unsigned long)cfg.smem_phys + our_item);
 	return true;
+}
+
+/* NO_WAKEUP clients depend on the AP state, including on dark wakes. Entry 0 is stop. */
+void hakios_slpi_awake(bool awake);
+void
+hakios_slpi_awake(bool awake)
+{
+	if (!dsp_started || our_item == 0 || ipcc_base == 0) {
+		return;
+	}
+	smem_poke(our_item + SMP2P_AT_VALUE(1), awake ? PROC_AWAKE : 0);
+	hakios_barrier();
+	wr(ipcc_base + IPCC_SEND, cfg.ipcc_client << 16 | IPCC_SMP2P);
 }
 
 static void
@@ -1132,7 +1148,9 @@ glink_pump_rx(void)
 					if (c->their_intents[i].in_use && c->their_intents[i].id == m.param2) {
 						c->their_intents[i].in_use = false;
 						if (m.command == GLINK_DONE) {
-							c->their_intents[i].size = 0;
+							/* DONE retires this intent. Reclaim its slot for the next grant. */
+							c->their_count--;
+							c->their_intents[i] = c->their_intents[c->their_count];
 						}
 						break;
 					}
@@ -1661,6 +1679,35 @@ qrtr_rx(const uint8_t *data, uint32_t len)
 		}
 		return;
 	}
+	if (h.type == QRTR_BYE || (h.type == QRTR_DEL_SERVER && h.size >= 20)) {
+		struct qrtr_control c = { 0 };
+
+		if (h.type == QRTR_DEL_SERVER) {
+			memcpy(&c, data + at, 20);
+		} else {
+			qrtr_hello_seen = false;
+		}
+		for (unsigned i = 0; i < MAX_SERVERS; i++) {
+			lck_mtx_lock(&qrtr_lock);
+			__typeof__(qservers[0]) old = qservers[i];
+			bool drop = old.used && (h.type == QRTR_BYE ? old.node == h.from_node :
+			    old.service == c.words[0] && old.instance == c.words[1] &&
+			    old.node == c.words[2] && old.port == c.words[3]);
+			if (drop) {
+				qservers[i].used = false;
+			}
+			lck_mtx_unlock(&qrtr_lock);
+			if (drop) {
+				for (unsigned j = 0; j < MAX_PORTS; j++) {
+					if (qports[j].used && qports[j].srv != NULL) {
+						qports[j].srv(qports[j].ctx, false, old.service, old.instance & 0xff,
+						    old.instance >> 8, old.node, old.port);
+					}
+				}
+			}
+		}
+		return;
+	}
 	if (h.type == QRTR_NEW_SERVER && h.size >= 20) {
 		struct qrtr_control c;
 		memcpy(&c, data + at, 20);
@@ -1709,6 +1756,30 @@ qrtr_rx(const uint8_t *data, uint32_t len)
 /* ---- link thread -------------------------------------------------------------------------------- */
 
 static volatile bool link_wanted, link_runs;
+
+static int
+sysctl_slpi_status SYSCTL_HANDLER_ARGS
+{
+	char line[256];
+	struct smp2p words;
+	struct slpi_chan *c = &gl.ch[CH_QRTR];
+
+#pragma unused(oidp, arg1, arg2)
+	bool live = dsp_started && our_item != 0;
+	uint32_t state = live && dsp_words(&words) ? dsp_state(&words) : 0;
+	uint32_t awake = live ? smem_word(our_item + SMP2P_AT_VALUE(1)) : 0;
+	lck_mtx_lock(&glink_lock);
+	snprintf(line, sizeof(line), "started=%u state=%#x sleepstate=%#x link=%u open=%u tx=%u done=%u rx=%u "
+	    "intents=%u fastrpc_rx=%u glink_bells=%u smp2p_bells=%u",
+	    dsp_started, state, awake, link_runs, c->open, c->tx_pkts, c->done_cnt, c->rx_pkts,
+	    c->their_count, gl.ch[CH_FASTRPC].rx_pkts, doorbell.glink, doorbell.smp2p);
+	lck_mtx_unlock(&glink_lock);
+	return SYSCTL_OUT(req, line, strlen(line) + 1);
+}
+
+SYSCTL_DECL(_kern_hakios);
+SYSCTL_PROC(_kern_hakios, OID_AUTO, slpi_status, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
+    sysctl_slpi_status, "A", "SLPI SMP2P and GLINK state");
 
 static void
 link_thread(__unused void *param, __unused wait_result_t wr)

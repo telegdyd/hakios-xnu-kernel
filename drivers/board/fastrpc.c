@@ -1,4 +1,6 @@
 /*
+ * slpi=1 selects the dedicated sensor processor on negroni. Its router hosts the hub and FastRPC serves the registry.
+ *
  * FastRPC with the audio DSP's sensors domain: what Android's sscrpcd ("sscrpcd sensorspd") does, so that the sensor
  * hub (board/ssc.c) has its registry and finds its sensors.
  * Boot-arg sensors=1 (with adsp=1): the domain served, and with it the hub's registry and its chips' configuration.
@@ -1190,7 +1192,12 @@ hakios_fastrpc_dsp_up_ops(const struct hakios_fastrpc_ops *ops, bool from_slpi)
 	if (ops == NULL || frpc.runs) {
 		return;
 	}
-	if (!PE_parse_boot_argn(from_slpi ? "slpi" : "sensors", &on, sizeof(on)) || on == 0) {
+	if (from_slpi) {
+		PE_parse_boot_argn("slpi", &on, sizeof(on));
+	} else {
+		PE_parse_boot_argn("sensors", &on, sizeof(on));
+	}
+	if (on == 0) {
 		return;
 	}
 	frpc_ops = ops;
