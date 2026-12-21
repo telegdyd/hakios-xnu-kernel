@@ -293,7 +293,7 @@ static TUNABLE(uint32_t, gFps, "fb_fps", 1);
  * presenter 2-4 ms of a frame on the A78s (its helpers on several of them at once, above the interface's threads) and
  * kept the kernel at a second of processor time in two; the phone ran at 85 C, its cores held at 1.2-1.5 GHz.
  */
-static TUNABLE(uint32_t, gScanout, "fb_scanout", 1);
+static TUNABLE_WRITEABLE(uint32_t, gScanout, "fb_scanout", 1);
 #define INTF_INTR_CLEAR         0x1c8
 extern "C" void loader_screen_shown(uint64_t phys);
 extern "C" void loader_screen_shown_frame(uint64_t phys, uint32_t width, uint32_t height, uint32_t stride);
@@ -462,13 +462,7 @@ __attribute__((weak)) extern "C" void hakios_backlight_display(bool on);
 extern "C" void psci_smp_display(bool on);  /* arch/arm64/kernel/psci_smp.c */
 __attribute__((weak)) extern "C" bool hakios_display_hold(void);
 __attribute__((weak)) extern "C" void hakios_display_release(void);
-static volatile bool gPanelAsleep;
-
-extern "C" void
-hakios_fb_panel_asleep(bool asleep)
-{
-	gPanelAsleep = asleep;
-}
+static volatile bool gPanelAsleep;     /* (set by hakios_fb_panel_asleep(), below the framebuffer's class) */
 
 static inline bool
 mdssHold(void)
@@ -789,6 +783,26 @@ SYSCTL_UINT(_kern_hakios, OID_AUTO, fb_flip, CTLFLAG_RW | CTLFLAG_LOCKED, &gFlip
  * the last flip, if still pending, only after the GPU is done with the copy, right before the next flip.
  */
 static TUNABLE(uint32_t, gFlipBuffers, "fb_flip_buffers", FLIP_BUFFERS);
+/*
+ * fb_scanout on a board with display-flip (fb_flip's pipes): a frame that is the window server's one surface over the
+ * whole display, made in a piece below 4 GB for it (MiniIOSurfaceSetScanout, from the board's RAM below 4 GB), is not
+ * copied by the GPU into a buffer: the flip pipes fetch the surface itself, each its half, and their scalers (QSEED3
+ * lite, bilinear, as fb_video's underlay) stretch it to the panel, as Android's and an iPhone's display show their
+ * frames. The copy cost the GPU some 0.5 ms a frame and the memory a read of the frame and a write of the panel's.
+ * kern.hakios.fb_scanout=0 at any time: every frame copied, as before.
+ */
+#define FLIP_SURFACE            (-2)                    /* fFlipShown: the pipes fetch fFlipSurface */
+#define FLIP_HOME_REGS          15
+/* the flip pipes' registers a surface changes, kept as the boot loader set them (its scaler: only the switch answers off) */
+static const uint32_t kFlipHomeAt[FLIP_HOME_REGS] = {
+	SSPP_SRC_SIZE, SSPP_SRC_XY, SSPP_OUT_SIZE, SSPP_OUT_XY, SSPP_SRC_OP_MODE,
+	SSPP_PE_C0_LR, SSPP_PE_C0_LR + 4, SSPP_PE_C0_LR + 8, SSPP_PE_C0_LR + 0x10, SSPP_PE_C0_LR + 0x14, SSPP_PE_C0_LR + 0x18,
+	SSPP_PE_C0_LR + 0x20, SSPP_PE_C0_LR + 0x24, SSPP_PE_C0_LR + 0x28, VIG_SCALER + QSEED3_OP_MODE,
+};
+#define FLIP_HOME_SCALER        14                      /* kFlipHomeAt: the scaler's switch */
+#define FLIP_HOME_PE            5                       /* kFlipHomeAt: the pixel extension's nine from here */
+SYSCTL_UINT(_kern_hakios, OID_AUTO, fb_scanout, CTLFLAG_RW | CTLFLAG_LOCKED, &gScanout, 0,
+    "fb_scanout: the window server's frames shown by the display controller as they are, not copied");
 static uint32_t gFlipState;
 static const uint8_t * volatile gScreenBase;   /* the fb_flip buffer the controller reads (NULL: the panel's own memory) */
 static volatile uint32_t gScreenRowBytes;
@@ -797,6 +811,11 @@ static struct {
 	const uint8_t * pixels;         /* NULL: none */
 	uint32_t        pitch, sw, sh, dx, dy, dw, dh;
 } volatile gScreenUnder;
+/* ... or the window server's surface the controller shows itself, stretched to the panel (fb_scanout; pixels NULL: none) */
+static struct {
+	const uint8_t * pixels;         /* (the piece's memory is never given back: a surface let go meanwhile is still readable) */
+	uint32_t        pitch, width, height;
+} volatile gScreenSurface;
 /*
  * Whether a layer the window server detaches to the display (an app's full-screen Metal layer under its frame, a video)
  * is put together by the GPU and the display controller here (fb_gpu on a board with display-flip): 1, and libhakios
@@ -1044,6 +1063,21 @@ public:
 	uint8_t *       fFlipBase[FLIP_BUFFERS];
 	uint32_t        fStatFlips, fStatFlipsHome, fStatFlipNotFull, fStatFlipWaited, fStatFlipWaitedAfter;
 	uint64_t        fStatFlipWait, fStatFlipWaitAfter;
+	/*
+	 * fb_scanout with fb_flip: the window server's surface itself fetched by the flip pipes and stretched to the panel by
+	 * their scalers (flipToSurface). The surface the last flip shows, and the one it left, still fetched until its flush
+	 * is taken: each held, its shownReading up, so that no GPU work draws into it meanwhile (under fFlipSurfaceLock: the
+	 * GPU's submissions let the one left go as soon as the flush is seen taken, flipSurfacePoll()).
+	 */
+	MiniIOSurface * fFlipSurface;
+	MiniIOSurface * fFlipSurfaceLeft;
+	MiniIOSurface * fScanNext;              /* showOnGPU(): this frame is the surface as it is (held) */
+	IOLock *        fFlipSurfaceLock;
+	bool            fFlipScanOK;            /* the pipes' halves as expected, the window server's frames in pieces for it */
+	bool            fFlipScaled;            /* the pipes set for a surface of fFlipScaledW x H, rows fFlipScaledStride */
+	uint32_t        fFlipScaledW, fFlipScaledH, fFlipScaledStride;
+	uint32_t        fFlipHome[2][FLIP_HOME_REGS];   /* the pipes as the boot loader left them (kFlipHomeAt) */
+	uint32_t        fStatScanouts, fStatScanUnderruns, fScanoutPeriods;
 	/* fb_video */
 	struct VideoFrame {
 		bool            valid;
@@ -1194,6 +1228,14 @@ public:
 	bool flipSetUp(void);
 	bool flipTaken(uint32_t milliseconds, bool after = false);
 	void flipTo(int buffer);
+	void flipCommit(int shown, uint64_t phys, uint32_t videoFlush);
+	void flipToSurface(MiniIOSurface * s);
+	void flipPipesScaled(const MiniIOSurface * s);
+	void flipPipesHome(void);
+	void flipSurfaceSet(MiniIOSurface * s);
+	void flipSurfaceTaken(void);
+	void flipSurfacePoll(void);
+	void flipSurfaceAsleep(void);
 	void flipOff(const char * why);
 	void flipHome(void);
 	bool videoSetUp(void);
@@ -1558,6 +1600,16 @@ IOMobileFramebuffer::start(IOService * provider)
 	flipStart();
 	if (fScanCount != 0) {
 		gFlipping = this;
+	}
+	/*
+	 * fb_scanout with fb_flip (a board with display-flip): the window server's frames in pieces below 4 GB, put aside now,
+	 * before it makes them (from the board's RAM below 4 GB, while it is not yet taken in pages)
+	 */
+	if (gScanout && gFlip && gGPUPresent && fScanCount == 0 && hakios_board_has(HAKIOS_HAS_DISPLAY_FLIP)) {
+		fFlipSurfaceLock = IOLockAlloc();
+		if (fFlipSurfaceLock != NULL && MiniIOSurfaceSetScanout(fWidth, fHeight) == 0) {
+			IOLog("MiniIOMobileFramebuffer: fb_scanout: no pieces for the window server's frames: every frame copied\n");
+		}
 	}
 	/* (the frame: rows of 4 bytes a pixel, padded to 64 bytes as IOSurface pads them, and a little to spare) */
 	fScanLead = usToAbs(gScanLeadUs >= 1000 && gScanLeadUs <= 8000 ? gScanLeadUs : 2000);
@@ -2106,7 +2158,20 @@ hakios_display_poll_settle(void)
 {
 	if (gFlipping != NULL) {
 		gFlipping->pollFlipSettle();
+	} else if (gFlipFramebuffer != NULL) {
+		gFlipFramebuffer->flipSurfacePoll();     /* (fb_flip: the surface a taken flip left, let go) */
 	}
+}
+
+/* The panel going to sleep (true; backlight.c, before the display's hardware is let go) or awake again (false). */
+extern "C" void
+hakios_fb_panel_asleep(bool asleep)
+{
+	if (asleep && gFlipFramebuffer != NULL) {
+		gFlipFramebuffer->flipSurfaceAsleep();
+		return;
+	}
+	gPanelAsleep = asleep;
 }
 
 extern "C" void
@@ -3133,6 +3198,32 @@ IOMobileFramebuffer::showOnGPU(const uint8_t * swap, MiniIOSurface ** surfaces, 
 		fStatRefused[kRefusedStacked]++;
 		return false;
 	}
+	/*
+	 * fb_scanout: the frame is the window server's one surface, all of it over the whole panel, made in one piece for the
+	 * controller -- not copied: the flip after the swap points the pipes at it (flipToSurface). Not while something reads
+	 * the frame from a buffer (a recording, fb_diff) or a test's video goes under every frame.
+	 */
+	if (count == 1 && video == NULL && !black && full && *target >= 0 && gScanout && fFlipScanOK && fRecBase == NULL &&
+	    !fDiff && gVideoTest == 0) {
+		const struct MiniIOSurfacePresentLayer * l = &layers[0];
+		MiniIOSurface * s = l->surface;
+		const uint64_t at = MiniIOSurfaceScanoutAddress(s);
+
+		if (at != 0 && (at & 63) == 0 && (s->info.bytesPerRow & 63) == 0 && s->info.bytesPerRow < 0x10000 &&
+		    (s->info.pixelFormat == FOURCC('B', 'G', 'R', 'A') || s->info.pixelFormat == 0) && l->sx == 0 && l->sy == 0 &&
+		    l->sw == s->info.width && l->sh == s->info.height && s->info.width <= fPanelWidth * 4 &&
+		    s->info.height <= fPanelHeight * 4) {
+			fScanNext = MiniIOSurfaceCopy(s->sid);
+			if (fScanNext == s) {
+				fGPULayers = 0;
+				return true;
+			}
+			if (fScanNext != NULL) {
+				MiniIOSurfaceDrop(fScanNext);
+				fScanNext = NULL;
+			}
+		}
+	}
 	if (black) {
 		full = true;            /* (the whole buffer cleared, then the layers) */
 	}
@@ -3359,6 +3450,29 @@ IOMobileFramebuffer::flipSetUp(void)
 				fFlipBuffers = 3;
 			}
 		}
+	}
+	/*
+	 * fb_scanout: the pipes as the boot loader left them, and whether they can take a surface -- each fetching the part
+	 * of the panel its output covers (side by side, the panel's whole height), so a surface's columns split the same way
+	 */
+	{
+		uint32_t across = 0;
+
+		fFlipScanOK = fFlipSurfaceLock != NULL;
+		for (unsigned i = 0; i < fFlipPipeCount; i++) {
+			for (unsigned r = 0; r < FLIP_HOME_REGS; r++) {
+				fFlipHome[i][r] = mdssRead(fFlipPipe[i] + kFlipHomeAt[r]);
+			}
+			const uint32_t out = fFlipHome[i][2], at = fFlipHome[i][3];
+
+			fFlipScanOK = fFlipScanOK && (out >> 16) == fPanelHeight && (at >> 16) == 0 && (at & 0xffff) == across &&
+			    (out & 0xffff) != 0 && (fFlipHome[i][0] & 0xffff) == (out & 0xffff) && (fFlipHome[i][FLIP_HOME_SCALER] & 1) == 0;
+			across += out & 0xffff;
+		}
+		fFlipScanOK = fFlipScanOK && across == fPanelWidth;
+		IOLog("MiniIOMobileFramebuffer: fb_scanout: the window server's frames %s (pipe 0: size %#x out %#x at %#x, scaler "
+		    "%#x)\n", fFlipScanOK ? "shown by the pipes as they are where they can be" : "copied: the pipes are not as expected",
+		    fFlipHome[0][0], fFlipHome[0][2], fFlipHome[0][3], fFlipHome[0][FLIP_HOME_SCALER]);
 	}
 	gFlipState = 1;
 	gFlipFramebuffer = this;
@@ -3777,6 +3891,7 @@ IOMobileFramebuffer::flipTaken(uint32_t milliseconds, bool after)
 		fStatFlipWait += mach_absolute_time() - began;
 	}
 	fFlipPending = false;
+	flipSurfaceTaken();
 	return true;
 }
 
@@ -3784,28 +3899,74 @@ IOMobileFramebuffer::flipTaken(uint32_t milliseconds, bool after)
 void
 IOMobileFramebuffer::flipTo(int buffer)
 {
-	uint32_t ctl = kDPUCTLs[FLIP_CTL];
 	uint64_t phys = buffer >= 0 ? fFlipPhys[buffer] : fPanelPhys;
 	uint32_t stride = buffer >= 0 ? fFlipRowBytes : fRowBytes;
 
+	flipPipesHome();
 	for (unsigned i = 0; i < fFlipPipeCount; i++) {
 		mdssWrite(fFlipPipe[i] + SSPP_SRC0_ADDR, (uint32_t) phys);
 		mdssWrite(fFlipPipe[i] + SSPP_SRC_YSTRIDE0, (fFlipHomeStride[i] & 0xffff0000u) | stride);
 	}
 	uint32_t videoFlush = videoProgram(buffer);    /* (fb_video: the video of this frame, or none, with the same flush) */
 
+	gScreenSurface.pixels = NULL;
+	gScreenRowBytes = stride;
+	gScreenBase = buffer >= 0 ? fFlipBase[buffer] : NULL;
+	fStatFlipsHome += buffer < 0;
+	flipSurfaceSet(NULL);
+	flipCommit(buffer, phys, videoFlush);
+}
+
+/*
+ * fb_scanout: the window server's surface S (held by the caller, the hold handed over) to the panel at the next refresh,
+ * fetched by the flip pipes, each its columns, and stretched by their scalers; no video under it (fb_video: none in such
+ * a frame). It stays held, its shownReading up, until a later flip has taken its place and is taken itself.
+ */
+void
+IOMobileFramebuffer::flipToSurface(MiniIOSurface * s)
+{
+	uint64_t phys = MiniIOSurfaceScanoutAddress(s);
+
+	OSIncrementAtomic((volatile SInt32 *) &s->shownReading);
+	flipPipesScaled(s);
+	for (unsigned i = 0; i < fFlipPipeCount; i++) {
+		mdssWrite(fFlipPipe[i] + SSPP_SRC0_ADDR, (uint32_t) phys);
+	}
+	fVideoNext.valid = false;
+	uint32_t videoFlush = videoProgram(-1);        /* (a video or an underlay of the frame before: off with this flush) */
+
+	gScreenBase = NULL;
+	gScreenSurface.pitch = s->info.bytesPerRow;
+	gScreenSurface.width = s->info.width;
+	gScreenSurface.height = s->info.height;
+	gScreenSurface.pixels = s->pixels();
+	if (fStatScanouts == 0 && fScanoutPeriods == 0) {
+		IOLog("MiniIOMobileFramebuffer: fb_scanout: first frame shown as it is: surface %u, %ux%u (rows of %u) at %#llx, "
+		    "stretched to %ux%u by %u pipes; interface underrun before it %s\n", s->sid, s->info.width, s->info.height,
+		    s->info.bytesPerRow, phys, fPanelWidth, fPanelHeight, fFlipPipeCount,
+		    (mdssRead(MDP_INTR_STATUS) & MDP_INTR_INTF1_UNDERRUN) != 0 ? "seen (cleared)" : "not seen");
+		mdssWrite(MDP_INTR_CLEAR, MDP_INTR_INTF1_UNDERRUN);
+	}
+	fStatScanouts++;
+	flipSurfaceSet(s);
+	flipCommit(FLIP_SURFACE, phys, videoFlush);
+}
+
+/* The flush of what flipTo() or flipToSurface() wrote, and what follows it: SHOWN the buffer (or FLIP_SURFACE) now shown. */
+void
+IOMobileFramebuffer::flipCommit(int shown, uint64_t phys, uint32_t videoFlush)
+{
+	uint32_t ctl = kDPUCTLs[FLIP_CTL];
+
 	__asm__ volatile ("dsb sy" ::: "memory");
 	mdssWrite(ctl + CTL_FLUSH, fFlipFlush | videoFlush);
 	fFlipWritten = mach_absolute_time();
 	fFlipWrittenLine = flipLine();
 	fFlipBefore = fFlipShown;
-	fFlipShown = buffer;
-	gScreenRowBytes = stride;
-	gScreenBase = buffer >= 0 ? fFlipBase[buffer] : NULL;
+	fFlipShown = shown;
 	fFlipPending = true;
 	fFlipCount++;
 	fStatFlips++;
-	fStatFlipsHome += buffer < 0;
 	if (fFlipCount <= FLIP_TIMED) {
 		/* the first ones: when the flush is taken, and where the scan is then (a frame's start: at INTF_TEAR_START_POS) */
 		uint64_t took, until;
@@ -3820,10 +3981,169 @@ IOMobileFramebuffer::flipTo(int buffer)
 		line = flipLine();
 		taken = (mdssRead(ctl + CTL_FLUSH) & fFlipFlush) == 0;
 		IOLog("MiniIOMobileFramebuffer: fb_flip: flip %u to %d (%#llx): written at line %u, %s after %llu us at line %u "
-		    "(start %u)\n", fFlipCount, buffer, phys, fFlipWrittenLine, taken ? "taken" : "NOT taken",
+		    "(start %u)\n", fFlipCount, shown, phys, fFlipWrittenLine, taken ? "taken" : "NOT taken",
 		    micros(took - fFlipWritten), line, intfRead(INTF_TEAR_START_POS));
 		fFlipPending = !taken;
+		if (taken) {
+			flipSurfaceTaken();
+		}
 	}
+}
+
+/*
+ * fb_scanout: the flip pipes set to fetch S's columns (its own size and rows) and stretch them to their part of the panel:
+ * what fb_video's underlay writes for VIG2/VIG3 (dpu_plane.c _dpu_plane_setup_scaler3, dpu_hw_setup_scaler3: bilinear,
+ * the steps the source's size over the output's in 21 fractional bits, no pixel extension), with the format's alpha
+ * filtered as well. Written only when the surface's geometry changes; double-buffered, they take with the flush.
+ */
+void
+IOMobileFramebuffer::flipPipesScaled(const MiniIOSurface * s)
+{
+	const uint32_t w = s->info.width, h = s->info.height, stride = s->info.bytesPerRow;
+
+	if (fFlipScaled && w == fFlipScaledW && h == fFlipScaledH && stride == fFlipScaledStride) {
+		return;
+	}
+	for (unsigned i = 0; i < fFlipPipeCount; i++) {
+		const uint32_t pipe = fFlipPipe[i], sc = pipe + VIG_SCALER;
+		const uint32_t ox = fFlipHome[i][3] & 0xffff, ow = fFlipHome[i][2] & 0xffff, oh = fFlipHome[i][2] >> 16;
+		const uint32_t x0 = (uint32_t) ((uint64_t) ox * w / fPanelWidth);
+		const uint32_t x1 = (uint32_t) ((uint64_t) (ox + ow) * w / fPanelWidth);
+		const uint32_t sw = x1 - x0;
+		const uint32_t stepX = (uint32_t) (((uint64_t) sw << 21) / ow), stepY = (uint32_t) (((uint64_t) h << 21) / oh);
+
+		mdssWrite(pipe + SSPP_SRC_SIZE, h << 16 | sw);
+		mdssWrite(pipe + SSPP_SRC_XY, x0);
+		mdssWrite(pipe + SSPP_SRC_YSTRIDE0, (fFlipHomeStride[i] & 0xffff0000u) | stride);
+		mdssWrite(pipe + SSPP_SRC_OP_MODE, fFlipHome[i][4] | 0x80000000u);     /* PE_OVERRIDE: the pixel extension below */
+		for (unsigned c = 0; c < 3; c++) {
+			mdssWrite(pipe + SSPP_PE_C0_LR + 0x10 * c, 0);
+			mdssWrite(pipe + SSPP_PE_C0_LR + 0x10 * c + 4, 0);
+			mdssWrite(pipe + SSPP_PE_C0_LR + 0x10 * c + 8, h << 16 | sw);
+		}
+		for (unsigned k = 0; k < 4; k++) {
+			mdssWrite(sc + QSEED3_PHASE_INIT_Y_H + 4 * k, 0);
+		}
+		mdssWrite(sc + QSEED3_PHASE_STEP_Y_H, stepX & 0xffffff);
+		mdssWrite(sc + QSEED3_PHASE_STEP_Y_V, stepY & 0xffffff);
+		mdssWrite(sc + QSEED3_PHASE_STEP_UV_H, stepX & 0xffffff);
+		mdssWrite(sc + QSEED3_PHASE_STEP_UV_V, stepY & 0xffffff);
+		mdssWrite(sc + QSEED3_PRELOAD, 4u | 2u << 8 | 4u << 16 | 2u << 24);
+		mdssWrite(sc + QSEED3_SRC_SIZE_Y_RGB_A, h << 16 | sw);
+		mdssWrite(sc + QSEED3_SRC_SIZE_UV, h << 16 | sw);
+		mdssWrite(sc + QSEED3_DST_SIZE, oh << 16 | ow);
+		/* enable, filters bilinear (3 << 16), blend (bit 31), not a DX format (bit 14); the alpha too (bit 10, 1 << 29) */
+		mdssWrite(sc + QSEED3_OP_MODE, 1u | 3u << 16 | 1u << 31 | 1u << 14 | 1u << 10 | 1u << 29);
+		if (fStatScanouts == 0 && fScanoutPeriods == 0) {
+			IOLog("MiniIOMobileFramebuffer: fb_scanout: pipe %u: columns %u..%u of %ux%u (rows of %u) onto %ux%u at %u, "
+			    "steps %#x %#x\n", i, x0, x1, w, h, stride, ow, oh, ox, stepX, stepY);
+		}
+	}
+	fFlipScaled = true;
+	fFlipScaledW = w;
+	fFlipScaledH = h;
+	fFlipScaledStride = stride;
+}
+
+/* ...and as the boot loader left them, for a buffer of the panel's size (no log, no lock: flipHome() on a panic's way) */
+void
+IOMobileFramebuffer::flipPipesHome(void)
+{
+	if (!fFlipScaled) {
+		return;
+	}
+	for (unsigned i = 0; i < fFlipPipeCount; i++) {
+		for (unsigned r = 0; r < FLIP_HOME_REGS; r++) {
+			mdssWrite(fFlipPipe[i] + kFlipHomeAt[r], fFlipHome[i][r]);
+		}
+	}
+	fFlipScaled = false;
+}
+
+/* a surface no longer fetched: the GPU may draw into it again, and its hold let go */
+static void
+surfaceUnshown(MiniIOSurface * s)
+{
+	if (s != NULL) {
+		OSDecrementAtomic((volatile SInt32 *) &s->shownReading);
+		MiniIOSurfaceDrop(s);
+	}
+}
+
+/* A flip just written: S the surface it shows (NULL: a buffer); the one shown until now is left, fetched until it is taken. */
+void
+IOMobileFramebuffer::flipSurfaceSet(MiniIOSurface * s)
+{
+	MiniIOSurface * drop;
+
+	if (fFlipSurfaceLock == NULL) {
+		return;
+	}
+	IOLockLock(fFlipSurfaceLock);
+	drop = fFlipSurfaceLeft;        /* (none: a flip is written only once the one before is taken, or fb_flip goes off) */
+	fFlipSurfaceLeft = fFlipSurface;
+	fFlipSurface = s;
+	IOLockUnlock(fFlipSurfaceLock);
+	surfaceUnshown(drop);
+}
+
+/* The last flip taken: the surface it left is not fetched any more. */
+void
+IOMobileFramebuffer::flipSurfaceTaken(void)
+{
+	MiniIOSurface * drop;
+
+	if (fFlipSurfaceLock == NULL || fFlipSurfaceLeft == NULL) {
+		return;
+	}
+	IOLockLock(fFlipSurfaceLock);
+	drop = fFlipSurfaceLeft;
+	fFlipSurfaceLeft = NULL;
+	IOLockUnlock(fFlipSurfaceLock);
+	surfaceUnshown(drop);
+}
+
+/*
+ * From a GPU submission waiting for a surface the display may fetch (BoardGPU.cpp, shownReading): the one the last flip
+ * left, let go if its flush is seen taken -- the presenter itself looks only at its next frame, which may be the very one
+ * the submission draws. Never while the panel sleeps (its registers may be off): that surface went as it went to sleep.
+ */
+void
+IOMobileFramebuffer::flipSurfacePoll(void)
+{
+	MiniIOSurface * drop = NULL;
+
+	if (fFlipSurfaceLock == NULL || fFlipSurfaceLeft == NULL) {
+		return;
+	}
+	IOLockLock(fFlipSurfaceLock);
+	if (fFlipSurfaceLeft != NULL && !gPanelAsleep && (mdssRead(kDPUCTLs[FLIP_CTL] + CTL_FLUSH) & fFlipFlush) == 0) {
+		drop = fFlipSurfaceLeft;
+		fFlipSurfaceLeft = NULL;
+	}
+	IOLockUnlock(fFlipSurfaceLock);
+	surfaceUnshown(drop);
+}
+
+/*
+ * The panel going to sleep: nothing fetches the surface a pending flip left any more (the display's hardware keeps, and
+ * gets back at the wake, its registers as last written: the surface shown stays held), and no poll reads the registers.
+ */
+void
+IOMobileFramebuffer::flipSurfaceAsleep(void)
+{
+	MiniIOSurface * drop = NULL;
+
+	if (fFlipSurfaceLock == NULL) {
+		gPanelAsleep = true;
+		return;
+	}
+	IOLockLock(fFlipSurfaceLock);
+	gPanelAsleep = true;
+	drop = fFlipSurfaceLeft;
+	fFlipSurfaceLeft = NULL;
+	IOLockUnlock(fFlipSurfaceLock);
+	surfaceUnshown(drop);
 }
 
 /* fb_flip off: the controller back at the panel's own memory. */
@@ -3836,6 +4156,7 @@ IOMobileFramebuffer::flipOff(const char * why)
 	gFlipState = 6;
 	flipTo(-1);
 	fFlipPending = false;
+	flipSurfaceTaken();             /* (stuck, or home at last: the surface left is let go either way) */
 }
 
 /*
@@ -3858,7 +4179,9 @@ IOMobileFramebuffer::flipHome(void)
 		loader_log_line("fb_flip: at the end the display's hardware is off\n");
 		return;
 	}
-	if (fFlipShown < 0 || fFlipShown >= (int) fFlipBuffers || fBase == NULL) {
+	const bool surface = fFlipShown == FLIP_SURFACE && fFlipSurface != NULL && fBase != NULL;
+
+	if (!surface && (fFlipShown < 0 || fFlipShown >= (int) fFlipBuffers || fBase == NULL)) {
 		if (fVideoOn) {
 			fVideoNext.valid = false;
 			mdssWrite(ctl + CTL_FLUSH, videoProgram(-1));
@@ -3869,11 +4192,29 @@ IOMobileFramebuffer::flipHome(void)
 		loader_log_line(line);
 		return;
 	}
-	from = fFlipBase[fFlipShown];
-	for (uint32_t y = 0; y < fPanelHeight; y++) {
-		memcpy(fBase + (size_t) y * fRowBytes, from + (size_t) y * fFlipRowBytes, (size_t) fPanelWidth * 4);
+	if (surface) {
+		/* fb_scanout: the window server's surface on the panel, stretched into the panel's memory (nearest pixel) */
+		const MiniIOSurface * s = fFlipSurface;
+		const uint32_t w = s->info.width, h = s->info.height;
+
+		for (uint32_t y = 0; y < fPanelHeight; y++) {
+			const uint32_t * row = (const uint32_t *) (s->pixels() + (size_t) ((uint64_t) y * h / fPanelHeight) * s->info.bytesPerRow);
+			uint64_t * to = (uint64_t *) (fBase + (size_t) y * fRowBytes);
+
+			/* (8-byte stores, as memcpy's into the panel's memory: two pixels each) */
+			for (uint32_t x = 0; x + 1 < fPanelWidth; x += 2) {
+				to[x / 2] = row[(uint64_t) x * w / fPanelWidth] | (uint64_t) row[(uint64_t) (x + 1) * w / fPanelWidth] << 32;
+			}
+		}
+	} else {
+		from = fFlipBase[fFlipShown];
+		for (uint32_t y = 0; y < fPanelHeight; y++) {
+			memcpy(fBase + (size_t) y * fRowBytes, from + (size_t) y * fFlipRowBytes, (size_t) fPanelWidth * 4);
+		}
 	}
 	flush_dcache64((addr64_t) (uintptr_t) fBase, fRowBytes * fPanelHeight, FALSE);
+	flipPipesHome();
+	gScreenSurface.pixels = NULL;
 	for (unsigned i = 0; i < fFlipPipeCount; i++) {
 		mdssWrite(fFlipPipe[i] + SSPP_SRC0_ADDR, (uint32_t) fPanelPhys);
 		mdssWrite(fFlipPipe[i] + SSPP_SRC_YSTRIDE0, fFlipHomeStride[i]);
@@ -4338,7 +4679,20 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 	 * controller pointed at the buffer once the GPU is done with it, or back at the panel's own memory after the
 	 * processors drew there; after the swap is handed on, so the next frame is drawn meanwhile.
 	 */
-	if (mdss && onGPU && fFlipTried && target != fFlipShown) {
+	const bool scannedOut = fScanNext != NULL;
+
+	if (scannedOut) {
+		/* fb_scanout: the surface itself (drawn: every layer's GPU work was waited for above), once the last flip is taken */
+		MiniIOSurface * s = fScanNext;
+
+		fScanNext = NULL;
+		if (fFlipPending && !flipTaken(FLIP_TAKEN_MS, true)) {
+			flipOff("a flush not taken in 100 ms");
+			MiniIOSurfaceDrop(s);
+		} else {
+			flipToSurface(s);       /* (the hold handed over) */
+		}
+	} else if (mdss && onGPU && fFlipTried && target != fFlipShown) {
 		if (!MiniIOSurfacePresentDone(gLastPresent, FLIP_TAKEN_MS)) {
 			/* Keep scanning the last completed frame. A later present is ordered after this one and can flip once ready. */
 			IOLog("MiniIOMobileFramebuffer: fb_flip: kept the last frame after a GPU timeout (target %d, %u flips)\n",
@@ -4348,7 +4702,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 		} else {
 			flipTo(target);
 		}
-	} else if (mdss && !onGPU && fFlipTried && fFlipShown >= 0) {
+	} else if (mdss && !onGPU && fFlipTried && fFlipShown != -1) {     /* (a buffer, or a surface: FLIP_SURFACE) */
 		if (fFlipPending && !flipTaken(FLIP_TAKEN_MS, true)) {
 			flipOff("a flush not taken in 100 ms");
 		} else {
@@ -4359,7 +4713,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 	if (recorded != NULL) {
 		record(recorded);
 	}
-	if (onGPU && (fGPUFrames == GPU_CHECK_FIRST || (fGPUFrames > GPU_CHECK_FIRST &&
+	if (onGPU && !scannedOut && (fGPUFrames == GPU_CHECK_FIRST || (fGPUFrames > GPU_CHECK_FIRST &&
 	    (fGPUFrames - GPU_CHECK_FIRST) % GPU_CHECK_EVERY == 0) || gCheckNext != 0)) {
 		gCheckNext -= gCheckNext != 0;
 		checkOnGPU();
@@ -4416,6 +4770,25 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 			    fStatRefused[kRefusedByGPU], fStatRefused[kRefusedStacked]);
 			fStatCPUFrames = fStatGPUFrames = 0;
 			bzero(fStatRefused, sizeof(fStatRefused));
+			/*
+			 * fb_scanout: frames the controller fetched from the window server's surfaces, and whether the panel's
+			 * interface ran short meanwhile -- in the first such five seconds, the sign that it cannot fetch the
+			 * pieces' memory (or scale them in time): every frame copied again from then on
+			 */
+			if (mdss && fStatScanouts != 0) {
+				bool under = (mdssRead(MDP_INTR_STATUS) & MDP_INTR_INTF1_UNDERRUN) != 0;
+
+				mdssWrite(MDP_INTR_CLEAR, MDP_INTR_INTF1_UNDERRUN);
+				fStatScanUnderruns += under;
+				IOLog("MiniIOMobileFramebuffer: fb_scanout: %u frames of %u flips shown as they are, not copied; interface "
+				    "underrun %s (%u times seen)%s\n", fStatScanouts, fStatFlips, under ? "seen" : "not seen",
+				    fStatScanUnderruns, under && fScanoutPeriods == 0 ? ": OFF, every frame copied" : "");
+				if (under && fScanoutPeriods == 0) {
+					gScanout = 0;
+				}
+				fScanoutPeriods++;
+				fStatScanouts = 0;
+			}
 			if (fFlipTried && (gFlipState == 1 || fStatFlips != 0)) {
 				IOLog("MiniIOMobileFramebuffer: fb_flip: %u flips (%u back to the panel's memory), %u frames not covering the "
 				    "panel; %u waited for the last flush to be taken, %llu us each; %u after the copy, %llu us each (%u "
@@ -5325,6 +5698,26 @@ screenSysctl(struct sysctl_oid * oidp __unused, void * arg1 __unused, int arg2 _
 	const uint8_t * base = gScreenBase != NULL ? gScreenBase : (const uint8_t *) vinfo.v_baseaddr;
 	size_t rowBytes = gScreenBase != NULL ? gScreenRowBytes : vinfo.v_rowbytes;
 	int error = SYSCTL_OUT(req, &h, sizeof(h));
+	/* fb_scanout: the window server's surface the controller stretches to the panel, stretched here too (nearest pixel) */
+	const uint8_t * surface = gScreenSurface.pixels;
+
+	if (surface != NULL) {
+		const uint32_t pitch = gScreenSurface.pitch, sw = gScreenSurface.width, sh = gScreenSurface.height;
+		uint32_t * out = sw != 0 && sh != 0 ? (uint32_t *) IOMalloc(h.rowBytes) : NULL;
+
+		for (uint32_t y = 0; out != NULL && error == 0 && y < h.height; y++) {
+			const uint32_t * from = (const uint32_t *) (surface + (size_t) ((uint64_t) y * sh / h.height) * pitch);
+
+			for (uint32_t x = 0; x < h.width; x++) {
+				out[x] = from[(uint64_t) x * sw / h.width];
+			}
+			error = SYSCTL_OUT(req, (const void *) out, h.rowBytes);
+		}
+		if (out != NULL) {
+			IOFree(out, h.rowBytes);
+			return error;
+		}
+	}
 	/* an underlay under the frame (underTake): the frame laid over it by its alpha, as the mixers do, nearest pixel */
 	const uint8_t * under = gScreenBase != NULL ? gScreenUnder.pixels : NULL;
 	uint32_t upitch = gScreenUnder.pitch, usw = gScreenUnder.sw, ush = gScreenUnder.sh, udx = gScreenUnder.dx;
