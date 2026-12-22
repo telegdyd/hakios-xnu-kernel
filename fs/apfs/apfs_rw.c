@@ -2063,7 +2063,217 @@ apfs_rw_readlink(struct vnop_readlink_args *ap)
 	return error;
 }
 
+/* ---- what a directory holds: APFSIOC_DIR_STATS_OP ---- */
+
+/*
+ * Settings' iPhone Storage: spaceattributiond asks this of every application's containers, and has no other way to
+ * their sizes. Apple's APFS keeps the sums in records beside the tree, for the directories it was asked to; here they
+ * are added up when asked for, so every directory has them (a request to keep them has nothing to do) and its key is
+ * its own inode number. The layout is spaceattributiond's of 27.2.
+ */
+struct rw_dir_stats {
+	uint32_t what;                  /* RW_DS_OF_KEY, RW_DS_OF_VNODE */
+	uint32_t op;                    /* RW_DS_GET, RW_DS_SET */
+	uint64_t flags;
+	uint32_t attributes;
+	uint32_t pad;
+	uint64_t origin;                /* the directory's inode number */
+	uint64_t key;
+	uint64_t unknown[2];
+	uint64_t count;                 /* what is in it, at any depth */
+	uint64_t physical;              /* the bytes its files take, of which: */
+	uint64_t cloned;
+	uint64_t purgeable;
+	uint8_t  rest[0x110 - 0x58];
+};
+_Static_assert(sizeof(struct rw_dir_stats) == 0x110, "APFSIOC_DIR_STATS_OP's size");
+
+#define RW_DS_OF_KEY       1
+#define RW_DS_OF_VNODE     3
+#define RW_DS_GET          0
+#define RW_DS_SET          1
+#define RW_DS_BY_ORIGIN    0x02ULL      /* in: ORIGIN given, KEY wanted */
+#define RW_DS_VALID        0x04ULL      /* out: the sums are kept, and good */
+#define RW_DS_BY_KEY       0x20ULL      /* in: KEY given, ORIGIN wanted */
+#define RW_DS_ATTRIBUTES   0x0b         /* clones and purgeable files counted apart, as spaceattributiond wants */
+
+#define RW_DS_BATCH        256          /* entries looked at under one hold of the lock */
+
+struct rw_ds_ent {
+	uint64_t id;
+	uint32_t hash;                  /* of its name */
+	uint8_t  dtype;
+};
+
+struct rw_ds_batch {
+	uint32_t         n;
+	uint64_t         next;          /* the cookie after the last one taken */
+	struct rw_ds_ent ent[RW_DS_BATCH];
+};
+
+struct rw_ds_dir {
+	struct rw_ds_dir *next;
+	uint64_t          id;
+};
+
+static uint32_t
+rw_ds_hash(const char *name, size_t len)
+{
+	uint32_t h = 2166136261u;
+
+	for (size_t i = 0; i < len; i++) {
+		h = (h ^ (uint8_t)name[i]) * 16777619u;
+	}
+	return h;
+}
+
+static int
+rw_ds_cb(void *ctx, const char *name, size_t len, uint64_t id, uint8_t dtype, uint64_t next)
+{
+	struct rw_ds_batch *b = ctx;
+
+	b->ent[b->n].id = id;
+	b->ent[b->n].hash = rw_ds_hash(name, len);
+	b->ent[b->n].dtype = dtype;
+	b->next = next;
+	return ++b->n == RW_DS_BATCH;
+}
+
+/*
+ * The tree under directory TOP added up. The lock is let go after each batch: what changes meanwhile is counted as
+ * it was or as it is. A file with several names counts once, where its primary one is.
+ */
+static int
+rw_dir_sum(struct apfs_rwmount *rm, uint64_t top, struct rw_dir_stats *ds)
+{
+	struct rw_ds_batch *b = kalloc_type(struct rw_ds_batch, Z_WAITOK | Z_NOFAIL);
+	struct rw_ds_dir *list = kalloc_type(struct rw_ds_dir, Z_WAITOK | Z_ZERO | Z_NOFAIL), *work;
+	struct apfs_fs_inode st;
+	int error = 0;
+
+	list->id = top;
+	while ((work = list) != NULL) {
+		list = work->next;
+		b->next = APFS_COOKIE_FIRST;
+		do {
+			if (error == 0 && thread_should_abort(current_thread())) {
+				error = EINTR;
+			}
+			if (error) {
+				break;
+			}
+			b->n = 0;
+			rw_lock_shared(rm);
+			error = apfs_fs_readdir(&rm->rm_v, work->id, b->next, rw_ds_cb, b);
+			if (error == 1) {
+				error = 0;      /* the batch is full */
+			}
+			for (uint32_t i = 0; error == 0 && i < b->n; i++) {
+				struct rw_ds_ent *e = &b->ent[i];
+
+				if (e->dtype == DT_DIR) {
+					struct rw_ds_dir *sub = kalloc_type(struct rw_ds_dir, Z_WAITOK | Z_ZERO | Z_NOFAIL);
+
+					sub->id = e->id;
+					sub->next = list;
+					list = sub;
+					ds->count++;
+					continue;
+				}
+				if ((error = apfs_fs_stat(&rm->rm_v, e->id, &st)) != 0) {
+					break;
+				}
+				if (st.nlink > 1 && (st.parent != work->id || rw_ds_hash(st.name, strlen(st.name)) != e->hash)) {
+					continue;
+				}
+				ds->count++;
+				ds->physical += st.alloced - MIN(st.sparse, st.alloced);
+			}
+			rw_unlock_shared(rm);
+		} while (b->n == RW_DS_BATCH);
+		kfree_type(struct rw_ds_dir, work);
+	}
+	kfree_type(struct rw_ds_batch, b);
+	return error;
+}
+
+static int
+rw_dir_stats_op(struct apfs_rwnode *node, struct rw_dir_stats *ds)
+{
+	struct apfs_rwmount *rm = node->n_mount;
+	struct apfs_fs_inode st;
+	uint64_t id = node->n_id;
+	int error;
+
+	if (ds->what == RW_DS_OF_KEY && ds->op == RW_DS_GET && (ds->flags & (RW_DS_BY_ORIGIN | RW_DS_BY_KEY)) != 0) {
+		id = (ds->flags & RW_DS_BY_KEY) ? ds->key : ds->origin;
+	} else if (ds->what != RW_DS_OF_VNODE || (ds->op != RW_DS_GET && ds->op != RW_DS_SET)) {
+		return ENOTSUP;
+	}
+	rw_lock_shared(rm);
+	error = apfs_fs_stat(&rm->rm_v, id, &st);
+	rw_unlock_shared(rm);
+	if (error) {
+		return error;
+	}
+	if ((st.mode & S_IFMT) != S_IFDIR) {
+		return ENOTDIR;
+	}
+	if (ds->op == RW_DS_SET) {
+		return 0;
+	}
+	ds->flags = RW_DS_VALID;
+	ds->attributes = RW_DS_ATTRIBUTES;
+	ds->origin = id;
+	ds->key = id;
+	ds->count = ds->physical = ds->cloned = ds->purgeable = 0;
+	return ds->what == RW_DS_OF_VNODE ? rw_dir_sum(rm, id, ds) : 0;
+}
+
 /* ---- ioctls ---- */
+
+/*
+ * What spaceattributiond asks besides a directory's sums, answered as this volume is: a clone gets blocks of its own
+ * (apfs_rw_clonefile), so no two files share any and the map of the clones is empty; nothing is purgeable (a file
+ * marked so is taken, nothing done). Clone groups are the newer way to the clones: ENOTSUP sends it to the map.
+ */
+#define RW_APFSIOC_DIR_STATS_OP         _IOWR('J', 113, struct rw_dir_stats)
+
+struct rw_clone_info {
+	uint64_t flags;                 /* 0x2: a clone */
+	uint64_t stream;
+};
+#define RW_APFSIOC_GET_CLONE_INFO       _IOR('J', 14, struct rw_clone_info)
+
+struct rw_clone_map {
+	uint32_t version[2];
+	uint64_t from[4];
+	uint32_t pad;
+	uint32_t size;                  /* the buffer's bytes; back: those filled */
+	uint64_t buffer;
+};
+_Static_assert(sizeof(struct rw_clone_map) == 0x38, "the clone map's size");
+#define RW_APFSIOC_CLONE_MAP            _IOWR('J', 116, struct rw_clone_map)
+
+struct rw_purgeable_size {
+	uint64_t in[16];                /* 1: the urgency asked for */
+	uint64_t bytes;
+	uint64_t rest[12];
+};
+_Static_assert(sizeof(struct rw_purgeable_size) == 0xe8, "the purgeable size's size");
+#define RW_APFSIOC_PURGEABLE_SIZE       _IOWR('J', 112, struct rw_purgeable_size)
+
+struct rw_purgeable_list {
+	uint64_t in[5];                 /* 2: the room, in records */
+	uint64_t more;
+	uint64_t count;
+	uint64_t buffer;
+};
+_Static_assert(sizeof(struct rw_purgeable_list) == 0x40, "the purgeable list's size");
+#define RW_APFSIOC_PURGEABLE_LIST       _IOWR('J', 131, struct rw_purgeable_list)
+
+#define RW_APFSIOC_GET_PURGEABLE_FLAGS  _IOR('J', 71, uint64_t)
+#define RW_APFSIOC_CLONEGROUP_ITERATE   _IOWR('J', 135, uint8_t[0x68])
 
 /*
  * APFS's "mark purgeable" (PosterBoard asks it of its whole store and fails without it): taken, nothing done.
@@ -2090,6 +2300,35 @@ apfs_rw_ioctl(struct vnop_ioctl_args *ap)
 	switch (ap->a_command) {
 	case RW_APFSIOC_MARK_PURGEABLE:
 		return 0;
+	case RW_APFSIOC_DIR_STATS_OP:
+		return rw_dir_stats_op(node, (struct rw_dir_stats *)(void *)ap->a_data);
+	case RW_APFSIOC_GET_CLONE_INFO: {
+		struct rw_clone_info *ci = (struct rw_clone_info *)(void *)ap->a_data;
+
+		rw_lock_shared(rm);
+		error = apfs_fs_stat(&rm->rm_v, node->n_id, &st);
+		rw_unlock_shared(rm);
+		if (error == 0) {
+			ci->flags = 0;
+			ci->stream = st.stream;
+		}
+		return error;
+	}
+	case RW_APFSIOC_CLONE_MAP:
+		((struct rw_clone_map *)(void *)ap->a_data)->size = 0;
+		return 0;
+	case RW_APFSIOC_PURGEABLE_SIZE:
+		((struct rw_purgeable_size *)(void *)ap->a_data)->bytes = 0;
+		return 0;
+	case RW_APFSIOC_PURGEABLE_LIST:
+		((struct rw_purgeable_list *)(void *)ap->a_data)->more = 0;
+		((struct rw_purgeable_list *)(void *)ap->a_data)->count = 0;
+		return 0;
+	case RW_APFSIOC_GET_PURGEABLE_FLAGS:
+		*(uint64_t *)(void *)ap->a_data = 0;
+		return 0;
+	case RW_APFSIOC_CLONEGROUP_ITERATE:
+		return ENOTSUP;
 	case SPOTLIGHT_IOC_GET_MOUNT_TIME:
 		*value = rm->rm_mount_time;
 		return 0;
@@ -2727,7 +2966,7 @@ apfs_rw_vfs_getattr(mount_t mp, struct vfs_attr *fsap, __unused vfs_context_t ct
 		    VOL_CAP_FMT_JOURNAL_ACTIVE | VOL_CAP_FMT_SPARSE_FILES | VOL_CAP_FMT_ZERO_RUNS |
 		    (rm->rm_v.case_fold ? 0 : VOL_CAP_FMT_CASE_SENSITIVE) | VOL_CAP_FMT_CASE_PRESERVING | VOL_CAP_FMT_FAST_STATFS |
 		    VOL_CAP_FMT_2TB_FILESIZE | VOL_CAP_FMT_HIDDEN_FILES | VOL_CAP_FMT_PATH_FROM_ID | VOL_CAP_FMT_DOCUMENT_ID |
-		    VOL_CAP_FMT_WRITE_GENERATION_COUNT;
+		    VOL_CAP_FMT_WRITE_GENERATION_COUNT | VOL_CAP_FMT_CLONE_MAPPING;
 		cap->capabilities[VOL_CAPABILITIES_INTERFACES] =
 		    VOL_CAP_INT_ATTRLIST | VOL_CAP_INT_ADVLOCK | VOL_CAP_INT_FLOCK | VOL_CAP_INT_EXTENDED_SECURITY |
 		    VOL_CAP_INT_EXTENDED_ATTR | VOL_CAP_INT_RENAME_SWAP | VOL_CAP_INT_RENAME_EXCL | VOL_CAP_INT_CLONE;
@@ -2736,13 +2975,13 @@ apfs_rw_vfs_getattr(mount_t mp, struct vfs_attr *fsap, __unused vfs_context_t ct
 		    VOL_CAP_FMT_JOURNAL_ACTIVE | VOL_CAP_FMT_NO_ROOT_TIMES | VOL_CAP_FMT_SPARSE_FILES | VOL_CAP_FMT_ZERO_RUNS |
 		    VOL_CAP_FMT_CASE_SENSITIVE | VOL_CAP_FMT_CASE_PRESERVING | VOL_CAP_FMT_FAST_STATFS | VOL_CAP_FMT_2TB_FILESIZE |
 		    VOL_CAP_FMT_OPENDENYMODES | VOL_CAP_FMT_HIDDEN_FILES | VOL_CAP_FMT_PATH_FROM_ID | VOL_CAP_FMT_DOCUMENT_ID |
-		    VOL_CAP_FMT_WRITE_GENERATION_COUNT;
+		    VOL_CAP_FMT_WRITE_GENERATION_COUNT | VOL_CAP_FMT_CLONE_MAPPING;
 		cap->valid[VOL_CAPABILITIES_INTERFACES] =
 		    VOL_CAP_INT_SEARCHFS | VOL_CAP_INT_ATTRLIST | VOL_CAP_INT_NFSEXPORT | VOL_CAP_INT_READDIRATTR |
 		    VOL_CAP_INT_EXCHANGEDATA | VOL_CAP_INT_COPYFILE | VOL_CAP_INT_ALLOCATE | VOL_CAP_INT_VOL_RENAME |
 		    VOL_CAP_INT_ADVLOCK | VOL_CAP_INT_FLOCK | VOL_CAP_INT_EXTENDED_SECURITY | VOL_CAP_INT_USERACCESS |
 		    VOL_CAP_INT_MANLOCK | VOL_CAP_INT_EXTENDED_ATTR | VOL_CAP_INT_NAMEDSTREAMS | VOL_CAP_INT_RENAME_SWAP |
-		    VOL_CAP_INT_RENAME_EXCL | VOL_CAP_INT_CLONE;
+		    VOL_CAP_INT_RENAME_EXCL | VOL_CAP_INT_CLONE | VOL_CAP_INT_ATTRIBUTION_TAG;
 		VFSATTR_SET_SUPPORTED(fsap, f_capabilities);
 	}
 	VFSATTR_RETURN(fsap, f_owner, 0);
