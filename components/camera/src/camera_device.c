@@ -1967,10 +1967,14 @@ planes_drawable(CVPixelBufferRef pb, uint32_t pf, uint32_t width, uint32_t heigh
 	    CVPixelBufferGetHeightOfPlane(pb, 1) >= ((size_t)height + 1) / 2;
 }
 
-/* True: a picture went to the output (no buffer free, or one of a shape this does not draw: false) */
+/*
+ * True: a picture went to the output (no buffer free, or one of a shape this does not draw: false). Called with the
+ * stream's lock held; `beside' (the photographs' thread) lets it go while the picture is drawn, for the worker's frames
+ * to go on, and gives nothing if the graph stopped meanwhile.
+ */
 static bool
 deliver(struct stream *s, struct output *out, const struct isp *isp, const struct hakios_camera_frame *f, const uint8_t *raw,
-    const uint8_t *preview, bool from_icp, CFDictionaryRef metadata)
+    const uint8_t *preview, bool from_icp, bool beside, CFDictionaryRef metadata)
 {
 	CVPixelBufferRef pb = output_buffer(out);
 	uint32_t pf, width, height;
@@ -2089,6 +2093,9 @@ deliver(struct stream *s, struct output *out, const struct isp *isp, const struc
 	    .shadow_y = shadow_y, .shadow_uv = shadow_uv };
 	uint64_t began = mach_absolute_time();
 
+	if (beside) {
+		pthread_mutex_unlock(&s->lock);
+	}
 	if (use_preview && !letterbox) {
 		/*
 		 * Run the NEON / memcpy IFE preview path directly on the camera worker thread to avoid
@@ -2116,6 +2123,14 @@ deliver(struct stream *s, struct output *out, const struct isp *isp, const struc
 				    __atomic_load_n(&job.done, __ATOMIC_ACQUIRE), job.pieces);
 			}
 			usleep(200);
+		}
+	}
+	if (beside) {
+		pthread_mutex_lock(&s->lock);
+		if (!s->graph_running || out->handler == NULL || out->config == NULL) {
+			CVPixelBufferUnlockBaseAddress(pb, 0);
+			CVPixelBufferRelease(pb);
+			return false;
 		}
 	}
 	{
@@ -2781,7 +2796,7 @@ still_give(struct still_job *j, int i, const struct hakios_camera_frame *f, cons
 			continue;
 		}
 		/* (one dropped -- no buffer free -- is wanted still) */
-		if (deliver(s, out, &j->isp, f, j->raw, icp, icp != NULL, j->metadata[i])) {
+		if (deliver(s, out, &j->isp, f, j->raw, icp, icp != NULL, true, j->metadata[i])) {
 			s->stills_wanted--;
 			say("the photograph is given (%llu so far, %s)", (unsigned long long)++s->stills_given, s->camera->name);
 		}
@@ -3373,10 +3388,10 @@ worker(void *context)
 				sisp.turned = false;
 				sisp.zoom = 1.0f;
 				preview_from_shadow = true;
-				delivered = deliver(active, out, &sisp, &sf, raw, cpu_shadow, false, metadata);
+				delivered = deliver(active, out, &sisp, &sf, raw, cpu_shadow, false, false, metadata);
 				preview_from_shadow = false;
 			} else {
-				delivered = deliver(active, out, &isp, f, raw, processed, false, metadata);
+				delivered = deliver(active, out, &isp, f, raw, processed, false, false, metadata);
 			}
 			if (still && delivered) {
 				active->stills_wanted--;
@@ -3430,7 +3445,7 @@ worker(void *context)
 					}
 					if (need_prime) {
 						const uint8_t *processed = preview_using_raw ? NULL : preview;
-						(void)deliver(other, &other->out[0], &isp, f, raw, processed, false, omd);
+						(void)deliver(other, &other->out[0], &isp, f, raw, processed, false, false, omd);
 					}
 					if (need_other_still) {
 						for (int i = 0; i < OUTPUTS; i++) {
@@ -3439,7 +3454,7 @@ worker(void *context)
 								continue;
 							}
 							const uint8_t *processed = preview_using_raw || !native_ife ? NULL : preview;
-							if (deliver(other, out, &isp, f, raw, processed, false, omd)) {
+							if (deliver(other, out, &isp, f, raw, processed, false, false, omd)) {
 								other->stills_wanted--;
 								say("the photograph is given (%llu so far, %s)", (unsigned long long)++other->stills_given, other->camera->name);
 							}
