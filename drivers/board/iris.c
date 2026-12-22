@@ -1133,6 +1133,17 @@ hfi_response(struct iris_probe *p, const uint32_t *words, unsigned count,
 	return at == count ? result : -1;
 }
 
+/* A short sleep that ends when it says: delay(1000), and any wait with the timers' leeway, oversleeps by milliseconds. */
+static void
+iris_sleep_us(uint32_t us)
+{
+	uint64_t deadline;
+
+	clock_interval_to_deadline(us, NSEC_PER_USEC, &deadline);
+	assert_wait_deadline_with_leeway((event_t)&iris_sleep_us, THREAD_UNINT, TIMEOUT_URGENCY_SYS_CRITICAL, deadline, 0);
+	thread_block(THREAD_CONTINUE_NULL);
+}
+
 static bool
 hfi_wait(struct iris_probe *p, uint32_t session, uint32_t wanted, struct hfi_buffer *output)
 {
@@ -1146,13 +1157,15 @@ hfi_wait(struct iris_probe *p, uint32_t session, uint32_t wanted, struct hfi_buf
 	volatile const uint32_t *ring = (volatile const uint32_t *)
 	    (p->queues + sizeof(*table) + HFI_RING_WORDS * sizeof(uint32_t));
 	unsigned consumed = queue->read_index;
-	for (unsigned i = 0; i < 1000; ++i) {
+	uint64_t until;
+	clock_interval_to_deadline(3000, NSEC_PER_MSEC, &until);
+	while (mach_absolute_time() < until) {
 		unsigned end = __atomic_load_n(&queue->write_index, __ATOMIC_ACQUIRE);
 		if (end >= HFI_RING_WORDS || consumed >= HFI_RING_WORDS) {
 			return false;
 		}
 		if (end == consumed) {
-			delay(1000);
+			iris_sleep_us(250);
 			continue;
 		}
 		unsigned avail = end >= consumed ? end - consumed : HFI_RING_WORDS - consumed + end;
@@ -3170,6 +3183,9 @@ movie_init(struct iris_dec_session *d, uint32_t width, uint32_t height, uint32_t
 	return d->bs_started;
 }
 
+static uint64_t movie_copy_abs, movie_code_abs;         /* of the last frames, up to a hundred (iris_lock's) */
+static unsigned movie_frames;
+
 static int
 movie_frame_locked(struct hakios_iris_movie *r, pid_t pid)
 {
@@ -3215,10 +3231,13 @@ movie_frame_locked(struct hakios_iris_movie *r, pid_t pid)
 			goto fail;
 		}
 		r->session_id = d->id;
+		movie_copy_abs = movie_code_abs = 0;
+		movie_frames = 0;
 	} else if (!d->active || d->codec != HFI_ENCODE_HEVC || d->id != r->session_id || d->owner_pid != pid ||
 	    (r->width && r->width != d->crop_width) || (r->height && r->height != d->crop_height)) {
 		return EINVAL;
 	}
+	uint64_t began = mach_absolute_time();
 	uint32_t w = d->crop_width, row = iris_align(w, 128u), lines = d->height, h = d->crop_height, nv12_bytes = d->raw_size;
 	for (unsigned plane = 0; plane < 2; plane++) {
 		uint8_t *dst = (uint8_t *)d->raw[0].kva + (plane ? row * lines : 0);
@@ -3237,6 +3256,7 @@ movie_frame_locked(struct hakios_iris_movie *r, pid_t pid)
 		}
 	}
 	hfi_sync((void *)d->raw[0].kva, nv12_bytes);
+	uint64_t copied = mach_absolute_time();
 	struct hfi_buffer out;
 	if (!hfi_queue_buffer(&d->core, HFI_BUF_BITSTREAM, 0, HFI_PORT_BITSTREAM, d->bs[0].iova, d->bs[0].size, 0) ||
 	    !hfi_queue_buffer(&d->core, HFI_BUF_RAW, 0, HFI_PORT_RAW, d->raw[0].iova, nv12_bytes, nv12_bytes) ||
@@ -3245,6 +3265,18 @@ movie_frame_locked(struct hakios_iris_movie *r, pid_t pid)
 	    out.data_offset > d->bs[0].size || out.data_size > d->bs[0].size - out.data_offset ||
 	    out.data_size < 5 || out.data_size > r->capacity) {
 		goto fail;
+	}
+	movie_copy_abs += copied - began;
+	movie_code_abs += mach_absolute_time() - copied;
+	if (++movie_frames == 100) {
+		uint64_t copy_ns, code_ns;
+
+		absolutetime_to_nanoseconds(movie_copy_abs / movie_frames, &copy_ns);
+		absolutetime_to_nanoseconds(movie_code_abs / movie_frames, &code_ns);
+		iris_log("iris_movie: %ux%u, 100 frames: %llu us copying one in, %llu us coding it\n", w, h, copy_ns / 1000,
+		    code_ns / 1000);
+		movie_copy_abs = movie_code_abs = 0;
+		movie_frames = 0;
 	}
 	void *bytes = (void *)(d->bs[0].kva + out.data_offset);
 	hfi_sync(bytes, out.data_size);
