@@ -173,6 +173,7 @@ static const char *const md_names[MD_KEYS] = {
 	"kFigCaptureStreamMetadata_ExposureBiasCommandID",
 };
 static CFStringRef md_key[MD_KEYS];
+#define still_zoom_attachment   CFSTR("hakios.still-zoom")      /* on a photograph: the zoom the graph is to cut */
 static CFStringRef md_attachment;       /* kFigCaptureSampleBufferAttachmentKey_MetadataDictionary */
 
 static bool
@@ -2021,6 +2022,19 @@ deliver(struct stream *s, struct output *out, const struct isp *isp, const struc
 	}
 
 	const bool still = strcmp(out->name, "StillImage") == 0;
+	/*
+	 * A photograph goes out as the whole of the sensor: the graph cuts the zoom out of it itself (3088x2316 of a selfie
+	 * at 1.31x). Cut here too, it was zoomed twice. What is left to cut is the zoom of the sensor in hand, none for the
+	 * telephoto at 3x: hakios_camera_still_crop() gives the graph that.
+	 */
+	const float still_zoom = isp->zoom;
+	struct isp whole;
+
+	if (still) {
+		whole = *isp;
+		whole.zoom = 1;
+		isp = &whole;
+	}
 	const bool use_preview = preview && pf != PF_BGRA && width >= 2 && height >= 2 && !(width & 1) && !(height & 1);
 	/*
 	 * Native BWPreviewStitcherNode now handles 4:3 portrait framing (dr=0,268 828x1106 inside 828x1792)
@@ -2162,6 +2176,12 @@ deliver(struct stream *s, struct output *out, const struct isp *isp, const struc
 	if (metadata != NULL) {
 		CFMutableDictionaryRef m = CFDictionaryCreateMutableCopy(NULL, 0, metadata);
 
+		if (still) {
+			CFNumberRef left = number_f(still_zoom);
+
+			CVBufferSetAttachment(pb, still_zoom_attachment, left, kCVAttachmentMode_ShouldNotPropagate);
+			md_put(m, MD_ZOOM, left);
+		}
 		CVBufferSetAttachment(pb, md_attachment, m, kCVAttachmentMode_ShouldPropagate);
 		CFRelease(m);
 	}
@@ -2797,6 +2817,7 @@ static bool
 still_make(struct still_job *j)
 {
 	j->made_isp = j->isp;
+	j->isp.zoom = 1;                /* (the whole of the sensor; made_isp keeps the zoom for deliver()) */
 	if (j->icp) {
 		j->made = icp_still(&j->isp, &j->frame, j->raw, &j->made_f);
 		return j->made != NULL;
@@ -2815,7 +2836,6 @@ still_make(struct still_job *j)
 	}
 	say("the photograph: drawn by the processors in %.0f ms", (double)(mach_absolute_time() - began) * tb.numer / tb.denom / 1e6);
 	j->made_isp.turned = false;
-	j->made_isp.zoom = 1;
 	j->made_isp.digital = 1;
 	j->made_f = j->frame;
 	j->made_f.preview_width = j->made_f.preview_stride = STILL_WIDTH;
@@ -3736,6 +3756,41 @@ add_absent(const void *key, const void *value, void *context)
 	if (!CFDictionaryContainsKey(context, key)) {
 		CFDictionarySetValue(context, key, value);
 	}
+}
+
+/*
+ * A photograph as the source node gives it to the graph: the node has written the part to be kept ("FinalCropRect") by
+ * the zoom that was asked for, counted on the wide camera, and knows nothing of the telephoto behind the same stream --
+ * a photograph at 3x was cut 3.11 times over. The part is what is left to cut of the sensor the picture is from.
+ */
+void
+hakios_camera_still_crop(CMSampleBufferRef sbuf)
+{
+	CVImageBufferRef image = CMSampleBufferGetImageBuffer(sbuf);
+	CFTypeRef left = image != NULL ? CVBufferGetAttachment(image, still_zoom_attachment, NULL) : NULL;
+	CFTypeRef old = left != NULL && md_attachment != NULL ? CMGetAttachment(sbuf, md_attachment, NULL) : NULL;
+	double zoom = 1;
+
+	if (old == NULL || CFGetTypeID(old) != CFDictionaryGetTypeID() || !CFNumberGetValue(left, kCFNumberDoubleType, &zoom)) {
+		return;
+	}
+	double size = 1 / fmax(1, zoom), origin = (1 - size) / 2;
+	const void *keys[] = { CFSTR("X"), CFSTR("Y"), CFSTR("Width"), CFSTR("Height") };
+	const void *values[] = { CFNumberCreate(NULL, kCFNumberDoubleType, &origin), CFNumberCreate(NULL, kCFNumberDoubleType, &origin),
+	    CFNumberCreate(NULL, kCFNumberDoubleType, &size), CFNumberCreate(NULL, kCFNumberDoubleType, &size) };
+	CFDictionaryRef part = CFDictionaryCreate(NULL, keys, values, 4, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+	CFMutableDictionaryRef m = CFDictionaryCreateMutableCopy(NULL, 0, old);
+
+	CFDictionaryReplaceValue(m, CFSTR("FinalCropRect"), part);
+	CFDictionaryReplaceValue(m, CFSTR("FinalCropRectFromSource"), part);
+	CMSetAttachment(sbuf, md_attachment, m, kCMAttachmentMode_ShouldPropagate);
+	CFRelease(m);
+	CFRelease(part);
+	for (int i = 0; i < 4; i++) {
+		CFRelease(values[i]);
+	}
+	/* (once: the nodes after the source write what they cut themselves) */
+	CVBufferRemoveAttachment(image, still_zoom_attachment);
 }
 
 /*

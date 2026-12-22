@@ -880,7 +880,9 @@ crossover_render(id self, __unused SEL selector, void *sample_buffer, __unused i
 	}
 }
 
-/* Never pass a null sample to nodes that insert it into an array. */
+extern void hakios_camera_still_crop(CMSampleBufferRef sample_buffer);
+
+/* Never pass a null sample to nodes that insert it into an array. A photograph's part to keep is corrected on its way out. */
 typedef void (*emit_fn)(id, SEL, void *);
 static emit_fn original_emit;
 
@@ -888,6 +890,7 @@ static void
 emit_sample_buffer(id self, SEL selector, void *sample_buffer)
 {
 	if (sample_buffer != NULL) {
+		hakios_camera_still_crop((CMSampleBufferRef)sample_buffer);
 		original_emit(self, selector, sample_buffer);
 	}
 }
