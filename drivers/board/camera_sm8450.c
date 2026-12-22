@@ -2870,10 +2870,7 @@ static const uint32_t *cam_ife_init, *cam_ife_cdm, *cam_ife_cdm_fixups;
 static struct {
 	uint32_t width, height;
 } ife_in;
-static uint32_t cam_ife_core_cfg0;
 SYSCTL_DECL(_kern_hakios);
-SYSCTL_UINT(_kern_hakios, OID_AUTO, cam_ife_core_cfg0, CTLFLAG_RW | CTLFLAG_LOCKED, &cam_ife_core_cfg0, 0,
-    "the IFE's core_cfg_0 (0x24) for another sensor's frames, from the next session");
 /* A test's: registers written last before the pixel path starts, and read when it gives no frame: "c310=17242 i24=0", "c38c i5c" */
 static char cam_ife_patch[512], cam_ife_peek[512];
 static uint32_t cam_ife_skip;
@@ -3629,7 +3626,6 @@ ife_input_size(vm_offset_t ife)
 	/* the scalers to 640 x 480 (FD and its twin, whose output nothing takes) and FULL's: Y, then UV */
 	static const uint16_t scalers[] = { 0x7800, 0x8000, 0x9800 };
 
-	write_reg(ife + 0x24, cam_ife_core_cfg0);
 	write_reg(ife + 0x3d8c, h << 16 | w);
 	write_reg(ife + 0x5464, w - 1);
 	write_reg(ife + 0x5468, h - 1);
@@ -3705,6 +3701,8 @@ ipp_configure(const struct sensor_hw *hw)
 	for (unsigned i = 0; i < sizeof(ipp_words) / sizeof(ipp_words[0]); i++) {
 		write_reg(hw->csid + ipp_words[i].reg, ipp_words[i].value);
 	}
+	/* camif_frame_cfg: the order of the colours, for all of the IFE: 0 RGGB, 1 GRBG, 2 BGGR, 3 GBRG (the last two not as bayer's) */
+	write_reg(hw->csid + 0x330, (cam_cur->bayer < 2 ? cam_cur->bayer : 5u - cam_cur->bayer) << 24);
 	if (!ife_in_native()) {
 		write_reg(hw->csid + 0x35c, (ife_in.width - 1) << 16);
 		write_reg(hw->csid + 0x360, (ife_in.height - 1) << 16);
@@ -5671,7 +5669,12 @@ stream_serve(bool from_probe)
 			continue;
 		}
 		lck_mtx_lock(&stream_lock);
-		want_w = stream_target_full_w;          /* (a smaller sensor may have changed them) */
+		/* (the scalers make nothing larger: with more asked for than the sensor has, the IFE stops in the first frame) */
+		if (stream_ife && (stream_target_full_w > ife_in.width || stream_target_full_h > ife_in.height)) {
+			stream_target_full_w = MIN(stream_full_default.width, ife_in.width);
+			stream_target_full_h = MIN(stream_full_default.height, ife_in.height);
+		}
+		want_w = stream_target_full_w;
 		want_h = stream_target_full_h;
 		lck_mtx_unlock(&stream_lock);
 		if (cam_cur->has_60fps) {
@@ -6020,10 +6023,6 @@ cam_select_sensor(unsigned idx)
 	/* (every session chooses it anew -- stream_serve() --: another sensor has the IFE once it was given its lens shading) */
 	stream_ife = stream_ife_pref && ife_in_choose() && (idx == hakios_board()->cameras.darwin_sensor || cam_cur->shaded);
 	lck_mtx_lock(&stream_lock);
-	if (stream_ife && (stream_target_full_w > ife_in.width || stream_target_full_h > ife_in.height)) {
-		stream_target_full_w = MIN(stream_full_default.width, ife_in.width);
-		stream_target_full_h = MIN(stream_full_default.height, ife_in.height);
-	}
 	stream_ask.lines = STREAM_FRAME_LINES > STREAM_MARGIN ? STREAM_FRAME_LINES - STREAM_MARGIN : 2000u;
 	stream_ask.gain = STREAM_START_GAIN;
 	stream_ask.frame_lines = 0;
