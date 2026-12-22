@@ -1811,6 +1811,7 @@ static bool ois_active;
 static uint32_t cam_eeprom_at = UINT32_MAX;
 static char cam_eeprom_hex[2 * 0x700 + 24] = "";
 static char cam_module_light[200] = "";
+static uint32_t cam_test_pattern;
 static char af_ois_eeprom_hex[2 * 0x100 + 1] = "";
 static char af_cal_str[128] = "";
 static char ois_status_str[96] = "idle";
@@ -1820,6 +1821,8 @@ SYSCTL_UINT(_kern_hakios, OID_AUTO, cam_eeprom_at, CTLFLAG_RW | CTLFLAG_LOCKED, 
     "the next session's camera: read 0x700 bytes of its module's EEPROM from here (~0: read, or none)");
 SYSCTL_STRING(_kern_hakios, OID_AUTO, cam_eeprom, CTLFLAG_RD | CTLFLAG_LOCKED, cam_eeprom_hex, 0,
     "what cam_eeprom_at read: the camera's chip, the place, hex");
+SYSCTL_UINT(_kern_hakios, OID_AUTO, cam_test_pattern, CTLFLAG_RW | CTLFLAG_LOCKED, &cam_test_pattern, 0,
+    "from the next session on the sensor's own picture, not the room's: 1 one colour (R 400 G 500 B 200), 2 colour bars, 0 none");
 SYSCTL_STRING(_kern_hakios, OID_AUTO, cam_module_light, CTLFLAG_RD | CTLFLAG_LOCKED, cam_module_light, 0,
     "each module's red and blue over green against its reference module's, by daylight and by a bulb, in 1/4096: CHIP r b r b;");
 SYSCTL_STRING(_kern_hakios, OID_AUTO, cam_ois_eeprom, CTLFLAG_RD | CTLFLAG_LOCKED, af_ois_eeprom_hex, 0,
@@ -4975,6 +4978,12 @@ stream_session(struct stream_persist *ps)
 	step = "first exposure";
 	if (!stream_exposure(p.hw.cci, lines, gain, frame_lines)) {
 		goto out;
+	}
+	/* (SMIA's registers: the OV08A10 has its own, and keeps to the room) */
+	if (cam_test_pattern != 0 && cam_test_pattern <= 2 && cam_cur->exp_kind != EXP_OV16 &&
+	    !(cci_write16(p.hw.cci, 0x0602, 400) && cci_write16(p.hw.cci, 0x0604, 500) && cci_write16(p.hw.cci, 0x0606, 200) &&
+	    cci_write16(p.hw.cci, 0x0608, 500) && cci_write16(p.hw.cci, 0x0600, (uint16_t)cam_test_pattern))) {
+		cam_log("cam_probe: stream: the %s took no test pattern\n", SENSOR->chip);
 	}
 	stream_now.lines = lines;
 	stream_now.gain = gain;
