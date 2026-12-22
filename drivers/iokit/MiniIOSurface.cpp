@@ -289,6 +289,18 @@ static struct {
 	bool                            lingering;     /* let go by its surface while somebody else still held the memory */
 } gScanoutSlot[SCANOUT_SLOTS];
 
+/*
+ * The slot's own holds on its memory, with no surface in it: one, and one more by the kernel's mapping of the board's memory
+ * (an IOMemoryMap holds what it maps). Counted as one alone, a piece let go was never given again: the second frame the
+ * window server made anew found none, and every third frame was copied by the GPU between ones the display controller
+ * scaled, whose pixels fall a little beside the copy's: the whole screen trembled.
+ */
+static int
+scanoutSlotHolds(unsigned i)
+{
+	return gScanoutSlot[i].map != NULL ? 2 : 1;
+}
+
 static IOBufferMemoryDescriptor *
 surfaceMemory(vm_size_t bytes)
 {
@@ -411,7 +423,7 @@ MiniIOSurface::free(void)
 		IOLockLock(gScanoutLock);
 		for (unsigned i = 0; i < SCANOUT_SLOTS; i++) {
 			if (gScanoutSlot[i].memory == memory) {
-				if (memory->getRetainCount() == 2) {
+				if (memory->getRetainCount() == scanoutSlotHolds(i) + 1) {     /* (the slot's, and this surface's) */
 					gScanoutSlot[i].busy = false;
 				} else {
 					/*
@@ -927,7 +939,7 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 			IOLockLock(gScanoutLock);
 			for (unsigned i = 0; i < SCANOUT_SLOTS; i++) {
 				/* (a piece whose last holder has let go since its surface did) */
-				if (gScanoutSlot[i].busy && gScanoutSlot[i].lingering && gScanoutSlot[i].memory->getRetainCount() == 1) {
+				if (gScanoutSlot[i].busy && gScanoutSlot[i].lingering && gScanoutSlot[i].memory->getRetainCount() == scanoutSlotHolds(i)) {
 					gScanoutSlot[i].busy = gScanoutSlot[i].lingering = false;
 					IOLog("MiniIOSurface: scanout: piece %u let go at last: given again\n", i);
 				}
