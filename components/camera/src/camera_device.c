@@ -2563,6 +2563,30 @@ af_frame(int device, struct af *af, const struct isp *isp, const struct hakios_c
 	}
 }
 
+/* this very module's difference from the one its tuning is for, as the kernel read it from the module (sm8450's camera) */
+static void
+module_lights(struct isp *isp, const char *chip)
+{
+	char all[200] = "", name[sizeof(((struct hakios_camera_frame *)0)->chip) + 1] = "";
+	size_t length = sizeof(all) - 1;
+	unsigned v[4];
+
+	if (sysctlbyname("kern.hakios.cam_module_light", all, &length, NULL, 0) != 0) {
+		return;
+	}
+	memcpy(name, chip, sizeof(name) - 1);
+	for (char *next = all, *one; (one = strsep(&next, ";")) != NULL;) {
+		size_t n = strlen(name);
+
+		if (n == 0 || strncasecmp(one, name, n) != 0 || sscanf(one + n, " %u %u %u %u", &v[0], &v[1], &v[2], &v[3]) != 4) {
+			continue;
+		}
+		isp_module_lights(isp, (const float[2]){ v[0] / 4096.0f, v[1] / 4096.0f }, (const float[2]){ v[2] / 4096.0f, v[3] / 4096.0f });
+		say("this %s against the tuning's: red %.3f blue %.3f by daylight, red %.3f blue %.3f by a bulb", name, v[0] / 4096.0,
+		    v[1] / 4096.0, v[2] / 4096.0, v[3] / 4096.0);
+	}
+}
+
 /* the sensor's colour tuning, when the image has one (fw/camera-<chip>.isp, components/camera/tools/camtuning.py: the chip in lower case) */
 static void
 load_tuning(struct isp *isp, const struct hakios_camera_frame *f)
@@ -2576,6 +2600,7 @@ load_tuning(struct isp *isp, const struct hakios_camera_frame *f)
 	if (isp_load_tuning(isp, path)) {
 		say("the %s's colour tuning from %s: %u colour matrices' lights, %u lens shadings'", f->chip, path,
 		    isp->tuning->ccm.lights, isp->tuning->lsc.lights);
+		module_lights(isp, f->chip);
 	} else {
 		say("no colour tuning for the %s (%s): no colour matrix, no lens shading", chip, path);
 		isp_set_ccm(isp, (const float[9]){ 1, 0, 0, 0, 1, 0, 0, 0, 1 });

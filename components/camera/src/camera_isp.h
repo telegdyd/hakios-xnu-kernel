@@ -167,6 +167,12 @@ void isp_set_ccm(struct isp *isp, const float m[9]);
 /* the tuning in PATH (components/camera/tools/camtuning.py's) in place of the one there was: false, and none, if it is not one */
 bool isp_load_tuning(struct isp *isp, const char *path);
 
+/*
+ * The tuning is a reference module's: its lights as this module sees them, red and blue over green each times
+ * daylight[]'s (5100 K and bluer) to bulb[]'s (2850 K and redder)
+ */
+void isp_module_lights(struct isp *isp, const float daylight[2], const float bulb[2]);
+
 /* a tuning's lens shading for a light, as the kernel takes it for the IFE; false: isp has no tuning */
 bool isp_shading_table(const struct isp *isp, float lux_index, float cct,
     uint16_t gain[4][HAKIOS_CAMERA_SHADING_H][HAKIOS_CAMERA_SHADING_W]);

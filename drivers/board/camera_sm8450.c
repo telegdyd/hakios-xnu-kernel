@@ -277,6 +277,7 @@ struct cam_sensor_tab {
 	 * the whole sensor. The IFE's init stream is the back camera's and has its own; another sensor has the IFE with this.
 	 */
 	bool shaded;
+	bool module_read;
 	uint16_t shading[4][HAKIOS_CAMERA_SHADING_H][HAKIOS_CAMERA_SHADING_W];
 };
 static struct cam_sensor_tab sensor_tabs[4];
@@ -1809,6 +1810,7 @@ static bool ois_rail_held;
 static bool ois_active;
 static uint32_t cam_eeprom_at = UINT32_MAX;
 static char cam_eeprom_hex[2 * 0x700 + 24] = "";
+static char cam_module_light[200] = "";
 static char af_ois_eeprom_hex[2 * 0x100 + 1] = "";
 static char af_cal_str[128] = "";
 static char ois_status_str[96] = "idle";
@@ -1818,6 +1820,8 @@ SYSCTL_UINT(_kern_hakios, OID_AUTO, cam_eeprom_at, CTLFLAG_RW | CTLFLAG_LOCKED, 
     "the next session's camera: read 0x700 bytes of its module's EEPROM from here (~0: read, or none)");
 SYSCTL_STRING(_kern_hakios, OID_AUTO, cam_eeprom, CTLFLAG_RD | CTLFLAG_LOCKED, cam_eeprom_hex, 0,
     "what cam_eeprom_at read: the camera's chip, the place, hex");
+SYSCTL_STRING(_kern_hakios, OID_AUTO, cam_module_light, CTLFLAG_RD | CTLFLAG_LOCKED, cam_module_light, 0,
+    "each module's red and blue over green against its reference module's, by daylight and by a bulb, in 1/4096: CHIP r b r b;");
 SYSCTL_STRING(_kern_hakios, OID_AUTO, cam_ois_eeprom, CTLFLAG_RD | CTLFLAG_LOCKED, af_ois_eeprom_hex, 0,
     "the rear LC898128 OIS flash 0x1c00 first 256 bytes, hex");
 SYSCTL_STRING(_kern_hakios, OID_AUTO, cam_af_cal, CTLFLAG_RD | CTLFLAG_LOCKED, af_cal_str, 0,
@@ -2115,6 +2119,65 @@ cam_read_eeprom(vm_offset_t cci)
 			n += snprintf(cam_eeprom_hex + n, sizeof(cam_eeprom_hex) - (size_t)n, "%02x", data[i]);
 		}
 	}
+}
+
+/*
+ * What the module's maker measured of its colours: up to three records at 0x20 of its EEPROM, from daylight to a bulb, each
+ * R, Gr, Gb, B of a grey seen by this module and by the reference one the tuning is for, then 1 and the sum modulo 255.
+ * (The IMX789's EEPROM has something else there.) Once a boot for each camera: 54 bytes, some 10 ms.
+ */
+static void
+cam_read_module_light(vm_offset_t cci)
+{
+	const uint8_t slave = strcmp(SENSOR->chip, "IMX615") == 0 ? 0x54 : 0x50;
+	uint8_t data[56];
+	uint32_t ratio[2][2] = { { 0 } };
+	unsigned good = 0;
+
+	if (cam_cur->module_read || strcmp(SENSOR->chip, "IMX789") == 0) {
+		return;
+	}
+	cam_cur->module_read = true;
+	for (unsigned at = 0; at < sizeof(data); at += 8) {
+		if (!cci_dev_read(cci, slave, (uint16_t)(0x20 + at), 2, data + at, 8)) {
+			cam_log("cam_probe: the %s's EEPROM does not answer: its colours are the reference module's\n", SENSOR->chip);
+			return;
+		}
+	}
+	for (unsigned record = 0; record < 3; record++) {
+		const uint8_t *d = data + 18 * record;
+		uint32_t v[8], sum = 0;
+
+		for (unsigned i = 0; i < 8; i++) {
+			v[i] = d[2 * i] | (uint32_t)d[2 * i + 1] << 8;
+			sum += d[2 * i] + d[2 * i + 1];
+		}
+		if (d[16] != 1 || d[17] != sum % 255 || v[0] == 0 || v[3] == 0 || v[4] == 0 || v[7] == 0 || v[1] + v[2] == 0) {
+			continue;
+		}
+		const uint64_t greens = (uint64_t)(v[5] + v[6]) * 4096;
+		uint32_t red = (uint32_t)(greens * v[0] / ((uint64_t)v[4] * (v[1] + v[2])));
+		uint32_t blue = (uint32_t)(greens * v[3] / ((uint64_t)v[7] * (v[1] + v[2])));
+
+		if (red < 3277 || red > 4915 || blue < 3277 || blue > 4915) {
+			continue;                       /* (a fifth off: not two of a kind) */
+		}
+		ratio[1][0] = red;
+		ratio[1][1] = blue;
+		if (good++ == 0) {
+			ratio[0][0] = red;
+			ratio[0][1] = blue;
+		}
+	}
+	if (good < 2) {
+		cam_log("cam_probe: the %s's EEPROM has no colours of the module\n", SENSOR->chip);
+		return;
+	}
+	size_t n = strlen(cam_module_light);
+	snprintf(cam_module_light + n, sizeof(cam_module_light) - n, "%s %u %u %u %u;", SENSOR->chip, ratio[0][0], ratio[0][1],
+	    ratio[1][0], ratio[1][1]);
+	cam_log("cam_probe: the %s against its reference module: red %u blue %u by daylight, red %u blue %u by a bulb, of 4096\n",
+	    SENSOR->chip, ratio[0][0], ratio[0][1], ratio[1][0], ratio[1][1]);
 }
 
 /* With the sensor up: the AK7377 out of standby and the lens at its starting code. */
@@ -4934,6 +4997,7 @@ stream_session(struct stream_persist *ps)
 	ois_up(p.hw.cci);
 	af_up(p.hw.cci);
 	cam_read_eeprom(p.hw.cci);
+	cam_read_module_light(p.hw.cci);
 	lck_mtx_lock(&stream_lock);
 	stream_ask.focus_pending = false;
 	lck_mtx_unlock(&stream_lock);

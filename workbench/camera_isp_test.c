@@ -420,6 +420,18 @@ scenario_white_balance(void)
 	isp_awb(&isp, &s, 1);
 	CHECK(isp.wb[0] == r && isp.wb[2] == b, "locked, and changed");
 	free(fr.raw);
+
+	/* a module that sees more red and less blue than the tuning's: its greys by a bulb are still a bulb's */
+	struct isp_tuning own = t;
+	struct isp module = { .tuning = &own };
+	isp_module_lights(&module, (const float[2]){ 1.02f, 0.98f }, (const float[2]){ 1.1f, 0.9f });
+	CHECK(fabsf(own.ref[2][0] - 0.407f * 1.02f) < 1e-4f && fabsf(own.ref[2][1] - 0.735f * 0.98f) < 1e-4f, "daylight's by daylight's ratio");
+	CHECK(fabsf(own.ref[9][0] - 1.188f * 1.1f) < 1e-4f && fabsf(own.ref[9][1] - 0.163f * 0.9f) < 1e-4f, "a bulb's by a bulb's ratio");
+	CHECK(own.ref[5][0] > 0.501f * 1.021f && own.ref[5][0] < 0.501f * 1.099f, "between the two, between the ratios");
+	frame_lit(&fr, room, 3, own.ref[7][0], own.ref[7][1]);
+	float grey = balanced(&fr, &own, 3, 300);
+	CHECK(fabsf(grey - 1e6f / 2850) < 40, "a room under 2850 K by its own lights: %.0f mired, not 351", grey);
+	free(fr.raw);
 	isp_init(&isp);
 
 	float often = 1, once = 1 - isp_share(1000000000, 0.5f);

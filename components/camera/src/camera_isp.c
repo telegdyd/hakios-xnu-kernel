@@ -1666,6 +1666,21 @@ tune_set(const uint8_t **p, const uint8_t *end, struct isp_tune_set *set, size_t
 	return true;
 }
 
+void
+isp_module_lights(struct isp *isp, const float daylight[2], const float bulb[2])
+{
+	struct isp_tuning *t = isp->tuning;
+
+	for (uint32_t i = 0; t != NULL && i < t->refs; i++) {
+		float at = (1e6f / t->ref[i][2] - 1e6f / 5100) / (1e6f / 2850 - 1e6f / 5100);
+
+		at = at < 0 ? 0 : at > 1 ? 1 : at;
+		for (int c = 0; c < 2; c++) {
+			t->ref[i][c] *= daylight[c] + (bulb[c] - daylight[c]) * at;
+		}
+	}
+}
+
 bool
 isp_load_tuning(struct isp *isp, const char *path)
 {
