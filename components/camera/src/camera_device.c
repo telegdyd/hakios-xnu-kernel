@@ -2096,7 +2096,9 @@ deliver(struct stream *s, struct output *out, const struct isp *isp, const struc
 		 */
 		render_preview(&job, job.preview, 0, job.height);
 	} else {
-		dispatch_apply_f(job.pieces, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), &job, render_piece);
+		/* (a photograph's pieces give way to the moving picture's) */
+		dispatch_apply_f(job.pieces, dispatch_get_global_queue(still ? QOS_CLASS_USER_INITIATED : QOS_CLASS_USER_INTERACTIVE, 0),
+		    &job, render_piece);
 		/*
 		 * Under iOS 27 here the preview showed the picture in bands, the rest of each frame black, at 6.5 frames a second;
 		 * with one piece the whole picture, at 0.9. The pieces now count themselves, each with a release as it ends and
@@ -2743,11 +2745,12 @@ flash_after(struct flash *fl, struct stream *active, struct stream *other, const
 /* ---- the photographs' own thread ---------------------------------------------------------------------- */
 
 /*
- * The back camera's photographs are made beside the moving picture: the worker copies a frame's RAW10 here when a
- * photograph is wanted and reads on, and this thread puts it through the ICP (a few hundred milliseconds) and gives it.
- * On the worker, the pass stopped the preview, the recording and Live Photo's movie for as long, and the pictures that
- * did not come from the ICP had the kernel start the sensor again at the IFE's whole size and back, half a second each.
- * That way is left for when the ICP does not give a picture (failed).
+ * Photographs are made beside the moving picture: the worker copies a frame's RAW10 here when one is wanted and reads
+ * on, and this thread puts it through the ICP, or draws it on the processors for the sensors the ICP is not set up for
+ * (a few hundred milliseconds either way), and gives it. On the worker, that stopped the preview, the recording and
+ * Live Photo's movie for as long, and the wide camera's pictures that did not come from the ICP had the kernel start
+ * the sensor again at the IFE's whole size and back, half a second each. That way is left for when the ICP does not
+ * give a picture (failed).
  */
 struct still_job {
 	pthread_mutex_t lock;
@@ -2755,6 +2758,7 @@ struct still_job {
 	pthread_t       thread;
 	bool            started, busy, quit;
 	bool            failed;         /* the ICP gave no picture: the worker gives what is still wanted */
+	bool            icp;            /* the frame in hand is for the ICP; else for the processors */
 	struct isp      isp;
 	struct hakios_camera_frame frame;
 	uint8_t         *raw;
@@ -2765,7 +2769,7 @@ struct still_job {
 
 /* the photograph to one stream, if it wants one still and its graph runs */
 static void
-still_give(struct still_job *j, int i, const struct hakios_camera_frame *icp_f, const uint8_t *icp)
+still_give(struct still_job *j, int i, const struct hakios_camera_frame *f, const uint8_t *icp)
 {
 	struct stream *s = j->to[i];
 
@@ -2777,7 +2781,7 @@ still_give(struct still_job *j, int i, const struct hakios_camera_frame *icp_f, 
 			continue;
 		}
 		/* (one dropped -- no buffer free -- is wanted still) */
-		if (deliver(s, out, &j->isp, icp_f, j->raw, icp, true, j->metadata[i])) {
+		if (deliver(s, out, &j->isp, f, j->raw, icp, icp != NULL, j->metadata[i])) {
 			s->stills_wanted--;
 			say("the photograph is given (%llu so far, %s)", (unsigned long long)++s->stills_given, s->camera->name);
 		}
@@ -2803,10 +2807,11 @@ still_thread(void *context)
 		pthread_mutex_unlock(&j->lock);
 
 		struct hakios_camera_frame icp_f;
-		const uint8_t *icp = icp_still(&j->isp, &j->frame, j->raw, &icp_f);
+		const uint8_t *icp = j->icp ? icp_still(&j->isp, &j->frame, j->raw, &icp_f) : NULL;
+		const bool made = !j->icp || icp != NULL;
 		for (int i = 0; i < 2; i++) {
-			if (icp != NULL && j->to[i] != NULL) {
-				still_give(j, i, &icp_f, icp);
+			if (made && j->to[i] != NULL) {
+				still_give(j, i, icp != NULL ? &icp_f : &j->frame, icp);
 			}
 			if (j->metadata[i] != NULL) {
 				CFRelease(j->metadata[i]);
@@ -2815,7 +2820,7 @@ still_thread(void *context)
 		}
 
 		pthread_mutex_lock(&j->lock);
-		j->failed = icp == NULL;
+		j->failed = !made;
 		j->busy = false;
 		pthread_cond_broadcast(&j->changed);
 	}
@@ -2855,7 +2860,7 @@ still_failed(struct still_job *j)
 /* a frame for the thread, which has none in hand (still_busy()) */
 static void
 still_submit(struct still_job *j, const struct isp *isp, const struct hakios_camera_frame *f, const uint8_t *raw,
-    struct stream *const to[2], const CFDictionaryRef metadata[2])
+    bool icp, struct stream *const to[2], const CFDictionaryRef metadata[2])
 {
 	size_t bytes = (size_t)f->stride * f->height;
 
@@ -2877,6 +2882,7 @@ still_submit(struct still_job *j, const struct isp *isp, const struct hakios_cam
 	memcpy(j->raw, raw, bytes);
 	j->isp = *isp;
 	j->frame = *f;
+	j->icp = icp;
 	for (int i = 0; i < 2; i++) {
 		j->to[i] = to[i];
 		j->metadata[i] = to[i] != NULL && metadata[i] != NULL ? CFRetain(metadata[i]) : NULL;
@@ -3028,10 +3034,15 @@ worker(void *context)
 		unsigned stills_now = active->stills_wanted + active->flash_stills;
 		double max_fps_now = active->max_fps;
 		pthread_mutex_unlock(&active->lock);
-		/* photographs through the ICP: from the RAW10, whatever size the IFE's picture is */
-		const bool icp_stills = !icp_absent && !active->camera->front && head.format == 1 && head.width == 4000 &&
-		    head.height == 3008 && !still_failed(&still_job);
-		const unsigned ife_stills = icp_stills ? 0 : stills_now;
+		/*
+		 * photographs on their own thread, from the RAW10: through the ICP, whatever size the IFE's picture is, or for a
+		 * sensor whose IFE gives no picture of its whole size, by the processors
+		 */
+		const bool icp_size = head.width == 4000 && head.height == 3008;
+		const bool icp_stills = icp_size && !icp_absent && !active->camera->front && head.format == 1;
+		const bool beside = !still_failed(&still_job) && (icp_stills || (!icp_size &&
+		    !(has_preview && head.preview_width == head.width && head.preview_height == head.height)));
+		const unsigned ife_stills = beside ? 0 : stills_now;
 		pthread_mutex_lock(&s->controls_lock);
 		bool af_now_peek = s->af_now;
 		pthread_mutex_unlock(&s->controls_lock);
@@ -3311,12 +3322,12 @@ worker(void *context)
 			pthread_mutex_lock(&still_job.lock);
 			still_job.failed = false;
 			pthread_mutex_unlock(&still_job.lock);
-		} else if (icp_stills && got_raw && wanted + other_wanted > 0 && !still_busy(&still_job)) {
+		} else if (beside && got_raw && wanted + other_wanted > 0 && !still_busy(&still_job)) {
 			struct stream *to[2] = { wanted > 0 ? active : NULL, other_wanted > 0 ? other : NULL };
 			CFDictionaryRef md[2] = { metadata, to[1] == NULL ? NULL : frame_metadata(&isp, f, &st, other->port, ae_locked,
 			    af_locked, af.state >= AF_CLIMB, applied_bias, other->zoom) };
 
-			still_submit(&still_job, &isp, f, raw, to, md);
+			still_submit(&still_job, &isp, f, raw, icp_stills, to, md);
 			if (md[1] != NULL) {
 				CFRelease(md[1]);
 			}
@@ -3346,7 +3357,7 @@ worker(void *context)
 			if (out->handler == NULL || out->config == NULL || !(out->enabled || i == 0)) {
 				continue;
 			}
-			if (still && (active->stills_wanted == 0 || icp_stills)) {
+			if (still && (active->stills_wanted == 0 || beside)) {
 				continue;
 			}
 			/* (a photograph is given only when it went: one asked for and dropped -- no buffer free -- is asked for still) */
@@ -3405,7 +3416,7 @@ worker(void *context)
 			pthread_mutex_lock(&other->lock);
 			if (other->graph_running) {
 				bool need_prime = other->out[0].delivered == 0 && other->out[0].handler != NULL && other->out[0].config != NULL;
-				bool need_other_still = other->stills_wanted > 0 && !icp_stills;
+				bool need_other_still = other->stills_wanted > 0 && !beside;
 				if (need_prime || need_other_still) {
 					CFDictionaryRef omd = frame_metadata(&isp, f, &st, other->port, ae_locked, af_locked,
 					    af.state >= AF_CLIMB, applied_bias, other->zoom);
