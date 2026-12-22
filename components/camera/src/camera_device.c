@@ -608,6 +608,9 @@ struct exposure_bias {
 	int32_t command_id;
 };
 
+/* the pictures the capture graph is given for each photograph it asks for (see struct still_job) */
+#define STILL_PICTURES  3
+
 struct stream {
 	CFArrayRef      formats;
 	CFDictionaryRef supported;
@@ -1016,9 +1019,9 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 		/* (without the key, the stream's FlashMode, set for this photograph just before) */
 		bool with_flash = (flash != NULL ? flash_mode_of(flash) : s->flash_mode) == FLASH_ON;
 		if (with_flash) {
-			s->flash_stills += 3;
+			s->flash_stills += STILL_PICTURES;
 		} else {
-			s->stills_wanted += 3;
+			s->stills_wanted += STILL_PICTURES;
 		}
 		unsigned wanted = s->stills_wanted, held = s->flash_stills;
 		pthread_mutex_unlock(&s->lock);
@@ -2766,7 +2769,12 @@ flash_after(struct flash *fl, struct stream *active, struct stream *other, const
  * Live Photo's movie for as long, and the wide camera's pictures that did not come from the ICP had the kernel start
  * the sensor again at the IFE's whole size and back, half a second each. That way is left for when the ICP does not
  * give a picture (failed).
+ *
+ * CMCapture ends a photograph only after STILL_PICTURES of them (with one, the next shutter waited for ever) and saves
+ * the first. That one is made; the others are the same picture, each with the time and the metadata of a later frame.
  */
+#define STILL_WIDTH     4032
+#define STILL_HEIGHT    3024
 struct still_job {
 	pthread_mutex_t lock;
 	pthread_cond_t  changed;
@@ -2774,17 +2782,67 @@ struct still_job {
 	bool            started, busy, quit;
 	bool            failed;         /* the ICP gave no picture: the worker gives what is still wanted */
 	bool            icp;            /* the frame in hand is for the ICP; else for the processors */
+	bool            again;          /* the last picture once more, for a later frame */
 	struct isp      isp;
 	struct hakios_camera_frame frame;
 	uint8_t         *raw;
 	size_t          capacity;
+	uint8_t         *drawn;         /* the processors' picture */
+	const uint8_t   *made;          /* the last picture's NV12 (the ICP's, or drawn), none: NULL ... */
+	struct hakios_camera_frame made_f; /* ... its shape and its frame ... */
+	struct isp      made_isp;       /* ... and how it is to be cropped and turned still */
 	struct stream   *to[2];         /* the streams that want it, and the frame's metadata for each */
 	CFDictionaryRef metadata[2];
 };
 
+static void
+still_piece(void *context, size_t i)
+{
+	struct still_job *j = context;
+	uint32_t rows = STILL_HEIGHT / 24;
+
+	isp_render_still_nv12(&j->isp, &j->frame, j->raw, j->drawn, STILL_WIDTH, j->drawn + (size_t)STILL_WIDTH * STILL_HEIGHT,
+	    STILL_WIDTH, STILL_WIDTH, STILL_HEIGHT, (uint32_t)i * rows, ((uint32_t)i + 1) * rows, false);
+}
+
+/* the frame in hand made a picture (made, made_f, made_isp): false without one */
+static bool
+still_make(struct still_job *j)
+{
+	j->made_isp = j->isp;
+	if (j->icp) {
+		j->made = icp_still(&j->isp, &j->frame, j->raw, &j->made_f);
+		return j->made != NULL;
+	}
+	j->made = NULL;
+	if (j->drawn == NULL && (j->drawn = malloc((size_t)STILL_WIDTH * STILL_HEIGHT * 3 / 2)) == NULL) {
+		say("the photograph: no memory to draw it in, given with the frames");
+		return false;
+	}
+	const bool front = j->to[0] != NULL && j->to[0]->camera->front;
+	uint64_t began = mach_absolute_time();
+	static mach_timebase_info_data_t tb;
+
+	/* (the front camera's is turned: see deliver(), which is told below to leave this one as it is) */
+	j->isp.turned = front ? !j->isp.turned : j->isp.turned;
+	dispatch_apply_f(24, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), j, still_piece);
+	if (tb.denom == 0) {
+		mach_timebase_info(&tb);
+	}
+	say("the photograph: drawn by the processors in %.0f ms", (double)(mach_absolute_time() - began) * tb.numer / tb.denom / 1e6);
+	j->made_isp.turned = front;
+	j->made_isp.zoom = 1;
+	j->made_isp.digital = 1;
+	j->made_f = j->frame;
+	j->made_f.preview_width = j->made_f.preview_stride = STILL_WIDTH;
+	j->made_f.preview_height = STILL_HEIGHT;
+	j->made = j->drawn;
+	return true;
+}
+
 /* the photograph to one stream, if it wants one still and its graph runs */
 static void
-still_give(struct still_job *j, int i, const struct hakios_camera_frame *f, const uint8_t *icp)
+still_give(struct still_job *j, int i)
 {
 	struct stream *s = j->to[i];
 
@@ -2796,7 +2854,7 @@ still_give(struct still_job *j, int i, const struct hakios_camera_frame *f, cons
 			continue;
 		}
 		/* (one dropped -- no buffer free -- is wanted still) */
-		if (deliver(s, out, &j->isp, f, j->raw, icp, icp != NULL, true, j->metadata[i])) {
+		if (deliver(s, out, &j->made_isp, &j->made_f, j->raw, j->made, j->icp, true, j->metadata[i])) {
 			s->stills_wanted--;
 			say("the photograph is given (%llu so far, %s)", (unsigned long long)++s->stills_given, s->camera->name);
 		}
@@ -2821,12 +2879,10 @@ still_thread(void *context)
 		}
 		pthread_mutex_unlock(&j->lock);
 
-		struct hakios_camera_frame icp_f;
-		const uint8_t *icp = j->icp ? icp_still(&j->isp, &j->frame, j->raw, &icp_f) : NULL;
-		const bool made = !j->icp || icp != NULL;
+		const bool made = j->again || still_make(j);
 		for (int i = 0; i < 2; i++) {
 			if (made && j->to[i] != NULL) {
-				still_give(j, i, icp != NULL ? &icp_f : &j->frame, icp);
+				still_give(j, i);
 			}
 			if (j->metadata[i] != NULL) {
 				CFRelease(j->metadata[i]);
@@ -2872,10 +2928,17 @@ still_failed(struct still_job *j)
 	return failed;
 }
 
+/* whether what a stream still wants begins a photograph (the first of its STILL_PICTURES) */
+static bool
+still_first(unsigned wanted)
+{
+	return wanted > 0 && wanted % STILL_PICTURES == 0;
+}
+
 /* a frame for the thread, which has none in hand (still_busy()) */
 static void
 still_submit(struct still_job *j, const struct isp *isp, const struct hakios_camera_frame *f, const uint8_t *raw,
-    bool icp, struct stream *const to[2], const CFDictionaryRef metadata[2])
+    bool icp, bool first, struct stream *const to[2], const CFDictionaryRef metadata[2])
 {
 	size_t bytes = (size_t)f->stride * f->height;
 
@@ -2894,10 +2957,16 @@ still_submit(struct still_job *j, const struct isp *isp, const struct hakios_cam
 		pthread_mutex_unlock(&j->lock);
 		return;
 	}
-	memcpy(j->raw, raw, bytes);
-	j->isp = *isp;
-	j->frame = *f;
-	j->icp = icp;
+	j->again = !first && j->made != NULL && j->icp == icp && j->made_f.sensor == f->sensor;
+	if (j->again) {
+		j->made_f.sequence = f->sequence;
+		j->made_f.time = f->time;
+	} else {
+		memcpy(j->raw, raw, bytes);
+		j->isp = *isp;
+		j->frame = *f;
+		j->icp = icp;
+	}
 	for (int i = 0; i < 2; i++) {
 		j->to[i] = to[i];
 		j->metadata[i] = to[i] != NULL && metadata[i] != NULL ? CFRetain(metadata[i]) : NULL;
@@ -2918,6 +2987,7 @@ still_end(struct still_job *j)
 		pthread_join(j->thread, NULL);
 	}
 	free(j->raw);
+	free(j->drawn);
 }
 
 static unsigned
@@ -3342,7 +3412,7 @@ worker(void *context)
 			CFDictionaryRef md[2] = { metadata, to[1] == NULL ? NULL : frame_metadata(&isp, f, &st, other->port, ae_locked,
 			    af_locked, af.state >= AF_CLIMB, applied_bias, other->zoom) };
 
-			still_submit(&still_job, &isp, f, raw, icp_stills, to, md);
+			still_submit(&still_job, &isp, f, raw, icp_stills, still_first(wanted) || still_first(other_wanted), to, md);
 			if (md[1] != NULL) {
 				CFRelease(md[1]);
 			}
@@ -4338,7 +4408,7 @@ hakios_camera_trigger_uw_still(void)
 	}
 	struct stream *s = stream_of(all_streams[2]);
 	pthread_mutex_lock(&s->lock);
-	s->stills_wanted += 3;
+	s->stills_wanted += STILL_PICTURES;
 	unsigned w = s->stills_wanted;
 	pthread_mutex_unlock(&s->lock);
 	say("stream: BackSuperWide still triggered (stills_wanted=%u)", w);
