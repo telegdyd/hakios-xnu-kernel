@@ -130,6 +130,16 @@ attachment_code(CVPixelBufferRef pixels, CFStringRef key, code_point_fn convert,
 	return code > 0 && code < 256 ? code : otherwise;
 }
 
+/* A picture's colour as Iris2 signals it: full range or not, and the buffer's code points (HAKIOS_IRIS color_info). */
+static uint32_t
+signal_color(CVPixelBufferRef pixels, bool full)
+{
+	return (uint32_t)attachment_code(pixels, kCVImageBufferYCbCrMatrixKey, matrix_code, 2) |
+	    (uint32_t)attachment_code(pixels, kCVImageBufferTransferFunctionKey, transfer_code, 2) << 8 |
+	    (uint32_t)attachment_code(pixels, kCVImageBufferColorPrimariesKey, primaries_code, 2) << 16 |
+	    1u << 24 | (full ? 1u : 0u) << 25 | 5u << 26 | 1u << 29;
+}
+
 /* Split Annex B into NAL units: start and length of each, at most max. */
 static unsigned
 nal_units(const uint8_t *data, size_t bytes, const uint8_t **starts, size_t *lengths, unsigned max)
@@ -235,11 +245,8 @@ encode_image(CVPixelBufferRef pixels)
 		say("hakios: iris2: software, no %s (%d)\n", HAKIOS_IRIS_DEVICE, errno);
 		return false;
 	}
-	/* Iris2 signals the same colour as the HEIF's colr box: full range or not, and the buffer's code points. */
-	uint32_t color = (uint32_t)attachment_code(pixels, kCVImageBufferYCbCrMatrixKey, matrix_code, 2) |
-	    (uint32_t)attachment_code(pixels, kCVImageBufferTransferFunctionKey, transfer_code, 2) << 8 |
-	    (uint32_t)attachment_code(pixels, kCVImageBufferColorPrimariesKey, primaries_code, 2) << 16 |
-	    1u << 24 | (full ? 1u : 0u) << 25 | 5u << 26 | 1u << 29;
+	/* Iris2 signals the same colour as the HEIF's colr box. */
+	uint32_t color = signal_color(pixels, full);
 	if (CVPixelBufferLockBaseAddress(pixels, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) {
 		return false;
 	}
@@ -306,8 +313,10 @@ static struct {
 	CMVideoFormatDescriptionRef format;
 } movie;
 
+/* The kernel's session and the stream's state let go. The encoder stays known: a Live Photo's is prepared once, with
+ * the camera, and completes its frames after every photograph. */
 static void
-movie_release(void)
+movie_close(void)
 {
 	if (movie.id) {
 		ioctl(device, HAKIOS_IRIS_MOVIE_CLOSE, &movie.id);
@@ -320,8 +329,18 @@ movie_release(void)
 		CFRelease(movie.format);
 	}
 	free(movie.data);
-	memset(&movie, 0, sizeof(movie));
+	movie.data = NULL;
+	movie.format = NULL;
+	movie.id = movie.frames = 0;
+	movie.enc_ns = movie.enc_max_ns = 0;
 	__atomic_store_n(&movie_active_flag, 0, __ATOMIC_RELEASE);
+}
+
+static void
+movie_release(void)
+{
+	movie_close();
+	memset(&movie, 0, sizeof(movie));
 }
 
 static OSStatus
@@ -339,14 +358,10 @@ movie_prepare(void *encoder, void *session, uint64_t dimensions, CFTypeRef spec)
 			/* Previous encoder was cancelled/invalidated without calling completeFrames. */
 			movie_release();
 		}
-		movie.data = malloc(HAKIOS_IRIS_MOVIE_MAX);
-		if (movie.data) {
-			movie.encoder = encoder;
-			movie.session = session;
-			movie.width = width;
-			movie.height = height;
-			__atomic_store_n(&movie_active_flag, 1, __ATOMIC_RELEASE);
-		}
+		movie.encoder = encoder;
+		movie.session = session;
+		movie.width = width;
+		movie.height = height;
 	}
 	pthread_mutex_unlock(&lock);
 	say("hakios: iris2: movie prepare %ux%u status %d\n", width, height, (int)status);
@@ -357,7 +372,8 @@ static CMSampleBufferRef
 movie_sample(CVPixelBufferRef pixels, CMTime pts, CMTime duration)
 {
 	OSType type = CVPixelBufferGetPixelFormatType(pixels);
-	if (type != '420v' || CVPixelBufferGetWidth(pixels) != movie.width ||
+	bool full = type == '420f';             /* (Live Photo's; a recording's are '420v') */
+	if ((type != '420v' && !full) || CVPixelBufferGetWidth(pixels) != movie.width ||
 	    CVPixelBufferGetHeight(pixels) != movie.height || CVPixelBufferGetPlaneCount(pixels) != 2) {
 		say("hakios: iris2: unsupported movie input %#x %zux%zu (expected %ux%u)\n", (unsigned)type,
 		    CVPixelBufferGetWidth(pixels), CVPixelBufferGetHeight(pixels), movie.width, movie.height);
@@ -366,9 +382,13 @@ movie_sample(CVPixelBufferRef pixels, CMTime pts, CMTime duration)
 	if (device < 0 && (device = open(HAKIOS_IRIS_DEVICE, O_RDWR)) < 0) {
 		return NULL;
 	}
+	if (movie.data == NULL && (movie.data = malloc(HAKIOS_IRIS_MOVIE_MAX)) == NULL) {
+		return NULL;
+	}
 	if (CVPixelBufferLockBaseAddress(pixels, kCVPixelBufferLock_ReadOnly)) {
 		return NULL;
 	}
+	__atomic_store_n(&movie_active_flag, 1, __ATOMIC_RELEASE);
 	struct hakios_iris_movie req = {
 		.y = (uintptr_t)CVPixelBufferGetBaseAddressOfPlane(pixels, 0),
 		.uv = (uintptr_t)CVPixelBufferGetBaseAddressOfPlane(pixels, 1),
@@ -376,6 +396,8 @@ movie_sample(CVPixelBufferRef pixels, CMTime pts, CMTime duration)
 		.stride_uv = (uint32_t)CVPixelBufferGetBytesPerRowOfPlane(pixels, 1),
 		.session_id = movie.id, .width = movie.width, .height = movie.height, .fps = hakios_camera_target_fps(),
 		.output = (uintptr_t)movie.data, .capacity = HAKIOS_IRIS_MOVIE_MAX,
+		/* (a Live Photo's movie is kept with every photograph: about 4 MB of it, not a recording's rate) */
+		.bitrate = full ? 12000000u : 0, .color_info = full ? signal_color(pixels, true) : 0,
 	};
 	uint64_t t0 = mach_absolute_time();
 	int result = ioctl(device, HAKIOS_IRIS_MOVIE_FRAME, &req);
@@ -489,7 +511,7 @@ movie_complete(void *encoder, void *until)
 {
 	pthread_mutex_lock(&lock);
 	if (movie.encoder == encoder) {
-		movie_release();
+		movie_close();
 	}
 	pthread_mutex_unlock(&lock);
 	return sw_movie_complete(encoder, until);

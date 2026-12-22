@@ -102,12 +102,13 @@ struct hakios_iris_dec_close {
 
 /* Synchronous NV12 to HEVC Main. First frame opens the session (id 0).
  * Subsequent frames use the returned id. Each frame is independently coded.
- * width/height/fps/bitrate of 0 default to 1920x1080 @ 30 fps / auto bitrate. */
+ * width/height/fps/bitrate of 0 default to 1920x1080 @ 30 fps / auto bitrate. color_info as in
+ * struct hakios_iris_still, read with the first frame (0: no colour signalling). */
 struct hakios_iris_movie {
 	uint64_t y, uv, output;
 	uint32_t stride, stride_uv, capacity, bytes;
 	uint32_t session_id, width, height, fps;
-	uint32_t bitrate, reserved;
+	uint32_t bitrate, color_info;
 };
 #define HAKIOS_IRIS_MOVIE_MAX (8u * 1024 * 1024)
 #define HAKIOS_IRIS_MOVIE_FRAME _IOWR('I', 6, struct hakios_iris_movie)

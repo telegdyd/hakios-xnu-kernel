@@ -3070,7 +3070,8 @@ dec_frame_locked(struct hakios_iris_dec_frame *req)
 /* Reuse the codec's exclusive session, power sequencing and DMA teardown.
  * Linear NV12 with 16-line coded alignment. One synchronous frame at a time, no B frames. */
 static bool
-movie_init(struct iris_dec_session *d, uint32_t width, uint32_t height, uint32_t fps, uint32_t bitrate)
+movie_init(struct iris_dec_session *d, uint32_t width, uint32_t height, uint32_t fps, uint32_t bitrate,
+    uint32_t color_info)
 {
 	struct iris_probe *p = &d->core;
 	uint32_t coded_w = iris_align(width, 16u);
@@ -3131,6 +3132,10 @@ movie_init(struct iris_dec_session *d, uint32_t width, uint32_t height, uint32_t
 			return false;
 		}
 	}
+	if (color_info && !hfi_u32_command(p, IRIS_SESSION_ID, HFI_PROP_SIGNAL_COLOR, 0,
+	    HFI_PORT_RAW, HFI_PAYLOAD_PACK32, color_info, 0)) {
+		return false;
+	}
 	d->raw_count = d->dpb_count = 2;
 	const struct { struct iris_dma_buf *buf; unsigned type, index, bytes; bool pixel; } buffers[] = {
 		{ &d->raw[0], 0, 0, nv12_bytes, true },
@@ -3181,7 +3186,7 @@ movie_frame_locked(struct hakios_iris_movie *r, pid_t pid)
 	uint32_t req_w = r->width ? r->width : 1920u;
 	uint32_t req_h = r->height ? r->height : 1080u;
 	if (!r->y || !r->uv || !r->output || !r->capacity || r->capacity > HAKIOS_IRIS_MOVIE_MAX ||
-	    r->output > UINT64_MAX - r->capacity || r->reserved ||
+	    r->output > UINT64_MAX - r->capacity || (r->color_info >> 30) ||
 	    req_w < 320u || req_w > 4096u || (req_w & 15u) ||
 	    req_h < 240u || req_h > 2160u || (req_h & 1u) ||
 	    r->fps > 120u ||
@@ -3215,7 +3220,7 @@ movie_frame_locked(struct hakios_iris_movie *r, pid_t pid)
 		if (!d->id) {
 			d->id = dec_next_id++;
 		}
-		if (!movie_init(d, req_w, req_h, r->fps, r->bitrate)) {
+		if (!movie_init(d, req_w, req_h, r->fps, r->bitrate, r->color_info)) {
 			goto fail;
 		}
 		r->session_id = d->id;

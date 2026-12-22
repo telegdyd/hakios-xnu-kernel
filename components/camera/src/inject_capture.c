@@ -38,6 +38,7 @@
  */
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreMedia/CoreMedia.h>
+#include <CoreVideo/CoreVideo.h>
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <mach-o/dyld.h>
@@ -520,11 +521,175 @@ no_hdr(__unused id self, __unused SEL selector)
 }
 
 /*
- * No Live Photo (Iris): N104's 12MP format says IrisSupported, and there is no Live Photo video queue here, so
- * Live Photo's staging node never became ready: every photograph's captureSession_captureStillImageNow waited out
- * -[BWIrisStagingNode waitUntilReadyToReceiveRequestsWithTimeout:], a second ("Timed out after 1.0s waiting for the
- * staging node to become ready"), and no movie was written. The format's dictionary says no before the format
- * keeps it: Camera.app's copies come from it (by XPC), so it offers no Live Photo and asks for none.
+ * Live Photo (Iris) without the iPhone's JPEG hardware. The staging node keeps the last seconds of video for the
+ * moments before the shutter as JPEGs, at a compression that is a constant in the graph's builder (a rate of 3 or 4;
+ * CMCapture's own override only takes another rate above 0), and a decompressor node after it makes them pictures
+ * again. CMPhoto's encoder for them is the iPhone's JPEG block alone: every frame failed with -16994, the queues held
+ * sound and no video, every photograph waited 2 s for the staging node and no movie was written.
+ *
+ * Both nodes stay, with their timing, trimming and back pressure; only what they call to compress and decompress a
+ * frame is another: the frame is copied, as it is, into a pool of the compressor's own (the node upstream has buffers
+ * for frames that are let go at once, as in the iPhone's case), and the decompressor hands that copy on. The cost is
+ * memory: 3.1 MB for each 1654x1240 frame kept, no more of them than the node asks room for (57).
+ */
+static const char staged_pool_key;
+
+static CVPixelBufferRef
+staged_buffer(id self, CVPixelBufferRef source)
+{
+	size_t width = CVPixelBufferGetWidth(source), height = CVPixelBufferGetHeight(source);
+	OSType format = CVPixelBufferGetPixelFormatType(source);
+	Ivar high_ivar = class_getInstanceVariable(object_getClass(self), "_jpegSurfacePoolHighWaterBufferCount");
+	int high = high_ivar != NULL ? *(int *)((char *)self + ivar_getOffset(high_ivar)) : 0;
+	CVPixelBufferPoolRef pool = (CVPixelBufferPoolRef)objc_getAssociatedObject(self, &staged_pool_key);
+	CVPixelBufferRef made = NULL;
+	CVReturn rc;
+
+	if (high <= 0 || high > 120) {
+		high = 90;
+	}
+	if (pool != NULL) {
+		CFDictionaryRef a = CVPixelBufferPoolGetPixelBufferAttributes(pool);
+		int w = 0, h = 0, f = 0;
+
+		CFNumberGetValue(CFDictionaryGetValue(a, kCVPixelBufferWidthKey), kCFNumberIntType, &w);
+		CFNumberGetValue(CFDictionaryGetValue(a, kCVPixelBufferHeightKey), kCFNumberIntType, &h);
+		CFNumberGetValue(CFDictionaryGetValue(a, kCVPixelBufferPixelFormatTypeKey), kCFNumberIntType, &f);
+		if ((size_t)w != width || (size_t)h != height || (OSType)f != format) {
+			pool = NULL;
+		}
+	}
+	if (pool == NULL) {
+		int w = (int)width, h = (int)height, f = (int)format;
+		CFNumberRef wn = CFNumberCreate(NULL, kCFNumberIntType, &w), hn = CFNumberCreate(NULL, kCFNumberIntType, &h),
+		    fn = CFNumberCreate(NULL, kCFNumberIntType, &f);
+		CFDictionaryRef surface = CFDictionaryCreate(NULL, NULL, NULL, 0, &kCFTypeDictionaryKeyCallBacks,
+		    &kCFTypeDictionaryValueCallBacks);
+		const void *k[] = { kCVPixelBufferWidthKey, kCVPixelBufferHeightKey, kCVPixelBufferPixelFormatTypeKey,
+		    kCVPixelBufferIOSurfacePropertiesKey };
+		const void *v[] = { wn, hn, fn, surface };
+		CFDictionaryRef attributes = CFDictionaryCreate(NULL, k, v, 4, &kCFTypeDictionaryKeyCallBacks,
+		    &kCFTypeDictionaryValueCallBacks);
+
+		rc = CVPixelBufferPoolCreate(NULL, NULL, attributes, &pool);
+		CFRelease(attributes);
+		CFRelease(surface);
+		CFRelease(wn);
+		CFRelease(hn);
+		CFRelease(fn);
+		if (rc != kCVReturnSuccess || pool == NULL) {
+			say("hakios: cameracaptured: Live Photo: no pool of %zux%zu frames (%d)\n", width, height, rc);
+			return NULL;
+		}
+		objc_setAssociatedObject(self, &staged_pool_key, (id)pool, OBJC_ASSOCIATION_RETAIN);
+		CVPixelBufferPoolRelease(pool);         /* (the compressor has it now) */
+		say("hakios: cameracaptured: Live Photo: %zux%zu %c%c%c%c frames kept as they are, %d at most\n", width, height,
+		    format >> 24, format >> 16 & 255, format >> 8 & 255, format & 255, high);
+	}
+	CFNumberRef most = CFNumberCreate(NULL, kCFNumberIntType, &high);
+	const void *ak[] = { kCVPixelBufferPoolAllocationThresholdKey }, *av[] = { most };
+	CFDictionaryRef limit = CFDictionaryCreate(NULL, ak, av, 1, &kCFTypeDictionaryKeyCallBacks,
+	    &kCFTypeDictionaryValueCallBacks);
+
+	rc = CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(NULL, pool, limit, &made);
+	CFRelease(limit);
+	CFRelease(most);
+	if (rc != kCVReturnSuccess) {
+		static unsigned refused;
+
+		if (refused++ % 100 == 0) {
+			say("hakios: cameracaptured: Live Photo: no buffer for a frame (%d, %u so far)\n", rc, refused);
+		}
+		return NULL;
+	}
+	return made;
+}
+
+static bool
+copy_planes(CVPixelBufferRef from, CVPixelBufferRef to)
+{
+	bool done = false;
+
+	if (CVPixelBufferLockBaseAddress(from, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) {
+		return false;
+	}
+	if (CVPixelBufferLockBaseAddress(to, 0) == kCVReturnSuccess) {
+		size_t planes = CVPixelBufferGetPlaneCount(from);
+
+		done = planes > 0 && planes == CVPixelBufferGetPlaneCount(to);
+		for (size_t p = 0; done && p < planes; p++) {
+			const uint8_t *s = CVPixelBufferGetBaseAddressOfPlane(from, p);
+			uint8_t *d = CVPixelBufferGetBaseAddressOfPlane(to, p);
+			size_t ss = CVPixelBufferGetBytesPerRowOfPlane(from, p), ds = CVPixelBufferGetBytesPerRowOfPlane(to, p);
+			size_t rows = CVPixelBufferGetHeightOfPlane(from, p), bytes = ss < ds ? ss : ds;
+
+			if (s == NULL || d == NULL || rows != CVPixelBufferGetHeightOfPlane(to, p)) {
+				done = false;
+			} else if (ss == ds) {
+				memcpy(d, s, bytes * rows);
+			} else {
+				for (size_t y = 0; y < rows; y++) {
+					memcpy(d + y * ds, s + y * ss, bytes);
+				}
+			}
+		}
+		CVPixelBufferUnlockBaseAddress(to, 0);
+	}
+	CVPixelBufferUnlockBaseAddress(from, kCVPixelBufferLock_ReadOnly);
+	return done;
+}
+
+/* -[BWIntermediateJPEGCompressor newJPEGSampleBufferFromUncompressedSampleBuffer:] */
+static CMSampleBufferRef
+stage_frame(id self, __unused SEL selector, CMSampleBufferRef sample)
+{
+	CVPixelBufferRef source = sample != NULL ? CMSampleBufferGetImageBuffer(sample) : NULL, copy;
+	CMVideoFormatDescriptionRef description = NULL;
+	CMSampleBufferRef out = NULL;
+	CMSampleTimingInfo timing;
+
+	if (source == NULL || (copy = staged_buffer(self, source)) == NULL) {
+		return NULL;
+	}
+	if (copy_planes(source, copy)) {
+		CVBufferPropagateAttachments(source, copy);
+		if (CMSampleBufferGetSampleTimingInfo(sample, 0, &timing) == noErr &&
+		    CMVideoFormatDescriptionCreateForImageBuffer(NULL, copy, &description) == noErr &&
+		    CMSampleBufferCreateReadyWithImageBuffer(NULL, copy, description, &timing, &out) == noErr) {
+			/* (the frame's metadata and CMCapture's attached media are attachments of the sample) */
+			for (CMAttachmentMode mode = kCMAttachmentMode_ShouldNotPropagate; mode <= kCMAttachmentMode_ShouldPropagate; mode++) {
+				CFDictionaryRef attached = CMCopyDictionaryOfAttachments(NULL, sample, mode);
+
+				if (attached != NULL) {
+					CMSetAttachments(out, attached, mode);
+					CFRelease(attached);
+				}
+			}
+		}
+	}
+	if (description != NULL) {
+		CFRelease(description);
+	}
+	CVPixelBufferRelease(copy);
+	return out;
+}
+
+/* -[BWPhotoDecompressor newUncompressedSampleBufferFromSampleBuffer:]: a staged frame is a picture already */
+typedef CMSampleBufferRef (*decompress_fn)(id, SEL, CMSampleBufferRef);
+static decompress_fn original_decompress;
+
+static CMSampleBufferRef
+unstage_frame(id self, SEL selector, CMSampleBufferRef sample)
+{
+	if (sample != NULL && CMSampleBufferGetImageBuffer(sample) != NULL) {
+		return (CMSampleBufferRef)CFRetain(sample);
+	}
+	return original_decompress(self, selector, sample);
+}
+
+/*
+ * What the formats of N104 say and this phone has not: video stabilization of a Live Photo, spatial overcapture
+ * and depth. Camera.app's copies come from cameracaptured's (by XPC), so it offers none of them.
  */
 typedef id (*format_init_fn)(id, SEL, CFDictionaryRef);
 typedef id (*format_init_override_fn)(id, SEL, CFDictionaryRef, uint32_t);
@@ -532,25 +697,24 @@ static format_init_fn original_format_init;
 static format_init_override_fn original_format_init_override;
 
 static CFDictionaryRef
-without_iris(CFDictionaryRef dictionary)
+without_unsupported(CFDictionaryRef dictionary)
 {
 	static bool said;
 
 	if (dictionary == NULL || CFGetTypeID(dictionary) != CFDictionaryGetTypeID()) {
 		return dictionary != NULL ? CFRetain(dictionary) : NULL;
 	}
-	bool has_iris = CFDictionaryGetValue(dictionary, CFSTR("IrisSupported")) == kCFBooleanTrue;
+	bool has_iris_vis = CFDictionaryGetValue(dictionary, CFSTR("IrisVideoStabilizationSupported")) == kCFBooleanTrue;
 	bool has_overcap = CFDictionaryGetValue(dictionary, CFSTR("ConfigureForSpatialOverCaptureSupport")) == kCFBooleanTrue ||
 	    CFDictionaryGetValue(dictionary, CFSTR("SpatialOverCaptureSupported")) == kCFBooleanTrue;
 	bool has_depth = CFDictionaryGetValue(dictionary, CFSTR("SupportedDepthDataFormats")) != NULL ||
 	    CFDictionaryGetValue(dictionary, CFSTR("StagePreviewRenderingSupported")) == kCFBooleanTrue ||
 	    CFDictionaryGetValue(dictionary, CFSTR("StudioAndContourPreviewRenderingSupported")) == kCFBooleanTrue;
-	if (!has_iris && !has_overcap && !has_depth) {
+	if (!has_iris_vis && !has_overcap && !has_depth) {
 		return CFRetain(dictionary);
 	}
 	CFMutableDictionaryRef copy = CFDictionaryCreateMutableCopy(NULL, 0, dictionary);
-	if (has_iris) {
-		CFDictionarySetValue(copy, CFSTR("IrisSupported"), kCFBooleanFalse);
+	if (has_iris_vis) {
 		CFDictionarySetValue(copy, CFSTR("IrisVideoStabilizationSupported"), kCFBooleanFalse);
 	}
 	if (has_overcap) {
@@ -564,7 +728,7 @@ without_iris(CFDictionaryRef dictionary)
 	}
 	if (!said) {
 		said = true;
-		say("hakios: cameracaptured: no Live Photo / spatial overcapture (single-ISP pipeline)\n");
+		say("hakios: cameracaptured: no Live Photo stabilization / spatial overcapture (single-ISP pipeline)\n");
 	}
 	return copy;
 }
@@ -572,7 +736,7 @@ without_iris(CFDictionaryRef dictionary)
 static id
 format_init(id self, SEL selector, CFDictionaryRef dictionary)
 {
-	CFDictionaryRef changed = without_iris(dictionary);
+	CFDictionaryRef changed = without_unsupported(dictionary);
 	id format = original_format_init(self, selector, changed);
 
 	if (changed != NULL) {
@@ -584,7 +748,7 @@ format_init(id self, SEL selector, CFDictionaryRef dictionary)
 static id
 format_init_override(id self, SEL selector, CFDictionaryRef dictionary, uint32_t pixel_format)
 {
-	CFDictionaryRef changed = without_iris(dictionary);
+	CFDictionaryRef changed = without_unsupported(dictionary);
 	id format = original_format_init_override(self, selector, changed, pixel_format);
 
 	if (changed != NULL) {
@@ -819,6 +983,11 @@ camera_init(void)
 	    replace("FigCaptureSourceVideoFormat", "initWithFigCaptureStreamFormatDictionary:pixelFormatOverride:", "@@:^{}I",
 	    (IMP)format_init_override, &was)) {
 		original_format_init_override = (format_init_override_fn)was;
+	}
+	if (replace("BWPhotoDecompressor", "newUncompressedSampleBufferFromSampleBuffer:", "^{}@:^{}", (IMP)unstage_frame, &was)) {
+		original_decompress = (decompress_fn)was;
+		replace("BWIntermediateJPEGCompressor", "newJPEGSampleBufferFromUncompressedSampleBuffer:", "^{}@:^{}",
+		    (IMP)stage_frame, NULL);
 	}
 	replace("BWGNRNode", "renderSampleBuffer:forInput:", "v@:^{}@", (IMP)gnr_render, NULL);
 	/*
