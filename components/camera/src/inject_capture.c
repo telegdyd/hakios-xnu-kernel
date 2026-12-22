@@ -772,6 +772,71 @@ typedef struct { double x, y, w, h; } ci_rect;
 typedef int (*do_rot_fn)(id, SEL, void *, CVPixelBufferRef, ci_rect, CVPixelBufferRef, ci_rect, BOOL);
 static do_rot_fn orig_do_rot;
 
+/* rows of a two-plane 4:2:0 buffer made black, from first to end (even): the transfer leaves them as they were (green) */
+static void
+black_rows(CVPixelBufferRef b, size_t first, size_t end)
+{
+	const OSType format = CVPixelBufferGetPixelFormatType(b);
+	const int luma = format == '420v' ? 16 : 0;
+	static bool told;
+
+	if (first >= end) {
+		return;
+	}
+	if ((format != '420v' && format != '420f') || CVPixelBufferLockBaseAddress(b, 0) != kCVReturnSuccess) {
+		if (!told) {
+			told = true;
+			say("hakios: cameracaptured: the preview's edges are not made black (format %08x)\n", (unsigned)format);
+		}
+		return;
+	}
+	for (size_t plane = 0; plane < 2; plane++) {
+		uint8_t *base = CVPixelBufferGetBaseAddressOfPlane(b, plane);
+		const size_t stride = CVPixelBufferGetBytesPerRowOfPlane(b, plane), rows = CVPixelBufferGetHeightOfPlane(b, plane);
+		const size_t width = CVPixelBufferGetWidth(b), last = end >> plane < rows ? end >> plane : rows;
+
+		for (size_t y = first >> plane; base != NULL && y < last; y++) {
+			memset(base + y * stride, plane == 0 ? luma : 128, width);
+		}
+	}
+	CVPixelBufferUnlockBaseAddress(b, 0);
+}
+
+/*
+ * The preview's buffer has the iPhone 11's screen's shape (828x1792), and the application shows it over the whole of this
+ * phone's panel, which is taller for its width: every picture came out that much too tall (3.2 % on a 1080x2412 panel:
+ * a 4:3 frame 1080x1486, 16:9 1080x1980). The picture is drawn that much lower in the buffer instead, about the same
+ * middle, and is in its own proportions on the panel.
+ */
+static ci_rect
+square_pixels(CVPixelBufferRef dst, ci_rect dr)
+{
+	static double panel = -1;       /* its height over its width; 0: not known */
+	double w = dst != NULL ? (double)CVPixelBufferGetWidth(dst) : 0, h = dst != NULL ? (double)CVPixelBufferGetHeight(dst) : 0;
+
+	if (panel < 0) {
+		char board[32] = { 0 };
+		size_t size = sizeof(board);
+
+		panel = sysctlbyname("hw.board.name", board, &size, NULL, 0) == 0 && strcmp(board, "negroni") == 0 ? 2412.0 / 1080 : 0;
+	}
+	if (panel <= 0 || w < 2 || h <= w || !isfinite(dr.y) || !isfinite(dr.h) || dr.h < 2) {
+		return dr;
+	}
+	double much = panel / (h / w), low = 2 * floor(dr.h / much / 2 + 0.5);
+
+	if (much <= 1.005 || much > 1.2) {
+		return dr;
+	}
+	const double top = fmax(0, dr.y), bottom = fmin(h, dr.y + dr.h);
+
+	dr.y = 2 * floor((dr.y + (dr.h - low) / 2) / 2 + 0.5);
+	dr.h = low;
+	black_rows(dst, (size_t)top & ~(size_t)1, (size_t)dr.y);
+	black_rows(dst, (size_t)(dr.y + dr.h), ((size_t)ceil(bottom) + 1) & ~(size_t)1);
+	return dr;
+}
+
 /*
  * BWPreviewStitcherRenderer's _wideCameraInfo/_superWideCameraInfo are not populated on our synthetic
  * capture device, so it passes an empty 0x0 sourceRect into doPixelRotationTransferWithSession: while
@@ -784,6 +849,7 @@ stitcher_do_rot(id self, SEL sel, void *session, CVPixelBufferRef src, ci_rect s
 	if (src && (!isfinite(sr.w) || !isfinite(sr.h) || sr.w <= 1.0 || sr.h <= 1.0)) {
 		sr = (ci_rect){ 0, 0, (double)CVPixelBufferGetWidth(src), (double)CVPixelBufferGetHeight(src) };
 	}
+	dr = square_pixels(dst, dr);
 	return orig_do_rot(self, sel, session, src, sr, dst, dr, black_fill);
 }
 
