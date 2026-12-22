@@ -3057,15 +3057,17 @@ dec_frame_locked(struct hakios_iris_dec_frame *req)
 }
 
 /* Reuse the codec's exclusive session, power sequencing and DMA teardown.
- * Linear NV12 with 16-line coded alignment. One synchronous frame at a time, no B frames. */
+ * Linear NV12, its rows 128-byte aligned as the hardware reads them whatever stride it is told (a width of 1440 without
+ * it read past the buffer), 64-line coded alignment. One synchronous frame at a time, no B frames. */
 static bool
 movie_init(struct iris_dec_session *d, uint32_t width, uint32_t height, uint32_t fps, uint32_t bitrate,
     uint32_t color_info)
 {
 	struct iris_probe *p = &d->core;
-	uint32_t coded_w = iris_align(width, 16u);
+	uint32_t coded_w = iris_align(width, 32u);
 	uint32_t coded_h = iris_align(height, 64u);
-	uint32_t nv12_bytes = coded_w * coded_h * 3u / 2u;
+	uint32_t row = iris_align(width, 128u);
+	uint32_t nv12_bytes = row * coded_h * 3u / 2u;
 	bool is_4k = (uint64_t)coded_w * coded_h > 1920ull * 1088ull;
 	if (!fps) {
 		fps = 30u;
@@ -3091,7 +3093,7 @@ movie_init(struct iris_dec_session *d, uint32_t width, uint32_t height, uint32_t
 	}
 	d->session_open = true;
 	const unsigned size = coded_w << 16 | coded_h;
-	const unsigned stride = coded_w << 16;
+	const unsigned stride = row << 16;
 	const struct { unsigned key, port, type, value, extra; } controls[] = {
 		{ HFI_PROP_CODEC, HFI_PORT_NONE, HFI_PAYLOAD_ENUM, HFI_ENCODE_HEVC, 0 },
 		{ HFI_PROP_SECURE, HFI_PORT_NONE, HFI_PAYLOAD_U32, 0, 0 },
@@ -3101,7 +3103,7 @@ movie_init(struct iris_dec_session *d, uint32_t width, uint32_t height, uint32_t
 		/* HFI rejects a coded height not aligned to 16 (e.g. 1080) and retains its 720p default.
 		 * Code full macroblocks and crop any padding rows in the SPS. */
 		{ HFI_PROP_BITSTREAM, HFI_PORT_BITSTREAM, HFI_PAYLOAD_PACK32, size, 0 },
-		{ HFI_PROP_CROP, HFI_PORT_BITSTREAM, HFI_PAYLOAD_PACK64, 0, coded_h - height },
+		{ HFI_PROP_CROP, HFI_PORT_BITSTREAM, HFI_PAYLOAD_PACK64, 0, (coded_w - width) << 16 | (coded_h - height) },
 		{ HFI_PROP_STAGE, HFI_PORT_NONE, HFI_PAYLOAD_U32, 2, 0 },
 		{ HFI_PROP_PIPE, HFI_PORT_NONE, HFI_PAYLOAD_U32, 4, 0 },
 		{ HFI_PROP_PROFILE, HFI_PORT_BITSTREAM, HFI_PAYLOAD_ENUM, 0, 0 },
@@ -3217,21 +3219,21 @@ movie_frame_locked(struct hakios_iris_movie *r, pid_t pid)
 	    (r->width && r->width != d->crop_width) || (r->height && r->height != d->crop_height)) {
 		return EINVAL;
 	}
-	uint32_t w = d->width, lines = d->height, h = d->crop_height, nv12_bytes = d->raw_size;
+	uint32_t w = d->crop_width, row = iris_align(w, 128u), lines = d->height, h = d->crop_height, nv12_bytes = d->raw_size;
 	for (unsigned plane = 0; plane < 2; plane++) {
-		uint8_t *dst = (uint8_t *)d->raw[0].kva + (plane ? w * lines : 0);
+		uint8_t *dst = (uint8_t *)d->raw[0].kva + (plane ? row * lines : 0);
 		uint64_t src = plane ? r->uv : r->y;
 		unsigned pitch = plane ? r->stride_uv : r->stride;
 		unsigned rows = h >> plane;
-		unsigned chunk = pitch == w ? rows : 1;
+		unsigned chunk = pitch == row ? rows : 1;
 		for (unsigned y = 0; y < rows; y += chunk) {
-			if (copyin(src + (uint64_t)y * pitch, dst + (uint64_t)y * w, w * chunk)) {
+			if (copyin(src + (uint64_t)y * pitch, dst + (uint64_t)y * row, chunk == 1 ? w : row * (rows - 1) + w)) {
 				dec_close_locked(d);
 				return EFAULT;
 			}
 		}
 		for (unsigned y = rows; y < (lines >> plane); y++) {
-			memcpy(dst + (uint64_t)y * w, dst + (uint64_t)(rows - 1) * w, w);
+			memcpy(dst + (uint64_t)y * row, dst + (uint64_t)(rows - 1) * row, row);
 		}
 	}
 	hfi_sync((void *)d->raw[0].kva, nv12_bytes);
