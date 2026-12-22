@@ -36,6 +36,7 @@
 
 #include "kernel.h"
 #include "board.h"
+#include "scm.h"
 
 extern vm_offset_t ml_io_map_unmappable(vm_offset_t, vm_size_t, unsigned);
 extern void ml_io_unmap(vm_offset_t, vm_size_t);
@@ -556,27 +557,15 @@ hfi_sync(const volatile void *addr, unsigned size)
 static bool
 scm(const char *name, uint32_t op, uint32_t arginfo, uint64_t a, uint64_t b, uint64_t c)
 {
-	uint64_t token = 0;
-	for (unsigned i = 0; i < 1000; ++i) {
-		register uint64_t x0 __asm__("x0") = i ? 1 : 0x42000000u | op;
-		register uint64_t x1 __asm__("x1") = arginfo;
-		register uint64_t x2 __asm__("x2") = a;
-		register uint64_t x3 __asm__("x3") = b;
-		register uint64_t x4 __asm__("x4") = c;
-		register uint64_t x5 __asm__("x5") = 0;
-		register uint64_t x6 __asm__("x6") = token;
-		register uint64_t x7 __asm__("x7") = 0;
-		__asm__ volatile ("smc #0" : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3), "+r"(x4),
-		    "+r"(x5), "+r"(x6), "+r"(x7) :
-		    : "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "memory");
-		token = x6;
-		if (x0 != 1) {
-			icp_log("icp_probe: %s SCM %d, result %#llx\n", name, (int32_t)x0, x1);
-			return x0 == 0 && x1 == 0;
-		}
+	/* (resumed until it ends: a call given up half done stays TrustZone's, and the next one never returns) */
+	uint64_t answer = 0;
+	int result = hakios_scm_call4(SCM_64 | SCM_SIP | op, arginfo, a, b, c, 0, &answer);
+	if (result == SCM_GAVE_UP) {
+		icp_log("icp_probe: %s SCM interrupted repeatedly\n", name);
+		return false;
 	}
-	icp_log("icp_probe: %s SCM interrupted repeatedly\n", name);
-	return false;
+	icp_log("icp_probe: %s SCM %d, result %#llx\n", name, result, answer);
+	return result == 0 && answer == 0;
 }
 
 static uint32_t

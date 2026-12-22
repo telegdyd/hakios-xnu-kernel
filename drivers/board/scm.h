@@ -33,7 +33,8 @@
 
 /* One SMC, made again with the session TrustZone gave back for as long as it says it was preempted. */
 static inline int
-hakios_scm_once(uint64_t function, uint64_t arguments, uint64_t first, uint64_t second, uint64_t third, uint64_t *answer)
+hakios_scm_once(uint64_t function, uint64_t arguments, uint64_t first, uint64_t second, uint64_t third, uint64_t fourth,
+    uint64_t *answer)
 {
 #if defined(__arm64__) || defined(__aarch64__)
 	uint64_t session = 0;
@@ -48,7 +49,7 @@ hakios_scm_once(uint64_t function, uint64_t arguments, uint64_t first, uint64_t 
 		register uint64_t x2 __asm__("x2") = first;
 		register uint64_t x3 __asm__("x3") = second;
 		register uint64_t x4 __asm__("x4") = third;
-		register uint64_t x5 __asm__("x5") = 0;
+		register uint64_t x5 __asm__("x5") = fourth;
 		register uint64_t x6 __asm__("x6") = session;
 		register uint64_t x7 __asm__("x7") = 0;
 
@@ -61,7 +62,7 @@ hakios_scm_once(uint64_t function, uint64_t arguments, uint64_t first, uint64_t 
 		}
 	}
 #else
-	(void)function, (void)arguments, (void)first, (void)second, (void)third, (void)answer;
+	(void)function, (void)arguments, (void)first, (void)second, (void)third, (void)fourth, (void)answer;
 #endif
 	return SCM_GAVE_UP;
 }
@@ -71,7 +72,8 @@ hakios_scm_once(uint64_t function, uint64_t arguments, uint64_t first, uint64_t 
  * says it is too busy for is made again, as Linux makes it, SCM_BUSY_TRIES times SCM_BUSY_WAIT_MS apart.
  */
 static inline int
-hakios_scm_call(uint64_t function, uint64_t arguments, uint64_t first, uint64_t second, uint64_t third, uint64_t *answer)
+hakios_scm_call4(uint64_t function, uint64_t arguments, uint64_t first, uint64_t second, uint64_t third, uint64_t fourth,
+    uint64_t *answer)
 {
 	int status = SCM_BUSY;
 
@@ -79,9 +81,15 @@ hakios_scm_call(uint64_t function, uint64_t arguments, uint64_t first, uint64_t 
 		if (tries != 0) {
 			delay_for_interval(SCM_BUSY_WAIT_MS, NSEC_PER_MSEC);
 		}
-		status = hakios_scm_once(function, arguments, first, second, third, answer);
+		status = hakios_scm_once(function, arguments, first, second, third, fourth, answer);
 	}
 	return status;
+}
+
+static inline int
+hakios_scm_call(uint64_t function, uint64_t arguments, uint64_t first, uint64_t second, uint64_t third, uint64_t *answer)
+{
+	return hakios_scm_call4(function, arguments, first, second, third, 0, answer);
 }
 
 #endif /* _HAKIOS_SCM_H */
