@@ -3,7 +3,7 @@
  * cell, the nearest cell for each pixel of the picture (previews), or every pixel by bilinear
  * demosaic (stills); per pixel, in this order: the black level off, lens shading (a grid of gains per
  * colour, when there is one), the white balance's and AE's gains, the colour matrix (identity until
- * one is set), sRGB's curve. Grey-world white balance; no noise reduction yet. The colour matrix and
+ * one is set), sRGB's curve. No noise reduction yet. The colour matrix and
  * the lens shading can come from the camera's own tuning (isp_load_tuning(), isp_tune()).
  */
 #include <fcntl.h>
@@ -143,6 +143,114 @@ isp_sharpness(const struct hakios_camera_frame *f, const uint8_t *raw, float x0,
 	return mean > 0 ? (float)(steps / n / (mean * mean)) : 0;
 }
 
+float
+isp_sharpness_preview(const struct isp *isp, const struct hakios_camera_frame *f, const uint8_t *luma, float x0, float y0,
+    float x1, float y1, float *level)
+{
+	enum { MAX_BLOCKS = 512 };
+	uint32_t width = f->preview_width, height = f->preview_height;
+	/* (blocks of about 8 pixels of the sensor, as isp_sharpness()'s) */
+	uint32_t block = f->width ? (width * 8 + f->width / 2) / f->width : 4;
+	/* the lines of the whole picture, of which the middle ones are here */
+	float whole = f->width ? (float)width * f->height / f->width : height, above_it = whole > height ? (whole - height) / 2 : 0;
+	float above[MAX_BLOCKS], here[MAX_BLOCKS];
+	double steps = 0, sum = 0;
+	uint32_t n = 0, rows = 0;
+
+	block = block < 2 ? 2 : block;
+	y0 = (y0 * whole - above_it) / height;
+	y1 = (y1 * whole - above_it) / height;
+	y0 = y0 < 0 ? 0 : y0;
+	y1 = y1 > 1 ? 1 : y1;
+	uint32_t left = (uint32_t)(x0 * width), right = (uint32_t)(x1 * width), top = (uint32_t)(y0 * height),
+	    bottom = y1 > y0 ? (uint32_t)(y1 * height) : 0;
+	right = right > width ? width : right;
+	uint32_t blocks = right > left ? (right - left) / block : 0;
+	blocks = blocks > MAX_BLOCKS ? MAX_BLOCKS : blocks;
+	for (uint32_t by = top; by + block <= bottom; by += block, rows++) {
+		uint32_t total[MAX_BLOCKS] = { 0 };
+
+		for (uint32_t y = by; y < by + block; y++) {
+			const uint8_t *p = luma + (size_t)y * f->preview_stride + left;
+
+			for (uint32_t bx = 0; bx < blocks; bx++, p += block) {
+				for (uint32_t x = 0; x < block; x++) {
+					total[bx] += isp->preview_linear[p[x]];
+				}
+			}
+		}
+		for (uint32_t bx = 0; bx < blocks; bx++) {
+			here[bx] = (float)total[bx] / (float)(block * block);
+			sum += here[bx];
+			n++;
+			if (bx > 0) {
+				steps += (here[bx] - here[bx - 1]) * (here[bx] - here[bx - 1]);
+			}
+			if (rows > 0) {
+				steps += (here[bx] - above[bx]) * (here[bx] - above[bx]);
+			}
+		}
+		memcpy(above, here, sizeof(float) * blocks);
+	}
+	double mean = n ? sum / n : 0;
+
+	if (level != NULL) {
+		*level = (float)mean;
+	}
+	return mean > 0 ? (float)(steps / n / (mean * mean)) : 0;
+}
+
+/*
+ * The point of the reference lights' line nearest a light seen as red over green rg and blue over
+ * green bg, on their logarithms: where along it (segment i and how far into it, 0 to 1).
+ */
+static float
+on_reference_line(const struct isp_tuning *t, float rg, float bg, uint32_t *segment, float *along)
+{
+	float x = logf(rg), y = logf(bg), best = INFINITY;
+
+	*segment = 0;
+	*along = 0;
+	for (uint32_t i = 0; i + 1 < t->refs; i++) {
+		float x0 = logf(t->ref[i][0]), y0 = logf(t->ref[i][1]), dx = logf(t->ref[i + 1][0]) - x0,
+		    dy = logf(t->ref[i + 1][1]) - y0, length = dx * dx + dy * dy;
+		float u = length > 0 ? ((x - x0) * dx + (y - y0) * dy) / length : 0, d;
+
+		u = u < 0 ? 0 : u > 1 ? 1 : u;
+		d = (x0 + u * dx - x) * (x0 + u * dx - x) + (y0 + u * dy - y) * (y0 + u * dy - y);
+		if (d < best) {
+			best = d;
+			*segment = i;
+			*along = u;
+		}
+	}
+	return sqrtf(best);     /* (how far from it) */
+}
+
+/* a place on the line of the reference lights in mired, and back: the light there as the sensor sees a grey under it */
+static float
+line_mired(const struct isp_tuning *t, uint32_t i, float along)
+{
+	float from = 1e6f / t->ref[i][2], to = 1e6f / t->ref[i + 1][2];
+
+	return from + along * (to - from);
+}
+
+static void
+line_light(const struct isp_tuning *t, float mired, float *rg, float *bg)
+{
+	uint32_t i = 0;
+
+	while (i + 2 < t->refs && mired > 1e6f / t->ref[i + 1][2]) {
+		i++;
+	}
+	float from = 1e6f / t->ref[i][2], to = 1e6f / t->ref[i + 1][2], u = to > from ? (mired - from) / (to - from) : 0;
+
+	u = u < 0 ? 0 : u > 1 ? 1 : u;
+	*rg = expf(logf(t->ref[i][0]) + u * (logf(t->ref[i + 1][0]) - logf(t->ref[i][0])));
+	*bg = expf(logf(t->ref[i][1]) + u * (logf(t->ref[i + 1][1]) - logf(t->ref[i][1])));
+}
+
 static inline void lsc_at(const struct isp *isp, float u, float v, float g[3]);
 
 void
@@ -211,6 +319,29 @@ isp_measure(const struct isp *isp, const struct hakios_camera_frame *f, const ui
 				grey[0] += cr / cg;
 				grey[1] += cb / cg;
 				s->grey_cells++;
+				/* (every other cell: two logarithms and the line's segments for each) */
+				if (isp != NULL && isp->tuning != NULL && isp->tuning->refs >= 2 && ((cx ^ cy) & 8) == 0 &&
+				    cr > 1 && cb > 1) {
+					uint32_t segment;
+					float along, off = on_reference_line(isp->tuning, cr / cg, cb / cg, &segment, &along);
+
+					s->light_cells++;
+					/*
+					 * What is grey is on the line, under whatever light; what is a little off it may be. Both ends
+					 * of the line are left out: beyond them is what no light makes of a grey.
+					 */
+					if (off < 0.30f) {
+						float mired = line_mired(isp->tuning, segment, along);
+
+						if (mired >= 140 && mired <= 500) {
+							float weight = expf(-off * off / (2 * 0.12f * 0.12f)) * sqrtf(cg);
+
+							s->light[(int)(mired / 10)] += weight;
+							s->light_all += weight;
+							s->light_counted++;
+						}
+					}
+				}
 				/*
 				 * Grey, or within a third of it in red and blue, with the white balance as it is: what
 				 * the white balance should make grey, without the coloured things around it (the
@@ -398,32 +529,6 @@ isp_ae(struct isp *isp, const struct hakios_camera_frame *f, const struct isp_st
 	return true;
 }
 
-/*
- * The point of the reference lights' line nearest a light seen as red over green rg and blue over
- * green bg, on their logarithms: where along it (segment i and how far into it, 0 to 1).
- */
-static void
-on_reference_line(const struct isp_tuning *t, float rg, float bg, uint32_t *segment, float *along)
-{
-	float x = logf(rg), y = logf(bg), best = INFINITY;
-
-	*segment = 0;
-	*along = 0;
-	for (uint32_t i = 0; i + 1 < t->refs; i++) {
-		float x0 = logf(t->ref[i][0]), y0 = logf(t->ref[i][1]), dx = logf(t->ref[i + 1][0]) - x0,
-		    dy = logf(t->ref[i + 1][1]) - y0, length = dx * dx + dy * dy;
-		float u = length > 0 ? ((x - x0) * dx + (y - y0) * dy) / length : 0, d;
-
-		u = u < 0 ? 0 : u > 1 ? 1 : u;
-		d = (x0 + u * dx - x) * (x0 + u * dx - x) + (y0 + u * dy - y) * (y0 + u * dy - y);
-		if (d < best) {
-			best = d;
-			*segment = i;
-			*along = u;
-		}
-	}
-}
-
 float
 isp_cct(const struct isp *isp)
 {
@@ -434,20 +539,52 @@ isp_cct(const struct isp *isp)
 	if (t == NULL || t->refs < 2 || isp->wb[0] <= 0 || isp->wb[2] <= 0) {
 		return 0;
 	}
-	on_reference_line(t, 1 / isp->wb[0], 1 / isp->wb[2], &i, &u);
+	(void)on_reference_line(t, 1 / isp->wb[0], 1 / isp->wb[2], &i, &u);
 	return t->ref[i][2] + u * (t->ref[i + 1][2] - t->ref[i][2]);
 }
 
+float
+isp_share(uint64_t ns, float seconds)
+{
+	return 1 - expf(-(float)ns / 1e9f / seconds);
+}
+
 void
-isp_awb(struct isp *isp, const struct isp_stats *s)
+isp_awb(struct isp *isp, const struct isp_stats *s, float share)
 {
 	/*
 	 * The nearly grey cells, when there are enough of them (1 in 32); else every cell neither near
 	 * white nor near black, when there are enough of those (1 in 16); else every cell's light.
 	 */
 	float r, b;
+	const bool lights = isp->tuning != NULL && isp->tuning->refs >= 2 && s->light_counted >= 32 &&
+	    s->light_counted * 32 >= s->light_cells;
 
-	if (s->neutral_cells * 32 >= s->cells && s->neutral[0] > 0.01 && s->neutral[1] > 0.01) {
+	if (lights) {
+		/*
+		 * The middle of the lights, by weight: a wooden floor or a blue coat is one part of the picture, off to its
+		 * side. (Over crops of a room under a 2400 K lamp, a door, a dog or a floor filling them: 50 mired off at
+		 * the worst, where the nearly grey by the white balance's own idea of grey were 200 off.)
+		 * As bright as day it is day: the sun and the sky, not a lamp, however brown the ground is.
+		 */
+		float day = isfinite(isp->lux) ? (80 - isp->lux) / 80 : 0, sum = 0, half = 0, mired = 0, weight[64];
+
+		day = day < 0 ? 0 : day > 1 ? 1 : day;
+		for (int i = 0; i < 64; i++) {
+			weight[i] = s->light[i] * (i >= 25 ? 1 - 0.9f * day : 1);
+			half += weight[i] / 2;
+		}
+		for (int i = 0; i < 64; i++) {
+			if (sum + weight[i] >= half && weight[i] > 0) {
+				mired = 10 * (i + (half - sum) / weight[i]);
+				break;
+			}
+			sum += weight[i];
+		}
+		line_light(isp->tuning, mired, &r, &b);
+		r = 1 / r;
+		b = 1 / b;
+	} else if (s->neutral_cells * 32 >= s->cells && s->neutral[0] > 0.01 && s->neutral[1] > 0.01) {
 		r = (float)(1 / s->neutral[0]);
 		b = (float)(1 / s->neutral[1]);
 	} else if (s->grey_cells * 16 >= s->cells && s->grey[0] > 0.01 && s->grey[1] > 0.01) {
@@ -467,19 +604,23 @@ isp_awb(struct isp *isp, const struct isp_stats *s)
 	 * screen in it 15 % short in both red and blue, the light measured on a white sheet; kept to the
 	 * line, 2 % off.)
 	 */
-	if (isp->tuning != NULL && isp->tuning->refs >= 2) {
+	if (!lights && isp->tuning != NULL && isp->tuning->refs >= 2) {
 		const struct isp_tuning *t = isp->tuning;
 		uint32_t i;
 		float u;
 
-		on_reference_line(t, 1 / r, 1 / b, &i, &u);
+		(void)on_reference_line(t, 1 / r, 1 / b, &i, &u);
 		r = 1 / expf(logf(t->ref[i][0]) + u * (logf(t->ref[i + 1][0]) - logf(t->ref[i][0])));
 		b = 1 / expf(logf(t->ref[i][1]) + u * (logf(t->ref[i + 1][1]) - logf(t->ref[i][1])));
 	}
 	r = r < 0.5f ? 0.5f : r > 4 ? 4 : r;
 	b = b < 0.5f ? 0.5f : b > 4 ? 4 : b;
-	isp->wb[0] = isp->wb[0] * 0.9f + r * 0.1f;
-	isp->wb[2] = isp->wb[2] * 0.9f + b * 0.1f;
+	isp->wb_settled = fabsf(r / isp->wb[0] - 1) < 0.05f && fabsf(b / isp->wb[2] - 1) < 0.05f;
+	if (isp->wb_locked) {
+		return;
+	}
+	isp->wb[0] += (r - isp->wb[0]) * share;
+	isp->wb[2] += (b - isp->wb[2]) * share;
 }
 
 /* the part of the sensor's cells the picture shows: its middle, in the picture's proportions, 1/zoom of it each way */

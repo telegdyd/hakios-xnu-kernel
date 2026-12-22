@@ -338,6 +338,128 @@ scenario_no_memory(void)
 	free(fr.raw);
 }
 
+/* a RAW10 frame (Bayer 3, BGGR) of one light: each surface its red and blue over its green, 0 to 1 of the width each */
+struct surface { float share, red, green, blue; };
+
+static void
+frame_lit(struct frame *fr, const struct surface *s, unsigned count, float light_red, float light_blue)
+{
+	frame_make(fr, 1280, 960, 1600);
+	fr->f.bayer = 3;
+	for (uint32_t y = 0; y < fr->f.height; y++) {
+		for (uint32_t x = 0; x < fr->f.width; x++) {
+			float at = (float)x / fr->f.width, v;
+			unsigned i = 0;
+
+			while (i + 1 < count && at >= s[i].share) {
+				at -= s[i++].share;
+			}
+			v = (y & 1) == 0 && (x & 1) == 0 ? s[i].blue * light_blue : (y & 1) == 1 && (x & 1) == 1 ? s[i].red * light_red :
+			    s[i].green;
+			uint32_t value = 64 + (uint32_t)(v + 0.5f);
+			uint8_t *group = fr->raw + (size_t)y * fr->f.stride + (size_t)(x / 4) * 5;
+
+			group[x % 4] = (uint8_t)(value >> 2);
+			group[4] = (uint8_t)((group[4] & ~(3u << (x % 4 * 2))) | (value & 3) << (x % 4 * 2));
+		}
+	}
+}
+
+/* the white balance found for a frame, from the one of the light `start', run until it stays */
+static float
+balanced(const struct frame *fr, struct isp_tuning *t, int start, float lux)
+{
+	struct isp_stats s;
+
+	isp_init(&isp);
+	isp.tuning = t;
+	isp.lux = lux;
+	isp.wb[0] = 1 / t->ref[start][0];
+	isp.wb[2] = 1 / t->ref[start][1];
+	for (int i = 0; i < 60; i++) {
+		isp_measure(&isp, &fr->f, fr->raw, NULL, &s);
+		isp_awb(&isp, &s, 0.3f);
+	}
+	return 1e6f / isp_cct(&isp);
+}
+
+/*
+ * The white balance: a grey wall's light found from wherever it starts, beside more of brown wood and a blue coat than
+ * there is of the wall; brown ground in daylight not taken for a lamp's light; kept when it is locked; and the same
+ * pace however often it is run.
+ */
+static void
+scenario_white_balance(void)
+{
+	/* (the IMX789's ten lights, rounded) */
+	static struct isp_tuning t = { .refs = 10, .ref = { { 0.228f, 1.17f, 10000 }, { 0.382f, 0.779f, 7500 }, { 0.407f, 0.735f, 6500 },
+	    { 0.461f, 0.602f, 5000 }, { 0.469f, 0.422f, 4150 }, { 0.501f, 0.432f, 4000 }, { 0.533f, 0.442f, 3800 },
+	    { 0.751f, 0.34f, 2850 }, { 0.902f, 0.276f, 2300 }, { 1.188f, 0.163f, 1900 } } };
+	static const struct surface room[] = { { 0.40f, 300, 300, 300 }, { 0.40f, 330, 220, 130 }, { 0.20f, 60, 90, 260 } };
+	static const struct surface ground[] = { { 0.30f, 300, 300, 300 }, { 0.70f, 300, 220, 150 } };
+	struct frame fr;
+
+	frame_lit(&fr, room, 3, t.ref[7][0], t.ref[7][1]);
+	for (int start = 1; start < 9; start++) {
+		float mired = balanced(&fr, &t, start, 300);
+
+		CHECK(fabsf(mired - 1e6f / 2850) < 40, "a room under 2850 K, from light %d: %.0f mired, not 351", start, mired);
+	}
+	float r = isp.wb[0], b = isp.wb[2];
+	free(fr.raw);
+
+	frame_lit(&fr, ground, 2, t.ref[2][0], t.ref[2][1]);
+	float day = balanced(&fr, &t, 3, -50);
+	CHECK(day > 130 && day < 250, "brown ground in daylight: %.0f mired", day);
+
+	struct isp_stats s;
+	isp.wb[0] = r;
+	isp.wb[2] = b;
+	isp.wb_locked = true;
+	isp_measure(&isp, &fr.f, fr.raw, NULL, &s);
+	isp_awb(&isp, &s, 1);
+	CHECK(isp.wb[0] == r && isp.wb[2] == b, "locked, and changed");
+	free(fr.raw);
+	isp_init(&isp);
+
+	float often = 1, once = 1 - isp_share(1000000000, 0.5f);
+	for (int i = 0; i < 30; i++) {
+		often *= 1 - isp_share(1000000000 / 30, 0.5f);
+	}
+	CHECK(fabsf(often - once) < 0.001f, "in a second, run 30 times %.4f is left, once %.4f", often, once);
+}
+
+/* The sharpness of the IFE's picture: more of a sharp edge than of a soft one, and the same with its middle lines alone. */
+static void
+scenario_preview_sharpness(void)
+{
+	enum { W = 960, H = 720 };
+	struct hakios_camera_frame f = { .width = 1920, .height = 1440, .preview_width = W, .preview_height = H, .preview_stride = W };
+	uint8_t *sharp = malloc(W * H), *soft = malloc(W * H);
+	float level;
+
+	isp_init(&isp);
+	for (int y = 0; y < H; y++) {
+		for (int x = 0; x < W; x++) {
+			int at = x % 64;
+
+			sharp[y * W + x] = at < 32 ? 60 : 180;
+			soft[y * W + x] = (uint8_t)(at < 32 ? 60 + at * 120 / 32 : 180 - (at - 32) * 120 / 32);
+		}
+	}
+	float a = isp_sharpness_preview(&isp, &f, sharp, 0.3f, 0.3f, 0.7f, 0.7f, &level);
+	float b = isp_sharpness_preview(&isp, &f, soft, 0.3f, 0.3f, 0.7f, 0.7f, NULL);
+	CHECK(a > 2 * b && b > 0 && level > 0, "sharp %g, soft %g, level %g", a, b, level);
+	f.preview_height = W * 9 / 16;
+	float middle = isp_sharpness_preview(&isp, &f, sharp + (H - f.preview_height) / 2 * W, 0.3f, 0.3f, 0.7f, 0.7f, NULL);
+	CHECK(fabsf(middle / a - 1) < 0.05f, "the middle 16:9 alone: %g, the whole %g", middle, a);
+	/* (a window that is all above the lines there are: nothing to measure, nothing read) */
+	CHECK(isp_sharpness_preview(&isp, &f, sharp, 0, 0, 1, 0.05f, NULL) == 0, "a window outside of the lines");
+	CHECK(isp_sharpness_preview(&isp, &f, sharp, 0, 0, 1, 1, NULL) > 0, "the whole");
+	free(sharp);
+	free(soft);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -346,6 +468,8 @@ main(int argc, char **argv)
 		{ "odd_frames", scenario_odd_frames },
 		{ "still_in_pieces", scenario_still_in_pieces },
 		{ "no_memory", scenario_no_memory },
+		{ "white_balance", scenario_white_balance },
+		{ "preview_sharpness", scenario_preview_sharpness },
 	};
 
 	if (argc < 2) {

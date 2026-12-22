@@ -628,7 +628,7 @@ struct stream {
 	const struct camera *camera;
 	CFStringRef     port;
 	pthread_mutex_t controls_lock;
-	bool            ae_spot, ae_locked;
+	bool            ae_spot, ae_locked, awb_locked;
 	struct exposure_bias exposure_bias;
 	bool            af_now;         /* a focus asked for (AutoFocusNow and the like): a search at the next frame */
 	bool            af_locked;      /* LockAFNow: no search but one asked for */
@@ -1092,6 +1092,13 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 			s->ae_locked = key_is(key, "LockAENow") && value != kCFBooleanFalse;
 		}
 		pthread_mutex_unlock(&s->controls_lock);
+		return 0;
+	}
+	if (key_is(key, "LockAWBNow") || key_is(key, "UnlockAWBNow")) {
+		pthread_mutex_lock(&s->controls_lock);
+		s->awb_locked = key_is(key, "LockAWBNow") && value != kCFBooleanFalse;
+		pthread_mutex_unlock(&s->controls_lock);
+		say_value("stream: white balance:", key, value);
 		return 0;
 	}
 	if (key_is(key, "AutoFocusNow") || key_is(key, "ContinuousAutoFocusNow") || key_is(key, "FocusNow") ||
@@ -1946,8 +1953,8 @@ frame_metadata(const struct isp *isp, const struct hakios_camera_frame *f, const
 	if (bias.command_id != 0) {
 		md_put(m, MD_EXPOSURE_BIAS_ID, number_i(bias.command_id));
 	}
-	md_put(m, MD_AWB_STABLE, CFRetain(kCFBooleanTrue));
-	md_put(m, MD_AWB_LOCKED, CFRetain(kCFBooleanFalse));
+	md_put(m, MD_AWB_STABLE, CFRetain(isp->wb_locked || isp->wb_settled ? kCFBooleanTrue : kCFBooleanFalse));
+	md_put(m, MD_AWB_LOCKED, CFRetain(isp->wb_locked ? kCFBooleanTrue : kCFBooleanFalse));
 	md_put(m, MD_AF_LOCKED, CFRetain(af_locked ? kCFBooleanTrue : kCFBooleanFalse));
 	/*
 	 * The zoom the picture was made with: the source node takes it for what the ISP applied
@@ -2298,6 +2305,10 @@ struct af {
 	float           sharpness, level;       /* in focus: the middle's, to watch */
 	float           last_sharpness, last_level;
 	uint64_t        unlike_ns, steady_ns;
+	uint64_t        sequence, span_ns;      /* the last frame seen; the time since the last whole measurement */
+	uint64_t        began;          /* the frame a search began at */
+	bool            walk;           /* on the way to where a sweep begins: nothing to measure, longer steps */
+	bool            of_preview;     /* what the last measurement was of: the IFE's picture, or the RAW10 frame */
 	unsigned        steps;
 	bool            now;            /* asked for: no waiting for the picture to keep still */
 	bool            sweep;          /* ... and the whole travel measured */
@@ -2311,8 +2322,9 @@ af_go(int device, struct af *af, uint32_t target)
 	struct hakios_camera_command c = { .command = HAKIOS_CAMERA_FOCUS };
 
 	af->target = target < AF_NEAR ? AF_NEAR : target > AF_FAR ? AF_FAR : target;
-	c.a = af->at < af->target ? (af->target - af->at > AF_STEP ? af->at + AF_STEP : af->target) :
-	    (af->at - af->target > AF_STEP ? af->at - AF_STEP : af->target);
+	const uint32_t most = af->walk ? 3 * AF_STEP : AF_STEP;
+	c.a = af->at < af->target ? (af->target - af->at > most ? af->at + most : af->target) :
+	    (af->at - af->target > most ? af->at - most : af->target);
 	af->commanded = c.a;
 	af->pending = true;
 	af->waiting = 0;
@@ -2323,16 +2335,20 @@ af_go(int device, struct af *af, uint32_t target)
 }
 
 static void
-af_frame(int device, struct af *af, const struct hakios_camera_frame *f, const uint8_t *raw, const float window[4], bool locked,
-    bool requested)
+af_frame(int device, struct af *af, const struct isp *isp, const struct hakios_camera_frame *f, const uint8_t *raw,
+    const uint8_t *luma, const float window[4], bool locked, bool requested)
 {
 	float level, sharpness;
 	uint64_t frame_ns = (uint64_t)f->frame_lines * f->line_ns;
 	unsigned needed = f->gain >= 16 * f->gain_unity ? 2 : 1;      /* (in the dark, two frames to a measurement) */
 
-	if (f->focus == HAKIOS_CAMERA_NO_FOCUS) {
+	if (f->focus == HAKIOS_CAMERA_NO_FOCUS || (luma == NULL && raw == NULL)) {
 		return;
 	}
+	/* (by the frames' own time: some may have been missed, or not measured) */
+	uint64_t passed = af->sequence != 0 && f->sequence > af->sequence ? f->sequence - af->sequence : 1;
+	af->span_ns += (passed > 4 ? 4 : passed) * frame_ns;
+	af->sequence = f->sequence;
 	{
 		const char *name = f->chip;
 		bool full = strncmp(f->chip, "S5KHM2SD", sizeof(f->chip)) != 0;
@@ -2398,7 +2414,23 @@ af_frame(int device, struct af *af, const struct hakios_camera_frame *f, const u
 		af_go(device, af, af->target);          /* (the next step of a longer way) */
 		return;
 	}
-	sharpness = isp_sharpness(f, raw, window[0], window[1], window[2], window[3], &level);
+	af->walk = false;
+	if (af->state == AF_WATCH && af->span_ns < 90000000 && af->sharpness > 0) {
+		return;         /* (in focus: ten looks a second are enough) */
+	}
+	sharpness = luma != NULL ? isp_sharpness_preview(isp, f, luma, window[0], window[1], window[2], window[3], &level) :
+	    isp_sharpness(f, raw, window[0], window[1], window[2], window[3], &level);
+	if (af->of_preview != (luma != NULL)) {
+		/* the two measure alike, not the same: the new one's is what is watched from here */
+		af->of_preview = luma != NULL;
+		af->sum_sharpness = af->sum_level = 0;
+		af->measured = 0;
+		if (af->state == AF_WATCH && af->sharpness > 0) {
+			af->sharpness = sharpness;
+			af->level = level;
+			return;
+		}
+	}
 	af->sum_sharpness += sharpness;
 	af->sum_level += level;
 	if (++af->measured < needed) {
@@ -2408,6 +2440,8 @@ af_frame(int device, struct af *af, const struct hakios_camera_frame *f, const u
 	level = af->sum_level / af->measured;
 	af->sum_sharpness = af->sum_level = 0;
 	af->measured = 0;
+	const uint64_t span = af->span_ns;
+	af->span_ns = 0;
 	switch (af->state) {
 	case AF_WATCH:
 		if (af->sharpness > 0 && sharpness > af->sharpness * 0.72f && sharpness < af->sharpness * 1.6f &&
@@ -2415,7 +2449,7 @@ af_frame(int device, struct af *af, const struct hakios_camera_frame *f, const u
 			af->unlike_ns = 0;
 			return;
 		}
-		af->unlike_ns += frame_ns * needed;
+		af->unlike_ns += span;
 		if (af->sharpness > 0 && af->unlike_ns < 550000000) {
 			return;
 		}
@@ -2427,7 +2461,7 @@ af_frame(int device, struct af *af, const struct hakios_camera_frame *f, const u
 	case AF_STEADY:
 		if (fabsf(sharpness - af->last_sharpness) < fmaxf(0.01f, 0.20f * af->last_sharpness) &&
 		    fabsf(level - af->last_level) < fmaxf(3.0f, 0.15f * af->last_level)) {
-			af->steady_ns += frame_ns * needed;
+			af->steady_ns += span;
 		} else {
 			af->steady_ns = 0;
 		}
@@ -2437,6 +2471,7 @@ af_frame(int device, struct af *af, const struct hakios_camera_frame *f, const u
 			return;
 		}
 		af->now = false;
+		af->began = f->sequence;
 		if (af->sweep) {
 			af->sweep = false;
 			af->state = AF_SWEEP;
@@ -2444,6 +2479,7 @@ af_frame(int device, struct af *af, const struct hakios_camera_frame *f, const u
 			af->worse = 0;
 			af->steps = 0;
 			af->way = af->at - AF_NEAR < AF_FAR - af->at ? 1 : -1;
+			af->walk = true;
 			af_go(device, af, af->way > 0 ? AF_NEAR : AF_FAR);     /* (walked there a step at a time) */
 			return;
 		}
@@ -2520,7 +2556,8 @@ af_frame(int device, struct af *af, const struct hakios_camera_frame *f, const u
 		af->sharpness = sharpness;
 		af->level = level;
 		af->unlike_ns = 0;
-		say("focus: the lens at %u after %u moves (sharpness %.3f)", af->at, af->steps, sharpness);
+		say("focus: the lens at %u after %u moves, %.1f s (sharpness %.3f, of the %s)", af->at, af->steps,
+		    (double)(f->sequence - af->began) * frame_ns / 1e9, sharpness, luma != NULL ? "preview" : "RAW10");
 		return;
 	}
 }
@@ -3021,6 +3058,7 @@ worker(void *context)
 	bool has_preview = false, preview_using_raw = false, ioctl_read_ok = true;
 	struct ife_iq_state ife_iq = { 0 };
 	float lux = -1, cct = -1;
+	uint64_t a3_sequence = 0, a3_ns = 0, wb_age_ns = 0;     /* the last frame; since exposure and white balance ran; since the sensor's first */
 	struct af af = { 0 };
 	struct exposure_bias current_bias = { .gain = 256 }, applied_bias = current_bias;
 	uint64_t bias_sequence = 0;
@@ -3170,8 +3208,13 @@ worker(void *context)
 		}
 
 		bool recording_now = hakios_iris_movie_active();
-		unsigned a3_stride = recording_now ? (want_fps >= 50u ? 60u : 30u) : (want_fps >= 50u ? 30u : 15u);
-		bool next_3a = !graph_now || s->frames < 15 || af_now_peek || stills_now > 0 || (s->frames % a3_stride) == 0;
+		/*
+		 * Exposure and white balance need the RAW10 frame, 19 MB to copy: ten times a second, five while a movie is
+		 * recorded, and sooner while an exposure asked for has not come. What they keep level goes by the time that
+		 * passed (isp_share()), not by how often they are run; focus goes by the IFE's picture, of every frame.
+		 */
+		const uint64_t a3_every = recording_now ? 200000000 : isp.asked ? 60000000 : 100000000;
+		bool next_3a = !graph_now || s->frames < 15 || af_now_peek || stills_now > 0 || a3_ns >= a3_every;
 		bool want_raw = !has_preview || !ife_iq.sent || preview_using_raw || next_3a || stills_now > 0;
 		bool crop_16_9 = has_preview && ife_stills == 0 &&
 		    out0_w > 0 && out0_h > 0 && out0_w * 9 == out0_h * 16;
@@ -3267,7 +3310,8 @@ worker(void *context)
 			window[2] = 1 - w[0];
 			window[3] = 1 - w[1];
 		}
-		bool af_now = s->af_now, af_locked = s->af_locked, ae_locked = s->ae_locked, ae_spot = s->ae_spot;
+		bool af_now = s->af_now, af_locked = s->af_locked, ae_locked = s->ae_locked, ae_spot = s->ae_spot,
+		    awb_locked = s->awb_locked;
 		s->af_now = false;
 		struct exposure_bias requested_bias = s->exposure_bias;
 		pthread_mutex_unlock(&s->controls_lock);
@@ -3298,6 +3342,7 @@ worker(void *context)
 			still_wait(&still_job);
 			lux = -1;
 			cct = -1;
+			wb_age_ns = 0;
 			isp.asked = false;
 			isp.digital = 1.0f;
 			memset(&af, 0, sizeof(af));
@@ -3313,9 +3358,18 @@ worker(void *context)
 			}
 		}
 
-		bool run_3a = got_raw && (!active->graph_running || s->frames < 15 || af_now ||
-		    active->stills_wanted > 0 || active->flash_stills > 0 || (s->frames % a3_stride) == 0);
+		const uint64_t this_frame_ns = (uint64_t)f->frame_lines * f->line_ns;
+		uint64_t passed = a3_sequence != 0 && f->sequence > a3_sequence ? f->sequence - a3_sequence : 1;
+
+		a3_sequence = f->sequence;
+		a3_ns += (passed > 30 ? 30 : passed) * this_frame_ns;
+		bool run_3a = got_raw && (next_3a || af_now);
+		isp.wb_locked = awb_locked;
 		if (run_3a) {
+			const uint64_t since = a3_ns;
+
+			a3_ns = 0;
+			wb_age_ns += since;
 			isp_measure(&isp, f, raw, ae_spot ? window : NULL, &st);
 			memset(&preview_stats, 0, sizeof(preview_stats));
 			if (preview != NULL) {
@@ -3332,13 +3386,16 @@ worker(void *context)
 					}
 				}
 			}
-			isp_awb(&isp, &st);
+			/* (quickly in a camera's first second: from D50 to the light there is, before anyone looks) */
+			const bool fresh = wb_age_ns < 1000000000;
+			isp.lux = lux_index(&isp, f);
+			isp_awb(&isp, &st, isp_share(since, fresh ? 0.1f : 0.5f));
 			/*
 			 * Slowly, a second or so: the colour temperature is guessed from the white balance, the tuning it
 			 * picks changes what the white balance sees, and the colour matrix makes every swing of it plain.
 			 */
-			lux = lux < 0 ? lux_index(&isp, f) : lux * 0.9f + lux_index(&isp, f) * 0.1f;
-			cct = cct < 0 ? colour_temperature(&isp) : cct * 0.97f + colour_temperature(&isp) * 0.03f;
+			lux = lux < 0 ? lux_index(&isp, f) : lux + (lux_index(&isp, f) - lux) * isp_share(since, fresh ? 0.1f : 0.3f);
+			cct = cct < 0 ? colour_temperature(&isp) : cct + (colour_temperature(&isp) - cct) * isp_share(since, fresh ? 0.2f : 1.0f);
 			isp_tune(&isp, lux, cct);
 		}
 		isp.zoom = (f->sensor == sensor_tele && sensor_tele != HAKIOS_CAMERA_NONE) ? fmaxf(1.0f, eff_zoom / 3.11f) : eff_zoom;
@@ -3390,9 +3447,8 @@ worker(void *context)
 		} else {
 			preview_hw_iq = false;
 		}
-		if (run_3a) {
-			af_frame(device, &af, f, raw, window, af_locked, af_now);
-		}
+		af_frame(device, &af, &isp, f, got_raw ? raw : NULL, preview != NULL && ife_iq.sent && !preview_using_raw ? preview : NULL,
+		    window, af_locked, af_now);
 		s->frames++;
 
 		CFDictionaryRef metadata = frame_metadata(&isp, f, &st, active->port, ae_locked, af_locked, af.state >= AF_CLIMB, applied_bias, eff_zoom);
