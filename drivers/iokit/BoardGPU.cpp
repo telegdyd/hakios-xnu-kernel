@@ -119,6 +119,7 @@ enum {
 	kMsmSubmitQueueNew      = 0x4a,
 	kMsmSubmitQueueClose    = 0x4b,
 	kMsmSubmitQueueQuery    = 0x4c,
+	kHakiosSurfaceWritten  = 0x79,         /* ours: which submission last wrote an IOSurface's pixels */
 	kHakiosBootProgress    = 0x7a,         /* ours: how far the window server's shaders are, for the boot screen's bar */
 	kHakiosUserMemory      = 0x7b,         /* ours: pages of the caller's own as a buffer (Linux's userptr: arcturus-engine, Turnip) */
 	kHakiosHost            = 0x7c,         /* ours: pages of the caller's own memory as a buffer (Metal's no-copy buffers) */
@@ -206,6 +207,12 @@ struct hakios_surface {
 	uint64_t size;                          /* how big it is, */
 	uint32_t offset, rowBytes;              /* where the pixels start in it and how long a row of them is, */
 	uint32_t width, height, pixelFormat, planes;    /* and what they are */
+};
+/* kHakiosSurfaceWritten: a program that keeps a copy of a surface's pixels makes it again when this has moved: the GPU's
+ * writes move no seed (minisurf_shared), which only a lock does */
+struct hakios_surface_written {
+	uint32_t surface;                       /* the IOSurface's ID */
+	uint32_t written;                       /* back: the last submission that wrote it, 0 none */
 };
 struct hakios_show {
 	uint64_t pixels;
@@ -3373,6 +3380,7 @@ HakiosGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
 		struct msm_submitqueue_query query;
 		struct drm_gem_close close;
 		struct hakios_surface surface;
+		struct hakios_surface_written written;
 		struct hakios_host host;
 		struct hakios_user_memory user;
 		struct hakios_show show;
@@ -3511,6 +3519,17 @@ HakiosGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
 			    (char) (r.surface.pixelFormat >> 8), (char) r.surface.pixelFormat, r.surface.rowBytes,
 			    r.surface.offset, r.surface.size);
 		}
+		break;
+	}
+	case kHakiosSurfaceWritten: {
+		MiniIOSurface * s = MiniIOSurfaceCopy(r.written.surface);
+
+		if (s == NULL) {
+			ret = kIOReturnNotFound;
+			break;
+		}
+		r.written.written = s->drawn;
+		MiniIOSurfaceDrop(s);
 		break;
 	}
 	case kHakiosShow:

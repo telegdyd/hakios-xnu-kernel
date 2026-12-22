@@ -39,6 +39,7 @@
 #include "fixtures/tex_fill_h_air.hpp"
 #include "fixtures/tri_dbuf_fs_bc.hpp"
 #include "fixtures/tri_dwrite_fs_bc.hpp"
+#include "fixtures/ycbcr_rgb_bc.hpp"
 #include "fixtures/tri_color_fs_air.hpp"
 #include "fixtures/tri_color_vs_air.hpp"
 #include "fixtures/tri_flat_fs_air.hpp"
@@ -1674,6 +1675,22 @@ TEST(a_stage_that_writes_its_device_buffers_is_told_from_one_that_reads_them) {
     if (writes == nullptr) std::printf("       %s\n", why.c_str());
     CHECK(reads != nullptr && !reads->writesMemory);
     CHECK(writes != nullptr && writes->writesMemory);
+}
+
+// ycbcr_rgb, the window server's conversion of a video's surface: for the A635 and the A730, two textures read, one
+// written, the matrix's buffer
+TEST(the_ycbcr_conversion_compiles_for_both_gpus) {
+    if (!hasCompiler()) {
+        std::printf("       (no compiler in this build: the YCbCr conversion did not run)\n");
+        return;
+    }
+    for (uint32_t chip : {kChipA635.id, kChipA730.id}) {
+        std::string why;
+        auto k = compileAir(kernels::ycbcr_rgb_bc, kernels::ycbcr_rgb_bc_size, &why, {}, chip);
+        CHECK(k != nullptr);
+        if (k == nullptr) std::printf("       %s\n", why.c_str());
+        else CHECK(k->resources.size() == 4);
+    }
 }
 
 // An image in a fragment stage (tri_img_fs stores through [[texture(1)]], as CoreAnimation's inplace_copy_lph through

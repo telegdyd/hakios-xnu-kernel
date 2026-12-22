@@ -196,6 +196,11 @@ std::unique_ptr<Bo> Gpu::surfaceBo(uint32_t surfaceId, SurfaceInfo* out, int* er
     return std::unique_ptr<Bo>(new Bo(*this, s.handle, s.size, info.value, t_->map(s.handle, s.size)));
 }
 
+uint32_t Gpu::surfaceWritten(uint32_t surfaceId) {
+    HakiosSurfaceWritten w{surfaceId, 0};
+    return t_->call(kHakiosSurfaceWritten, &w, sizeof(w)) == 0 ? w.written : 0;
+}
+
 void Gpu::disown(Bo& bo) {
     if (bo.cpu_ != nullptr) {
         t_->unmap(bo.handle_, bo.cpu_);

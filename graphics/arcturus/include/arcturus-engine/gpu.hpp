@@ -34,6 +34,7 @@ enum Request : uint32_t {
     kWaitFence = 0x47,
     kSubmitQueueNew = 0x4a,
     kSubmitQueueClose = 0x4b,
+    kHakiosSurfaceWritten = 0x79,   // hakios's own: which submission last wrote an IOSurface's pixels (0 none)
     kHakiosSurface = 0x7e,   // hakios's own (hakios.gpu.cpp surfaceBuffer): an IOSurface's memory as a buffer, by the surface's ID
 };
 
@@ -56,6 +57,7 @@ struct MsmGemSubmit {
 struct MsmWaitFence { uint32_t fence, flags; MsmTimespec timeout; uint32_t queueid; };
 struct MsmSubmitQueue { uint32_t flags, prio, id; };
 struct DrmGemClose { uint32_t handle, pad; };
+struct HakiosSurfaceWritten { uint32_t surface, written; };
 // struct hakios_surface (hakios.gpu.cpp): SURFACE the IOSurface's ID in; HANDLE kHakiosDescribe for a description alone,
 // else back the buffer (the same handle again while this client holds the surface's buffer); SIZE the buffer's bytes
 // (whole pages), OFFSET where the pixels start in it, ROW_BYTES, and the surface's WIDTH, HEIGHT, PIXEL_FORMAT (a
@@ -208,6 +210,8 @@ public:
     // (command.cpp: surfaceBuffer). nullptr with *error: ENOENT no such surface, ENOTSUP a surface around a program's
     // own memory, ENOMEM.
     std::unique_ptr<Bo> surfaceBo(uint32_t surfaceId, SurfaceInfo* info, int* error);
+    // the last submission of any program that wrote the surface's pixels: 0 for none, or where the driver cannot say
+    uint32_t surfaceWritten(uint32_t surfaceId);
     // a Bo whose handle another Bo already owns (surfaceBo's second answer for a surface): its mapping undone, the
     // handle left open for the owner to close
     void disown(std::unique_ptr<Bo> bo);

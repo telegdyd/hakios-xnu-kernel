@@ -594,6 +594,9 @@ _Static_assert(sizeof(struct MTLTargetDeviceArch) == 24 && __builtin_offsetof(st
 	void (^_deallocator)(void *, NSUInteger);   /* a no-copy texture's: its caller's bytes are given back at dealloc */
 	int _ycbcr;                         /* a two-plane surface read as RGBA8 converted from it: 0 not, 1 BT.601, 2 BT.709 */
 	BOOL _ycbcrFull;                    /* ... '420f' (full range) rather than '420v' (video range) */
+	uint32_t _ycbcrWritten;             /* ... the last GPU submission that wrote the surface when it was converted */
+	arcturus_engine_texture *_planes[2];   /* ... converted by the GPU (-hakiosDrawYCbCr): the surface's two planes, */
+	arcturus_engine_buffer *_ycbcrRows; /* ... and the matrix; NULL where the processor converts it */
 	MTLPixelFormat _ycbcrFormat;        /* ... and the private format it was asked as (500, 540), which it answers */
 	OSType _xr;                         /* a surface read as XR through this texture, in that layout ('w30r', 'w40a', 'b3a8'), 0 not */
 	void *_deallocBytes;
@@ -631,6 +634,7 @@ static BOOL hm_gmem_on(void);                         /* metal_gmem=1: tiled ren
 static BOOL hm_binning_on(void);                      /* metal_gmem_binning=1: the hardware's binning in GMEM passes */
 static unsigned hm_gmem_off(void);                    /* metal_gmem_off=N: GMEM's refinements off, by bit */
 - (void)hakiosShadowYCbCr:(IOSurfaceRef)surface format:(MTLPixelFormat)format;
+- (BOOL)hakiosTakePlanes:(IOSurfaceRef)surface;
 - (void)hakiosShadowXR:(IOSurfaceRef)surface layout:(OSType)layout;
 static BOOL hm_xr_format(MTLPixelFormat f);   /* 550 to 555 */
 static OSType hm_xr_layout(IOSurfaceRef s, MTLPixelFormat f);   /* how an XR texture of F reads S's bytes, 0 not at all */
@@ -5867,6 +5871,25 @@ hm_publish_springboard_surface_format(IOSurfaceRef surface, MTLPixelFormat forma
 		/* (compressed where it is large enough, as hm_compress decides for a texture of its own: the copy is sampled
 		 * and only ever written through replace, and SpringBoard's heavy frames read a 1105x1160 one most after the
 		 * wallpaper) */
+		/* A surface the GPU writes (the camera's preview, out of cameracaptured's filters) is a video: converted anew
+		 * for every frame, by the GPU too, into plain rows (no kernel stores into a compressed texture here). */
+		if ([descriptor pixelFormat] == 500 && arcturus_engine_surface_written(_gpu, IOSurfaceGetID(surface)) != 0) {
+			const unsigned both = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+			arcturus_engine_texture *drawn = arcturus_engine_texture_new_levels(_gpu, 2, 70, (unsigned)[descriptor width],
+											      (unsigned)[descriptor height], 1, both);
+
+			if (drawn != NULL) {
+				t = [[ArcturusTexture alloc] initWithHakiosDevice:self texture:drawn descriptor:descriptor usage:MTLTextureUsageShaderRead];
+				if ([t hakiosTakePlanes:surface]) {
+					HM_ONCE("a two-plane YCbCr surface the GPU writes, sampled as format 500, is converted by the GPU "
+						"whenever it has been written\n");
+					[t hakiosShadowYCbCr:surface format:[descriptor pixelFormat]];
+					return t;
+				}
+				HM_ONCE("a two-plane YCbCr surface the GPU writes is converted by the processor: %s\n", arcturus_engine_error());
+				[t release];
+			}
+		}
 		arcturus_engine_texture *copy = NULL;
 		if (hm_compress_ok() && [descriptor width] * [descriptor height] >= 65536) {
 			copy = arcturus_engine_texture_new_compressed(_gpu, 70, (unsigned)[descriptor width], (unsigned)[descriptor height],
@@ -6398,6 +6421,14 @@ HM_REFUSES_OUT_LOUD
 		CFRelease(_iosurface);
 	}
 	free(_shadowBase);
+	for (int p = 0; p < 2; p++) {
+		if (_planes[p] != NULL) {
+			arcturus_engine_texture_free(_planes[p]);
+		}
+	}
+	if (_ycbcrRows != NULL) {
+		arcturus_engine_buffer_free(_ycbcrRows);
+	}
 	if (_turnedSurface != NULL) {
 		arcturus_engine_texture_free(_turnedSurface);
 	}
@@ -6595,7 +6626,79 @@ HM_REFUSES_OUT_LOUD
 		CFRelease(matrix);
 	}
 	_ycbcrFull = IOSurfaceGetPixelFormat(surface) != 0x34323076;   /* not '420v' */
+	if (_ycbcrRows != NULL) {
+		/* what -hakiosConvertYCbCr does for each pixel, as rows for (Y, Cb, Cr, 1) */
+		const float kr = _ycbcr == 2 ? 0.2126f : 0.299f, kb = _ycbcr == 2 ? 0.0722f : 0.114f, kg = 1.0f - kr - kb;
+		const float ys = _ycbcrFull ? 1.0f : 255.0f / 219.0f, yo = _ycbcrFull ? 0.0f : -16.0f / 219.0f;
+		const float cs = _ycbcrFull ? 1.0f : 255.0f / 224.0f, co = -128.0f / 255.0f;
+		const float rv = 2.0f * (1.0f - kr) * cs, bu = 2.0f * (1.0f - kb) * cs, gu = -kb * bu / kg, gv = -kr * rv / kg;
+		const float rows[12] = {ys, 0, rv, yo + rv * co, ys, gu, gv, yo + (gu + gv) * co, ys, bu, 0, yo + bu * co};
+
+		memcpy(arcturus_engine_buffer_contents(_ycbcrRows), rows, sizeof(rows));
+	}
 	[self hakiosShadow:surface];
+}
+
+static void hm_ycbcr_done(arcturus_engine_cb *cb, void *context) { (void)context; arcturus_engine_cb_free(cb); }
+
+/* the queue and the kernel of -hakiosDrawYCbCr, made once */
+static arcturus_engine_queue *hm_ycbcr_queue;
+static arcturus_engine_kernel *hm_ycbcr_kernel;
+
+/* SURFACE's two planes as textures for our kernel, or NO with the reason in arcturus_engine_error() */
+- (BOOL)hakiosTakePlanes:(IOSurfaceRef)surface
+{
+	static dispatch_once_t once;
+	arcturus_engine_device *gpu = [_device hakiosDevice];
+	const uint8_t *base = IOSurfaceGetBaseAddress(surface);
+
+	dispatch_once(&once, ^{
+		hm_ycbcr_kernel = arcturus_engine_kernel_ycbcr(gpu);
+		hm_ycbcr_queue = hm_ycbcr_kernel == NULL ? NULL : arcturus_engine_queue_new(gpu);
+	});
+	if (hm_ycbcr_queue == NULL || base == NULL) {
+		return NO;
+	}
+	for (size_t p = 0; p < 2; p++) {
+		_planes[p] = arcturus_engine_texture_new_iosurface_plane(gpu, IOSurfaceGetID(surface),
+			p == 0 ? (unsigned)MTLPixelFormatR8Unorm : (unsigned)MTLPixelFormatRG8Unorm, (unsigned)IOSurfaceGetWidthOfPlane(surface, p),
+			(unsigned)IOSurfaceGetHeightOfPlane(surface, p), (unsigned)MTLTextureUsageShaderRead,
+			(uint64_t)((const uint8_t *)IOSurfaceGetBaseAddressOfPlane(surface, p) - base), (unsigned)IOSurfaceGetBytesPerRowOfPlane(surface, p),
+			(unsigned)IOSurfaceGetWidthOfPlane(surface, p), (unsigned)IOSurfaceGetHeightOfPlane(surface, p),
+			(unsigned)IOSurfaceGetBytesPerElementOfPlane(surface, p));
+		if (_planes[p] == NULL) {
+			return NO;
+		}
+	}
+	_ycbcrRows = arcturus_engine_buffer_new(gpu, 12 * sizeof(float));
+	return _ycbcrRows != NULL;
+}
+
+/* The copy made by the GPU, in a command buffer of its own that goes before the one being encoded: the GPU takes them
+ * off one ring, so it comes after what wrote the surface and before what samples the copy. */
+- (BOOL)hakiosDrawYCbCr
+{
+	const unsigned threads[3] = {8, 8, 1};
+	const unsigned groups[3] = {(arcturus_engine_texture_width(_texture) + 7) / 8, (arcturus_engine_texture_height(_texture) + 7) / 8, 1};
+	arcturus_engine_texture *const textures[3] = {_planes[0], _planes[1], _texture};
+	const uint64_t offset = 0;
+	static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;   /* (a queue's recorders one at a time) */
+
+	pthread_mutex_lock(&lock);
+	arcturus_engine_cb *cb = arcturus_engine_cb_new(hm_ycbcr_queue);
+	const BOOL drawn = cb != NULL &&
+			   arcturus_engine_cb_dispatch2(cb, hm_ycbcr_kernel, groups, threads, &_ycbcrRows, &offset, 1, textures, 3, NULL, 0) == 0;
+
+	if (drawn) {
+		arcturus_engine_cb_commit(cb, hm_ycbcr_done, NULL);
+	} else {
+		HM_ONCE("a video's surface was not converted by the GPU: %s\n", arcturus_engine_error());
+		if (cb != NULL) {
+			arcturus_engine_cb_free(cb);
+		}
+	}
+	pthread_mutex_unlock(&lock);
+	return drawn;
 }
 
 static uint8_t hm_clamp8(float v) { return v <= 0 ? 0 : v >= 255 ? 255 : (uint8_t)(v + 0.5f); }
@@ -6905,9 +7008,22 @@ hm_xr_to_surface(OSType layout, const uint8_t *in, size_t texel, uint8_t *p0, ui
 		[_parent hakiosRefreshShadow];   /* the rows a view reads are its parent's, copy included */
 		return;
 	}
-	uint32_t seed;
+	uint32_t seed, written = 0;
 
-	if (!_shadow || _iosurface == NULL || (seed = IOSurfaceGetSeed(_iosurface)) == _shadowSeed) {
+	if (!_shadow || _iosurface == NULL) {
+		return;
+	}
+	/* (the GPU's writes move no seed: a video its writer draws with the GPU kept the copy made when its surface was
+	 * first shown, blank for some of a pool's surfaces, and the glass over it went dark each time one of them came) */
+	if (_ycbcr != 0) {
+		written = arcturus_engine_surface_written([_device hakiosDevice], IOSurfaceGetID(_iosurface));
+	}
+	if ((seed = IOSurfaceGetSeed(_iosurface)) == _shadowSeed && written == _ycbcrWritten) {
+		return;
+	}
+	if (_ycbcrRows != NULL && [self hakiosDrawYCbCr]) {
+		_shadowSeed = seed;
+		_ycbcrWritten = written;
 		return;
 	}
 	if (IOSurfaceLock(_iosurface, kIOSurfaceLockReadOnly, NULL) != kIOReturnSuccess) {
@@ -6935,6 +7051,7 @@ hm_xr_to_surface(OSType layout, const uint8_t *in, size_t texel, uint8_t *p0, ui
 	}
 	IOSurfaceUnlock(_iosurface, kIOSurfaceLockReadOnly, NULL);
 	_shadowSeed = seed;
+	_ycbcrWritten = written;
 	hm_fps_shadow(YES, hm_now() - began);
 }
 

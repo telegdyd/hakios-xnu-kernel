@@ -24,6 +24,7 @@
 #include "arcturus-engine/a6xx.hpp"
 #include "arcturus-engine/metallib.hpp"
 #include "../validation/fixtures/null_fs_bc.hpp"
+#include "../validation/fixtures/ycbcr_rgb_bc.hpp"
 #include "arcturus-engine/texture.hpp"
 
 using namespace arcturus::engine;
@@ -779,6 +780,12 @@ int arcturus_engine_texture_plan_bytes(unsigned type, unsigned pixelFormat, unsi
 }
 
 uint64_t arcturus_engine_texture_allocated_bytes(arcturus_engine_texture* t) { return t->texture->buffer()->length(); }
+
+uint32_t arcturus_engine_surface_written(arcturus_engine_device* d, unsigned surfaceId) { return d->gpu->surfaceWritten(surfaceId); }
+
+arcturus_engine_kernel* arcturus_engine_kernel_ycbcr(arcturus_engine_device* d) {
+    return arcturus_engine_kernel_compile_for_device(d, kernels::ycbcr_rgb_bc, kernels::ycbcr_rgb_bc_size, nullptr, 0);
+}
 
 unsigned arcturus_engine_texture_iosurface(arcturus_engine_texture* t) { return t->texture->surface(); }
 uint64_t arcturus_engine_texture_resource_id(arcturus_engine_texture* t) { return t->texture->resourceId(); }

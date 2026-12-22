@@ -208,6 +208,13 @@ int arcturus_engine_texture_plan_bytes(unsigned type, unsigned pixel_format, uns
     unsigned samples, unsigned usage, uint64_t *bytes);
 /* the bytes of memory TEXTURE's layout takes (MTLResource.allocatedSize); a view answers with its parent's memory */
 uint64_t arcturus_engine_texture_allocated_bytes(arcturus_engine_texture *texture);
+/* the last GPU submission of any program that wrote IOSurface SURFACE_ID's pixels, 0 for none: what moves when the GPU
+ * writes a surface, as its seed (which a lock moves) does not */
+uint32_t arcturus_engine_surface_written(arcturus_engine_device *device, unsigned surface_id);
+/* our own kernel (tools/kernels/ycbcr_rgb.ll) that writes texture 2 (RGBA) from the luma plane at texture 0 (R8) and the
+ * chroma plane at half its size at texture 1 (RG8) by the three rows of four floats in buffer 0 (Y, Cb, Cr, one);
+ * NULL with the reason. The caller's to free. */
+arcturus_engine_kernel *arcturus_engine_kernel_ycbcr(arcturus_engine_device *device);
 unsigned arcturus_engine_texture_iosurface(arcturus_engine_texture *texture);   /* its IOSurface's ID, 0 for a texture of its own */
 /* what an argument buffer holds for TEXTURE or SAMPLER (MTLTexture/MTLSamplerState.gpuResourceID): never 0, and found
  * again by a draw or dispatch reading the argument buffer while the object lives. A buffer's is its GPU address. */
