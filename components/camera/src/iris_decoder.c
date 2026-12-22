@@ -672,7 +672,9 @@ emit_now(struct dec_session *s, emit_fn emit, void *req, uint32_t info, CVPixelB
  * Decodes one access unit on Iris2. A frame is handed to VideoToolbox before this returns unless the caller allowed
  * asynchronous decompression (an image decode never does: CMPhoto takes whatever was emitted when DecodeFrame returns,
  * and a frame emitted later came out black). Returns IRIS_USE_SOFTWARE when Iris2 cannot decode a session's first
- * access unit: the caller hands the session to the software decoder, which decodes this access unit and the rest.
+ * access unit, or any tile of a picture (each is decoded on its own, and the camera's movie encoder takes Iris2 from a
+ * decoder: a Live Photo's movie starts while Photos decodes its picture): the caller hands the session to the software
+ * decoder, which decodes this access unit and the rest.
  */
 static OSStatus
 iris_decode_one(struct dec_session *s, void *request, CMSampleBufferRef sample,
@@ -726,7 +728,7 @@ iris_decode_one(struct dec_session *s, void *request, CMSampleBufferRef sample,
 		say("hakios: irisdec: session %u DEC_FRAME err=%d au=%zu\n", s->iris_id, io_err, au_len);
 		(void)take_pending_req(s, tag);
 		if (own_pb) CFRelease(pb);
-		return s->frames_decoded == 0 ? IRIS_USE_SOFTWARE : VT_ERR_MALFUNCTION;
+		return is_tile || s->frames_decoded == 0 ? IRIS_USE_SOFTWARE : VT_ERR_MALFUNCTION;
 	}
 	s->sent_extradata = true;
 
@@ -825,13 +827,14 @@ iris_decode_one(struct dec_session *s, void *request, CMSampleBufferRef sample,
 }
 
 /*
- * Iris2 refused a session's first access unit: the session becomes a software one (VCPHEVC, whose instance this decoder
+ * Iris2 refused a session's first access unit, or a tile: the session becomes a software one (VCPHEVC, whose instance this decoder
  * is) for good. Called with g_lock held; returns with it released.
  */
 static CMVideoFormatDescriptionRef
 iris_give_to_software(struct dec_session *s)
 {
-	say("hakios: irisdec: session %u: Iris2 refused the first access unit, using software\n", s->iris_id);
+	say("hakios: irisdec: session %u: Iris2 refused access unit %llu, using software\n", s->iris_id,
+	    (unsigned long long)s->frames_decoded + 1);
 	CMVideoFormatDescriptionRef fmt = s->fmt;
 	s->fmt = NULL;
 	close_iris(s);
