@@ -2815,6 +2815,15 @@ SYSCTL_UINT(_kern_hakios, OID_AUTO, cam_ife_from, CTLFLAG_RW | CTLFLAG_LOCKED, &
     "where in another sensor's frame the IFE begins, x | y << 16, from the next session (~0: by its Bayer order)");
 SYSCTL_UINT(_kern_hakios, OID_AUTO, cam_ife_core_cfg0, CTLFLAG_RW | CTLFLAG_LOCKED, &cam_ife_core_cfg0, 0,
     "the IFE's core_cfg_0 (0x24) for another sensor's frames, from the next session");
+/* A test's: registers written last before the pixel path starts, and read when it gives no frame: "c310=17242 i24=0", "c38c i5c" */
+static char cam_ife_patch[512], cam_ife_peek[512];
+static uint32_t cam_ife_skip;
+SYSCTL_STRING(_kern_hakios, OID_AUTO, cam_ife_patch, CTLFLAG_RW | CTLFLAG_LOCKED, cam_ife_patch, sizeof(cam_ife_patch),
+    "registers another sensor's IFE session writes last (hex; c: CSID, i: IFE): c310=17242 i24=0");
+SYSCTL_STRING(_kern_hakios, OID_AUTO, cam_ife_peek, CTLFLAG_RW | CTLFLAG_LOCKED, cam_ife_peek, sizeof(cam_ife_peek),
+    "registers logged when an IFE session gives no frame (hex; c: CSID, i: IFE): c38c i5c");
+SYSCTL_UINT(_kern_hakios, OID_AUTO, cam_ife_skip, CTLFLAG_RW | CTLFLAG_LOCKED, &cam_ife_skip, 0,
+    "another sensor's IFE session goes without: 1 its lens shading, 2 the input's size, 4 the scaler's size, 8 the crop");
 
 /* (the whole of the init stream's own sensor: nothing of the stream is changed) */
 static bool
@@ -3055,7 +3064,7 @@ ife_cdm_prepare(struct ife_cdm *cdm)
 	for (unsigned i = 0; i < cam_ife.fixups; i++) {
 		cmd[cam_ife_cdm_fixups[i]] += CDM_IOVA;
 	}
-	if (!ife_in_native() && !ife_cdm_shading(cmd)) {
+	if (!ife_in_native() && !(cam_ife_skip & 1) && !ife_cdm_shading(cmd)) {
 		return false;
 	}
 	flush_dcache(cdm->kva, (unsigned)cdm->size, FALSE);
@@ -3622,6 +3631,37 @@ ife_native_size(vm_offset_t ife)
 	ife_scale_size(ife, RAW_WIDTH, RAW_HEIGHT);
 }
 
+/* cam_ife_patch's writes, or cam_ife_peek's reads into the log */
+static void
+ife_test_registers(const struct sensor_hw *hw, const char *list, bool write)
+{
+	while (*list != 0) {
+		char block = *list++;
+
+		if (block != 'c' && block != 'i') {
+			continue;
+		}
+		char *end;
+		uint32_t reg = (uint32_t)strtoul(list, &end, 16);
+
+		if (end == list || (reg & 3) || reg >= (block == 'c' ? 0x1000u : 0xd000u)) {
+			cam_log("cam_probe: ife: a test's register is not one: %c%s\n", block, list);
+			return;
+		}
+		list = end;
+		vm_offset_t at = (block == 'c' ? hw->csid : hw->ife) + reg;
+		if (write && *list == '=') {
+			uint32_t value = (uint32_t)strtoul(list + 1, &end, 16);
+
+			list = end;
+			cam_log("cam_probe: ife: test: %c%x %#x -> %#x\n", block, reg, read_reg(at), value);
+			write_reg(at, value);
+		} else if (!write) {
+			cam_log("cam_probe: ife: test: %c%x is %#x\n", block, reg, read_reg(at));
+		}
+	}
+}
+
 static void
 ipp_configure(const struct sensor_hw *hw)
 {
@@ -3629,12 +3669,15 @@ ipp_configure(const struct sensor_hw *hw)
 	for (unsigned i = 0; i < sizeof(ipp_words) / sizeof(ipp_words[0]); i++) {
 		write_reg(hw->csid + ipp_words[i].reg, ipp_words[i].value);
 	}
-	if (!ife_in_native()) {
+	if (!ife_in_native() && !(cam_ife_skip & 8)) {
 		write_reg(hw->csid + 0x35c, (ife_in.x + ife_in.width - 1) << 16 | ife_in.x);
 		write_reg(hw->csid + 0x360, (ife_in.y + ife_in.height - 1) << 16 | ife_in.y);
 		write_reg(hw->csid + 0x388, ife_in.height << 16 | ife_in.width);
 	}
 	write_reg(hw->csid + CSID_IPP_CTRL, 0);
+	if (!ife_in_native()) {
+		ife_test_registers(hw, cam_ife_patch, true);
+	}
 	write_reg(hw->csid + CSID_IPP_CFG0, IPP_CFG0);
 	write_reg(hw->csid + CSID_RUP_AUP, IPP_RUP_AUP);
 }
@@ -4560,6 +4603,12 @@ stream_frames(const struct sensor_hw *hw, struct hakios_smmu_context *ctx, bool 
 					    "packets %u CRC %u\n", quiet, *frames, read_reg(hw->csid + CSID_BUF_STATUS),
 					    read_reg(hw->csid + CSID_TOP_STATUS), read_reg(hw->csid + CSID_RDI_STATUS),
 					    read_reg(hw->csid + CSID_RX_STATUS), read_reg(hw->csid + 0x240), read_reg(hw->csid + 0x248));
+					if (stream_ife) {
+						cam_log("cam_probe: ife: buffers done %#x of %#x, IPP measured %#x %#x %#x\n", stream_irq.pending,
+						    STREAM_IFE_DONE, read_reg(hw->csid + 0x38c), read_reg(hw->csid + 0x390), read_reg(hw->csid + 0x394));
+						ife_stall_log(hw, "no frame", 0, read_reg(hw->csid + CSID_IPP_STATUS), read_reg(hw->csid + CSID_BUF_STATUS));
+						ife_test_registers(hw, cam_ife_peek, false);
+					}
 					return false;
 				}
 				continue;
@@ -4906,10 +4955,10 @@ stream_session(struct stream_persist *ps)
 			goto out;
 		}
 		ife_pixel_configure(&p.hw);
-		if (!ife_in_native()) {
+		if (!ife_in_native() && !(cam_ife_skip & 2)) {
 			ife_input_size(p.hw.ife);
 		}
-		if (!ife_in_native() || stream_full.width != FULL_WIDTH || stream_full.height != FULL_HEIGHT) {
+		if ((!ife_in_native() && !(cam_ife_skip & 4)) || stream_full.width != FULL_WIDTH || stream_full.height != FULL_HEIGHT) {
 			ife_scale_size(p.hw.ife, stream_full.width, stream_full.height);
 		}
 		lck_mtx_lock(&stream_lock);
@@ -5936,8 +5985,8 @@ cam_select_sensor(unsigned idx)
 	stream_ife = stream_ife_pref && ife_in_choose() && (idx == hakios_board()->cameras.darwin_sensor || cam_cur->shaded);
 	lck_mtx_lock(&stream_lock);
 	if (stream_ife && (stream_target_full_w > ife_in.width || stream_target_full_h > ife_in.height)) {
-		stream_target_full_w = stream_full_default.width;
-		stream_target_full_h = stream_full_default.height;
+		stream_target_full_w = MIN(stream_full_default.width, ife_in.width);
+		stream_target_full_h = MIN(stream_full_default.height, ife_in.height);
 	}
 	stream_ask.lines = STREAM_FRAME_LINES > STREAM_MARGIN ? STREAM_FRAME_LINES - STREAM_MARGIN : 2000u;
 	stream_ask.gain = STREAM_START_GAIN;
