@@ -506,6 +506,7 @@ load_store_session(void)
 				} else if (mzAt0Fr.length > 0) {
 					res[@"x_token"] = mzAt0Fr;
 				}
+				if (mzAt0Fr.length > 0) res[@"renewed_token"] = mzAt0Fr;
 				if (ckParts.count > 0) res[@"cookie"] = [ckParts componentsJoinedByString:@"; "];
 				if (sf.length > 0) res[@"storefront"] = sf;
 				return res;
@@ -830,6 +831,11 @@ align_store_request(NSURLRequest *req)
 							NSString *hv = [m valueForHTTPHeaderField:hk];
 							if (hv.length > 0) [lreq setValue:hv forHTTPHeaderField:hk];
 						}
+						/* The X-Token AMS attaches dates from the last full sign-in: a silent renewal answers with
+						 * cookies and no passwordToken, so it goes stale and the licence is refused (2034,
+						 * "Sign In to the iTunes Store"). The renewed token is the mz_at0_fr cookie. */
+						NSString *renewed = sess[@"renewed_token"];
+						if (renewed.length > 0) [lreq setValue:renewed forHTTPHeaderField:@"X-Token"];
 						[lreq setValue:dlSf forHTTPHeaderField:@"X-Apple-Store-Front"];
 						NSDictionary *lamd = fetch_amd_headers(licUrl);
 						for (NSString *ak in lamd) [lreq setValue:[lamd[ak] description] forHTTPHeaderField:ak];
