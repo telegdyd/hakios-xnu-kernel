@@ -29,7 +29,7 @@ struct merge {
 	int n, w, h, bw, bh, tw, th;    /* frames; cells; blocks; tiles */
 	float lift;
 	struct plane grey[MERGE_MAX], small[MERGE_MAX], tiny[MERGE_MAX];
-	struct shift whole[MERGE_MAX], *tile[MERGE_MAX];
+	struct shift whole[MERGE_MAX], exact[MERGE_MAX], *tile[MERGE_MAX]; /* (whole: in small's cells) */
 	float *mean, *fine;             /* the first frame's blocks: level, noise of the finest detail */
 	float *off[MERGE_MAX], *var[MERGE_MAX]; /* the others' against it: difference of level, variance of the difference */
 	uint8_t *weight[MERGE_MAX];
@@ -44,6 +44,18 @@ unpack(const uint8_t *g, int w, uint16_t *out)
 		out[x + 1] = (uint16_t)(g[1] << 2 | (g[4] >> 2 & 3));
 		out[x + 2] = (uint16_t)(g[2] << 2 | (g[4] >> 4 & 3));
 		out[x + 3] = (uint16_t)(g[3] << 2 | g[4] >> 6);
+	}
+}
+
+static void
+pack(const uint16_t *line, int w, uint8_t *g)
+{
+	for (int x = 0; x < w; x += 4, g += 5) {
+		g[0] = (uint8_t)(line[x] >> 2);
+		g[1] = (uint8_t)(line[x + 1] >> 2);
+		g[2] = (uint8_t)(line[x + 2] >> 2);
+		g[3] = (uint8_t)(line[x + 3] >> 2);
+		g[4] = (uint8_t)((line[x] & 3) | (line[x + 1] & 3) << 2 | (line[x + 2] & 3) << 4 | (line[x + 3] & 3) << 6);
 	}
 }
 
@@ -86,9 +98,12 @@ make_grey(void *context, size_t k)
 	quarter(&m->small[k], &m->tiny[k]);
 }
 
-/* the mean difference of a rectangle of a and the same of b moved by (dx, dy), of what lies in both; huge: too little does */
+/*
+ * The mean difference of a rectangle of a (every step-th line of it) and the same of b moved by (dx, dy), of what lies in
+ * both; huge: too little does.
+ */
 static float
-difference(const struct plane *a, const struct plane *b, int x0, int y0, int x1, int y1, int dx, int dy)
+difference(const struct plane *a, const struct plane *b, int x0, int y0, int x1, int y1, int step, int dx, int dy)
 {
 	const int whole = (x1 - x0) * (y1 - y0);
 	uint64_t sum = 0;
@@ -100,7 +115,8 @@ difference(const struct plane *a, const struct plane *b, int x0, int y0, int x1,
 	if (x1 <= x0 || y1 <= y0 || (x1 - x0) * (y1 - y0) * 2 < whole) {
 		return 1e9f;
 	}
-	for (int y = y0; y < y1; y++) {
+	int lines = 0;
+	for (int y = y0; y < y1; y += step, lines++) {
 		const uint16_t *p = a->p + (size_t)y * a->w, *q = b->p + (size_t)(y + dy) * b->w + dx;
 		uint32_t line = 0;
 
@@ -110,19 +126,20 @@ difference(const struct plane *a, const struct plane *b, int x0, int y0, int x1,
 		}
 		sum += line;
 	}
-	return (float)sum / (float)((x1 - x0) * (y1 - y0));
+	return (float)sum / (float)((x1 - x0) * lines);
 }
 
 /* the best displacement within reach of `from`; `from` itself unless another is clearly better (flat tiles only have noise) */
 static struct shift
-search(const struct plane *a, const struct plane *b, int x0, int y0, int x1, int y1, struct shift from, int reach)
+search(const struct plane *a, const struct plane *b, int x0, int y0, int x1, int y1, int step, struct shift from,
+    int reach)
 {
 	struct shift best = from;
-	float least = difference(a, b, x0, y0, x1, y1, from.x, from.y) * 0.98f;
+	float least = difference(a, b, x0, y0, x1, y1, step, from.x, from.y) * 0.98f;
 
 	for (int dy = -reach; dy <= reach; dy++) {
 		for (int dx = -reach; dx <= reach; dx++) {
-			float d = difference(a, b, x0, y0, x1, y1, from.x + dx, from.y + dy);
+			float d = difference(a, b, x0, y0, x1, y1, step, from.x + dx, from.y + dy);
 			if (d < least) {
 				least = d;
 				best = (struct shift){ (int16_t)(from.x + dx), (int16_t)(from.y + dy) };
@@ -143,9 +160,11 @@ align_whole(void *context, size_t i)
 {
 	struct merge *m = context;
 	const size_t k = i + 1;
-	struct shift s = search(&m->tiny[0], &m->tiny[k], 0, 0, m->tiny[0].w, m->tiny[0].h, (struct shift){ 0, 0 }, 6);
+	struct shift s = search(&m->tiny[0], &m->tiny[k], 0, 0, m->tiny[0].w, m->tiny[0].h, 1, (struct shift){ 0, 0 }, 6);
 
-	m->whole[k] = search(&m->small[0], &m->small[k], 0, 0, m->small[0].w, m->small[0].h, finer(s), 3);
+	m->whole[k] = search(&m->small[0], &m->small[k], 0, 0, m->small[0].w, m->small[0].h, 1, finer(s), 3);
+	/* (to the cell, for the tiles that have nothing of their own to go by; 1 line in 16 of the whole is plenty) */
+	m->exact[k] = search(&m->grey[0], &m->grey[k], 0, 0, m->w, m->h, 16, finer(m->whole[k]), 3);
 }
 
 static int
@@ -166,9 +185,13 @@ align_row(void *context, size_t i)
 		const int x0 = tx * TILE, y0 = ty * TILE, x1 = low(x0 + TILE, m->w), y1 = low(y0 + TILE, m->h);
 		/* (with half a tile around it: more to go by) */
 		struct shift s = search(&m->small[0], &m->small[k], x0 / 4 > 4 ? x0 / 4 - 4 : 0, y0 / 4 > 4 ? y0 / 4 - 4 : 0,
-		    low(x1 / 4 + 4, m->small[0].w), low(y1 / 4 + 4, m->small[0].h), m->whole[k], 3);
+		    low(x1 / 4 + 4, m->small[0].w), low(y1 / 4 + 4, m->small[0].h), 1, m->whole[k], 3);
 
-		s = search(a, b, x0, y0, x1, y1, finer(s), 3);
+		s = search(a, b, x0, y0, x1, y1, 1, finer(s), 3);
+		if (difference(a, b, x0, y0, x1, y1, 1, m->exact[k].x, m->exact[k].y) * 0.95f <=
+		    difference(a, b, x0, y0, x1, y1, 1, s.x, s.y)) {
+			s = m->exact[k];
+		}
 		m->tile[k][ty * m->tw + tx] = s;
 		for (int by = y0 / BLOCK; by * BLOCK < y1; by++) {
 			for (int bx = x0 / BLOCK; bx * BLOCK < x1; bx++) {
@@ -389,13 +412,7 @@ draw_row(void *context, size_t by)
 			float p = sum[x] * share[x / 2] - black * m->lift + black + 0.5f;
 			line[x] = (uint16_t)(p < 0 ? 0 : p > 1023 ? 1023 : p);
 		}
-		for (int x = 0; x < w * 2; x += 4, first += 5) {
-			first[0] = (uint8_t)(line[x] >> 2);
-			first[1] = (uint8_t)(line[x + 1] >> 2);
-			first[2] = (uint8_t)(line[x + 2] >> 2);
-			first[3] = (uint8_t)(line[x + 3] >> 2);
-			first[4] = (uint8_t)((line[x] & 3) | (line[x + 1] & 3) << 2 | (line[x + 2] & 3) << 4 | (line[x + 3] & 3) << 6);
-		}
+		pack(line, w * 2, first);
 	}
 }
 
@@ -457,4 +474,280 @@ merge_raw(const struct hakios_camera_frame *f, uint8_t *const raw[], int n, floa
 	}
 	free(room);
 	return used;
+}
+
+/* ---- highlights -------------------------------------------------------------------------------------- */
+
+#define KNEE    0.4f            /* of white: what is darker stays as it is */
+#define TOP     0.88f           /* where the brightest light goes; the detail in it is above and below */
+#define SOFT    0.8f            /* from here to white detail is bent, not cut off */
+#define AROUND  3               /* the tone's neighbourhood, in blocks to each side */
+
+struct bright {
+	struct merge m;                 /* its two frames: the picture, and the dark one brought to its exposure */
+	const uint8_t *dark;
+	float ratio, wb[3], white, most, curve;
+	int colour[4];
+	float *a, *b;                   /* the light around a cell from its own: a x + b, by block (a guided filter) */
+};
+
+/* the dark frame as the picture would have it, cut off at white like it: to lay one over the other */
+static void
+bright_grey(void *context, size_t y)
+{
+	struct bright *t = context;
+	struct merge *m = &t->m;
+	uint16_t line[2][WIDEST * 2];
+	const float black = m->f->black;
+
+	for (int j = 0; j < 2; j++) {
+		unpack(t->dark + (y * 2 + j) * m->f->stride, m->w * 2, line[j]);
+		for (int x = 0; x < m->w * 2; x++) {
+			float v = (line[j][x] - black) * t->ratio + black;
+			line[j][x] = (uint16_t)(v < 0 ? 0 : v > 1023 ? 1023 : v);
+		}
+	}
+	for (int x = 0; x < m->w; x++) {
+		m->grey[1].p[y * m->w + x] = (uint16_t)(line[0][2 * x] + line[0][2 * x + 1] + line[1][2 * x] + line[1][2 * x + 1]);
+	}
+}
+
+/*
+ * One row of cells with the dark frame's light where the picture has none left to give: v, four values to a cell, 1 at the
+ * picture's white; peak, the brightest of a cell once the white balance is on it (what the processor would cut off).
+ */
+static void
+bright_cells(const struct bright *t, int y, float (*v)[4], float *peak)
+{
+	const struct merge *m = &t->m;
+	const float black = m->f->black;
+	uint16_t line[2][WIDEST * 2], dark[2][WIDEST * 2];
+	int have = -1;
+
+	for (int j = 0; j < 2; j++) {
+		unpack(m->raw[0] + (size_t)(y * 2 + j) * m->f->stride, m->w * 2, line[j]);
+	}
+	for (int x = 0; x < m->w; x++) {
+		const uint16_t cell[4] = { line[0][2 * x], line[0][2 * x + 1], line[1][2 * x], line[1][2 * x + 1] };
+		float full = 0, share;
+
+		for (int i = 0; i < 4; i++) {
+			v[x][i] = (cell[i] - black) / t->white;
+			full = v[x][i] > full ? v[x][i] : full;
+		}
+		share = (full - 0.7f) / 0.2f;
+		if (share > 0) {
+			const struct shift s = m->tile[1][(size_t)(y / TILE) * m->tw + x / TILE];
+			int from = y + s.y, at = x + s.x;
+
+			share = share > 1 ? 1 : share * share * (3 - 2 * share);
+			from = from < 0 ? 0 : from >= m->h ? m->h - 1 : from;
+			at = at < 0 ? 0 : at >= m->w ? m->w - 1 : at;
+			if (have != from) {
+				have = from;
+				unpack(t->dark + (size_t)from * 2 * m->f->stride, m->w * 2, dark[0]);
+				unpack(t->dark + (size_t)(from * 2 + 1) * m->f->stride, m->w * 2, dark[1]);
+			}
+			const uint16_t other[4] = { dark[0][2 * at], dark[0][2 * at + 1], dark[1][2 * at], dark[1][2 * at + 1] };
+			for (int i = 0; i < 4; i++) {
+				v[x][i] += share * ((other[i] - black) * t->ratio / t->white - v[x][i]);
+			}
+		}
+		peak[x] = 1.0f / 64;
+		for (int i = 0; i < 4; i++) {
+			float p = v[x][i] * t->wb[t->colour[i]];
+			peak[x] = p > peak[x] ? p : peak[x];
+		}
+	}
+}
+
+/* a row of blocks: the mean of its cells' light (in stops) and of its square */
+static void
+bright_blocks(void *context, size_t by)
+{
+	struct bright *t = context;
+	struct merge *m = &t->m;
+	float v[WIDEST][4], peak[WIDEST], *mean = m->mean + by * m->bw, *square = m->fine + by * m->bw;
+	const int y0 = (int)by * BLOCK, y1 = low(y0 + BLOCK, m->h);
+
+	memset(mean, 0, m->bw * sizeof(*mean));
+	memset(square, 0, m->bw * sizeof(*square));
+	for (int y = y0; y < y1; y++) {
+		bright_cells(t, y, v, peak);
+		for (int x = 0; x < m->w; x++) {
+			float l = log2f(peak[x]);
+			mean[x / BLOCK] += l;
+			square[x / BLOCK] += l * l;
+		}
+	}
+	for (int bx = 0; bx < m->bw; bx++) {
+		const float n = (float)((y1 - y0) * (low(bx * BLOCK + BLOCK, m->w) - bx * BLOCK));
+		mean[bx] /= n;
+		square[bx] /= n;
+	}
+}
+
+/* the mean of a block's neighbourhood, of p and of q */
+static void
+bright_mean(const struct merge *m, const float *p, const float *q, int bx, int by, float *mp, float *mq)
+{
+	float sum = 0, other = 0;
+	int n = 0;
+
+	for (int y = by > AROUND ? by - AROUND : 0; y <= by + AROUND && y < m->bh; y++) {
+		for (int x = bx > AROUND ? bx - AROUND : 0; x <= bx + AROUND && x < m->bw; x++, n++) {
+			sum += p[(size_t)y * m->bw + x];
+			other += q[(size_t)y * m->bw + x];
+		}
+	}
+	*mp = sum / n;
+	*mq = other / n;
+}
+
+static void
+bright_guide(void *context, size_t by)
+{
+	struct bright *t = context;
+	struct merge *m = &t->m;
+
+	for (int bx = 0; bx < m->bw; bx++) {
+		float mean, square;
+
+		bright_mean(m, m->mean, m->fine, bx, (int)by, &mean, &square);
+		float var = square - mean * mean;
+		var = var > 0 ? var : 0;
+		/* (an edge of a stop or more is one of light, and kept; less is detail of what is there) */
+		m->off[1][by * m->bw + bx] = var / (var + 0.5f);
+		m->var[1][by * m->bw + bx] = mean - var / (var + 0.5f) * mean;
+	}
+}
+
+static void
+bright_smooth(void *context, size_t by)
+{
+	struct bright *t = context;
+	struct merge *m = &t->m;
+
+	for (int bx = 0; bx < m->bw; bx++) {
+		bright_mean(m, m->off[1], m->var[1], bx, (int)by, &t->a[by * m->bw + bx], &t->b[by * m->bw + bx]);
+	}
+}
+
+/* where light x goes: as it is up to the knee, from there by its logarithm up to TOP at `most`, without a corner */
+static float
+bright_tone(const struct bright *t, float x)
+{
+	return x <= KNEE ? x : KNEE + (TOP - KNEE) * logf(1 + t->curve * (x - KNEE)) / logf(1 + t->curve * (t->most - KNEE));
+}
+
+static void
+bright_draw(void *context, size_t row)
+{
+	struct bright *t = context;
+	struct merge *m = &t->m;
+	const int y = (int)row;
+	float v[WIDEST][4], peak[WIDEST];
+	uint16_t line[2][WIDEST * 2];
+	const float black = m->f->black, up = ((float)y + 0.5f) / BLOCK - 0.5f;
+	const int b0 = up < 0 ? 0 : low((int)up, m->bh - 1), b1 = low(b0 + 1, m->bh - 1);
+	const float fy = up < 0 ? 0 : up - (float)b0;
+
+	bright_cells(t, y, v, peak);
+	for (int x = 0; x < m->w; x++) {
+		const float across = ((float)x + 0.5f) / BLOCK - 0.5f;
+		const int c0 = across < 0 ? 0 : low((int)across, m->bw - 1), c1 = low(c0 + 1, m->bw - 1);
+		const float fx = across < 0 ? 0 : across - (float)c0;
+		const size_t p = (size_t)b0 * m->bw, q = (size_t)b1 * m->bw;
+		const float a = (t->a[p + c0] * (1 - fx) + t->a[p + c1] * fx) * (1 - fy) + (t->a[q + c0] * (1 - fx) + t->a[q + c1] * fx) * fy;
+		const float b = (t->b[p + c0] * (1 - fx) + t->b[p + c1] * fx) * (1 - fy) + (t->b[q + c0] * (1 - fx) + t->b[q + c1] * fx) * fy;
+		const float light = exp2f(a * log2f(peak[x]) + b), is = peak[x];
+		float gain = light > KNEE ? bright_tone(t, light) / light : 1;
+
+		if (is * gain > SOFT) {
+			gain = (1 - (1 - SOFT) * expf(-(is * gain - SOFT) / (1 - SOFT))) / is;
+		}
+
+		for (int i = 0; i < 4; i++) {
+			float out = v[x][i] * gain * t->white + black + 0.5f;
+			line[i >> 1][2 * x + (i & 1)] = (uint16_t)(out < 0 ? 0 : out > 1023 ? 1023 : out);
+		}
+	}
+	for (int j = 0; j < 2; j++) {
+		pack(line[j], m->w * 2, m->raw[0] + (size_t)(y * 2 + j) * m->f->stride);
+	}
+}
+
+float
+merge_highlights(const struct hakios_camera_frame *f, uint8_t *raw, const uint8_t *dark, float ratio, const float wb[3], merge_each each)
+{
+	/* (where red and blue are in a cell: 0 RGGB, 1 GRBG, 2 GBRG, 3 BGGR) */
+	static const int red[4] = { 0, 1, 2, 3 };
+	uint8_t *const frames[1] = { raw };
+	struct bright t = { .m = { .f = f, .raw = frames, .n = 2, .w = (int)f->width / 2, .h = (int)f->height / 2 }, .dark = dark, .ratio = ratio };
+	struct merge *m = &t.m;
+	float least = 1e9f;
+
+	if (ratio <= 1 || f->format != 1 || f->bayer > 3 || f->width % 8 != 0 || f->height % 2 != 0 || m->w < 128 || m->w > WIDEST ||
+	    m->h < 128 || f->stride < f->width / 4 * 5) {
+		return 0;
+	}
+	t.white = 1023.0f - f->black;
+	for (int c = 0; c < 3; c++) {
+		least = wb[c] < least ? wb[c] : least;
+	}
+	for (int c = 0; c < 3; c++) {
+		t.wb[c] = least > 0 ? wb[c] / least : 1;
+	}
+	for (int i = 0; i < 4; i++) {
+		t.colour[i] = i == red[f->bayer] ? 0 : i == 3 - red[f->bayer] ? 2 : 1;
+	}
+	m->bw = (m->w + BLOCK - 1) / BLOCK;
+	m->bh = (m->h + BLOCK - 1) / BLOCK;
+	m->tw = (m->w + TILE - 1) / TILE;
+	m->th = (m->h + TILE - 1) / TILE;
+
+	const size_t blocks = (size_t)m->bw * m->bh, tiles = (size_t)m->tw * m->th, grey = (size_t)m->w * m->h;
+	const size_t small = (size_t)(m->w / 4) * (m->h / 4), tiny = (size_t)(m->w / 16) * (m->h / 16);
+	float *room = malloc(blocks * 6 * sizeof(float) + tiles * sizeof(struct shift) + (grey + small + tiny) * 2 * 2);
+
+	if (room == NULL) {
+		return 0;
+	}
+	m->mean = room;
+	m->fine = room + blocks;
+	m->off[1] = room + 2 * blocks;
+	m->var[1] = room + 3 * blocks;
+	t.a = room + 4 * blocks;
+	t.b = room + 5 * blocks;
+	m->tile[1] = (struct shift *)(void *)(room + 6 * blocks);
+	uint16_t *p = (uint16_t *)(void *)(m->tile[1] + tiles);
+	for (int k = 0; k < 2; k++, p += grey + small + tiny) {
+		m->grey[k] = (struct plane){ m->w, m->h, p };
+		m->small[k] = (struct plane){ m->w / 4, m->h / 4, p + grey };
+		m->tiny[k] = (struct plane){ m->w / 16, m->h / 16, p + grey + small };
+	}
+	make_grey(m, 0);
+	each((size_t)m->h, &t, bright_grey);
+	quarter(&m->grey[1], &m->small[1]);
+	quarter(&m->small[1], &m->tiny[1]);
+	align_whole(m, 0);
+	each((size_t)m->th, m, align_row);
+	each((size_t)m->bh, &t, bright_blocks);
+	t.most = -20;
+	for (size_t i = 0; i < blocks; i++) {
+		t.most = m->mean[i] > t.most ? m->mean[i] : t.most;
+	}
+	t.most = exp2f(t.most);
+	if (t.most > 1.02f) {
+		/* (the curve leaves the knee with a slope of 1) */
+		t.curve = 4;
+		for (int i = 0; i < 40; i++) {
+			t.curve = logf(1 + t.curve * (t.most - KNEE)) / (TOP - KNEE);
+		}
+		each((size_t)m->bh, &t, bright_guide);
+		each((size_t)m->bh, &t, bright_smooth);
+		each((size_t)m->h, &t, bright_draw);
+	}
+	free(room);
+	return t.most;
 }

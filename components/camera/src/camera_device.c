@@ -2897,6 +2897,9 @@ flash_after(struct flash *fl, struct stream *active, struct stream *other, const
  *
  * In the dark that picture is of several frames (camera_merge.c): the one wanted, and those that come after it with the
  * same exposure, 33 ms each. The first is the picture; the others take its noise away.
+ *
+ * Where the scene has light above white, a few frames of a quarter of the exposure come after them (still_dark_ask()), and
+ * give the picture what it has cut off. They are the photograph's alone: nothing is metered by them or shown of them.
  */
 #define STILL_WIDTH     4032
 #define STILL_HEIGHT    3024
@@ -2914,6 +2917,12 @@ struct still_job {
 	size_t          capacity;
 	uint8_t         *more[MERGE_MAX - 1]; /* the frames after it, for the merge; kept for the one photograph */
 	int             burst, have, passed; /* frames the photograph is to be of, those here, those that came */
+#define STILL_DARKS     3
+#define STILL_DARK_BY   4
+	uint8_t         *dark[STILL_DARKS]; /* the darker frames ... */
+	int             darks;
+	uint32_t        dark_lines, dark_gain; /* ... of this exposure, 0: none asked for ... */
+	bool            dark_over;      /* ... or no more of them: the exposure is asked back */
 	uint8_t         *drawn;         /* the processors' picture */
 	const uint8_t   *made;          /* the last picture's NV12 (the ICP's, or drawn), none: NULL ... */
 	struct hakios_camera_frame made_f; /* ... its shape and its frame ... */
@@ -2978,6 +2987,19 @@ still_merge(struct still_job *j)
 	    light, (double)j->frame.gain / j->frame.gain_unity, light > 0 ? j->isp.digital * lift : j->isp.digital);
 }
 
+/* what raw cut off at white, from the darker frames */
+static void
+still_highlights(struct still_job *j)
+{
+	const uint64_t began = mach_absolute_time();
+	const float ratio = (float)j->frame.exposure_lines / j->dark_lines * j->frame.gain / j->dark_gain;
+
+	(void)merge_raw(&j->frame, j->dark, j->darks, 1, still_each);
+	const float most = merge_highlights(&j->frame, j->raw, j->dark[0], ratio, j->isp.wb, still_each);
+	say("the photograph: light up to %.2f of white from %d frames of 1/%.1f the exposure, in %.0f ms", most, j->darks,
+	    ratio, still_ms(began));
+}
+
 static void
 still_drop_more(struct still_job *j)
 {
@@ -2985,7 +3007,11 @@ still_drop_more(struct still_job *j)
 		free(j->more[i]);
 		j->more[i] = NULL;
 	}
-	j->have = 0;
+	for (int i = 0; i < STILL_DARKS; i++) {
+		free(j->dark[i]);
+		j->dark[i] = NULL;
+	}
+	j->have = j->darks = 0;
 }
 
 /* the frame in hand made a picture (made, made_f, made_isp): false without one */
@@ -2994,6 +3020,9 @@ still_make(struct still_job *j)
 {
 	if (j->have > 1) {
 		still_merge(j);
+	}
+	if (j->darks > 0) {
+		still_highlights(j);
 	}
 	still_drop_more(j);
 	j->made_isp = j->isp;
@@ -3115,6 +3144,80 @@ still_first(unsigned wanted)
 	return wanted > 0 && wanted % STILL_PICTURES == 0;
 }
 
+/* the exposure as it was before the darker frames */
+static void
+still_dark_end(struct still_job *j, int device)
+{
+	if (j->dark_lines != 0 && !j->dark_over) {
+		struct hakios_camera_command c = { .command = HAKIOS_CAMERA_EXPOSURE, .a = j->frame.exposure_lines, .b = j->frame.gain,
+		    .c = j->frame.frame_lines };
+
+		(void)write(device, &c, sizeof(c));
+		j->dark_over = true;
+	}
+}
+
+/*
+ * The darker exposure of a frame's: of its gain first, which takes no light away (nor lets a lamp on the mains flicker), and
+ * what that has not, of its time.
+ */
+static void
+still_dark_of(const struct hakios_camera_frame *f, uint32_t *lines, uint32_t *gain)
+{
+	*gain = f->gain / STILL_DARK_BY > f->gain_unity ? f->gain / STILL_DARK_BY : f->gain_unity;
+	*lines = (uint32_t)((uint64_t)f->exposure_lines * f->gain / STILL_DARK_BY / *gain);
+	*lines = *lines < f->exposure_lines ? *lines : f->exposure_lines;
+}
+
+/* whether a photograph of this frame is to have darker ones too: its scene has light above white */
+static bool
+still_bright(const struct isp *isp, const struct hakios_camera_frame *f, const struct isp_stats *st)
+{
+	uint32_t lines, gain;
+
+	if (st->near_white < 0.003 || isp->asked || isp->digital > 1 || f->format != 1 || f->gain < f->gain_unity || f->gain_unity == 0) {
+		return false;
+	}
+	still_dark_of(f, &lines, &gain);
+	return lines >= 8 && lines >= f->exposure_lines_min;
+}
+
+/* the darker frames of the photograph just begun */
+static void
+still_dark_ask(struct still_job *j, int device)
+{
+	const struct hakios_camera_frame *f = &j->frame;
+	struct hakios_camera_command c = { .command = HAKIOS_CAMERA_EXPOSURE, .c = f->frame_lines };
+
+	still_dark_of(f, &c.a, &c.b);
+	if (write(device, &c, sizeof(c)) == (ssize_t)sizeof(c)) {
+		j->dark_lines = c.a;
+		j->dark_gain = c.b;
+		j->dark_over = false;
+	}
+}
+
+/* whether a frame is one of those, which nobody else is to have; kept if it is wanted */
+static bool
+still_dark_frame(struct still_job *j, int device, const struct hakios_camera_frame *f, const uint8_t *raw)
+{
+	if (j->dark_lines == 0 || f->sensor != j->frame.sensor || f->exposure_lines != j->dark_lines ||
+	    f->gain != j->dark_gain) {
+		return false;
+	}
+	/* (what was asked takes some two frames to come, so the first of them asks the exposure back) */
+	still_dark_end(j, device);
+	if (raw != NULL && !still_busy(j) && j->have > 0 && j->darks < STILL_DARKS && f->stride == j->frame.stride &&
+	    f->height == j->frame.height) {
+		size_t bytes = (size_t)f->stride * f->height;
+
+		if ((j->dark[j->darks] = malloc(bytes)) != NULL) {
+			memcpy(j->dark[j->darks++], raw, bytes);
+		}
+	}
+	return true;
+}
+
 /* a frame for the thread, which has none in hand (still_busy()) */
 static void
 still_submit(struct still_job *j, const struct isp *isp, const struct hakios_camera_frame *f, const uint8_t *raw,
@@ -3132,8 +3235,10 @@ still_submit(struct still_job *j, const struct isp *isp, const struct hakios_cam
 				j->have++;
 			}
 		}
-		/* (one of another exposure is passed over, and a few of them end it) */
-		if (++j->passed < j->burst + 3 && j->have < j->burst) {
+		/* (one of another exposure is passed over, and a few of them end it; so does a dark one that does not come) */
+		j->passed++;
+		if ((j->have < j->burst && j->darks == 0 && j->passed < j->burst + 3) ||
+		    (j->dark_lines != 0 && j->darks == 0 && j->passed < j->burst + 8)) {
 			return;
 		}
 		goto give;
@@ -3165,6 +3270,7 @@ still_submit(struct still_job *j, const struct isp *isp, const struct hakios_cam
 		j->icp = icp;
 		j->burst = burst;
 		j->have = j->passed = 1;
+		j->dark_lines = 0;
 		if (burst > 1) {
 			pthread_mutex_unlock(&j->lock);
 			return;
@@ -3513,6 +3619,7 @@ worker(void *context)
 		if (f->sensor != tuned_for) {
 			tuned_for = f->sensor;
 			still_wait(&still_job);
+			still_job.dark_lines = 0;       /* (its exposure went with it) */
 			lux = -1;
 			cct = -1;
 			wb_age_ns = 0;
@@ -3531,6 +3638,9 @@ worker(void *context)
 			}
 		}
 
+		if (still_dark_frame(&still_job, device, f, got_raw ? raw : NULL)) {
+			continue;
+		}
 		const uint64_t this_frame_ns = (uint64_t)f->frame_lines * f->line_ns;
 		uint64_t passed = a3_sequence != 0 && f->sequence > a3_sequence ? f->sequence - a3_sequence : 1;
 
@@ -3596,7 +3706,7 @@ worker(void *context)
 		bool video = active->out[0].video_range;
 		pthread_mutex_unlock(&active->lock);
 		isp.max_frame_lines = (video || crop_16_9 || recording_now || want_fps >= 50u) ? f->frame_lines_min : 0;
-		if (run_3a && !ae_locked && isp_ae(&isp, f, &st, &c) && write(device, &c, sizeof(c)) != (ssize_t)sizeof(c)) {
+		if (run_3a && !ae_locked && still_job.dark_lines == 0 && isp_ae(&isp, f, &st, &c) && write(device, &c, sizeof(c)) != (ssize_t)sizeof(c)) {
 			isp.asked = false;
 		}
 		/* (nothing asked of the sensor that has not arrived, and nothing more asked: this frame is the exposure it is to be) */
@@ -3649,14 +3759,31 @@ worker(void *context)
 			pthread_mutex_lock(&still_job.lock);
 			still_job.failed = false;
 			pthread_mutex_unlock(&still_job.lock);
-			still_drop_more(&still_job);    /* (a photograph given up while its frames were gathered) */
+			/* (a photograph given up while its frames were gathered, or one that is done) */
+			still_dark_end(&still_job, device);
+			still_job.dark_lines = 0;
+			still_drop_more(&still_job);
 		} else if (beside && got_raw && wanted + other_wanted > 0 && !still_busy(&still_job)) {
 			struct stream *to[2] = { wanted > 0 ? active : NULL, other_wanted > 0 ? other : NULL };
 			CFDictionaryRef md[2] = { metadata, to[1] == NULL ? NULL : frame_metadata(&isp, f, &st, other->port, ae_locked,
 			    af_locked, af.state >= AF_CLIMB, applied_bias, other->zoom) };
 
-			still_submit(&still_job, &isp, f, raw, icp_stills, still_first(wanted) || still_first(other_wanted),
-			    recording_now ? 1 : still_burst(&isp, f), to, md);
+			const bool dark = !video && flash.lit_at == 0 && still_bright(&isp, f, &st);
+			int burst = video ? 1 : still_burst(&isp, f);
+			if (still_job.have == 0 && (still_first(wanted) || still_first(other_wanted))) {
+				say("the photograph: %.2f%% of the scene at white, the brightest hundredth at %.0f of 959%s", 100 * st.near_white,
+				    st.bright, dark ? ": darker frames for it" : "");
+			}
+
+			if (still_job.have == 0) {
+				still_dark_end(&still_job, device); /* (asked for by the last one, and never come) */
+			}
+			/* (two come anyway before a darker one can) */
+			burst = dark && burst < 3 ? 3 : burst;
+			still_submit(&still_job, &isp, f, raw, icp_stills, still_first(wanted) || still_first(other_wanted), burst, to, md);
+			if (dark && !still_busy(&still_job) && still_job.have == 1 && still_job.passed == 1) {
+				still_dark_ask(&still_job, device);
+			}
 			if (md[1] != NULL) {
 				CFRelease(md[1]);
 			}

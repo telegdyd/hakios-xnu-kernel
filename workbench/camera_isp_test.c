@@ -595,6 +595,85 @@ scenario_merge(void)
 	}
 }
 
+/* a window of 2.6 times white with bars in it, in a room; light 1 is white at the picture's exposure */
+static float
+window_scene(int x, int y)
+{
+	if (x >= 200 && x < 330 && y >= 90 && y < 250) {
+		return (x / 6) % 2 ? 2.6f : 2.0f;
+	}
+	return 0.12f + 0.1f * (float)x / (MW / 2) + ((x / 9 + y / 9) % 2 ? 0.02f : 0);
+}
+
+static void
+window_frame(uint8_t *raw, int dx, int dy, float exposure)
+{
+	for (int y = 0; y < MH; y++) {
+		for (int x = 0; x < MW; x += 4) {
+			uint8_t *g = raw + y * (MW / 4 * 5) + x / 4 * 5;
+
+			g[4] = 0;
+			for (int i = 0; i < 4; i++) {
+				float v = 64 + 959 * exposure * window_scene((x + i) / 2 + dx, y / 2 + dy) + 0.5f;
+				int q = v > 1023 ? 1023 : (int)v;
+				g[i] = (uint8_t)(q >> 2);
+				g[4] |= (uint8_t)((q & 3) << (2 * i));
+			}
+		}
+	}
+}
+
+/* the mean of the cells in a rectangle whose bar is odd or even, 1 at white */
+static float
+window_level(const uint8_t *raw, int x0, int y0, int x1, int y1, int bar)
+{
+	double sum = 0;
+	long n = 0;
+
+	for (int y = y0; y < y1; y++) {
+		for (int x = x0; x < x1; x++) {
+			const uint8_t *g = raw + y * 2 * (MW / 4 * 5) + x / 2 * 5;
+			int i = (x & 1) * 2;
+			if (bar < 0 || (x / 6) % 2 == bar) {
+				sum += (g[i] << 2 | (g[4] >> (2 * i) & 3)) - 64;
+				n++;
+			}
+		}
+	}
+	return (float)(sum / n / 959);
+}
+
+/* what is cut off at white, from a darker frame that was held a little elsewhere */
+static void
+scenario_highlights(void)
+{
+	struct hakios_camera_frame f = { .width = MW, .height = MH, .stride = MW / 4 * 5, .format = 1, .black = 64, .bayer = 3 };
+	const float even[3] = { 1, 1, 1 };
+	uint8_t *raw = malloc((size_t)f.stride * MH), *dark = malloc((size_t)f.stride * MH), *was = malloc((size_t)f.stride * MH);
+
+	window_frame(raw, 0, 0, 1);
+	window_frame(dark, 5, -3, 0.25f);
+	memcpy(was, raw, (size_t)f.stride * MH);
+	float most = merge_highlights(&f, raw, dark, 4, even, one_by_one);
+	float high = window_level(raw, 215, 105, 315, 235, 1), less = window_level(raw, 215, 105, 315, 235, 0);
+	CHECK(most > 2 && most < 2.8f, "the brightest: %g", most);
+	CHECK(high < 1 && high > 0.7f, "the window's bars at %g and %g", high, less);
+	CHECK(high / less > 1.12f, "the bars apart: %g and %g", high, less);
+	float room = window_level(raw, 20, 20, 120, 360, -1), before = window_level(was, 20, 20, 120, 360, -1);
+	CHECK(fabsf(room / before - 1) < 0.01f, "the room: %g, then %g", before, room);
+
+	/* nothing is cut off: nothing is done */
+	window_frame(raw, 0, 0, 0.3f);
+	window_frame(dark, 0, 0, 0.075f);
+	memcpy(was, raw, (size_t)f.stride * MH);
+	most = merge_highlights(&f, raw, dark, 4, even, one_by_one);
+	CHECK(most <= 1.02f && memcmp(was, raw, (size_t)f.stride * MH) == 0, "a scene within white: %g", most);
+	CHECK(merge_highlights(&f, raw, dark, 1, even, one_by_one) == 0, "no darker frame");
+	free(raw);
+	free(dark);
+	free(was);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -606,6 +685,7 @@ main(int argc, char **argv)
 		{ "white_balance", scenario_white_balance },
 		{ "preview_sharpness", scenario_preview_sharpness },
 		{ "merge", scenario_merge },
+		{ "highlights", scenario_highlights },
 	};
 
 	if (argc < 2) {
