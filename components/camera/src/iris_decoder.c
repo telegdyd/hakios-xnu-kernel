@@ -827,8 +827,8 @@ iris_decode_one(struct dec_session *s, void *request, CMSampleBufferRef sample,
 }
 
 /*
- * Iris2 refused a session's first access unit, or a tile: the session becomes a software one (VCPHEVC, whose instance this decoder
- * is) for good. Called with g_lock held; returns with it released.
+ * Iris2 refused a session's first access unit, or a tile: the session becomes a software one (VCPHEVC, whose instance
+ * this decoder is) for good. Called with g_lock held; returns with it released.
  */
 static CMVideoFormatDescriptionRef
 iris_give_to_software(struct dec_session *s)

@@ -1181,7 +1181,7 @@ struct icp_nv12_header {
 	char magic[8];
 	uint32_t width, height, stride, luma, chroma, reserved[3];
 };
-static bool icp_absent, still_from_icp, preview_hw_iq, preview_from_shadow;
+static bool icp_absent, preview_hw_iq, preview_from_shadow;
 static uint8_t *cpu_shadow;
 static size_t cpu_shadow_cap;
 static uint32_t cpu_shadow_w, cpu_shadow_h, cpu_shadow_pf;
@@ -1970,7 +1970,7 @@ planes_drawable(CVPixelBufferRef pb, uint32_t pf, uint32_t width, uint32_t heigh
 /* True: a picture went to the output (no buffer free, or one of a shape this does not draw: false) */
 static bool
 deliver(struct stream *s, struct output *out, const struct isp *isp, const struct hakios_camera_frame *f, const uint8_t *raw,
-    const uint8_t *preview, CFDictionaryRef metadata)
+    const uint8_t *preview, bool from_icp, CFDictionaryRef metadata)
 {
 	CVPixelBufferRef pb = output_buffer(out);
 	uint32_t pf, width, height;
@@ -2022,17 +2022,19 @@ deliver(struct stream *s, struct output *out, const struct isp *isp, const struc
 	 */
 	const bool letterbox = false;
 	(void)letterbox_preview;
-	const bool sw_digital = !still_from_icp && !preview_from_shadow && !preview_hw_iq && isp->digital != 1;
+	/* (the photographs' thread may be here for one stream while the worker is for the other: the shadow is the worker's) */
+	const bool from_shadow = !still && preview_from_shadow;
+	const bool sw_digital = !from_icp && !from_shadow && !preview_hw_iq && isp->digital != 1;
 	uint8_t luma[256];
 	static uint8_t chroma_420v[256];
 	static bool chroma_420v_ready;
-	if (use_preview && !preview_from_shadow && pf == PF_420V && !chroma_420v_ready) {
+	if (use_preview && !from_shadow && pf == PF_420V && !chroma_420v_ready) {
 		for (unsigned i = 0; i < 256; i++) {
 			chroma_420v[i] = (uint8_t)(16 + (224 * i + 127) / 255);
 		}
 		chroma_420v_ready = true;
 	}
-	bool remap = use_preview && !preview_from_shadow && (sw_digital || pf == PF_420V);
+	bool remap = use_preview && !from_shadow && (sw_digital || pf == PF_420V);
 	if (remap) {
 		/* the IFE's luma is gamma encoded already: the digital gain approximated in linear light */
 		for (unsigned i = 0; i < sizeof(luma); i++) {
@@ -2083,7 +2085,7 @@ deliver(struct stream *s, struct output *out, const struct isp *isp, const struc
 	struct render_job job = { .isp = render_isp, .f = f, .raw = raw, .pb = pb, .format = pf, .width = width, .height = height,
 	    .pieces = height >= 48 ? 24 : 8, .still = still && pf != PF_BGRA, .letterbox = letterbox,
 	    .preview = use_preview ? preview : NULL, .preview_luma = remap ? luma : NULL,
-	    .preview_chroma = (use_preview && !preview_from_shadow && pf == PF_420V) ? chroma_420v : NULL,
+	    .preview_chroma = (use_preview && !from_shadow && pf == PF_420V) ? chroma_420v : NULL,
 	    .shadow_y = shadow_y, .shadow_uv = shadow_uv };
 	uint64_t began = mach_absolute_time();
 
@@ -2126,7 +2128,7 @@ deliver(struct stream *s, struct output *out, const struct isp *isp, const struc
 		out->render_count++;
 		if (still) {
 			say("%s: %ux%u via %s in %.0f ms", out->name, width, height,
-			    !use_preview ? "CPU ISP" : still_from_icp ? "ICP NV12" : "native IFE NV12", (double)elapsed_ns / 1e6);
+			    !use_preview ? "CPU ISP" : from_icp ? "ICP NV12" : "native IFE NV12", (double)elapsed_ns / 1e6);
 		}
 	}
 	if (use_preview && out == &s->out[0] && (out->delivered == 0 || isp->exposure_bias != out->measured_bias)) {
@@ -2178,7 +2180,7 @@ deliver(struct stream *s, struct output *out, const struct isp *isp, const struc
 	}
 	if (out->delivered++ == 0) {
 		say("%s: the first picture given (%ux%u %c%c%c%c, %s)", out->name, width, height, pf >> 24, pf >> 16 & 255,
-		    pf >> 8 & 255, pf & 255, use_preview ? "IFE NV12" : "CPU ISP");
+		    pf >> 8 & 255, pf & 255, from_icp ? "ICP NV12" : use_preview ? "IFE NV12" : "CPU ISP");
 	}
 	return true;
 	return true;
@@ -2738,6 +2740,174 @@ flash_after(struct flash *fl, struct stream *active, struct stream *other, const
 	}
 }
 
+/* ---- the photographs' own thread ---------------------------------------------------------------------- */
+
+/*
+ * The back camera's photographs are made beside the moving picture: the worker copies a frame's RAW10 here when a
+ * photograph is wanted and reads on, and this thread puts it through the ICP (a few hundred milliseconds) and gives it.
+ * On the worker, the pass stopped the preview, the recording and Live Photo's movie for as long, and the pictures that
+ * did not come from the ICP had the kernel start the sensor again at the IFE's whole size and back, half a second each.
+ * That way is left for when the ICP does not give a picture (failed).
+ */
+struct still_job {
+	pthread_mutex_t lock;
+	pthread_cond_t  changed;
+	pthread_t       thread;
+	bool            started, busy, quit;
+	bool            failed;         /* the ICP gave no picture: the worker gives what is still wanted */
+	struct isp      isp;
+	struct hakios_camera_frame frame;
+	uint8_t         *raw;
+	size_t          capacity;
+	struct stream   *to[2];         /* the streams that want it, and the frame's metadata for each */
+	CFDictionaryRef metadata[2];
+};
+
+/* the photograph to one stream, if it wants one still and its graph runs */
+static void
+still_give(struct still_job *j, int i, const struct hakios_camera_frame *icp_f, const uint8_t *icp)
+{
+	struct stream *s = j->to[i];
+
+	pthread_mutex_lock(&s->lock);
+	for (int o = 0; s->graph_running && s->stills_wanted > 0 && o < OUTPUTS; o++) {
+		struct output *out = &s->out[o];
+
+		if (strcmp(out->name, "StillImage") != 0 || out->handler == NULL || out->config == NULL) {
+			continue;
+		}
+		/* (one dropped -- no buffer free -- is wanted still) */
+		if (deliver(s, out, &j->isp, icp_f, j->raw, icp, true, j->metadata[i])) {
+			s->stills_wanted--;
+			say("the photograph is given (%llu so far, %s)", (unsigned long long)++s->stills_given, s->camera->name);
+		}
+	}
+	pthread_mutex_unlock(&s->lock);
+}
+
+static void *
+still_thread(void *context)
+{
+	struct still_job *j = context;
+
+	pthread_setname_np("hakios-photograph");
+	pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
+	pthread_mutex_lock(&j->lock);
+	for (;;) {
+		while (!j->busy && !j->quit) {
+			pthread_cond_wait(&j->changed, &j->lock);
+		}
+		if (!j->busy) {
+			break;
+		}
+		pthread_mutex_unlock(&j->lock);
+
+		struct hakios_camera_frame icp_f;
+		const uint8_t *icp = icp_still(&j->isp, &j->frame, j->raw, &icp_f);
+		for (int i = 0; i < 2; i++) {
+			if (icp != NULL && j->to[i] != NULL) {
+				still_give(j, i, &icp_f, icp);
+			}
+			if (j->metadata[i] != NULL) {
+				CFRelease(j->metadata[i]);
+				j->metadata[i] = NULL;
+			}
+		}
+
+		pthread_mutex_lock(&j->lock);
+		j->failed = icp == NULL;
+		j->busy = false;
+		pthread_cond_broadcast(&j->changed);
+	}
+	pthread_mutex_unlock(&j->lock);
+	return NULL;
+}
+
+static bool
+still_busy(struct still_job *j)
+{
+	pthread_mutex_lock(&j->lock);
+	bool busy = j->busy;
+	pthread_mutex_unlock(&j->lock);
+	return busy;
+}
+
+/* until the photograph in hand is given: before what it uses (the tuning) goes */
+static void
+still_wait(struct still_job *j)
+{
+	pthread_mutex_lock(&j->lock);
+	while (j->busy) {
+		pthread_cond_wait(&j->changed, &j->lock);
+	}
+	pthread_mutex_unlock(&j->lock);
+}
+
+static bool
+still_failed(struct still_job *j)
+{
+	pthread_mutex_lock(&j->lock);
+	bool failed = j->failed;
+	pthread_mutex_unlock(&j->lock);
+	return failed;
+}
+
+/* a frame for the thread, which has none in hand (still_busy()) */
+static void
+still_submit(struct still_job *j, const struct isp *isp, const struct hakios_camera_frame *f, const uint8_t *raw,
+    struct stream *const to[2], const CFDictionaryRef metadata[2])
+{
+	size_t bytes = (size_t)f->stride * f->height;
+
+	if (j->capacity < bytes) {
+		free(j->raw);
+		j->raw = malloc(bytes);
+		j->capacity = j->raw != NULL ? bytes : 0;
+	}
+	if (!j->started && j->raw != NULL) {
+		j->started = pthread_create(&j->thread, NULL, still_thread, j) == 0;
+	}
+	pthread_mutex_lock(&j->lock);
+	if (j->raw == NULL || !j->started) {
+		say("the photograph: no memory or thread for it, given with the frames");
+		j->failed = true;
+		pthread_mutex_unlock(&j->lock);
+		return;
+	}
+	memcpy(j->raw, raw, bytes);
+	j->isp = *isp;
+	j->frame = *f;
+	for (int i = 0; i < 2; i++) {
+		j->to[i] = to[i];
+		j->metadata[i] = to[i] != NULL && metadata[i] != NULL ? CFRetain(metadata[i]) : NULL;
+	}
+	j->busy = true;
+	pthread_cond_broadcast(&j->changed);
+	pthread_mutex_unlock(&j->lock);
+}
+
+static void
+still_end(struct still_job *j)
+{
+	pthread_mutex_lock(&j->lock);
+	j->quit = true;
+	pthread_cond_broadcast(&j->changed);
+	pthread_mutex_unlock(&j->lock);
+	if (j->started) {
+		pthread_join(j->thread, NULL);
+	}
+	free(j->raw);
+}
+
+static unsigned
+stills_pending(struct stream *s)
+{
+	pthread_mutex_lock(&s->lock);
+	unsigned n = s->graph_running ? s->stills_wanted : 0;
+	pthread_mutex_unlock(&s->lock);
+	return n;
+}
+
 static void *
 worker(void *context)
 {
@@ -2762,6 +2932,7 @@ worker(void *context)
 	float locked_base_bias = 0;
 	bool was_ae_locked = false;
 	struct flash flash = { .fd = -1 };
+	struct still_job still_job = { .lock = PTHREAD_MUTEX_INITIALIZER, .changed = PTHREAD_COND_INITIALIZER };
 	int device = open(HAKIOS_CAMERA_DEVICE, O_RDWR), failures = 0;
 
 	pthread_setname_np("hakios-camera");
@@ -2857,6 +3028,10 @@ worker(void *context)
 		unsigned stills_now = active->stills_wanted + active->flash_stills;
 		double max_fps_now = active->max_fps;
 		pthread_mutex_unlock(&active->lock);
+		/* photographs through the ICP: from the RAW10, whatever size the IFE's picture is */
+		const bool icp_stills = !icp_absent && !active->camera->front && head.format == 1 && head.width == 4000 &&
+		    head.height == 3008 && !still_failed(&still_job);
+		const unsigned ife_stills = icp_stills ? 0 : stills_now;
 		pthread_mutex_lock(&s->controls_lock);
 		bool af_now_peek = s->af_now;
 		pthread_mutex_unlock(&s->controls_lock);
@@ -2874,10 +3049,10 @@ worker(void *context)
 				}
 			}
 			uint32_t want_w, want_h;
-			if (stills_now == 0 && out0_w <= 1920) {
+			if (ife_stills == 0 && out0_w <= 1920) {
 				want_w = 1920u;
 				want_h = 1440u;
-			} else if (stills_now == 0 && out0_w <= 2304) {
+			} else if (ife_stills == 0 && out0_w <= 2304) {
 				want_w = 2304u;
 				want_h = 1728u;
 			} else {
@@ -2898,7 +3073,7 @@ worker(void *context)
 		unsigned a3_stride = recording_now ? (want_fps >= 50u ? 60u : 30u) : (want_fps >= 50u ? 30u : 15u);
 		bool next_3a = !graph_now || s->frames < 15 || af_now_peek || stills_now > 0 || (s->frames % a3_stride) == 0;
 		bool want_raw = !has_preview || !ife_iq.sent || preview_using_raw || next_3a || stills_now > 0;
-		bool crop_16_9 = has_preview && stills_now == 0 &&
+		bool crop_16_9 = has_preview && ife_stills == 0 &&
 		    out0_w > 0 && out0_h > 0 && out0_w * 9 == out0_h * 16;
 		bool got_raw = true;
 
@@ -3011,6 +3186,7 @@ worker(void *context)
 		}
 		if (f->sensor != tuned_for) {
 			tuned_for = f->sensor;
+			still_wait(&still_job);
 			lux = -1;
 			cct = -1;
 			isp.asked = false;
@@ -3129,12 +3305,22 @@ worker(void *context)
 		}
 		struct stream *other = co_running ? (active == s ? partner : s) : NULL;
 		flash_frame(&flash, active, other, f, exposure_settled);
-		bool need_still_icp = (active->graph_running && active->stills_wanted >= 3) ||
-		    (other != NULL && other->graph_running && other->stills_wanted >= 3);
-		/* The photograph's BPS and IPE pass, before the stream lock: it takes a few hundred milliseconds. */
-		struct hakios_camera_frame icp_f;
-		const uint8_t *icp = need_still_icp && !active->camera->front && f->width == 4000 && f->height == 3008 ?
-		    icp_still(&isp, f, raw, &icp_f) : NULL;
+		unsigned wanted = stills_pending(active), other_wanted = other != NULL ? stills_pending(other) : 0;
+		if (wanted + other_wanted == 0 && !still_busy(&still_job)) {
+			/* (the next photograph tries the ICP again) */
+			pthread_mutex_lock(&still_job.lock);
+			still_job.failed = false;
+			pthread_mutex_unlock(&still_job.lock);
+		} else if (icp_stills && got_raw && wanted + other_wanted > 0 && !still_busy(&still_job)) {
+			struct stream *to[2] = { wanted > 0 ? active : NULL, other_wanted > 0 ? other : NULL };
+			CFDictionaryRef md[2] = { metadata, to[1] == NULL ? NULL : frame_metadata(&isp, f, &st, other->port, ae_locked,
+			    af_locked, af.state >= AF_CLIMB, applied_bias, other->zoom) };
+
+			still_submit(&still_job, &isp, f, raw, to, md);
+			if (md[1] != NULL) {
+				CFRelease(md[1]);
+			}
+		}
 		uint64_t t2 = mach_absolute_time();
 		pthread_mutex_lock(&active->lock);
 		if (active->graph_running) {
@@ -3160,13 +3346,12 @@ worker(void *context)
 			if (out->handler == NULL || out->config == NULL || !(out->enabled || i == 0)) {
 				continue;
 			}
-			if (still && active->stills_wanted == 0) {
+			if (still && (active->stills_wanted == 0 || icp_stills)) {
 				continue;
 			}
 			/* (a photograph is given only when it went: one asked for and dropped -- no buffer free -- is asked for still) */
 			/* the CPU's stills where the IFE would blow out the same frame's highlights */
 			const uint8_t *processed = preview_using_raw || (still && !native_ife) ? NULL : preview;
-			still_from_icp = still && icp != NULL;
 			bool delivered;
 			if (!still && i > 0 && processed == NULL && cpu_shadow != NULL && cpu_shadow_w > 0) {
 				struct hakios_camera_frame sf = *f;
@@ -3177,13 +3362,11 @@ worker(void *context)
 				sisp.turned = false;
 				sisp.zoom = 1.0f;
 				preview_from_shadow = true;
-				delivered = deliver(active, out, &sisp, &sf, raw, cpu_shadow, metadata);
+				delivered = deliver(active, out, &sisp, &sf, raw, cpu_shadow, false, metadata);
 				preview_from_shadow = false;
 			} else {
-				delivered = still_from_icp ? deliver(active, out, &isp, &icp_f, raw, icp, metadata) :
-				    deliver(active, out, &isp, f, raw, processed, metadata);
+				delivered = deliver(active, out, &isp, f, raw, processed, false, metadata);
 			}
-			still_from_icp = false;
 			if (still && delivered) {
 				active->stills_wanted--;
 				say("the photograph is given (%llu so far, %s)", (unsigned long long)++active->stills_given, active->camera->name);
@@ -3222,7 +3405,7 @@ worker(void *context)
 			pthread_mutex_lock(&other->lock);
 			if (other->graph_running) {
 				bool need_prime = other->out[0].delivered == 0 && other->out[0].handler != NULL && other->out[0].config != NULL;
-				bool need_other_still = other->stills_wanted > 0;
+				bool need_other_still = other->stills_wanted > 0 && !icp_stills;
 				if (need_prime || need_other_still) {
 					CFDictionaryRef omd = frame_metadata(&isp, f, &st, other->port, ae_locked, af_locked,
 					    af.state >= AF_CLIMB, applied_bias, other->zoom);
@@ -3236,7 +3419,7 @@ worker(void *context)
 					}
 					if (need_prime) {
 						const uint8_t *processed = preview_using_raw ? NULL : preview;
-						(void)deliver(other, &other->out[0], &isp, f, raw, processed, omd);
+						(void)deliver(other, &other->out[0], &isp, f, raw, processed, false, omd);
 					}
 					if (need_other_still) {
 						for (int i = 0; i < OUTPUTS; i++) {
@@ -3245,11 +3428,7 @@ worker(void *context)
 								continue;
 							}
 							const uint8_t *processed = preview_using_raw || !native_ife ? NULL : preview;
-							still_from_icp = icp != NULL;
-							bool delivered = still_from_icp ? deliver(other, out, &isp, &icp_f, raw, icp, omd) :
-							    deliver(other, out, &isp, f, raw, processed, omd);
-							still_from_icp = false;
-							if (delivered) {
+							if (deliver(other, out, &isp, f, raw, processed, false, omd)) {
 								other->stills_wanted--;
 								say("the photograph is given (%llu so far, %s)", (unsigned long long)++other->stills_given, other->camera->name);
 							}
@@ -3277,6 +3456,7 @@ worker(void *context)
 		}
 		isp.digital = auto_digital;
 	}
+	still_end(&still_job);
 	if (tap_token >= 0) {
 		notify_cancel(tap_token);
 	}
