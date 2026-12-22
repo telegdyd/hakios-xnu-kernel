@@ -37,6 +37,7 @@
 #include <CoreVideo/CoreVideo.h>
 #include <IOSurface/IOSurfaceRef.h>
 #include <ctype.h>
+#include <dirent.h>
 #include <dispatch/dispatch.h>
 #include <dlfcn.h>
 #include <errno.h>
@@ -2582,6 +2583,57 @@ load_tuning(struct isp *isp, const struct hakios_camera_frame *f)
 	}
 }
 
+/*
+ * The lens shading of every camera that has a tuning, for the kernel: with it the IFE makes the pictures of the
+ * ultra-wide, the front and the telephoto camera too, not the processors. One light's, a room's: like the back camera's
+ * own in the IFE's init stream, it stays as it is.
+ */
+static void
+give_shadings(int device)
+{
+	DIR *dir = opendir("/hakios/fw");
+	struct dirent *e;
+	unsigned given = 0;
+
+	while (dir != NULL && (e = readdir(dir)) != NULL) {
+		struct {
+			struct hakios_camera_command c;
+			struct hakios_camera_shading s;
+		} packet = { .c = { .command = HAKIOS_CAMERA_IFE_SHADING, .bytes = sizeof(packet.s) } };
+		static struct isp one;
+		char path[300];
+		const size_t length = strlen(e->d_name);
+
+		if (strncmp(e->d_name, "camera-", 7) != 0 || length <= 11 || length - 11 >= sizeof(packet.s.chip) ||
+		    strcmp(e->d_name + length - 4, ".isp") != 0) {
+			continue;
+		}
+		memcpy(packet.s.chip, e->d_name + 7, length - 11);
+		snprintf(path, sizeof(path), "/hakios/fw/%s", e->d_name);
+		if (isp_load_tuning(&one, path)) {
+			if (isp_shading_table(&one, 240, 4500, packet.s.gain) &&
+			    write(device, &packet, sizeof(packet)) == (ssize_t)sizeof(packet)) {
+				given++;
+			}
+			free(one.tuning->file);
+			free(one.tuning);
+			one.tuning = NULL;
+		}
+	}
+	if (dir != NULL) {
+		closedir(dir);
+	}
+	say("the lens shading of %u cameras is the IFE's", given);
+}
+
+static int shadings_device;
+
+static void
+give_shadings_once(void)
+{
+	give_shadings(shadings_device);
+}
+
 /* a frame's header as the one its buffer was sized by: whatever the buffer's size and the ISP's reading follow from */
 static bool
 same_shape(const struct hakios_camera_frame *f, const struct hakios_camera_frame *head)
@@ -3079,6 +3131,9 @@ worker(void *context)
 		__atomic_store_n(&s->worker_done, true, __ATOMIC_RELEASE);
 		return NULL;
 	}
+	static pthread_once_t shadings_once = PTHREAD_ONCE_INIT;
+	shadings_device = device;
+	(void)pthread_once(&shadings_once, give_shadings_once);
 	int tap_token = -1, tap_changed;
 	if (notify_register_check(HAKIOS_CAMERA_TAP_NAME, &tap_token) == NOTIFY_STATUS_OK) {
 		(void)notify_check(tap_token, &tap_changed); /* drain the initial notification */
@@ -3167,8 +3222,7 @@ worker(void *context)
 		 */
 		const bool icp_size = head.width == 4000 && head.height == 3008;
 		const bool icp_stills = icp_size && !icp_absent && !active->camera->front && head.format == 1;
-		const bool beside = !still_failed(&still_job) && (icp_stills || (!icp_size &&
-		    !(has_preview && head.preview_width == head.width && head.preview_height == head.height)));
+		const bool beside = !still_failed(&still_job) && (icp_stills || (!icp_size));
 		const unsigned ife_stills = beside ? 0 : stills_now;
 		pthread_mutex_lock(&s->controls_lock);
 		bool af_now_peek = s->af_now;
@@ -3176,8 +3230,8 @@ worker(void *context)
 
 		uint32_t want_fps = (!active->camera->front && !active->camera->super_wide && max_fps_now >= 50.0) ? 60u : 30u;
 		__atomic_store_n(&g_target_fps, want_fps, __ATOMIC_RELEASE);
-		if (has_preview && head.width == 4000 && head.height == 3008 && graph_now && out0_w > 0) {
-			if (fps_sent != want_fps) {
+		if (has_preview && graph_now && out0_w > 0) {
+			if (icp_size && fps_sent != want_fps) {
 				struct hakios_camera_command fc = {
 					.command = HAKIOS_CAMERA_FPS, .a = want_fps,
 				};
@@ -3194,8 +3248,9 @@ worker(void *context)
 				want_w = 2304u;
 				want_h = 1728u;
 			} else {
-				want_w = 4000u;
-				want_h = 3008u;
+				/* (all the IFE takes of the sensor's frame) */
+				want_w = head.width >= 4000 ? 4000u : 3264u;
+				want_h = head.width >= 4000 ? 3008u : 2448u;
 			}
 			if (ife_scale_sent != want_w) {
 				struct hakios_camera_command sc = {
@@ -3278,7 +3333,7 @@ worker(void *context)
 
 		const uint8_t *raw = buffer + f->header_bytes;
 		const uint8_t *preview = has_preview ? raw + raw_cap : NULL;
-		bool native_ife = preview != NULL && f->preview_width == f->width && f->preview_height == f->height;
+		bool native_ife = preview != NULL && icp_size && f->preview_width == f->width && f->preview_height == f->height;
 		struct hakios_camera_command c;
 
 		float window[4];

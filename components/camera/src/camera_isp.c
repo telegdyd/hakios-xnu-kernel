@@ -1758,6 +1758,23 @@ tune_blend(const struct isp_tune_set *set, float lux_index, float cct, size_t fl
 	}
 }
 
+_Static_assert(HAKIOS_CAMERA_SHADING_W == LSC_W && HAKIOS_CAMERA_SHADING_H == LSC_H, "one grid of lens shading");
+
+bool
+isp_shading_table(const struct isp *isp, float lux_index, float cct, uint16_t gain[4][HAKIOS_CAMERA_SHADING_H][HAKIOS_CAMERA_SHADING_W])
+{
+	float g[4 * LSC_H * LSC_W];
+
+	if (isp->tuning == NULL) {
+		return false;
+	}
+	tune_blend(&isp->tuning->lsc, lux_index, cct, 4 * LSC_H * LSC_W, g);
+	for (int i = 0; i < 4 * LSC_H * LSC_W; i++) {
+		gain[i / (LSC_H * LSC_W)][i / LSC_W % LSC_H][i % LSC_W] = (uint16_t)(fminf(fmaxf(g[i], 0.5f), 15.9f) * 1024 + 0.5f);
+	}
+	return true;
+}
+
 void
 isp_tune(struct isp *isp, float lux_index, float cct)
 {

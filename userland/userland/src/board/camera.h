@@ -51,7 +51,9 @@ struct hakios_camera_frame {
 	/* (camera-sm8450) a full-range NV12 picture after the RAW10 bytes, Y then UV with the same stride; 0 x 0: none.
 	 * The rest of the header is true of both. */
 	uint32_t        preview_width, preview_height, preview_stride;
-	uint32_t        reserved;
+	/* where in the frame that picture begins, x | y << 16: it goes on to as far from the other side, or one less where
+	 * it begins at an odd column or line */
+	uint32_t        preview_from;
 };
 
 #define HAKIOS_CAMERA_NO_FOCUS 0xffffffffu
@@ -71,6 +73,8 @@ enum {
 	                                 * c: (wb_r_q12 & 0xffff) | (wb_b_q12 << 16), d: wb_g_q12;
 	                                 * optional 18-byte int16_t ccm_q7[9] follows when HAKIOS_CAMERA_IQ_CCM is set */
 	HAKIOS_CAMERA_IFE_SCALE = 6,   /* IFE FULL output size: a: width, b: height (0/0: boot default); fast-restarts session */
+	HAKIOS_CAMERA_IFE_SHADING = 8, /* a struct hakios_camera_shading follows: that camera's sessions from the next one on have
+	                                 * a picture of the IFE's too (the back camera has it without) */
 	HAKIOS_CAMERA_FPS = 7,         /* target sensor frame rate: a: fps (e.g. 30 or 60, 0: default 30); fast-restarts session */
 };
 
@@ -78,6 +82,14 @@ struct hakios_camera_command {
 	uint32_t        command;
 	uint32_t        bytes;          /* of what follows this structure */
 	uint32_t        a, b, c, d;
+};
+
+/* a camera's lens shading: the gains of R, Gr, Gb and B, 1024 for 1, at 17 by 13 points from corner to corner of its frame */
+#define HAKIOS_CAMERA_SHADING_W 17
+#define HAKIOS_CAMERA_SHADING_H 13
+struct hakios_camera_shading {
+	char            chip[12];       /* as in the frames' header */
+	uint16_t        gain[4][HAKIOS_CAMERA_SHADING_H][HAKIOS_CAMERA_SHADING_W];
 };
 
 #define HAKIOS_CAMERA_READ_CROP_16_9 (1u << 0) /* copy only the center 16:9 rows of IFE NV12 */

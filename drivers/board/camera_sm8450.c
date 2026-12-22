@@ -272,6 +272,12 @@ struct cam_sensor_tab {
 	unsigned mode30_count, mode60_count;
 	uint32_t settle30, settle60, frame_length30, frame_length60, fps_milli30, fps_milli60;
 	bool has_60fps;
+	/*
+	 * The lens shading for the IFE (HAKIOS_CAMERA_IFE_SHADING): the gains of R, Gr, Gb and B, Q10, at 17 by 13 points over
+	 * the whole sensor. The IFE's init stream is the back camera's and has its own; another sensor has the IFE with this.
+	 */
+	bool shaded;
+	uint16_t shading[4][HAKIOS_CAMERA_SHADING_H][HAKIOS_CAMERA_SHADING_W];
 };
 static struct cam_sensor_tab sensor_tabs[4];
 static struct cam_sensor_tab *cam_cur = &sensor_tabs[0];
@@ -1783,7 +1789,6 @@ cci_dev_read(vm_offset_t cci, uint8_t slave, uint16_t reg, unsigned reg_bytes, u
  */
 #define AF_SLAVE        ((uint8_t)(strcmp(SENSOR->chip, "OV08A10") == 0 ? 0x0fu : 0x0cu))
 #define AF_OIS_SLAVE    0x24
-#define AF_EEPROM       0x50
 #define AF_START_CODE   400u
 #define AF_STEP         48u
 
@@ -1798,19 +1803,21 @@ cci_dev_read(vm_offset_t cci, uint8_t slave, uint16_t reg, unsigned reg_bytes, u
 #define OIS_REG_GYRO_X      0x0220u
 #define OIS_REG_GYRO_Y      0x0224u
 
-static bool af_eeprom_read;
 static bool af_ois_eeprom_read;
 static struct hakios_cam_rail ois_rail;
 static bool ois_rail_held;
 static bool ois_active;
-static char af_eeprom_hex[2 * 0x100 + 1] = "";
+static uint32_t cam_eeprom_at = UINT32_MAX;
+static char cam_eeprom_hex[2 * 0x700 + 24] = "";
 static char af_ois_eeprom_hex[2 * 0x100 + 1] = "";
 static char af_cal_str[128] = "";
 static char ois_status_str[96] = "idle";
 static uint32_t af_start_code = AF_START_CODE;
 SYSCTL_DECL(_kern_hakios);
-SYSCTL_STRING(_kern_hakios, OID_AUTO, cam_eeprom, CTLFLAG_RD | CTLFLAG_LOCKED, af_eeprom_hex, 0,
-    "the rear module EEPROM's first 256 bytes, hex");
+SYSCTL_UINT(_kern_hakios, OID_AUTO, cam_eeprom_at, CTLFLAG_RW | CTLFLAG_LOCKED, &cam_eeprom_at, 0,
+    "the next session's camera: read 0x700 bytes of its module's EEPROM from here (~0: read, or none)");
+SYSCTL_STRING(_kern_hakios, OID_AUTO, cam_eeprom, CTLFLAG_RD | CTLFLAG_LOCKED, cam_eeprom_hex, 0,
+    "what cam_eeprom_at read: the camera's chip, the place, hex");
 SYSCTL_STRING(_kern_hakios, OID_AUTO, cam_ois_eeprom, CTLFLAG_RD | CTLFLAG_LOCKED, af_ois_eeprom_hex, 0,
     "the rear LC898128 OIS flash 0x1c00 first 256 bytes, hex");
 SYSCTL_STRING(_kern_hakios, OID_AUTO, cam_af_cal, CTLFLAG_RD | CTLFLAG_LOCKED, af_cal_str, 0,
@@ -2083,22 +2090,30 @@ ois_park(vm_offset_t cci)
 	    (unsigned)ois_off, (unsigned)servo_off, err);
 }
 
+/*
+ * The module's EEPROM, for looking at: with kern.hakios.cam_eeprom_at set to a place in it, the next session of any
+ * camera reads 0x700 bytes from there into kern.hakios.cam_eeprom (some 0.1 s, once), after the camera's chip.
+ */
 static void
-af_read_eeprom(vm_offset_t cci)
+cam_read_eeprom(vm_offset_t cci)
 {
-	uint8_t data[0x100];
-	if (af_eeprom_read || strcmp(SENSOR->chip, "IMX789") != 0) {
+	const uint8_t slave = strcmp(SENSOR->chip, "IMX615") == 0 ? 0x54 : 0x50;
+	const uint32_t from = cam_eeprom_at;
+	uint8_t data[8];
+
+	if (from == UINT32_MAX) {
 		return;
 	}
-	af_eeprom_read = true;
-	for (unsigned at = 0; at < sizeof(data); at += 8) {
-		if (!cci_dev_read(cci, AF_EEPROM, (uint16_t)at, 2, &data[at], 8)) {
-			cam_log("cam_probe: focus: the EEPROM does not answer at %#x\n", at);
+	cam_eeprom_at = UINT32_MAX;
+	int n = snprintf(cam_eeprom_hex, sizeof(cam_eeprom_hex), "%s@%x:", SENSOR->chip, from & 0xffffu);
+	for (unsigned at = 0; at < 0x700; at += 8) {
+		if (!cci_dev_read(cci, slave, (uint16_t)(from + at), 2, data, 8)) {
+			cam_log("cam_probe: the %s's EEPROM does not answer at %#x\n", SENSOR->chip, from + at);
 			break;
 		}
-	}
-	for (unsigned i = 0; i < sizeof(data); i++) {
-		snprintf(af_eeprom_hex + 2 * i, 3, "%02x", data[i]);
+		for (unsigned i = 0; i < 8; i++) {
+			n += snprintf(cam_eeprom_hex + n, sizeof(cam_eeprom_hex) - (size_t)n, "%02x", data[i]);
+		}
 	}
 }
 
@@ -2111,7 +2126,6 @@ af_up(vm_offset_t cci)
 	if (SENSOR->focus_motor != HAKIOS_FOCUS_AK7377) {
 		return;
 	}
-	af_read_eeprom(cci);
 	if (!cci_dev_write(cci, AF_SLAVE, standby, 2)) {
 		cam_log("cam_probe: focus: the AK7377 does not answer: no focus in this session\n");
 		return;
@@ -2786,6 +2800,60 @@ static const uint32_t *cam_ife_init, *cam_ife_cdm, *cam_ife_cdm_fixups;
 #define IPP_RUP_AUP      (1u | 1u << 16)
 #define IPP_CFG0         0x802b2000u /* enable, DT RAW10, VC 0, decode format 2 (CSID2) */
 
+/*
+ * What the IFE's pixel path takes of the sensor's frame. The init stream is CamX's for the IMX789's 4000 x 3008 in BGGR
+ * order. A bigger frame is cut to that, a smaller one to 3264 x 2448, where the lens shading's blocks come out even; a
+ * frame in another order begins an odd column or line further in, so that what the IFE sees is BGGR.
+ */
+static struct {
+	uint32_t x, y, width, height;
+} ife_in;
+static uint32_t cam_ife_from = UINT32_MAX;      /* a test's: x | y << 16 (~0: as above) */
+static uint32_t cam_ife_core_cfg0;
+SYSCTL_DECL(_kern_hakios);
+SYSCTL_UINT(_kern_hakios, OID_AUTO, cam_ife_from, CTLFLAG_RW | CTLFLAG_LOCKED, &cam_ife_from, 0,
+    "where in another sensor's frame the IFE begins, x | y << 16, from the next session (~0: by its Bayer order)");
+SYSCTL_UINT(_kern_hakios, OID_AUTO, cam_ife_core_cfg0, CTLFLAG_RW | CTLFLAG_LOCKED, &cam_ife_core_cfg0, 0,
+    "the IFE's core_cfg_0 (0x24) for another sensor's frames, from the next session");
+
+/* (the whole of the init stream's own sensor: nothing of the stream is changed) */
+static bool
+ife_in_native(void)
+{
+	return ife_in.x == 0 && ife_in.y == 0 && ife_in.width == 4000 && ife_in.height == 3008;
+}
+
+static bool
+ife_in_choose(void)
+{
+	uint32_t width = RAW_WIDTH >= 4000 ? 4000 : 3264, height = width == 4000 ? 3008 : 2448;
+
+	if (RAW_WIDTH < width || RAW_HEIGHT < height) {
+		return false;
+	}
+	uint32_t x = ((RAW_WIDTH - width) / 2) & ~1u, y = ((RAW_HEIGHT - height) / 2) & ~1u;
+
+	/* 0 RGGB, 1 GRBG, 2 GBRG, 3 BGGR: bit 0 clear, the blue is a column further; bit 1 clear, a line */
+	if (!(cam_cur->bayer & 1)) {
+		x = x > 0 ? x - 1 : 1;
+	}
+	if (!(cam_cur->bayer & 2)) {
+		y = y > 0 ? y - 1 : 1;
+	}
+	if (cam_ife_from != UINT32_MAX && !(RAW_WIDTH == 4000 && RAW_HEIGHT == 3008)) {
+		x = cam_ife_from & 0xffff;
+		y = cam_ife_from >> 16;
+	}
+	if (x > RAW_WIDTH - width || y > RAW_HEIGHT - height) {
+		return false;
+	}
+	ife_in.x = x;
+	ife_in.y = y;
+	ife_in.width = width;
+	ife_in.height = height;
+	return true;
+}
+
 struct ife_capture_layout {
 	uint32_t width, height, stride, chroma_offset, slot_bytes, scratch_base, praw_base;
 	bool native;
@@ -2906,6 +2974,73 @@ struct ife_cdm {
 	bool idle;
 };
 
+/*
+ * The lens shading's blocks (0x4300's): 16 by 12 of them over the picture, in pairs of pixels. 4000 x 3008 has blocks of 126
+ * that begin 8 and 4 outside of it, 3264 x 2448 has 102 and begins at its corner.
+ */
+static uint32_t
+ife_shading_block(void)
+{
+	return ife_in.width == 4000 ? 126 : ife_in.width / 32;
+}
+
+/* The init stream's tables of lens shading replaced by the sensor's own: a word a point, R | Gr << 14, then B | Gb << 14. */
+static bool
+ife_cdm_shading(uint32_t *cmd)
+{
+	const uint32_t points = HAKIOS_CAMERA_SHADING_W * HAKIOS_CAMERA_SHADING_H, block = 2 * ife_shading_block();
+	const int32_t out_x = (int32_t)(16 * block - ife_in.width) / 2, out_y = (int32_t)(12 * block - ife_in.height) / 2;
+	const uint32_t *w = cam_ife_init, *end = cam_ife_init + cam_ife.init_words;
+	unsigned replaced = 0;
+
+	if (!cam_cur->shaded) {
+		return false;
+	}
+	while (end - w > 2) {
+		uint32_t kind = w[0] >> 24, count = w[0] & 0xffffff, reg = w[1] & 0xffffff, sel = w[1] >> 24;
+		const uint32_t *v = w + 2;
+
+		if (count > (uint32_t)(end - v)) {
+			break;
+		}
+		w = v + count;
+		if (kind != 2 || reg != 0x4308 || (sel != 1 && sel != 2) || count != points) {
+			continue;
+		}
+		uint32_t at = 0;
+		while (at + points <= cam_ife.cdm_words && memcmp(cam_ife_cdm + at, v, points * 4) != 0) {
+			at++;
+		}
+		if (at + points > cam_ife.cdm_words) {
+			break;
+		}
+		const unsigned colours[2] = { sel == 1 ? 0u : 3u, sel == 1 ? 1u : 2u };
+		for (uint32_t p = 0; p < points; p++) {
+			int32_t x = (int32_t)(p % HAKIOS_CAMERA_SHADING_W * block) - out_x + (int32_t)ife_in.x;
+			int32_t y = (int32_t)(p / HAKIOS_CAMERA_SHADING_W * block) - out_y + (int32_t)ife_in.y;
+			uint32_t gx = (uint32_t)MIN(MAX(x, 0), (int32_t)RAW_WIDTH - 1) * (HAKIOS_CAMERA_SHADING_W - 1) * 256 / RAW_WIDTH;
+			uint32_t gy = (uint32_t)MIN(MAX(y, 0), (int32_t)RAW_HEIGHT - 1) * (HAKIOS_CAMERA_SHADING_H - 1) * 256 / RAW_HEIGHT;
+			uint32_t value[2];
+
+			for (unsigned c = 0; c < 2; c++) {
+				const uint16_t (*t)[HAKIOS_CAMERA_SHADING_W] = cam_cur->shading[colours[c]];
+				uint32_t i = gx >> 8, j = gy >> 8, u = gx & 255, l = gy & 255;
+
+				value[c] = ((t[j][i] * (256 - u) + t[j][i + 1] * u) * (256 - l) +
+				    (t[j + 1][i] * (256 - u) + t[j + 1][i + 1] * u) * l + 32768) >> 16;
+				value[c] = MIN(value[c], 0x3fffu);
+			}
+			cmd[at + p] = value[0] | value[1] << 14;
+		}
+		replaced++;
+	}
+	if (replaced < 2) {
+		cam_log("cam_probe: ife: the init stream's lens shading not found (%u of 2)\n", replaced);
+		return false;
+	}
+	return true;
+}
+
 static bool
 ife_cdm_prepare(struct ife_cdm *cdm)
 {
@@ -2919,6 +3054,9 @@ ife_cdm_prepare(struct ife_cdm *cdm)
 	memcpy(cmd, cam_ife_cdm, (cam_ife.cdm_words * 4u));
 	for (unsigned i = 0; i < cam_ife.fixups; i++) {
 		cmd[cam_ife_cdm_fixups[i]] += CDM_IOVA;
+	}
+	if (!ife_in_native() && !ife_cdm_shading(cmd)) {
+		return false;
 	}
 	flush_dcache(cdm->kva, (unsigned)cdm->size, FALSE);
 	for (unsigned i = 0; i < sizeof(cdm_sids) / sizeof(cdm_sids[0]); i++) {
@@ -3423,8 +3561,8 @@ ife_scale_size(vm_offset_t ife, uint32_t out_w, uint32_t out_h)
 		vm_offset_t scale = ife + 0x9800 + 0x200 * c, crop = ife + 0x9c00 + 0x200 * c;
 		vm_offset_t downscale = ife + 0xa000 + 0x200 * c;
 		uint32_t width = out_w >> c, height = out_h >> c;
-		uint32_t phase_h = (uint32_t)(((uint64_t)RAW_WIDTH << 21) / width);
-		uint32_t phase_v = (uint32_t)(((uint64_t)RAW_HEIGHT << 21) / height);
+		uint32_t phase_h = (uint32_t)(((uint64_t)ife_in.width << 21) / width);
+		uint32_t phase_v = (uint32_t)(((uint64_t)ife_in.height << 21) / height);
 
 		write_reg(scale + 0x6c, (read_reg(scale + 0x6c) & 0xff000000u) | (phase_h & 0x00ffffffu));
 		write_reg(scale + 0x74, (read_reg(scale + 0x74) & 0xff000000u) | (phase_v & 0x00ffffffu));
@@ -3433,6 +3571,49 @@ ife_scale_size(vm_offset_t ife, uint32_t out_w, uint32_t out_h)
 		write_reg(downscale + 0x78, ((height / 4) << 16) | (width / 4));
 		write_reg(downscale + 0x7c, (height << 16) | width);
 	}
+}
+
+/* After the init stream: what in it says the size of the picture coming in, for another than 4000 x 3008. */
+static void
+ife_input_size(vm_offset_t ife)
+{
+	const uint32_t w = ife_in.width, h = ife_in.height, block = ife_shading_block(), half = block / 2;
+	/* the scalers to 640 x 480 (FD and its twin, whose output nothing takes) and FULL's: Y, then UV */
+	static const uint16_t scalers[] = { 0x7800, 0x8000, 0x9800 };
+
+	write_reg(ife + 0x24, cam_ife_core_cfg0);
+	if (w == 4000 && h == 3008) {
+		return;
+	}
+	write_reg(ife + 0x3d8c, h << 16 | w);
+	write_reg(ife + 0x5464, w - 1);
+	write_reg(ife + 0x5468, h - 1);
+	write_reg(ife + 0x5494, w / 2);          /* (the middle its noise and shading grow from: 1992, 1526 on the IMX789) */
+	write_reg(ife + 0x5498, h / 2);
+	write_reg(ife + 0x5b88, h / 8);
+	for (unsigned i = 0; i < sizeof(scalers) / sizeof(scalers[0]); i++) {
+		for (unsigned c = 0; c < 2; c++) {
+			vm_offset_t scale = ife + scalers[i] + 0x200 * c;
+
+			write_reg(scale + 0x68, (w - 1) << 16 | (h - 1));
+			if (scalers[i] != 0x7800) {
+				write_reg(scale + 0x7c, h - 1);
+				write_reg(scale + 0x80, w - 1);
+			}
+			if (scalers[i] != 0x9800) {
+				write_reg(scale + 0x6c, 0xc0000000u | (uint32_t)(((uint64_t)w << 21) / (FD_WIDTH >> c)));
+				write_reg(scale + 0x74, 0xc0000000u | (uint32_t)(((uint64_t)h << 21) / (FD_HEIGHT >> c)));
+			}
+		}
+	}
+	/* the lens shading's blocks and their halves, less one, with what divides by them; it begins at the corner */
+	write_reg(ife + 0x436c, (block - 1) << 16 | (block - 1));
+	write_reg(ife + 0x4370, ((1u << 19) / half) << 13 | (half - 1));
+	write_reg(ife + 0x4374, ((1u << 19) / half) << 13 | (half - 1));
+	write_reg(ife + 0x4378, 0);
+	write_reg(ife + 0x4380, (1u << 23) / block);
+	write_reg(ife + 0x4384, 0);
+	write_reg(ife + 0x4388, 0);
 }
 
 static void
@@ -3447,6 +3628,11 @@ ipp_configure(const struct sensor_hw *hw)
 	write_reg(hw->csid + CSID_IPP_CFG0, IPP_CFG0 & ~RDI_ENABLE);
 	for (unsigned i = 0; i < sizeof(ipp_words) / sizeof(ipp_words[0]); i++) {
 		write_reg(hw->csid + ipp_words[i].reg, ipp_words[i].value);
+	}
+	if (!ife_in_native()) {
+		write_reg(hw->csid + 0x35c, (ife_in.x + ife_in.width - 1) << 16 | ife_in.x);
+		write_reg(hw->csid + 0x360, (ife_in.y + ife_in.height - 1) << 16 | ife_in.y);
+		write_reg(hw->csid + 0x388, ife_in.height << 16 | ife_in.width);
 	}
 	write_reg(hw->csid + CSID_IPP_CTRL, 0);
 	write_reg(hw->csid + CSID_IPP_CFG0, IPP_CFG0);
@@ -4586,13 +4772,12 @@ stream_max_ring_size(void)
 {
 	vm_size_t max_size = 0;
 	unsigned count = hakios_board()->cameras.sensor_count;
-	unsigned back_idx = hakios_board()->cameras.darwin_sensor;
 	for (unsigned i = 0; i < count && i < 4; i++) {
 		if (!sensor_tabs[i].loaded) {
 			continue;
 		}
 		vm_size_t s = round_page((vm_size_t)STREAM_SLOTS * sensor_tabs[i].frame_bytes);
-		if (stream_ife_pref && i == back_idx) {
+		if (stream_ife_pref) {
 			uint32_t slot_b = MAX(stream_full.slot_bytes, stream_full_max_slot_bytes);
 			s += STREAM_SLOTS * slot_b + FD_SLOT_BYTES;
 		}
@@ -4699,6 +4884,7 @@ stream_session(struct stream_persist *ps)
 	step = "lens";
 	ois_up(p.hw.cci);
 	af_up(p.hw.cci);
+	cam_read_eeprom(p.hw.cci);
 	lck_mtx_lock(&stream_lock);
 	stream_ask.focus_pending = false;
 	lck_mtx_unlock(&stream_lock);
@@ -4720,7 +4906,10 @@ stream_session(struct stream_persist *ps)
 			goto out;
 		}
 		ife_pixel_configure(&p.hw);
-		if (stream_full.width != FULL_WIDTH || stream_full.height != FULL_HEIGHT) {
+		if (!ife_in_native()) {
+			ife_input_size(p.hw.ife);
+		}
+		if (!ife_in_native() || stream_full.width != FULL_WIDTH || stream_full.height != FULL_HEIGHT) {
 			ife_scale_size(p.hw.ife, stream_full.width, stream_full.height);
 		}
 		lck_mtx_lock(&stream_lock);
@@ -4994,6 +5183,7 @@ stream_acquire_slot(struct hakios_camera_frame *f, int *slot_out, vm_offset_t *a
 		f->preview_width = stream_full.width;
 		f->preview_height = stream_full.height;
 		f->preview_stride = stream_full.stride;
+		f->preview_from = ife_in.x | ife_in.y << 16;
 	}
 	*preview_out = stream_ring + STREAM_FULL_BASE + (vm_offset_t)b * stream_full.slot_bytes;
 	lck_mtx_unlock(&stream_lock);
@@ -5232,7 +5422,7 @@ stream_write_dev(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 		}
 		uint32_t w = c.a ? c.a : stream_full_default.width;
 		uint32_t h = c.b ? c.b : stream_full_default.height;
-		if (w < FULL_WIDTH || w > 4000u || h < FULL_HEIGHT || h > 3008u || (w & 15u) || (h & 7u)) {
+		if (!stream_ife || w < FULL_WIDTH || w > ife_in.width || h < FULL_HEIGHT || h > ife_in.height || (w & 15u) || (h & 7u)) {
 			return EINVAL;
 		}
 		struct ife_capture_layout candidate = ife_full_layout_size(w, h);
@@ -5252,6 +5442,40 @@ stream_write_dev(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 		wakeup(&stream_sequence);
 		thread_wakeup((event_t)&stream_irq.frames);
 		return 0;
+	}
+	case HAKIOS_CAMERA_IFE_SHADING: {
+		struct hakios_camera_shading *sh;
+		int error = ENOENT;
+
+		if (!stream_ife_pref) {
+			return ENOTSUP;
+		}
+		if (c.bytes != sizeof(*sh) || uio_resid(uio) < (user_ssize_t)sizeof(*sh)) {
+			return EINVAL;
+		}
+		sh = kalloc_data(sizeof(*sh), Z_WAITOK | Z_ZERO);
+		if (sh == NULL) {
+			return ENOMEM;
+		}
+		if (uiomove((caddr_t)sh, sizeof(*sh), uio) != 0) {
+			kfree_data(sh, sizeof(*sh));
+			return EFAULT;
+		}
+		sh->chip[sizeof(sh->chip) - 1] = 0;
+		lck_mtx_lock(&stream_lock);
+		for (unsigned i = 0; i < hakios_board()->cameras.sensor_count && i < 4; i++) {
+			/* (once a boot: a session reads it as it begins) */
+			if (strcasecmp(hakios_board()->cameras.sensors[i].chip, sh->chip) == 0 && sensor_tabs[i].loaded) {
+				if (!sensor_tabs[i].shaded) {
+					memcpy(sensor_tabs[i].shading, sh->gain, sizeof(sh->gain));
+					sensor_tabs[i].shaded = true;
+				}
+				error = 0;
+			}
+		}
+		lck_mtx_unlock(&stream_lock);
+		kfree_data(sh, sizeof(*sh));
+		return error;
 	}
 	case HAKIOS_CAMERA_FPS: {
 		uint32_t want = c.a >= 50u ? 60u : 30u;
@@ -5361,6 +5585,10 @@ stream_serve(bool from_probe)
 			stream_persist_release(&ps, true);
 			continue;
 		}
+		lck_mtx_lock(&stream_lock);
+		want_w = stream_target_full_w;          /* (a smaller sensor may have changed them) */
+		want_h = stream_target_full_h;
+		lck_mtx_unlock(&stream_lock);
 		if (cam_cur->has_60fps) {
 			bool hi = want_fps >= 50u;
 			cam_cur->mode_regs = hi ? cam_cur->mode60_regs : cam_cur->mode30_regs;
@@ -5704,8 +5932,13 @@ cam_select_sensor(unsigned idx)
 	if (!cam_wiring_sensor(idx)) {
 		return false;
 	}
-	stream_ife = stream_ife_pref && (idx == hakios_board()->cameras.darwin_sensor);
+	/* (every session chooses it anew -- stream_serve() --: another sensor has the IFE once it was given its lens shading) */
+	stream_ife = stream_ife_pref && ife_in_choose() && (idx == hakios_board()->cameras.darwin_sensor || cam_cur->shaded);
 	lck_mtx_lock(&stream_lock);
+	if (stream_ife && (stream_target_full_w > ife_in.width || stream_target_full_h > ife_in.height)) {
+		stream_target_full_w = stream_full_default.width;
+		stream_target_full_h = stream_full_default.height;
+	}
 	stream_ask.lines = STREAM_FRAME_LINES > STREAM_MARGIN ? STREAM_FRAME_LINES - STREAM_MARGIN : 2000u;
 	stream_ask.gain = STREAM_START_GAIN;
 	stream_ask.frame_lines = 0;

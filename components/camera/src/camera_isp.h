@@ -166,6 +166,10 @@ bool isp_lsc_from_flat(struct isp *isp, const struct hakios_camera_frame *f, con
 void isp_set_ccm(struct isp *isp, const float m[9]);
 /* the tuning in PATH (components/camera/tools/camtuning.py's) in place of the one there was: false, and none, if it is not one */
 bool isp_load_tuning(struct isp *isp, const char *path);
+
+/* a tuning's lens shading for a light, as the kernel takes it for the IFE; false: isp has no tuning */
+bool isp_shading_table(const struct isp *isp, float lux_index, float cct,
+    uint16_t gain[4][HAKIOS_CAMERA_SHADING_H][HAKIOS_CAMERA_SHADING_W]);
 /* the colour matrix and lens shading for a scene of this lux index and colour temperature, from the tuning */
 void isp_tune(struct isp *isp, float lux_index, float cct);
 /* the colour temperature the white balance is at, by the tuning's reference lights (0: there are none) */
