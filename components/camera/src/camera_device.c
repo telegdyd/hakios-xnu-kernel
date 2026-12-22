@@ -2056,19 +2056,6 @@ deliver(struct stream *s, struct output *out, const struct isp *isp, const struc
 			luma[i] = pf == PF_420V ? (uint8_t)(16 + (219 * v + 127) / 255) : (uint8_t)v;
 		}
 	}
-	/*
-	 * Front Camera preview is rotated 270 deg by BWPreviewStitcherNode (making IMX615 upright),
-	 * while BWPhotoEncoderNode tags Front StillImage with irot=3 / EXIF Orientation=6 (90 deg CW).
-	 * Rotating Front StillImage pixels 180 deg (turned = !turned) aligns StillImage with 90 deg CW
-	 * so 180 + 90 CW = 270 CW (upright, unmirrored) in every device orientation.
-	 */
-	struct isp still_isp;
-	const struct isp *render_isp = isp;
-	if (still && s->camera->front) {
-		still_isp = *isp;
-		still_isp.turned = !isp->turned;
-		render_isp = &still_isp;
-	}
 	uint8_t *shadow_y = NULL, *shadow_uv = NULL;
 	if (!use_preview && !still && out == &s->out[0] && (pf == PF_420V || pf == PF_420F) &&
 	    !(width & 1) && !(height & 1) &&
@@ -2089,7 +2076,7 @@ deliver(struct stream *s, struct output *out, const struct isp *isp, const struc
 			cpu_shadow_pf = pf;
 		}
 	}
-	struct render_job job = { .isp = render_isp, .f = f, .raw = raw, .pb = pb, .format = pf, .width = width, .height = height,
+	struct render_job job = { .isp = isp, .f = f, .raw = raw, .pb = pb, .format = pf, .width = width, .height = height,
 	    .pieces = height >= 48 ? 24 : 8, .still = still && pf != PF_BGRA, .letterbox = letterbox,
 	    .preview = use_preview ? preview : NULL, .preview_luma = remap ? luma : NULL,
 	    .preview_chroma = (use_preview && !from_shadow && pf == PF_420V) ? chroma_420v : NULL,
@@ -2819,18 +2806,15 @@ still_make(struct still_job *j)
 		say("the photograph: no memory to draw it in, given with the frames");
 		return false;
 	}
-	const bool front = j->to[0] != NULL && j->to[0]->camera->front;
 	uint64_t began = mach_absolute_time();
 	static mach_timebase_info_data_t tb;
 
-	/* (the front camera's is turned: see deliver(), which is told below to leave this one as it is) */
-	j->isp.turned = front ? !j->isp.turned : j->isp.turned;
 	dispatch_apply_f(24, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), j, still_piece);
 	if (tb.denom == 0) {
 		mach_timebase_info(&tb);
 	}
 	say("the photograph: drawn by the processors in %.0f ms", (double)(mach_absolute_time() - began) * tb.numer / tb.denom / 1e6);
-	j->made_isp.turned = front;
+	j->made_isp.turned = false;
 	j->made_isp.zoom = 1;
 	j->made_isp.digital = 1;
 	j->made_f = j->frame;
@@ -3254,6 +3238,15 @@ worker(void *context)
 			}
 		}
 		memcpy(window, s->af_window, sizeof(window));
+		if (f->upside_down) {
+			/* (it is a place in the picture as given, turned half round; what is measured is the sensor's) */
+			const float *w = s->af_window;
+
+			window[0] = 1 - w[2];
+			window[1] = 1 - w[3];
+			window[2] = 1 - w[0];
+			window[3] = 1 - w[1];
+		}
 		bool af_now = s->af_now, af_locked = s->af_locked, ae_locked = s->ae_locked, ae_spot = s->ae_spot;
 		s->af_now = false;
 		struct exposure_bias requested_bias = s->exposure_bias;
