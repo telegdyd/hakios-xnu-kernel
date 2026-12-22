@@ -826,6 +826,112 @@ static ScreenPlanes gScreen;
 static LCK_SPIN_DECLARE(gScreenLock, &gFrameHistoryGroup);
 
 /*
+ * sysctl kern.hakios.fb_sample="X Y X Y ..." (root; up to four points, in ten-thousandths of the picture; "" stops): those
+ * pixels of every frame, for something that flickers. A screencap takes a second and more, hundreds of frames. Read, it
+ * gives the last frames oldest first, a line each: the milliseconds since the frame before, the memory it was in and the
+ * pixels as they lie there (ARGB; a video under the frame shows where A is not ff). A frame is read as the next one takes
+ * its place: whatever drew it is done by then.
+ */
+#define SAMPLE_POINTS           4
+#define SAMPLE_FRAMES           80
+struct FrameSample {
+	uint64_t when;
+	uint32_t memory, pixel[SAMPLE_POINTS];
+};
+static uint32_t gSamplePoints, gSampleAt[SAMPLE_POINTS][2], gSampleNext;
+static FrameSample gSamples[SAMPLE_FRAMES];
+
+/* the frame shown until now; with gScreenLock held */
+static void
+sampleScreen(const ScreenPlanes & p)
+{
+	if (gSamplePoints == 0 || p.frame == NULL || p.width == 0 || p.height == 0) {
+		return;
+	}
+	FrameSample & s = gSamples[gSampleNext++ % SAMPLE_FRAMES];
+
+	s.when = mach_absolute_time();
+	s.memory = (uint32_t) ((uintptr_t) p.frame >> 12);
+	for (uint32_t i = 0; i < gSamplePoints; i++) {
+		s.pixel[i] = *(const volatile uint32_t *) (p.frame + (size_t) (gSampleAt[i][1] * p.height / 10000) * p.pitch +
+		    (size_t) (gSampleAt[i][0] * p.width / 10000) * 4);
+	}
+}
+
+static int
+sysctl_fb_sample SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	const size_t capacity = 4000;
+	char points[64] = "";
+
+	if (suser(kauth_cred_get(), NULL) != 0) {
+		return EPERM;
+	}
+	if (req->newptr != USER_ADDR_NULL) {
+		uint32_t at[SAMPLE_POINTS][2], n = 0;
+		int error = req->newlen < sizeof(points) ? SYSCTL_IN(req, points, req->newlen) : EINVAL;
+
+		if (error != 0) {
+			return error;
+		}
+		for (const char * c = points; n < SAMPLE_POINTS && sscanf(c, "%u %u", &at[n][0], &at[n][1]) == 2; n++) {
+			if (at[n][0] >= 10000 || at[n][1] >= 10000) {
+				return EINVAL;
+			}
+			for (int numbers = 0; numbers < 2; numbers++) {
+				while (*c == ' ') {
+					c++;
+				}
+				while (*c >= '0' && *c <= '9') {
+					c++;
+				}
+			}
+		}
+		lck_spin_lock(&gScreenLock);
+		memcpy(gSampleAt, at, sizeof(at[0]) * n);
+		gSamplePoints = n;
+		gSampleNext = 0;
+		lck_spin_unlock(&gScreenLock);
+		return 0;
+	}
+	FrameSample * samples = (FrameSample *) IOMallocData(sizeof(gSamples));
+	char * text = (char *) IOMallocData(capacity);
+	if (samples == NULL || text == NULL) {
+		if (samples != NULL) {
+			IOFreeData(samples, sizeof(gSamples));
+		}
+		if (text != NULL) {
+			IOFreeData(text, capacity);
+		}
+		return ENOMEM;
+	}
+	lck_spin_lock(&gScreenLock);
+	memcpy(samples, gSamples, sizeof(gSamples));
+	uint32_t next = gSampleNext, count = gSamplePoints;
+	lck_spin_unlock(&gScreenLock);
+	size_t used = 0;
+	uint64_t before = 0;
+	text[0] = 0;
+	for (uint32_t i = next > SAMPLE_FRAMES ? next - SAMPLE_FRAMES : 0; i < next && used + 64 < capacity; i++) {
+		const FrameSample & f = samples[i % SAMPLE_FRAMES];
+
+		used += (size_t) scnprintf(text + used, capacity - used, "%llu %x", before ? micros(f.when - before) / 1000 : 0, f.memory);
+		for (uint32_t k = 0; k < count; k++) {
+			used += (size_t) scnprintf(text + used, capacity - used, " %08x", f.pixel[k]);
+		}
+		used += (size_t) scnprintf(text + used, capacity - used, "\n");
+		before = f.when;
+	}
+	int error = SYSCTL_OUT(req, text, used + 1);
+	IOFreeData(samples, sizeof(gSamples));
+	IOFreeData(text, capacity);
+	return error;
+}
+SYSCTL_PROC(_kern_hakios, OID_AUTO, fb_sample, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, sysctl_fb_sample, "A",
+    "\"X Y ...\": pixels of every frame at up to four points (ten-thousandths of the picture), read back as the last frames'");
+
+/*
  * Whether a layer the window server detaches to the display (an app's full-screen Metal layer under its frame, a video)
  * is put together by the GPU and the display controller here (fb_gpu on a board with display-flip): 1, and libhakios
  * leaves CoreAnimation's detached layers on; 0, the processors would blend them, and it turns them off
@@ -3973,6 +4079,7 @@ IOMobileFramebuffer::publishScreen(int buffer, MiniIOSurface * surface)
 		p.full = f.full;
 	}
 	lck_spin_lock(&gScreenLock);
+	sampleScreen(gScreen);
 	gScreen = p;
 	lck_spin_unlock(&gScreenLock);
 }
