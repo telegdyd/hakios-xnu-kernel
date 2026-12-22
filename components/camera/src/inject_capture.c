@@ -788,6 +788,78 @@ stitcher_do_rot(id self, SEL sel, void *session, CVPixelBufferRef src, ci_rect s
 }
 
 /*
+ * -[BWGraph start:] prepares some of its nodes on a thread of its own while the sources start, and waits for none of
+ * them: a sensor that starts takes longer than that. Here a mode switch's first frame can be there within 50 ms, before
+ * BWPreviewStitcherNode is prepared. The node then takes its prepared renderer, none yet, for its live one, and
+ * gives buffers nobody drew (YCbCr zeros: a green preview) until the graph stops. So the first frame waits for it.
+ */
+typedef void (*prepare_fn)(id, SEL);
+typedef void (*became_live_fn)(id, SEL, long long, id, id);
+static prepare_fn original_stitcher_prepare;
+static became_live_fn original_stitcher_became_live;
+static Ivar stitcher_live, stitcher_prepared;
+static pthread_mutex_t stitcher_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t stitcher_ready = PTHREAD_COND_INITIALIZER;
+static int stitchers_preparing;
+
+static void
+stitcher_prepare(id self, SEL sel)
+{
+	pthread_mutex_lock(&stitcher_lock);
+	stitchers_preparing++;
+	pthread_mutex_unlock(&stitcher_lock);
+	original_stitcher_prepare(self, sel);
+	pthread_mutex_lock(&stitcher_lock);
+	stitchers_preparing--;
+	pthread_cond_broadcast(&stitcher_ready);
+	pthread_mutex_unlock(&stitcher_lock);
+}
+
+static void
+stitcher_became_live(id self, SEL sel, long long configuration, id format, id input)
+{
+	struct timespec left = { 1, 0 };
+	bool late = false;
+
+	pthread_mutex_lock(&stitcher_lock);
+	while (stitchers_preparing > 0 ||
+	    (object_getIvar(self, stitcher_live) == nil && object_getIvar(self, stitcher_prepared) == nil)) {
+		late = true;
+		if (pthread_cond_timedwait_relative_np(&stitcher_ready, &stitcher_lock, &left) != 0) {
+			say("hakios: cameracaptured: the preview stitcher is not prepared after a second\n");
+			break;
+		}
+	}
+	pthread_mutex_unlock(&stitcher_lock);
+	if (late) {
+		say("hakios: cameracaptured: the first frame waited for the preview stitcher\n");
+	}
+	original_stitcher_became_live(self, sel, configuration, format, input);
+}
+
+static void
+stitcher_waits(void)
+{
+	Class cls = objc_getClass("BWPreviewStitcherNode");
+	IMP was;
+
+	stitcher_live = cls ? class_getInstanceVariable(cls, "_liveRenderer") : NULL;
+	stitcher_prepared = cls ? class_getInstanceVariable(cls, "_preparedRenderer") : NULL;
+	if (stitcher_live == NULL || stitcher_prepared == NULL) {
+		say("hakios: cameracaptured: no renderers in BWPreviewStitcherNode: left alone\n");
+		return;
+	}
+	/* (each original is there before its replacement can be called: no graph is made yet) */
+	if (replace("BWPreviewStitcherNode", "prepareForCurrentConfigurationToBecomeLive", "v@:", (IMP)stitcher_prepare, &was)) {
+		original_stitcher_prepare = (prepare_fn)was;
+		if (replace("BWPreviewStitcherNode", "configurationWithID:updatedFormat:didBecomeLiveForInput:", "v@:q@@",
+		    (IMP)stitcher_became_live, &was)) {
+			original_stitcher_became_live = (became_live_fn)was;
+		}
+	}
+}
+
+/*
  * In BackWideDual, BWCrossoverNode joins the Wide and SuperWide inputs before BWFanOutNode /
  * BWPreviewStitcherNode. Because our single-sensor worker only streams the active lens at a time,
  * BWCrossoverNode's default implementation holds/drops frames waiting on the inactive stream; pass
@@ -1003,6 +1075,7 @@ camera_init(void)
 	    "i@:^{}^{}{}^{}{}B", (IMP)stitcher_do_rot, &was)) {
 		orig_do_rot = (do_rot_fn)was;
 	}
+	stitcher_waits();
 	if (replace("BWNodeOutput", "emitSampleBuffer:", "v@:^{}", (IMP)emit_sample_buffer, &was)) {
 		original_emit = (emit_fn)was;
 	}
