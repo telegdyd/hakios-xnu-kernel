@@ -17,6 +17,7 @@
 #include <arm/caches_internal.h>
 #include <kern/clock.h>
 #include <kern/locks.h>
+#include <kern/sched_prim.h>
 #include <kern/thread.h>
 #include <libkern/libkern.h>
 #include <sys/conf.h>
