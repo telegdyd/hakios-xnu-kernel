@@ -50,9 +50,7 @@ struct hakios_camera_frame {
 	/* (camera-sm8450) a full-range NV12 picture after the RAW10 bytes, Y then UV with the same stride; 0 x 0: none.
 	 * The rest of the header is true of both. */
 	uint32_t        preview_width, preview_height, preview_stride;
-	/* where in the frame that picture begins, x | y << 16: it goes on to as far from the other side, or one less where
-	 * it begins at an odd column or line */
-	uint32_t        preview_from;
+	uint32_t        reserved;
 };
 
 #define HAKIOS_CAMERA_NO_FOCUS 0xffffffffu

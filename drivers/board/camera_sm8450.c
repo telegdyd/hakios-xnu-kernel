@@ -2864,18 +2864,14 @@ static const uint32_t *cam_ife_init, *cam_ife_cdm, *cam_ife_cdm_fixups;
 #define IPP_CFG0         0x802b2000u /* enable, DT RAW10, VC 0, decode format 2 (CSID2) */
 
 /*
- * What the IFE's pixel path takes of the sensor's frame. The init stream is CamX's for the IMX789's 4000 x 3008 in BGGR
- * order. A bigger frame is cut to that, a smaller one to 3264 x 2448, where the lens shading's blocks come out even; a
- * frame in another order begins an odd column or line further in, so that what the IFE sees is BGGR.
+ * The sensor's frame, all of it, is the IFE's: with the CSID's crop of its pixel path anywhere inside of the frame the IFE
+ * never took a line, whatever size it was told (2026-12-22). The init stream is CamX's for the IMX789's 4000 x 3008.
  */
 static struct {
-	uint32_t x, y, width, height;
+	uint32_t width, height;
 } ife_in;
-static uint32_t cam_ife_from = UINT32_MAX;      /* a test's: x | y << 16 (~0: as above) */
 static uint32_t cam_ife_core_cfg0;
 SYSCTL_DECL(_kern_hakios);
-SYSCTL_UINT(_kern_hakios, OID_AUTO, cam_ife_from, CTLFLAG_RW | CTLFLAG_LOCKED, &cam_ife_from, 0,
-    "where in another sensor's frame the IFE begins, x | y << 16, from the next session (~0: by its Bayer order)");
 SYSCTL_UINT(_kern_hakios, OID_AUTO, cam_ife_core_cfg0, CTLFLAG_RW | CTLFLAG_LOCKED, &cam_ife_core_cfg0, 0,
     "the IFE's core_cfg_0 (0x24) for another sensor's frames, from the next session");
 /* A test's: registers written last before the pixel path starts, and read when it gives no frame: "c310=17242 i24=0", "c38c i5c" */
@@ -2886,43 +2882,24 @@ SYSCTL_STRING(_kern_hakios, OID_AUTO, cam_ife_patch, CTLFLAG_RW | CTLFLAG_LOCKED
 SYSCTL_STRING(_kern_hakios, OID_AUTO, cam_ife_peek, CTLFLAG_RW | CTLFLAG_LOCKED, cam_ife_peek, sizeof(cam_ife_peek),
     "registers logged when an IFE session gives no frame (hex; c: CSID, i: IFE): c38c i5c");
 SYSCTL_UINT(_kern_hakios, OID_AUTO, cam_ife_skip, CTLFLAG_RW | CTLFLAG_LOCKED, &cam_ife_skip, 0,
-    "another sensor's IFE session goes without: 1 its lens shading, 2 the input's size, 4 the scaler's size, 8 the crop");
+    "another sensor's IFE session goes without: 1 its lens shading, 2 the input's size, 4 the scaler's size");
 
 /* (the whole of the init stream's own sensor: nothing of the stream is changed) */
 static bool
 ife_in_native(void)
 {
-	return ife_in.x == 0 && ife_in.y == 0 && ife_in.width == 4000 && ife_in.height == 3008;
+	return ife_in.width == 4000 && ife_in.height == 3008;
 }
 
 static bool
 ife_in_choose(void)
 {
-	uint32_t width = RAW_WIDTH >= 4000 ? 4000 : 3264, height = width == 4000 ? 3008 : 2448;
-
-	if (RAW_WIDTH < width || RAW_HEIGHT < height) {
+	/* (more than the init stream's 16 by 12 blocks of lens shading, or its curves' middle, were made for) */
+	if (RAW_WIDTH > 4096 || RAW_HEIGHT > 3072 || (RAW_WIDTH & 15) != 0 || (RAW_HEIGHT & 7) != 0) {
 		return false;
 	}
-	uint32_t x = ((RAW_WIDTH - width) / 2) & ~1u, y = ((RAW_HEIGHT - height) / 2) & ~1u;
-
-	/* 0 RGGB, 1 GRBG, 2 GBRG, 3 BGGR: bit 0 clear, the blue is a column further; bit 1 clear, a line */
-	if (!(cam_cur->bayer & 1)) {
-		x = x > 0 ? x - 1 : 1;
-	}
-	if (!(cam_cur->bayer & 2)) {
-		y = y > 0 ? y - 1 : 1;
-	}
-	if (cam_ife_from != UINT32_MAX && !(RAW_WIDTH == 4000 && RAW_HEIGHT == 3008)) {
-		x = cam_ife_from & 0xffff;
-		y = cam_ife_from >> 16;
-	}
-	if (x > RAW_WIDTH - width || y > RAW_HEIGHT - height) {
-		return false;
-	}
-	ife_in.x = x;
-	ife_in.y = y;
-	ife_in.width = width;
-	ife_in.height = height;
+	ife_in.width = RAW_WIDTH;
+	ife_in.height = RAW_HEIGHT;
 	return true;
 }
 
@@ -3047,13 +3024,13 @@ struct ife_cdm {
 };
 
 /*
- * The lens shading's blocks (0x4300's): 16 by 12 of them over the picture, in pairs of pixels. 4000 x 3008 has blocks of 126
- * that begin 8 and 4 outside of it, 3264 x 2448 has 102 and begins at its corner.
+ * The lens shading's blocks (0x4300's): 16 by 12 of them over the picture, in pairs of pixels, an even number of them a
+ * side. 4000 x 3008 has 126, that begin 8 and 4 outside of it; another size's begin at its corner.
  */
 static uint32_t
 ife_shading_block(void)
 {
-	return ife_in.width == 4000 ? 126 : ife_in.width / 32;
+	return (MAX((ife_in.width + 31) / 32, (ife_in.height + 23) / 24) + 1) & ~1u;
 }
 
 /* The init stream's tables of lens shading replaced by the sensor's own: a word a point, R | Gr << 14, then B | Gb << 14. */
@@ -3061,7 +3038,6 @@ static bool
 ife_cdm_shading(uint32_t *cmd)
 {
 	const uint32_t points = HAKIOS_CAMERA_SHADING_W * HAKIOS_CAMERA_SHADING_H, block = 2 * ife_shading_block();
-	const int32_t out_x = (int32_t)(16 * block - ife_in.width) / 2, out_y = (int32_t)(12 * block - ife_in.height) / 2;
 	const uint32_t *w = cam_ife_init, *end = cam_ife_init + cam_ife.init_words;
 	unsigned replaced = 0;
 
@@ -3088,8 +3064,8 @@ ife_cdm_shading(uint32_t *cmd)
 		}
 		const unsigned colours[2] = { sel == 1 ? 0u : 3u, sel == 1 ? 1u : 2u };
 		for (uint32_t p = 0; p < points; p++) {
-			int32_t x = (int32_t)(p % HAKIOS_CAMERA_SHADING_W * block) - out_x + (int32_t)ife_in.x;
-			int32_t y = (int32_t)(p / HAKIOS_CAMERA_SHADING_W * block) - out_y + (int32_t)ife_in.y;
+			int32_t x = (int32_t)(p % HAKIOS_CAMERA_SHADING_W * block);
+			int32_t y = (int32_t)(p / HAKIOS_CAMERA_SHADING_W * block);
 			uint32_t gx = (uint32_t)MIN(MAX(x, 0), (int32_t)RAW_WIDTH - 1) * (HAKIOS_CAMERA_SHADING_W - 1) * 256 / RAW_WIDTH;
 			uint32_t gy = (uint32_t)MIN(MAX(y, 0), (int32_t)RAW_HEIGHT - 1) * (HAKIOS_CAMERA_SHADING_H - 1) * 256 / RAW_HEIGHT;
 			uint32_t value[2];
@@ -3654,9 +3630,6 @@ ife_input_size(vm_offset_t ife)
 	static const uint16_t scalers[] = { 0x7800, 0x8000, 0x9800 };
 
 	write_reg(ife + 0x24, cam_ife_core_cfg0);
-	if (w == 4000 && h == 3008) {
-		return;
-	}
 	write_reg(ife + 0x3d8c, h << 16 | w);
 	write_reg(ife + 0x5464, w - 1);
 	write_reg(ife + 0x5468, h - 1);
@@ -3732,9 +3705,9 @@ ipp_configure(const struct sensor_hw *hw)
 	for (unsigned i = 0; i < sizeof(ipp_words) / sizeof(ipp_words[0]); i++) {
 		write_reg(hw->csid + ipp_words[i].reg, ipp_words[i].value);
 	}
-	if (!ife_in_native() && !(cam_ife_skip & 8)) {
-		write_reg(hw->csid + 0x35c, (ife_in.x + ife_in.width - 1) << 16 | ife_in.x);
-		write_reg(hw->csid + 0x360, (ife_in.y + ife_in.height - 1) << 16 | ife_in.y);
+	if (!ife_in_native()) {
+		write_reg(hw->csid + 0x35c, (ife_in.width - 1) << 16);
+		write_reg(hw->csid + 0x360, (ife_in.height - 1) << 16);
 		write_reg(hw->csid + 0x388, ife_in.height << 16 | ife_in.width);
 	}
 	write_reg(hw->csid + CSID_IPP_CTRL, 0);
@@ -5296,7 +5269,6 @@ stream_acquire_slot(struct hakios_camera_frame *f, int *slot_out, vm_offset_t *a
 		f->preview_width = stream_full.width;
 		f->preview_height = stream_full.height;
 		f->preview_stride = stream_full.stride;
-		f->preview_from = ife_in.x | ife_in.y << 16;
 	}
 	*preview_out = stream_ring + STREAM_FULL_BASE + (vm_offset_t)b * stream_full.slot_bytes;
 	lck_mtx_unlock(&stream_lock);
