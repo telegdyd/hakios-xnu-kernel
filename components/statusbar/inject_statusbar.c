@@ -4,6 +4,9 @@
  * Darwin 27's live status bar uses STUIStatusBarVisualProvider, not UIKit's
  * retained _UIStatusBarVisualProvider classes. Both use leadingCenteringOffset.
  * Keep native layout and apply the offset once across superclass calls.
+ * The trailing side (battery, Wi-Fi) stays where it is: iOS makes its inset, trailingCenteringEdgeInset, from the
+ * leading one plus trailingCenteringOffset, so the shift is left out while that is worked out. (Not taken off
+ * trailingCenteringOffset: expandedEdgeInsets, Control Center's, adds that to its left inset.)
  */
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/IOKitLib.h>
@@ -29,7 +32,13 @@ static const char *const providers[] = {
 	"STUIStatusBarVisualProvider_Split1284_Wide",
 };
 
-static __thread int depth;      /* > 0 inside a hooked metric: a call to the superclass's is not shifted again */
+/* The classes whose own trailingCenteringEdgeInset reads the leading inset (24B119) */
+static const char *const trailing_providers[] = {
+	"_UIStatusBarVisualProvider_FixedSplit", "STUIStatusBarVisualProvider_FixedSplit",
+};
+
+static __thread int depth;      /* > 0 inside a hooked metric: a call to the superclass's is not shifted again, nor
+                                 * one made for the trailing side */
 
 /* The points this board's status bar is shifted by: its row of the generated table, by the name the
  * loader put in /chosen/darwin-board. 0 for a board that is not there or asks for none. */
@@ -75,7 +84,8 @@ statusbar26_init(void)
 {
 	SEL sel = sel_registerName("leadingCenteringOffset");
 	const double shift = leading_shift();
-	unsigned hooked = 0;
+	SEL trailing_sel = sel_registerName("trailingCenteringEdgeInset");
+	unsigned hooked = 0, trailing = 0;
 
 	if (shift <= 0) return;
 	for (size_t i = 0; i < sizeof(providers) / sizeof(providers[0]); i++) {
@@ -94,10 +104,27 @@ statusbar26_init(void)
 		method_setImplementation(method, imp_implementationWithBlock((id)(void *)shifted));
 		hooked++;
 	}
+	for (size_t i = 0; i < sizeof(trailing_providers) / sizeof(trailing_providers[0]); i++) {
+		Class cls = objc_getClass(trailing_providers[i]);
+		Method method = cls ? class_getInstanceMethod(cls, trailing_sel) : NULL;
+		const char *types = method ? method_getTypeEncoding(method) : NULL;
+
+		if (types == NULL || strcmp(types, "d16@0:8") != 0) continue;
+		double (*original)(id, SEL) = (double (*)(id, SEL))method_getImplementation(method);
+		double (^unshifted)(id) = ^double (id self) {
+			depth++;
+			double inset = original(self, trailing_sel);
+			depth--;
+			return inset;
+		};
+		method_setImplementation(method, imp_implementationWithBlock((id)(void *)unshifted));
+		trailing++;
+	}
 	int fd = open("/dev/console", O_WRONLY | O_NOCTTY);
 	if (fd >= 0) {
-		dprintf(fd, "hakios: statusbar %s[%d]: leading metric +%.0f pt in %u UIKit/StatusKitUI providers\n",
-		    getprogname(), getpid(), shift, hooked);
+		dprintf(fd, "hakios: statusbar %s[%d]: leading metric +%.0f pt in %u UIKit/StatusKitUI providers, "
+		    "trailing side kept in %u\n",
+		    getprogname(), getpid(), shift, hooked, trailing);
 		close(fd);
 	}
 }
