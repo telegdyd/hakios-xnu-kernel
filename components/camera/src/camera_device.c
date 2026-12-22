@@ -58,6 +58,7 @@
 #include <arm_neon.h>
 #endif
 #include "camera_isp.h"
+#include "camera_merge.h"
 #include "camera_tap.h"
 
 void hakios_camera_say(const char *format, ...) __attribute__((format(printf, 1, 2)));
@@ -2893,6 +2894,9 @@ flash_after(struct flash *fl, struct stream *active, struct stream *other, const
  *
  * CMCapture ends a photograph only after STILL_PICTURES of them (with one, the next shutter waited for ever) and saves
  * the first. That one is made; the others are the same picture, each with the time and the metadata of a later frame.
+ *
+ * In the dark that picture is of several frames (camera_merge.c): the one wanted, and those that come after it with the
+ * same exposure, 33 ms each. The first is the picture; the others take its noise away.
  */
 #define STILL_WIDTH     4032
 #define STILL_HEIGHT    3024
@@ -2908,6 +2912,8 @@ struct still_job {
 	struct hakios_camera_frame frame;
 	uint8_t         *raw;
 	size_t          capacity;
+	uint8_t         *more[MERGE_MAX - 1]; /* the frames after it, for the merge; kept for the one photograph */
+	int             burst, have, passed; /* frames the photograph is to be of, those here, those that came */
 	uint8_t         *drawn;         /* the processors' picture */
 	const uint8_t   *made;          /* the last picture's NV12 (the ICP's, or drawn), none: NULL ... */
 	struct hakios_camera_frame made_f; /* ... its shape and its frame ... */
@@ -2926,10 +2932,70 @@ still_piece(void *context, size_t i)
 	    STILL_WIDTH, STILL_WIDTH, STILL_HEIGHT, (uint32_t)i * rows, ((uint32_t)i + 1) * rows, false);
 }
 
+static void
+still_each(size_t n, void *context, void (*run)(void *, size_t))
+{
+	dispatch_apply_f(n, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), context, run);
+}
+
+static double
+still_ms(uint64_t since)
+{
+	static mach_timebase_info_data_t tb;
+
+	if (tb.denom == 0) {
+		mach_timebase_info(&tb);
+	}
+	return (double)(mach_absolute_time() - since) * tb.numer / tb.denom / 1e6;
+}
+
+/* how many frames a photograph is to be of: by the gain, which is what its noise grows with */
+static int
+still_burst(const struct isp *isp, const struct hakios_camera_frame *f)
+{
+	const float gain = f->gain_unity != 0 ? (float)f->gain / f->gain_unity * isp->digital : 1;
+
+	return f->format != 1 || gain < 3 ? 1 : gain < 8 ? 4 : 6;
+}
+
+/* the frames in hand made one, in raw */
+static void
+still_merge(struct still_job *j)
+{
+	uint8_t *raw[MERGE_MAX] = { j->raw };
+	/* (gain the picture is to get anyway, given before the merged values are cut to 10 bits again) */
+	const float lift = fminf(4, fmaxf(1, j->isp.digital));
+	const uint64_t began = mach_absolute_time();
+
+	for (int i = 1; i < j->have; i++) {
+		raw[i] = j->more[i - 1];
+	}
+	const float light = merge_raw(&j->frame, raw, j->have, lift, still_each);
+	if (light > 0) {
+		j->isp.digital /= lift;
+	}
+	say("the photograph: %d frames made one in %.0f ms, the light of %.1f (gain %.1fx, digital %.2fx)", j->have, still_ms(began),
+	    light, (double)j->frame.gain / j->frame.gain_unity, light > 0 ? j->isp.digital * lift : j->isp.digital);
+}
+
+static void
+still_drop_more(struct still_job *j)
+{
+	for (int i = 0; i < MERGE_MAX - 1; i++) {
+		free(j->more[i]);
+		j->more[i] = NULL;
+	}
+	j->have = 0;
+}
+
 /* the frame in hand made a picture (made, made_f, made_isp): false without one */
 static bool
 still_make(struct still_job *j)
 {
+	if (j->have > 1) {
+		still_merge(j);
+	}
+	still_drop_more(j);
 	j->made_isp = j->isp;
 	j->isp.zoom = 1;                /* (the whole of the sensor; made_isp keeps the zoom for deliver()) */
 	if (j->icp) {
@@ -2942,13 +3008,9 @@ still_make(struct still_job *j)
 		return false;
 	}
 	uint64_t began = mach_absolute_time();
-	static mach_timebase_info_data_t tb;
 
 	dispatch_apply_f(24, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), j, still_piece);
-	if (tb.denom == 0) {
-		mach_timebase_info(&tb);
-	}
-	say("the photograph: drawn by the processors in %.0f ms", (double)(mach_absolute_time() - began) * tb.numer / tb.denom / 1e6);
+	say("the photograph: drawn by the processors in %.0f ms", still_ms(began));
 	j->made_isp.turned = false;
 	j->made_isp.digital = 1;
 	j->made_f = j->frame;
@@ -3056,10 +3118,27 @@ still_first(unsigned wanted)
 /* a frame for the thread, which has none in hand (still_busy()) */
 static void
 still_submit(struct still_job *j, const struct isp *isp, const struct hakios_camera_frame *f, const uint8_t *raw,
-    bool icp, bool first, struct stream *const to[2], const CFDictionaryRef metadata[2])
+    bool icp, bool first, int burst, struct stream *const to[2], const CFDictionaryRef metadata[2])
 {
 	size_t bytes = (size_t)f->stride * f->height;
 
+	/* (the thread has nothing in hand and waits for busy: what is gathered is the worker's until then) */
+	if (first && j->have > 0 && f->sensor == j->frame.sensor && f->stride == j->frame.stride && f->height == j->frame.height) {
+		if (f->exposure_lines == j->frame.exposure_lines && f->gain == j->frame.gain) {
+			uint8_t **more = &j->more[j->have - 1];
+
+			if (*more != NULL || (*more = malloc(bytes)) != NULL) {
+				memcpy(*more, raw, bytes);
+				j->have++;
+			}
+		}
+		/* (one of another exposure is passed over, and a few of them end it) */
+		if (++j->passed < j->burst + 3 && j->have < j->burst) {
+			return;
+		}
+		goto give;
+	}
+	j->have = 0;
 	if (j->capacity < bytes) {
 		free(j->raw);
 		j->raw = malloc(bytes);
@@ -3084,6 +3163,19 @@ still_submit(struct still_job *j, const struct isp *isp, const struct hakios_cam
 		j->isp = *isp;
 		j->frame = *f;
 		j->icp = icp;
+		j->burst = burst;
+		j->have = j->passed = 1;
+		if (burst > 1) {
+			pthread_mutex_unlock(&j->lock);
+			return;
+		}
+	}
+	pthread_mutex_unlock(&j->lock);
+give:
+	pthread_mutex_lock(&j->lock);
+	if (!j->again) {                /* (the picture is given with the time of its last frame) */
+		j->frame.sequence = f->sequence;
+		j->frame.time = f->time;
 	}
 	for (int i = 0; i < 2; i++) {
 		j->to[i] = to[i];
@@ -3104,6 +3196,7 @@ still_end(struct still_job *j)
 	if (j->started) {
 		pthread_join(j->thread, NULL);
 	}
+	still_drop_more(j);
 	free(j->raw);
 	free(j->drawn);
 }
@@ -3556,12 +3649,14 @@ worker(void *context)
 			pthread_mutex_lock(&still_job.lock);
 			still_job.failed = false;
 			pthread_mutex_unlock(&still_job.lock);
+			still_drop_more(&still_job);    /* (a photograph given up while its frames were gathered) */
 		} else if (beside && got_raw && wanted + other_wanted > 0 && !still_busy(&still_job)) {
 			struct stream *to[2] = { wanted > 0 ? active : NULL, other_wanted > 0 ? other : NULL };
 			CFDictionaryRef md[2] = { metadata, to[1] == NULL ? NULL : frame_metadata(&isp, f, &st, other->port, ae_locked,
 			    af_locked, af.state >= AF_CLIMB, applied_bias, other->zoom) };
 
-			still_submit(&still_job, &isp, f, raw, icp_stills, still_first(wanted) || still_first(other_wanted), to, md);
+			still_submit(&still_job, &isp, f, raw, icp_stills, still_first(wanted) || still_first(other_wanted),
+			    recording_now ? 1 : still_burst(&isp, f), to, md);
 			if (md[1] != NULL) {
 				CFRelease(md[1]);
 			}

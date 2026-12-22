@@ -65,6 +65,7 @@ counted_free(void *p)
 #define calloc(n, s)    counted_calloc(n, s)
 #define free(p)         counted_free(p)
 #include "../components/camera/src/camera_isp.c"
+#include "../components/camera/src/camera_merge.c"
 #undef malloc
 #undef calloc
 #undef free
@@ -472,6 +473,128 @@ scenario_preview_sharpness(void)
 	free(soft);
 }
 
+static void
+one_by_one(size_t n, void *context, void (*run)(void *, size_t))
+{
+	for (size_t i = 0; i < n; i++) {
+		run(context, i);
+	}
+}
+
+static uint32_t merge_seed = 1;
+
+/* near enough to a normal deviate */
+static float
+merge_noise(void)
+{
+	float sum = 0;
+
+	for (int i = 0; i < 12; i++) {
+		merge_seed = merge_seed * 1664525u + 1013904223u;
+		sum += (float)(merge_seed >> 8) / (1 << 24);
+	}
+	return sum - 6;
+}
+
+#define MW 1024
+#define MH 768
+
+/* the scene at a cell: soft detail over a slope, and a bright square whose left edge is at `square` */
+static float
+merge_scene(int x, int y, int colour, int square)
+{
+	float v = 30 + 60 * (float)y / MH + 18 * sinf(x * 0.11f) * cosf(y * 0.07f) + 9 * sinf(x * 0.031f + y * 0.043f);
+
+	if (x >= square && x < square + 60 && y >= 200 && y < 260) {
+		v = 230;
+	}
+	return v * (colour == 0 ? 0.6f : colour == 3 ? 0.8f : 1);
+}
+
+/* a frame whose camera moved by (dx, dy) cells, with noise */
+static void
+merge_frame(uint8_t *raw, int dx, int dy, int square, float noise)
+{
+	for (int y = 0; y < MH; y++) {
+		for (int x = 0; x < MW; x += 4) {
+			uint8_t *g = raw + y * (MW / 4 * 5) + x / 4 * 5;
+
+			g[4] = 0;
+			for (int i = 0; i < 4; i++) {
+				int c = (y & 1) * 2 + (i & 1);
+				float t = merge_scene((x + i) / 2 + dx, y / 2 + dy, c, square), v = 64 + t + noise * sqrtf(1 + t / 40) * merge_noise() + 0.5f;
+				int q = v < 0 ? 0 : v > 1023 ? 1023 : (int)v;
+				g[i] = (uint8_t)(q >> 2);
+				g[4] |= (uint8_t)((q & 3) << (2 * i));
+			}
+		}
+	}
+}
+
+/* the error against the first frame's scene, of a rectangle of cells */
+static float
+merge_error(const uint8_t *raw, int x0, int y0, int x1, int y1, int square, float lift)
+{
+	double sum = 0;
+	long n = 0;
+
+	for (int y = y0 * 2; y < y1 * 2; y++) {
+		for (int x = x0 * 2; x < x1 * 2; x++) {
+			const uint8_t *g = raw + y * (MW / 4 * 5) + x / 4 * 5;
+			float v = (float)(g[x & 3] << 2 | (g[4] >> (2 * (x & 3)) & 3));
+			float d = (v - 64) / lift - merge_scene(x / 2, y / 2, (y & 1) * 2 + (x & 1), square);
+			sum += d * d;
+			n++;
+		}
+	}
+	return (float)sqrt(sum / n);
+}
+
+/* several frames made one: less noise, nothing doubled, nothing coloured */
+static void
+scenario_merge(void)
+{
+	static const int moved[6][2] = { { 0, 0 }, { 3, -2 }, { -7, 5 }, { 12, 9 }, { 40, -30 }, { -1, 1 } };
+	struct hakios_camera_frame f = { .width = MW, .height = MH, .stride = MW / 4 * 5, .format = 1, .black = 64 };
+	uint8_t *raw[6];
+
+	for (int k = 0; k < 6; k++) {
+		raw[k] = malloc((size_t)f.stride * MH);
+		merge_frame(raw[k], moved[k][0], moved[k][1], 100, 8);
+	}
+	float before = merge_error(raw[0], 64, 64, 448, 320, 100, 1), used = merge_raw(&f, raw, 6, 2, one_by_one);
+	float after = merge_error(raw[0], 64, 64, 448, 320, 100, 2);
+	CHECK(used > 4.5f && used <= 6, "a hand-held six: %g frames' light", used);
+	CHECK(after < before / 2, "noise %g, then %g", before, after);
+
+	/* a thing that moves through a scene that does not: where it was in the others there is no trace of it */
+	for (int k = 0; k < 6; k++) {
+		merge_frame(raw[k], 0, 0, 100 + 25 * k, 8);
+	}
+	float at = merge_error(raw[0], 162, 205, 290, 255, 100, 1);
+	used = merge_raw(&f, raw, 6, 1, one_by_one);
+	float trace = merge_error(raw[0], 162, 205, 290, 255, 100, 1), thing = merge_error(raw[0], 104, 204, 156, 256, 100, 1);
+	CHECK(used > 4.5f, "a thing that moves: %g frames' light", used);
+	CHECK(trace <= at * 1.05f, "beside the thing: %g, then %g", at, trace);
+	CHECK(thing < 25, "the thing itself: %g", thing);
+
+	/* other scenes altogether: the first frame, as it was */
+	for (int k = 0; k < 6; k++) {
+		merge_frame(raw[k], 97 * k * k, 61 * k, 100, 1);
+	}
+	before = merge_error(raw[0], 64, 64, 448, 320, 100, 1);
+	used = merge_raw(&f, raw, 6, 1, one_by_one);
+	after = merge_error(raw[0], 64, 64, 448, 320, 100, 1);
+	CHECK(after < before * 1.3f, "other scenes: %g, then %g (%g frames)", before, after, used);
+
+	CHECK(merge_raw(&f, raw, 1, 1, one_by_one) == 0, "one frame is no burst");
+	f.width = 100;
+	CHECK(merge_raw(&f, raw, 6, 1, one_by_one) == 0, "too small");
+	for (int k = 0; k < 6; k++) {
+		free(raw[k]);
+	}
+}
+
 int
 main(int argc, char **argv)
 {
@@ -482,6 +605,7 @@ main(int argc, char **argv)
 		{ "no_memory", scenario_no_memory },
 		{ "white_balance", scenario_white_balance },
 		{ "preview_sharpness", scenario_preview_sharpness },
+		{ "merge", scenario_merge },
 	};
 
 	if (argc < 2) {
