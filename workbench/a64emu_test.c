@@ -16,7 +16,6 @@
 typedef struct fake_task *task_t;
 static task_t current_task(void) { return NULL; }
 static int task_pid(task_t task) { (void)task; return 42; }
-#define os_atomic_inc_orig(pointer, order)      __atomic_fetch_add((pointer), 1, __ATOMIC_RELAXED)
 #define __builtin_arm_dmb(what)                 ((void)(what), __sync_synchronize())
 
 /* ---- the program's memory ---------------------------------------------------------------------------------------- */

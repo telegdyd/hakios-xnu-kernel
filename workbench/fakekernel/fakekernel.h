@@ -107,6 +107,7 @@ bool thread_call_cancel(thread_call_t call);
 #define __DECONST(type, var)            ((type)(uintptr_t)(const void *)(var))
 #define os_atomic_add(pointer, value, order)    __sync_add_and_fetch((pointer), (value))
 #define os_atomic_inc(pointer, order)           __sync_add_and_fetch((pointer), 1)
+#define os_atomic_inc_orig(pointer, order)      __sync_fetch_and_add((pointer), 1)
 #define os_atomic_cmpxchg(pointer, old, new, order)     __sync_bool_compare_and_swap((pointer), (old), (new))
 #define os_atomic_load(pointer, order)          __atomic_load_n((pointer), __ATOMIC_SEQ_CST)
 #define os_atomic_store(pointer, value, order)  __atomic_store_n((pointer), (value), __ATOMIC_SEQ_CST)

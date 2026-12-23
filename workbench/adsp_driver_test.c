@@ -555,6 +555,12 @@ battmgr_status_scenario(void)
 	CHECK(battmgr_status_of(1, -219000, 9800) == 3, "on a charger, giving charge (the input detected again): not charging");
 	CHECK(battmgr_status_of(1, -87000, 10000) == 4, "on a charger at 100 %, not taking charge: full");
 	CHECK(battmgr_status_of(1, 74000, 10000) == 1, "at 100 % still taking charge: charging");
+	/* a warm battery: no further than 4.13 V from 45 C, nothing from 53, and back only 2 degrees or 50 mV lower */
+	CHECK(battmgr_may_charge(true, 4499, 4400000) && !battmgr_may_charge(true, 4500, 4130000), "warm and full: off");
+	CHECK(battmgr_may_charge(true, 4600, 4000000) && !battmgr_may_charge(true, 5300, 3700000), "warm and low: on; hot: off");
+	CHECK(!battmgr_may_charge(false, 4400, 4300000) && battmgr_may_charge(false, 4299, 4300000), "on again under 43 C");
+	CHECK(!battmgr_may_charge(false, 4600, 4100000) && battmgr_may_charge(false, 4600, 4079000), "or under 4.08 V");
+	CHECK(!battmgr_may_charge(false, 5200, 3700000) && battmgr_may_charge(false, 5099, 3700000), "from hot under 51 C");
 }
 
 static void

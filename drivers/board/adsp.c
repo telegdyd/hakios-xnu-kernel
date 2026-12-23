@@ -3163,6 +3163,9 @@ gpr_ask(uint32_t to_port, uint32_t opcode, const void *payload, uint32_t length,
  *     step by step to 2000 mA and steps back when VBUS falls under 4.5 V (4.55 V above 4.1 V a cell), sets
  *     BATT_CHG_EN and the charge current (1100 mA). So is it here, once per plug and type, with at most 5 tries
  *     (battmgr_charge=0: not); nothing above 2000 mA is written.
+ *   - it charges a hot battery as it does a cool one. Android's charger code lowers the voltage from 4.435 to 4.13 V a
+ *     cell from 45 C (dt warm_bat_decidegc, temp_warm_vfloat_mv) and stops at 53 C (hot_bat_decidegc). Here charging is
+ *     turned off above those, and on again when it is cooler or the cell lower; the phone runs from the port meanwhile
  */
 #define BATTMGR_OWNER           32778
 #define BATTMGR_REQUEST         1
@@ -3235,6 +3238,26 @@ static inline int
 battmgr_status_of(int external, int current_ua, int percent_hundredths)
 {
 	return !external ? 2 : current_ua > BATTMGR_TAKING_UA ? 1 : percent_hundredths >= 10000 ? 4 : 3;
+}
+
+/*
+ * Whether a battery this warm (hundredths of a degree) with its cell at this voltage may take charge, `now`: whether it
+ * may at present, for the 2 degrees and the 50 mV there are between stopping and starting again.
+ */
+#define BATTMGR_WARM            4500
+#define BATTMGR_HOT             5300
+#define BATTMGR_COOLER          200
+#define BATTMGR_WARM_UV         4130000
+#define BATTMGR_WARM_AGAIN_UV   4080000
+static inline bool
+battmgr_may_charge(bool now, int temperature, int cell_uv)
+{
+	int back = now ? 0 : BATTMGR_COOLER;
+
+	if (temperature >= BATTMGR_HOT - back) {
+		return false;
+	}
+	return temperature < BATTMGR_WARM - back || cell_uv < (now ? BATTMGR_WARM_UV : BATTMGR_WARM_AGAIN_UV);
 }
 
 struct battmgr_message {
@@ -3452,6 +3475,35 @@ battmgr_charge(uint32_t usb, uint32_t usb_type, uint32_t pack_uv)
 	    vbus, ibus);
 }
 
+/* One round's look at the battery's heat while plugged in, with adsp { } oplus-charger: battmgr_may_charge() carried out. */
+static void
+battmgr_charge_heat(uint32_t usb, int temperature, int cell_uv)
+{
+	static bool stopped;
+	uint32_t v;
+	bool may;
+
+	if (!oplus_charger) {
+		return;
+	}
+	if (!usb) {
+		stopped = false;        /* (battmgr_charge() enables it at the next plug, and this looks again then) */
+		return;
+	}
+	may = battmgr_may_charge(!stopped, temperature, cell_uv);
+	if (may != stopped) {
+		return;
+	}
+	v = may;
+	if (!battmgr_get(BATTMGR_BATTERY_SET, BATT_CHG_EN, &v)) {
+		tell("adsp: battmgr: charge: %s for the battery's heat: NO ANSWER\n", may ? "on again" : "off");
+		return;                 /* (tried again next round) */
+	}
+	stopped = !may;
+	tell("adsp: battmgr: charge: %s: the battery at %d hundredths of a degree, %d uV\n",
+	    may ? "on again" : "off, too warm to charge further", temperature, cell_uv);
+}
+
 /* adsp { } oplus-charger: the port as a sink only, and OTG off (battmgr_sink=0: left as the firmware has it). */
 static void
 battmgr_sink(void)
@@ -3542,6 +3594,7 @@ battmgr_thread(__unused void *parameter, __unused wait_result_t result)
 				(void)battmgr_get(BATTMGR_USB_GET, USB_CURR_NOW, &usb_curr);
 			}
 			battmgr_charge(usb, usb_type, volt);
+			battmgr_charge_heat(usb, (int)temp, (int)volt);
 			if (round % 30 == 0 || full == 0) {
 				(void)battmgr_get(BATTMGR_BATTERY_GET, BATT_CHG_FULL, &full);
 				(void)battmgr_get(BATTMGR_BATTERY_GET, BATT_CHG_FULL_DESIGN, &design);
