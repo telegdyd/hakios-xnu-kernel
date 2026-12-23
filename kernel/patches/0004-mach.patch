@@ -1305,3 +1305,21 @@ diff --git a/osfmk/kern/work_interval.h b/osfmk/kern/work_interval.h
  extern kern_return_t
  kern_work_interval_set_workload_id(mach_port_name_t port_name,
      struct kern_work_interval_workload_id_args *workload_id_args);
+diff --git a/osfmk/kern/zalloc.c b/osfmk/kern/zalloc.c
+--- a/osfmk/kern/zalloc.c
++++ b/osfmk/kern/zalloc.c
+@@ -172,7 +172,13 @@ ZONE_DEFINE_TYPE(percpu_u64_zone, "percpu.64", uint64_t,
+ #define ZONE_MAP_VA_SIZE        (128ULL << 30)
+ #else
+ #define ZONE_MAP_MAX            (8ULL << 30)
+-#define ZONE_MAP_VA_SIZE        (24ULL << 30)
++/*
++ * hakios: 16 GiB of addresses and not 24. The physical aperture and the RAM above the kernel are in the middle of the
++ * kernel's 112 GiB, and the largest stretch left (some 40 GiB, all that kmem_fuzz_start() keeps) holds the zones, the
++ * compressor and the pageable map before the rest is divided: 1.1 GiB were left for kmem_data_shared, where every
++ * IOSurface and GPU buffer is, and a steadied 4K recording ran out of it. The zones' memory is 3/8 of the RAM at most.
++ */
++#define ZONE_MAP_VA_SIZE        (16ULL << 30)
+ #endif
+ 
+ __enum_closed_decl(zm_len_t, uint16_t, {
