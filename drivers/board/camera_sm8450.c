@@ -3630,8 +3630,9 @@ ife_cut_size(vm_offset_t ife, uint32_t at, const struct hakios_camera_cut *v)
 		uint32_t phase_h = (uint32_t)(((uint64_t)ife_in.width << 21) / (v->scaled_width >> c));
 		uint32_t phase_v = (uint32_t)(((uint64_t)ife_in.height << 21) / (v->scaled_height >> c));
 
-		write_reg(scale + 0x6c, (read_reg(scale + 0x6c) & 0xff000000u) | (phase_h & 0x00ffffffu));
-		write_reg(scale + 0x74, (read_reg(scale + 0x74) & 0xff000000u) | (phase_v & 0x00ffffffu));
+		/* (Q21, below CamX's two bits: a chroma step of 8 pixels and more needs the 25th) */
+		write_reg(scale + 0x6c, 0xc0000000u | phase_h);
+		write_reg(scale + 0x74, 0xc0000000u | phase_v);
 		write_reg(crop + 0x68, y << 16 | (y + height - 1));     /* first and last line, then pixel */
 		write_reg(crop + 0x6c, x << 16 | (x + width - 1));
 	}
