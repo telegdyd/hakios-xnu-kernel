@@ -14,6 +14,7 @@
 # (the Dynamic Island) is read from its board.dts. The switches below are diagnostics, for RAM runs only.
 # JOBS="label ..." replaces the named jobs; OSLOG as for mkjobs.py; RC_JOBS=FILE: what com.hakios.demo runs.
 # SHARE=1: an image that is going to somebody else, without the Wi-Fi network and this machine's ssh keys.
+# FROM_COMMIT=1 (tools/build-image): nothing that only lies in $OBJ from earlier (ssh.sh's server, a pulled Metal cache).
 # (pipefail: mkapfs.py's output goes through tail, which would otherwise hide a failed image)
 set -eo pipefail
 RN=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
@@ -39,7 +40,7 @@ JOBS=${JOBS-"
 # (lockdownd: the keeper of the device's name -- Settings > General > About's name is set through it, it writes the
 # system configuration's ComputerName, which bluetoothd follows and names its radio by; it has no Mach service, only
 # its sockets, so it is named here rather than left to mkjobs.py --rest. devname_test sets and reads the name.)
-[ -f "$OBJ/libhakios.dylib" ] || { echo "root26-darwin.sh: no libraries in $OBJ: darwin/userland/inj26.sh first" >&2; exit 1; }
+[ -f "$OBJ/.inj26.made" ] || { echo "root26-darwin.sh: no libraries in $OBJ: darwin/userland/inj26.sh first" >&2; exit 1; }
 [ -s "$IOS/var.skel" ] || { echo "root26-darwin.sh: no $IOS/var.skel: darwin/tools/unpack.sh makes it" >&2; exit 1; }
 
 # --- our programs ------------------------------------------------------------------------------------
@@ -190,7 +191,7 @@ cp "$OBJ/sound_test" "$T/bin/sound_test"
 # this machine's ../ssh/ with them, unless SHARE=1 (an image for somebody else: no host key of ours in it). dropbear
 # refuses keys whose file or directory anyone but their owner may write: 600 and 700
 for p in dropbear scp sh; do
-	[ -f "$OBJ/$p" ] && cp "$OBJ/$p" "$T/bin/$p"
+	[ -z "${FROM_COMMIT:-}" ] && [ -f "$OBJ/$p" ] && cp "$OBJ/$p" "$T/bin/$p"
 done
 if [ -z "$SHARE" ] && [ -d "$OBJ/ssh-keys" ] && [ -f "$T/bin/dropbear" ]; then
 	mkdir -p "$T/etc/ssh"
@@ -206,7 +207,7 @@ fi
 # this plug-in can find goes in: the files whose names begin with its generation (src/cache_build.cpp, read out of it
 # here). Those of another build of the compiler are never found again: 326 of them went into every image for weeks.
 SEED=${ARCTURUS_CACHE_SEED:-${METAL_CACHE_SEED:-$OBJ/metal-cache-seed}}
-if [ -d "$SEED" ] && [ -f "$OBJ/ArcturusEngine" ]; then
+if [ -z "${FROM_COMMIT:-}" ] && [ -d "$SEED" ] && [ -f "$OBJ/ArcturusEngine" ]; then
 	GENERATION=$(LC_ALL=C grep -a -o 'arcturus-cache-generation:[0-9a-f]\{8\}' "$OBJ/ArcturusEngine" | head -1 | cut -d: -f2)
 	[ -n "$GENERATION" ] || { echo "root26-darwin.sh: $OBJ/ArcturusEngine does not say its cache's generation (src/cache_build.cpp)" >&2; exit 1; }
 	mkdir -p "$T/share/arcturus-engine-cache"
@@ -216,7 +217,16 @@ if [ -d "$SEED" ] && [ -f "$OBJ/ArcturusEngine" ]; then
 	echo "  Arcturus: $SEEDED compiled cache entries from an earlier boot, of generation $GENERATION; $(($(find "$SEED" -maxdepth 1 -type f | wc -l) - SEEDED)) of other builds left out"
 	[ "$SEEDED" -gt 0 ] || rmdir "$T/share/arcturus-engine-cache"
 fi
-cp "$OBJ"/*.dylib "$T/lib/"
+# our libraries: those inj26.sh has just made, by name, never whatever lies in $OBJ. One that INJECT_MORE names (a probe,
+# for a diagnostic image) may be put there by hand
+for f in "$OBJ"/*.dylib; do
+	name=${f##*/}
+	if grep -Fxq "$name" "$OBJ/.inj26.made" || [ "${INJECT_MORE%% *}" = "/hakios/lib/$name" ]; then
+		cp "$f" "$T/lib/"
+	else
+		echo "  left out, not made by this build: $f"
+	fi
+done
 # (the test tweak's filter beside it: a scenario copies both into /var/jb/usr/lib/TweakInject, components/tweaks/tweak_test.c)
 cp "$RN/../components/tweaks/tweak_test.plist" "$T/lib/hakios-tweaktest.plist"
 cp "$US/rc.launchd" "$T/etc/rc"

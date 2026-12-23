@@ -23,6 +23,8 @@ What it refuses:
   - an input that is not what the inputs file recorded;
   - any switch of the build's from the environment: the steps run with an environment of the build's own, and a
     diagnostic switch only by --diagnostic;
+  - a small image that holds a file no step of this build made (the object directory is kept between builds, and what an
+    earlier commit or a try left there is not taken);
   - to start when the host's disk (WSL's lives on C:, /mnt/c; tool host-disk DIR names another) has no room for the
     build's files. It keeps the two newest builds with a system image and the two newest --kernel builds, and deletes
     older ones itself, but never the one whose system image the phone's flash holds (images/.installed-system, written
@@ -360,6 +362,15 @@ def sync_mirror(source, mirror, what, label, commit):
         git(mirror, 'clean', '-qfd')
 
 
+def leftovers(obj, tree, since):
+    """The files of a small image that no step of this build made: in the kept object directory from before SINCE, and
+    not among the libraries inj26.sh made or found unchanged by their inputs."""
+    made = set((obj / '.inj26.made').read_text().split())
+    old = {f.name for f in obj.iterdir() if f.is_file() and f.name not in made and f.stat().st_mtime < since}
+    return sorted(str(f.relative_to(tree)) for top in ('bin', 'sbin', 'lib') for f in (tree / top).rglob('*')
+                  if f.is_file() and f.name in old)
+
+
 def parallel_build(jobs, userland, uefi):
     """Mu only reads package sources and writes its own tree. Join both before packing."""
     cpus = sorted(os.sched_getaffinity(0))[:jobs]
@@ -546,7 +557,8 @@ def run(options):
 
     conf = boot_conf(package)
     mode = conf.get('UEFI_MODE', 'DEBUG')
-    darwin_env = dict(env, IOS=str(IOS), DARWIN_LD='/nonexistent', BOARD=board, HAKIOS_INJ_CACHE='1', **diagnostics)
+    darwin_env = dict(env, IOS=str(IOS), DARWIN_LD='/nonexistent', BOARD=board, HAKIOS_INJ_CACHE='1', FROM_COMMIT='1',
+                      OBJ=str(IOS / 'obj'), **diagnostics)
 
     def build_userland():
         # 3. the loader: the package's boot.conf says where it and the payload sit. Built with the placeholder identity:
@@ -565,11 +577,16 @@ def run(options):
         if firmware.exists():
             shutil.rmtree(firmware)
         shutil.copytree(inputs['firmware']['path'], firmware, symlinks=True)
+        since = time.time() - 2
         for script in ('inj26.sh', 'arcturus.sh', 'root26-darwin.sh'):
             log = build.run(script, ['bash', f'darwin/userland/{script}'], env=darwin_env, log='small-image')
         for refusal in ('NO FIRMWARE', 'no mkapfs'):
             if refusal in log:
                 die(f'the small image: "{refusal}" (logs/small-image.log)')
+        left = leftovers(IOS / 'obj', IOS / 'root26-darwin-tree', since)
+        if left:
+            die(f'the small image holds what this build did not make, left in {IOS / "obj"} by an earlier one: '
+                + ', '.join(left))
         shutil.copyfile(IOS / 'root26-darwin.apfs', out / 'ramdisk.apfs')
         say(f'small image {(out / "ramdisk.apfs").stat().st_size} bytes')
 

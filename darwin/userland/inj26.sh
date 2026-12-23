@@ -12,12 +12,20 @@ sed_inplace() {
 BUILD=${BUILD:-$(python3 -c "import plistlib, sys; print(plistlib.load(open(sys.argv[1], 'rb'))['ProductBuildVersion'])" "$IOS/BuildManifest.plist")}
 O=$OBJ
 mkdir -p "$O" "$O/src"
+# $O is kept between builds, so a library that an earlier commit or a try made may still lie there. What this run makes
+# is written down in .inj26.made, once all of it is made: root26-darwin.sh puts those libraries into the image, no others
+MADE=$O/.inj26.made
+rm -f "$MADE" "$MADE.new"
+made() { while [ $# -gt 1 ]; do if [ "$1" = -o ]; then printf '%s\n' "${2##*/}" >> "$MADE.new"; fi; shift; done; }
+compile() { made "$@"; "$@"; }
 inj_cache=
 if [ "${HAKIOS_INJ_CACHE:-0}" = 1 ]; then
 	inj_cache="$RN/../tools/component_cache.py"
 	: > "$O/.inj26.commands"
-	queue_compile() { printf '%s\0' "$@" '' >> "$O/.inj26.commands"; }
+	queue_compile() { made "$@"; printf '%s\0' "$@" '' >> "$O/.inj26.commands"; }
 	DYN="queue_compile $DYN"
+else
+	DYN="compile $DYN"
 fi
 cp "$US"/src/*.c "$O/src/"
 cp "$US"/src/*.h "$O/src/"
@@ -162,10 +170,12 @@ if [ -n "$inj_cache" ]; then
 	python3 "$inj_cache" compile "$XNUDEPS" "$PACSTRIP" < "$O/.inj26.commands" > "$O/.inj26.hits"
 	echo "inj26: $(wc -l < "$O/.inj26.hits") verified signed outputs reused"
 fi
-for f in "$O"/*.dylib "$O/HakiosAudio" "$O/H264H7.videoencoder"; do
-	if [ -n "$inj_cache" ] && grep -Fxq "${f##*/}" "$O/.inj26.hits"; then continue; fi
+while read -r name; do
+	f=$O/$name
+	if [ -n "$inj_cache" ] && grep -Fxq "$name" "$O/.inj26.hits"; then continue; fi
 	pac_strip "$f"
 	"$LDID" -S "$f"
 	echo "  $(basename "$f"): $(file -b "$f" | cut -c1-60)"
-done
+done < "$MADE.new"
 if [ -n "$inj_cache" ]; then python3 "$inj_cache" signed; fi
+mv "$MADE.new" "$MADE"
