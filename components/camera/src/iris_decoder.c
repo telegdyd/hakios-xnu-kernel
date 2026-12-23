@@ -31,8 +31,8 @@
 #define VT_BASE_BYTES           0x40
 #define VT_SLOT_BEGIN           1   /* +0x08 */
 #define VT_SLOT_DECODE          2   /* +0x10 */
-#define VT_SLOT_COMPLETE        3   /* +0x18 */
 #define VT_SLOT_CAN_ACCEPT      6   /* +0x30 */
+#define VT_SLOT_FINISH_DELAYED  7   /* +0x38 */
 #define VT_SLOT_BEGIN_TILE      8   /* +0x40 */
 #define VT_SLOT_DECODE_TILE     9   /* +0x48 */
 
@@ -48,7 +48,7 @@
 typedef OSStatus (*create_fn)(const void *, CFAllocatorRef, void **);
 typedef OSStatus (*begin_fn)(void *, void *, CMVideoFormatDescriptionRef);
 typedef OSStatus (*decode_fn)(void *, void *, CMSampleBufferRef, uint32_t, uint32_t *);
-typedef OSStatus (*complete_fn)(void *, uint32_t);
+typedef OSStatus (*finish_delayed_fn)(void *);
 typedef OSStatus (*can_accept_fn)(void *, CMVideoFormatDescriptionRef);
 typedef OSStatus (*decode_tile_fn)(void *, void *, CMSampleBufferRef, uint64_t, uint64_t, CVPixelBufferRef, uint64_t, uint32_t, uint32_t *);
 typedef void (*finalize_fn)(void *);
@@ -97,7 +97,7 @@ struct dec_session {
 static create_fn sw_hevc_create;
 static begin_fn sw_begin, sw_begin_tile;
 static decode_fn sw_decode;
-static complete_fn sw_complete;
+static finish_delayed_fn sw_finish_delayed;
 static can_accept_fn sw_can_accept;
 static decode_tile_fn sw_decode_tile;
 static finalize_fn sw_finalize;
@@ -889,24 +889,21 @@ iris_decode_tile(void *dec, void *request, CMSampleBufferRef sample,
 	return st == noErr ? sw_decode_tile(dec, request, sample, a3, a4, dst_pb, tile_dims, decode_flags, info_flags) : st;
 }
 
+/*
+ * "Hand over the frames held back": none is, each has gone to emit_q by the time its decode call returns, and VideoToolbox
+ * waits for those itself. Never wait for emit_q here or in anything else VideoToolbox asks the decoder: the emission in it
+ * waits for the pixel transfers of earlier frames, and their callbacks ask the decoder. (Until 2026-12-23 this waited, and
+ * was in slot 3, CopySupportedPropertyDictionary: one movie in some thirty stopped after its first frame for good, its
+ * decoder never closed.)
+ */
 static OSStatus
-iris_complete_frames(void *dec, uint32_t flags)
+iris_finish_delayed(void *dec)
 {
-	if (g_on_emit_q) {
-		return noErr;
-	}
 	pthread_mutex_lock(&g_lock);
 	struct dec_session *s = find_session(dec);
-	if (!s || !s->hardware) {
-		pthread_mutex_unlock(&g_lock);
-		return sw_complete(dec, flags);
-	}
-	dispatch_queue_t q = s->emit_q;
+	const bool hardware = s != NULL && s->hardware;
 	pthread_mutex_unlock(&g_lock);
-	if (q) {
-		dispatch_sync_f(q, NULL, noop_sync);
-	}
-	return noErr;
+	return hardware || sw_finish_delayed == NULL ? noErr : sw_finish_delayed(dec);
 }
 
 static OSStatus
@@ -969,13 +966,13 @@ init_vtables(void *dec)
 	}
 	const uint64_t *d = orig->derived;
 	const uint64_t *b = orig->base;
-	if (d[0] != 3 || !d[VT_SLOT_BEGIN] || !d[VT_SLOT_DECODE] || !d[VT_SLOT_COMPLETE]) {
+	if (d[0] != 3 || !d[VT_SLOT_BEGIN] || !d[VT_SLOT_DECODE]) {
 		return false;
 	}
 	sw_vtable = orig;
 	sw_begin = (begin_fn)(uintptr_t)d[VT_SLOT_BEGIN];
 	sw_decode = (decode_fn)(uintptr_t)d[VT_SLOT_DECODE];
-	sw_complete = (complete_fn)(uintptr_t)d[VT_SLOT_COMPLETE];
+	sw_finish_delayed = (finish_delayed_fn)(uintptr_t)d[VT_SLOT_FINISH_DELAYED];
 	sw_can_accept = (can_accept_fn)(uintptr_t)d[VT_SLOT_CAN_ACCEPT];
 	sw_begin_tile = (begin_fn)(uintptr_t)d[VT_SLOT_BEGIN_TILE];
 	sw_decode_tile = (decode_tile_fn)(uintptr_t)d[VT_SLOT_DECODE_TILE];
@@ -995,7 +992,7 @@ init_vtables(void *dec)
 	memcpy(hevc_der, d, VT_CLASS_BYTES);
 	hevc_der[VT_SLOT_BEGIN] = (uint64_t)(uintptr_t)hevc_begin;
 	hevc_der[VT_SLOT_DECODE] = (uint64_t)(uintptr_t)iris_decode_frame;
-	hevc_der[VT_SLOT_COMPLETE] = (uint64_t)(uintptr_t)iris_complete_frames;
+	hevc_der[VT_SLOT_FINISH_DELAYED] = (uint64_t)(uintptr_t)iris_finish_delayed;
 	hevc_der[VT_SLOT_CAN_ACCEPT] = (uint64_t)(uintptr_t)iris_can_accept_hevc;
 	hevc_der[VT_SLOT_BEGIN_TILE] = (uint64_t)(uintptr_t)hevc_begin_tile;
 	hevc_der[VT_SLOT_DECODE_TILE] = (uint64_t)(uintptr_t)iris_decode_tile;
@@ -1006,7 +1003,7 @@ init_vtables(void *dec)
 	memcpy(avc_der, d, VT_CLASS_BYTES);
 	avc_der[VT_SLOT_BEGIN] = (uint64_t)(uintptr_t)avc_begin;
 	avc_der[VT_SLOT_DECODE] = (uint64_t)(uintptr_t)iris_decode_frame;
-	avc_der[VT_SLOT_COMPLETE] = (uint64_t)(uintptr_t)iris_complete_frames;
+	avc_der[VT_SLOT_FINISH_DELAYED] = (uint64_t)(uintptr_t)iris_finish_delayed;
 	avc_der[VT_SLOT_CAN_ACCEPT] = (uint64_t)(uintptr_t)iris_can_accept_avc;
 	avc_der[VT_SLOT_BEGIN_TILE] = 0;
 	avc_der[VT_SLOT_DECODE_TILE] = 0;
