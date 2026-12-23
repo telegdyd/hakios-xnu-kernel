@@ -3351,6 +3351,7 @@ struct direct {
 		} offered[OFFERS];
 	} o[2];
 	uint64_t        given, copied;
+	char            why[160];               /* no view: what was said of it last */
 };
 
 static CFTypeRef
@@ -3378,10 +3379,20 @@ direct_take_back(struct direct *d, int device)
 	}
 }
 
-/* No view from here on. */
-static bool
-direct_none(struct direct *d, int device)
+/* No view from here on; said when the reason is another one. */
+static bool __attribute__((format(printf, 3, 4)))
+direct_none(struct direct *d, int device, const char *why, ...)
 {
+	char now[sizeof(d->why)];
+	va_list ap;
+
+	va_start(ap, why);
+	vsnprintf(now, sizeof(now), why, ap);
+	va_end(ap);
+	if (strcmp(now, d->why) != 0) {
+		strlcpy(d->why, now, sizeof(d->why));
+		say("no view from the IFE: %s", now);
+	}
 	direct_take_back(d, device);
 	memset(d->o, 0, sizeof(d->o));
 	d->view.id = 0;
@@ -3429,7 +3440,7 @@ direct_offer(struct direct *d, struct stream *s, int device, const struct hakios
 		}
 	}
 	if (whole || moving == 0 || moving > 2) {
-		return direct_none(d, device);
+		return direct_none(d, device, "%s, %u moving outputs", whole ? "the whole frame is needed" : "drawn", moving);
 	}
 	for (unsigned k = 0; k < 2; k++) {
 		const struct direct_output *a = &d->o[k];
@@ -3456,12 +3467,15 @@ direct_offer(struct direct *d, struct stream *s, int device, const struct hakios
 		}
 		like[k] = a->spare != NULL ? a->spare : a->n != 0 ? a->offered[0].pb : NULL;
 		if (like[k] == NULL) {
+			if (d->view.id == 0) {
+				return direct_none(d, device, "no buffer of %s's to be had", a->out->name);
+			}
 			return d->view.id != 0;         /* (none to spare: the frame comes as a copy) */
 		}
 	}
 	if (moving == 2 && CVPixelBufferGetWidth(like[1]) > CVPixelBufferGetWidth(like[0])) {
 		if (d->o[0].n != 0 || d->o[1].n != 0) {
-			return direct_none(d, device);
+			return direct_none(d, device, "the larger picture is the other one now");
 		}
 		struct direct_output a = d->o[0];
 		CVPixelBufferRef l = like[0];
@@ -3479,7 +3493,8 @@ direct_offer(struct direct *d, struct stream *s, int device, const struct hakios
 
 		if ((its != PF_420F && its != PF_420V) || (k != 0 && its != pf) || CVPixelBufferGetIOSurface(like[k]) == NULL ||
 		    CVPixelBufferGetBytesPerRowOfPlane(like[k], 1) != stride) {
-			return direct_none(d, device);
+			return direct_none(d, device, "%s's %ux%u, format %08x, strides %u and %zu, beside format %08x", d->o[k].out->name, width,
+			    height, (unsigned)its, stride, CVPixelBufferGetBytesPerRowOfPlane(like[k], 1), (unsigned)pf);
 		}
 		pf = its;
 		v.cut[k] = direct_cut(f, width, height, stride, zoom, &its_rest);
@@ -3487,7 +3502,8 @@ direct_offer(struct direct *d, struct stream *s, int device, const struct hakios
 	}
 	v.flags = pf == PF_420V ? HAKIOS_CAMERA_VIEW_VIDEO_RANGE : 0;
 	if (v.cut[0].width == d->refused_w && v.cut[0].height == d->refused_h && v.cut[1].width == d->refused_w2) {
-		return direct_none(d, device);
+		return direct_none(d, device, "%ux%u and %ux%u refused before", v.cut[0].width, v.cut[0].height, v.cut[1].width,
+		    v.cut[1].height);
 	}
 	if (v.id == 0 || memcmp(&v, &d->view, sizeof(v)) != 0 || d->rest[v.id] != rest || d->shown[v.id] != shown) {
 		struct {
@@ -3510,7 +3526,7 @@ direct_offer(struct direct *d, struct stream *s, int device, const struct hakios
 			d->refused_w = v.cut[0].width;
 			d->refused_h = v.cut[0].height;
 			d->refused_w2 = v.cut[1].width;
-			return direct_none(d, device);
+			return direct_none(d, device, "refused");
 		}
 		for (unsigned k = 0; other && k < moving; k++) {
 			say("%s: %ux%u stride %u %s from the IFE at %u,%u of %ux%u", d->o[k].out->name, v.cut[k].width, v.cut[k].height,
@@ -3518,6 +3534,7 @@ direct_offer(struct direct *d, struct stream *s, int device, const struct hakios
 			    v.cut[k].scaled_height);
 		}
 		d->view = v;
+		d->why[0] = 0;
 	}
 	for (unsigned k = 0; k < moving; k++) {
 		d->o[k].out->video_range = pf == PF_420V;
