@@ -1218,6 +1218,29 @@ empty_tree(const char *path, int depth)
 	close(fd);
 }
 
+/*
+ * An iPhone's other system volumes, each on its mount point: Preboot, Hardware and xART. Nothing here has anything to
+ * keep on them, so they are empty and read-only. iPhone Storage in Settings adds the system's size up over them and
+ * says "iOS: Zero KB" when one is no volume (spaceattributiond, -[SAHelper computeSizeOfSystemVolume:]).
+ */
+static void
+mount_system_volumes(void)
+{
+	static const char *const at[][2] = { { "/private/preboot", "/private" }, { "/private/xarts", "/private" },
+		                             { "/private/var/hardware", "/private/var" } };
+
+	for (unsigned i = 0; i < sizeof(at) / sizeof(at[0]); i++) {
+		struct stat st, above;
+
+		if (stat(at[i][0], &st) != 0 || stat(at[i][1], &above) != 0) {
+			printf("  %s: %s\n", at[i][0], strerror(errno));
+		} else if (st.st_dev == above.st_dev && /* (else a volume already: the RAM part of a boot, on Preboot) */
+		    mount("ramfs", at[i][0], MNT_RDONLY | MNT_DONTBROWSE, NULL) != 0) {
+			printf("  mount %s: %s\n", at[i][0], strerror(errno));
+		}
+	}
+}
+
 static void
 mount_writable(void)
 {
@@ -2526,6 +2549,7 @@ main(int argc, char **argv, char **envp)
 
 	show_system();
 	mount_writable();
+	mount_system_volumes();
 	restore_var();
 	clock_floor();
 	clock_rtc();

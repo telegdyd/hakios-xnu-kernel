@@ -2235,7 +2235,7 @@ rw_dir_stats_op(struct apfs_rwnode *node, struct rw_dir_stats *ds)
 /*
  * What spaceattributiond asks besides a directory's sums, answered as this volume is: a clone gets blocks of its own
  * (apfs_rw_clonefile), so no two files share any and the map of the clones is empty; nothing is purgeable (a file
- * marked so is taken, nothing done). Clone groups are the newer way to the clones: ENOTSUP sends it to the map.
+ * marked so is taken, nothing done). It sizes the applications against the volumes of the data (or user) role alone. Clone groups are the newer way to the clones: ENOTSUP sends it to the map.
  */
 #define RW_APFSIOC_DIR_STATS_OP         _IOWR('J', 113, struct rw_dir_stats)
 
@@ -2274,6 +2274,7 @@ _Static_assert(sizeof(struct rw_purgeable_list) == 0x40, "the purgeable list's s
 
 #define RW_APFSIOC_GET_PURGEABLE_FLAGS  _IOR('J', 71, uint64_t)
 #define RW_APFSIOC_CLONEGROUP_ITERATE   _IOWR('J', 135, uint8_t[0x68])
+#define RW_APFSIOC_GET_VOLUME_ROLE      _IOR('J', 108, uint16_t)
 
 /*
  * APFS's "mark purgeable" (PosterBoard asks it of its whole store and fails without it): taken, nothing done.
@@ -2329,6 +2330,9 @@ apfs_rw_ioctl(struct vnop_ioctl_args *ap)
 		return 0;
 	case RW_APFSIOC_CLONEGROUP_ITERATE:
 		return ENOTSUP;
+	case RW_APFSIOC_GET_VOLUME_ROLE:
+		*(uint16_t *)(void *)ap->a_data = APFS_VOL_ROLE_DATA;
+		return 0;
 	case SPOTLIGHT_IOC_GET_MOUNT_TIME:
 		*value = rm->rm_mount_time;
 		return 0;

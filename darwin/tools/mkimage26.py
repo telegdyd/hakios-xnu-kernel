@@ -612,8 +612,8 @@ def main():
     if os.path.exists(WORK):
         shutil.rmtree(WORK)
     os.makedirs(WORK)
-    for d in ('dev', IMAGE_ROOT, 'private/var', 'private/preboot', 'private/etc', 'private/tmp', 'System/Library',
-              'sbin', 'usr/lib', CACHE_DIR):
+    for d in ('dev', IMAGE_ROOT, 'private/var', 'private/preboot', 'private/xarts', 'private/etc', 'private/tmp',
+              'System/Library', 'sbin', 'usr/lib', CACHE_DIR):
         os.makedirs(os.path.join(WORK, d), exist_ok=True)
     if stage0_root() != IMAGE_ROOT:
         print(f'mkimage26: this stage0 mounts the small image on /{stage0_root()}: a link to /{IMAGE_ROOT} there')

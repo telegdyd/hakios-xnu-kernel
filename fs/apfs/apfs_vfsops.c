@@ -1425,6 +1425,12 @@ apfs_vfs_getattr(mount_t mp, struct vfs_attr *fsap, __unused vfs_context_t ctx)
 	VFSATTR_RETURN(fsap, f_bused, am->am_vol.alloc_count);
 	VFSATTR_RETURN(fsap, f_files, files);
 	VFSATTR_RETURN(fsap, f_ffree, 0);
+	/* the rest a caller may ask: one left out fails its whole getattrlist(2) (iPhone Storage's, over f_reserved) */
+	VFSATTR_RETURN(fsap, f_filecount, am->am_vol.num_files);
+	VFSATTR_RETURN(fsap, f_dircount, am->am_vol.num_dirs);
+	VFSATTR_RETURN(fsap, f_maxobjcount, files);
+	VFSATTR_RETURN(fsap, f_quota, 0);
+	VFSATTR_RETURN(fsap, f_reserved, 0);
 
 	if (VFSATTR_IS_ACTIVE(fsap, f_capabilities)) {
 		vol_capabilities_attr_t *cap = &fsap->f_capabilities;
