@@ -5441,17 +5441,25 @@ lens_expose_as(struct cam_lens *l, unsigned idx)
  * a time, between two frames of the picture there is; what fails takes nothing from that one.
  */
 #define LENS_SLICE_US   7000u
+static bool
+lens_may_run(uint32_t idx, uint32_t fps)
+{
+	return idx < 4 && idx != active_sensor && sensor_tabs[idx].loaded && fps <= 60 && cam_beside != 0 &&
+	    !(lens_unanswered & 1u << idx) && (!stream_ife_pref || sensor_tabs[idx].shaded ||
+	    idx == hakios_board()->cameras.darwin_sensor);
+}
+
 static void
 lens_beside(struct sensor_path *p, uint64_t frame)
 {
 	lck_mtx_lock(&stream_lock);
-	uint32_t idx = stream_beside;
+	/* (one the picture is to go over to and waits for comes first) */
+	uint32_t idx = stream_target_sensor != active_sensor ? stream_target_sensor : stream_beside;
 	const uint32_t fps = stream_target_fps;
 	const bool wide = stream_target_wide;
 	lck_mtx_unlock(&stream_lock);
 
-	if (idx >= 4 || idx == active_sensor || !sensor_tabs[idx].loaded || (stream_ife_pref && !sensor_tabs[idx].shaded &&
-	    idx != hakios_board()->cameras.darwin_sensor) || fps > 60 || cam_beside == 0 || (lens_unanswered & 1u << idx)) {
+	if (!lens_may_run(idx, fps)) {
 		idx = HAKIOS_CAMERA_NONE;
 	}
 	const unsigned mode = idx < 4 ? cam_mode_pick(&sensor_tabs[idx], fps, wide, !stream_ife_pref || sensor_tabs[idx].shaded) : 0;
@@ -5552,6 +5560,7 @@ stream_frames(struct sensor_path *p, struct hakios_smmu_context *ctx, bool irq, 
 	static unsigned light_of;
 	const uint64_t light_before = light_of != active_sensor ? light_was : 0;
 	const unsigned lens_before = light_of;
+	uint64_t warming_since = 0;
 	unsigned waits = 0;
 	bool leaving = false;
 	uint32_t pending = 0;
@@ -5562,7 +5571,21 @@ stream_frames(struct sensor_path *p, struct hakios_smmu_context *ctx, bool irq, 
 	for (;;) {
 		lck_mtx_lock(&stream_lock);
 		bool open = stream_open;
-		bool switching = stream_target_sensor != active_sensor ||
+		/*
+		 * (another lens of the back that does not run yet: this one's pictures go on until it does, a third of a second.
+		 * Not for the front camera, whose pictures nobody would take for this one's)
+		 */
+		const unsigned to = stream_target_sensor;
+		bool warming = irq && to != active_sensor && *frames != 0 && to != hakios_board()->cameras.darwin_front &&
+		    active_sensor != hakios_board()->cameras.darwin_front && lens_may_run(to, stream_target_fps) && !lenses[to].running;
+		if (!warming) {
+			warming_since = 0;
+		} else if (warming_since == 0) {
+			warming_since = stream_ms();
+		} else if (stream_ms() - warming_since > 1500) {
+			warming = false;
+		}
+		bool switching = (to != active_sensor && !warming) ||
 		    stream_mode_wanted() != cam_cur->mode ||
 		    (stream_ife && stream_full_changed());
 		uint64_t idle = stream_ms() - MAX(stream_last_read, stream_since);
@@ -5599,7 +5622,7 @@ stream_frames(struct sensor_path *p, struct hakios_smmu_context *ctx, bool irq, 
 				irq = false;
 				continue;
 			}
-			uint32_t count = stream_irq_wait(irq_seen, 100, leaving);
+			uint32_t count = stream_irq_wait(irq_seen, 100, leaving || warming);
 			if (__atomic_load_n(&stream_irq.fault, __ATOMIC_ACQUIRE)) {
 				cam_log("cam_probe: stream: buffer completions out of sync\n");
 				return false;
@@ -5841,9 +5864,10 @@ stream_frames(struct sensor_path *p, struct hakios_smmu_context *ctx, bool irq, 
 		if (*frames % 900 == 0 && !hakios_smmu_faults(ctx)) {
 			return false;
 		}
-		light_was = (uint64_t)stream_now.lines * STREAM_LINE_NS * stream_now.gain;
+		/* (at the most gain there is, it says how dark the room is, not how much light the lens has) */
+		light_was = stream_now.gain < STREAM_GAIN_MAX / 2 ? (uint64_t)stream_now.lines * STREAM_LINE_NS * stream_now.gain : 0;
 		light_of = active_sensor;
-		if (*frames == 60 && light_before != 0) {
+		if (*frames == 60 && light_before != 0 && light_was != 0) {
 			const uint64_t ratio = light_was * lens_light[lens_before] / light_before;
 
 			lens_light[active_sensor] = (uint32_t)MIN(MAX(ratio, 32), 2048);
