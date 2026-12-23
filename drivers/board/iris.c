@@ -3391,7 +3391,7 @@ dec_frame_locked(struct hakios_iris_dec_frame *req)
 
 /* A movie coded: a session like the decoders', beside them.
  * Linear NV12, its rows 128-byte aligned as the hardware reads them whatever stride it is told (a width of 1440 without
- * it read past the buffer), 64-line coded alignment, no B frames. */
+ * it read past the buffer), coded sizes of whole 32s, no B frames. */
 
 /* Whether the encoder can read V's luma where it lies, in rows of ROW bytes. (CoreVideo's recordings begin 512 bytes into
  * a page.) */
@@ -3402,14 +3402,14 @@ movie_direct(const struct hakios_surface_view *v, uint32_t row)
 }
 
 /* The input's layout for the session, from its first frame: rows as that surface has them if the encoder can read them.
- * The encoder takes the chroma from the picture's rows made up to a multiple of 64, whatever it is told (told 1112, 1120
- * or 1152 for 1080 rows it read from 1088: green at the top of a square movie). */
+ * The encoder takes the chroma from the picture's rows made up to a multiple of 32 and refuses any other place (told 1112,
+ * 1120 or 1152 for 1080 rows it read from 1088: green at the top of a square movie). */
 static void
 movie_layout(struct iris_dec_session *d, const struct hakios_surface_view *v, uint32_t width, uint32_t height)
 {
 	const uint32_t stride = v->plane[0].stride;
 	d->row = !(stride & 127u) && stride <= HAKIOS_IRIS_MAX_STRIDE && movie_direct(v, stride) ? stride : iris_align(width, 128u);
-	d->lines = iris_align(height, 64u);
+	d->lines = iris_align(height, 32u);
 }
 
 static bool
@@ -3425,7 +3425,7 @@ movie_init(struct iris_dec_session *d, const struct hakios_surface_view *v, uint
 {
 	struct iris_probe *p = d->core;
 	uint32_t coded_w = iris_align(width, 32u);
-	uint32_t coded_h = iris_align(height, 64u);
+	uint32_t coded_h = iris_align(height, 32u);     /* (padded by 32 rows or more it codes nothing: 1440 as 1472, 720 as 768) */
 	bool is_4k = (uint64_t)coded_w * coded_h > 1920ull * 1088ull;
 	if (!fps) {
 		fps = 30u;
