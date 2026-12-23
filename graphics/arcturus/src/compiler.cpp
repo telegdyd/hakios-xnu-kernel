@@ -19,6 +19,10 @@
 #include <unordered_set>
 #include <sys/stat.h>
 #include <unistd.h>
+#ifdef __APPLE__
+#include <pthread.h>
+#include <pthread/qos.h>
+#endif
 
 #ifdef ARCTURUS_ENGINE_MESA
 // Mesa's headers carry their own C++ guards (and templates behind them: no extern "C" around these) and are not clean
@@ -1978,11 +1982,31 @@ std::unique_ptr<CompiledStage> stageCacheLoad(const std::string& path, bool trus
     return s;
 }
 
+// While it lives, a thread of utility or lower reads the flash as one the user waits for does. Else its reads stand behind
+// everyone's: a program read in a millisecond took up to two seconds just after a boot, and a photograph wants dozens.
+struct ReadsNow {
+#ifdef __APPLE__
+    pthread_override_t raised = nullptr;
+    ReadsNow() {
+        const qos_class_t its = qos_class_self();
+        if (its == QOS_CLASS_UTILITY || its == QOS_CLASS_BACKGROUND)
+            raised = pthread_override_qos_class_start_np(pthread_self(), QOS_CLASS_USER_INITIATED, 0);
+    }
+    ~ReadsNow() {
+        if (raised != nullptr) pthread_override_qos_class_end_np(raised);
+    }
+#else
+    ReadsNow() {}
+#endif
+    ReadsNow(const ReadsNow&) = delete;
+};
+
 // what is filed under NAME, as LOAD reads it: in the writable cache, else in a seed; nullptr when in neither
 template <typename T>
 std::unique_ptr<T> cacheFind(const std::string& name, std::unique_ptr<T> (*load)(const std::string&, bool)) {
     if (name.empty()) return nullptr;
     const Timed timed(&tTiming.read);
+    const ReadsNow now;
     const std::string cached = stageCacheWritable(name);
     if (!cached.empty()) {
         if (std::unique_ptr<T> s = load(cached, false)) {
