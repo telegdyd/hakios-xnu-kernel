@@ -117,6 +117,8 @@ struct hakios_iris_movie_in {
 	uint32_t session_id;
 	uint32_t width, height, fps, bitrate, color_info;
 	uint32_t copied;                /* out: what could not be read where it is */
+	uint32_t key;                   /* 1: this one whole, not as what changed since the one before (every second's is) */
+	uint32_t reserved;
 };
 #define HAKIOS_IRIS_MOVIE_COPIED 1u
 #define HAKIOS_IRIS_MOVIE_COPIED_CHROMA 2u

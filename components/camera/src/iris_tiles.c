@@ -314,7 +314,7 @@ hakios_iris_movie_active(void)
  */
 static struct {
 	void *encoder, *session;
-	uint32_t id, frames, width, height;
+	uint32_t id, frames, whole, width, height;      /* whole: of those frames, the ones that need no other */
 	uint64_t enc_us, enc_max_us;
 	unsigned in, taken, done;       /* pictures handed over, streams taken out, streams given to the session */
 	bool failed, said_copied;
@@ -340,8 +340,8 @@ movie_close(void)
 		ioctl(device, HAKIOS_IRIS_MOVIE_CLOSE, &movie.id);
 		double avg_ms = movie.frames ? (double)movie.enc_us / (double)movie.frames / 1e3 : 0.0;
 		double max_ms = (double)movie.enc_max_us / 1e3;
-		say("hakios: iris2: movie closed after %u frames (%ux%u, a frame out avg %.1f ms max %.1f ms after it went in)\n",
-		    movie.frames, movie.width, movie.height, avg_ms, max_ms);
+		say("hakios: iris2: movie closed after %u frames, %u of them whole (%ux%u, a frame out avg %.1f ms max %.1f ms after it went in)\n",
+		    movie.frames, movie.whole, movie.width, movie.height, avg_ms, max_ms);
 	}
 	if (movie.format) {
 		CFRelease(movie.format);
@@ -349,7 +349,7 @@ movie_close(void)
 	free(movie.data);
 	movie.data = NULL;
 	movie.format = NULL;
-	movie.id = movie.frames = 0;
+	movie.id = movie.frames = movie.whole = 0;
 	movie.enc_us = movie.enc_max_us = 0;
 	movie.in = movie.taken = movie.done = 0;
 	movie.failed = movie.said_copied = false;
@@ -390,7 +390,7 @@ movie_prepare(void *encoder, void *session, uint64_t dimensions, CFTypeRef spec)
 
 /* A picture to Iris2. */
 static bool
-movie_hand_over(void *request, CVPixelBufferRef pixels, CMTime pts, CMTime duration)
+movie_hand_over(void *request, CVPixelBufferRef pixels, CMTime pts, CMTime duration, bool key)
 {
 	OSType type = CVPixelBufferGetPixelFormatType(pixels);
 	bool full = type == '420f';             /* (Live Photo's; a recording's are '420v') */
@@ -416,8 +416,9 @@ movie_hand_over(void *request, CVPixelBufferRef pixels, CMTime pts, CMTime durat
 	struct hakios_iris_movie_in in = {
 		.tag = movie.in, .surface = IOSurfaceGetID(surface), .session_id = movie.id,
 		.width = movie.width, .height = movie.height, .fps = hakios_camera_target_fps(),
-		/* (a Live Photo's movie is kept with every photograph: about 4 MB of it, not a recording's rate) */
-		.bitrate = full ? 12000000u : 0, .color_info = full ? signal_color(pixels, true) : 0,
+		/* (a Live Photo's movie is kept with every photograph: about 3 MB of it, not a recording's rate) */
+		.bitrate = full ? 8000000u : 0, .color_info = full ? signal_color(pixels, true) : 0,
+		.key = key,
 	};
 	int result = ioctl(device, HAKIOS_IRIS_MOVIE_IN, &in);
 	int error = errno;
@@ -453,7 +454,7 @@ movie_sample(uint32_t tag, CMTime pts, CMTime duration, uint32_t *elapsed_us)
 	const uint8_t *units[64], *sets[3] = { NULL };
 	size_t lengths[64], sizes[3], bytes = 0;
 	unsigned count = nal_units(movie.data, req.bytes, units, lengths, 64);
-	bool picture = false;
+	bool picture = false, whole = false;
 	for (unsigned i = 0; i < count; i++) {
 		if (lengths[i] < 2) {
 			return NULL;
@@ -465,6 +466,7 @@ movie_sample(uint32_t tag, CMTime pts, CMTime duration, uint32_t *elapsed_us)
 			continue;
 		}
 		picture |= kind <= 31;
+		whole |= kind >= 16 && kind <= 23;      /* (IDR, or CRA: with no frames out of order one can begin at either) */
 		bytes += 4 + lengths[i];
 	}
 	if (!picture || count == 64) {
@@ -505,7 +507,21 @@ movie_sample(uint32_t tag, CMTime pts, CMTime duration, uint32_t *elapsed_us)
 	CMSampleTimingInfo timing = { duration, pts, pts };
 	OSStatus status = CMSampleBufferCreateReady(NULL, block, movie.format, 1, 1, &timing, 1, &bytes, &sample);
 	CFRelease(block);
-	return status ? NULL : sample;
+	if (status) {
+		return NULL;
+	}
+	/* What players, scrubbing and trimming begin at: the whole frames. */
+	CFArrayRef all = CMSampleBufferGetSampleAttachmentsArray(sample, true);
+	if (all != NULL && CFArrayGetCount(all) == 1) {
+		CFMutableDictionaryRef one = (CFMutableDictionaryRef)CFArrayGetValueAtIndex(all, 0);
+
+		if (!whole) {
+			CFDictionarySetValue(one, kCMSampleAttachmentKey_NotSync, kCFBooleanTrue);
+		}
+		CFDictionarySetValue(one, kCMSampleAttachmentKey_DependsOnOthers, whole ? kCFBooleanFalse : kCFBooleanTrue);
+	}
+	movie.whole += whole;
+	return sample;
 }
 
 static void *
@@ -571,6 +587,13 @@ movie_collecting(void)
 	return started;
 }
 
+/* kVTEncodeFrameOptionKey_ForceKeyFrame */
+static bool
+wants_key(CFDictionaryRef props)
+{
+	return props != NULL && CFDictionaryGetValue(props, CFSTR("ForceKeyFrame")) == kCFBooleanTrue;
+}
+
 static OSStatus
 movie_encode(void *encoder, void *request, CVPixelBufferRef pixels, CMTime pts, CMTime duration,
     CFDictionaryRef props, uint32_t *flags)
@@ -581,7 +604,7 @@ movie_encode(void *encoder, void *request, CVPixelBufferRef pixels, CMTime pts, 
 	}
 	if (movie.encoder == encoder) {
 		const bool first = movie.in == 0;
-		if (!movie.failed && pixels && movie_collecting() && movie_hand_over(request, pixels, pts, duration)) {
+		if (!movie.failed && pixels && movie_collecting() && movie_hand_over(request, pixels, pts, duration, wants_key(props))) {
 			/* (the first is waited for: a movie Iris2 cannot code goes to the software encoder whole) */
 			while (first && !movie.frames && !movie.failed) {
 				pthread_cond_wait(&movie_changed, &lock);

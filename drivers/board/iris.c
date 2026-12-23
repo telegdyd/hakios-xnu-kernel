@@ -164,6 +164,7 @@ extern const uint8_t *hakios_image_file(const char *dir, const char *name, uint6
 #define HFI_PROP_BITRATE    0x0300013bu
 #define HFI_PROP_CQ         0x03000143u
 #define HFI_PROP_GRID       0x03000144u
+#define HFI_PROP_KEY_FRAME  0x03000145u
 #define HFI_PROP_GOP        0x03000146u
 #define HFI_PROP_B_FRAMES   0x03000147u
 #define HFI_PROP_QUALITY    0x03000148u
@@ -3183,9 +3184,11 @@ movie_init(struct iris_dec_session *d, const struct hakios_surface_view *v, uint
 		fps = 30u;
 	}
 	if (!bitrate) {
-		bitrate = is_4k ? 48000000u : 24000000u;
+		/* (a whole frame a second and the changes between: half of what whole frames alone took, and half as much again
+		 * for twice the frames, which differ less) */
+		bitrate = is_4k ? 32000000u : 14000000u;
 		if (fps > 30u) {
-			bitrate = bitrate * fps / 30u;
+			bitrate += bitrate / 2u;
 		}
 	}
 	d->codec = HFI_ENCODE_HEVC;
@@ -3221,7 +3224,7 @@ movie_init(struct iris_dec_session *d, const struct hakios_surface_view *v, uint
 		{ HFI_PROP_PIPE, HFI_PORT_NONE, HFI_PAYLOAD_U32, 4, 0 },
 		{ HFI_PROP_PROFILE, HFI_PORT_BITSTREAM, HFI_PAYLOAD_ENUM, 0, 0 },
 		{ HFI_PROP_FRAME_RATE, HFI_PORT_BITSTREAM, HFI_PAYLOAD_Q16, fps << 16, 0 },
-		{ HFI_PROP_GOP, HFI_PORT_BITSTREAM, HFI_PAYLOAD_U32, 0, 0 },
+		{ HFI_PROP_GOP, HFI_PORT_BITSTREAM, HFI_PAYLOAD_U32, fps - 1u, 0 },     /* (a whole frame, then so many of changes) */
 		{ HFI_PROP_B_FRAMES, HFI_PORT_BITSTREAM, HFI_PAYLOAD_U32, 0, 0 },
 		{ HFI_PROP_LAYER_TYPE, HFI_PORT_BITSTREAM, HFI_PAYLOAD_ENUM, 1, 0 },
 		{ HFI_PROP_LAYER_COUNT, HFI_PORT_BITSTREAM, HFI_PAYLOAD_U32, 1, 0 },
@@ -3522,6 +3525,10 @@ movie_in_locked(struct hakios_iris_movie_in *r, void **surface, const struct hak
 	}
 	if (d->in - d->out >= HAKIOS_IRIS_MOVIE_DEPTH) {
 		return EAGAIN;
+	}
+	if (r->key && d->in != 0 && !hfi_u32_command(&d->core, IRIS_SESSION_ID, HFI_PROP_KEY_FRAME, 0, HFI_PORT_BITSTREAM,
+	    HFI_PAYLOAD_ENUM, 1, 0)) {
+		return movie_failed(d, "a whole frame not asked for");
 	}
 	const uint64_t began = mach_absolute_time();
 	const unsigned place = d->in % HAKIOS_IRIS_MOVIE_DEPTH;

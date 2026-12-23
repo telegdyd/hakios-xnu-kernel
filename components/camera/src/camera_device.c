@@ -1982,6 +1982,51 @@ planes_drawable(CVPixelBufferRef pb, uint32_t pf, uint32_t width, uint32_t heigh
 	    CVPixelBufferGetHeightOfPlane(pb, 1) >= ((size_t)height + 1) / 2;
 }
 
+/* A picture to the graph, with what goes along with it; takes over the hold on PB. */
+static void
+hand_over(struct output *out, CVPixelBufferRef pb, const struct hakios_camera_frame *f, CFDictionaryRef metadata, bool still,
+    float still_zoom)
+{
+	CVBufferSetAttachment(pb, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_601_4, kCVAttachmentMode_ShouldPropagate);
+	CVBufferSetAttachment(pb, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
+	CVBufferSetAttachment(pb, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_ITU_R_709_2,
+	    kCVAttachmentMode_ShouldPropagate);
+
+	if (metadata != NULL) {
+		CFMutableDictionaryRef m = CFDictionaryCreateMutableCopy(NULL, 0, metadata);
+
+		if (still) {
+			CFNumberRef left = number_f(still_zoom);
+
+			CVBufferSetAttachment(pb, still_zoom_attachment, left, kCVAttachmentMode_ShouldNotPropagate);
+			md_put(m, MD_ZOOM, left);
+		}
+		CVBufferSetAttachment(pb, md_attachment, m, kCVAttachmentMode_ShouldPropagate);
+		CFRelease(m);
+	}
+
+	CMTime pts = CMClockMakeHostTimeFromSystemUnits(f->time);
+
+	((pixel_buffer_handler)out->handler)(pb, pts);
+	/*
+	 * The moving picture's buffers are kept for HELD frames after they are given. The preview's pool
+	 * would otherwise hand a buffer straight back -- the graph lets go of it as soon as it has passed
+	 * it on -- while it is still on its way to the screen (the preview sink, Camera.app's image queue,
+	 * the window server copying it), and the next frame drawn into it showed as bands of two frames,
+	 * torn across. Kept, they make the pool take others. (One kept was not enough.)
+	 */
+	if (!still) {
+		if (out->held[out->held_next] != NULL) {
+			CVPixelBufferRelease(out->held[out->held_next]);
+		}
+		out->held[out->held_next] = pb;
+		out->held_next = (out->held_next + 1) % HELD;
+	} else {
+		CVPixelBufferRelease(pb);
+	}
+	out->delivered++;
+}
+
 /*
  * True: a picture went to the output (no buffer free, or one of a shape this does not draw: false). Called with the
  * stream's lock held; `beside' (the photographs' thread) lets it go while the picture is drawn, for the worker's frames
@@ -2179,48 +2224,11 @@ deliver(struct stream *s, struct output *out, const struct isp *isp, const struc
 		    isp->exposure_bias, isp->digital);
 	}
 	CVPixelBufferUnlockBaseAddress(pb, 0);
-	CVBufferSetAttachment(pb, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_601_4, kCVAttachmentMode_ShouldPropagate);
-	CVBufferSetAttachment(pb, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
-	CVBufferSetAttachment(pb, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_ITU_R_709_2,
-	    kCVAttachmentMode_ShouldPropagate);
-
-	if (metadata != NULL) {
-		CFMutableDictionaryRef m = CFDictionaryCreateMutableCopy(NULL, 0, metadata);
-
-		if (still) {
-			CFNumberRef left = number_f(still_zoom);
-
-			CVBufferSetAttachment(pb, still_zoom_attachment, left, kCVAttachmentMode_ShouldNotPropagate);
-			md_put(m, MD_ZOOM, left);
-		}
-		CVBufferSetAttachment(pb, md_attachment, m, kCVAttachmentMode_ShouldPropagate);
-		CFRelease(m);
-	}
-
-	CMTime pts = CMClockMakeHostTimeFromSystemUnits(f->time);
-
-	((pixel_buffer_handler)out->handler)(pb, pts);
-	/*
-	 * The moving picture's buffers are kept for HELD frames after they are given. The preview's pool
-	 * would otherwise hand a buffer straight back -- the graph lets go of it as soon as it has passed
-	 * it on -- while it is still on its way to the screen (the preview sink, Camera.app's image queue,
-	 * the window server copying it), and the next frame drawn into it showed as bands of two frames,
-	 * torn across. Kept, they make the pool take others. (One kept was not enough.)
-	 */
-	if (!still) {
-		if (out->held[out->held_next] != NULL) {
-			CVPixelBufferRelease(out->held[out->held_next]);
-		}
-		out->held[out->held_next] = pb;
-		out->held_next = (out->held_next + 1) % HELD;
-	} else {
-		CVPixelBufferRelease(pb);
-	}
-	if (out->delivered++ == 0) {
+	if (out->delivered == 0) {
 		say("%s: the first picture given (%ux%u %c%c%c%c, %s)", out->name, width, height, pf >> 24, pf >> 16 & 255,
 		    pf >> 8 & 255, pf & 255, from_icp ? "ICP NV12" : use_preview ? "IFE NV12" : "CPU ISP");
 	}
-	return true;
+	hand_over(out, pb, f, metadata, still, still_zoom);
 	return true;
 }
 
@@ -2340,7 +2348,8 @@ af_go(int device, struct af *af, uint32_t target)
 
 static void
 af_frame(int device, struct af *af, const struct isp *isp, const struct hakios_camera_frame *f, const uint8_t *raw,
-    const uint8_t *luma, const float window[4], bool locked, bool requested)
+    const uint8_t *luma, const struct hakios_camera_frame *luma_frame, const float luma_window[4], const float window[4],
+    bool locked, bool requested)
 {
 	float level, sharpness;
 	uint64_t frame_ns = (uint64_t)f->frame_lines * f->line_ns;
@@ -2422,7 +2431,8 @@ af_frame(int device, struct af *af, const struct isp *isp, const struct hakios_c
 	if (af->state == AF_WATCH && af->span_ns < 90000000 && af->sharpness > 0) {
 		return;         /* (in focus: ten looks a second are enough) */
 	}
-	sharpness = luma != NULL ? isp_sharpness_preview(isp, f, luma, window[0], window[1], window[2], window[3], &level) :
+	sharpness = luma != NULL ? isp_sharpness_preview(isp, luma_frame, luma, luma_window[0], luma_window[1],
+	    luma_window[2], luma_window[3], &level) :
 	    isp_sharpness(f, raw, window[0], window[1], window[2], window[3], &level);
 	if (af->of_preview != (luma != NULL)) {
 		/* the two measure alike, not the same: the new one's is what is watched from here */
@@ -3318,6 +3328,201 @@ stills_pending(struct stream *s)
 	return n;
 }
 
+/*
+ * The IFE's picture made as the graph's one moving output wants it: its size, its colours' range, the zoom and the shape of it
+ * cut out by the IFE (HAKIOS_CAMERA_IFE_VIEW), and written into the graph's own buffers, a few of them offered ahead
+ * (HAKIOS_CAMERA_OFFER). A frame none was there for, or one the IFE cannot finish -- a picture larger than the sensor's
+ * pixels at that zoom, one to be turned round -- comes as a copy of the same view, drawn from there as before.
+ */
+#define OFFERS  3
+struct direct {
+	struct hakios_camera_view view;         /* as last sent; id 0: none in force */
+	float           shown[256], rest[256];  /* by a view's id: the zoom to report with it, and what is left to enlarge */
+	uint32_t        refused_w, refused_h;   /* a size the kernel would not take: as before for those */
+	struct output   *out;
+	CFTypeRef       pool;
+	unsigned        n;
+	struct {
+		CVPixelBufferRef pb;
+		uint32_t        sid;
+	} offered[OFFERS];
+	uint64_t        given, copied;
+};
+
+static CFTypeRef
+output_pool(const struct output *out)
+{
+	return out->config != NULL ? CFDictionaryGetValue(out->config, CFSTR("BufferPool")) : NULL;
+}
+
+static void
+direct_take_back(struct direct *d, int device)
+{
+	struct hakios_camera_offer none = { 0 };
+
+	if (d->n != 0) {
+		(void)ioctl(device, HAKIOS_CAMERA_OFFER, &none);
+	}
+	while (d->n != 0) {
+		CVPixelBufferRelease(d->offered[--d->n].pb);
+	}
+	d->out = NULL;
+	d->pool = NULL;
+}
+
+/* The view for a WIDTH x HEIGHT picture of F's sensor at ZOOM; *rest: how much larger still it is to be made. */
+static struct hakios_camera_view
+direct_view(const struct hakios_camera_frame *f, uint32_t width, uint32_t height, uint32_t stride, bool video, float zoom, float *rest)
+{
+	/* the scale at which the picture is just covered, then the zoom, as far as there are pixels */
+	float cover = fmaxf((float)width / f->width, (float)height / f->height), scale = cover * fmaxf(1, zoom);
+	struct hakios_camera_view v = { .width = width, .height = height, .stride = stride,
+	    .flags = video ? HAKIOS_CAMERA_VIEW_VIDEO_RANGE : 0 };
+
+	*rest = fmaxf(1, scale);
+	scale = fminf(1, scale);
+	v.scaled_width = ((uint32_t)(f->width * scale + 0.5f) + 1) & ~1u;
+	v.scaled_height = ((uint32_t)(f->height * scale + 0.5f) + 1) & ~1u;
+	v.scaled_width = v.scaled_width < width ? width : v.scaled_width > f->width ? f->width : v.scaled_width;
+	v.scaled_height = v.scaled_height < height ? height : v.scaled_height > f->height ? f->height : v.scaled_height;
+	v.x = ((v.scaled_width - width) / 2) & ~1u;
+	v.y = ((v.scaled_height - height) / 2) & ~1u;
+	return v;
+}
+
+/*
+ * Before a frame is read: the view as it is to be now, and buffers offered up to OFFERS. True while the kernel's pictures are,
+ * or are about to be, a view's. `whole': something needs the whole frame. Called with the stream's lock held.
+ */
+static bool
+direct_offer(struct direct *d, struct stream *s, int device, const struct hakios_camera_frame *f, float zoom, float shown, bool whole)
+{
+	struct output *out = NULL;
+	unsigned moving = 0;
+
+	for (int i = 0; s->graph_running && i < OUTPUTS; i++) {
+		struct output *o = &s->out[i];
+
+		if (strcmp(o->name, "StillImage") != 0 && o->handler != NULL && output_pool(o) != NULL && (o->enabled || i == 0)) {
+			out = o;
+			moving++;
+		}
+	}
+	if (whole || moving != 1) {
+		direct_take_back(d, device);
+		d->view.id = 0;
+		return false;
+	}
+	if (d->out != out || d->pool != output_pool(out)) {
+		direct_take_back(d, device);
+		d->out = out;
+		d->pool = output_pool(out);
+	}
+	do {
+		CVPixelBufferRef pb = d->n < OFFERS ? output_buffer(out) : NULL;
+		CVPixelBufferRef like = pb != NULL ? pb : d->n != 0 ? d->offered[0].pb : NULL;
+		struct hakios_camera_offer offer = { 0 };
+		uint32_t pf, width, height, stride;
+		float rest;
+
+		if (like == NULL) {
+			return d->view.id != 0;         /* (none to spare: the frame comes as a copy) */
+		}
+		pf = CVPixelBufferGetPixelFormatType(like);
+		width = (uint32_t)CVPixelBufferGetWidth(like);
+		height = (uint32_t)CVPixelBufferGetHeight(like);
+		stride = (uint32_t)CVPixelBufferGetBytesPerRowOfPlane(like, 0);
+		if ((pf != PF_420F && pf != PF_420V) || CVPixelBufferGetIOSurface(like) == NULL ||
+		    CVPixelBufferGetBytesPerRowOfPlane(like, 1) != stride || (width == d->refused_w && height == d->refused_h)) {
+			if (pb != NULL) {
+				CVPixelBufferRelease(pb);
+			}
+			direct_take_back(d, device);
+			d->view.id = 0;
+			return false;
+		}
+		struct hakios_camera_view v = direct_view(f, width, height, stride, pf == PF_420V, zoom, &rest);
+		v.id = d->view.id;
+		if (v.id == 0 || memcmp(&v, &d->view, sizeof(v)) != 0 || d->rest[v.id] != rest || d->shown[v.id] != shown) {
+			struct {
+				struct hakios_camera_command c;
+				struct hakios_camera_view v;
+			} send = { { .command = HAKIOS_CAMERA_IFE_VIEW, .bytes = sizeof(v) }, v };
+			_Static_assert(sizeof(send) == sizeof(send.c) + sizeof(send.v), "what the kernel reads");
+			bool other = v.width != d->view.width || v.height != d->view.height || v.stride != d->view.stride || v.id == 0;
+
+			send.v.id = v.id = v.id % 255 + 1;
+			d->shown[v.id] = shown;
+			d->rest[v.id] = rest;
+			if (write(device, &send, sizeof(send)) != (ssize_t)sizeof(send)) {
+				say("%s: no %ux%u view from the kernel (%s): drawn from the whole frame", out->name, width, height,
+				    strerror(errno));
+				d->refused_w = width;
+				d->refused_h = height;
+				if (pb != NULL) {
+					CVPixelBufferRelease(pb);
+				}
+				direct_take_back(d, device);
+				d->view.id = 0;
+				return false;
+			}
+			if (other) {
+				say("%s: %ux%u stride %u %s from the IFE at %u,%u of %ux%u", out->name, width, height, stride,
+				    pf == PF_420V ? "video range" : "full range", v.x, v.y, v.scaled_width, v.scaled_height);
+			}
+			d->view = v;
+		}
+		out->video_range = pf == PF_420V;
+		out->last_w = width;
+		out->last_h = height;
+		if (rest > 1.001f || f->upside_down) {
+			/* (a frame or two that are on their way into them are lost) */
+			if (pb != NULL) {
+				CVPixelBufferRelease(pb);
+			}
+			if (d->n != 0) {
+				direct_take_back(d, device);
+				d->out = out;
+				d->pool = output_pool(out);
+			}
+			return true;
+		}
+		if (pb == NULL) {
+			return true;
+		}
+		offer.surface = IOSurfaceGetID(CVPixelBufferGetIOSurface(pb));
+		if (ioctl(device, HAKIOS_CAMERA_OFFER, &offer) != 0) {
+			CVPixelBufferRelease(pb);       /* (the session with that view is still to begin) */
+			return true;
+		}
+		d->offered[d->n].pb = pb;
+		d->offered[d->n++].sid = offer.surface;
+		if (offer.held < d->n) {
+			/* a session ended with some of them */
+			direct_take_back(d, device);
+			d->out = out;
+			d->pool = output_pool(out);
+			return true;
+		}
+	} while (d->n < OFFERS);
+	return true;
+}
+
+/* The buffer of that surface, taken off those offered. */
+static CVPixelBufferRef
+direct_taken(struct direct *d, uint32_t sid)
+{
+	for (unsigned i = 0; sid != 0 && i < d->n; i++) {
+		if (d->offered[i].sid == sid) {
+			CVPixelBufferRef pb = d->offered[i].pb;
+
+			d->offered[i] = d->offered[--d->n];
+			return pb;
+		}
+	}
+	return NULL;
+}
+
 static void *
 worker(void *context)
 {
@@ -3343,6 +3548,8 @@ worker(void *context)
 	float locked_base_bias = 0;
 	bool was_ae_locked = false;
 	struct flash flash = { .fd = -1 };
+	struct direct direct = { 0 };
+	CVPixelBufferRef taken = NULL;  /* the graph's buffer that the frame in hand was written into */
 	struct still_job still_job = { .lock = PTHREAD_MUTEX_INITIALIZER, .changed = PTHREAD_COND_INITIALIZER };
 	int device = open(HAKIOS_CAMERA_DEVICE, O_RDWR), failures = 0;
 
@@ -3375,6 +3582,11 @@ worker(void *context)
 
 	while (__atomic_load_n(&s->running, __ATOMIC_ACQUIRE) && failures < 5) {
 		ssize_t n;
+
+		if (taken != NULL) {
+			CVPixelBufferRelease(taken);    /* (a frame that was not given to the graph) */
+			taken = NULL;
+		}
 		bool co_running = partner != NULL && __atomic_load_n(&partner->running, __ATOMIC_ACQUIRE);
 		struct stream *active = s;
 		if (co_running) {
@@ -3383,6 +3595,10 @@ worker(void *context)
 		}
 
 		if (buffer == NULL) {
+			/* (another sensor, or another start: its views begin anew) */
+			direct_take_back(&direct, device);
+			direct.view.id = 0;
+			direct.refused_w = direct.refused_h = 0;
 			n = read(device, &head, sizeof(head));
 			if (n != (ssize_t)sizeof(head)) {
 				failures += n < 0 && errno == EAGAIN ? 0 : 1;
@@ -3456,6 +3672,25 @@ worker(void *context)
 
 		uint32_t want_fps = (!active->camera->front && !active->camera->super_wide && max_fps_now >= 50.0) ? 60u : 30u;
 		__atomic_store_n(&g_target_fps, want_fps, __ATOMIC_RELEASE);
+		/* (a partner's stream is given its first picture from the frame in hand, further below: copied for that) */
+		bool prime = false;
+		if (co_running) {
+			struct stream *other = active == s ? partner : s;
+
+			pthread_mutex_lock(&other->lock);
+			prime = other->graph_running && other->out[0].delivered == 0 && other->out[0].handler != NULL &&
+			    other->out[0].config != NULL && other->graph_frames == 0;
+			pthread_mutex_unlock(&other->lock);
+		}
+		const float shown_now = effective_zoom(active, co_running);
+		pthread_mutex_lock(&active->lock);
+		const bool viewing = direct_offer(&direct, active, device, &head,
+		    head.sensor == sensor_tele && sensor_tele != HAKIOS_CAMERA_NONE ? fmaxf(1.0f, shown_now / 3.11f) : shown_now, shown_now,
+		    !has_preview || !ife_iq.sent || !ioctl_read_ok || ife_stills > 0 || preview_using_raw || (prime && active->graph_frames < 30));
+		pthread_mutex_unlock(&active->lock);
+		if (viewing) {
+			ife_scale_sent = 0;
+		}
 		if (has_preview && graph_now && out0_w > 0) {
 			if (icp_size && fps_sent != want_fps) {
 				struct hakios_camera_command fc = {
@@ -3482,7 +3717,7 @@ worker(void *context)
 				want_w = head.width >= 4000 ? 4000u : 3264u;
 				want_h = head.width >= 4000 ? 3008u : 2448u;
 			}
-			if (ife_scale_sent != want_w) {
+			if (!viewing && ife_scale_sent != want_w) {
 				struct hakios_camera_command sc = {
 					.command = HAKIOS_CAMERA_IFE_SCALE, .a = want_w, .b = want_h,
 				};
@@ -3501,7 +3736,7 @@ worker(void *context)
 		const uint64_t a3_every = recording_now ? 200000000 : isp.asked ? 60000000 : 100000000;
 		bool next_3a = !graph_now || s->frames < 15 || af_now_peek || stills_now > 0 || a3_ns >= a3_every;
 		bool want_raw = !has_preview || !ife_iq.sent || preview_using_raw || next_3a || stills_now > 0;
-		bool crop_16_9 = has_preview && ife_stills == 0 &&
+		bool crop_16_9 = has_preview && !viewing && ife_stills == 0 &&
 		    out0_w > 0 && out0_h > 0 && out0_w * 9 == out0_h * 16;
 		bool got_raw = true;
 
@@ -3514,11 +3749,12 @@ worker(void *context)
 				.header_size = (uint32_t)head.header_bytes,
 				.raw_size = want_raw ? (uint32_t)raw_cap : 0,
 				.preview_size = has_preview ? (uint32_t)preview_cap : 0,
-				.flags = crop_16_9 ? HAKIOS_CAMERA_READ_CROP_16_9 : 0,
+				.flags = (crop_16_9 ? HAKIOS_CAMERA_READ_CROP_16_9 : 0) | HAKIOS_CAMERA_READ_SURFACE,
 			};
 			if (ioctl(device, HAKIOS_CAMERA_READ, &req) == 0) {
 				n = (ssize_t)bytes;
 				got_raw = want_raw;
+				taken = direct_taken(&direct, ((const struct hakios_camera_frame *)buffer)->surface);
 			} else if (errno == ENOTTY) {
 				ioctl_read_ok = false;
 				n = read(device, buffer, head.header_bytes + raw_cap +
@@ -3661,7 +3897,7 @@ worker(void *context)
 			wb_age_ns += since;
 			isp_measure(&isp, f, raw, ae_spot ? window : NULL, &st);
 			memset(&preview_stats, 0, sizeof(preview_stats));
-			if (preview != NULL) {
+			if (preview != NULL && f->view == 0) {
 				isp_measure_preview(&isp, f, preview, ae_spot ? window : NULL, &preview_stats);
 				if (ife_iq.sent) {
 					preview_using_raw = false;
@@ -3736,11 +3972,40 @@ worker(void *context)
 		} else {
 			preview_hw_iq = false;
 		}
-		af_frame(device, &af, &isp, f, got_raw ? raw : NULL, preview != NULL && ife_iq.sent && !preview_using_raw ? preview : NULL,
-		    window, af_locked, af_now);
+		{
+			const uint8_t *luma = preview != NULL && ife_iq.sent && !preview_using_raw ? preview : NULL;
+			struct hakios_camera_frame lf = *f;
+			float lw[4];
+
+			memcpy(lw, window, sizeof(lw));
+			if (f->view != 0 && luma != NULL) {
+				/* the window is of the whole frame, the picture a piece of it: as if the sensor were that piece */
+				const struct hakios_camera_view *v = &direct.view;
+				const bool whole = v->id == 0;
+				const float sw = whole ? f->preview_width : v->scaled_width, sh = whole ? f->preview_height : v->scaled_height;
+
+				for (int i = 0; i < 4; i++) {
+					float at = i & 1 ? (window[i] * sh - (whole ? 0 : v->y)) / f->preview_height :
+					    (window[i] * sw - (whole ? 0 : v->x)) / f->preview_width;
+
+					lw[i] = fminf(1, fmaxf(0, at));
+				}
+				lf.width = (uint32_t)(f->width * (f->preview_width / sw) + 0.5f);
+				lf.height = (uint32_t)((uint64_t)lf.width * f->preview_height / f->preview_width);
+				luma = f->surface == 0 ? preview : NULL;
+				if (taken != NULL && CVPixelBufferLockBaseAddress(taken, kCVPixelBufferLock_ReadOnly) == kCVReturnSuccess) {
+					luma = CVPixelBufferGetBaseAddressOfPlane(taken, 0);
+				}
+			}
+			af_frame(device, &af, &isp, f, got_raw ? raw : NULL, luma, &lf, lw, window, af_locked, af_now);
+			if (taken != NULL && luma != NULL) {
+				CVPixelBufferUnlockBaseAddress(taken, kCVPixelBufferLock_ReadOnly);
+			}
+		}
 		s->frames++;
 
-		CFDictionaryRef metadata = frame_metadata(&isp, f, &st, active->port, ae_locked, af_locked, af.state >= AF_CLIMB, applied_bias, eff_zoom);
+		CFDictionaryRef metadata = frame_metadata(&isp, f, &st, active->port, ae_locked, af_locked, af.state >= AF_CLIMB, applied_bias,
+		    f->view != 0 ? direct.shown[f->view] : eff_zoom);
 
 		/*
 		 * Only once the graph has started the stream. Its PixelBufferHandler blocks hand the buffer
@@ -3826,7 +4091,24 @@ worker(void *context)
 			/* the CPU's stills where the IFE would blow out the same frame's highlights */
 			const uint8_t *processed = preview_using_raw || (still && !native_ife) ? NULL : preview;
 			bool delivered;
-			if (!still && i > 0 && processed == NULL && cpu_shadow != NULL && cpu_shadow_w > 0) {
+			if (!still && f->view != 0) {
+				if (taken != NULL) {
+					/* (written where it is to be: nothing to draw) */
+					hand_over(out, taken, f, metadata, false, 1);
+					taken = NULL;
+					delivered = true;
+					direct.given++;
+				} else if (f->surface != 0) {
+					continue;       /* (into a buffer taken back meanwhile) */
+				} else {
+					struct isp visp = isp;
+					visp.zoom = direct.rest[f->view];
+					preview_from_shadow = true;     /* its colours are done, their range too */
+					delivered = deliver(active, out, &visp, f, raw, preview, false, false, metadata);
+					preview_from_shadow = false;
+					direct.copied++;
+				}
+			} else if (!still && i > 0 && processed == NULL && cpu_shadow != NULL && cpu_shadow_w > 0) {
 				struct hakios_camera_frame sf = *f;
 				struct isp sisp = isp;
 				sf.preview_width = cpu_shadow_w;
@@ -3866,11 +4148,13 @@ worker(void *context)
 			uint64_t span = active->graph_last_seq >= active->graph_first_seq ? active->graph_last_seq - active->graph_first_seq + 1 : active->graph_frames;
 			uint64_t skipped = span > active->graph_frames ? span - active->graph_frames : 0;
 			double nprof = prof_frames > 0 ? (double)prof_frames : 1.0;
-			say("preview: %.2f fps over %.2f s (%llu delivered, %llu skipped, %llu refused, seq %llu..%llu, render avg %.1f ms; read %.1f isp %.1f deliv %.1f ms)",
+			say("preview: %.2f fps over %.2f s (%llu delivered, %llu skipped, %llu refused, seq %llu..%llu, render avg %.1f ms; read %.1f isp %.1f deliv %.1f ms; "
+			    "%llu by the IFE itself, %llu copied from it)",
 			    secs > 0 ? (double)deliv / secs : 0.0, secs, (unsigned long long)deliv, (unsigned long long)skipped,
 			    (unsigned long long)ref, (unsigned long long)active->graph_first_seq, (unsigned long long)active->graph_last_seq,
 			    rcnt > 0 ? (double)rns / (double)rcnt / 1e6 : 0.0,
-			    prof_read * tick_ms / nprof, prof_isp * tick_ms / nprof, prof_deliv * tick_ms / nprof);
+			    prof_read * tick_ms / nprof, prof_isp * tick_ms / nprof, prof_deliv * tick_ms / nprof, (unsigned long long)direct.given, (unsigned long long)direct.copied);
+			direct.given = direct.copied = 0;
 			prof_read = prof_isp = prof_deliv = prof_frames = 0;
 		}
 		pthread_mutex_unlock(&active->lock);
@@ -3890,9 +4174,13 @@ worker(void *context)
 						other->metadata = CFRetain(omd);
 						pthread_mutex_unlock(&other->metadata_lock);
 					}
-					if (need_prime) {
+					if (need_prime && f->surface == 0) {
 						const uint8_t *processed = preview_using_raw ? NULL : preview;
-						(void)deliver(other, &other->out[0], &isp, f, raw, processed, false, false, omd);
+						struct isp visp = isp;
+						visp.zoom = f->view != 0 ? direct.rest[f->view] : isp.zoom;
+						preview_from_shadow = f->view != 0;
+						(void)deliver(other, &other->out[0], &visp, f, raw, processed, false, false, omd);
+						preview_from_shadow = false;
 					}
 					if (need_other_still) {
 						for (int i = 0; i < OUTPUTS; i++) {
@@ -3929,6 +4217,10 @@ worker(void *context)
 		}
 		isp.digital = auto_digital;
 	}
+	if (taken != NULL) {
+		CVPixelBufferRelease(taken);
+	}
+	direct_take_back(&direct, device);
 	still_end(&still_job);
 	if (tap_token >= 0) {
 		notify_cancel(tap_token);

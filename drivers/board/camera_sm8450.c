@@ -35,6 +35,7 @@
 #include <sys/board/camera.h>
 #include <sys/board/input.h>
 #include <sys/board/smmu_ctx.h>
+#include <sys/board/surface_view.h>
 #include <arm/caches_internal.h>
 #include <kern/clock.h>
 #include <kern/locks.h>
@@ -2908,11 +2909,16 @@ struct ife_capture_layout {
 	bool native;
 };
 
+static uint32_t
+ife_full_stride(uint32_t width)
+{
+	return (width + 127u) & ~127u;
+}
+
 static struct ife_capture_layout
-ife_full_layout_size(uint32_t width, uint32_t height)
+ife_full_layout_stride(uint32_t width, uint32_t height, uint32_t stride)
 {
 	bool native = (width == RAW_WIDTH && height == RAW_HEIGHT);
-	uint32_t stride = (width + 127u) & ~127u;
 	struct ife_capture_layout layout = {
 		.native = native,
 		.width = width,
@@ -2925,6 +2931,12 @@ ife_full_layout_size(uint32_t width, uint32_t height)
 	layout.scratch_base = FULL_OFFSET + FD_SLOTS * layout.slot_bytes;
 	layout.praw_base = layout.scratch_base + SCRATCH_BYTES;
 	return layout;
+}
+
+static struct ife_capture_layout
+ife_full_layout_size(uint32_t width, uint32_t height)
+{
+	return ife_full_layout_stride(width, height, ife_full_stride(width));
 }
 
 static struct ife_capture_layout
@@ -3601,24 +3613,59 @@ ife_pixel_configure(const struct sensor_hw *hw)
 
 }
 
+/* The whole frame made scaled_width by scaled_height by FULL's scalers, and what the crop behind them lets through of it. */
 static void
-ife_scale_size(vm_offset_t ife, uint32_t out_w, uint32_t out_h)
+ife_view_size(vm_offset_t ife, const struct hakios_camera_view *v)
 {
 	/* FULL's Y/UV scalers use Q21 phase steps. Keep the high CamX control bits and UV subsampling. */
 	for (unsigned c = 0; c < 2; c++) {
 		vm_offset_t scale = ife + 0x9800 + 0x200 * c, crop = ife + 0x9c00 + 0x200 * c;
 		vm_offset_t downscale = ife + 0xa000 + 0x200 * c;
-		uint32_t width = out_w >> c, height = out_h >> c;
-		uint32_t phase_h = (uint32_t)(((uint64_t)ife_in.width << 21) / width);
-		uint32_t phase_v = (uint32_t)(((uint64_t)ife_in.height << 21) / height);
+		uint32_t width = v->width >> c, height = v->height >> c, x = v->x >> c, y = v->y >> c;
+		uint32_t phase_h = (uint32_t)(((uint64_t)ife_in.width << 21) / (v->scaled_width >> c));
+		uint32_t phase_v = (uint32_t)(((uint64_t)ife_in.height << 21) / (v->scaled_height >> c));
 
 		write_reg(scale + 0x6c, (read_reg(scale + 0x6c) & 0xff000000u) | (phase_h & 0x00ffffffu));
 		write_reg(scale + 0x74, (read_reg(scale + 0x74) & 0xff000000u) | (phase_v & 0x00ffffffu));
-		write_reg(crop + 0x68, height - 1);
-		write_reg(crop + 0x6c, width - 1);
-		write_reg(downscale + 0x78, ((height / 4) << 16) | (width / 4));
+		write_reg(crop + 0x68, y << 16 | (y + height - 1));     /* first and last line, then pixel */
+		write_reg(crop + 0x6c, x << 16 | (x + width - 1));
+		write_reg(downscale + 0x78, (((height + 3) / 4) << 16) | ((width + 3) / 4));
 		write_reg(downscale + 0x7c, (height << 16) | width);
 	}
+}
+
+static void
+ife_scale_size(vm_offset_t ife, uint32_t out_w, uint32_t out_h)
+{
+	const struct hakios_camera_view whole = { .width = out_w, .height = out_h, .scaled_width = out_w, .scaled_height = out_h };
+
+	ife_view_size(ife, &whole);
+}
+
+/*
+ * RGB to YCbCr (BT.601), 0x6168 on: Y, Cb and Cr's rows, each G | B << 16, R (signed Q10), the offset (12 bits, << 19),
+ * and three words more that stay. The init stream has the full range; the video range is 219 and 224 of 255 of it.
+ */
+static void
+ife_colour_range(vm_offset_t ife, bool video)
+{
+	static const uint32_t rows[2][3][3] = {
+		{ { 0x00750259, 0x0132, 0 }, { 0x01fe1eae, 0x1f54, 0x40000000 }, { 0x1fad1e55, 0x01fe, 0x40000000 } },
+		{ { 0x00640204, 0x0107, 0x08000000 }, { 0x01c01ed7, 0x1f69, 0x40000000 }, { 0x1fb71e89, 0x01c0, 0x40000000 } },
+	};
+
+	for (unsigned c = 0; c < 3; c++) {
+		for (unsigned i = 0; i < 3; i++) {
+			write_reg(ife + 0x6168 + 0x18 * c + 4 * i, rows[video][c][i]);
+		}
+	}
+}
+
+static void
+ife_view_apply(vm_offset_t ife, const struct hakios_camera_view *v)
+{
+	ife_view_size(ife, v);
+	ife_colour_range(ife, v->flags & HAKIOS_CAMERA_VIEW_VIDEO_RANGE);
 }
 
 /* After the init stream: what in it says the size of the picture coming in, for another than 4000 x 3008. */
@@ -4147,8 +4194,54 @@ static bool stream_ife, stream_ife_pref;
 static unsigned stream_target_sensor;
 static struct ife_capture_layout stream_full, stream_full_default;
 static uint32_t stream_target_full_w, stream_target_full_h, stream_full_max_slot_bytes;
+static uint32_t stream_target_stride;
+static bool stream_full_again;  /* the same size may do, but not the session: it has a view's crop and range */
 static uint32_t stream_target_fps = 30u, stream_active_fps = 30u;
+
+/* whether another size of the IFE's picture was asked for than the session has */
+static bool
+stream_full_changed(void)
+{
+	return stream_target_full_w != stream_full.width || stream_target_full_h != stream_full.height ||
+	       stream_target_stride != stream_full.stride || stream_full_again;
+}
 static bool cam_select_sensor(unsigned idx);
+
+/*
+ * IOSurfaces offered for the IFE's picture (HAKIOS_CAMERA_OFFER), each in a window of its own of the IFE's address space
+ * behind the ring, and kept there while its pool lives: a pool goes round with a dozen. All under stream_lock.
+ */
+#define STREAM_MAPS           16u
+#define STREAM_MAP_BYTES      0xe00000u /* 3840 x 2160 NV12 and what may lie between its planes */
+enum { MAP_IDLE, MAP_OFFERED, MAP_SLOT };
+static struct stream_map {
+	void *surface;
+	uint32_t sid, luma, chroma;     /* the IFE's addresses */
+	vm_offset_t luma_kva, chroma_kva;
+	vm_size_t bytes;
+	uint8_t state;
+	bool forget;                    /* taken back while the IFE writes it: its frame is given to nobody */
+	uint64_t used;
+} stream_maps[STREAM_MAPS];
+static struct hakios_smmu_context *stream_maps_ctx;    /* of the session that has frames; else NULL, and none is taken */
+static uint32_t stream_maps_base;
+static uint64_t stream_maps_uses;
+/* the view asked for (its id 0: none, the whole frame), whether the session has still to be told, and what its frames have */
+static struct hakios_camera_view stream_view;
+static bool stream_view_pending;
+static struct {
+	uint8_t now, next;
+	uint64_t from;          /* the frame next is of; 0: none */
+} stream_view_id;
+
+enum { SLOT_FREE, SLOT_WRITING, SLOT_READY, SLOT_READING };
+static struct {
+	uint8_t state, view;
+	uint64_t sequence, time;
+	uint32_t lines, gain, frame_lines, focus;
+	uint32_t luma, chroma;          /* where the IFE writes its picture: the slot's own memory, or map's */
+	struct stream_map *map;
+} stream_slot[STREAM_SLOTS];
 
 static uint32_t
 stream_full_iova(unsigned slot)
@@ -4161,10 +4254,9 @@ stream_arm(vm_offset_t csid, vm_offset_t ife, unsigned slot)
 {
 	write_reg(ife + IFE_WM_RDI0 + WM_ADDRESS, (uint32_t)IFE_IOVA + slot * RAW_FRAME_BYTES);
 	if (stream_ife) {
-		uint32_t full = stream_full_iova(slot);
 		uint32_t fd = stream_full_iova(STREAM_SLOTS);
-		write_reg(ife + IFE_WM_FULL_Y + WM_ADDRESS, full);
-		write_reg(ife + IFE_WM_FULL_C + WM_ADDRESS, full + stream_full.chroma_offset);
+		write_reg(ife + IFE_WM_FULL_Y + WM_ADDRESS, stream_slot[slot].luma);
+		write_reg(ife + IFE_WM_FULL_C + WM_ADDRESS, stream_slot[slot].chroma);
 		write_reg(ife + IFE_WM_FD_Y + WM_ADDRESS, fd);
 		write_reg(ife + IFE_WM_FD_C + WM_ADDRESS, fd + FD_Y_BYTES);
 	}
@@ -4194,15 +4286,9 @@ stream_frame_done(uint32_t status, uint32_t *pending, bool *fault)
 #define STREAM_FRAME_LINES    CAM_TABLES_FRAME_LENGTH
 #define STREAM_LINE_NS        ((uint32_t)(1000000000000ull / ((uint64_t)CAM_TABLES_FPS_MILLI * CAM_TABLES_FRAME_LENGTH)))
 
-enum { SLOT_FREE, SLOT_WRITING, SLOT_READY, SLOT_READING };
 
 static LCK_GRP_DECLARE(stream_lck_grp, "hakios-camera");
 static LCK_MTX_DECLARE(stream_lock, &stream_lck_grp);
-static struct {
-	uint8_t state;
-	uint64_t sequence, time;
-	uint32_t lines, gain, frame_lines, focus;
-} stream_slot[STREAM_SLOTS];
 static vm_offset_t stream_ring;
 /* under stream_lock: open, a read wants frames, frames coming, a fault for good, reads copying now */
 static bool stream_open, stream_wanted, stream_streaming, stream_broken;
@@ -4383,6 +4469,200 @@ stream_exposure(vm_offset_t cci, uint32_t lines, uint32_t gain, uint32_t frame_l
 		     cci_write8(cci, 0x0204, (uint8_t)(code >> 8)) && cci_write8(cci, 0x0205, (uint8_t)code);
 	}
 	return ok && cci_table(cci, cam_holdoff_regs, cam_holdoff_count, "group release");
+}
+
+/* The slot's picture goes to its own memory again. */
+static void
+stream_slot_own(unsigned slot)
+{
+	stream_slot[slot].map = NULL;
+	stream_slot[slot].luma = stream_full_iova(slot);
+	stream_slot[slot].chroma = stream_slot[slot].luma + stream_full.chroma_offset;
+}
+
+/* The slot about to be armed: the surface offered longest for its picture, if there is one. Under stream_lock. */
+static void
+stream_slot_prepare(unsigned slot)
+{
+	struct stream_map *m = NULL;
+
+	if (!stream_ife || stream_slot[slot].map) {
+		return;         /* (one whose frame nobody took is written again) */
+	}
+	stream_slot_own(slot);
+	for (unsigned i = 0; i < STREAM_MAPS; i++) {
+		if (stream_maps[i].state == MAP_OFFERED && (!m || stream_maps[i].used < m->used)) {
+			m = &stream_maps[i];
+		}
+	}
+	if (m) {
+		m->state = MAP_SLOT;
+		stream_slot[slot].map = m;
+		stream_slot[slot].luma = m->luma;
+		stream_slot[slot].chroma = m->chroma;
+	}
+}
+
+/* A frame is done in the slot: true if somebody may have it. Under stream_lock. */
+static bool
+stream_slot_done(unsigned slot)
+{
+	struct stream_map *m = stream_slot[slot].map;
+
+	if (!m || !m->forget) {
+		return true;
+	}
+	m->forget = false;
+	m->state = MAP_IDLE;
+	stream_slot_own(slot);
+	return false;
+}
+
+/* A surface out of the IFE's address space, and let go. */
+static bool
+stream_unmap(struct hakios_smmu_context *ctx, struct stream_map *m)
+{
+	if (hakios_smmu_unmap(ctx, stream_maps_base + (uint32_t)(m - stream_maps) * STREAM_MAP_BYTES, m->bytes)) {
+		return false;
+	}
+	hakios_surface_drop(m->surface);
+	bzero(m, sizeof(*m));
+	return true;
+}
+
+/* All of them, the IFE stopped and no reader left; false if one would not go. */
+static bool
+stream_unmap_all(struct hakios_smmu_context *ctx)
+{
+	bool gone = true;
+
+	lck_mtx_lock(&stream_lock);
+	for (unsigned i = 0; i < STREAM_SLOTS; i++) {
+		stream_slot[i].map = NULL;
+	}
+	for (unsigned i = 0; i < STREAM_MAPS; i++) {
+		if (stream_maps[i].surface) {
+			gone = stream_unmap(ctx, &stream_maps[i]) && gone;
+		}
+	}
+	lck_mtx_unlock(&stream_lock);
+	return gone;
+}
+
+static uint32_t
+stream_offers_held(void)
+{
+	uint32_t n = 0;
+
+	for (unsigned i = 0; i < STREAM_MAPS; i++) {
+		n += stream_maps[i].state != MAP_IDLE && !stream_maps[i].forget;
+	}
+	return n;
+}
+
+static void
+stream_offers_back(void)
+{
+	for (unsigned i = 0; i < STREAM_SLOTS; i++) {
+		struct stream_map *m = stream_slot[i].map;
+
+		if (m && stream_slot[i].state == SLOT_WRITING) {
+			m->forget = true;
+		} else if (m && stream_slot[i].state != SLOT_READING) {
+			m->state = MAP_IDLE;
+			stream_slot[i].map = NULL;
+			stream_slot[i].state = SLOT_FREE;
+		}
+	}
+	for (unsigned i = 0; i < STREAM_MAPS; i++) {
+		if (stream_maps[i].state == MAP_OFFERED) {
+			stream_maps[i].state = MAP_IDLE;
+		}
+	}
+}
+
+/* Takes over the hold on SURFACE when it returns 0. Under stream_lock. */
+static int
+stream_offer_locked(void *surface, uint32_t sid, const struct hakios_surface_view *v)
+{
+	struct stream_map *m = NULL;
+
+	if (!stream_maps_ctx || !stream_streaming || stream_view.id == 0 || stream_full_changed()) {
+		return ESTALE;
+	}
+	if (v->planes != 2 || v->width != stream_full.width || v->height != stream_full.height ||
+	    v->plane[0].stride != stream_full.stride || v->plane[1].stride != stream_full.stride ||
+	    v->plane[0].rows < v->height || v->plane[1].rows < v->height / 2 || v->plane[1].at < v->plane[0].at) {
+		return EINVAL;
+	}
+	for (unsigned i = 0; i < STREAM_MAPS; i++) {
+		struct stream_map *at = &stream_maps[i];
+
+		if (at->surface == surface) {
+			if (at->state != MAP_IDLE) {
+				return EBUSY;
+			}
+			hakios_surface_drop(surface);   /* (held once already) */
+			m = at;
+			goto offered;
+		}
+	}
+	for (unsigned i = 0; i < STREAM_MAPS; i++) {
+		struct stream_map *at = &stream_maps[i];
+
+		/* (nobody else has it any more: its pool is gone) */
+		if (at->surface && at->state == MAP_IDLE && hakios_surface_alone(at->surface)) {
+			(void)stream_unmap(stream_maps_ctx, at);
+		}
+		if (at->state == MAP_IDLE && (!m || (m->surface && (!at->surface || at->used < m->used)))) {
+			m = at;
+		}
+	}
+	if (!m || (m->surface && !stream_unmap(stream_maps_ctx, m))) {
+		return ENOSPC;
+	}
+	vm_offset_t luma = (vm_offset_t)v->plane[0].at, chroma = (vm_offset_t)v->plane[1].at, from = luma & ~(vm_offset_t)0xfff;
+	vm_size_t bytes = ((chroma + (vm_size_t)v->plane[1].stride * (v->height / 2) + 0xfff) & ~(vm_offset_t)0xfff) - from;
+	uint32_t iova = stream_maps_base + (uint32_t)(m - stream_maps) * STREAM_MAP_BYTES;
+	if (bytes > STREAM_MAP_BYTES) {
+		return EINVAL;
+	}
+	int error = hakios_smmu_map_kva(stream_maps_ctx, iova, from, bytes, HAKIOS_SMMU_READ | HAKIOS_SMMU_WRITE);
+	if (error) {
+		return error;
+	}
+	/* What the processors wrote there goes out now, not over a frame later; from here on they only read it. */
+	flush_dcache(from, (unsigned)bytes, FALSE);
+	*m = (struct stream_map){ .surface = surface, .sid = sid, .luma = iova + (uint32_t)(luma - from),
+		.chroma = iova + (uint32_t)(chroma - from), .luma_kva = luma, .chroma_kva = chroma, .bytes = bytes };
+offered:
+	m->state = MAP_OFFERED;
+	m->used = ++stream_maps_uses;
+	return 0;
+}
+
+static int
+stream_offer(struct hakios_camera_offer *o)
+{
+	struct hakios_surface_view v;
+	void *surface = o->surface ? hakios_surface_hold(o->surface, &v) : NULL;
+	int error = 0;
+
+	if (o->surface && !surface) {
+		return EINVAL;
+	}
+	lck_mtx_lock(&stream_lock);
+	if (surface) {
+		error = stream_offer_locked(surface, o->surface, &v);
+	} else {
+		stream_offers_back();
+	}
+	o->held = stream_offers_held();
+	lck_mtx_unlock(&stream_lock);
+	if (error) {
+		hakios_surface_drop(surface);
+	}
+	return error;
 }
 
 /* The oldest slot that is neither being read nor the one just written; -1 if none. Under stream_lock. */
@@ -4590,7 +4870,7 @@ stream_frames(const struct sensor_hw *hw, struct hakios_smmu_context *ctx, bool 
 		bool open = stream_open;
 		bool switching = stream_target_sensor != active_sensor ||
 		    (cam_cur->has_60fps && stream_target_fps != stream_active_fps) ||
-		    (stream_ife && (stream_target_full_w != stream_full.width || stream_target_full_h != stream_full.height));
+		    (stream_ife && stream_full_changed());
 		uint64_t idle = stream_ms() - MAX(stream_last_read, stream_since);
 		lck_mtx_unlock(&stream_lock);
 		if (!open || switching || idle > STREAM_IDLE_MS) {
@@ -4671,6 +4951,7 @@ stream_frames(const struct sensor_hw *hw, struct hakios_smmu_context *ctx, bool 
 				next = stream_pick(writing);
 				if (next >= 0) {
 					stream_slot[next].state = SLOT_WRITING;
+					stream_slot_prepare((unsigned)next);
 					__atomic_store_n(&stream_irq.armed, next, __ATOMIC_RELEASE);
 				}
 			}
@@ -4726,6 +5007,7 @@ stream_frames(const struct sensor_hw *hw, struct hakios_smmu_context *ctx, bool 
 			lck_mtx_lock(&stream_lock);
 			next = stream_pick(writing);
 			if (next >= 0) {
+				stream_slot_prepare((unsigned)next);
 				stream_arm(hw->csid, hw->ife, (unsigned)next);
 			}
 			write_reg(hw->csid + CSID_BUF_CLEAR, status);
@@ -4750,8 +5032,13 @@ stream_frames(const struct sensor_hw *hw, struct hakios_smmu_context *ctx, bool 
 			stream_now.frame_lines = stream_next.frame_lines;
 			stream_next.from = 0;
 		}
+		if (stream_view_id.from && done_sequence >= stream_view_id.from) {
+			stream_view_id.now = stream_view_id.next;
+			stream_view_id.from = 0;
+		}
 		if (done_slot >= 0) {
-			stream_slot[done_slot].state = SLOT_READY;
+			stream_slot[done_slot].state = stream_slot_done((unsigned)done_slot) ? SLOT_READY : SLOT_FREE;
+			stream_slot[done_slot].view = stream_view_id.now;
 			stream_slot[done_slot].sequence = done_sequence;
 			stream_slot[done_slot].time = now;
 			stream_slot[done_slot].lines = stream_now.lines;
@@ -4774,8 +5061,19 @@ stream_frames(const struct sensor_hw *hw, struct hakios_smmu_context *ctx, bool 
 			stream_iq_ask.flags = 0;
 			stream_iq_ask.pending = false;
 		}
+		/* (one at a time: a frame says which it was made by) */
+		bool view_pending = stream_ife && stream_view_pending && stream_view_id.from == 0 && !stream_full_changed();
+		struct hakios_camera_view view = stream_view;
+		if (view_pending) {
+			stream_view_pending = false;
+			stream_view_id.next = (uint8_t)view.id;
+			stream_view_id.from = stream_sequence + 2;      /* latched with the next frame's end, as the exposure's */
+		}
 		lck_mtx_unlock(&stream_lock);
 		wakeup(&stream_sequence);
+		if (view_pending) {
+			ife_view_apply(hw->ife, &view);
+		}
 		if (iq_pending) {
 			ife_apply_iq(hw->ife, &iq, false);
 			if (iq_logs++ < 6) {
@@ -4916,6 +5214,7 @@ stream_session(struct stream_persist *ps)
 	}
 	vm_size_t size = MAX(need, stream_max_ring_size());
 	int map_error = 0, unmap_error = 0, release_error = 0;
+	const uint32_t windows = (uint32_t)IFE_IOVA + (uint32_t)((ps->kva && ps->ctx && ps->mapped >= need ? ps->size : size) + 0x1fffff) / 0x200000u * 0x200000u;
 	if (ps->kva && ps->ctx && ps->mapped >= need) {
 		cam_log("cam_probe: stream: ring of %lu KiB reused (fast switch, 0 ms)\n",
 		    (unsigned long)(ps->size / 1024));
@@ -4930,7 +5229,8 @@ stream_session(struct stream_persist *ps)
 		ps->size = size;
 		flush_dcache(ps->kva, (unsigned)size, FALSE);
 		step = "IFE stream claim";
-		ps->ctx = hakios_smmu_claim(IFE_SID, IFE_SID_MASK, IFE_IOVA, size, "camera IFE stream");
+		ps->ctx = hakios_smmu_claim(IFE_SID, IFE_SID_MASK, IFE_IOVA, windows - (uint32_t)IFE_IOVA + STREAM_MAPS * STREAM_MAP_BYTES,
+		    "camera IFE stream");
 		if (!ps->ctx) {
 			goto out;
 		}
@@ -4960,6 +5260,7 @@ stream_session(struct stream_persist *ps)
 	for (unsigned i = 0; i < STREAM_SLOTS; i++) {
 		stream_slot[i].state = SLOT_FREE;
 		stream_slot[i].sequence = 0;
+		stream_slot_own(i);
 	}
 	stream_slot[0].state = SLOT_WRITING;
 	stream_ring = ps->kva;
@@ -5002,7 +5303,16 @@ stream_session(struct stream_persist *ps)
 		if (!ife_in_native() && !(cam_ife_skip & 2)) {
 			ife_input_size(p.hw.ife);
 		}
-		if ((!ife_in_native() && !(cam_ife_skip & 4)) || stream_full.width != FULL_WIDTH || stream_full.height != FULL_HEIGHT) {
+		lck_mtx_lock(&stream_lock);
+		struct hakios_camera_view view = stream_view;
+		bool viewed = view.id != 0 && !stream_full_changed();
+		stream_view_pending = stream_view_pending && !viewed;
+		stream_view_id.now = viewed ? (uint8_t)view.id : 0;
+		stream_view_id.from = 0;
+		lck_mtx_unlock(&stream_lock);
+		if (viewed) {
+			ife_view_apply(p.hw.ife, &view);
+		} else if ((!ife_in_native() && !(cam_ife_skip & 4)) || stream_full.width != FULL_WIDTH || stream_full.height != FULL_HEIGHT) {
 			ife_scale_size(p.hw.ife, stream_full.width, stream_full.height);
 		}
 		lck_mtx_lock(&stream_lock);
@@ -5036,6 +5346,8 @@ stream_session(struct stream_persist *ps)
 	}
 	lck_mtx_lock(&stream_lock);
 	stream_streaming = true;
+	stream_maps_base = windows;
+	stream_maps_ctx = stream_ife ? ps->ctx : NULL;
 	stream_since = stream_ms();
 	stream_cur_frames = 0;
 	stream_cur_dropped = 0;
@@ -5052,6 +5364,7 @@ stream_session(struct stream_persist *ps)
 out:
 	lck_mtx_lock(&stream_lock);
 	stream_streaming = false;
+	stream_maps_ctx = NULL;
 	stream_last_frames = frames;
 	stream_last_dropped = dropped;
 	stream_last_ms = stream_ms() - started;
@@ -5101,9 +5414,17 @@ out:
 	lck_mtx_lock(&stream_lock);
 	bool fast_switch = ok && stream_open && (stream_target_sensor != active_sensor ||
 	    (cam_cur->has_60fps && stream_target_fps != stream_active_fps) ||
-	    (stream_ife && (stream_target_full_w != stream_full.width || stream_target_full_h != stream_full.height)));
+	    (stream_ife && stream_full_changed()));
 	lck_mtx_unlock(&stream_lock);
-	bool can_keep = fast_switch && !streaming && wm_stopped && torn_down && cdm_released && p.power_held;
+	/* No reader has a surface's picture after this: every slot is FREE, or one is still in it. */
+	lck_mtx_lock(&stream_lock);
+	while (stream_readers) {
+		(void)msleep(&stream_readers, &stream_lock, PZERO, "hakios-camera-drain", NULL);
+	}
+	lck_mtx_unlock(&stream_lock);
+	/* (with the IFE perhaps writing still they stay, and so does the context below) */
+	bool unmapped = wm_stopped && !streaming && (!ps->ctx || stream_unmap_all(ps->ctx));
+	bool can_keep = fast_switch && !streaming && wm_stopped && unmapped && torn_down && cdm_released && p.power_held;
 	p.keep_power = can_keep;
 	bool restored = sensor_path_down(&p, &streaming) && torn_down;
 	bool clean = ps->ctx ? hakios_smmu_faults(ps->ctx) : true;
@@ -5127,7 +5448,7 @@ out:
 	}
 	ps->power_held = false;
 	bzero(&ps->power, sizeof(ps->power));
-	unmap_error = ps->mapped && wm_stopped && !streaming ? hakios_smmu_unmap(ps->ctx, IFE_IOVA, ps->mapped) : ps->mapped ? EBUSY : 0;
+	unmap_error = ps->mapped && unmapped ? hakios_smmu_unmap(ps->ctx, IFE_IOVA, ps->mapped) : ps->mapped ? EBUSY : 0;
 	release_error = ps->ctx && !unmap_error ? hakios_smmu_release(ps->ctx) : ps->ctx ? EBUSY : 0;
 	ps->ctx = NULL;
 	ps->mapped = 0;
@@ -5138,7 +5459,7 @@ out:
 	}
 	stream_ring = 0;
 	lck_mtx_unlock(&stream_lock);
-	bool safe = !streaming && wm_stopped && !unmap_error && !release_error && cdm_released;
+	bool safe = !streaming && wm_stopped && unmapped && !unmap_error && !release_error && cdm_released;
 	if (ps->kva && safe) {
 		kmem_free(kernel_map, ps->kva, ps->size);
 	} else if (ps->kva) {
@@ -5175,6 +5496,9 @@ stream_close_dev(__unused dev_t dev, __unused int flags, __unused int type, __un
 	stream_wanted = false;
 	stream_target_full_w = stream_full_default.width;
 	stream_target_full_h = stream_full_default.height;
+	stream_target_stride = stream_full_default.stride;
+	bzero(&stream_view, sizeof(stream_view));
+	stream_view_pending = false;
 	stream_target_fps = 30u;
 	lck_mtx_unlock(&stream_lock);
 	wakeup(&stream_open);
@@ -5266,6 +5590,7 @@ stream_acquire_slot(struct hakios_camera_frame *f, int *slot_out, vm_offset_t *a
 	f->exposure_lines_min = STREAM_LINES_MIN;
 	f->sensor = active_sensor;
 	f->focus = stream_slot[b].focus;
+	f->view = stream_slot[b].view;
 	strlcpy(f->chip, SENSOR->chip, sizeof(f->chip));
 	f->upside_down = SENSOR->upside_down;
 	f->darwin_back = hakios_board()->cameras.darwin_sensor;
@@ -5282,10 +5607,15 @@ stream_acquire_slot(struct hakios_camera_frame *f, int *slot_out, vm_offset_t *a
 	return 0;
 }
 
+/* `given': the surface its picture is in is the reader's now */
 static void
-stream_release_slot(int b)
+stream_release_slot(int b, bool given)
 {
 	lck_mtx_lock(&stream_lock);
+	if (given && stream_slot[b].map) {
+		stream_slot[b].map->state = MAP_IDLE;
+		stream_slot[b].map = NULL;
+	}
 	if (stream_slot[b].state == SLOT_READING) {
 		stream_slot[b].state = stream_streaming ? SLOT_READY : SLOT_FREE;
 	}
@@ -5325,18 +5655,22 @@ stream_read_dev(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 			    a / 1000, c / 1000);
 		}
 	}
-	if (error == 0 && has_ife && uio_resid(uio) > 0) {
+	/* (a picture in a surface is only for HAKIOS_CAMERA_READ) */
+	if (error == 0 && has_ife && !stream_slot[b].map && uio_resid(uio) > 0) {
 		uint32_t n = (uint32_t)MIN((uint64_t)full.chroma_offset * 3 / 2, (uint64_t)uio_resid(uio));
 		flush_dcache(preview, n, FALSE);
 		error = uiomove((caddr_t)preview, (int)n, uio);
 	}
-	stream_release_slot(b);
+	stream_release_slot(b, false);
 	return error;
 }
 
 static int
 stream_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int flags, __unused struct proc *p)
 {
+	if (cmd == HAKIOS_CAMERA_OFFER) {
+		return stream_ife_pref ? stream_offer((struct hakios_camera_offer *)data) : ENOTSUP;
+	}
 	if (cmd != HAKIOS_CAMERA_READ) {
 		return ENOTTY;
 	}
@@ -5358,10 +5692,23 @@ stream_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int flags, _
 		flush_dcache(at, n, FALSE);
 		error = copyout((const void *)at, r->raw, n);
 	}
-	if (error == 0 && has_ife && r->preview && r->preview_size > 0) {
+	/* (the slot is this reader's, and so is its map) */
+	const struct stream_map *m = has_ife ? stream_slot[b].map : NULL;
+	const uint32_t luma_bytes = full.stride * full.height;
+	if (error == 0 && m) {
+		/* What the IFE wrote went past the caches, and the surface's pages are read by processors too. */
+		flush_dcache(m->luma_kva, luma_bytes, FALSE);
+		flush_dcache(m->chroma_kva, luma_bytes / 2, FALSE);
+		if (r->flags & HAKIOS_CAMERA_READ_SURFACE) {
+			f.surface = m->sid;
+		} else if (r->preview && r->preview_size >= luma_bytes + luma_bytes / 2) {
+			error = copyout((const void *)m->luma_kva, r->preview, luma_bytes);
+			error = error ? error : copyout((const void *)m->chroma_kva, r->preview + luma_bytes, luma_bytes / 2);
+		}
+	} else if (error == 0 && has_ife && r->preview && r->preview_size > 0) {
 		uint32_t crop_h = full.height;
 		uint32_t y0 = 0;
-		if (r->flags & HAKIOS_CAMERA_READ_CROP_16_9) {
+		if ((r->flags & HAKIOS_CAMERA_READ_CROP_16_9) && f.view == 0) {
 			uint32_t ch = (uint32_t)((uint64_t)full.width * 9 / 16) & ~1u;
 			if (ch >= 2 && ch < full.height) {
 				crop_h = ch;
@@ -5393,7 +5740,7 @@ stream_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int flags, _
 	if (error == 0) {
 		error = copyout(&f, r->header, sizeof(f));
 	}
-	stream_release_slot(b);
+	stream_release_slot(b, error == 0 && f.surface != 0);
 	return error;
 }
 
@@ -5522,6 +5869,13 @@ stream_write_dev(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 			return EINVAL;
 		}
 		lck_mtx_lock(&stream_lock);
+		stream_view_pending = false;
+		if (stream_view.id != 0) {
+			bzero(&stream_view, sizeof(stream_view));
+			stream_full_again = true;
+			stream_wanted = true;
+		}
+		stream_target_stride = ife_full_stride(w);
 		if (stream_target_full_w != w || stream_target_full_h != h) {
 			cam_log("cam_probe: stream: IFE FULL size %ux%u -> %ux%u\n",
 			    stream_target_full_w, stream_target_full_h, w, h);
@@ -5533,6 +5887,46 @@ stream_write_dev(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 		wakeup(&stream_open);
 		wakeup(&stream_sequence);
 		thread_wakeup((event_t)&stream_irq.frames);
+		return 0;
+	}
+	case HAKIOS_CAMERA_IFE_VIEW: {
+		struct hakios_camera_view v;
+
+		if (!stream_ife_pref || !stream_ife) {
+			return ENOTSUP;
+		}
+		if (c.bytes != sizeof(v) || uio_resid(uio) < (user_ssize_t)sizeof(v) || uiomove((caddr_t)&v, sizeof(v), uio) != 0) {
+			return EINVAL;
+		}
+		if (v.id == 0 || v.id > 255 || ((v.width | v.height | v.scaled_width | v.scaled_height | v.x | v.y) & 1) ||
+		    v.width < 1280 || v.height < 720 || v.scaled_width > ife_in.width || v.scaled_height > ife_in.height ||
+		    v.width > v.scaled_width || v.x > v.scaled_width - v.width ||
+		    v.height > v.scaled_height || v.y > v.scaled_height - v.height ||
+		    v.stride < v.width || v.stride > 4096 || (v.stride & 63u) || (v.flags & ~HAKIOS_CAMERA_VIEW_VIDEO_RANGE)) {
+			return EINVAL;
+		}
+		if (ife_full_layout_stride(v.width, v.height, v.stride).slot_bytes > stream_full_max_slot_bytes) {
+			return EINVAL;
+		}
+		lck_mtx_lock(&stream_lock);
+		bool restarts = stream_target_full_w != v.width || stream_target_full_h != v.height || stream_target_stride != v.stride;
+		if (restarts) {
+			cam_log("cam_probe: stream: IFE FULL size %ux%u -> a view of %ux%u stride %u at %u,%u of %ux%u%s\n",
+			    stream_target_full_w, stream_target_full_h, v.width, v.height, v.stride, v.x, v.y, v.scaled_width,
+			    v.scaled_height, v.flags & HAKIOS_CAMERA_VIEW_VIDEO_RANGE ? ", video range" : "");
+			stream_target_full_w = v.width;
+			stream_target_full_h = v.height;
+			stream_target_stride = v.stride;
+			stream_wanted = true;
+		}
+		stream_view = v;
+		stream_view_pending = true;
+		lck_mtx_unlock(&stream_lock);
+		if (restarts) {
+			wakeup(&stream_open);
+			wakeup(&stream_sequence);
+			thread_wakeup((event_t)&stream_irq.frames);
+		}
 		return 0;
 	}
 	case HAKIOS_CAMERA_IFE_SHADING: {
@@ -5655,7 +6049,7 @@ stream_serve(bool from_probe)
 		lck_mtx_lock(&stream_lock);
 		if (!(stream_open && (stream_wanted || stream_target_sensor != active_sensor ||
 		    (cam_cur->has_60fps && stream_target_fps != stream_active_fps) ||
-		    (stream_ife && (stream_target_full_w != stream_full.width || stream_target_full_h != stream_full.height)))) &&
+		    (stream_ife && stream_full_changed()))) &&
 		    (ps.kva || ps.ctx || ps.power_held)) {
 			lck_mtx_unlock(&stream_lock);
 			stream_persist_release(&ps, true);
@@ -5663,7 +6057,7 @@ stream_serve(bool from_probe)
 		}
 		while (!(stream_open && (stream_wanted || stream_target_sensor != active_sensor ||
 		    (cam_cur->has_60fps && stream_target_fps != stream_active_fps) ||
-		    (stream_ife && (stream_target_full_w != stream_full.width || stream_target_full_h != stream_full.height))))) {
+		    (stream_ife && stream_full_changed())))) {
 			(void)msleep(&stream_open, &stream_lock, PZERO, "hakios-camera-idle", NULL);
 		}
 		unsigned want = stream_target_sensor;
@@ -5679,12 +6073,18 @@ stream_serve(bool from_probe)
 		}
 		lck_mtx_lock(&stream_lock);
 		/* (the scalers make nothing larger: with more asked for than the sensor has, the IFE stops in the first frame) */
-		if (stream_ife && (stream_target_full_w > ife_in.width || stream_target_full_h > ife_in.height)) {
+		if (stream_ife && (stream_target_full_w > ife_in.width || stream_target_full_h > ife_in.height ||
+		    (stream_view.id != 0 && (stream_view.scaled_width > ife_in.width || stream_view.scaled_height > ife_in.height)))) {
+			bzero(&stream_view, sizeof(stream_view));
+			stream_view_pending = false;
 			stream_target_full_w = MIN(stream_full_default.width, ife_in.width);
 			stream_target_full_h = MIN(stream_full_default.height, ife_in.height);
+			stream_target_stride = ife_full_stride(stream_target_full_w);
 		}
 		want_w = stream_target_full_w;
 		want_h = stream_target_full_h;
+		uint32_t want_stride = stream_target_stride;
+		stream_full_again = false;
 		lck_mtx_unlock(&stream_lock);
 		if (cam_cur->has_60fps) {
 			bool hi = want_fps >= 50u;
@@ -5702,8 +6102,8 @@ stream_serve(bool from_probe)
 		} else {
 			stream_active_fps = 30u;
 		}
-		if (stream_ife && (want_w != stream_full.width || want_h != stream_full.height)) {
-			stream_full = ife_full_layout_size(want_w, want_h);
+		if (stream_ife && (want_w != stream_full.width || want_h != stream_full.height || want_stride != stream_full.stride)) {
+			stream_full = ife_full_layout_stride(want_w, want_h, want_stride);
 		}
 		cam_log("cam_probe: stream: session %u starting (%s, sensor %u, %u fps)\n",
 		    sessions, SENSOR->chip, active_sensor, stream_active_fps);
@@ -6170,6 +6570,7 @@ hakios_cam_probe_init(void)
 		stream_full = stream_full_default;
 		stream_target_full_w = stream_full.width;
 		stream_target_full_h = stream_full.height;
+		stream_target_stride = stream_full.stride;
 		stream_full_max_slot_bytes = stream_full.slot_bytes;
 	}
 	if (!cam_select_sensor(start_idx)) {

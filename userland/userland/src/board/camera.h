@@ -46,12 +46,12 @@ struct hakios_camera_frame {
 	uint8_t         upside_down;    /* 1: its pictures are turned half round from the way Darwin has that camera's */
 	uint8_t         darwin_back;       /* which sensors are Darwin's back camera ... */
 	uint8_t         darwin_front;      /* ... and its front one (HAKIOS_CAMERA_NONE: the phone gives it none) */
-	uint8_t         unused;
+	uint8_t         view;           /* (camera-sm8450) the struct hakios_camera_view its picture was made by: its id, 0 for none */
 	uint32_t        exposure_lines_min; /* the shortest exposure it takes (0: not said) */
 	/* (camera-sm8450) a full-range NV12 picture after the RAW10 bytes, Y then UV with the same stride; 0 x 0: none.
 	 * The rest of the header is true of both. */
 	uint32_t        preview_width, preview_height, preview_stride;
-	uint32_t        reserved;
+	uint32_t        surface;        /* the IOSurface that picture was written into, of those offered; 0: none, it follows as ever */
 };
 
 #define HAKIOS_CAMERA_NO_FOCUS 0xffffffffu
@@ -73,6 +73,8 @@ enum {
 	HAKIOS_CAMERA_IFE_SCALE = 6,   /* IFE FULL output size: a: width, b: height (0/0: boot default); fast-restarts session */
 	HAKIOS_CAMERA_IFE_SHADING = 8, /* a struct hakios_camera_shading follows: that camera's sessions from the next one on have
 	                                 * a picture of the IFE's too (the back camera has it without) */
+	HAKIOS_CAMERA_IFE_VIEW = 9,    /* a struct hakios_camera_view follows: the IFE's picture from here on, in place of
+	                                 * HAKIOS_CAMERA_IFE_SCALE's; another size, stride: fast-restarts session; the rest between two frames */
 	HAKIOS_CAMERA_FPS = 7,         /* target sensor frame rate: a: fps (e.g. 30 or 60, 0: default 30); fast-restarts session */
 };
 
@@ -90,7 +92,28 @@ struct hakios_camera_shading {
 	uint16_t        gain[4][HAKIOS_CAMERA_SHADING_H][HAKIOS_CAMERA_SHADING_W];
 };
 
+/* The IFE's picture as its taker wants it: the sensor's whole frame made scaled_width by scaled_height (no more than it has),
+ * and of that width by height from x, y on. */
+struct hakios_camera_view {
+	uint32_t        width, height, stride;
+	uint32_t        scaled_width, scaled_height, x, y;      /* all even */
+	uint32_t        flags;
+	uint32_t        id;             /* 1 to 255, for the frames' headers */
+};
+#define HAKIOS_CAMERA_VIEW_VIDEO_RANGE (1u << 0) /* 16 to 235 and 16 to 240, else 0 to 255 */
+
+/*
+ * An IOSurface of the view's size and stride (NV12) for one of the next frames to be written into, without a copy: the
+ * frame's header names it, and it is the taker's again. ESTALE: no such session yet, offer it again. surface 0: those offered
+ * are taken back, none of them comes any more. held: how many the kernel has now.
+ */
+struct hakios_camera_offer {
+	uint32_t        surface, held;
+};
+#define HAKIOS_CAMERA_OFFER _IOWR('C', 2, struct hakios_camera_offer)
+
 #define HAKIOS_CAMERA_READ_CROP_16_9 (1u << 0) /* copy only the center 16:9 rows of IFE NV12 */
+#define HAKIOS_CAMERA_READ_SURFACE   (1u << 1) /* a picture in a surface offered stays there (header's surface), else it is copied */
 
 struct hakios_camera_read {
 	uint64_t        header;         /* user pointer to struct hakios_camera_frame */
