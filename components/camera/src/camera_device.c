@@ -656,18 +656,20 @@ stream_of(CMBaseObjectRef o)
 	return derived_storage(o);
 }
 
+bool hakios_camera_no_border;           /* the wide camera's zoom comes without the graph's border (inject_capture.c) */
+
 static float
 effective_zoom(const struct stream *active, bool co_running)
 {
 	/*
-	 * In BackWideDual (N104), CMCapture sets Back Camera's stream ZoomFactor to total / 1.10
-	 * (1.929 / 1.10 = 1.7536x at 1x display zoom) and multiplies the stream's reported metadata
-	 * ZoomFactor by BaseZoomFactor (1.929) to feed BWZoomCommandHandler. Dividing out 1.7536f
+	 * In BackWideDual (N104), CMCapture sets Back Camera's stream ZoomFactor to the total zoom, 1.929 at 1x
+	 * display zoom (over 1.10 where the graph keeps its border for shifting: 1.7536), and multiplies the
+	 * stream's reported metadata ZoomFactor by BaseZoomFactor (1.929) to feed BWZoomCommandHandler. Dividing that out
 	 * yields both the true 1x-relative sensor zoom and the exact metadata ZoomFactor so
 	 * BWZoomCommandHandler tracks total zoom cleanly without snapping the UI zoom pill back.
 	 */
 	return (!active->camera->front && !active->camera->super_wide && co_running) ?
-	    fmaxf(1.0f, active->zoom / 1.7536f) : active->zoom;
+	    fmaxf(1.0f, active->zoom / (hakios_camera_no_border ? 1.92896f : 1.7536f)) : active->zoom;
 }
 
 static int
@@ -3471,6 +3473,10 @@ worker(void *context)
 			} else if (ife_stills == 0 && out0_w <= 2304) {
 				want_w = 2304u;
 				want_h = 1728u;
+			} else if (ife_stills == 0 && out0_w == 3840 && head.width >= 4000) {
+				/* (4K video: the whole width made 3840 by the IFE; of 4000 the middle was cut out, a view 4 % narrower) */
+				want_w = 3840u;
+				want_h = 2888u;
 			} else {
 				/* (all the IFE takes of the sensor's frame) */
 				want_w = head.width >= 4000 ? 4000u : 3264u;
@@ -3598,7 +3604,7 @@ worker(void *context)
 		/*
 		 * In BackWideDual (N104), CMCapture applies the FES-to-output scale (4032 / 2304 = 1.75x)
 		 * to Back Camera's ZoomFactor at 1x because Apple's ISP runs PrimaryScaler on the overscanned
-		 * FES buffer. Our pipeline renders directly from the full sensor, so divide out 1.75x for
+		 * FES buffer. Our pipeline renders directly from the full sensor, so divide that out for
 		 * sensor selection and ISP digital crop while still echoing raw active->zoom in metadata.
 		 */
 		float eff_zoom = effective_zoom(active, co_running);

@@ -1208,6 +1208,23 @@ set_crop_mode(id self, SEL sel, int mode)
 	original_set_crop_mode(self, sel, mode == 1 ? 0 : mode);
 }
 
+/*
+ * With the wide and the ultra wide camera together the graph asks for a tenth more picture than it gives out, to shift one
+ * camera's against the other's with as the zoom goes from one to the other. The node that does that is passed by here, so
+ * the border was only made and scaled away again: 4K video came as 4224x2376, and the transfer to 3840x2160 took the GPU
+ * 16 ms at its fastest and 50 ms once the phone was warm (317 MHz) -- of the 33 there are. The pictures waited for it, 15 MB
+ * each, until no memory was left for the next (50 of them), and recordings lost up to a third of their frames.
+ */
+extern bool hakios_camera_no_border;    /* the wide camera's zoom comes without the tenth (camera_device.c, effective_zoom()) */
+typedef void (*set_border_fn)(id, SEL, float);
+static set_border_fn original_set_border;
+
+static void
+set_border(id self, SEL sel, __unused float border)
+{
+	original_set_border(self, sel, 0);
+}
+
 typedef BOOL (*graph_connect_fn)(id, SEL, id, id, id);
 static graph_connect_fn original_graph_connect;
 
@@ -1323,6 +1340,11 @@ preview_path(void)
 
 	if (replace("BWPixelTransferNode", "setCropMode:", "v@:i", (IMP)set_crop_mode, &crop)) {
 		original_set_crop_mode = (crop_mode_fn)crop;
+	}
+
+	if (replace("BWMultiStreamCameraSourceNodeConfiguration", "setOverscanForShiftMitigation:", "v@:f", (IMP)set_border, &imp)) {
+		original_set_border = (set_border_fn)imp;
+		hakios_camera_no_border = true;
 	}
 
 	if (replace("BWGraph", "connectOutput:toInput:pipelineStage:", "B@:@@@", (IMP)graph_connect, &gconn)) {
