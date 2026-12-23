@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Build an APFS container from directories: the port's own read-only volumes, as images.
 
-usage: mkapfs.py -o IMAGE [-z [--plain DIR]...] [--time SECONDS] [--slack BLOCKS] NAME=DIR[,manifest=FILE] [NAME=DIR ...]
+usage: mkapfs.py -o IMAGE [-z [--plain DIR]...] [--time SECONDS] [--slack BLOCKS] [--scratch DIR]
+                 NAME=DIR[,manifest=FILE] [NAME=DIR ...]
 
 Each NAME=DIR becomes one volume of the container (volume 0 first), case-sensitive and
 normalization-insensitive like the Darwin volumes, unencrypted, read-only content laid out once.
@@ -12,7 +13,9 @@ manifest is made). With -z a regular file is stored compressed when that makes i
 as Apple stores most of the Darwin root volume: a small one whole in its decmpfs attribute (type
 3, no block of its own at all), a bigger one in 64 KB zlib pieces in its resource fork (type 4); but not what is under a --plain DIR (relative to the volume's root), which stays as
 it is and in one piece -- the firmware a driver uses where it lies in memory.  Times are all --time (default: 2023-05-12, the Darwin 16.5 images'), so the same
-input gives the same image byte for byte.
+input gives the same image byte for byte.  --scratch DIR (a folder in memory) takes the compressed
+files until they are written, instead of a file beside IMAGE; and a symbolic link in NAME's DIR that
+leads into it stands for the file there.
 
 The image is what Apple's newfs_apfs and a single transaction would leave (one checkpoint,
 transaction 1): the container superblock, the checkpoint (its map, the space manager with
@@ -123,12 +126,15 @@ class Node:
         self.oid = 0
 
 
-def read_tree(path, name=''):
+def read_tree(path, name='', scratch=None):
+    """scratch: a link into this folder is the file it leads to"""
     st = os.lstat(path)
+    if scratch and stat.S_ISLNK(st.st_mode) and os.readlink(path).startswith(scratch + '/'):
+        st = os.stat(path)
     if stat.S_ISDIR(st.st_mode):
         node = Node(name, st.st_mode)
         for entry in sorted(os.listdir(path)):
-            child = read_tree(os.path.join(path, entry), entry)
+            child = read_tree(os.path.join(path, entry), entry, scratch)
             if child is not None:
                 node.children[entry] = child
         return node
@@ -951,13 +957,15 @@ def main():
     ap.add_argument('--time', type=int, default=1683900000, help='every timestamp, in seconds')
     ap.add_argument('--slack', type=int, default=256, help='free blocks to leave (at least)')
     ap.add_argument('volumes', nargs='+', help='NAME=DIR[,manifest=FILE]')
+    ap.add_argument('--scratch', help='a folder in memory for the compressed files; links into it are followed')
     args = ap.parse_args()
     vols = []
-    spool = open(args.output + '.spool', 'w+b') if args.compress else None
+    waiting = os.path.join(args.scratch, 'compressed') if args.scratch else args.output + '.spool'
+    spool = open(waiting, 'w+b') if args.compress else None
     for i, spec in enumerate(args.volumes):
         name, _, rest = spec.partition('=')
         parts = rest.split(',')
-        root = read_tree(parts[0])
+        root = read_tree(parts[0], scratch=args.scratch)
         for opt in parts[1:]:
             k, _, val = opt.partition('=')
             if k == 'manifest':
@@ -976,7 +984,7 @@ def main():
             os.unlink(partial)
     if spool is not None:
         spool.close()
-        os.unlink(args.output + '.spool')
+        os.unlink(waiting)
     for v in vols:
         print('mkapfs.py: volume %d "%s": %d files, %d directories, %d symbolic links, %d blocks of data%s' % (
             v.index, v.name, v.counts['files'], v.counts['dirs'], v.counts['symlinks'], v.data_blocks,

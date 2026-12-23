@@ -34,6 +34,8 @@ components/tweaks/tools/mk-jb.sh fetches): required, except with --min.
 
 PACSTRIP=FILE: the pacstrip the arm64e files go through, by default arch/arm64/tools/pacstrip (darwin/userland/env.sh builds it).
 """
+import contextlib
+import glob
 import importlib.util
 import os
 import plistlib
@@ -43,6 +45,7 @@ import struct
 import subprocess
 import uuid
 import sys
+import tempfile
 from concurrent.futures import ProcessPoolExecutor
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -210,6 +213,32 @@ def trim_loctable(src, dst):
 
 
 PRUNE = False
+# Where the build's own big files wait for the image (the Mach-Os pacstrip wrote, 4 GB, and mkapfs.py's compressed
+# files, 7 GB): a folder in memory, or None: then beside the image, on the disk, as on a machine with too little memory.
+# WORK has a link there in the file's place, and mkapfs.py (--scratch) takes the file it leads to
+SCRATCH = None
+MEMORY, MEMORY_GB, SPARE_GB = '/dev/shm', 13, 6
+
+
+@contextlib.contextmanager
+def scratch():
+    global SCRATCH
+    for old in glob.glob(f'{MEMORY}/hakios-image.*'):       # (of a build that was killed: its memory given back)
+        if not os.path.exists('/proc/' + old.split('.')[1]) and os.stat(old).st_uid == os.getuid():
+            shutil.rmtree(old, ignore_errors=True)
+    try:
+        with open('/proc/meminfo') as f:
+            free = {line.split(':')[0]: int(line.split()[1]) / 2**20 for line in f}['MemAvailable']
+        enough = free >= MEMORY_GB + SPARE_GB and shutil.disk_usage(MEMORY).free / 2**30 >= MEMORY_GB
+    except (OSError, KeyError):
+        enough = False
+    if not enough:
+        yield
+        return
+    with tempfile.TemporaryDirectory(prefix=f'hakios-image.{os.getpid()}.', dir=MEMORY) as SCRATCH:
+        print(f'mkimage26: temporary files in memory ({free:.0f} GB free)', flush=True)
+        yield
+    SCRATCH = None
 
 
 def is_arm64e_macho(path):
@@ -369,10 +398,14 @@ def place(item):
     if PRUNE and rel.endswith('.loctable') and trim_loctable(src, dst):
         return 0
     if is_arm64e_macho(src):
-        r = subprocess.run([PACSTRIP, 'macho', src, dst], capture_output=True, text=True)
+        made = os.path.join(SCRATCH, rel) if SCRATCH else dst
+        os.makedirs(os.path.dirname(made), exist_ok=True)
+        r = subprocess.run([PACSTRIP, 'macho', src, made], capture_output=True, text=True)
         if r.returncode != 0:
             raise RuntimeError(f'pacstrip {rel}: {r.stderr.strip()}')
-        shutil.copymode(src, dst)
+        shutil.copymode(src, made)
+        if SCRATCH:
+            os.symlink(made, dst)
         return 1
     # A hard link where it can be one, as the cache's files are (main()): the tree is a few GB of files the
     # image builder only reads, and the edits below (trim_emoji, default_wallpaper) replace a file rather
@@ -706,7 +739,8 @@ def main():
         place_sapd()
     print(f'mkimage26: {len(chosen)} files ({stripped} arm64e Mach-Os rewritten by pacstrip), {lprojs} empty English '
           f'.lproj directories, cache from {CACHE}')
-    subprocess.run([sys.executable, APFS, '-z', '-o', out[0], 'System=' + WORK], check=True)
+    subprocess.run([sys.executable, APFS, '-z', *(['--scratch', SCRATCH] if SCRATCH else []), '-o', out[0],
+                    'System=' + WORK], check=True)
     if os.path.getsize(out[0]) > 0xffffffff:
         if not METAL:
             raise SystemExit('System image exceeds fastboot\'s 4 GiB - 1 download limit')
@@ -716,4 +750,5 @@ def main():
 
 
 if __name__ == '__main__':
-    main()
+    with scratch():
+        main()
