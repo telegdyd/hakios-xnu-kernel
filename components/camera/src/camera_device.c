@@ -412,14 +412,16 @@ supported(const struct prop *p, size_t n)
  * A stream format as the plist's matches it (csu_resolveFormatIndexForNamedStreamFormat): the sensor's
  * size, the frame rate ("MaxFrameRate", compared exactly), SIFR ("SIFREnabled", iOS 26/27), the front-end
  * scaler's output where the plist's format is an FES one; and the crop the picture is taken from (0: all
- * of the sensor), which the scalers' and the still image's native sizes are as well.
+ * of the sensor), which the scalers' and the still image's native sizes are as well. ("FrontHorizontalScaleFactor" is
+ * only for what a format costs the ISP.)
  */
 struct fmt {
 	int             width, height, fps;
 	bool            sifr;
 	int             fes_width, fes_height, crop_width, crop_height;
+	bool            binned;
 };
-#define FORMATS 5
+#define FORMATS 8
 
 /* ---- the formats ----------------------------------------------------------------------------------- */
 
@@ -448,8 +450,9 @@ output_info(int width, int height)
 }
 
 static CFDictionaryRef
-format(const struct fmt *spec, bool binned, double fov)
+format(const struct fmt *spec, double fov)
 {
+	const bool binned = spec->binned;
 	CFMutableDictionaryRef f = (CFMutableDictionaryRef)new_dict(), outputs = (CFMutableDictionaryRef)new_dict();
 	CMVideoFormatDescriptionRef fd = NULL;
 	int sensor_width = spec->width, sensor_height = spec->height, max_fps = spec->fps;
@@ -567,14 +570,19 @@ static const struct camera {
 	 * 30 and the High preset), "Video-60" (back) or "Video-30" (front: UHD). None of D22's would match.
 	 */
 	{ false, false, "Back Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:0", 4.25, 1.8, 1.4, 68.0,
-	/* ("Photo" and its FES companion first: Camera.app's 12MP format takes the companion, whose still is 4032x3024) */
+	/* ("Photo" and its FES companion first: Camera.app's 12MP format takes the companion, whose still is 4032x3024;
+	 * after "Video-60": slo-mo's "Video-120", "Video-Binned-240" and "Video-Binned-FES-240") */
 	  { { 4224, 3168, 60, true, 0, 0, 4032, 3024 }, { 4224, 3168, 30, true, 2304, 1728, 4032, 3024 },
 	    { 4224, 3168, 30, true, 2304, 1728, 4224, 2376 }, { 4224, 2384, 60, true, 0, 0, 4224, 2376 },
-	    { 4224, 2384, 60, true, 2304, 1296, 0, 0 } },
+	    { 4224, 2384, 60, true, 2304, 1296, 0, 0 }, { 4224, 2376, 120, false, 2112, 1188, 0, 0 },
+	    { 2112, 1188, 240, false, 0, 0, 0, 0, true }, { 2112, 1188, 240, false, 1536, 864, 0, 0, true } },
 	  0x0503 },       /* N104's DefaultSensorIDs */
 	{ true, false, "Front Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:1", 2.71, 2.2, 1.0, 70.0,
 	  { { 4032, 3024, 30, true, 0, 0, 4032, 3024 }, { 4032, 3024, 30, true, 2112, 1584, 4032, 3024 },
-	    { 4032, 3024, 30, true, 2112, 1584, 4032, 2268 }, { 4032, 2272, 30, true, 0, 0, 4032, 2268 } }, 0x0514 },
+	    { 4032, 3024, 30, true, 2112, 1584, 4032, 2268 }, { 4032, 2272, 30, true, 0, 0, 4032, 2268 },
+	  /* ("Video-FES-60", "Video-Binned-120", "Video-Binned-FES-120"; not "Video-60": 4K at 60 is more than its sensor has) */
+	    { 4032, 2272, 60, false, 2112, 1188, 4032, 2268 }, { 2016, 1136, 120, false, 0, 0, 0, 0, true },
+	    { 2016, 1136, 120, false, 1536, 864, 0, 0, true } }, 0x0514 },
 	{ false, true, "Back Ultra Wide Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:5", 1.54, 2.4, 1.0, 115.0,
 	  { { 4224, 3024, 30, true, 0, 0, 4032, 3024 }, { 4224, 3024, 30, true, 2304, 1648, 4032, 3024 },
 	    { 4224, 3024, 30, true, 2304, 1648, 4224, 2376 }, { 4224, 2384, 60, true, 0, 0, 4224, 2376 },
@@ -590,6 +598,19 @@ static const struct camera {
 };
 
 /* the kernel's sensor whose frames a camera shows: the board's; back wide hands off to telephoto at >= 3x zoom */
+/* the zoom at which the telephoto shows what the main camera does: later in a mode that has the middle of it alone */
+#define TELE_ZOOM       3.11f
+
+static float
+tele_zoom(const struct hakios_camera_frame *f, float zoom)
+{
+	const float narrower = f->full_width != 0 && f->area_width != 0 ? (float)f->full_width / f->area_width : 1;
+
+	return fmaxf(1.0f, zoom / (TELE_ZOOM * narrower));
+}
+
+static uint32_t g_target_fps = 30;
+
 static uint32_t
 sensor_of(const struct camera *camera, const struct hakios_camera_frame *head, float zoom)
 {
@@ -600,7 +621,11 @@ sensor_of(const struct camera *camera, const struct hakios_camera_frame *head, f
 		return sensor_uw;
 	}
 	if (!camera->front && !camera->super_wide && sensor_tele != HAKIOS_CAMERA_NONE) {
-		if (head->sensor == sensor_tele ? zoom >= 2.85f : zoom >= 3.0f) {
+		/* (at 60 the telephoto reads 2400 of its 3264 pixels a line; it has nothing faster) */
+		const uint32_t fps = __atomic_load_n(&g_target_fps, __ATOMIC_ACQUIRE);
+		const float from = fps > 60 ? INFINITY : fps > 30 ? 3264.0f / 2400 : 1;
+
+		if (zoom >= (head->sensor == sensor_tele ? 2.85f : 3.0f) * from) {
 			return sensor_tele;
 		}
 	}
@@ -1392,7 +1417,6 @@ neon_apply_chroma_420v(const uint8_t *src, uint8_t *dst, uint32_t n, const uint8
 }
 #endif
 
-static uint32_t g_target_fps = 30;
 extern bool hakios_iris_movie_active(void);
 
 uint32_t
@@ -2699,7 +2723,7 @@ static bool
 same_shape(const struct hakios_camera_frame *f, const struct hakios_camera_frame *head)
 {
 	return f->header_bytes == head->header_bytes && f->sensor == head->sensor && f->format == head->format &&
-	    f->width == head->width && f->height == head->height && f->stride == head->stride;
+	    f->width == head->width && f->height == head->height && f->stride == head->stride && f->area_width == head->area_width;
 }
 
 /*
@@ -3523,6 +3547,9 @@ direct_offer(struct direct *d, struct stream *s, int device, const struct hakios
 		rest = fmaxf(rest, its_rest);
 	}
 	v.flags = pf == PF_420V ? HAKIOS_CAMERA_VIEW_VIDEO_RANGE : 0;
+	if (v.cut[0].width > f->width || v.cut[0].height > f->height) {
+		return direct_none(d, device, "%ux%u is larger than the sensor's %ux%u", v.cut[0].width, v.cut[0].height, f->width, f->height);
+	}
 	if (v.cut[0].width == d->refused_w && v.cut[0].height == d->refused_h && v.cut[1].width == d->refused_w2) {
 		return direct_none(d, device, "%ux%u and %ux%u refused before", v.cut[0].width, v.cut[0].height, v.cut[1].width,
 		    v.cut[1].height);
@@ -3625,7 +3652,7 @@ worker(void *context)
 	uint32_t tuned_for = ~0u;
 	uint32_t switched_to = HAKIOS_CAMERA_NONE;
 	uint32_t ife_scale_sent = 0;
-	uint32_t fps_sent = 30u;
+	uint32_t fps_sent = 30u;                /* the mode asked of the kernel: frames a second, and a video's shape << 16 */
 	bool has_preview = false, preview_using_raw = false, ioctl_read_ok = true;
 	struct ife_iq_state ife_iq = { 0 };
 	float lux = -1, cct = -1;
@@ -3745,6 +3772,7 @@ worker(void *context)
 		pthread_mutex_lock(&active->lock);
 		bool graph_now = active->graph_running;
 		uint32_t out0_w = active->out[0].last_w, out0_h = active->out[0].last_h;
+		const bool wide = active->out[0].video_range && out0_w > 0 && out0_w * 9 == out0_h * 16;
 		unsigned stills_now = active->stills_wanted + active->flash_stills;
 		double max_fps_now = active->max_fps;
 		pthread_mutex_unlock(&active->lock);
@@ -3760,8 +3788,8 @@ worker(void *context)
 		bool af_now_peek = s->af_now;
 		pthread_mutex_unlock(&s->controls_lock);
 
-		uint32_t want_fps = (!active->camera->front && !active->camera->super_wide && max_fps_now >= 50.0) ? 60u : 30u;
-		__atomic_store_n(&g_target_fps, want_fps, __ATOMIC_RELEASE);
+		uint32_t want_fps = max_fps_now >= 200 ? 240u : max_fps_now >= 100 ? 120u : max_fps_now >= 50 ? 60u : 30u;
+		__atomic_store_n(&g_target_fps, want_fps, __ATOMIC_RELEASE);     /* (sensor_of() goes by it, and the encoder) */
 		/* (a partner's stream is given its first picture from the frame in hand, further below: copied for that) */
 		bool prime = false;
 		if (co_running) {
@@ -3775,38 +3803,30 @@ worker(void *context)
 		const float shown_now = effective_zoom(active, co_running);
 		pthread_mutex_lock(&active->lock);
 		const bool viewing = direct_offer(&direct, active, device, &head,
-		    head.sensor == sensor_tele && sensor_tele != HAKIOS_CAMERA_NONE ? fmaxf(1.0f, shown_now / 3.11f) : shown_now, shown_now,
+		    head.sensor == sensor_tele && sensor_tele != HAKIOS_CAMERA_NONE ? tele_zoom(&head, shown_now) : shown_now, shown_now,
 		    !has_preview || !ife_iq.sent || !ioctl_read_ok || ife_stills > 0 || preview_using_raw || (prime && active->graph_frames < 30));
 		pthread_mutex_unlock(&active->lock);
 		if (viewing) {
 			ife_scale_sent = 0;
 		}
 		if (has_preview && graph_now && out0_w > 0) {
-			if (icp_size && fps_sent != want_fps) {
+			const uint32_t mode = want_fps | (uint32_t)wide << 16;
+
+			if (fps_sent != mode) {
 				struct hakios_camera_command fc = {
-					.command = HAKIOS_CAMERA_FPS, .a = want_fps,
+					.command = HAKIOS_CAMERA_FPS, .a = want_fps, .b = wide,
 				};
 				if (write(device, &fc, sizeof(fc)) == (ssize_t)sizeof(fc)) {
-					say("stream: requesting %u fps sensor mode (max_fps=%.1f)", want_fps, max_fps_now);
-					fps_sent = want_fps;
+					say("stream: a mode for %u fps%s asked for (max_fps=%.1f)", want_fps, wide ? ", 16:9," : "", max_fps_now);
+					fps_sent = mode;
 				}
 			}
-			uint32_t want_w, want_h;
-			if (ife_stills == 0 && out0_w <= 1920) {
-				want_w = 1920u;
-				want_h = 1440u;
-			} else if (ife_stills == 0 && out0_w <= 2304) {
-				want_w = 2304u;
-				want_h = 1728u;
-			} else if (ife_stills == 0 && out0_w == 3840 && head.width >= 4000) {
-				/* (4K video: the whole width made 3840 by the IFE; of 4000 the middle was cut out, a view 4 % narrower) */
-				want_w = 3840u;
-				want_h = 2888u;
-			} else {
-				/* (all the IFE takes of the sensor's frame) */
-				want_w = head.width >= 4000 ? 4000u : 3264u;
-				want_h = head.width >= 4000 ? 3008u : 2448u;
-			}
+			/* (4K video: the whole width made 3840 by the IFE; of 4000 the middle was cut out, a view 4 % narrower) */
+			uint32_t want_w = ife_stills != 0 ? 4000u : out0_w <= 1920 ? 1920u : out0_w <= 2304 ? 2304u : out0_w == 3840 ? 3840u : 4000u;
+			/* (no more than the sensor's frame, and in its shape: a mode for video is 16:9) */
+			want_w = (want_w < head.width ? want_w : head.width) & ~15u;
+			uint32_t want_h = ((uint32_t)((uint64_t)want_w * head.height / head.width) + 4) & ~7u;
+			want_h = want_h < head.height ? want_h : head.height & ~7u;
 			if (!viewing && ife_scale_sent != want_w) {
 				struct hakios_camera_command sc = {
 					.command = HAKIOS_CAMERA_IFE_SCALE, .a = want_w, .b = want_h,
@@ -3874,6 +3894,8 @@ worker(void *context)
 		 */
 		if (n >= (ssize_t)sizeof(head) && !same_shape(f, &head)) {
 			say("the kernel's frames changed shape (%ux%u, camera %u): sized again", f->width, f->height, f->sensor);
+			ife_scale_sent = 0;
+			isp.asked = false;      /* (an exposure in the other mode's lines) */
 			free(buffer);
 			buffer = NULL;
 			continue;
@@ -3945,10 +3967,18 @@ worker(void *context)
 			buffer = NULL;
 			has_preview = false;
 			ife_scale_sent = 0;
-			fps_sent = 30u;
 			memset(&ife_iq, 0, sizeof(ife_iq));
 			switched_to = want;
 			continue;
+		}
+		if (f->full_width != 0) {
+			const float area[4] = { (float)f->area_x / f->full_width, (float)f->area_y / f->full_height,
+				(float)f->area_width / f->full_width, (float)f->area_height / f->full_height };
+
+			if (memcmp(area, isp.area, sizeof(area)) != 0) {
+				memcpy(isp.area, area, sizeof(area));
+				a3_ns = 1000000000;     /* (its lens shading with the next frame) */
+			}
 		}
 		if (f->sensor != tuned_for) {
 			tuned_for = f->sensor;
@@ -4015,7 +4045,7 @@ worker(void *context)
 			cct = cct < 0 ? colour_temperature(&isp) : cct + (colour_temperature(&isp) - cct) * isp_share(since, fresh ? 0.2f : 1.0f);
 			isp_tune(&isp, lux, cct);
 		}
-		isp.zoom = (f->sensor == sensor_tele && sensor_tele != HAKIOS_CAMERA_NONE) ? fmaxf(1.0f, eff_zoom / 3.11f) : eff_zoom;
+		isp.zoom = (f->sensor == sensor_tele && sensor_tele != HAKIOS_CAMERA_NONE) ? tele_zoom(f, eff_zoom) : eff_zoom;
 		isp.turned = f->upside_down == 1;
 		float bias = log2f(requested_bias.gain / 256.0f);
 		if (ae_locked && !was_ae_locked) {
@@ -4704,7 +4734,7 @@ stream_create(CFAllocatorRef allocator, const struct camera *camera, CFStringRef
 	int n = 0;
 
 	for (; n < FORMATS && camera->formats[n].width != 0; n++) {
-		f[n] = format(&camera->formats[n], false, camera->fov);
+		f[n] = format(&camera->formats[n], camera->fov);
 	}
 	s->formats = CFArrayCreate(NULL, (const void **)f, n, &kCFTypeArrayCallBacks);
 	s->supported = supported(stream_props, sizeof(stream_props) / sizeof(stream_props[0]));

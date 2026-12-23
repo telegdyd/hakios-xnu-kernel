@@ -54,6 +54,10 @@ struct hakios_camera_frame {
 	uint32_t        surface[2];     /* the IOSurfaces a view's pictures were written into, of those offered; [0] 0: none, that
 	                                 * picture follows as ever; [1] 0: there is no second picture with this frame */
 	uint32_t        reserved;
+	/* (camera-sm8450) where the frame is on the sensor, in pixels of its usual mode, which is full_width by full_height: a mode
+	 * for video reads a part of it, or a little more at the sides. full_width 0: the frame is all of it */
+	int32_t         area_x, area_y;
+	uint32_t        area_width, area_height, full_width, full_height;
 };
 
 #define HAKIOS_CAMERA_NO_FOCUS 0xffffffffu
@@ -77,7 +81,8 @@ enum {
 	                                 * a picture of the IFE's too (the back camera has it without) */
 	HAKIOS_CAMERA_IFE_VIEW = 9,    /* a struct hakios_camera_view follows: the IFE's picture from here on, in place of
 	                                 * HAKIOS_CAMERA_IFE_SCALE's; another size, stride: fast-restarts session; the rest between two frames */
-	HAKIOS_CAMERA_FPS = 7,         /* target sensor frame rate: a: fps (e.g. 30 or 60, 0: default 30); fast-restarts session */
+	HAKIOS_CAMERA_FPS = 7,         /* the sensor's mode: a: frames a second (30, 60, 120, 240), b: 1 for a 16:9 video, which may
+	                                 * have a mode of that shape; the best there is of them; fast-restarts session */
 };
 
 struct hakios_camera_command {
@@ -135,7 +140,7 @@ struct hakios_camera_read {
 #define HAKIOS_CAMERA_READ _IOWR('C', 1, struct hakios_camera_read)
 
 /* (the kernel and the Darwin side are built apart: what they exchange keeps its size, or both change together) */
-_Static_assert(sizeof(struct hakios_camera_frame) == 144, "a frame's header is 144 bytes");
+_Static_assert(sizeof(struct hakios_camera_frame) == 168, "a frame's header is 168 bytes");
 _Static_assert(sizeof(struct hakios_camera_command) == 24, "a command is 24 bytes");
 
 #endif /* _SYS_HAKIOS_CAMERA_H_ */

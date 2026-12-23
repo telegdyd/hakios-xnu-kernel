@@ -29,6 +29,7 @@ isp_init(struct isp *isp)
 	isp->wb[0] = isp->wb[1] = isp->wb[2] = 1;
 	isp->digital = 1;
 	isp->zoom = 1;
+	isp->area[2] = isp->area[3] = 1;
 	for (int i = 0; i < 3; i++) {
 		isp->ccm[i][i] = 1;
 	}
@@ -1805,11 +1806,23 @@ isp_tune(struct isp *isp, float lux_index, float cct)
 	tune_blend(&t->lsc, lux_index, cct, 4 * (size_t)grid, g);
 	for (int gy = 0; gy < LSC_H; gy++) {
 		for (int gx = 0; gx < LSC_W; gx++) {
-			int at = isp->shading_turned ? grid - 1 - (gy * LSC_W + gx) : gy * LSC_W + gx;
+			/* (the tuning's grid is of the whole sensor, isp's of the frame) */
+			float u = isp->area[0] * (LSC_W - 1) + gx * isp->area[2], v = isp->area[1] * (LSC_H - 1) + gy * isp->area[3];
+			float at[4];
 
-			isp->lsc.gain[0][gy][gx] = g[at];
-			isp->lsc.gain[1][gy][gx] = (g[grid + at] + g[2 * grid + at]) / 2;
-			isp->lsc.gain[2][gy][gx] = g[3 * grid + at];
+			u = fminf(LSC_W - 1, fmaxf(0, isp->shading_turned ? LSC_W - 1 - u : u));
+			v = fminf(LSC_H - 1, fmaxf(0, isp->shading_turned ? LSC_H - 1 - v : v));
+			int x = (int)fminf(u, LSC_W - 2), y = (int)fminf(v, LSC_H - 2);
+			float fx = u - x, fy = v - y;
+
+			for (int c = 0; c < 4; c++) {
+				const float *of = g + c * grid + y * LSC_W + x;
+
+				at[c] = (of[0] * (1 - fx) + of[1] * fx) * (1 - fy) + (of[LSC_W] * (1 - fx) + of[LSC_W + 1] * fx) * fy;
+			}
+			isp->lsc.gain[0][gy][gx] = at[0];
+			isp->lsc.gain[1][gy][gx] = (at[1] + at[2]) / 2;
+			isp->lsc.gain[2][gy][gx] = at[3];
 		}
 	}
 	isp->lsc.on = true;
