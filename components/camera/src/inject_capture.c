@@ -415,20 +415,28 @@ ub_capture_type_supported_hr(__unused id self, __unused SEL sel, int type, __unu
 
 static id ub_output;
 
+/*
+ * Whether this is one of the pictures the device gives after a photograph's first (camera_device.c, STILL_PICTURES),
+ * which only end the capture. By its number and not by the time since the last: Time-lapse takes a photograph every half
+ * second, and one dropped whole never ended, so no other was ever taken.
+ */
+static bool
+extra_picture(void *sample_buffer)
+{
+	CVImageBufferRef image = sample_buffer != NULL ? CMSampleBufferGetImageBuffer(sample_buffer) : NULL;
+	CFTypeRef number = image != NULL ? CVBufferGetAttachment(image, CFSTR("hakios.still-number"), NULL) : NULL;
+	int n = 0;
+
+	return number != NULL && CFGetTypeID(number) == CFNumberGetTypeID() &&
+	    CFNumberGetValue(number, kCFNumberIntType, &n) && n != 0;
+}
+
 static void
 frame_coord_render(id self, __unused SEL sel, void *sample_buffer, id input)
 {
-	static uint64_t last_emit_ns;
-	static mach_timebase_info_data_t tb;
-	if (tb.denom == 0) {
-		mach_timebase_info(&tb);
-	}
-	uint64_t now_ns = mach_absolute_time() * tb.numer / tb.denom;
-	if (last_emit_ns != 0 && now_ns - last_emit_ns < 500000000ULL) {
-		say("hakios: cameracaptured: FrameCoord dropping extra bracket frame\n");
+	if (extra_picture(sample_buffer)) {
 		return;
 	}
-	last_emit_ns = now_ns;
 	if (ub_output != nil) {
 		say("hakios: cameracaptured: FrameCoord -> ub_output=%p (direct to StillImageScaler/PhotoEncoder)\n", (void *)ub_output);
 		((void (*)(id, SEL, void *))objc_msgSend)(ub_output, sel_registerName("emitSampleBuffer:"), sample_buffer);
@@ -447,17 +455,9 @@ frame_coord_render(id self, __unused SEL sel, void *sample_buffer, id input)
 static void
 ub_render(id self, __unused SEL sel, void *sample_buffer, __unused id input)
 {
-	static uint64_t last_emit_ns;
-	static mach_timebase_info_data_t tb;
-	if (tb.denom == 0) {
-		mach_timebase_info(&tb);
-	}
-	uint64_t now_ns = mach_absolute_time() * tb.numer / tb.denom;
-	if (last_emit_ns != 0 && now_ns - last_emit_ns < 500000000ULL) {
-		say("hakios: cameracaptured: BWUBNode dropping extra bracket frame\n");
+	if (extra_picture(sample_buffer)) {
 		return;
 	}
-	last_emit_ns = now_ns;
 	id output = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("output"));
 	if (output == nil) {
 		id outputs = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("outputs"));
@@ -841,13 +841,36 @@ square_pixels(CVPixelBufferRef dst, ci_rect dr)
  * BWPreviewStitcherRenderer's _wideCameraInfo/_superWideCameraInfo are not populated on our synthetic
  * capture device, so it passes an empty 0x0 sourceRect into doPixelRotationTransferWithSession: while
  * computing a valid 4:3 portrait destinationRect (e.g. 0,268 828x1106 inside 828x1792). Substitute
- * the full source buffer when sourceRect is empty/NaN so BWPreviewStitcherNode renders natively.
+ * the source buffer when sourceRect is empty/NaN so BWPreviewStitcherNode renders natively: as much of its middle as has
+ * the destination's shape. (All of it, Photo's 16:9 and 1:1 had the whole 4:3 picture squeezed into them.)
  */
+static ci_rect
+middle_shaped(CVPixelBufferRef src, ci_rect dr)
+{
+	const double w = (double)CVPixelBufferGetWidth(src), h = (double)CVPixelBufferGetHeight(src);
+	ci_rect sr = { 0, 0, w, h };
+
+	if (!isfinite(dr.w) || !isfinite(dr.h) || dr.w < 2 || dr.h < 2) {
+		return sr;
+	}
+	/* (the sensors' picture lies on its side, and is turned as it is drawn) */
+	const double shape = w > h ? fmax(dr.w / dr.h, dr.h / dr.w) : dr.w / dr.h;
+
+	if (shape > w / h * 1.01) {
+		sr.h = 2 * floor(w / shape / 2 + 0.5);
+		sr.y = 2 * floor((h - sr.h) / 4);
+	} else if (shape < w / h / 1.01) {
+		sr.w = 2 * floor(h * shape / 2 + 0.5);
+		sr.x = 2 * floor((w - sr.w) / 4);
+	}
+	return sr;
+}
+
 static int
 stitcher_do_rot(id self, SEL sel, void *session, CVPixelBufferRef src, ci_rect sr, CVPixelBufferRef dst, ci_rect dr, BOOL black_fill)
 {
 	if (src && (!isfinite(sr.w) || !isfinite(sr.h) || sr.w <= 1.0 || sr.h <= 1.0)) {
-		sr = (ci_rect){ 0, 0, (double)CVPixelBufferGetWidth(src), (double)CVPixelBufferGetHeight(src) };
+		sr = middle_shaped(src, dr);
 	}
 	dr = square_pixels(dst, dr);
 	return orig_do_rot(self, sel, session, src, sr, dst, dr, black_fill);
@@ -961,19 +984,23 @@ emit_sample_buffer(id self, SEL selector, void *sample_buffer)
 	}
 }
 
+/*
+ * Time-lapse asks for its stills with the motion of the phone in them (offline stabilisation). The motion comes with each
+ * frame from Apple's ISP; there is none with ours yet, so BWMotionAttachmentsNode refuses (-12787) and the whole session with
+ * it: Camera opened straight into Time-lapse stayed black. To come out once the streams give ispMotionData.
+ */
+static BOOL
+no_motion_in_stills(__unused id self, __unused SEL selector)
+{
+	return NO;
+}
+
 /* The portrait filters' prewarming: nobody takes a portrait here */
 static void
 no_prewarm(__unused id self, __unused SEL selector, __unused unsigned version, __unused BOOL styles)
 {
 }
 
-/*
- * The photograph's encoder: HEIC is HEVC, and VideoToolbox here has only the iPhone's hardware HEVC encoders.
- * Apple's software codec (VCPHEVC.videocodec) has an encoder its own registration leaves out; it is
- * registered here, as the codec registers its decoder. Where the kernel has the phone's video encoder
- * (/dev/hakios-iris, video-iris2), each encoder it makes has Iris2 in front of its HEIC tiles (iris_tiles.c),
- * the software one answering whatever Iris2 does not.
- */
 bool hakios_save_trace;                 /* cam_save_trace=1: each line "[t=...] " on mach_absolute_time's clock */
 
 int
@@ -998,9 +1025,8 @@ hakios_trace_stamp(char *line, size_t size)
 	uint64_t us = mach_absolute_time() * base.numer / base.denom / 1000;
 	return snprintf(line, size, "[t=%llu.%03llu] ", (unsigned long long)(us / 1000), (unsigned long long)(us % 1000));
 }
-typedef OSStatus (*hevc_create_fn)(const void *, CFAllocatorRef, void **);
-extern void hakios_iris_wrap_encoder(void *encoder, void (*log)(const char *, ...));
-static hevc_create_fn software_hevc_create;
+/* The photograph's and the recordings' encoder (hevc_encoder.c). */
+extern void hakios_register_hevc_encoder(const char *program, void (*log)(const char *, ...));
 
 static void
 iris_say(const char *format, ...)
@@ -1012,49 +1038,6 @@ iris_say(const char *format, ...)
 	vsnprintf(line, sizeof(line), format, ap);
 	va_end(ap);
 	say("%s", line);
-}
-
-static OSStatus
-iris_hevc_create(const void *specification, CFAllocatorRef allocator, void **encoder)
-{
-	OSStatus status = software_hevc_create(specification, allocator, encoder);
-
-	if (status == noErr && encoder != NULL && *encoder != NULL) {
-		hakios_iris_wrap_encoder(*encoder, iris_say);
-	}
-	return status;
-}
-
-static void
-register_hevc_encoder(void)
-{
-	void *codec = dlopen("/System/Library/VideoCodecs/VCPHEVC.videocodec", RTLD_NOW | RTLD_LOCAL);
-	void *vt = dlopen("/System/Library/Frameworks/VideoToolbox.framework/VideoToolbox", RTLD_NOW | RTLD_GLOBAL);
-	void *create = codec != NULL ? dlsym(codec, "HEVCVideoEncoder_CreateInstance") : NULL;
-	int (*register_encoder)(uint32_t, CFDictionaryRef, void *) = vt != NULL ? dlsym(vt, "VTRegisterVideoEncoderWithInfo") : NULL;
-	CFStringRef *id_key = vt != NULL ? dlsym(vt, "kVTVideoEncoderList_EncoderID") : NULL;
-	CFStringRef *name_key = vt != NULL ? dlsym(vt, "kVTVideoEncoderList_EncoderName") : NULL;
-	CFStringRef *hardware_key = vt != NULL ? dlsym(vt, "kVTVideoEncoderList_IsHardwareAccelerated") : NULL;
-
-	if (create == NULL || register_encoder == NULL || id_key == NULL || name_key == NULL || hardware_key == NULL) {
-		say("hakios: cameracaptured: no software HEVC encoder to register\n");
-		return;
-	}
-	const void *keys[] = { *id_key, *name_key, *hardware_key };
-	const void *values[] = { CFSTR("com.apple.videotoolbox.videoencoder.hevc.vcp"), CFSTR("HEVC (VCPHEVC, software)"),
-		kCFBooleanFalse };
-	CFDictionaryRef info = CFDictionaryCreate(NULL, keys, values, 3, &kCFTypeDictionaryKeyCallBacks,
-	    &kCFTypeDictionaryValueCallBacks);
-	bool iris = access("/dev/hakios-iris", F_OK) == 0;
-
-	software_hevc_create = (hevc_create_fn)create;
-	int status = register_encoder('hvc1', info, iris ? (void *)iris_hevc_create : create);
-
-	if (iris) {
-		say("hakios: cameracaptured: HEIC tiles on Iris2 (/dev/hakios-iris), the software encoder behind it\n");
-	}
-	CFRelease(info);
-	say("hakios: cameracaptured: the software HEVC encoder registered for 'hvc1' (%d)\n", status);
 }
 
 static bool
@@ -1138,6 +1121,7 @@ camera_init(void)
 	 * 8 a second) and every one of them was black, green where the zoom button's glass took its colour. The wide
 	 * camera's buffer is passed on as it is; the Preview Scaler after it makes it the preview's size.
 	 */
+	replace("FigCaptureIrisSinkConfiguration", "optimizesImagesForOfflineVideoStabilization", "B@:", (IMP)no_motion_in_stills, NULL);
 	replace("BWCrossoverNode", "renderSampleBuffer:forInput:", "v@:^{}@", (IMP)crossover_render, NULL);
 	if (replace("BWPixelBufferTransferRenderer",
 	    "doPixelRotationTransferWithSession:sourceBuffer:sourceRect:destinationBuffer:destinationRect:blackFillUnalignedEdges:",
@@ -1151,7 +1135,7 @@ camera_init(void)
 	replace_class_method("BWCoreImageFilterRenderer", "prewarmPortraitFilterVersion:semanticStyleFilters:", "v@:IB",
 	    (IMP)no_prewarm, NULL);
 	preview_path();
-	register_hevc_encoder();
+	hakios_register_hevc_encoder("cameracaptured", iris_say);
 	say("hakios: cameracaptured: the camera is the kernel's (/dev/hakios-camera)\n");
 }
 

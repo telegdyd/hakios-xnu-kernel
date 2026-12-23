@@ -451,6 +451,45 @@ zoom_control_config(id self, SEL sel, double z, id pts, BOOL create_max, BOOL co
 	return ret;
 }
 
+/* The identity ends the zoom at 3x in Video and 5x in Photo, by its two cameras. With a 3x telephoto behind them: at 9x and
+ * 15x, as the iPhones that have one. (Factors are the ultra-wide's: 2 is 1x.) */
+static double
+video_zoom_most(__unused id self, __unused SEL sel)
+{
+	return 18;
+}
+
+static double
+photo_zoom_most(__unused id self, __unused SEL sel)
+{
+	return 30;
+}
+
+static void
+hook_zoom_most(void)
+{
+	Class capabilities = objc_getClass("CAMCaptureCapabilities");
+	static const struct { const char *name; IMP most; } limits[] = {
+		{ "_backWideDualVideoModeMaximumZoomFactor", (IMP)video_zoom_most },
+		{ "_backWideDualPhotoModeMaximumZoomFactor", (IMP)photo_zoom_most },
+	};
+
+	for (unsigned i = 0; i < sizeof(limits) / sizeof(limits[0]); i++) {
+		Method m = capabilities != Nil ? class_getInstanceMethod(capabilities, sel_registerName(limits[i].name)) : NULL;
+		const char *types = m != NULL ? method_getTypeEncoding(m) : NULL;
+
+		if (types == NULL || types[0] != 'd') {
+			say("hakios: Camera: %s is not here (%s): the identity's zoom\n", limits[i].name, types ? types : "none");
+			continue;
+		}
+		say("hakios: Camera: %s %g -> %g\n", limits[i].name,
+		    ((double (*)(id, SEL))method_getImplementation(m))(((id (*)(id, SEL))objc_msgSend)((id)capabilities,
+		    sel_registerName("capabilities")), sel_registerName(limits[i].name)),
+		    ((double (*)(id, SEL))limits[i].most)(nil, NULL));
+		method_setImplementation(m, limits[i].most);
+	}
+}
+
 static void
 hook_tele_zoom_pill(void)
 {
@@ -490,6 +529,7 @@ camera_app_init(void)
 			only_these_cameras_rates();
 			if (strstr(cams, "ov08a10") != NULL) {
 				hook_tele_zoom_pill();
+				hook_zoom_most();
 			}
 		}
 	}

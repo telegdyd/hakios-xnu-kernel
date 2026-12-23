@@ -296,7 +296,8 @@ static struct cam_sensor_tab *cam_cur = &sensor_tabs[0];
  * frame made twice as long. The IMX789's 4352 x 2448 at 120 fps is more pixels a second than one IFE takes: 120 is 240's
  * 2176 x 1224, every pixel of it two by two of the others'. `rows' is another mode whose rows it reads, at its own clock: the
  * IMX615's 60 reads all of them with 0.3 ms from one frame to the next, too short to give the IFE its next buffer (one frame
- * in ten was lost); its 16:9 mode's rows leave 4.4 ms.
+ * in ten was lost); its 16:9 mode's rows leave 4.4 ms. `lines' is the frame's length where the file has it wrong: the
+ * OV08A10's lines are 902 clocks of 160 MHz in both modes, so the file's 3048 of them came 58.2 times a second.
  */
 static const struct cam_mode_spec {
 	const char *chip;
@@ -304,6 +305,7 @@ static const struct cam_mode_spec {
 	uint16_t fps;
 	bool wide;
 	uint8_t pitch, stretch, rows;
+	uint16_t lines;
 } cam_mode_specs[] = {
 	{ "IMX789", 2, 60, false, 1, 1, 0 },    /* 4000 x 3008 */
 	{ "IMX789", 17, 30, true, 1, 1, 0 },    /* 4096 x 2304 */
@@ -315,7 +317,7 @@ static const struct cam_mode_spec {
 	{ "IMX615", 7, 120, true, 1, 1, 0 },    /* 1920 x 1080, the middle */
 	{ "S5KJN1SQ03", 7, 30, true, 1, 1, 0 }, /* 4080 x 2296 */
 	{ "S5KJN1SQ03", 3, 60, true, 1, 1, 0 }, /* 3840 x 2160 */
-	{ "OV08A10", 1, 60, true, 1, 1, 0 },    /* 2400 x 1352, the middle */
+	{ "OV08A10", 1, 60, true, 1, 1, 0, 2957 }, /* 2400 x 1352, the middle */
 };
 
 /* The frame's place on the sensor, in the usual mode's pixels: every mode is about its middle. */
@@ -3736,6 +3738,11 @@ ife_pixel_configure(const struct sensor_hw *hw)
 			write_reg(hw->ife + stats_clcs[i], read_reg(hw->ife + stats_clcs[i]) & ~1u);
 		}
 	}
+	/* What makes a quarter of FULL's picture, for nobody: off. A chroma of 414 lines (Time-lapse's preview, 1472 x 828), which
+	 * four does not divide, stopped the IFE with a violation of module 50 after a frame. */
+	for (unsigned c = 0; c < 2; c++) {
+		write_reg(hw->ife + 0xa060 + 0x200 * c, read_reg(hw->ife + 0xa060 + 0x200 * c) & ~1u);
+	}
 	write_reg(hw->ife + 0x3c, UINT32_MAX); /* top IRQ clear 0 and 1, then the global clear */
 	write_reg(hw->ife + 0x40, UINT32_MAX);
 	write_reg(hw->ife + 0x30, 1);
@@ -6716,7 +6723,7 @@ cam_tables_load_sensor(unsigned idx)
 			continue;
 		}
 		*to = (struct cam_mode){ .index = s->index, .width = v->width, .height = rows->height, .stride = its_stride,
-			.frame_bytes = its_bytes, .settle = v->settle, .frame_length = v->frame_length * s->stretch,
+			.frame_bytes = its_bytes, .settle = v->settle, .frame_length = (s->lines ? s->lines : v->frame_length) * s->stretch,
 			.fps_milli = v->fps_milli / s->stretch, .pixel_clock = v->pixel_clock, .fps = s->fps, .pitch = s->pitch,
 			.wide = s->wide };
 		snprintf(mode_name, sizeof(mode_name), "res%u", s->index);

@@ -1,10 +1,10 @@
 /*
- * iris_tiles.c: Camera.app's HEIC and 1080p HEVC on the phone's video encoder (Iris2, /dev/hakios-iris), inside the capture daemon
- * (mediaserverd on 16.5, cameracaptured on 27).
+ * iris_tiles.c: Camera.app's HEIC and HEVC on the phone's video encoder (Iris2, /dev/hakios-iris), inside the capture daemon
+ * (mediaserverd on 16.5, cameracaptured on 27), and every other program's HEVC movies inside videocodecd.
  *
  * CMPhoto encodes a photo's 4032x3024 primary image through a VideoToolbox tile compression session:
  * 48 tiles of 512x512, each one encodeTile call on the encoder VideoToolbox picked, which is the
- * software HEVC encoder of VCPHEVC.videocodec (see register_hevc_encoder in inject_capture.c). That takes
+ * software HEVC encoder of VCPHEVC.videocodec (hevc_encoder.c). That takes
  * about two seconds of the shutter. Iris2 encodes the same grid in about 0.4 s plus its firmware start.
  *
  * The software encoder stays the encoder. Its class (the CMBaseObject vtable's VTVideoEncoderClass) is
@@ -299,7 +299,7 @@ static movie_complete_fn sw_movie_complete;
 static emit_fn emit_frame;
 static int device = -1;
 static volatile uint32_t movie_active_flag;
-extern uint32_t hakios_camera_target_fps(void);
+extern uint32_t hakios_camera_target_fps(void);         /* (0: not the capture daemon; what the session was told) */
 
 bool
 hakios_iris_movie_active(void)
@@ -315,6 +315,7 @@ hakios_iris_movie_active(void)
 static struct {
 	void *encoder, *session;
 	uint32_t id, frames, whole, width, height;      /* whole: of those frames, the ones that need no other */
+	uint32_t fps, bitrate;          /* the session's ExpectedFrameRate and AverageBitRate, 0 not said */
 	uint64_t enc_us, enc_max_us;
 	unsigned in, taken, done;       /* pictures handed over, streams taken out, streams given to the session */
 	bool failed, said_copied;
@@ -372,7 +373,8 @@ movie_prepare(void *encoder, void *session, uint64_t dimensions, CFTypeRef spec)
 	if (movie.encoder == encoder) {
 		movie_release();
 	}
-	if (!status && width >= 640 && width <= 3840 && !(width & 15) &&
+	/* (one movie at a time: while another's pictures are being coded, this one is the software encoder's) */
+	if (!status && movie.in == 0 && width >= 640 && width <= 3840 && !(width & 15) &&
 	    height >= 480 && height <= 2160 && !(height & 1)) {
 		if (movie.encoder) {
 			/* Previous encoder was cancelled/invalidated without calling completeFrames. */
@@ -413,11 +415,12 @@ movie_hand_over(void *request, CVPixelBufferRef pixels, CMTime pts, CMTime durat
 		return false;
 	}
 	__atomic_store_n(&movie_active_flag, 1, __ATOMIC_RELEASE);
+	const uint32_t camera_fps = hakios_camera_target_fps();
 	struct hakios_iris_movie_in in = {
 		.tag = movie.in, .surface = IOSurfaceGetID(surface), .session_id = movie.id,
-		.width = movie.width, .height = movie.height, .fps = hakios_camera_target_fps(),
+		.width = movie.width, .height = movie.height, .fps = camera_fps ? camera_fps : movie.fps ? movie.fps : 30u,
 		/* (a Live Photo's movie is kept with every photograph: about 3 MB of it, not a recording's rate) */
-		.bitrate = full ? 8000000u : 0, .color_info = full ? signal_color(pixels, true) : 0,
+		.bitrate = camera_fps == 0 ? movie.bitrate : full ? 8000000u : 0, .color_info = full ? signal_color(pixels, true) : 0,
 		.key = key,
 	};
 	int result = ioctl(device, HAKIOS_IRIS_MOVIE_IN, &in);
@@ -673,6 +676,119 @@ wrapped_finalize(void *encoder)
 	}
 }
 
+/*
+ * Properties Apple's hardware encoders have and the software one has not. AVAssetWriterInput refuses a property the encoder
+ * does not list, and a program written for an iPhone sets these (a Time-lapse's clip: all four). Listed and taken here;
+ * neither encoder does anything with them: how long the movie will be, and limits for the quantizer, which Iris2's rate
+ * control keeps in a range of its own.
+ */
+#define BASE_SET        7
+#define COPY_SUPPORTED  4       /* (words of VTVideoEncoderClass) */
+#define SET_PROPERTIES  5
+static CFStringRef const hardware_only[] = {
+	CFSTR("ExpectedDuration"), CFSTR("SourceFrameCount"), CFSTR("MinAllowedFrameQP"), CFSTR("MaxAllowedFrameQP"),
+};
+#define HARDWARE_ONLY   (sizeof(hardware_only) / sizeof(hardware_only[0]))
+static OSStatus (*sw_copy_supported)(void *, CFDictionaryRef *);
+static OSStatus (*sw_set_properties)(void *, CFDictionaryRef);
+static OSStatus (*sw_set)(void *, CFStringRef, CFTypeRef);
+
+/* one of them that the software encoder does not list itself */
+static bool
+only_listed(void *encoder, CFStringRef key)
+{
+	for (unsigned i = 0; key != NULL && i < HARDWARE_ONLY; i++) {
+		if (CFEqual(key, hardware_only[i])) {
+			CFDictionaryRef supported = NULL;
+			const bool lacks = sw_copy_supported != NULL && sw_copy_supported(encoder, &supported) == noErr &&
+			    supported != NULL && !CFDictionaryContainsKey(supported, key);
+
+			if (supported != NULL) {
+				CFRelease(supported);
+			}
+			return lacks;
+		}
+	}
+	return false;
+}
+
+static OSStatus
+wrapped_copy_supported(void *encoder, CFDictionaryRef *supported)
+{
+	OSStatus status = sw_copy_supported(encoder, supported);
+
+	if (status != noErr || supported == NULL || *supported == NULL) {
+		return status;
+	}
+	const void *keys[] = { CFSTR("PropertyType"), CFSTR("ReadWriteStatus") };
+	const void *values[] = { CFSTR("Number"), CFSTR("ReadWrite") };
+	CFDictionaryRef about = CFDictionaryCreate(NULL, keys, values, 2, &kCFTypeDictionaryKeyCallBacks,
+	    &kCFTypeDictionaryValueCallBacks);
+	CFMutableDictionaryRef more = CFDictionaryCreateMutableCopy(NULL, 0, *supported);
+
+	if (about != NULL && more != NULL) {
+		for (unsigned i = 0; i < HARDWARE_ONLY; i++) {
+			CFDictionaryAddValue(more, hardware_only[i], about);    /* (not over the encoder's own) */
+		}
+		CFRelease(*supported);
+		*supported = more;
+	} else if (more != NULL) {
+		CFRelease(more);
+	}
+	if (about != NULL) {
+		CFRelease(about);
+	}
+	return status;
+}
+
+/* What a session is told of its movie, for Iris2. */
+static void
+movie_told(void *encoder, CFStringRef key, CFTypeRef value)
+{
+	double n = 0;
+
+	if (key == NULL || value == NULL || CFGetTypeID(value) != CFNumberGetTypeID() ||
+	    !CFNumberGetValue(value, kCFNumberDoubleType, &n) || !(n > 0)) {
+		return;
+	}
+	pthread_mutex_lock(&lock);
+	if (movie.encoder == encoder && CFEqual(key, CFSTR("ExpectedFrameRate"))) {
+		movie.fps = n < 1 ? 1u : n > 240 ? 240u : (uint32_t)(n + 0.5);
+	} else if (movie.encoder == encoder && CFEqual(key, CFSTR("AverageBitRate"))) {
+		movie.bitrate = n < 500000 ? 500000u : n > 100000000 ? 100000000u : (uint32_t)n;
+	}
+	pthread_mutex_unlock(&lock);
+}
+
+static OSStatus
+wrapped_set(void *encoder, CFStringRef key, CFTypeRef value)
+{
+	movie_told(encoder, key, value);
+	return only_listed(encoder, key) ? noErr : sw_set(encoder, key, value);
+}
+
+static OSStatus
+wrapped_set_properties(void *encoder, CFDictionaryRef properties)
+{
+	if (properties != NULL) {
+		movie_told(encoder, CFSTR("ExpectedFrameRate"), CFDictionaryGetValue(properties, CFSTR("ExpectedFrameRate")));
+		movie_told(encoder, CFSTR("AverageBitRate"), CFDictionaryGetValue(properties, CFSTR("AverageBitRate")));
+	}
+	CFMutableDictionaryRef rest = properties != NULL ? CFDictionaryCreateMutableCopy(NULL, 0, properties) : NULL;
+
+	if (rest == NULL) {
+		return sw_set_properties(encoder, properties);
+	}
+	for (unsigned i = 0; i < HARDWARE_ONLY; i++) {
+		if (CFDictionaryContainsKey(rest, hardware_only[i]) && only_listed(encoder, hardware_only[i])) {
+			CFDictionaryRemoveValue(rest, hardware_only[i]);
+		}
+	}
+	OSStatus status = sw_set_properties(encoder, rest);
+	CFRelease(rest);
+	return status;
+}
+
 /* One tile of the stream as a sample with four-byte NAL lengths. */
 static CMSampleBufferRef
 tile_sample(unsigned tile)
@@ -889,6 +1005,14 @@ hakios_iris_wrap_encoder(void *encoder, void (*log)(const char *, ...))
 					copy[2] = (uintptr_t)movie_encode;
 					copy[3] = (uintptr_t)movie_complete;
 				}
+				if (derived[COPY_SUPPORTED] != 0) {
+					sw_copy_supported = (OSStatus (*)(void *, CFDictionaryRef *))derived[COPY_SUPPORTED];
+					copy[COPY_SUPPORTED] = (uintptr_t)wrapped_copy_supported;
+				}
+				if (derived[SET_PROPERTIES] != 0) {
+					sw_set_properties = (OSStatus (*)(void *, CFDictionaryRef))derived[SET_PROPERTIES];
+					copy[SET_PROPERTIES] = (uintptr_t)wrapped_set_properties;
+				}
 				software_prepare = (prepare_fn)derived[PREPARE_TILES / 8];
 				software_encode = (encode_fn)derived[ENCODE_TILE / 8];
 				copy[PREPARE_TILES / 8] = (uint64_t)(uintptr_t)wrapped_prepare;
@@ -906,6 +1030,10 @@ hakios_iris_wrap_encoder(void *encoder, void (*log)(const char *, ...))
 						base[BASE_INVALIDATE] = (uintptr_t)wrapped_invalidate;
 					}
 					base[BASE_FINALIZE] = (uintptr_t)wrapped_finalize;
+					sw_set = (OSStatus (*)(void *, CFStringRef, CFTypeRef))base[BASE_SET];
+					if (sw_set != NULL) {
+						base[BASE_SET] = (uintptr_t)wrapped_set;
+					}
 					wrapped_vtable->base = base;
 				}
 				software_vtable = original;

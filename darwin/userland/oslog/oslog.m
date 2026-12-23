@@ -34,6 +34,16 @@
 @property (readonly) NSString *category;
 @property (readonly) NSDate *date;
 @property (readonly) unsigned char logType;
+@property (readonly) unsigned long long senderImageOffset;
+@property (readonly) NSString *sender;
+@property (readonly) id decomposedMessage;
+@end
+@protocol OSLogEventDecomposedMessage
+@property (readonly) unsigned long long placeholderCount;
+- (id)argumentAtIndex:(unsigned long long)index;
+@end
+@protocol OSLogEventMessageArgument
+@property (readonly) id objectRepresentation;
 @end
 @protocol OSLogEventStore
 + (id)localStore;
@@ -92,6 +102,28 @@ boot_predicate(void)
 	return terms.count != 0 ? [NSCompoundPredicate orPredicateWithSubpredicates:terms] : nil;
 }
 
+/*
+ * A line of the shared cache's has no text here (its format strings are in a file the system does not have): "<compose
+ * failure [shared UUID]>". Where it was written (an offset into the shared cache) and what it was given are known all the same.
+ */
+static NSString *
+uncomposed(id<OSLogEventProxy> e)
+{
+	NSMutableString *line = [NSMutableString string];
+
+	@try {
+		[line appendFormat:@" at %@+0x%llx:", e.sender.lastPathComponent, e.senderImageOffset];
+		id<OSLogEventDecomposedMessage> parts = e.decomposedMessage;
+
+		for (unsigned long long i = 0; i < parts.placeholderCount; i++) {
+			[line appendFormat:@" [%@]", [(id<OSLogEventMessageArgument>)[parts argumentAtIndex:i] objectRepresentation]];
+		}
+	} @catch (NSException *x) {
+		[line appendFormat:@" (%@)", x.reason];
+	}
+	return line;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -131,9 +163,11 @@ main(int argc, char **argv)
 		clock.dateFormat = @"HH:mm:ss.SSS";
 		setvbuf(stdout, NULL, _IOLBF, 0);
 		void (^print)(id<OSLogEventProxy>) = ^(id<OSLogEventProxy> e) {
-			printf("%s %s[%d] %s %s:%s %s\n", [clock stringFromDate:e.date].UTF8String, e.process.UTF8String ?: "?",
+			const bool text = ![e.composedMessage hasPrefix:@"<compose failure"];
+
+			printf("%s %s[%d] %s %s:%s %s%s\n", [clock stringFromDate:e.date].UTF8String, e.process.UTF8String ?: "?",
 			    e.processIdentifier, type_name(e.logType), e.subsystem.UTF8String ?: "", e.category.UTF8String ?: "",
-			    e.composedMessage.UTF8String ?: "");
+			    e.composedMessage.UTF8String ?: "", text ? "" : uncomposed(e).UTF8String);
 		};
 		if (since > 0) {
 			[[(Class<OSLogEventStore>)NSClassFromString(@"OSLogEventStore") localStore]

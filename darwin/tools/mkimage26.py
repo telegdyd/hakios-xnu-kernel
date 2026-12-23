@@ -646,6 +646,11 @@ def main():
     if not os.path.lexists(hal):
         os.makedirs(os.path.dirname(hal), exist_ok=True)
         os.symlink('/hakios/lib/HakiosAudio.driver', hal)
+    # VideoToolbox's HEVC encoder for every program (components/camera/src/hevc_plugin.c)
+    encoder = os.path.join(WORK, 'System/Library/VideoEncoders/H264H7.videoencoder')
+    if not os.path.lexists(encoder):
+        os.makedirs(os.path.dirname(encoder), exist_ok=True)
+        os.symlink('/hakios/lib/H264H7.videoencoder', encoder)
     # Arcturus Engine plug-in: /System/Library/Extensions/HakiosMetal.bundle -> /hakios/lib/HakiosMetal.bundle (-> ArcturusEngine.bundle)
     plugin = os.path.join(WORK, 'System/Library/Extensions/HakiosMetal.bundle')
     if not os.path.lexists(plugin):

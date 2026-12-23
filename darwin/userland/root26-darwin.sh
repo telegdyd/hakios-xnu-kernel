@@ -93,6 +93,9 @@ pac_strip "$OBJ/torch_test"
 # the cameras as applications are given them, AVFoundation's devices, formats and flash (components/camera/src/camera_avtest.m)
 $DYN -fobjc-arc -framework Foundation -framework AVFoundation -o "$OBJ/camera_avtest" "$RN/../components/camera/src/camera_avtest.m"
 pac_strip "$OBJ/camera_avtest"
+# movies read several at once and written again as HEVC, as programs do it (components/camera/src/movie_test.m)
+$DYN -fobjc-arc -framework Foundation -framework AVFoundation -framework CoreMedia -framework CoreVideo -o "$OBJ/movie_test" "$RN/../components/camera/src/movie_test.m"
+pac_strip "$OBJ/movie_test"
 # the camera without an application: /dev/hakios-camera's frames, cadence, exposure and focus (components/camera/src/camera_test.c)
 $DYN -O2 -o "$OBJ/camera_test" "$RN/../components/camera/src/camera_test.c" "$RN/../components/camera/src/camera_isp.c"
 pac_strip "$OBJ/camera_test"
@@ -177,6 +180,7 @@ cp "$OBJ/apfsrw_test" "$T/bin/apfsrw_test"
 cp "$OBJ/torch_test" "$T/bin/torch_test"
 cp "$OBJ/camera_test" "$T/bin/camera_test"
 cp "$OBJ/camera_avtest" "$T/bin/camera_avtest"
+cp "$OBJ/movie_test" "$T/bin/movie_test"
 cp "$OBJ/xtra_fetch" "$T/bin/xtra_fetch"
 cp "$OBJ/pm_test" "$T/bin/pm_test"
 "$LDID" -S "$T/bin/pm_test"
@@ -338,6 +342,8 @@ fi
 mkdir -p "$T/lib/HakiosAudio.driver"
 cp "$OBJ/HakiosAudio" "$T/lib/HakiosAudio.driver/HakiosAudio"
 cp "$RN/../components/audio/audio_plugin.plist" "$T/lib/HakiosAudio.driver/Info.plist"
+# VideoToolbox's HEVC encoder (inj26.sh); the system image links /System/Library/VideoEncoders/H264H7.videoencoder to it
+cp "$OBJ/H264H7.videoencoder" "$T/lib/H264H7.videoencoder"
 # Arcturus Engine plug-in (darwin/userland/arcturus.sh): installed as /hakios/lib/ArcturusEngine.bundle, with
 # HakiosMetal.bundle symlinked to it so flashed system images (/System/Library/Extensions/HakiosMetal.bundle)
 # resolve directly to ArcturusEngine.

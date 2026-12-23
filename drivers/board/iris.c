@@ -1433,6 +1433,9 @@ encoder_port(struct iris_probe *p, unsigned cmd, unsigned port)
 static void
 log_firmware_debug(struct iris_probe *p)
 {
+	if (!p->queues) {
+		return;
+	}
 	volatile struct hfi_table *table = (volatile struct hfi_table *)p->queues;
 	volatile struct hfi_queue *queue = &table->queue[2];
 	volatile const uint32_t *ring = (volatile const uint32_t *)
@@ -1947,9 +1950,10 @@ static LCK_MTX_DECLARE(iris_lock, &iris_group);
 
 /* ---- Iris2 HFI Gen2 decode session (HEVC / H.264 -> linear NV12) ---- */
 
-#define DEC_MEDIA_WINDOW    0x10000000u /* 256 MiB non-pixel IOVA window (0x25800000..0x35800000) */
+/* (a 4K movie's encoder and a 4K decoder beside it take 320 MB of the first and 450 of the second) */
+#define DEC_MEDIA_WINDOW    0x20000000u /* 512 MiB non-pixel IOVA window (0x25800000..0x45800000) */
 #define DEC_PIXEL_IOVA      0x40000000u
-#define DEC_PIXEL_WINDOW    0x18000000u /* 384 MiB pixel IOVA window (0x40000000..0x58000000) */
+#define DEC_PIXEL_WINDOW    0x40000000u /* 1 GiB pixel IOVA window (0x40000000..0x80000000) */
 #define DEC_BS_SLOTS        4u
 #define BS_ROOM             5u  /* (a movie has one more: MOVIE_STREAMS) */
 #define DEC_MAX_RAW         16u
@@ -2014,7 +2018,7 @@ struct iris_dec_session {
 	bool active;
 	uint32_t id;
 	pid_t owner_pid;
-	uint32_t codec;          /* HFI_DECODE_AVC or HFI_DECODE_HEVC */
+	uint32_t codec;          /* HFI_DECODE_AVC, HFI_DECODE_HEVC or a movie's HFI_ENCODE_HEVC */
 	uint32_t flags;          /* HAKIOS_IRIS_DEC_* */
 	uint32_t width, height;  /* coded bitstream dimensions */
 	uint32_t crop_left, crop_top, crop_width, crop_height;
@@ -2026,7 +2030,8 @@ struct iris_dec_session {
 	uint32_t next_media_iova;
 	uint32_t next_pixel_iova;
 
-	struct iris_probe core;
+	struct iris_probe *core; /* &dec_core */
+	uint32_t hfi;            /* the firmware's number for it: its place, from 1 */
 	bool session_open;
 	bool bs_started;
 	bool raw_started;
@@ -2064,8 +2069,49 @@ struct iris_dec_session {
 	uint32_t fps;
 };
 
-static struct iris_dec_session dec_sess;
+/*
+ * The codec runs once for all the sessions there are: the first starts it, the last to close stops it. Photos opens its
+ * thumbnails' and Live Photos' decoders beside the video's, and a movie written again (an export, a trimmed one) is decoded
+ * and coded at the same time. The last places are kept for movies: a recording finds one whatever is being played.
+ */
+#define DEC_SESSIONS        6u
+#define DEC_DECODERS        4u
+static struct iris_dec_session dec_sess[DEC_SESSIONS];
+static struct iris_probe dec_core;
+static bool dec_core_up, dec_core_ill;  /* ill: it no longer answers for any session */
 static uint32_t dec_next_id = 1;
+
+static struct iris_dec_session *
+dec_active(const struct iris_dec_session *but)
+{
+	for (unsigned i = 0; i < DEC_SESSIONS; ++i) {
+		if (dec_sess[i].active && &dec_sess[i] != but) {
+			return &dec_sess[i];
+		}
+	}
+	return NULL;
+}
+
+static struct iris_dec_session *
+dec_find(uint32_t id)
+{
+	for (unsigned i = 0; i < DEC_SESSIONS; ++i) {
+		if (dec_sess[i].active && dec_sess[i].id == id) {
+			return &dec_sess[i];
+		}
+	}
+	return NULL;
+}
+
+/* The firmware or the codec itself failed: no session of it goes on. */
+static void
+dec_all_failed(void)
+{
+	dec_core_ill = true;
+	for (unsigned i = 0; i < DEC_SESSIONS; ++i) {
+		dec_sess[i].error = true;
+	}
+}
 
 static uint32_t
 iris_align(uint32_t v, uint32_t a)
@@ -2201,13 +2247,60 @@ dec_calc_sizes(uint32_t codec, uint32_t w, uint32_t h, uint32_t min_out, struct 
 	    s->raw_stride_uv * s->raw_scanlines_uv, 4096u);
 }
 
+/* The addresses the sessions' buffers have, in either address space of the codec's. */
+static struct {
+	struct hakios_smmu_context *ctx;
+	uint32_t at, size;
+} dec_taken[DEC_SESSIONS * (BS_ROOM + 6u + DEC_MAX_RETIRED + DEC_MAX_DPB + DEC_MAX_RAW)];
+#define DEC_TAKEN (sizeof(dec_taken) / sizeof(dec_taken[0]))
+
+/* The first SIZE bytes nobody has from FROM up to LIMIT, taken at *PLACE; 0: there are none. */
+static uint32_t
+dec_take(struct hakios_smmu_context *ctx, uint32_t from, uint32_t limit, uint32_t size, unsigned *place)
+{
+	unsigned free = DEC_TAKEN;
+
+	for (unsigned i = 0; i < DEC_TAKEN;) {
+		if (!dec_taken[i].ctx) {
+			free = i;
+		} else if (dec_taken[i].ctx == ctx && dec_taken[i].at < from + size && from < dec_taken[i].at + dec_taken[i].size) {
+			from = dec_taken[i].at + dec_taken[i].size;
+			i = 0;
+			continue;
+		}
+		++i;
+	}
+	if (free == DEC_TAKEN || from >= limit || size > limit - from) {
+		return 0;
+	}
+	dec_taken[free].ctx = ctx;
+	dec_taken[free].at = from;
+	dec_taken[free].size = size;
+	*place = free;
+	return from;
+}
+
+static void
+dec_give(struct hakios_smmu_context *ctx, uint32_t at)
+{
+	for (unsigned i = 0; i < DEC_TAKEN; ++i) {
+		if (dec_taken[i].ctx == ctx && dec_taken[i].at == at) {
+			dec_taken[i].ctx = NULL;
+		}
+	}
+}
+
+/* *CURSOR: past the highest address the session has had there. */
 static bool
 dec_alloc_buf(struct hakios_smmu_context *ctx, uint32_t *cursor, uint32_t limit,
     uint32_t size, struct iris_dma_buf *buf)
 {
 	uint32_t alloc_sz = (uint32_t)round_page(size);
-	if (!alloc_sz || *cursor + alloc_sz > limit) {
-		iris_log("iris_dec: IOVA/size overflow (%#x + %#x > %#x)\n", *cursor, alloc_sz, limit);
+	unsigned place = 0;
+	uint32_t iova = alloc_sz ? dec_take(ctx, ctx == dec_core.pixels ? DEC_PIXEL_IOVA : HFI_IOVA + HFI_DMA_SIZE, limit,
+	    alloc_sz, &place) : 0;
+	if (!iova) {
+		iris_log("iris_dec: no room for %#x bytes below %#x\n", alloc_sz, limit);
 		return false;
 	}
 	vm_offset_t kva = 0;
@@ -2215,17 +2308,18 @@ dec_alloc_buf(struct hakios_smmu_context *ctx, uint32_t *cursor, uint32_t limit,
 	    KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT);
 	if (kr != KERN_SUCCESS) {
 		iris_log("iris_dec: kmem_alloc %u bytes failed (%d)\n", alloc_sz, kr);
+		dec_taken[place].ctx = NULL;
 		return false;
 	}
 	hfi_sync((void *)kva, alloc_sz);
-	uint32_t iova = *cursor;
 	int err = hakios_smmu_map_kva(ctx, iova, kva, alloc_sz, HAKIOS_SMMU_READ | HAKIOS_SMMU_WRITE);
 	if (err != 0) {
 		iris_log("iris_dec: SMMU map %#x (%u B) failed (%d)\n", iova, alloc_sz, err);
 		kmem_free(kernel_map, kva, alloc_sz);
+		dec_taken[place].ctx = NULL;
 		return false;
 	}
-	*cursor += alloc_sz;
+	*cursor = MAX(*cursor, iova + alloc_sz);
 	buf->kva = kva;
 	buf->iova = iova;
 	buf->size = alloc_sz;
@@ -2240,6 +2334,7 @@ dec_unmap_buf(struct hakios_smmu_context *ctx, struct iris_dma_buf *buf)
 	if (buf->mapped && ctx) {
 		(void)hakios_smmu_unmap(ctx, buf->iova, buf->size);
 		buf->mapped = false;
+		dec_give(ctx, buf->iova);
 	}
 }
 
@@ -2261,19 +2356,29 @@ dec_released(struct iris_dec_session *d, uint64_t iova)
 {
 	for (unsigned i = 0; i < DEC_MAX_RETIRED; ++i) {
 		if (d->retired[i].kva && d->retired[i].iova == iova) {
-			dec_unmap_buf(d->core.smmu, &d->retired[i]);
+			dec_unmap_buf(d->core->smmu, &d->retired[i]);
 			dec_free_buf(&d->retired[i]);
 			return;
 		}
 	}
 }
 
+static bool
+dec_queue_buffer(struct iris_dec_session *d, unsigned type, unsigned index, unsigned port,
+    unsigned iova, unsigned size, unsigned used)
+{
+	const struct hfi_buffer buffer = {
+		.type = type, .index = index, .address = iova, .buffer_size = size, .data_size = used,
+	};
+	return hfi_command(d->core, d->hfi, HFI_CMD_BUFFER, 1, port, HFI_PAYLOAD_STRUCT, &buffer, sizeof(buffer));
+}
+
+static const char *movie_answer(struct iris_dec_session *d, const struct hfi_buffer *out);
+
+/* A message, D's or the firmware's own. */
 static int
 dec_dispatch_msg(struct iris_dec_session *d, const uint32_t *words, unsigned count, uint32_t wait_cmd)
 {
-	if (count < 8 || (words[1] != 0 && words[1] != IRIS_SESSION_ID)) {
-		return -1;
-	}
 	int found = 0;
 	unsigned at = 8;
 	for (unsigned i = 0; i < words[7]; ++i) {
@@ -2290,11 +2395,24 @@ dec_dispatch_msg(struct iris_dec_session *d, const uint32_t *words, unsigned cou
 		uint32_t port = pkt[4];
 		unsigned pwords = (size - 32) / 4;
 		if (flags & HFI_FW_ERROR) {
-			iris_log("iris_dec: HFI error packet type %#x flags %#x port %u\n", type, flags, port);
+			iris_log("iris_dec: session %u: HFI error packet type %#x flags %#x port %u\n", words[1] ? d->id : 0, type, flags, port);
 			d->error = true;
+			if (words[1] == 0) {
+				dec_all_failed();
+			}
 			return -1;
 		}
-		if (type == HFI_PROP_BITSTREAM && pwords >= 1) {
+		if (d->codec == HFI_ENCODE_HEVC) {
+			/* (a movie's: its streams. Its settings are what it was told, and its pictures' return says nothing) */
+			struct hfi_buffer b;
+			if (type == HFI_CMD_BUFFER && port == HFI_PORT_BITSTREAM && size == 32 + sizeof(b) && d->bs_started) {
+				memcpy(&b, pkt + 8, sizeof(b));
+				if (movie_answer(d, &b)) {
+					d->error = true;
+					return -1;
+				}
+			}
+		} else if (type == HFI_PROP_BITSTREAM && pwords >= 1) {
 			d->width = pkt[8] >> 16;
 			d->height = pkt[8] & 0xffffu;
 		} else if (type == HFI_PROP_CROP && pwords >= 2) {
@@ -2346,14 +2464,14 @@ dec_dispatch_msg(struct iris_dec_session *d, const uint32_t *words, unsigned cou
 					}
 				} else if (d->raw_started && !(b.flags & HFI_BUF_FW_RELEASE) &&
 				    !((b.flags & HFI_BUF_FW_LAST) && d->draining) && b.index < d->raw_count) {
-					(void)hfi_queue_buffer(&d->core, HFI_BUF_RAW, b.index, HFI_PORT_RAW,
+					(void)dec_queue_buffer(d, HFI_BUF_RAW, b.index, HFI_PORT_RAW,
 					    d->raw[b.index].iova, d->raw_size, 0);
 				}
 			} else if (b.flags & HFI_BUF_FW_RELEASE) {
 				dec_released(d, b.address);
 			}
 		}
-		if (wait_cmd && words[1] == IRIS_SESSION_ID && type == wait_cmd) {
+		if (wait_cmd && words[1] == d->hfi && type == wait_cmd) {
 			if (wait_cmd != HFI_CMD_BUFFER && !(flags & HFI_FW_SUCCESS)) {
 				iris_log("iris_dec: HFI cmd %#x missing success flag (%#x)\n", type, flags);
 				d->error = true;
@@ -2369,16 +2487,19 @@ dec_dispatch_msg(struct iris_dec_session *d, const uint32_t *words, unsigned cou
 static int
 dec_poll_msg(struct iris_dec_session *d, unsigned timeout_ms, uint32_t wait_cmd)
 {
-	volatile struct hfi_table *table = (volatile struct hfi_table *)d->core.queues;
+	if (!dec_core_up) {
+		return -1;
+	}
+	volatile struct hfi_table *table = (volatile struct hfi_table *)d->core->queues;
 	volatile struct hfi_queue *queue = &table->queue[1];
 	volatile const uint32_t *ring = (volatile const uint32_t *)
-	    (d->core.queues + sizeof(*table) + HFI_RING_WORDS * sizeof(uint32_t));
+	    (d->core->queues + sizeof(*table) + HFI_RING_WORDS * sizeof(uint32_t));
 	unsigned loops = timeout_ms ? timeout_ms * 10u : 1u;
 	for (unsigned i = 0; i < loops; ++i) {
 		unsigned consumed = queue->read_index;
 		unsigned end = __atomic_load_n(&queue->write_index, __ATOMIC_ACQUIRE);
 		if (end >= HFI_RING_WORDS || consumed >= HFI_RING_WORDS) {
-			d->error = true;
+			dec_all_failed();
 			return -1;
 		}
 		if (end == consumed) {
@@ -2393,7 +2514,7 @@ dec_poll_msg(struct iris_dec_session *d, unsigned timeout_ms, uint32_t wait_cmd)
 		uint32_t words[256];
 		if ((size & 3) || size < 32 || size > sizeof(words) || size / 4 > avail) {
 			iris_log("iris_dec: invalid HFI msg size %u (%u/%u)\n", size, consumed, end);
-			d->error = true;
+			dec_all_failed();
 			return -1;
 		}
 		for (unsigned w = 0; w < size / 4; ++w) {
@@ -2403,8 +2524,15 @@ dec_poll_msg(struct iris_dec_session *d, unsigned timeout_ms, uint32_t wait_cmd)
 			}
 		}
 		__atomic_store_n(&queue->read_index, consumed, __ATOMIC_RELEASE);
-		int rc = dec_dispatch_msg(d, words, size / 4, wait_cmd);
-		if (rc < 0) {
+		/* (another session's goes to that one, whoever reads it; one closed since has nobody) */
+		struct iris_dec_session *to = words[1] == 0 || words[1] == d->hfi ? d :
+		    words[1] <= DEC_SESSIONS && dec_sess[words[1] - 1].active ? &dec_sess[words[1] - 1] : NULL;
+		int rc = to ? dec_dispatch_msg(to, words, size / 4, to == d ? wait_cmd : 0) : 0;
+		if (rc < 0 && to != d) {
+			to->error = true;
+			rc = 0;
+		}
+		if (rc < 0 || d->error) {
 			return -1;
 		}
 		if (wait_cmd == 0 || rc > 0) {
@@ -2420,7 +2548,7 @@ dec_wait_cmd(struct iris_dec_session *d, uint32_t cmd, unsigned timeout_ms)
 	int rc = dec_poll_msg(d, timeout_ms, cmd);
 	if (rc <= 0) {
 		iris_log("iris_dec: wait for cmd %#x %s\n", cmd, rc < 0 ? "failed" : "timed out");
-		log_firmware_debug(&d->core);
+		log_firmware_debug(d->core);
 		return false;
 	}
 	return true;
@@ -2449,7 +2577,7 @@ dec_subscribe_psc(struct iris_dec_session *d, uint32_t port, bool force_invalid_
 		payload[n++] = HFI_PROP_TIER;
 		payload[n++] = HFI_PROP_SIGNAL_COLOR;
 	}
-	if (!hfi_command(&d->core, IRIS_SESSION_ID, HFI_CMD_SUBSCRIBE, HFI_HOST_REPLY, port,
+	if (!hfi_command(d->core, d->hfi, HFI_CMD_SUBSCRIBE, HFI_HOST_REPLY, port,
 	    HFI_PAYLOAD_U32_ARR, payload, n * sizeof(uint32_t)) ||
 	    !dec_wait_cmd(d, HFI_CMD_SUBSCRIBE, 500)) {
 		return false;
@@ -2458,30 +2586,30 @@ dec_subscribe_psc(struct iris_dec_session *d, uint32_t port, bool force_invalid_
 	uint32_t crop_lo = force_invalid_crop ? ((1u << 16) | 1u) : ((d->crop_left << 16) | d->crop_top);
 	uint32_t crop_hi = force_invalid_crop ? ((1u << 16) | 1u) :
 	    (((d->width - d->crop_left - d->crop_width) << 16) | (d->height - d->crop_top - d->crop_height));
-	bool ok = hfi_u32_command(&d->core, IRIS_SESSION_ID, HFI_PROP_BITSTREAM, 0, port,
+	bool ok = hfi_u32_command(d->core, d->hfi, HFI_PROP_BITSTREAM, 0, port,
 	    HFI_PAYLOAD_U32, res, 0) &&
-	    hfi_u32_command(&d->core, IRIS_SESSION_ID, HFI_PROP_CROP, 0, port,
+	    hfi_u32_command(d->core, d->hfi, HFI_PROP_CROP, 0, port,
 	    HFI_PAYLOAD_PACK64, crop_lo, crop_hi) &&
-	    hfi_u32_command(&d->core, IRIS_SESSION_ID, HFI_PROP_FW_MIN_OUT, 0, port,
+	    hfi_u32_command(d->core, d->hfi, HFI_PROP_FW_MIN_OUT, 0, port,
 	    HFI_PAYLOAD_U32, d->fw_min_out ? d->fw_min_out : 1u, 0) &&
-	    hfi_u32_command(&d->core, IRIS_SESSION_ID, HFI_PROP_PROFILE, 0, port,
+	    hfi_u32_command(d->core, d->hfi, HFI_PROP_PROFILE, 0, port,
 	    HFI_PAYLOAD_U32, d->profile, 0) &&
-	    hfi_u32_command(&d->core, IRIS_SESSION_ID, HFI_PROP_LEVEL, 0, port,
+	    hfi_u32_command(d->core, d->hfi, HFI_PROP_LEVEL, 0, port,
 	    HFI_PAYLOAD_U32, d->level, 0) &&
-	    hfi_u32_command(&d->core, IRIS_SESSION_ID, HFI_PROP_SIGNAL_COLOR, 0, port,
+	    hfi_u32_command(d->core, d->hfi, HFI_PROP_SIGNAL_COLOR, 0, port,
 	    HFI_PAYLOAD_U32, d->color_info, 0);
 	if (!ok) {
 		return false;
 	}
 	if (d->codec == HFI_DECODE_AVC) {
-		ok = hfi_u32_command(&d->core, IRIS_SESSION_ID, HFI_PROP_CODED_FRM, 0, port,
+		ok = hfi_u32_command(d->core, d->hfi, HFI_PROP_CODED_FRM, 0, port,
 		    HFI_PAYLOAD_U32, d->coded_frames ? d->coded_frames : 1u, 0) &&
-		    hfi_u32_command(&d->core, IRIS_SESSION_ID, HFI_PROP_POC_TYPE, 0, port,
+		    hfi_u32_command(d->core, d->hfi, HFI_PROP_POC_TYPE, 0, port,
 		    HFI_PAYLOAD_U32, d->poc_type, 0);
 	} else {
-		ok = hfi_u32_command(&d->core, IRIS_SESSION_ID, HFI_PROP_BIT_DEPTH, 0, port,
+		ok = hfi_u32_command(d->core, d->hfi, HFI_PROP_BIT_DEPTH, 0, port,
 		    HFI_PAYLOAD_U32, (8u << 16) | 8u, 0) &&
-		    hfi_u32_command(&d->core, IRIS_SESSION_ID, HFI_PROP_TIER, 0, port,
+		    hfi_u32_command(d->core, d->hfi, HFI_PROP_TIER, 0, port,
 		    HFI_PAYLOAD_U32, d->tier, 0);
 	}
 	return ok;
@@ -2520,13 +2648,13 @@ dec_start_output_port(struct iris_dec_session *d)
 	d->raw_size = sz.raw_size;
 
 	/* Output port properties */
-	if (!hfi_u32_command(&d->core, IRIS_SESSION_ID, HFI_PROP_COLOR, 0, HFI_PORT_RAW,
+	if (!hfi_u32_command(d->core, d->hfi, HFI_PROP_COLOR, 0, HFI_PORT_RAW,
 	    HFI_PAYLOAD_U32, HFI_COLOR_NV12, 0) ||
-	    !hfi_u32_command(&d->core, IRIS_SESSION_ID, HFI_PROP_STRIDE, 0, HFI_PORT_RAW,
+	    !hfi_u32_command(d->core, d->hfi, HFI_PROP_STRIDE, 0, HFI_PORT_RAW,
 	    HFI_PAYLOAD_PACK64, (d->stride_y << 16) | d->scanlines_y, (d->stride_uv << 16) | d->scanlines_uv) ||
-	    !hfi_u32_command(&d->core, IRIS_SESSION_ID, HFI_PROP_HOST_COUNT, 0, HFI_PORT_RAW,
+	    !hfi_u32_command(d->core, d->hfi, HFI_PROP_HOST_COUNT, 0, HFI_PORT_RAW,
 	    HFI_PAYLOAD_U32, 64u, 0) ||
-	    !hfi_u32_command(&d->core, IRIS_SESSION_ID, HFI_PROP_PRIORITY, 0, HFI_PORT_NONE,
+	    !hfi_u32_command(d->core, d->hfi, HFI_PROP_PRIORITY, 0, HFI_PORT_NONE,
 	    HFI_PAYLOAD_U32, 1u, 0)) {
 		return false;
 	}
@@ -2538,31 +2666,31 @@ dec_start_output_port(struct iris_dec_session *d)
 	uint32_t pix_limit = DEC_PIXEL_IOVA + DEC_PIXEL_WINDOW;
 	d->dpb_count = dpb_n;
 	for (uint32_t i = 0; i < d->dpb_count; ++i) {
-		if (!dec_alloc_buf(d->core.pixels, &d->next_pixel_iova, pix_limit, sz.dpb, &d->dpb[i])) {
+		if (!dec_alloc_buf(d->core->pixels, &d->next_pixel_iova, pix_limit, sz.dpb, &d->dpb[i])) {
 			return false;
 		}
 	}
 	d->raw_count = MIN(DEC_MAX_RAW, MAX(4u, d->fw_min_out));
 	for (uint32_t i = 0; i < d->raw_count; ++i) {
-		if (!dec_alloc_buf(d->core.pixels, &d->next_pixel_iova, pix_limit, d->raw_size, &d->raw[i])) {
+		if (!dec_alloc_buf(d->core->pixels, &d->next_pixel_iova, pix_limit, d->raw_size, &d->raw[i])) {
 			return false;
 		}
 	}
 
 	/* START output port, then queue DPB and RAW buffers */
-	if (!hfi_u32_command(&d->core, IRIS_SESSION_ID, HFI_CMD_START, HFI_HOST_REPLY, HFI_PORT_RAW,
+	if (!hfi_u32_command(d->core, d->hfi, HFI_CMD_START, HFI_HOST_REPLY, HFI_PORT_RAW,
 	    HFI_PAYLOAD_NONE, 0, 0) ||
 	    !dec_wait_cmd(d, HFI_CMD_START, 1000)) {
 		return false;
 	}
 	d->raw_started = true;
 	for (uint32_t i = 0; i < d->dpb_count; ++i) {
-		if (!hfi_queue_buffer(&d->core, HFI_BUF_DPB, i, HFI_PORT_RAW, d->dpb[i].iova, sz.dpb, 0)) {
+		if (!dec_queue_buffer(d, HFI_BUF_DPB, i, HFI_PORT_RAW, d->dpb[i].iova, sz.dpb, 0)) {
 			return false;
 		}
 	}
 	for (uint32_t i = 0; i < d->raw_count; ++i) {
-		if (!hfi_queue_buffer(&d->core, HFI_BUF_RAW, i, HFI_PORT_RAW, d->raw[i].iova, d->raw_size, 0)) {
+		if (!dec_queue_buffer(d, HFI_BUF_RAW, i, HFI_PORT_RAW, d->raw[i].iova, d->raw_size, 0)) {
 			return false;
 		}
 	}
@@ -2606,14 +2734,14 @@ dec_handle_ipsc(struct iris_dec_session *d)
 				.type = ints[i].type, .index = 0, .address = ints[i].b->iova,
 				.buffer_size = ints[i].b->asked, .flags = HFI_BUF_FLAG_RELEASE,
 			};
-			if (!hfi_command(&d->core, IRIS_SESSION_ID, HFI_CMD_BUFFER, 1, HFI_PORT_BITSTREAM,
+			if (!hfi_command(d->core, d->hfi, HFI_CMD_BUFFER, 1, HFI_PORT_BITSTREAM,
 			    HFI_PAYLOAD_STRUCT, &rel, sizeof(rel))) {
 				return false;
 			}
 			struct iris_dma_buf fresh = { 0 };
-			if (!dec_alloc_buf(d->core.smmu, &d->next_media_iova, media_limit, ints[i].need, &fresh) ||
-			    !hfi_queue_buffer(&d->core, ints[i].type, 0, HFI_PORT_BITSTREAM, fresh.iova, ints[i].need, 0)) {
-				dec_unmap_buf(d->core.smmu, &fresh);
+			if (!dec_alloc_buf(d->core->smmu, &d->next_media_iova, media_limit, ints[i].need, &fresh) ||
+			    !dec_queue_buffer(d, ints[i].type, 0, HFI_PORT_BITSTREAM, fresh.iova, ints[i].need, 0)) {
+				dec_unmap_buf(d->core->smmu, &fresh);
 				dec_free_buf(&fresh);
 				return false;
 			}
@@ -2622,9 +2750,9 @@ dec_handle_ipsc(struct iris_dec_session *d)
 		}
 	}
 
-	if (!hfi_u32_command(&d->core, IRIS_SESSION_ID, HFI_PROP_STAGE, 0, HFI_PORT_NONE, HFI_PAYLOAD_U32, 2u, 0) ||
-	    !hfi_u32_command(&d->core, IRIS_SESSION_ID, HFI_PROP_PIPE, 0, HFI_PORT_NONE, HFI_PAYLOAD_U32, 4u, 0) ||
-	    !hfi_u32_command(&d->core, IRIS_SESSION_ID, HFI_CMD_RESUME, HFI_HOST_REPLY, HFI_PORT_BITSTREAM,
+	if (!hfi_u32_command(d->core, d->hfi, HFI_PROP_STAGE, 0, HFI_PORT_NONE, HFI_PAYLOAD_U32, 2u, 0) ||
+	    !hfi_u32_command(d->core, d->hfi, HFI_PROP_PIPE, 0, HFI_PORT_NONE, HFI_PAYLOAD_U32, 4u, 0) ||
+	    !hfi_u32_command(d->core, d->hfi, HFI_CMD_RESUME, HFI_HOST_REPLY, HFI_PORT_BITSTREAM,
 	    HFI_PAYLOAD_NONE, 0, 0) ||
 	    !dec_wait_cmd(d, HFI_CMD_RESUME, 1000)) {
 		return false;
@@ -2635,72 +2763,41 @@ dec_handle_ipsc(struct iris_dec_session *d)
 	return true;
 }
 
+/* D's buffers out of the codec's address spaces */
 static void
-dec_close_locked(struct iris_dec_session *d)
+dec_unmap_all(struct iris_dec_session *d)
 {
-	if (!d->active) {
-		return;
-	}
-	if (!d->error && d->session_open) {
-		if (d->raw_started) {
-			d->raw_started = false;
-			(void)hfi_u32_command(&d->core, IRIS_SESSION_ID, HFI_CMD_STOP,
-			    HFI_HOST_REPLY | HFI_HOST_KEEP, HFI_PORT_RAW, HFI_PAYLOAD_NONE, 0, 0);
-			(void)dec_wait_cmd(d, HFI_CMD_STOP, 500);
-		}
-		if (d->bs_started) {
-			d->bs_started = false;
-			(void)hfi_u32_command(&d->core, IRIS_SESSION_ID, HFI_CMD_STOP,
-			    HFI_HOST_REPLY | HFI_HOST_KEEP, HFI_PORT_BITSTREAM, HFI_PAYLOAD_NONE, 0, 0);
-			(void)dec_wait_cmd(d, HFI_CMD_STOP, 500);
-		}
-		(void)hfi_u32_command(&d->core, IRIS_SESSION_ID, HFI_CMD_CLOSE,
-		    HFI_HOST_REPLY | HFI_HOST_KEEP, HFI_PORT_NONE, HFI_PAYLOAD_NONE, 0, 0);
-		(void)dec_wait_cmd(d, HFI_CMD_CLOSE, 500);
-		d->session_open = false;
-	}
-
-	/* Shut down PAS and quiesce codec BEFORE unmapping SMMU buffers */
-	bool ok = true;
-	if (d->core.pas_initialized) {
-		bool shutdown = scm("PAS SHUTDOWN", PAS_SHUTDOWN, 1, PAS_ID, 0, 0, 0);
-		d->core.pas_initialized = false;
-		ok = shutdown && quiesce_codec(&d->core);
-		if (!shutdown && d->core.auth_attempted) {
-			iris_log("iris_dec: PAS shutdown failed; quarantining codec\n");
-			iris_result = -2;
-			d->active = false;
-			return;
-		}
-	}
-
-	/* Unmap all decode buffers from pixel and non-pixel SMMU contexts */
 	for (uint32_t i = 0; i < d->dpb_count; ++i) {
-		dec_unmap_buf(d->core.pixels, &d->dpb[i]);
+		dec_unmap_buf(dec_core.pixels, &d->dpb[i]);
 	}
 	for (uint32_t i = 0; i < d->raw_count; ++i) {
-		dec_unmap_buf(d->core.pixels, &d->raw[i]);
+		dec_unmap_buf(dec_core.pixels, &d->raw[i]);
 	}
 	for (uint32_t i = 0; i < MOVIE_MAPS; ++i) {
 		if (d->maps[i].surface) {
-			(void)hakios_smmu_unmap(d->core.pixels, d->maps[i].iova, d->maps[i].bytes);
+			(void)hakios_smmu_unmap(dec_core.pixels, d->maps[i].iova, d->maps[i].bytes);
 		}
 	}
+	if (d->map_iova) {
+		dec_give(dec_core.pixels, d->map_iova);
+	}
 	for (uint32_t i = 0; i < BS_ROOM; ++i) {
-		dec_unmap_buf(d->core.smmu, &d->bs[i]);
+		dec_unmap_buf(dec_core.smmu, &d->bs[i]);
 	}
-	dec_unmap_buf(d->core.smmu, &d->persist);
-	dec_unmap_buf(d->core.smmu, &d->bin);
-	dec_unmap_buf(d->core.smmu, &d->comv);
-	dec_unmap_buf(d->core.smmu, &d->non_comv);
-	dec_unmap_buf(d->core.smmu, &d->line);
+	dec_unmap_buf(dec_core.smmu, &d->persist);
+	dec_unmap_buf(dec_core.smmu, &d->bin);
+	dec_unmap_buf(dec_core.smmu, &d->comv);
+	dec_unmap_buf(dec_core.smmu, &d->non_comv);
+	dec_unmap_buf(dec_core.smmu, &d->line);
 	for (uint32_t i = 0; i < DEC_MAX_RETIRED; ++i) {
-		dec_unmap_buf(d->core.smmu, &d->retired[i]);
+		dec_unmap_buf(dec_core.smmu, &d->retired[i]);
 	}
+}
 
-	/* Release SMMU contexts, ARP, queues, and power */
-	ok = cleanup(&d->core) && ok;
-
+/* ... and given back */
+static void
+dec_free_all(struct iris_dec_session *d)
+{
 	for (uint32_t i = 0; i < MOVIE_MAPS; ++i) {
 		if (d->maps[i].surface) {
 			hakios_surface_drop(d->maps[i].surface);
@@ -2710,8 +2807,6 @@ dec_close_locked(struct iris_dec_session *d)
 		}
 	}
 	dec_free_buf(&d->blank);
-
-	/* Free all decode buffer backing pages */
 	for (uint32_t i = 0; i < d->dpb_count; ++i) {
 		dec_free_buf(&d->dpb[i]);
 	}
@@ -2729,18 +2824,155 @@ dec_close_locked(struct iris_dec_session *d)
 	for (uint32_t i = 0; i < DEC_MAX_RETIRED; ++i) {
 		dec_free_buf(&d->retired[i]);
 	}
+}
 
+/*
+ * The codec stopped, every session's buffers out of its address spaces, its power given back. The sessions there still are
+ * fail from here on, and keep their memory until they close. False: something did not stop, and iris_result says so.
+ */
+static bool
+dec_stop_core(void)
+{
+	bool ok = true;
+
+	dec_core_up = false;
+	dec_all_failed();
+	/* Shut down PAS and quiesce codec BEFORE unmapping SMMU buffers */
+	if (dec_core.pas_initialized) {
+		bool shutdown = scm("PAS SHUTDOWN", PAS_SHUTDOWN, 1, PAS_ID, 0, 0, 0);
+		dec_core.pas_initialized = false;
+		ok = shutdown && quiesce_codec(&dec_core);
+		if (!shutdown && dec_core.auth_attempted) {
+			iris_log("iris_dec: PAS shutdown failed; quarantining codec\n");
+			iris_result = -2;
+			for (unsigned i = 0; i < DEC_SESSIONS; ++i) {
+				dec_sess[i].active = false;     /* (their memory may be written still: never freed) */
+			}
+			return false;
+		}
+	}
+	for (unsigned i = 0; i < DEC_SESSIONS; ++i) {
+		if (dec_sess[i].active) {
+			dec_unmap_all(&dec_sess[i]);
+		}
+	}
+	/* Release SMMU contexts, ARP, queues, and power */
+	ok = cleanup(&dec_core) && ok;
+	memset(&dec_core, 0, sizeof(dec_core));
+	memset(dec_taken, 0, sizeof(dec_taken));
 	if (!ok) {
 		iris_result = -2;
 	}
-	iris_log("iris_dec: session %u closed (teardown %s)\n", d->id, ok ? "OK" : "FAILED");
+	return ok;
+}
+
+static void
+dec_close_locked(struct iris_dec_session *d)
+{
+	if (!d->active) {
+		return;
+	}
+	bool done = false;      /* the firmware let go of all it had */
+
+	/* (a stream it could not decode ends its own session only, as long as there are others) */
+	if (dec_core_up && !dec_core_ill && d->session_open && (!d->error || dec_active(d))) {
+		d->error = false;
+		done = true;
+		if (d->raw_started) {
+			d->raw_started = false;
+			done = hfi_u32_command(d->core, d->hfi, HFI_CMD_STOP,
+			    HFI_HOST_REPLY | HFI_HOST_KEEP, HFI_PORT_RAW, HFI_PAYLOAD_NONE, 0, 0) &&
+			    dec_wait_cmd(d, HFI_CMD_STOP, 500);
+		}
+		if (d->bs_started) {
+			d->bs_started = false;
+			done = hfi_u32_command(d->core, d->hfi, HFI_CMD_STOP,
+			    HFI_HOST_REPLY | HFI_HOST_KEEP, HFI_PORT_BITSTREAM, HFI_PAYLOAD_NONE, 0, 0) &&
+			    dec_wait_cmd(d, HFI_CMD_STOP, 500) && done;
+		}
+		done = hfi_u32_command(d->core, d->hfi, HFI_CMD_CLOSE,
+		    HFI_HOST_REPLY | HFI_HOST_KEEP, HFI_PORT_NONE, HFI_PAYLOAD_NONE, 0, 0) &&
+		    dec_wait_cmd(d, HFI_CMD_CLOSE, 500) && done;
+		d->session_open = false;
+	}
+
+	const char *codec = "stopped";
+	if (dec_core_up) {
+		if (done && dec_active(d)) {
+			dec_unmap_all(d);
+			codec = "goes on";
+		} else {
+			if (dec_active(d)) {
+				iris_log("iris_dec: session %u did not close: the codec stops, and the others with it\n", d->id);
+			}
+			codec = dec_stop_core() ? "stopped" : "FAILED to stop";
+			if (!d->active) {
+				return;
+			}
+		}
+	}
+	dec_free_all(d);
+	iris_log("iris_dec: session %u closed (the codec %s)\n", d->id, codec);
 	memset(d, 0, sizeof(*d));
 }
 
-static bool
-dec_boot_core(struct iris_dec_session *d)
+static void
+dec_close_all(void)
 {
-	struct iris_probe *p = &d->core;
+	for (unsigned i = 0; i < DEC_SESSIONS; ++i) {
+		dec_close_locked(&dec_sess[i]);
+	}
+}
+
+/* The sessions whose process ended without closing them. */
+static void
+dec_reap(void)
+{
+	for (unsigned i = 0; i < DEC_SESSIONS; ++i) {
+		struct proc *owner = dec_sess[i].active ? proc_find(dec_sess[i].owner_pid) : NULL;
+
+		if (owner != NULL) {
+			proc_rele(owner);
+		} else if (dec_sess[i].active) {
+			iris_log("iris_dec: reaping stale session %u (pid %d gone)\n", dec_sess[i].id, dec_sess[i].owner_pid);
+			dec_close_locked(&dec_sess[i]);
+		}
+	}
+}
+
+/* A place for a session, zeroed; NULL when all are taken. */
+static struct iris_dec_session *
+dec_new(pid_t pid)
+{
+	for (unsigned i = 0; i < DEC_SESSIONS; ++i) {
+		struct iris_dec_session *d = &dec_sess[i];
+
+		if (!d->active) {
+			memset(d, 0, sizeof(*d));
+			d->active = true;
+			d->core = &dec_core;
+			d->hfi = i + 1;
+			d->owner_pid = pid;
+			d->id = dec_next_id++;
+			if (d->id == 0) {
+				d->id = dec_next_id++;
+			}
+			return d;
+		}
+	}
+	return NULL;
+}
+
+static bool
+dec_boot_core(void)
+{
+	struct iris_probe *p = &dec_core;
+	if (dec_core_up) {
+		return true;
+	}
+	memset(p, 0, sizeof(*p));
+	dec_core_ill = false;
+	dec_core_up = true;     /* (from here: whatever there is of it dec_stop_core() takes down) */
 	p->media_size = DEC_MEDIA_WINDOW - HFI_DMA_SIZE;
 	const char *step = "RPMh power";
 	bool ok = hakios_cam_power_vote(&p->power, HAKIOS_RPMH_IRIS, true);
@@ -2810,28 +3042,18 @@ dec_open_locked(struct hakios_iris_dec_open *req, struct proc *proc)
 	if (!parse_firmware()) {
 		return ENOENT;
 	}
-	if (dec_sess.active) {
-		/* Reap if owner process exited without closing. */
-		struct proc *owner = proc_find(dec_sess.owner_pid);
-		if (owner != NULL) {
-			proc_rele(owner);
-			return EBUSY;
-		}
-		iris_log("iris_dec: reaping stale session %u (pid %d gone)\n", dec_sess.id, dec_sess.owner_pid);
-		dec_close_locked(&dec_sess);
-		if (iris_result == -2) {
-			return EIO;
-		}
+	dec_reap();
+	if (iris_result == -2) {
+		return EIO;
 	}
-
-	struct iris_dec_session *d = &dec_sess;
-	memset(d, 0, sizeof(*d));
-	d->active = true;
-	d->id = dec_next_id++;
-	if (d->id == 0) {
-		d->id = dec_next_id++;
+	unsigned decoders = 0;
+	for (unsigned i = 0; i < DEC_SESSIONS; ++i) {
+		decoders += dec_sess[i].active && dec_sess[i].codec != HFI_ENCODE_HEVC;
 	}
-	d->owner_pid = proc ? proc_pid(proc) : 0;
+	struct iris_dec_session *d = decoders < DEC_DECODERS ? dec_new(proc ? proc_pid(proc) : 0) : NULL;
+	if (d == NULL) {
+		return EBUSY;
+	}
 	d->codec = req->codec;
 	d->flags = req->flags;
 	d->width = req->width;
@@ -2845,14 +3067,14 @@ dec_open_locked(struct hakios_iris_dec_open *req, struct proc *proc)
 	d->next_media_iova = HFI_IOVA + HFI_DMA_SIZE;
 	d->next_pixel_iova = DEC_PIXEL_IOVA;
 
-	if (!dec_boot_core(d)) {
+	if (!dec_boot_core()) {
 		dec_close_locked(d);
 		return EIO;
 	}
 
 	/* Open HFI decode session */
-	if (!hfi_u32_command(&d->core, 0, HFI_CMD_OPEN, HFI_HOST_REPLY, HFI_PORT_NONE,
-	    HFI_PAYLOAD_U32, IRIS_SESSION_ID, 0) ||
+	if (!hfi_u32_command(d->core, 0, HFI_CMD_OPEN, HFI_HOST_REPLY, HFI_PORT_NONE,
+	    HFI_PAYLOAD_U32, d->hfi, 0) ||
 	    !dec_wait_cmd(d, HFI_CMD_OPEN, 1000)) {
 		dec_close_locked(d);
 		return EIO;
@@ -2861,23 +3083,23 @@ dec_open_locked(struct hakios_iris_dec_open *req, struct proc *proc)
 
 	/* Session & input port properties */
 	uint32_t dec_order = (d->flags & HAKIOS_IRIS_DEC_DECODE_ORDER) ? 1u : 0u;
-	bool ok = hfi_u32_command(&d->core, IRIS_SESSION_ID, HFI_PROP_CODEC, 0, HFI_PORT_NONE,
+	bool ok = hfi_u32_command(d->core, d->hfi, HFI_PROP_CODEC, 0, HFI_PORT_NONE,
 	    HFI_PAYLOAD_ENUM, d->codec, 0) &&
-	    hfi_u32_command(&d->core, IRIS_SESSION_ID, HFI_PROP_SECURE, 0, HFI_PORT_NONE,
+	    hfi_u32_command(d->core, d->hfi, HFI_PROP_SECURE, 0, HFI_PORT_NONE,
 	    HFI_PAYLOAD_U32, 0, 0) &&
-	    hfi_u32_command(&d->core, IRIS_SESSION_ID, HFI_PROP_STAGE, 0, HFI_PORT_NONE,
+	    hfi_u32_command(d->core, d->hfi, HFI_PROP_STAGE, 0, HFI_PORT_NONE,
 	    HFI_PAYLOAD_U32, 2u, 0) &&
-	    hfi_u32_command(&d->core, IRIS_SESSION_ID, HFI_PROP_PIPE, 0, HFI_PORT_NONE,
+	    hfi_u32_command(d->core, d->hfi, HFI_PROP_PIPE, 0, HFI_PORT_NONE,
 	    HFI_PAYLOAD_U32, 4u, 0) &&
-	    hfi_u32_command(&d->core, IRIS_SESSION_ID, HFI_PROP_DEC_ORDER, 0, HFI_PORT_BITSTREAM,
+	    hfi_u32_command(d->core, d->hfi, HFI_PROP_DEC_ORDER, 0, HFI_PORT_BITSTREAM,
 	    HFI_PAYLOAD_U32, dec_order, 0) &&
-	    hfi_u32_command(&d->core, IRIS_SESSION_ID, HFI_PROP_DEC_RAP, 0, HFI_PORT_BITSTREAM,
+	    hfi_u32_command(d->core, d->hfi, HFI_PROP_DEC_RAP, 0, HFI_PORT_BITSTREAM,
 	    HFI_PAYLOAD_U32, 1u, 0) &&
-	    hfi_u32_command(&d->core, IRIS_SESSION_ID, HFI_PROP_CONCEAL_8, 0, HFI_PORT_BITSTREAM,
+	    hfi_u32_command(d->core, d->hfi, HFI_PROP_CONCEAL_8, 0, HFI_PORT_BITSTREAM,
 	    HFI_PAYLOAD_U32, 0x8020010u, 0) &&
-	    hfi_u32_command(&d->core, IRIS_SESSION_ID, HFI_PROP_CONCEAL_10, 0, HFI_PORT_BITSTREAM,
+	    hfi_u32_command(d->core, d->hfi, HFI_PROP_CONCEAL_10, 0, HFI_PORT_BITSTREAM,
 	    HFI_PAYLOAD_U32, 0x20080040u, 0) &&
-	    hfi_u32_command(&d->core, IRIS_SESSION_ID, HFI_PROP_HOST_COUNT, 0, HFI_PORT_BITSTREAM,
+	    hfi_u32_command(d->core, d->hfi, HFI_PROP_HOST_COUNT, 0, HFI_PORT_BITSTREAM,
 	    HFI_PAYLOAD_U32, 64u, 0);
 
 	/* Queue ARP + PERSIST + input internal buffers (pre-size for 64-aligned CTU dims & 12 refs to avoid IPSC realloc) */
@@ -2887,20 +3109,20 @@ dec_open_locked(struct hakios_iris_dec_open *req, struct proc *proc)
 	uint32_t bs_size = MAX(512u * 1024u, MIN(HAKIOS_IRIS_DEC_MAX_INPUT, d->width * d->height));
 
 	ok = ok &&
-	    hfi_queue_buffer(&d->core, HFI_BUF_ARP, 0, HFI_PORT_NONE, IRIS_ARP_IOVA, IRIS_ARP_SIZE, 0) &&
-	    dec_alloc_buf(d->core.smmu, &d->next_media_iova, media_limit, sz.persist, &d->persist) &&
-	    hfi_queue_buffer(&d->core, HFI_BUF_PERSIST, 0, HFI_PORT_NONE, d->persist.iova, sz.persist, 0) &&
-	    dec_alloc_buf(d->core.smmu, &d->next_media_iova, media_limit, sz.bin, &d->bin) &&
-	    hfi_queue_buffer(&d->core, HFI_BUF_BIN, 0, HFI_PORT_BITSTREAM, d->bin.iova, sz.bin, 0) &&
-	    dec_alloc_buf(d->core.smmu, &d->next_media_iova, media_limit, sz.comv, &d->comv) &&
-	    hfi_queue_buffer(&d->core, HFI_BUF_COMV, 0, HFI_PORT_BITSTREAM, d->comv.iova, sz.comv, 0) &&
-	    dec_alloc_buf(d->core.smmu, &d->next_media_iova, media_limit, sz.non_comv, &d->non_comv) &&
-	    hfi_queue_buffer(&d->core, HFI_BUF_NON_COMV, 0, HFI_PORT_BITSTREAM, d->non_comv.iova, sz.non_comv, 0) &&
-	    dec_alloc_buf(d->core.smmu, &d->next_media_iova, media_limit, sz.line, &d->line) &&
-	    hfi_queue_buffer(&d->core, HFI_BUF_LINE, 0, HFI_PORT_BITSTREAM, d->line.iova, sz.line, 0);
+	    dec_queue_buffer(d, HFI_BUF_ARP, 0, HFI_PORT_NONE, IRIS_ARP_IOVA, IRIS_ARP_SIZE, 0) &&
+	    dec_alloc_buf(d->core->smmu, &d->next_media_iova, media_limit, sz.persist, &d->persist) &&
+	    dec_queue_buffer(d, HFI_BUF_PERSIST, 0, HFI_PORT_NONE, d->persist.iova, sz.persist, 0) &&
+	    dec_alloc_buf(d->core->smmu, &d->next_media_iova, media_limit, sz.bin, &d->bin) &&
+	    dec_queue_buffer(d, HFI_BUF_BIN, 0, HFI_PORT_BITSTREAM, d->bin.iova, sz.bin, 0) &&
+	    dec_alloc_buf(d->core->smmu, &d->next_media_iova, media_limit, sz.comv, &d->comv) &&
+	    dec_queue_buffer(d, HFI_BUF_COMV, 0, HFI_PORT_BITSTREAM, d->comv.iova, sz.comv, 0) &&
+	    dec_alloc_buf(d->core->smmu, &d->next_media_iova, media_limit, sz.non_comv, &d->non_comv) &&
+	    dec_queue_buffer(d, HFI_BUF_NON_COMV, 0, HFI_PORT_BITSTREAM, d->non_comv.iova, sz.non_comv, 0) &&
+	    dec_alloc_buf(d->core->smmu, &d->next_media_iova, media_limit, sz.line, &d->line) &&
+	    dec_queue_buffer(d, HFI_BUF_LINE, 0, HFI_PORT_BITSTREAM, d->line.iova, sz.line, 0);
 
 	for (uint32_t i = 0; ok && i < DEC_BS_SLOTS; ++i) {
-		ok = dec_alloc_buf(d->core.smmu, &d->next_media_iova, media_limit, bs_size, &d->bs[i]);
+		ok = dec_alloc_buf(d->core->smmu, &d->next_media_iova, media_limit, bs_size, &d->bs[i]);
 	}
 
 	/* Subscribe to input PSC with invalid crop so firmware always reports true SPS geometry */
@@ -2908,11 +3130,11 @@ dec_open_locked(struct hakios_iris_dec_open *req, struct proc *proc)
 
 	/* Start bitstream (input) port */
 	ok = ok &&
-	    hfi_u32_command(&d->core, IRIS_SESSION_ID, HFI_CMD_START, HFI_HOST_REPLY, HFI_PORT_BITSTREAM,
+	    hfi_u32_command(d->core, d->hfi, HFI_CMD_START, HFI_HOST_REPLY, HFI_PORT_BITSTREAM,
 	    HFI_PAYLOAD_NONE, 0, 0) &&
 	    dec_wait_cmd(d, HFI_CMD_START, 1000);
 	if (!ok) {
-		log_firmware_debug(&d->core);
+		log_firmware_debug(d->core);
 		dec_close_locked(d);
 		return EIO;
 	}
@@ -2927,7 +3149,7 @@ dec_open_locked(struct hakios_iris_dec_open *req, struct proc *proc)
 		hfi_sync((void *)d->bs[0].kva, req->extradata_size);
 		d->bs_busy[0] = true;
 		d->bs_released = false;
-		if (!hfi_queue_buffer(&d->core, HFI_BUF_BITSTREAM, 0, HFI_PORT_BITSTREAM,
+		if (!dec_queue_buffer(d, HFI_BUF_BITSTREAM, 0, HFI_PORT_BITSTREAM,
 		    d->bs[0].iova, d->bs[0].size, req->extradata_size)) {
 			dec_close_locked(d);
 			return EIO;
@@ -2937,12 +3159,12 @@ dec_open_locked(struct hakios_iris_dec_open *req, struct proc *proc)
 			(void)dec_poll_msg(d, 5, 0);
 		}
 		if (d->error) {
-			log_firmware_debug(&d->core);
+			log_firmware_debug(d->core);
 			dec_close_locked(d);
 			return EIO;
 		}
 		if (d->ipsc_pending && !dec_handle_ipsc(d)) {
-			log_firmware_debug(&d->core);
+			log_firmware_debug(d->core);
 			dec_close_locked(d);
 			return EIO;
 		}
@@ -3017,12 +3239,22 @@ dec_copyout_frame(struct iris_dec_session *d, const struct hfi_buffer *b, struct
 	return 0;
 }
 
+/* The lock let go for US, for the other sessions; false when D was closed meanwhile. */
+static bool
+dec_pause(struct iris_dec_session *d, uint32_t id, uint32_t us)
+{
+	lck_mtx_unlock(&iris_lock);
+	iris_sleep_us(us);
+	lck_mtx_lock(&iris_lock);
+	return d->active && d->id == id && !d->error;
+}
+
 static int
 dec_frame_locked(struct hakios_iris_dec_frame *req)
 {
-	struct iris_dec_session *d = &dec_sess;
-	if (!d->active || d->codec == HFI_ENCODE_HEVC || req->session_id != d->id || d->error) {
-		return d->active && req->session_id == d->id ? EIO : EINVAL;
+	struct iris_dec_session *d = dec_find(req->session_id);
+	if (!d || d->codec == HFI_ENCODE_HEVC || d->error) {
+		return d ? EIO : EINVAL;
 	}
 	if (req->input_size > HAKIOS_IRIS_DEC_MAX_INPUT || (req->input_size && !req->input)) {
 		return EINVAL;
@@ -3046,7 +3278,9 @@ dec_frame_locked(struct hakios_iris_dec_frame *req)
 				}
 			}
 			if (slot < 0) {
-				(void)dec_poll_msg(d, 5, 0);
+				if (dec_poll_msg(d, 0, 0) == 0 && !dec_pause(d, req->session_id, 5000)) {
+					return EIO;
+				}
 				if (d->ipsc_pending && !dec_handle_ipsc(d)) {
 					return EIO;
 				}
@@ -3066,7 +3300,7 @@ dec_frame_locked(struct hakios_iris_dec_frame *req)
 			.address = d->bs[slot].iova, .buffer_size = d->bs[slot].size,
 			.data_size = req->input_size, .timestamp = req->timestamp,
 		};
-		if (!hfi_command(&d->core, IRIS_SESSION_ID, HFI_CMD_BUFFER, 1, HFI_PORT_BITSTREAM,
+		if (!hfi_command(d->core, d->hfi, HFI_CMD_BUFFER, 1, HFI_PORT_BITSTREAM,
 		    HFI_PAYLOAD_STRUCT, &buf, sizeof(buf))) {
 			return EIO;
 		}
@@ -3075,7 +3309,7 @@ dec_frame_locked(struct hakios_iris_dec_frame *req)
 	/* Trigger HFI_CMD_DRAIN once if requested */
 	if ((req->flags & HAKIOS_IRIS_DEC_FLAG_DRAIN) && !d->draining) {
 		d->draining = true;
-		if (!hfi_u32_command(&d->core, IRIS_SESSION_ID, HFI_CMD_DRAIN, HFI_HOST_REPLY,
+		if (!hfi_u32_command(d->core, d->hfi, HFI_CMD_DRAIN, HFI_HOST_REPLY,
 		    HFI_PORT_BITSTREAM, HFI_PAYLOAD_NONE, 0, 0)) {
 			return EIO;
 		}
@@ -3084,23 +3318,23 @@ dec_frame_locked(struct hakios_iris_dec_frame *req)
 	/* Pump HFI messages until we have a decoded frame, EOS, or (for normal feed) input consumed */
 	bool decode_order = (d->flags & HAKIOS_IRIS_DEC_DECODE_ORDER) != 0;
 	unsigned max_wait_ms = (d->draining || decode_order) ? 1000u : 250u;
-	unsigned waited_ms = 0;
+	uint64_t waiting = mach_absolute_time(), waited_ms = 0;
 	while (d->ready_head == d->ready_tail && !d->eos_seen && !d->error) {
-		int rc = dec_poll_msg(d, 1, 0);
+		int rc = dec_poll_msg(d, 0, 0);
 		if (rc < 0) {
-			log_firmware_debug(&d->core);
+			log_firmware_debug(d->core);
 			return EIO;
 		}
 		if (d->ipsc_pending) {
 			if (!dec_handle_ipsc(d)) {
-				log_firmware_debug(&d->core);
+				log_firmware_debug(d->core);
 				return EIO;
 			}
 			continue;
 		}
 		if (d->opsc_pending) {
 			d->opsc_pending = false;
-			(void)hfi_u32_command(&d->core, IRIS_SESSION_ID, HFI_CMD_RESUME, HFI_HOST_REPLY,
+			(void)hfi_u32_command(d->core, d->hfi, HFI_CMD_RESUME, HFI_HOST_REPLY,
 			    HFI_PORT_RAW, HFI_PAYLOAD_NONE, 0, 0);
 			continue;
 		}
@@ -3116,13 +3350,17 @@ dec_frame_locked(struct hakios_iris_dec_frame *req)
 			break;
 		}
 		if (rc == 0) {
-			if (++waited_ms >= max_wait_ms) {
+			if (waited_ms >= max_wait_ms) {
 				break;
 			}
+			if (!dec_pause(d, req->session_id, 250)) {
+				return EIO;
+			}
+			absolutetime_to_nanoseconds(mach_absolute_time() - waiting, &waited_ms);
+			waited_ms /= NSEC_PER_MSEC;
 		}
 	}
 	if (d->error) {
-		log_firmware_debug(&d->core);
 		return EIO;
 	}
 
@@ -3133,7 +3371,7 @@ dec_frame_locked(struct hakios_iris_dec_frame *req)
 		err = dec_copyout_frame(d, &frame, req);
 		/* Return RAW buffer slot to firmware unless drain already completed */
 		if (d->raw_started && !d->eos_seen && frame.index < d->raw_count) {
-			(void)hfi_queue_buffer(&d->core, HFI_BUF_RAW, frame.index, HFI_PORT_RAW,
+			(void)dec_queue_buffer(d, HFI_BUF_RAW, frame.index, HFI_PORT_RAW,
 			    d->raw[frame.index].iova, d->raw_size, 0);
 		}
 		if (d->ready_head != d->ready_tail) {
@@ -3149,7 +3387,7 @@ dec_frame_locked(struct hakios_iris_dec_frame *req)
 	return err;
 }
 
-/* Reuse the codec's exclusive session, power sequencing and DMA teardown.
+/* A movie coded: a session like the decoders', beside them.
  * Linear NV12, its rows 128-byte aligned as the hardware reads them whatever stride it is told (a width of 1440 without
  * it read past the buffer), 64-line coded alignment, no B frames. */
 
@@ -3173,10 +3411,17 @@ movie_layout(struct iris_dec_session *d, const struct hakios_surface_view *v, ui
 }
 
 static bool
+movie_start(struct iris_dec_session *d, unsigned port)
+{
+	return hfi_u32_command(d->core, d->hfi, HFI_CMD_START, HFI_HOST_REPLY, port, HFI_PAYLOAD_NONE, 0, 0) &&
+	    dec_wait_cmd(d, HFI_CMD_START, 1000);
+}
+
+static bool
 movie_init(struct iris_dec_session *d, const struct hakios_surface_view *v, uint32_t width, uint32_t height, uint32_t fps,
     uint32_t bitrate, uint32_t color_info)
 {
-	struct iris_probe *p = &d->core;
+	struct iris_probe *p = d->core;
 	uint32_t coded_w = iris_align(width, 32u);
 	uint32_t coded_h = iris_align(height, 64u);
 	bool is_4k = (uint64_t)coded_w * coded_h > 1920ull * 1088ull;
@@ -3201,9 +3446,9 @@ movie_init(struct iris_dec_session *d, const struct hakios_surface_view *v, uint
 	d->raw_size = d->row * d->lines + d->row * (coded_h / 2u);
 	d->next_media_iova = HFI_IOVA + HFI_DMA_SIZE;
 	d->next_pixel_iova = DEC_PIXEL_IOVA;
-	if (!dec_boot_core(d) ||
+	if (!dec_boot_core() ||
 	    !hfi_u32_command(p, 0, HFI_CMD_OPEN, HFI_HOST_REPLY, HFI_PORT_NONE,
-	    HFI_PAYLOAD_U32, IRIS_SESSION_ID, 0) || !hfi_wait(p, IRIS_SESSION_ID, HFI_CMD_OPEN, NULL)) {
+	    HFI_PAYLOAD_U32, d->hfi, 0) || !dec_wait_cmd(d, HFI_CMD_OPEN, 1000)) {
 		return false;
 	}
 	d->session_open = true;
@@ -3234,12 +3479,12 @@ movie_init(struct iris_dec_session *d, const struct hakios_surface_view *v, uint
 		{ HFI_PROP_SEQ_HEADER, HFI_PORT_BITSTREAM, HFI_PAYLOAD_ENUM, 2, 0 },
 	};
 	for (unsigned i = 0; i < sizeof(controls) / sizeof(*controls); i++) {
-		if (!hfi_u32_command(p, IRIS_SESSION_ID, controls[i].key, 0, controls[i].port,
+		if (!hfi_u32_command(p, d->hfi, controls[i].key, 0, controls[i].port,
 		    controls[i].type, controls[i].value, controls[i].extra)) {
 			return false;
 		}
 	}
-	if (color_info && !hfi_u32_command(p, IRIS_SESSION_ID, HFI_PROP_SIGNAL_COLOR, 0,
+	if (color_info && !hfi_u32_command(p, d->hfi, HFI_PROP_SIGNAL_COLOR, 0,
 	    HFI_PORT_RAW, HFI_PAYLOAD_PACK32, color_info, 0)) {
 		return false;
 	}
@@ -3261,7 +3506,7 @@ movie_init(struct iris_dec_session *d, const struct hakios_surface_view *v, uint
 		{ &d->dpb[0], HFI_BUF_DPB, 0, is_4k ? 16777216u : 4194304u, true },
 		{ &d->dpb[1], HFI_BUF_DPB, 1, is_4k ? 16777216u : 4194304u, true },
 	};
-	if (!hfi_queue_buffer(p, HFI_BUF_ARP, 0, HFI_PORT_NONE, IRIS_ARP_IOVA, IRIS_ARP_SIZE, 0)) {
+	if (!dec_queue_buffer(d, HFI_BUF_ARP, 0, HFI_PORT_NONE, IRIS_ARP_IOVA, IRIS_ARP_SIZE, 0)) {
 		return false;
 	}
 	for (unsigned i = 0; i < sizeof(buffers) / sizeof(*buffers); i++) {
@@ -3271,27 +3516,33 @@ movie_init(struct iris_dec_session *d, const struct hakios_surface_view *v, uint
 		    pixel ? DEC_PIXEL_IOVA + DEC_PIXEL_WINDOW : HFI_IOVA + DEC_MEDIA_WINDOW, buffers[i].bytes, buf)) {
 			return false;
 		}
-		if (buffers[i].type && !hfi_queue_buffer(p, buffers[i].type, buffers[i].index,
+		if (buffers[i].type && !dec_queue_buffer(d, buffers[i].type, buffers[i].index,
 		    buffers[i].type == HFI_BUF_VPSS ? HFI_PORT_RAW : HFI_PORT_BITSTREAM, buf->iova, buf->size, 0)) {
 			return false;
 		}
 		if (buffers[i].type == HFI_BUF_VPSS) {
-			d->raw_started = encoder_port(p, HFI_CMD_START, HFI_PORT_RAW);
+			d->raw_started = movie_start(d, HFI_PORT_RAW);
 			if (!d->raw_started) {
 				return false;
 			}
 		}
 	}
-	d->bs_started = hfi_u32_command(p, IRIS_SESSION_ID, HFI_PROP_QUALITY, 0,
-	    HFI_PORT_BITSTREAM, HFI_PAYLOAD_ENUM, 1, 0) && encoder_port(p, HFI_CMD_START, HFI_PORT_BITSTREAM);
+	d->bs_started = hfi_u32_command(p, d->hfi, HFI_PROP_QUALITY, 0,
+	    HFI_PORT_BITSTREAM, HFI_PAYLOAD_ENUM, 1, 0) && movie_start(d, HFI_PORT_BITSTREAM);
 	for (unsigned b = 0; d->bs_started && b < MOVIE_STREAMS; b++) {
-		if (!hfi_queue_buffer(p, HFI_BUF_BITSTREAM, b, HFI_PORT_BITSTREAM, d->bs[b].iova, d->bs[b].asked, 0)) {
+		if (!dec_queue_buffer(d, HFI_BUF_BITSTREAM, b, HFI_PORT_BITSTREAM, d->bs[b].iova, d->bs[b].asked, 0)) {
 			return false;
 		}
 		d->bs_busy[b] = true;
 	}
-	d->map_iova = d->next_pixel_iova;
+	/* (the surfaces' places in the encoder's address space, the session's own from here on) */
+	unsigned unused;
 	d->map_window = (uint32_t)round_page(d->raw_size) + PAGE_SIZE;
+	d->map_iova = dec_take(p->pixels, DEC_PIXEL_IOVA, DEC_PIXEL_IOVA + DEC_PIXEL_WINDOW, MOVIE_MAPS * d->map_window, &unused);
+	if (!d->map_iova) {
+		iris_log("iris_movie: no room for the surfaces\n");
+		return false;
+	}
 	if (d->bs_started) {
 		iris_log("iris_movie: session %u opened (%ux%u coded %ux%u @ %u fps, %u Mbps; surface rows %u/%u, chroma %#lx after "
 		    "the luma at %#lx: read as rows of %u, chroma after %u)\n",
@@ -3308,7 +3559,7 @@ movie_map_blank(struct iris_dec_session *d, uint32_t *at, uint32_t end)
 {
 	while (*at < end) {
 		uint32_t part = MIN(end - *at, d->blank.size);
-		if (hakios_smmu_map_kva(d->core.pixels, *at, d->blank.kva, part, HAKIOS_SMMU_READ)) {
+		if (hakios_smmu_map_kva(d->core->pixels, *at, d->blank.kva, part, HAKIOS_SMMU_READ)) {
 			return false;
 		}
 		*at += part;
@@ -3320,7 +3571,7 @@ movie_map_blank(struct iris_dec_session *d, uint32_t *at, uint32_t end)
 static bool
 movie_unmap(struct iris_dec_session *d, struct movie_map *m)
 {
-	if (hakios_smmu_unmap(d->core.pixels, m->iova, m->bytes)) {
+	if (hakios_smmu_unmap(d->core->pixels, m->iova, m->bytes)) {
 		return false;
 	}
 	hakios_surface_drop(m->surface);
@@ -3400,12 +3651,11 @@ movie_map_surface(struct iris_dec_session *d, void *surface, uint32_t sid, const
 	const uint32_t chroma = (uint32_t)((uv + d->row * (d->crop_height / 2u) - uv_page + 4095u) & ~(vm_offset_t)4095u);
 	const uint32_t uv_iova = iova + ((start + d->row * d->lines) & ~4095u);
 	uint32_t at = iova;
-	bool ok = iova + d->map_window <= DEC_PIXEL_IOVA + DEC_PIXEL_WINDOW &&
-	    !hakios_smmu_map_kva(d->core.pixels, at, y - start, luma, HAKIOS_SMMU_READ);
+	bool ok = !hakios_smmu_map_kva(d->core->pixels, at, y - start, luma, HAKIOS_SMMU_READ);
 	if (ok) {
 		at += luma;
 		ok = movie_map_blank(d, &at, uv_iova) &&
-		    !hakios_smmu_map_kva(d->core.pixels, at, uv_page, chroma, HAKIOS_SMMU_READ);
+		    !hakios_smmu_map_kva(d->core->pixels, at, uv_page, chroma, HAKIOS_SMMU_READ);
 	}
 	if (ok) {
 		at += chroma;
@@ -3413,7 +3663,7 @@ movie_map_surface(struct iris_dec_session *d, void *surface, uint32_t sid, const
 	}
 	if (!ok) {
 		if (at > iova) {
-			(void)hakios_smmu_unmap(d->core.pixels, iova, at - iova);
+			(void)hakios_smmu_unmap(d->core->pixels, iova, at - iova);
 		}
 		if (m->chroma) {
 			kmem_free(kernel_map, m->chroma, m->chroma_bytes);
@@ -3445,7 +3695,8 @@ movie_clean(const uint8_t *from, uint32_t bytes)
 static bool
 movie_copy(struct iris_dec_session *d, const struct hakios_surface_view *v, struct iris_dma_buf *to)
 {
-	if (!to->kva && !dec_alloc_buf(d->core.pixels, &d->next_pixel_iova, d->map_iova, d->raw_size, to)) {
+	if (!to->kva && !dec_alloc_buf(d->core->pixels, &d->next_pixel_iova, DEC_PIXEL_IOVA + DEC_PIXEL_WINDOW,
+	    d->raw_size, to)) {
 		return false;
 	}
 	for (unsigned plane = 0; plane < 2; plane++) {
@@ -3470,18 +3721,27 @@ static int
 movie_failed(struct iris_dec_session *d, const char *what)
 {
 	iris_log("iris_movie: session %u failed: %s (%u frames in, %u out)\n", d->id, what, d->in, d->out);
-	if (d->core.queues && d->session_open) {
-		log_firmware_debug(&d->core);
+	if (dec_core_up && d->core->queues && d->session_open) {
+		log_firmware_debug(d->core);
 	}
 	d->error = true;
 	dec_close_locked(d);
 	return EIO;
 }
 
+/* PID's movie session ID. */
+static struct iris_dec_session *
+movie_find(uint32_t id, pid_t pid)
+{
+	struct iris_dec_session *d = dec_find(id);
+
+	return d && d->codec == HFI_ENCODE_HEVC && d->owner_pid == pid ? d : NULL;
+}
+
 static int
 movie_in_locked(struct hakios_iris_movie_in *r, void **surface, const struct hakios_surface_view *v, pid_t pid)
 {
-	struct iris_dec_session *d = &dec_sess;
+	struct iris_dec_session *d;
 	const uint32_t w = r->width, h = r->height;
 	if (w < 320u || w > 4096u || (w & 15u) || h < 240u || h > 2160u || (h & 1u) || r->fps > 240u ||
 	    (uint64_t)w * h * r->fps > 3840ull * 2160ull * 60ull || (r->color_info >> 30) ||
@@ -3490,44 +3750,29 @@ movie_in_locked(struct hakios_iris_movie_in *r, void **surface, const struct hak
 		return EINVAL;
 	}
 	if (!r->session_id) {
-		if (d->active) {
-			if (d->codec != HFI_ENCODE_HEVC) {
-				iris_log("iris_movie: preempting decoder session %u (pid %d)\n", d->id, d->owner_pid);
-				dec_close_locked(d);
-			} else {
-				struct proc *owner = proc_find(d->owner_pid);
-				if (owner) {
-					proc_rele(owner);
-					return EBUSY;
-				}
-				dec_close_locked(d);
-			}
-		}
+		dec_reap();
 		if (iris_result == -2 || !parse_firmware()) {
 			return EIO;
 		}
-		memset(d, 0, sizeof(*d));
-		d->active = true;
-		d->owner_pid = pid;
-		d->id = dec_next_id++;
-		if (!d->id) {
-			d->id = dec_next_id++;
+		d = dec_new(pid);
+		if (!d) {
+			return EBUSY;
 		}
 		if (!movie_init(d, v, w, h, r->fps, r->bitrate, r->color_info)) {
 			return movie_failed(d, "not opened");
 		}
-		/* (room for the copies below the surfaces' windows) */
-		d->map_iova += HAKIOS_IRIS_MOVIE_DEPTH * (uint32_t)round_page(d->raw_size);
 		r->session_id = d->id;
 		memset(&movie_cost, 0, sizeof(movie_cost));
-	} else if (!d->active || d->codec != HFI_ENCODE_HEVC || d->id != r->session_id || d->owner_pid != pid ||
-	    w != d->crop_width || h != d->crop_height) {
+	} else if (!(d = movie_find(r->session_id, pid)) || w != d->crop_width || h != d->crop_height) {
 		return EINVAL;
+	}
+	if (d->error) {
+		return movie_failed(d, "the firmware's answer");
 	}
 	if (d->in - d->out >= HAKIOS_IRIS_MOVIE_DEPTH) {
 		return EAGAIN;
 	}
-	if (r->key && d->in != 0 && !hfi_u32_command(&d->core, IRIS_SESSION_ID, HFI_PROP_KEY_FRAME, 0, HFI_PORT_BITSTREAM,
+	if (r->key && d->in != 0 && !hfi_u32_command(d->core, d->hfi, HFI_PROP_KEY_FRAME, 0, HFI_PORT_BITSTREAM,
 	    HFI_PAYLOAD_ENUM, 1, 0)) {
 		return movie_failed(d, "a whole frame not asked for");
 	}
@@ -3569,7 +3814,11 @@ movie_in_locked(struct hakios_iris_movie_in *r, void **surface, const struct hak
 	movie_cost.chroma += m && m->chroma;
 	movie_cost.together += d->in - d->out;
 	f->timestamp = (uint64_t)d->in * 1000000u / d->fps;
-	if (!hfi_queue_picture(&d->core, HFI_BUF_RAW, place, HFI_PORT_RAW, iova, d->raw_size, d->raw_size, f->timestamp)) {
+	const struct hfi_buffer picture = {
+		.type = HFI_BUF_RAW, .index = place, .address = iova, .buffer_size = d->raw_size, .data_size = d->raw_size,
+		.timestamp = f->timestamp,
+	};
+	if (!hfi_command(d->core, d->hfi, HFI_CMD_BUFFER, 1, HFI_PORT_RAW, HFI_PAYLOAD_STRUCT, &picture, sizeof(picture))) {
 		return movie_failed(d, "a frame not queued");
 	}
 	return 0;
@@ -3612,10 +3861,8 @@ movie_answer(struct iris_dec_session *d, const struct hfi_buffer *out)
 static int
 movie_out_locked(struct hakios_iris_movie_out *r, pid_t pid)
 {
-	struct iris_dec_session *d = &dec_sess;
-	struct iris_probe *p = &d->core;
-	if (!r->output || !r->capacity || r->output > UINT64_MAX - r->capacity || !d->active || d->codec != HFI_ENCODE_HEVC ||
-	    d->id != r->session_id || d->owner_pid != pid) {
+	struct iris_dec_session *d = movie_find(r->session_id, pid);
+	if (!r->output || !r->capacity || r->output > UINT64_MAX - r->capacity || !d) {
 		return EINVAL;
 	}
 	if (d->in == d->out) {
@@ -3624,20 +3871,11 @@ movie_out_locked(struct hakios_iris_movie_out *r, pid_t pid)
 	const unsigned place = d->out % HAKIOS_IRIS_MOVIE_DEPTH;
 	struct movie_frame *f = &d->frames[place];
 	while (!f->coded) {
-		if (p->pending_read < p->pending_count) {
-			const struct hfi_buffer out = p->pending[p->pending_read++];
-			const char *wrong = movie_answer(d, &out);
-			if (wrong) {
-				return movie_failed(d, wrong);
-			}
-			continue;
-		}
-		p->pending_read = p->pending_count = 0;
-		int result = hfi_receive(p, IRIS_SESSION_ID, HFI_CMD_BUFFER);
+		int result = d->error ? -1 : dec_poll_msg(d, 0, 0);
 		if (result < 0) {
 			return movie_failed(d, "the firmware's answer");
 		}
-		if (result == HFI_NOTHING) {
+		if (result == 0) {
 			uint64_t ns;
 			absolutetime_to_nanoseconds(mach_absolute_time() - f->since, &ns);
 			return ns > 3 * NSEC_PER_SEC ? movie_failed(d, "a frame not coded in 3 s") : -1;
@@ -3673,7 +3911,7 @@ movie_out_locked(struct hakios_iris_movie_out *r, pid_t pid)
 	hfi_sync(bytes, f->bytes);
 	int error = copyout(bytes, r->output, r->bytes);
 	d->out++;
-	if (!hfi_queue_buffer(p, HFI_BUF_BITSTREAM, f->stream, HFI_PORT_BITSTREAM, bs->iova, bs->asked, 0)) {
+	if (!dec_queue_buffer(d, HFI_BUF_BITSTREAM, f->stream, HFI_PORT_BITSTREAM, bs->iova, bs->asked, 0)) {
 		return movie_failed(d, "a stream buffer not given back");
 	}
 	d->bs_busy[f->stream] = true;
@@ -3721,9 +3959,9 @@ iris_ioctl(__unused dev_t device, u_long cmd, caddr_t data, __unused int flags, 
 	if (cmd == HAKIOS_IRIS_MOVIE_CLOSE) {
 		int error = EINVAL;
 		lck_mtx_lock(&iris_lock);
-		if (dec_sess.active && dec_sess.codec == HFI_ENCODE_HEVC &&
-		    dec_sess.id == *(uint32_t *)data && dec_sess.owner_pid == proc_pid(proc)) {
-			dec_close_locked(&dec_sess);
+		struct iris_dec_session *d = movie_find(*(uint32_t *)data, proc_pid(proc));
+		if (d) {
+			dec_close_locked(d);
 			error = 0;
 		}
 		lck_mtx_unlock(&iris_lock);
@@ -3745,8 +3983,9 @@ iris_ioctl(__unused dev_t device, u_long cmd, caddr_t data, __unused int flags, 
 		struct hakios_iris_dec_close *req = (void *)data;
 		lck_mtx_lock(&iris_lock);
 		int error = 0;
-		if (dec_sess.active && dec_sess.codec != HFI_ENCODE_HEVC && dec_sess.id == req->session_id) {
-			dec_close_locked(&dec_sess);
+		struct iris_dec_session *d = dec_find(req->session_id);
+		if (d && d->codec != HFI_ENCODE_HEVC) {
+			dec_close_locked(d);
 		} else {
 			error = EINVAL;
 		}
@@ -3780,7 +4019,7 @@ iris_ioctl(__unused dev_t device, u_long cmd, caddr_t data, __unused int flags, 
 	if (!lck_mtx_try_lock(&iris_lock)) {
 		return EBUSY;
 	}
-	if (dec_sess.active) {
+	if (dec_active(NULL)) {
 		lck_mtx_unlock(&iris_lock);
 		return EBUSY;
 	}
@@ -3803,7 +4042,7 @@ iris_ioctl(__unused dev_t device, u_long cmd, caddr_t data, __unused int flags, 
 	return error;
 }
 
-/* open does nothing; last close cleans up any orphaned decode session. */
+/* open does nothing; last close cleans up any orphaned sessions. */
 static int
 iris_open(__unused dev_t dev, __unused int flags, __unused int type, __unused struct proc *p)
 {
@@ -3814,9 +4053,9 @@ static int
 iris_close(__unused dev_t dev, __unused int flags, __unused int type, __unused struct proc *p)
 {
 	lck_mtx_lock(&iris_lock);
-	if (dec_sess.active) {
-		iris_log("iris_dec: cleaning up active session %u on device close\n", dec_sess.id);
-		dec_close_locked(&dec_sess);
+	if (dec_active(NULL)) {
+		iris_log("iris_dec: cleaning up the sessions left on device close\n");
+		dec_close_all();
 	}
 	lck_mtx_unlock(&iris_lock);
 	return 0;

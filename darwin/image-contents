@@ -41,6 +41,10 @@ system dir    /Applications/Sileo.app
 system file   /jb/prep.sh
 small  line   /etc/rc.jobs  /var/jb/bin/sh /var/jb/prep.sh &
 
+# HEVC for every program that writes a movie (a Time-lapse's clip, an export from Photos): VideoToolbox's plug-in, which the
+# system image links to (components/camera/src/hevc_plugin.c)
+small  file   /lib/H264H7.videoencoder  40000
+
 # Battery usage (Settings > Battery)
 system file   /System/Library/LaunchDaemons/com.apple.PerfPowerServices.plist
 

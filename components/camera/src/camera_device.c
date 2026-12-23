@@ -178,6 +178,7 @@ static const char *const md_names[MD_KEYS] = {
 };
 static CFStringRef md_key[MD_KEYS];
 #define still_zoom_attachment   CFSTR("hakios.still-zoom")      /* on a photograph: the zoom the graph is to cut */
+#define still_number_attachment CFSTR("hakios.still-number")    /* ... which of its STILL_PICTURES it is, from 0 */
 static CFStringRef md_attachment;       /* kFigCaptureSampleBufferAttachmentKey_MetadataDictionary */
 
 static bool
@@ -537,7 +538,7 @@ static void let_go(struct output *out);
 #define OUTPUTS 3
 static const char *const output_names[OUTPUTS] = { "PrimaryScaler", "SecondaryScaler", "StillImage" };
 
-#define MAX_ZOOM        16              /* (the most the iPhone X's wide camera zooms digitally) */
+#define MAX_ZOOM        30              /* (15x: the factors are the ultra-wide's) */
 
 /*
  * The device's cameras, a stream each, as the iPhone X's are in CMCapture's D22/AVCaptureSession.plist
@@ -2273,6 +2274,13 @@ deliver(struct stream *s, struct output *out, const struct isp *isp, const struc
 		say("%s: the first picture given (%ux%u %c%c%c%c, %s)", out->name, width, height, pf >> 24, pf >> 16 & 255,
 		    pf >> 8 & 255, pf & 255, from_icp ? "ICP NV12" : use_preview ? "IFE NV12" : "CPU ISP");
 	}
+	if (still) {
+		int number = (int)((STILL_PICTURES - s->stills_wanted % STILL_PICTURES) % STILL_PICTURES);
+		CFNumberRef which = CFNumberCreate(NULL, kCFNumberIntType, &number);
+
+		CVBufferSetAttachment(pb, still_number_attachment, which, kCVAttachmentMode_ShouldPropagate);
+		CFRelease(which);
+	}
 	hand_over(out, pb, f, metadata, still, still_zoom);
 	return true;
 }
@@ -3385,6 +3393,8 @@ stills_pending(struct stream *s)
 struct direct {
 	struct hakios_camera_view view;         /* as last sent; id 0: none in force */
 	float           shown[256], rest[256];  /* by a view's id: the zoom to report with it, and what is left to enlarge */
+	uint64_t        sent[256];              /* ... and the last frame there was as it was sent */
+	uint32_t        seen;                   /* the view of the last frame that had one */
 	uint32_t        refused_w, refused_h, refused_w2;       /* sizes the kernel would not take: as before for those */
 	struct direct_output {
 		struct output   *out;           /* [0]: the larger picture's */
@@ -3423,6 +3433,26 @@ direct_take_back(struct direct *d, int device)
 			d->o[k].spare = NULL;
 		}
 	}
+}
+
+/*
+ * The zoom for a frame drawn here: NOW, but while views are on their way, made at zooms asked for before, the first of theirs.
+ * The frames' zooms are to come in the order they were asked for: at 7.2x, then once more at the 4x of the moment the
+ * telephoto took over, the zoom's number in Camera stayed at 4x.
+ */
+static float
+direct_zoom(const struct direct *d, const struct hakios_camera_frame *f, float now)
+{
+	if (f->view != 0 || d->view.id == 0) {
+		return now;
+	}
+	for (uint32_t id = d->seen; id != d->view.id;) {
+		id = id % 255 + 1;
+		if (d->sent[id] + 4 >= f->sequence) {
+			return d->shown[id];
+		}
+	}
+	return now;
 }
 
 /* No view from here on; said when the reason is another one. */
@@ -3562,6 +3592,9 @@ direct_offer(struct direct *d, struct stream *s, int device, const struct hakios
 		_Static_assert(sizeof(send) == sizeof(send.c) + sizeof(send.v), "what the kernel reads");
 		bool other = v.id == 0;
 
+		if (v.id == 0) {
+			d->seen = 0;
+		}
 		for (int k = 0; k < 2; k++) {
 			other |= v.cut[k].width != d->view.cut[k].width || v.cut[k].height != d->view.cut[k].height ||
 			    v.cut[k].stride != d->view.cut[k].stride;
@@ -3569,6 +3602,7 @@ direct_offer(struct direct *d, struct stream *s, int device, const struct hakios
 		send.v.id = v.id = v.id % 255 + 1;
 		d->shown[v.id] = shown;
 		d->rest[v.id] = rest;
+		d->sent[v.id] = f->sequence;
 		if (write(device, &send, sizeof(send)) != (ssize_t)sizeof(send)) {
 			say("no %ux%u and %ux%u view from the kernel (%s): drawn from the whole frame", v.cut[0].width, v.cut[0].height,
 			    v.cut[1].width, v.cut[1].height, strerror(errno));
@@ -3666,7 +3700,7 @@ worker(void *context)
 	struct direct direct = { 0 };
 	CVPixelBufferRef taken[2] = { NULL, NULL };     /* the graph's buffers that the frame in hand was written into */
 	struct still_job still_job = { .lock = PTHREAD_MUTEX_INITIALIZER, .changed = PTHREAD_COND_INITIALIZER };
-	int device = open(HAKIOS_CAMERA_DEVICE, O_RDWR), failures = 0;
+	int device = open(HAKIOS_CAMERA_DEVICE, O_RDWR), failures = 0, faults = 0;
 
 	pthread_setname_np("hakios-camera");
 	pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
@@ -3719,7 +3753,7 @@ worker(void *context)
 			n = read(device, &head, sizeof(head));
 			if (n != (ssize_t)sizeof(head)) {
 				failures += n < 0 && errno == EAGAIN ? 0 : 1;
-				if (n < 0 && errno == EIO) {
+				if (n < 0 && errno == EIO && ++faults >= 3) {
 					say("the kernel's camera has had a fault: no frames");
 					__atomic_store_n(&kernel_fault, true, __ATOMIC_RELEASE);
 					break;
@@ -3902,14 +3936,25 @@ worker(void *context)
 		}
 		if (n != (ssize_t)bytes) {
 			if (n < 0 && errno == EIO) {
-				say("the kernel's camera has had a fault: no more frames");
-				__atomic_store_n(&kernel_fault, true, __ATOMIC_RELEASE);
-				break;
+				/* (the session ended; the next read begins another. Three in a row, or the camera is off: it is the camera) */
+				if (++faults >= 3) {
+					say("the kernel's camera has had a fault: no more frames");
+					__atomic_store_n(&kernel_fault, true, __ATOMIC_RELEASE);
+					break;
+				}
+				say("the kernel's camera session failed: another one");
+				free(buffer);
+				buffer = NULL;
+				has_preview = false;
+				ife_scale_sent = 0;
+				memset(&ife_iq, 0, sizeof(ife_iq));
+				continue;
 			}
 			failures += n < 0 && errno == EAGAIN ? 0 : 1;
 			continue;
 		}
 		failures = 0;
+		faults = 0;
 
 		const uint8_t *raw = buffer + f->header_bytes;
 		const uint8_t *preview = has_preview ? raw + raw_cap : NULL;
@@ -3971,6 +4016,10 @@ worker(void *context)
 			switched_to = want;
 			continue;
 		}
+		if (f->view != 0) {
+			direct.seen = f->view;
+		}
+		eff_zoom = direct_zoom(&direct, f, eff_zoom);
 		if (f->full_width != 0) {
 			const float area[4] = { (float)f->area_x / f->full_width, (float)f->area_y / f->full_height,
 				(float)f->area_width / f->full_width, (float)f->area_height / f->full_height };

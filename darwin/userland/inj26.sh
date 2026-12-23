@@ -130,11 +130,16 @@ $DYN -dynamiclib -install_name /hakios/lib/libhakios-backlight.dylib -framework 
 # the photograph's HEIC tiles on the phone's video encoder where the kernel has /dev/hakios-iris)
 $DYN -O2 -DHAKIOS_IOS27 -dynamiclib -install_name /hakios/lib/libhakios-capture.dylib -framework CoreFoundation \
 	-framework CoreMedia -framework CoreVideo -framework IOSurface -lobjc -o "$O/libhakios-capture.dylib" \
-	"$RN/../components/camera/src/inject_capture.c" "$RN/../components/camera/src/camera_device.c" "$RN/../components/camera/src/camera_isp.c" "$RN/../components/camera/src/camera_merge.c" "$RN/../components/camera/src/iris_tiles.c"
+	"$RN/../components/camera/src/inject_capture.c" "$RN/../components/camera/src/camera_device.c" "$RN/../components/camera/src/camera_isp.c" "$RN/../components/camera/src/camera_merge.c" "$RN/../components/camera/src/iris_tiles.c" \
+	"$RN/../components/camera/src/hevc_encoder.c"
 # Iris2 hardware HEVC/H.264 decoder for VideoToolbox in videocodecd (/dev/hakios-iris)
 $DYN -O2 -DHAKIOS_IOS27 -dynamiclib -install_name /hakios/lib/libhakios-irisdec.dylib -framework CoreFoundation \
-	-framework CoreMedia -framework CoreVideo -o "$O/libhakios-irisdec.dylib" \
+	-framework CoreMedia -framework CoreVideo -framework IOSurface -o "$O/libhakios-irisdec.dylib" \
 	"$RN/../components/camera/src/iris_decoder.c"
+# the HEVC encoder every program has from VideoToolbox: a plug-in of its own (components/camera/src/hevc_plugin.c)
+$DYN -O2 -DHAKIOS_IOS27 -dynamiclib -install_name /hakios/lib/H264H7.videoencoder -framework CoreFoundation \
+	-framework CoreMedia -framework CoreVideo -framework IOSurface -o "$O/H264H7.videoencoder" \
+	"$RN/../components/camera/src/hevc_plugin.c" "$RN/../components/camera/src/iris_tiles.c" "$RN/../components/camera/src/hevc_encoder.c"
 # locationd's Mescal signer given up before it waits on fairplayd for good (components/location/inject_locationd.c)
 $DYN -dynamiclib -install_name /hakios/lib/liblocationd-silo.dylib -lobjc -o "$O/liblocationd-silo.dylib" "$RN/../components/location/inject_locationd.c"
 # the brightness slider and Auto-Brightness to the kernel's hw.backlight (any device: components/brightness/inject_brightness.c)
@@ -157,7 +162,7 @@ if [ -n "$inj_cache" ]; then
 	python3 "$inj_cache" compile "$XNUDEPS" "$PACSTRIP" < "$O/.inj26.commands" > "$O/.inj26.hits"
 	echo "inj26: $(wc -l < "$O/.inj26.hits") verified signed outputs reused"
 fi
-for f in "$O"/*.dylib "$O/HakiosAudio"; do
+for f in "$O"/*.dylib "$O/HakiosAudio" "$O/H264H7.videoencoder"; do
 	if [ -n "$inj_cache" ] && grep -Fxq "${f##*/}" "$O/.inj26.hits"; then continue; fi
 	pac_strip "$f"
 	"$LDID" -S "$f"
