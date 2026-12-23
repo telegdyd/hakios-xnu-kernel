@@ -91,6 +91,8 @@ typedef struct OpaqueCMBaseObject *CMBaseObjectRef;
 typedef const void *CMBaseClassID;
 static CMBaseObjectRef all_streams[3];  /* the device's: back, front, back ultra-wide */
 static int dual_selected;               /* BackWideDual: 0 = Back Wide (IMX789/OV08A10), 2 = Back Ultra-Wide (S5KJN1SQ03) */
+static int dual_primary;                /* ... and the one the graph last named its primary, the same way */
+static long dual_streams;               /* how many streams the graph has active */
 
 struct base_class {
 	uint64_t        version;
@@ -1007,20 +1009,16 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 				out->handler = h != NULL && h != kCFNull ? (void *)CFRetain(h) : NULL;
 			}
 		}
-		/* The whole set: one left out (Video's second picture, in Photo) is not wanted any more. */
-		for (int k = 0; k < OUTPUTS && (configs || enabled); k++) {
+		/*
+		 * Those enabled are the whole set: one left out (Video's second picture, in Photo) is not wanted any more. The
+		 * configurations are not: just before a photograph comes the StillImage's alone, and the preview goes on.
+		 */
+		for (int k = 0; enabled && k < OUTPUTS; k++) {
 			struct output *out = &s->out[k];
 
-			if (named[k] || (configs ? out->config == NULL : !out->enabled)) {
-				continue;
-			}
-			strlcat(set, ", not ", sizeof(set));
-			strlcat(set, out->name, sizeof(set));
-			if (configs) {
-				CFRelease(out->config);
-				out->config = NULL;
-				let_go(out);
-			} else {
+			if (!named[k] && out->enabled) {
+				strlcat(set, ", not ", sizeof(set));
+				strlcat(set, out->name, sizeof(set));
 				out->enabled = false;
 			}
 		}
@@ -4442,7 +4440,8 @@ stream_begin(CMBaseObjectRef o, bool graph)
 		}
 	}
 	if (o == all_streams[0]) {
-		__atomic_store_n(&dual_selected, 0, __ATOMIC_RELEASE);
+		/* (named before the start and not again: the ultra-wide stays the one through a change of format) */
+		__atomic_store_n(&dual_selected, dual_streams == 2 ? dual_primary : 0, __ATOMIC_RELEASE);
 	}
 	if (s->worker_started) {
 		/* (a worker that ended by itself: taken back before the next is made) */
@@ -4858,9 +4857,11 @@ sync_group_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 			return 0;
 		}
 		say("sync_group: ActiveStreams (%ld)", (long)n);
+		dual_streams = (long)n;
 		if (n == 1 && items[0] != NULL) {
 			g->master_stream = items[0];
-			__atomic_store_n(&dual_selected, items[0] == all_streams[2] ? 2 : 0, __ATOMIC_RELEASE);
+			dual_primary = items[0] == all_streams[2] ? 2 : 0;
+			__atomic_store_n(&dual_selected, dual_primary, __ATOMIC_RELEASE);
 		}
 		return 0;
 	}
@@ -4884,8 +4885,8 @@ sync_group_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 			CMBaseObjectRef st = sync_group_find_stream_in_dict(g, g->master_config);
 			if (st != NULL && st != g->master_stream) {
 				g->master_stream = st;
-				int want = (st == all_streams[2]) ? 2 : 0;
-				__atomic_store_n(&dual_selected, want, __ATOMIC_RELEASE);
+				dual_primary = (st == all_streams[2]) ? 2 : 0;
+				__atomic_store_n(&dual_selected, dual_primary, __ATOMIC_RELEASE);
 				say("sync_group: master stream -> %s", stream_of(st)->camera->name);
 			}
 		}
