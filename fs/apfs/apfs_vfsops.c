@@ -1477,6 +1477,22 @@ apfs_vfs_getattr(mount_t mp, struct vfs_attr *fsap, __unused vfs_context_t ctx)
 		    VOL_CAP_INT_EXTENDED_ATTR;
 		VFSATTR_SET_SUPPORTED(fsap, f_capabilities);
 	}
+	/*
+	 * What apfs_vnop_getattr() answers beyond the VFS layer's own list, which that layer adds to common, volattr,
+	 * dirattr and fileattr but not to forkattr. CoreServicesInternal reads this from the root volume alone, once, and
+	 * asks no volume for what is not here: without the creation and access times none of a URL's basic properties
+	 * counted as read, no bookmark could be resolved, and Photos could not render an edited photo ("Unable to Load").
+	 */
+	if (VFSATTR_IS_ACTIVE(fsap, f_attributes)) {
+		vol_attributes_attr_t *attr = &fsap->f_attributes;
+
+		bzero(attr, sizeof(*attr));
+		attr->validattr.commonattr = ATTR_CMN_CRTIME | ATTR_CMN_ACCTIME;
+		attr->validattr.forkattr = ATTR_CMNEXT_PRIVATESIZE | ATTR_CMNEXT_LINKID | ATTR_CMNEXT_NOFIRMLINKPATH |
+		    ATTR_CMNEXT_REALDEVID | ATTR_CMNEXT_REALFSID | ATTR_CMNEXT_CLONEID | ATTR_CMNEXT_EXT_FLAGS;
+		attr->nativeattr = attr->validattr;
+		VFSATTR_SET_SUPPORTED(fsap, f_attributes);
+	}
 	if (VFSATTR_IS_ACTIVE(fsap, f_vol_name)) {
 		strlcpy(fsap->f_vol_name, am->am_vol.name, MAXPATHLEN);
 		VFSATTR_SET_SUPPORTED(fsap, f_vol_name);
