@@ -473,6 +473,8 @@ movie_sample(uint32_t tag, CMTime pts, CMTime duration, uint32_t *elapsed_us)
 		bytes += 4 + lengths[i];
 	}
 	if (!picture || count == 64) {
+		say("hakios: iris2: movie frame %u (%ux%u): %u units and %s picture in %u bytes\n", tag, movie.width, movie.height,
+		    count, picture ? "a" : "no", req.bytes);
 		return NULL;
 	}
 	if (!movie.format && (!sets[0] || !sets[1] || !sets[2] ||

@@ -2067,6 +2067,8 @@ struct iris_dec_session {
 	struct movie_frame frames[HAKIOS_IRIS_MOVIE_DEPTH];
 	unsigned in, out;               /* frames handed over and taken out, ever */
 	uint32_t fps;
+	uint8_t headers[256];           /* parameter sets that came in a buffer of their own: the next stream's beginning */
+	uint32_t header_bytes;
 };
 
 /*
@@ -3824,6 +3826,24 @@ movie_in_locked(struct hakios_iris_movie_in *r, void **surface, const struct hak
 	return 0;
 }
 
+/* Whether STREAM has units and none of a picture. */
+static bool
+movie_only_headers(const uint8_t *stream, uint32_t bytes)
+{
+	bool any = false;
+
+	for (uint32_t i = 0; i + 3 < bytes; i++) {
+		if (stream[i] == 0 && stream[i + 1] == 0 && stream[i + 2] == 1) {
+			if ((stream[i + 3] >> 1 & 63u) < 32u) {
+				return false;
+			}
+			any = true;
+			i += 3;
+		}
+	}
+	return any;
+}
+
 /* A stream the firmware gives back, to the frame it is of, by its time. */
 static const char *
 movie_answer(struct iris_dec_session *d, const struct hfi_buffer *out)
@@ -3847,6 +3867,22 @@ movie_answer(struct iris_dec_session *d, const struct hfi_buffer *out)
 		iris_log("iris_movie: stream buffer %u type %u of %llu us, address %#llx offset %u size %u flags %#x\n",
 		    out->index, out->type, out->timestamp, out->address, out->data_offset, out->data_size, out->flags);
 		return "an unexpected stream buffer";
+	}
+	/*
+	 * The parameter sets are asked for in one buffer with the first picture (HFI_PROP_SEQ_HEADER 2), and now and
+	 * then the firmware gives them one of their own, of the picture's time. Taken for the picture, they left the movie
+	 * to the software encoder, and a Live Photo's took so long that CMCapture's watchdog ended the camera.
+	 */
+	if (out->data_size <= sizeof(d->headers)) {
+		const uint8_t *bytes = (const uint8_t *)(bs->kva + out->data_offset);
+		hfi_sync(bytes, out->data_size);
+		if (movie_only_headers(bytes, out->data_size)) {
+			memcpy(d->headers, bytes, out->data_size);
+			d->header_bytes = out->data_size;
+			iris_log("iris_movie: session %u: the headers came by themselves, %u bytes\n", d->id, out->data_size);
+			return dec_queue_buffer(d, HFI_BUF_BITSTREAM, out->index, HFI_PORT_BITSTREAM, bs->iova, bs->asked, 0) ? NULL :
+			    "the headers' buffer not given back";
+		}
 	}
 	d->bs_busy[out->index] = false;
 	f->stream = out->index;
@@ -3881,7 +3917,8 @@ movie_out_locked(struct hakios_iris_movie_out *r, pid_t pid)
 			return ns > 3 * NSEC_PER_SEC ? movie_failed(d, "a frame not coded in 3 s") : -1;
 		}
 	}
-	if (f->bytes > r->capacity) {
+	const uint32_t headers = d->header_bytes;
+	if (f->bytes > r->capacity || headers > r->capacity - f->bytes) {
 		return movie_failed(d, "a stream larger than its reader's room");
 	}
 	const struct iris_dma_buf *bs = &d->bs[f->stream];
@@ -3890,7 +3927,7 @@ movie_out_locked(struct hakios_iris_movie_out *r, pid_t pid)
 	absolutetime_to_nanoseconds(took, &ns);
 	r->tag = f->tag;
 	r->elapsed_us = (uint32_t)(ns / 1000);
-	r->bytes = f->bytes;
+	r->bytes = headers + f->bytes;
 	if (f->map) {
 		f->map->coding--;
 		f->map = NULL;
@@ -3909,7 +3946,11 @@ movie_out_locked(struct hakios_iris_movie_out *r, pid_t pid)
 	}
 	void *bytes = (void *)(bs->kva + f->offset);
 	hfi_sync(bytes, f->bytes);
-	int error = copyout(bytes, r->output, r->bytes);
+	int error = headers ? copyout(d->headers, r->output, headers) : 0;
+	if (!error) {
+		error = copyout(bytes, r->output + headers, f->bytes);
+	}
+	d->header_bytes = 0;
 	d->out++;
 	if (!dec_queue_buffer(d, HFI_BUF_BITSTREAM, f->stream, HFI_PORT_BITSTREAM, bs->iova, bs->asked, 0)) {
 		return movie_failed(d, "a stream buffer not given back");
