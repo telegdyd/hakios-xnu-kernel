@@ -3745,7 +3745,7 @@ movie_in_locked(struct hakios_iris_movie_in *r, void **surface, const struct hak
 {
 	struct iris_dec_session *d;
 	const uint32_t w = r->width, h = r->height;
-	if (w < 320u || w > 4096u || (w & 15u) || h < 240u || h > 2160u || (h & 1u) || r->fps > 240u ||
+	if (w < 320u || w > 4096u || (w & 1u) || h < 240u || h > 2160u || (h & 1u) || r->fps > 240u ||
 	    (uint64_t)w * h * r->fps > 3840ull * 2160ull * 60ull || (r->color_info >> 30) ||
 	    (v->format != '420v' && v->format != '420f') || v->planes != 2 ||
 	    v->plane[0].stride < w || v->plane[1].stride < w || v->plane[0].rows < h || v->plane[1].rows < h / 2) {

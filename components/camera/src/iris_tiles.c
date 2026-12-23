@@ -374,7 +374,7 @@ movie_prepare(void *encoder, void *session, uint64_t dimensions, CFTypeRef spec)
 		movie_release();
 	}
 	/* (one movie at a time: while another's pictures are being coded, this one is the software encoder's) */
-	if (!status && movie.in == 0 && width >= 640 && width <= 3840 && !(width & 15) &&
+	if (!status && movie.in == 0 && width >= 640 && width <= 3840 && !(width & 1) &&
 	    height >= 480 && height <= 2160 && !(height & 1)) {
 		if (movie.encoder) {
 			/* Previous encoder was cancelled/invalidated without calling completeFrames. */
