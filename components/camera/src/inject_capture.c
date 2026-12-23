@@ -519,7 +519,20 @@ ub_capture_type_supported_hr(__unused id self, __unused SEL sel, int type, __unu
 	return type == 1;
 }
 
-static id ub_output;
+/*
+ * Where a graph's photographs go: the output into its scaler, kept with the graph (graph_connect()). Not one for all: a
+ * photograph is made for a second after the shutter, and with another mode chosen meanwhile the output was the next graph's
+ * or none's any more (cameracaptured ended, and the photograph with it).
+ */
+static const char ub_output_key;
+
+static id
+ub_output_of(id node)
+{
+	id graph = ((id (*)(id, SEL))objc_msgSend)(node, sel_registerName("graph"));
+
+	return graph != nil ? objc_getAssociatedObject(graph, &ub_output_key) : nil;
+}
 
 /*
  * Whether this is one of the pictures the device gives after a photograph's first (camera_device.c, STILL_PICTURES),
@@ -543,6 +556,8 @@ frame_coord_render(id self, __unused SEL sel, void *sample_buffer, id input)
 	if (extra_picture(sample_buffer)) {
 		return;
 	}
+	id ub_output = ub_output_of(self);
+
 	if (ub_output != nil) {
 		say("hakios: cameracaptured: FrameCoord -> ub_output=%p (direct to StillImageScaler/PhotoEncoder)\n", (void *)ub_output);
 		((void (*)(id, SEL, void *))objc_msgSend)(ub_output, sel_registerName("emitSampleBuffer:"), sample_buffer);
@@ -1341,8 +1356,7 @@ graph_connect(id self, SEL sel, id output, id input, id stage)
 		return YES;
 	}
 	if (strcmp(oc, "BWUBNode") == 0 && strcmp(ic, "BWStillImageScalerNode") == 0) {
-		ub_output = output;
-		say("hakios: cameracaptured: saved ub_output=%p (BWUBNode -> BWStillImageScalerNode)\n", (void *)ub_output);
+		objc_setAssociatedObject(self, &ub_output_key, output, OBJC_ASSOCIATION_RETAIN);
 	}
 	return original_graph_connect(self, sel, output, input, stage);
 }
