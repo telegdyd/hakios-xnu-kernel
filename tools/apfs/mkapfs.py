@@ -65,6 +65,7 @@ DECMPFS_MAGIC = 0x636d7066              # 'cmpf'
 DECMPFS_ZLIB_ATTR, DECMPFS_ZLIB_RSRC = 3, 4
 XATTR_MAX_EMBEDDED = 3804               # the most an attribute's value can hold in its record
 PIECE = 65536
+LEVEL = 6                               # zlib's: 9 took twice the time for 0.2 % less (Darwin 27's system image)
 TASK, TASK_FILES = 64 * PIECE, 256      # what one compression task takes: bytes (whole pieces) and files at most
 
 SM_BITMAP_XID_OFF = 0x150               # (apfsprogs' mkapfs: from a test image)
@@ -530,7 +531,7 @@ def compressed_parts(task):
         pieces = []
         for i in range(0, length, PIECE):
             chunk = content[i:i + PIECE]
-            z = zlib.compress(chunk, 9)
+            z = zlib.compress(chunk, LEVEL)
             whole = at == 0 and length <= PIECE and 16 + len(z) <= XATTR_MAX_EMBEDDED
             pieces.append(z if whole or len(z) < len(chunk) else b'\xff' + chunk)
         out.append(pieces)
