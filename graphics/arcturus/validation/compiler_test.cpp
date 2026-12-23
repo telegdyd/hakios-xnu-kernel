@@ -1173,6 +1173,27 @@ TEST(a_kernel_packing_halves_into_bytes_compiles) {
     if (k == nullptr) std::printf("       %s\n", why.c_str());
 }
 
+// a buffer the kernel only reads is told from one it writes, whatever the function constant that closes the read says:
+// the dispatch takes it unbound (compute.cpp), as Espresso's convolutions without a bias leave it
+TEST(a_kernel_says_which_of_its_buffers_it_only_reads) {
+    if (!hasCompiler()) return;
+    std::vector<uint8_t> bc = bitcodeOf("bias_id");
+    CHECK(!bc.empty());
+    if (bc.empty()) return;
+    for (uint64_t bias : {0, 1}) {
+        std::string why;
+        auto k = compileAir(bc.data(), bc.size(), &why, {FunctionConstant{0, bias}});
+        CHECK(k != nullptr);
+        if (k == nullptr) {
+            std::printf("       %s\n", why.c_str());
+            continue;
+        }
+        CHECK_EQ(k->kernel.numSsbos, 2u);
+        CHECK_EQ(k->kernel.ssboUndeclared, 0u);
+        CHECK_EQ(k->kernel.ssboReadOnly, 2u);
+    }
+}
+
 // a pointer split into a phi per path, each undef over the other's edge (MPS's cnnConvArray_*, which took mediaserverd
 // down): the undef is no resource of its own, so the phi is its one defined operand; the probe runs it on the GPU.
 TEST(a_kernel_whose_pointer_phis_are_undef_over_an_edge_compiles) {

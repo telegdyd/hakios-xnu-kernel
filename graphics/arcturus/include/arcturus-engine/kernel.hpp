@@ -176,6 +176,10 @@ struct Kernel {
     // Nothing bound there is no refusal: the dispatch puts its hole descriptor in it. Last, and zero when a fixture
     // written before it leaves it out: every slot the kernel's.
     uint32_t ssboUndeclared = 0;
+    // The ones under which it declares a device buffer it only reads (`device const T *`). A pipeline whose function
+    // constants close the read leaves such a buffer unbound (a convolution without a bias), and that is no refusal
+    // either: the hole descriptor reads as zeros. A buffer the kernel writes is still refused when nothing is bound.
+    uint32_t ssboReadOnly = 0;
 };
 
 } // namespace arcturus::engine

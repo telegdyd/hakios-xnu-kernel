@@ -989,6 +989,17 @@ TEST(a_buffer_slot_the_kernel_declares_nothing_under_gets_a_hole_and_a_declared_
     }
     // the result's slot, which the kernel declares, left unbound: refused by name, as before
     CHECK(has(refused(r, k, bind({}, {in.get()}, {&smp})), "luma_like: no buffer bound at index 2"));
+    // a buffer it declares and only reads, left unbound (a convolution without a bias): the hole descriptor too, and the
+    // one it writes is refused as before
+    k.ssboUndeclared = 0x1;
+    k.ssboReadOnly = 0x2;
+    {
+        Encoded e2(r, k, kGroups8x4, kLocal8x8, bind({Binding{nullptr, 0}, Binding{nullptr, 0}, Binding{out.get(), 0}}, {in.get()}, {&smp}));
+        CHECK(e2.ok);
+        if (!e2.ok) std::fprintf(stderr, "       %s\n", e2.error.c_str());
+    }
+    CHECK(has(refused(r, k, bind({}, {in.get()}, {&smp})), "luma_like: no buffer bound at index 2"));
+    k.ssboReadOnly = 0;
     // and a kernel made by hand, which says nothing of its slots, has every one of them its own
     k.ssboUndeclared = 0;
     CHECK(has(refused(r, k, bind({Binding{nullptr, 0}, Binding{nullptr, 0}, Binding{out.get(), 0}}, {in.get()}, {&smp})),

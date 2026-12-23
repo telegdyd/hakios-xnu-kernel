@@ -1430,12 +1430,17 @@ bool fillKernel(Translation& t, const KernelHome& out, uint32_t highestSampler, 
     k.numUbos = cs->num_ubos;
     k.numSsbos = v->num_ssbos;
     k.ssboUndeclared = 0;
+    k.ssboReadOnly = 0;
     for (uint32_t slot = 0; slot < k.numSsbos && slot < 32; slot++) {
-        bool declared = false;
+        bool declared = false, written = false;
         for (unsigned i = 0; i < t.info.num_resources; i++) {
-            declared |= t.info.resources[i].kind == AIR_RESOURCE_DEVICE_BUFFER && t.info.resources[i].index == slot;
+            const air_resource& r = t.info.resources[i];
+            if (r.kind != AIR_RESOURCE_DEVICE_BUFFER || r.index != slot) continue;
+            declared = true;
+            written |= r.write || r.ir_write;
         }
         if (!declared) k.ssboUndeclared |= 1u << slot;
+        else if (!written) k.ssboReadOnly |= 1u << slot;
     }
     k.numIbos = v->num_ibos;
     k.numSamp = numSamp;
