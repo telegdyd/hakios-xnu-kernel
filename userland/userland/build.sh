@@ -346,6 +346,7 @@ if [ -d $DARWIN_FW/rootfs/usr/lib ]; then
 		$DYN -O2 -dynamiclib -install_name /hakios/lib/libhakios-media.dylib -framework CoreFoundation -framework CoreMedia \
 			-framework CoreVideo -framework IOSurface -lobjc \
 			-o obj/libhakios-media.dylib src/inject_media.c ../../components/camera/src/camera_device.c ../../components/camera/src/camera_isp.c \
+			../../components/camera/src/camera_still.c \
 			../../components/camera/src/camera_merge.c
 		# ... and inside appstored (STOREFRONT=1), which answers with a storefront and watches for a bag
 		# request being built (../../components/apple-id/first-generation/inject_store.c)

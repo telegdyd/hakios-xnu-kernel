@@ -140,6 +140,19 @@ struct hakios_camera_read {
 
 #define HAKIOS_CAMERA_READ _IOWR('C', 1, struct hakios_camera_read)
 
+/*
+ * (camera-sm8450) One of the last few frames again, read before or not, by its sequence: its header and, unless raw is 0, its
+ * RAW10. Some six are kept (HAKIOS_CAMERA_PAST_FRAMES at the least). ENOENT: it is gone, or there was none.
+ */
+struct hakios_camera_past {
+	uint64_t        sequence;
+	uint64_t        header;         /* user pointer to struct hakios_camera_frame, its picture 0 x 0 */
+	uint64_t        raw;
+	uint32_t        header_size, raw_size;
+};
+#define HAKIOS_CAMERA_PAST _IOW('C', 3, struct hakios_camera_past)
+#define HAKIOS_CAMERA_PAST_FRAMES 5
+
 /* (the kernel and the Darwin side are built apart: what they exchange keeps its size, or both change together) */
 _Static_assert(sizeof(struct hakios_camera_frame) == 168, "a frame's header is 168 bytes");
 _Static_assert(sizeof(struct hakios_camera_command) == 24, "a command is 24 bytes");

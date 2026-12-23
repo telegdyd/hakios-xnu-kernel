@@ -768,6 +768,7 @@ static void *test_dlsym(void *handle, const char *name);
 #pragma clang diagnostic ignored "-Wmissing-field-initializers"
 #include "../components/camera/src/camera_isp.c"
 #include "../components/camera/src/camera_merge.c"
+#include "../components/camera/src/camera_still.c"
 #include "../components/camera/src/camera_device.c"
 #pragma clang diagnostic pop
 #undef malloc

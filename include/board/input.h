@@ -200,6 +200,8 @@ void hakios_cam_probe_init(void);      /* boot-arg cam=5 (or cam_probe=N): the c
 void hakios_iris_probe_init(uint32_t level);
 void hakios_icp_probe_init(uint32_t level);
 void hakios_icp_service_init(void);    /* icp=1 with cam=5: /dev/hakios-icp, Camera.app's stills through BPS and IPE */
+void hakios_icp_camera_begin(void);    /* the camera's power and clocks are about to change: the ICP's firmware is down ... */
+void hakios_icp_camera_end(void);      /* ... until this */
 /* ... and what they ask of RPMh (board/soc_sleep.c) */
 bool hakios_cam_rails_ready(void);
 struct hakios_cam_rail {

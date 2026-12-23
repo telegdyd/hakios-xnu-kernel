@@ -59,6 +59,7 @@
 #endif
 #include "camera_isp.h"
 #include "camera_merge.h"
+#include "camera_still.h"
 #include "camera_tap.h"
 
 void hakios_camera_say(const char *format, ...) __attribute__((format(printf, 1, 2)));
@@ -649,6 +650,7 @@ struct stream {
 	CFDictionaryRef metadata;       /* the last frame's (frame_metadata()), for a buffer that has none of its own */
 	pthread_mutex_t metadata_lock;  /* (not `lock': AddAttachmentsToSampleBuffer may come while a frame is given out) */
 	unsigned        stills_wanted;  /* photographs asked for by StillImageCaptureNow, not yet given */
+	uint64_t        shutter;        /* when the last of them was, on mach_absolute_time()'s clock */
 	unsigned        flash_stills;   /* ... asked for with the flash: held back while it lights the scene (see flash_frame()) */
 	int             flash_mode;     /* FlashMode, as the capture device sets it for a photograph: FLASH_OFF, _ON, _AUTO */
 	uint32_t        torch_level;    /* TorchLevel, in thousandths: what the LED goes back to after a photograph's flash */
@@ -1074,6 +1076,7 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 			s->flash_stills += STILL_PICTURES;
 		} else {
 			s->stills_wanted += STILL_PICTURES;
+			s->shutter = mach_absolute_time();
 		}
 		unsigned wanted = s->stills_wanted, held = s->flash_stills;
 		pthread_mutex_unlock(&s->lock);
@@ -1227,8 +1230,9 @@ static float colour_temperature(const struct isp *isp);
 
 /*
  * The photograph through the camera ISP's BPS and IPE (/dev/hakios-icp, CONFIG_ICP): the shutter frame's RAW10 in,
- * the IPE's 4000 x 3008 NV12 back, with live digital gain, AWB gains, and (when tuned) interpolated CCM patched into
- * BPS's CDM list. NULL when the kernel has no such service or this one failed: the IFE's own still is given then.
+ * the IPE's 4000 x 3008 NV12 back, with live digital gain, AWB gains, the tuning's lens shading and (when tuned) its
+ * interpolated CCM patched into BPS's programs. False when the kernel has no such service or this one failed: the processors
+ * draw it then.
  */
 struct icp_raw_header {
 	char magic[8];
@@ -1236,13 +1240,23 @@ struct icp_raw_header {
 	uint32_t digital_gain_q12, wb_r_q12, wb_g_q12, wb_b_q12;
 	int16_t ccm_q7[9];
 	int16_t pad;
+	uint16_t shading[4][ICP_SHADING_H][ICP_SHADING_W];
 };
 #define ICP_IQ_GAINS        (1u << 0)
 #define ICP_IQ_CCM          (1u << 1)
+#define ICP_IQ_SHADING      (1u << 2)
 struct icp_nv12_header {
 	char magic[8];
 	uint32_t width, height, stride, luma, chroma, reserved[3];
 };
+/* its firmware stays up while this is open: from the camera's start or the first photograph to some seconds after the last */
+struct icp {
+	int             fd;             /* -1: closed */
+	uint8_t         *laid;          /* the frame as BPS takes it */
+	uint8_t         *image;         /* the header and the IPE's picture */
+};
+#define ICP_IDLE_SECONDS    10
+#define ICP_IMAGE_BYTES     (sizeof(struct icp_nv12_header) + (size_t)4032 * ICP_HEIGHT * 3 / 2)
 static bool icp_absent, preview_hw_iq, preview_from_shadow;
 static uint8_t *cpu_shadow;
 static size_t cpu_shadow_cap;
@@ -1256,20 +1270,58 @@ ccm_to_q7(float v)
 	return (int16_t)(q < -2048 ? -2048 : q > 2047 ? 2047 : q);
 }
 
-static const uint8_t *
-icp_still(const struct isp *isp, const struct hakios_camera_frame *f, const uint8_t *raw,
-    struct hakios_camera_frame *icp_f)
+static double still_ms(uint64_t since);
+static void still_each(size_t n, void *context, void (*run)(void *, size_t));
+
+static void
+icp_close(struct icp *icp)
 {
-	static uint8_t *image;
-	static size_t capacity;
-	if (icp_absent || f->format != 1 || f->width != 4000 || f->height != 3008) {
-		return NULL;
+	if (icp->fd >= 0) {
+		(void)close(icp->fd);
+		icp->fd = -1;
 	}
-	int fd = open("/dev/hakios-icp", O_RDWR);
-	if (fd < 0) {
+	free(icp->laid);
+	free(icp->image);
+	icp->laid = icp->image = NULL;
+}
+
+static bool
+icp_open(struct icp *icp)
+{
+	if (icp->fd < 0 && !icp_absent && (icp->fd = open("/dev/hakios-icp", O_RDWR)) < 0) {
 		icp_absent = errno == ENOENT;
-		say("the photograph: no ICP (%s), the IFE's still instead", strerror(errno));
-		return NULL;
+		say("the photograph: no ICP (%s)", strerror(errno));
+	}
+	if (icp->fd >= 0 && icp->laid == NULL) {
+		icp->laid = malloc((size_t)ICP_STRIDE * ICP_HEIGHT);
+	}
+	if (icp->fd >= 0 && icp->image == NULL) {
+		icp->image = malloc(ICP_IMAGE_BYTES);
+	}
+	return icp->fd >= 0 && icp->laid != NULL && icp->image != NULL;
+}
+
+/* the firmware up before a photograph wants it */
+static void
+icp_warm(struct icp *icp)
+{
+	const struct icp_raw_header h = { .magic = "ICPRAW12" };
+	const uint64_t began = mach_absolute_time();
+
+	if (icp_open(icp) && write(icp->fd, &h, offsetof(struct icp_raw_header, digital_gain_q12)) > 0) {
+		say("the photograph: ICP ready in %.0f ms", still_ms(began));
+	}
+}
+
+/* the frame as a picture, STILL_WIDTH by STILL_HEIGHT NV12, in out */
+static bool
+icp_still(struct icp *icp, const struct isp *isp, const struct hakios_camera_frame *f, const uint8_t *raw, uint8_t *out,
+    uint32_t width, uint32_t height)
+{
+	struct icp_place place;
+
+	if (!icp_place(f, &place) || !icp_open(icp)) {
+		return false;
 	}
 	struct isp_params params = {
 		.sequence = f->sequence,
@@ -1285,14 +1337,13 @@ icp_still(const struct isp *isp, const struct hakios_camera_frame *f, const uint
 	    (unsigned long long)params.sequence, params.exposure_lines, params.analog_gain, params.gain_unity,
 	    params.digital_gain, params.wb[0], params.wb[1], params.wb[2], params.cct,
 	    isp->tuning != NULL ? " (tuned CCM)" : "");
-	uint64_t began = mach_absolute_time();
 	float dg = params.digital_gain > 0.25f ? (params.digital_gain < 15.999f ? params.digital_gain : 15.999f) : 0.25f;
 	float wr = params.wb[0] > 0.5f ? (params.wb[0] < 7.999f ? params.wb[0] : 7.999f) : 0.5f;
 	float wg = params.wb[1] > 0.5f ? (params.wb[1] < 7.999f ? params.wb[1] : 7.999f) : 0.5f;
 	float wb = params.wb[2] > 0.5f ? (params.wb[2] < 7.999f ? params.wb[2] : 7.999f) : 0.5f;
 	struct icp_raw_header h = {
-		"ICPRAW11", f->width, f->height, f->stride,
-		ICP_IQ_GAINS | (isp->tuning != NULL ? ICP_IQ_CCM : 0u),
+		"ICPRAW12", ICP_WIDTH, ICP_HEIGHT, ICP_STRIDE,
+		ICP_IQ_GAINS | ICP_IQ_SHADING | (isp->tuning != NULL ? ICP_IQ_CCM : 0u),
 		(uint32_t)(dg * 4096.0f + 0.5f),
 		(uint32_t)(wr * 4096.0f + 0.5f),
 		(uint32_t)(wg * 4096.0f + 0.5f),
@@ -1304,40 +1355,48 @@ icp_still(const struct isp *isp, const struct hakios_camera_frame *f, const uint
 		},
 		0,
 	};
-	struct iovec iov[2] = { { &h, sizeof(h) }, { (void *)raw, (size_t)f->stride * f->height } };
-	ssize_t wrote = writev(fd, iov, 2);
-	const uint8_t *planes = NULL;
-	if (wrote < 0) {
-		say("the photograph: ICP failed (%s), the IFE's still instead", strerror(errno));
-	} else {
-		size_t want = sizeof(struct icp_nv12_header) + (size_t)4032 * 3008 * 3 / 2;
-		if (capacity < want) {
-			free(image);
-			image = malloc(want);
-			capacity = image ? want : 0;
-		}
-		ssize_t got = image ? pread(fd, image, capacity, 0) : -1;
-		const struct icp_nv12_header *n = (const void *)image;
-		if (got >= (ssize_t)sizeof(*n) && memcmp(n->magic, "NV12BPS1", 8) == 0 && n->width == f->width &&
-		    n->height == f->height && n->stride >= n->width &&
-		    (size_t)got >= sizeof(*n) + (size_t)n->luma + n->chroma && n->luma == n->stride * n->height &&
-		    n->chroma == n->stride * (n->height / 2)) {
-			*icp_f = *f;
-			icp_f->preview_width = n->width;
-			icp_f->preview_height = n->height;
-			icp_f->preview_stride = n->stride;
-			planes = image + sizeof(*n);
-			static mach_timebase_info_data_t tb;
-			if (tb.denom == 0) {
-				mach_timebase_info(&tb);
-			}
-			say("the photograph: ICP BPS and IPE in %.0f ms", (double)(mach_absolute_time() - began) * tb.numer / tb.denom / 1e6);
-		} else {
-			say("the photograph: ICP image unreadable (%zd bytes), the IFE's still instead", got);
-		}
+	const uint64_t began = mach_absolute_time();
+
+	icp_shading(isp, f, &place, h.shading);
+	icp_lay(f, &place, raw, icp->laid, still_each);
+	const double laid = still_ms(began);
+	struct iovec iov[2] = { { &h, sizeof(h) }, { icp->laid, (size_t)ICP_STRIDE * ICP_HEIGHT } };
+
+	if (writev(icp->fd, iov, 2) < 0) {
+		say("the photograph: ICP failed (%s)", strerror(errno));
+		icp_close(icp);
+		return false;
 	}
-	close(fd);
-	return planes;
+	const double processed = still_ms(began);
+	const ssize_t got = pread(icp->fd, icp->image, ICP_IMAGE_BYTES, 0);
+	const struct icp_nv12_header *n = (const void *)icp->image;
+
+	if (got < (ssize_t)sizeof(*n) || memcmp(n->magic, "NV12BPS1", 8) != 0 || n->width != ICP_WIDTH || n->height != ICP_HEIGHT ||
+	    n->stride < n->width || (size_t)got < sizeof(*n) + (size_t)n->luma + n->chroma || n->luma != n->stride * n->height ||
+	    n->chroma != n->stride * (n->height / 2)) {
+		say("the photograph: ICP image unreadable (%zd bytes)", got);
+		return false;
+	}
+	const double read = still_ms(began);
+	/* the sensor's part of it, and of that the middle of the picture's shape */
+	uint32_t w = place.width, high = place.height;
+
+	if ((uint64_t)w * height > (uint64_t)high * width) {
+		w = (uint32_t)((uint64_t)high * width / height) & ~3u;
+	} else {
+		high = (uint32_t)((uint64_t)w * height / width) & ~3u;
+	}
+	const uint32_t x = place.x + ((place.width - w) / 2 & ~1u), y = place.y + ((place.height - high) / 2 & ~1u);
+	const uint8_t *planes = icp->image + sizeof(*n);
+	const struct nv12_part part = { planes + (size_t)y * n->stride + x, planes + n->luma + (size_t)(y / 2) * n->stride + x,
+		n->stride, w, high };
+
+	if (!nv12_scale(&part, out, out + (size_t)width * height, width, width, height, still_each)) {
+		return false;
+	}
+	say("the photograph: ICP BPS and IPE in %.0f ms, of %ux%u (laid in %.1f, processed in %.1f, read in %.1f, scaled in %.1f)",
+	    still_ms(began), w, high, laid, processed - laid, read - processed, still_ms(began) - read);
+	return true;
 }
 
 struct render_job {
@@ -2974,7 +3033,15 @@ struct still_job {
 	pthread_cond_t  changed;
 	pthread_t       thread;
 	bool            started, busy, quit;
-	bool            failed;         /* the ICP gave no picture: the worker gives what is still wanted */
+	bool            failed;         /* no picture could be made: the worker gives what is still wanted */
+	bool            warm;           /* the ICP's firmware wanted up */
+	bool            missed;         /* the frames from before the shutter were gone: those after it, for this photograph */
+	int             device;         /* the camera, for those frames */
+	uint64_t        past[MERGE_MAX]; /* their sequences, the picture's own first ... */
+	int             pasts;          /* ... and how many are to be fetched (0: none) */
+	bool            whole;          /* ... with which the photograph is complete */
+	uint64_t        shutter;
+	struct icp      up;             /* the thread's */
 	bool            icp;            /* the frame in hand is for the ICP; else for the processors */
 	bool            again;          /* the last picture once more, for a later frame */
 	struct isp      isp;
@@ -2989,8 +3056,8 @@ struct still_job {
 	int             darks;
 	uint32_t        dark_lines, dark_gain; /* ... of this exposure, 0: none asked for ... */
 	bool            dark_over;      /* ... or no more of them: the exposure is asked back */
-	uint8_t         *drawn;         /* the processors' picture */
-	const uint8_t   *made;          /* the last picture's NV12 (the ICP's, or drawn), none: NULL ... */
+	uint8_t         *drawn;         /* the picture's memory */
+	const uint8_t   *made;          /* the last picture's NV12, none: NULL ... */
 	struct hakios_camera_frame made_f; /* ... its shape and its frame ... */
 	struct isp      made_isp;       /* ... and how it is to be cropped and turned still */
 	struct stream   *to[2];         /* the streams that want it, and the frame's metadata for each */
@@ -3093,10 +3160,6 @@ still_make(struct still_job *j)
 	still_drop_more(j);
 	j->made_isp = j->isp;
 	j->isp.zoom = 1;                /* (the whole of the sensor; made_isp keeps the zoom for deliver()) */
-	if (j->icp) {
-		j->made = icp_still(&j->isp, &j->frame, j->raw, &j->made_f);
-		return j->made != NULL;
-	}
 	j->made = NULL;
 	if (j->drawn == NULL && (j->drawn = malloc((size_t)STILL_WIDTH * STILL_HEIGHT * 3 / 2)) == NULL) {
 		say("the photograph: no memory to draw it in, given with the frames");
@@ -3104,9 +3167,11 @@ still_make(struct still_job *j)
 	}
 	uint64_t began = mach_absolute_time();
 
-	dispatch_apply_f(24, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), j, still_piece);
-	say("the photograph: drawn by the processors in %.0f ms", still_ms(began));
-	j->made_isp.turned = false;
+	if (!j->icp || !icp_still(&j->up, &j->isp, &j->frame, j->raw, j->drawn, STILL_WIDTH, STILL_HEIGHT)) {
+		dispatch_apply_f(24, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), j, still_piece);
+		say("the photograph: drawn by the processors in %.0f ms", still_ms(began));
+		j->made_isp.turned = false;
+	}
 	j->made_isp.digital = 1;
 	j->made_f = j->frame;
 	j->made_f.preview_width = j->made_f.preview_stride = STILL_WIDTH;
@@ -3131,10 +3196,46 @@ still_give(struct still_job *j, int i)
 		/* (one dropped -- no buffer free -- is wanted still) */
 		if (deliver(s, out, &j->made_isp, &j->made_f, j->raw, j->made, j->icp, true, j->metadata[i])) {
 			s->stills_wanted--;
-			say("the photograph is given (%llu so far, %s)", (unsigned long long)++s->stills_given, s->camera->name);
+			say("the photograph is given (%llu so far, %s), %.0f ms after the shutter", (unsigned long long)++s->stills_given,
+			    s->camera->name, still_ms(j->shutter));
 		}
 	}
 	pthread_mutex_unlock(&s->lock);
+}
+
+/* the kernel's frame of this sequence, if it has it yet: its header, and its RAW10 with raw */
+static bool
+still_past_read(int device, uint64_t sequence, struct hakios_camera_frame *f, uint8_t *raw, size_t bytes)
+{
+	const struct hakios_camera_past r = { .sequence = sequence, .header = (uintptr_t)f, .raw = (uintptr_t)raw,
+	    .header_size = sizeof(*f), .raw_size = (uint32_t)bytes };
+
+	return ioctl(device, HAKIOS_CAMERA_PAST, &r) == 0;
+}
+
+/* the frames from before the shutter into raw and more: false if the picture's own is gone */
+static bool
+still_fetch(struct still_job *j)
+{
+	const size_t bytes = (size_t)j->frame.stride * j->frame.height;
+	const uint64_t began = mach_absolute_time();
+	struct hakios_camera_frame f;
+
+	j->have = 0;
+	if (!still_past_read(j->device, j->past[0], &f, j->raw, bytes)) {
+		return false;
+	}
+	j->have = 1;
+	/* (the oldest first, which goes soonest) */
+	for (int i = j->pasts - 1; i > 0; i--) {
+		uint8_t **more = &j->more[j->have - 1];
+
+		if ((*more != NULL || (*more = malloc(bytes)) != NULL) && still_past_read(j->device, j->past[i], &f, *more, bytes)) {
+			j->have++;
+		}
+	}
+	say("the photograph: %d of %d frames from before the shutter in %.1f ms", j->have, j->pasts, still_ms(began));
+	return true;
 }
 
 static void *
@@ -3146,14 +3247,47 @@ still_thread(void *context)
 	pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
 	pthread_mutex_lock(&j->lock);
 	for (;;) {
-		while (!j->busy && !j->quit) {
-			pthread_cond_wait(&j->changed, &j->lock);
+		while (!j->busy && !j->quit && !j->warm) {
+			struct timespec until;
+
+			if (j->up.fd < 0) {
+				pthread_cond_wait(&j->changed, &j->lock);
+				continue;
+			}
+			clock_gettime(CLOCK_REALTIME, &until);
+			until.tv_sec += ICP_IDLE_SECONDS;
+			if (pthread_cond_timedwait(&j->changed, &j->lock, &until) == ETIMEDOUT && !j->busy && !j->warm) {
+				pthread_mutex_unlock(&j->lock);
+				icp_close(&j->up);
+				pthread_mutex_lock(&j->lock);
+			}
+		}
+		if (j->quit && !j->busy) {
+			break;
 		}
 		if (!j->busy) {
-			break;
+			j->warm = false;
+			pthread_mutex_unlock(&j->lock);
+			icp_warm(&j->up);
+			pthread_mutex_lock(&j->lock);
+			continue;
 		}
 		pthread_mutex_unlock(&j->lock);
 
+		if (j->pasts > 0) {
+			const bool fetched = still_fetch(j);
+
+			j->pasts = 0;
+			if (!fetched || !j->whole) {
+				/* (the worker goes on: with the frames after the shutter, or the darker ones) */
+				pthread_mutex_lock(&j->lock);
+				j->missed = !fetched;
+				j->passed = j->have;
+				j->busy = false;
+				pthread_cond_broadcast(&j->changed);
+				continue;
+			}
+		}
 		const bool made = j->again || still_make(j);
 		for (int i = 0; i < 2; i++) {
 			if (made && j->to[i] != NULL) {
@@ -3171,6 +3305,7 @@ still_thread(void *context)
 		pthread_cond_broadcast(&j->changed);
 	}
 	pthread_mutex_unlock(&j->lock);
+	icp_close(&j->up);
 	return NULL;
 }
 
@@ -3284,6 +3419,117 @@ still_dark_frame(struct still_job *j, int device, const struct hakios_camera_fra
 	return true;
 }
 
+static void
+still_start(struct still_job *j)
+{
+	if (!j->started) {
+		j->started = pthread_create(&j->thread, NULL, still_thread, j) == 0;
+	}
+}
+
+/* a photograph may come: the ICP's firmware up for it */
+static void
+still_warm(struct still_job *j)
+{
+	still_start(j);
+	pthread_mutex_lock(&j->lock);
+	j->warm = true;
+	pthread_cond_broadcast(&j->changed);
+	pthread_mutex_unlock(&j->lock);
+}
+
+/* to whom the thread is to give the picture */
+static void
+still_for(struct still_job *j, struct stream *const to[2], const CFDictionaryRef metadata[2])
+{
+	for (int i = 0; i < 2; i++) {
+		j->to[i] = to[i];
+		j->metadata[i] = to[i] != NULL && metadata[i] != NULL ? CFRetain(metadata[i]) : NULL;
+	}
+}
+
+/* a frame's exposure as light: its time by its gain */
+static float
+still_light(const struct hakios_camera_frame *f)
+{
+	return (float)f->exposure_lines * f->gain;
+}
+
+/*
+ * The photograph begun with the frames the kernel still has: the last one done when the shutter was pressed is the picture,
+ * those before it (and those since) of the same exposure and focus take its noise away, up to `burst' of them. The thread
+ * fetches them; if they are enough and no darker ones are to come it goes on by itself. f: the newest frame. False: there is
+ * none (gone, or of another exposure than now), or no memory; the photograph is of the frames to come.
+ */
+static bool
+still_past(struct still_job *j, int device, const struct isp *isp, const struct hakios_camera_frame *f, uint64_t shutter, bool icp,
+    int burst, bool dark, struct stream *const to[2], const CFDictionaryRef metadata[2])
+{
+	const size_t bytes = (size_t)f->stride * f->height;
+	struct hakios_camera_frame h[MERGE_MAX], *of = NULL;
+	int n = 0, pasts = 0;
+
+	for (uint64_t at = f->sequence; at > 0 && at + MERGE_MAX > f->sequence && n < MERGE_MAX; at--) {
+		if (still_past_read(device, at, &h[n], NULL, 0) && h[n].sensor == f->sensor && h[n].stride == f->stride &&
+		    h[n].width == f->width && h[n].height == f->height) {
+			/* (not one of the last photograph's darker frames, nor one from before the exposure found the scene) */
+			const float light = still_light(&h[n]) / still_light(f);
+
+			if (light > 0.7f && light < 1.4f) {
+				of = of == NULL && h[n].time <= shutter ? &h[n] : of;
+				n++;
+			}
+		}
+	}
+	if (of == NULL) {
+		return false;
+	}
+	if (j->capacity < bytes) {
+		free(j->raw);
+		j->raw = malloc(bytes);
+		j->capacity = j->raw != NULL ? bytes : 0;
+	}
+	still_start(j);
+	if (j->raw == NULL || !j->started) {
+		return false;
+	}
+	j->past[pasts++] = of->sequence;
+	/* (from the picture's own back in time, then those since) */
+	for (int pass = 0; pass < 2; pass++) {
+		for (int i = 0; i < n; i++) {
+			const bool older = &h[i] > of;
+
+			if (&h[i] != of && older == (pass == 0) && pasts < burst && h[i].exposure_lines == of->exposure_lines &&
+			    h[i].gain == of->gain && h[i].focus == of->focus) {
+				j->past[pasts++] = h[i].sequence;
+			}
+		}
+	}
+	j->isp = *isp;
+	j->frame = *of;
+	j->icp = icp;
+	j->burst = burst;
+	j->have = j->passed = 0;
+	j->dark_lines = 0;
+	j->again = false;
+	j->device = device;
+	j->shutter = shutter;
+	j->whole = !dark && pasts >= burst;
+	say("the photograph: frame %llu, done %.0f ms before the shutter, %d with it of %d wanted", (unsigned long long)of->sequence,
+	    still_ms(of->time) - still_ms(shutter), pasts, burst);
+	if (j->whole) {
+		j->frame.sequence = f->sequence;
+		j->frame.time = f->time;
+		still_for(j, to, metadata);
+	}
+	pthread_mutex_lock(&j->lock);
+	j->pasts = pasts;
+	j->busy = true;
+	pthread_cond_broadcast(&j->changed);
+	pthread_mutex_unlock(&j->lock);
+	return true;
+}
+
 /* a frame for the thread, which has none in hand (still_busy()) */
 static void
 still_submit(struct still_job *j, const struct isp *isp, const struct hakios_camera_frame *f, const uint8_t *raw,
@@ -3315,9 +3561,7 @@ still_submit(struct still_job *j, const struct isp *isp, const struct hakios_cam
 		j->raw = malloc(bytes);
 		j->capacity = j->raw != NULL ? bytes : 0;
 	}
-	if (!j->started && j->raw != NULL) {
-		j->started = pthread_create(&j->thread, NULL, still_thread, j) == 0;
-	}
+	still_start(j);
 	pthread_mutex_lock(&j->lock);
 	if (j->raw == NULL || !j->started) {
 		say("the photograph: no memory or thread for it, given with the frames");
@@ -3349,10 +3593,7 @@ give:
 		j->frame.sequence = f->sequence;
 		j->frame.time = f->time;
 	}
-	for (int i = 0; i < 2; i++) {
-		j->to[i] = to[i];
-		j->metadata[i] = to[i] != NULL && metadata[i] != NULL ? CFRetain(metadata[i]) : NULL;
-	}
+	still_for(j, to, metadata);
 	j->busy = true;
 	pthread_cond_broadcast(&j->changed);
 	pthread_mutex_unlock(&j->lock);
@@ -3699,7 +3940,9 @@ worker(void *context)
 	struct flash flash = { .fd = -1 };
 	struct direct direct = { 0 };
 	CVPixelBufferRef taken[2] = { NULL, NULL };     /* the graph's buffers that the frame in hand was written into */
-	struct still_job still_job = { .lock = PTHREAD_MUTEX_INITIALIZER, .changed = PTHREAD_COND_INITIALIZER };
+	struct still_job still_job = { .lock = PTHREAD_MUTEX_INITIALIZER, .changed = PTHREAD_COND_INITIALIZER,
+	    .up = { .fd = -1 } };
+	bool warmed = false;                    /* the ICP asked up for the sensor in use */
 	int device = open(HAKIOS_CAMERA_DEVICE, O_RDWR), failures = 0, faults = 0;
 
 	pthread_setname_np("hakios-camera");
@@ -3815,7 +4058,8 @@ worker(void *context)
 		 * sensor whose IFE gives no picture of its whole size, by the processors
 		 */
 		const bool icp_size = head.width == 4000 && head.height == 3008;
-		const bool icp_stills = icp_size && !icp_absent && !active->camera->front && head.format == 1;
+		struct icp_place icp_at;
+		const bool icp_stills = !icp_absent && icp_place(&head, &icp_at);
 		const bool beside = !still_failed(&still_job) && (icp_stills || (!icp_size));
 		const unsigned ife_stills = beside ? 0 : stills_now;
 		pthread_mutex_lock(&s->controls_lock);
@@ -3836,8 +4080,11 @@ worker(void *context)
 		}
 		const float shown_now = effective_zoom(active, co_running);
 		pthread_mutex_lock(&active->lock);
-		const bool viewing = direct_offer(&direct, active, device, &head,
-		    head.sensor == sensor_tele && sensor_tele != HAKIOS_CAMERA_NONE ? tele_zoom(&head, shown_now) : shown_now, shown_now,
+		/* (a photograph has the middle 4000 of the ultra-wide's 4080 pixels: the preview shows the same) */
+		const float inner = icp_stills && !active->out[0].video_range ?
+		    fmaxf(1, fminf(head.width, head.height * 4 / 3.0f) / fminf(icp_at.width, icp_at.height * 4 / 3.0f)) : 1;
+		const bool viewing = direct_offer(&direct, active, device, &head, inner *
+		    (head.sensor == sensor_tele && sensor_tele != HAKIOS_CAMERA_NONE ? tele_zoom(&head, shown_now) : shown_now), shown_now,
 		    !has_preview || !ife_iq.sent || !ioctl_read_ok || ife_stills > 0 || preview_using_raw || (prime && active->graph_frames < 30));
 		pthread_mutex_unlock(&active->lock);
 		if (viewing) {
@@ -4033,6 +4280,8 @@ worker(void *context)
 			tuned_for = f->sensor;
 			still_wait(&still_job);
 			still_job.dark_lines = 0;       /* (its exposure went with it) */
+			still_drop_more(&still_job);    /* (as did a photograph half gathered) */
+			warmed = false;
 			lux = -1;
 			cct = -1;
 			wb_age_ns = 0;
@@ -4198,16 +4447,20 @@ worker(void *context)
 		struct stream *other = co_running ? (active == s ? partner : s) : NULL;
 		flash_frame(&flash, active, other, f, exposure_settled);
 		unsigned wanted = stills_pending(active), other_wanted = other != NULL ? stills_pending(other) : 0;
+		if (!warmed && graph_now && !video && icp_stills && s->frames >= 15) {
+			warmed = true;
+			still_warm(&still_job);
+		}
 		if (wanted + other_wanted == 0 && !still_busy(&still_job)) {
 			/* (the next photograph tries the ICP again) */
 			pthread_mutex_lock(&still_job.lock);
-			still_job.failed = false;
+			still_job.failed = still_job.missed = false;
 			pthread_mutex_unlock(&still_job.lock);
 			/* (a photograph given up while its frames were gathered, or one that is done) */
 			still_dark_end(&still_job, device);
 			still_job.dark_lines = 0;
 			still_drop_more(&still_job);
-		} else if (beside && got_raw && wanted + other_wanted > 0 && !still_busy(&still_job)) {
+		} else if (beside && wanted + other_wanted > 0 && !still_busy(&still_job)) {
 			struct stream *to[2] = { wanted > 0 ? active : NULL, other_wanted > 0 ? other : NULL };
 			CFDictionaryRef md[2] = { metadata, to[1] == NULL ? NULL : frame_metadata(&isp, f, &st, other->port, ae_locked,
 			    af_locked, af.state >= AF_CLIMB, applied_bias, other->zoom) };
@@ -4224,9 +4477,25 @@ worker(void *context)
 			}
 			/* (two come anyway before a darker one can) */
 			burst = dark && burst < 3 ? 3 : burst;
-			still_submit(&still_job, &isp, f, raw, icp_stills, still_first(wanted) || still_first(other_wanted), burst, to, md);
-			if (dark && !still_busy(&still_job) && still_job.have == 1 && still_job.passed == 1) {
-				still_dark_ask(&still_job, device);
+			const bool first = still_first(wanted) || still_first(other_wanted);
+			struct stream *asker = wanted > 0 ? active : other;
+			pthread_mutex_lock(&asker->lock);
+			const uint64_t shutter = asker->shutter;
+			pthread_mutex_unlock(&asker->lock);
+			/* (with the flash the frames of before are not of its light) */
+			if (first && still_job.have == 0 && !still_job.missed && flash.lit_at == 0 &&
+			    still_past(&still_job, device, &isp, f, shutter, icp_stills, burst, dark, to, md)) {
+				if (dark) {
+					still_dark_ask(&still_job, device);
+				}
+			} else if (got_raw) {
+				if (first && still_job.have == 0) {
+					still_job.shutter = shutter;
+				}
+				still_submit(&still_job, &isp, f, raw, icp_stills, first, burst, to, md);
+				if (dark && !still_busy(&still_job) && still_job.have == 1 && still_job.passed == 1) {
+					still_dark_ask(&still_job, device);
+				}
 			}
 			if (md[1] != NULL) {
 				CFRelease(md[1]);
@@ -5306,6 +5575,7 @@ hakios_camera_trigger_uw_still(void)
 	struct stream *s = stream_of(all_streams[2]);
 	pthread_mutex_lock(&s->lock);
 	s->stills_wanted += STILL_PICTURES;
+	s->shutter = mach_absolute_time();
 	unsigned w = s->stills_wanted;
 	pthread_mutex_unlock(&s->lock);
 	say("stream: BackSuperWide still triggered (stills_wanted=%u)", w);

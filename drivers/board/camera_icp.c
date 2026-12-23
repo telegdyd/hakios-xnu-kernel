@@ -17,6 +17,7 @@
 #include <arm/caches_internal.h>
 #include <kern/clock.h>
 #include <kern/locks.h>
+#include <kern/sched_prim.h>
 #include <kern/thread.h>
 #include <libkern/libkern.h>
 #include <pexpert/pexpert.h>
@@ -253,6 +254,7 @@ static uint32_t icp_slow_ms; /* icp_slow=MS: pause after each line so the live U
 /* icp=1 with cam=5 (hakios_icp_service_init): Camera.app's stills, beside a live camera session. It leaves the CDM
  * streams and any clock source the camera already runs alone. */
 static bool icp_service;
+static bool icp_quiet;  /* (the service, once one photograph of a start is through: no line a message) */
 SYSCTL_INT(_kern_hakios, OID_AUTO, icp_probe, CTLFLAG_RD | CTLFLAG_LOCKED,
     &icp_result, 0, "camera ICP diagnostic: 0 pending, 1 pass, -1 failed, -2 teardown failed");
 
@@ -1098,18 +1100,34 @@ drain_debug(struct icp_probe *p)
 	}
 }
 
+static void
+hfi_pause(void)
+{
+	static char never;
+
+	if (!icp_service) {
+		delay(100);
+		return;
+	}
+	/* (a photograph's frames take 20 ms each: the processor is for others meanwhile) */
+	assert_wait_timeout((event_t)&never, THREAD_UNINT, 100, NSEC_PER_USEC);
+	(void)thread_block(THREAD_CONTINUE_NULL);
+}
+
 /* Wait for one message type; log what else arrives. */
 static bool
 hfi_wait(struct icp_probe *p, uint32_t wanted, uint32_t *packet, uint32_t capacity, unsigned timeout_ms)
 {
 	uint64_t start = mach_absolute_time();
-	for (unsigned waited = 0; waited < timeout_ms * 10; ++waited) {
+	uint64_t ns = 0;
+	while (ns < timeout_ms * (uint64_t)NSEC_PER_MSEC) {
 		uint32_t words;
 		while ((words = hfi_read(p, 1, packet, capacity)) != 0) {
-			uint64_t ns;
 			absolutetime_to_nanoseconds(mach_absolute_time() - start, &ns);
 			if (packet[1] == wanted) {
-				icp_log("icp_probe: message %#x, %u words, after %llu us\n", wanted, words, ns / 1000);
+				if (!icp_quiet) {
+					icp_log("icp_probe: message %#x, %u words, after %llu us\n", wanted, words, ns / 1000);
+				}
 				return true;
 			}
 			if (packet[1] == HFI_MSG_DEBUG) {
@@ -1122,7 +1140,8 @@ hfi_wait(struct icp_probe *p, uint32_t wanted, uint32_t *packet, uint32_t capaci
 				}
 			}
 		}
-		delay(100);
+		hfi_pause();
+		absolutetime_to_nanoseconds(mach_absolute_time() - start, &ns);
 	}
 	icp_log("icp_probe: no message %#x within %u ms\n", wanted, timeout_ms);
 	return false;
@@ -1822,7 +1841,7 @@ replay_ack(struct icp_probe *p, uint32_t wanted, uint32_t *packet, unsigned time
 	uint64_t ns;
 	absolutetime_to_nanoseconds(mach_absolute_time() - start, &ns);
 	*us = ns / 1000;
-	if (got) {
+	if (got && !icp_quiet) {
 		icp_log("icp_probe: replay: ack %#x after %llu us: %#x %#x %#x %#x %#x %#x %#x %#x %#x %#x\n", wanted, *us,
 		    packet[2], packet[3], packet[4], packet[5], packet[6], packet[7], packet[8], packet[9], packet[10],
 		    packet[11]);
@@ -1984,13 +2003,18 @@ replay_gdsc_hw(struct icp_probe *p, bool on)
 	replay_gdsc_hw_on = on;
 }
 
+static uint32_t replay_handles[REPLAY_HANDLES], replay_created; /* the firmware's, since it was started */
+
+/* What comes before the frames (setup: the firmware's handles and their mappings and pictures), and the frames, or either. */
 static bool
-replay_run(struct icp_probe *p, const char **step)
+replay_run(struct icp_probe *p, const char **step, bool setup, bool process)
 {
-	replay_gdsc_hw(p, true);
 	uint32_t packet[64], msg[256];
-	uint32_t handles[REPLAY_HANDLES] = { 0 }, created = 0, frames = 0, good = 0;
+	uint32_t *handles = replay_handles, created = setup ? 0 : replay_created, frames = 0, good = 0;
 	const uint8_t *q = replay.packets;
+	if (setup) {
+		replay_gdsc_hw(p, true);
+	}
 	for (uint32_t n = 0; n < replay.npackets; ++n) {
 		uint32_t length, flags;
 		if (q + 8 > replay.end) {
@@ -2005,6 +2029,9 @@ replay_run(struct icp_probe *p, const char **step)
 		q += 8 + ((length + 3) & ~3u);
 		uint32_t type = packet[1], index = (flags >> 8) & 0xffu;
 		uint64_t us;
+		if (flags & REPLAY_FRAME ? !process : !setup) {
+			continue;
+		}
 		if (index) {
 			if (index > created || index >= REPLAY_HANDLES || length < 40) {
 				icp_log("icp_probe: replay: packet %u wants handle %u of %u\n", n, index, created);
@@ -2022,6 +2049,7 @@ replay_run(struct icp_probe *p, const char **step)
 				return false;
 			}
 			handles[++created] = msg[3];
+			replay_created = created;
 			icp_log("icp_probe: replay: handle %u (type %u) is %#x\n", created, packet[2], msg[3]);
 		} else if (type == HFI_CMD_ASYNC_DIR || type == HFI_CMD_ASYNC_IND) {
 			bool frame = flags & REPLAY_FRAME;
@@ -2031,12 +2059,19 @@ replay_run(struct icp_probe *p, const char **step)
 			}
 			if (frame) {
 				/* ACK word 7: CAMERAICP_* (hfi_sys_defs.h); 12 is ECDMERROR, words 8-10 its CDM details */
+				if (!icp_quiet || msg[7])
 				icp_log("icp_probe: replay: FRAME_PROCESS opcode %u (handle %u) answered after %llu us, error %u%s\n",
 				    packet[2], index, us, msg[7], msg[7] == 12 ? " (CDM error)" : "");
 				frames++;
 				good += msg[7] == 0;
 				/* opcode 2 is BPS_FRAME_PROCESS, 6 IPE_FRAME_PROCESS */
 				unsigned out = packet[2] == 2 ? 0 : 1;
+				if (icp_service) {
+					if (msg[7] == 0) {
+						replay.ready[out] = true;
+					}
+					continue;
+				}
 				replay_plane_stats(out ? "IPE NV12 luma" : "BPS NV12 luma", replay.luma_iova[out],
 				    replay.luma_size[out]);
 				replay_plane_stats(out ? "IPE NV12 chroma" : "BPS NV12 chroma", replay.chroma_iova[out],
@@ -2049,8 +2084,13 @@ replay_run(struct icp_probe *p, const char **step)
 			delay(1000); /* SET_PROPERTY: no answer, as stock */
 		}
 	}
+	if (!process) {
+		return true;
+	}
 	*step = "frame errors";
-	icp_log("icp_probe: replay: %u of %u frames without error\n", good, frames);
+	if (!icp_quiet || good != frames) {
+		icp_log("icp_probe: replay: %u of %u frames without error\n", good, frames);
+	}
 	return frames && good == frames;
 }
 
@@ -2115,7 +2155,7 @@ run_probe(unsigned level)
 				replay_reset();
 			}
 			icp_log("icp_probe: replay: round %u\n", round + 1);
-			ok = replay_run(&p, &step);
+			ok = replay_run(&p, &step, true, true);
 		}
 		if (!ok && p.auth_attempted && p.hfi) {
 			log_failure_state(&p);
@@ -2175,19 +2215,26 @@ hakios_icp_probe_init(uint32_t level)
 
 /*
  * The still service (CONFIG_ICP, icp=1 with cam=5; CAMERA-PLAN section 5 step 4): Camera.app's 12 MP photographs
- * through BPS and IPE, beside the live camera session. /dev/hakios-icp: write() a struct icp_raw_header and the
- * shutter frame's RAW10 lines; the firmware boots, the stock Hi-res BPS pass and final IPE pass (fw/BPS_REPLAY.bin,
- * stock's processing settings) run on that frame, and the firmware is shut down again. read() then returns the IPE
- * 4000 x 3008 NV12 as /dev/hakios-icp-nv12-full does. The SMMU contexts, the HFI memory and the replay's buffers are
- * set up on the first photograph and kept for the boot, as stock keeps its; power, clocks and firmware come and go
- * with each one. Any failure is EIO, and the adapter gives the IFE's own still instead.
+ * through BPS and IPE, beside the live camera session. /dev/hakios-icp: write() a struct icp_raw_header, a struct
+ * icp_iq_params and the shutter frame's RAW10 lines, 4000 x 3008 BGGR (a smaller sensor's in the middle of them): the stock
+ * Hi-res BPS pass and final IPE pass (fw/BPS_REPLAY.bin, stock's processing settings) run on that frame. read() then returns
+ * the IPE 4000 x 3008 NV12 as /dev/hakios-icp-nv12-full does. A header alone, its width 0, only starts the firmware.
+ *
+ * The firmware stays up from its start to the last close, as stock's does while the camera is on: a start is more than half
+ * of what a photograph took. It is put down before the camera's own clocks and power go up or down
+ * (hakios_icp_camera_begin()), which its clocks are nested in, and starts again with the next photograph. The SMMU
+ * contexts, the HFI memory and the replay's buffers are set up on the first start and kept for the boot. Any failure is
+ * EIO, and the adapter draws the picture itself.
  */
 struct icp_raw_header {
-	char magic[8];          /* "ICPRAW10" or "ICPRAW11" (followed by icp_iq_params) */
+	char magic[8];          /* "ICPRAW12" */
 	uint32_t width, height, stride, flags;
 };
 #define ICP_IQ_GAINS        (1u << 0)
 #define ICP_IQ_CCM          (1u << 1)
+#define ICP_IQ_SHADING      (1u << 2)
+#define ICP_SHADING_W       17u
+#define ICP_SHADING_H       13u
 struct icp_iq_params {
 	uint32_t digital_gain_q12; /* 4096 = 1.0x (clamped 0.25x..16x) */
 	uint32_t wb_r_q12;         /* 4096 = 1.0x (clamped 0.5x..8x) */
@@ -2195,8 +2242,11 @@ struct icp_iq_params {
 	uint32_t wb_b_q12;         /* 4096 = 1.0x (clamped 0.5x..8x) */
 	int16_t  ccm_q7[9];        /* row-major R,G,B -> R,G,B in signed Q7 (128 = 1.0) */
 	int16_t  pad;
+	/* R, Gr, Gb, B, 1024 = 1.0, at points 252 pixels apart both ways from (-16, -8) of the 4000 x 3008 */
+	uint16_t shading[4][ICP_SHADING_H][ICP_SHADING_W];
 };
 #define ICP_BPS_CDM_IOVA    0xfe758000u
+#define ICP_BPS_SHADING     0x3608u     /* the DMI port of BPS's lens shading: bank 1 R | Gr << 14, bank 2 B | Gb << 14 */
 #define ICP_RAW_WIDTH       4000u
 #define ICP_RAW_HEIGHT      3008u
 #define ICP_RAW_LINE        (ICP_RAW_WIDTH * 5u / 4u)
@@ -2204,8 +2254,9 @@ struct icp_iq_params {
 static LCK_GRP_DECLARE(icp_service_group, "camera ICP");
 static LCK_MTX_DECLARE(icp_service_lock, &icp_service_group);
 static struct icp_probe svc;
-static bool svc_setup, svc_dead;
+static bool svc_setup, svc_dead, svc_up;
 static uint32_t svc_photos;
+static struct icp_iq_params svc_iq;     /* (under the lock; large for a stack) */
 
 static bool
 svc_prepare(const char **step)
@@ -2302,37 +2353,47 @@ svc_patch_iq(const struct icp_iq_params *iq, uint32_t iq_flags)
 	if (patched) {
 		flush_dcache64((addr64_t)kva, 4096, FALSE);
 	}
+	if (iq_flags & ICP_IQ_SHADING) {
+		const uint32_t points = ICP_SHADING_W * ICP_SHADING_H;
+		vm_offset_t list = replay_kva(ICP_BPS_CDM_IOVA, 28672);
+		unsigned banks = 0;
+
+		w = (uint32_t *)list;
+		for (uint32_t i = 0; list && i + 2 < 28672 / 4; i++) {
+			const uint32_t bank = w[i + 2] >> 24;
+
+			if ((w[i] & 0xff00ffff) != (0x01000000u | (points * 4 - 1)) || (w[i + 2] & 0xffff) != ICP_BPS_SHADING || (bank != 1 && bank != 2)) {
+				continue;
+			}
+			uint32_t *table = (uint32_t *)replay_kva(w[i + 1], points * 4);
+			const uint16_t *low = &iq->shading[bank == 1 ? 0 : 3][0][0], *high = &iq->shading[bank == 1 ? 1 : 2][0][0];
+
+			if (!table) {
+				break;
+			}
+			for (uint32_t k = 0; k < points; k++) {
+				table[k] = MIN(low[k], 0x3fffu) | (uint32_t)MIN(high[k], 0x3fffu) << 14;
+			}
+			flush_dcache64((addr64_t)(vm_offset_t)table, points * 4, FALSE);
+			banks |= 1u << bank;
+		}
+		if (banks != 6) {
+			icp_log("icp: BPS lens shading tables not found (%#x)\n", banks);
+		}
+	}
 }
 
+/* The firmware down and everything of its as it was. Under icp_service_lock. */
 static bool
-svc_photo(const char **step, const struct icp_iq_params *iq, uint32_t iq_flags)
+svc_stop(void)
 {
 	struct icp_probe *p = &svc;
-	p->count = 0;
-	p->pas_initialized = p->auth_attempted = p->running = false;
-	*step = "RPMh power and bandwidth";
-	bool ok = hakios_cam_power_vote(&p->power, HAKIOS_RPMH_ICP, true) && power_up(p, step);
-	if (ok) {
-		bzero((void *)p->backing, HFI_SIZE);
-		hfi_sync((void *)p->backing, HFI_SIZE);
-		ok = queue_table_init(p, step) && load_firmware(p, step) && hfi_init(p, step) && exchange(p, step);
-	}
-	if (ok) {
-		replay_reset();
-		if (iq && iq_flags) {
-			svc_patch_iq(iq, iq_flags);
-		}
-		ok = replay_run(p, step);
-	}
-	if (!ok && p->auth_attempted) {
-		log_failure_state(p);
-	}
+	bool ok = true;
+
+	svc_up = false;
+	icp_quiet = false;
 	if (p->running) {
-		bool collapsed = power_collapse(p);
-		if (!collapsed && ok) {
-			*step = "power collapse";
-			ok = false;
-		}
+		ok = power_collapse(p);
 	}
 	if (replay_gdsc_hw_on) {
 		replay_gdsc_hw(p, false);
@@ -2361,6 +2422,105 @@ svc_photo(const char **step, const struct icp_iq_params *iq, uint32_t iq_flags)
 	return ok && restored;
 }
 
+/* The firmware up, its handles made: ready for frames. Under icp_service_lock. */
+static bool
+svc_start(const char **step)
+{
+	struct icp_probe *p = &svc;
+	uint64_t began = mach_absolute_time(), ns;
+
+	if (svc_up) {
+		return true;
+	}
+	p->count = 0;
+	p->pas_initialized = p->auth_attempted = p->running = false;
+	*step = "RPMh power and bandwidth";
+	bool ok = hakios_cam_power_vote(&p->power, HAKIOS_RPMH_ICP, true) && power_up(p, step);
+	if (ok) {
+		bzero((void *)p->backing, HFI_SIZE);
+		hfi_sync((void *)p->backing, HFI_SIZE);
+		ok = queue_table_init(p, step) && load_firmware(p, step) && hfi_init(p, step) && exchange(p, step) &&
+		    replay_run(p, step, true, false);
+	}
+	if (!ok) {
+		if (p->auth_attempted) {
+			log_failure_state(p);
+		}
+		(void)svc_stop();
+		return false;
+	}
+	svc_up = true;
+	absolutetime_to_nanoseconds(mach_absolute_time() - began, &ns);
+	icp_log("icp: firmware up in %llu ms\n", ns / NSEC_PER_MSEC);
+	return true;
+}
+
+/* The frame in the raw region through BPS and IPE. Once more from a fresh start if firmware that had been up fails it. */
+static bool
+svc_photo(const char **step, uint32_t iq_flags)
+{
+	for (unsigned attempt = 0; attempt < 2; attempt++) {
+		const bool fresh = !svc_up;
+
+		if (svc_dead || !svc_start(step)) {
+			return false;
+		}
+		svc_patch_iq(&svc_iq, iq_flags);
+		if (replay_run(&svc, step, false, true)) {
+			/* What the IPE wrote went past the caches. */
+			for (unsigned plane = 0; plane < 2; plane++) {
+				uint32_t size = replay.stride[1] * replay.height[1] / (plane + 1);
+				vm_offset_t kva = replay_kva(plane ? replay.chroma_iova[1] : replay.luma_iova[1], size);
+				if (!kva) {
+					*step = "IPE output region";
+					return false;
+				}
+				flush_dcache64((addr64_t)kva, size, FALSE);
+			}
+			icp_quiet = true;
+			return true;
+		}
+		icp_log("icp: the frame failed at %s, firmware %s\n", *step, fresh ? "just started" : "up before: started again");
+		log_failure_state(&svc);
+		replay_reset();
+		if (!svc_stop() || fresh) {
+			return false;
+		}
+	}
+	return false;
+}
+
+/*
+ * Around the camera session's power and clocks going up or down: the firmware's are nested in them, so it is not up then.
+ * (Between the two no photograph starts.)
+ */
+void
+hakios_icp_camera_begin(void)
+{
+	lck_mtx_lock(&icp_service_lock);
+	if (svc_up) {
+		(void)svc_stop();
+	}
+}
+
+void
+hakios_icp_camera_end(void)
+{
+	lck_mtx_unlock(&icp_service_lock);
+}
+
+static int
+svc_close(__unused dev_t dev, __unused int flags, __unused int type, __unused struct proc *proc)
+{
+	lck_mtx_lock(&icp_service_lock);
+	if (svc_up) {
+		(void)svc_stop();
+		icp_log("icp: firmware down (%u photographs so far)\n", svc_photos);
+	}
+	lck_mtx_unlock(&icp_service_lock);
+	return 0;
+}
+
 static int
 svc_open(__unused dev_t dev, __unused int flags, __unused int type, __unused struct proc *proc)
 {
@@ -2377,8 +2537,6 @@ static int
 svc_write(__unused dev_t dev, struct uio *uio, __unused int flags)
 {
 	struct icp_raw_header h;
-	struct icp_iq_params iq = { 0 };
-	uint32_t iq_flags = 0;
 	if (uio_resid(uio) < (user_ssize_t)sizeof(h)) {
 		return EINVAL;
 	}
@@ -2386,24 +2544,18 @@ svc_write(__unused dev_t dev, struct uio *uio, __unused int flags)
 	if (error) {
 		return error;
 	}
-	if (memcmp(h.magic, "ICPRAW11", 8) == 0) {
-		if (uio_resid(uio) < (user_ssize_t)sizeof(iq)) {
-			return EINVAL;
-		}
-		error = uiomove((caddr_t)&iq, sizeof(iq), uio);
-		if (error) {
-			return error;
-		}
-		iq_flags = h.flags & (ICP_IQ_GAINS | ICP_IQ_CCM);
-	} else if (memcmp(h.magic, "ICPRAW10", 8) != 0) {
+	const bool start = h.width == 0;
+	if (memcmp(h.magic, "ICPRAW12", 8) != 0) {
 		return EINVAL;
 	}
-	if (h.width != ICP_RAW_WIDTH || h.height != ICP_RAW_HEIGHT ||
-	    h.stride < ICP_RAW_LINE || h.stride > 8192 || uio_resid(uio) < (user_ssize_t)h.stride * h.height) {
+	if (!start && (h.width != ICP_RAW_WIDTH || h.height != ICP_RAW_HEIGHT || h.stride < ICP_RAW_LINE || h.stride > 8192 ||
+	    uio_resid(uio) < (user_ssize_t)sizeof(svc_iq) + (user_ssize_t)h.stride * h.height)) {
 		return EINVAL;
 	}
-	if (!lck_mtx_try_lock(&icp_service_lock)) {
-		return EBUSY;
+	lck_mtx_lock(&icp_service_lock);
+	if (!start && (error = uiomove((caddr_t)&svc_iq, sizeof(svc_iq), uio)) != 0) {
+		lck_mtx_unlock(&icp_service_lock);
+		return error;
 	}
 	uint64_t started = mach_absolute_time(), ns;
 	const char *step = "first-photograph setup";
@@ -2421,6 +2573,14 @@ svc_write(__unused dev_t dev, struct uio *uio, __unused int flags)
 			}
 		}
 	}
+	if (start) {
+		ok = ok && svc_start(&step);
+		if (!ok) {
+			icp_log("icp: not started, at %s\n", step);
+		}
+		lck_mtx_unlock(&icp_service_lock);
+		return ok ? 0 : EIO;
+	}
 	replay.ready[1] = false;
 	/* The BPS reads MIPI RAW10 at stock's 5040-byte pitch: each line copied in, the frame's own padding skipped. */
 	uint32_t pitch = ok ? replay.raw_size / ICP_RAW_HEIGHT : 0;
@@ -2430,7 +2590,14 @@ svc_write(__unused dev_t dev, struct uio *uio, __unused int flags)
 		ok = false;
 	}
 	uint8_t skip[256];
-	for (uint32_t y = 0; ok && y < ICP_RAW_HEIGHT; ++y) {
+	if (ok && pitch == h.stride) {
+		error = uiomove((caddr_t)raw, (int)(pitch * ICP_RAW_HEIGHT), uio);
+		if (error) {
+			step = "frame copy";
+			ok = false;
+		}
+	}
+	for (uint32_t y = 0; ok && pitch != h.stride && y < ICP_RAW_HEIGHT; ++y) {
 		error = uiomove((caddr_t)(raw + (vm_offset_t)y * pitch), ICP_RAW_LINE, uio);
 		for (uint32_t left = h.stride - ICP_RAW_LINE; !error && left;) {
 			uint32_t n = MIN(left, (uint32_t)sizeof(skip));
@@ -2444,7 +2611,7 @@ svc_write(__unused dev_t dev, struct uio *uio, __unused int flags)
 	}
 	if (ok) {
 		flush_dcache64((addr64_t)raw, replay.raw_size, FALSE);
-		ok = svc_photo(&step, iq_flags ? &iq : NULL, iq_flags);
+		ok = svc_photo(&step, h.flags);
 	}
 	absolutetime_to_nanoseconds(mach_absolute_time() - started, &ns);
 	++svc_photos;
@@ -2456,7 +2623,7 @@ svc_write(__unused dev_t dev, struct uio *uio, __unused int flags)
 
 static const struct cdevsw icp_service_cdevsw = {
 	.d_open = svc_open,
-	.d_close = icp_nothing,
+	.d_close = svc_close,
 	.d_read = svc_read,
 	.d_write = svc_write,
 	.d_ioctl = eno_ioctl,
