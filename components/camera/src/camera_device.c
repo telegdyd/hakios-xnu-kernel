@@ -4070,6 +4070,8 @@ worker(void *context)
 		bool video = active->out[0].video_range;
 		pthread_mutex_unlock(&active->lock);
 		isp.max_frame_lines = (video || crop_16_9 || recording_now || want_fps >= 50u) ? f->frame_lines_min : 0;
+		/* (24 frames a second: the sensor's 30, each frame longer) */
+		isp.min_frame_lines = max_fps_now >= 20 && max_fps_now < 29.5 && f->line_ns ? (uint32_t)(1e9 / (max_fps_now * f->line_ns)) : 0;
 		if (run_3a && !ae_locked && still_job.dark_lines == 0 && isp_ae(&isp, f, &st, &c) && write(device, &c, sizeof(c)) != (ssize_t)sizeof(c)) {
 			isp.asked = false;
 		}

@@ -460,9 +460,10 @@ isp_ae(struct isp *isp, const struct hakios_camera_frame *f, const struct isp_st
 	double target = 0.15 * WHITE, compensation = exp2(isp->exposure_bias);
 	double green = s->spot_cells ? 0.75 * s->spot_green + 0.25 * s->mean[1] : s->mean[1];
 	double mean = fmax(0.5, green * isp->digital), bright = s->bright * isp->digital;
-	uint32_t fast = f->frame_lines_min - f->margin, longest = isp->max_frame_lines ? isp->max_frame_lines : 2 * f->frame_lines_min;
+	uint32_t shortest = isp->min_frame_lines > f->frame_lines_min ? isp->min_frame_lines : f->frame_lines_min;
+	uint32_t longest = isp->max_frame_lines ? isp->max_frame_lines : 2 * f->frame_lines_min;
 	uint32_t minimum = f->exposure_lines_min ? f->exposure_lines_min : 4;
-	uint32_t lines, gain, frame_lines = f->frame_lines_min;
+	uint32_t fast, lines, gain, frame_lines;
 	double digital = 1;
 
 	if (isp->asked && (f->exposure_lines != isp->asked_lines || f->gain != isp->asked_gain ||
@@ -474,6 +475,12 @@ isp_ae(struct isp *isp, const struct hakios_camera_frame *f, const struct isp_st
 	if (f->frame_lines_max && longest > f->frame_lines_max) {
 		longest = f->frame_lines_max;
 	}
+	if (f->frame_lines_max && shortest > f->frame_lines_max) {
+		shortest = f->frame_lines_max;
+	}
+	longest = longest < shortest ? shortest : longest;
+	frame_lines = shortest;
+	fast = shortest - f->margin;
 	/* (the measured levels are the sensor's: digital gain is applied to the picture only) */
 	ratio = target / mean;
 	if (bright * ratio > 0.9 * WHITE && bright > 0) {
@@ -481,7 +488,7 @@ isp_ae(struct isp *isp, const struct hakios_camera_frame *f, const struct isp_st
 	}
 	ratio *= compensation;
 	ratio = ratio < 0.25 ? 0.25 : ratio > 4 ? 4 : ratio;
-	if (ratio > 0.94 && ratio < 1.06 && f->frame_lines <= longest) {
+	if (ratio > 0.94 && ratio < 1.06 && f->frame_lines >= shortest && f->frame_lines <= longest) {
 		return false;
 	}
 	want = now * pow(ratio, 0.7);

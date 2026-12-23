@@ -97,6 +97,7 @@ struct isp {
 	bool            asked;
 	float           exposure_bias;  /* compensation in stops */
 	uint32_t        max_frame_lines;        /* the longest frame AE may ask for (0: twice the shortest) */
+	uint32_t        min_frame_lines;        /* the shortest (0, or less than the sensor's: the sensor's) */
 	struct isp_tuning *tuning;              /* isp_load_tuning()'s, or none */
 };
 
