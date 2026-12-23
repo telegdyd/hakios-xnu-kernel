@@ -42,7 +42,8 @@ struct hakios_camera_frame {
 	uint32_t        focus;          /* the lens's position as last set, 0 (the furthest) to 1023: HAKIOS_CAMERA_NO_FOCUS where it
 	                                 * has no motor (or it does not answer) */
 	char            chip[12];       /* the sensor's chip, as the board names it ("S5KHM2SD") */
-	uint8_t         upside_down;    /* 1: its pictures are turned half round from the way Darwin has that camera's */
+	uint8_t         upside_down;    /* 1: its pictures are turned half round from the way Darwin has that camera's; 2: the
+	                                 * sensor turned them back itself: right, but its maker's lens shading is not turned */
 	uint8_t         darwin_back;       /* which sensors are Darwin's back camera ... */
 	uint8_t         darwin_front;      /* ... and its front one (HAKIOS_CAMERA_NONE: the phone gives it none) */
 	uint8_t         view;           /* (camera-sm8450) the struct hakios_camera_view its picture was made by: its id, 0 for none */

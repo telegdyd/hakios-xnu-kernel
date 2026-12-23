@@ -1699,6 +1699,24 @@ cci_table(vm_offset_t cci, const struct cam_reg *regs, unsigned count, const cha
 	return true;
 }
 
+/*
+ * A sensor mounted upside down that turns its picture itself, by reading it from the other corner: SMIA's 0x0101, both ways
+ * flipped, as stock's own tables have it for the IMX789 and the S5KJN1. The first colour is then the last one's.
+ */
+static bool
+sensor_turns(unsigned idx)
+{
+	const struct hakios_camera_sensor *w = &hakios_board()->cameras.sensors[idx];
+
+	return w->upside_down && strcmp(w->chip, "IMX615") == 0;
+}
+
+static __unused bool
+sensor_turn(vm_offset_t cci)
+{
+	return !sensor_turns(active_sensor) || cci_write8(cci, 0x0101, 3);
+}
+
 static bool
 sensor_stream_set(vm_offset_t cci, bool on)
 {
@@ -2449,7 +2467,7 @@ sensor_frames(const struct sensor_hw *hw, struct sensor_result *r, bool *streami
 	cam_log("cam_probe: IMX789 tables from %s mode %u: init %u, mode %u writes\n", CAM_TABLES_MODULE, CAM_TABLES_MODE,
 	    (unsigned)(cam_init_count), (unsigned)(cam_mode_count));
 	if (!cci_table(hw->cci, cam_init_regs, cam_init_count, "init") ||
-	    !cci_table(hw->cci, cam_mode_regs, cam_mode_count, "mode")) {
+	    !cci_table(hw->cci, cam_mode_regs, cam_mode_count, "mode") || !sensor_turn(hw->cci)) {
 		return false;
 	}
 	uint8_t hi = 0, lo = 0;
@@ -3814,7 +3832,7 @@ fd_frames(const struct sensor_hw *hw, struct fd_session *r, bool *streaming, boo
 			return false;
 		}
 	} else if (!cci_table(hw->cci, cam_init_regs, cam_init_count, "init") ||
-	    !cci_table(hw->cci, cam_mode_regs, cam_mode_count, "mode")) {
+	    !cci_table(hw->cci, cam_mode_regs, cam_mode_count, "mode") || !sensor_turn(hw->cci)) {
 		return false;
 	} else if (!cdm || variant != 1) {
 		/* SMIA test pattern: 0x0600/0x0601 mode (2 colour bars, 1 solid), 0x0602-0x0609 R, Gr, B, Gb (10-bit). */
@@ -5311,7 +5329,7 @@ stream_session(struct stream_persist *ps)
 	uint64_t up_ms = stream_ms();
 	step = "IMX789 init and mode 1 tables";
 	if (!cci_table(p.hw.cci, cam_init_regs, cam_init_count, "init") ||
-	    !cci_table(p.hw.cci, cam_mode_regs, cam_mode_count, "mode")) {
+	    !cci_table(p.hw.cci, cam_mode_regs, cam_mode_count, "mode") || !sensor_turn(p.hw.cci)) {
 		goto out;
 	}
 	lck_mtx_lock(&stream_lock);
@@ -5663,7 +5681,7 @@ stream_acquire_slot(struct hakios_camera_frame *f, int *slot_out, vm_offset_t *a
 	f->focus = stream_slot[b].focus;
 	f->view = stream_slot[b].view;
 	strlcpy(f->chip, SENSOR->chip, sizeof(f->chip));
-	f->upside_down = SENSOR->upside_down;
+	f->upside_down = !SENSOR->upside_down ? 0 : sensor_turns(active_sensor) ? 2 : 1;
 	f->darwin_back = hakios_board()->cameras.darwin_sensor;
 	f->darwin_front = hakios_board()->cameras.darwin_front;
 	*has_ife_out = stream_ife;
@@ -6050,6 +6068,18 @@ stream_write_dev(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 			if (strcasecmp(hakios_board()->cameras.sensors[i].chip, sh->chip) == 0 && sensor_tabs[i].loaded) {
 				if (!sensor_tabs[i].shaded) {
 					memcpy(sensor_tabs[i].shading, sh->gain, sizeof(sh->gain));
+					for (unsigned c = 0; c < 4 && sensor_turns(i); c++) {
+						/* (its maker's, for the picture as the sensor has it unturned) */
+						uint16_t *g = &sensor_tabs[i].shading[c][0][0];
+						const unsigned n = HAKIOS_CAMERA_SHADING_W * HAKIOS_CAMERA_SHADING_H;
+
+						for (unsigned k = 0; k < n / 2; k++) {
+							const uint16_t other = g[n - 1 - k];
+
+							g[n - 1 - k] = g[k];
+							g[k] = other;
+						}
+					}
 					sensor_tabs[i].shaded = true;
 				}
 				error = 0;
@@ -6512,6 +6542,9 @@ cam_tables_load_sensor(unsigned idx)
 	t->exp_kind = is_s5kjn1 ? EXP_S5K : is_ov08a10 ? EXP_OV16 : EXP_SONY;
 	/* CamX V3.5.1 colorFilterArrangement (resolutionData w[5]): IMX615=3 (RGGB), S5KJN1SQ03=1 (GBRG), IMX789/OV08A10=0 (BGGR). */
 	t->bayer = is_imx615 ? 0u : is_s5kjn1 ? 2u : 3u;
+	if (sensor_turns(idx)) {
+		t->bayer = 3u - t->bayer;       /* (read from the other corner) */
+	}
 	t->mclk_before_reset = is_imx615 || is_ov08a10;
 	t->mclk_delay_us = is_s5kjn1 ? 10000u : 1000u;
 	t->loaded = true;

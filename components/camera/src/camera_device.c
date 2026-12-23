@@ -2633,6 +2633,7 @@ load_tuning(struct isp *isp, const struct hakios_camera_frame *f)
 		chip[i] = (char)tolower((unsigned char)f->chip[i]);
 	}
 	snprintf(path, sizeof(path), "/hakios/fw/camera-%s.isp", chip);
+	isp->shading_turned = f->upside_down == 2;
 	if (isp_load_tuning(isp, path)) {
 		say("the %s's colour tuning from %s: %u colour matrices' lights, %u lens shadings'", f->chip, path,
 		    isp->tuning->ccm.lights, isp->tuning->lsc.lights);
@@ -3564,7 +3565,7 @@ direct_offer(struct direct *d, struct stream *s, int device, const struct hakios
 		d->o[k].out->last_w = v.cut[k].width;
 		d->o[k].out->last_h = v.cut[k].height;
 	}
-	if (rest > 1.001f || f->upside_down) {
+	if (rest > 1.001f || f->upside_down == 1) {
 		/* (a frame or two that are on their way into them are lost) */
 		direct_take_back(d, device);
 		return true;
@@ -3915,7 +3916,7 @@ worker(void *context)
 			}
 		}
 		memcpy(window, s->af_window, sizeof(window));
-		if (f->upside_down) {
+		if (f->upside_down == 1) {
 			/* (it is a place in the picture as given, turned half round; what is measured is the sensor's) */
 			const float *w = s->af_window;
 
@@ -4017,7 +4018,7 @@ worker(void *context)
 			isp_tune(&isp, lux, cct);
 		}
 		isp.zoom = (f->sensor == sensor_tele && sensor_tele != HAKIOS_CAMERA_NONE) ? fmaxf(1.0f, eff_zoom / 3.11f) : eff_zoom;
-		isp.turned = f->upside_down;
+		isp.turned = f->upside_down == 1;
 		float bias = log2f(requested_bias.gain / 256.0f);
 		if (ae_locked && !was_ae_locked) {
 			locked_base_bias = isp.exposure_bias;

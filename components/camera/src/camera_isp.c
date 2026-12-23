@@ -1805,7 +1805,7 @@ isp_tune(struct isp *isp, float lux_index, float cct)
 	tune_blend(&t->lsc, lux_index, cct, 4 * (size_t)grid, g);
 	for (int gy = 0; gy < LSC_H; gy++) {
 		for (int gx = 0; gx < LSC_W; gx++) {
-			int at = gy * LSC_W + gx;
+			int at = isp->shading_turned ? grid - 1 - (gy * LSC_W + gx) : gy * LSC_W + gx;
 
 			isp->lsc.gain[0][gy][gx] = g[at];
 			isp->lsc.gain[1][gy][gx] = (g[grid + at] + g[2 * grid + at]) / 2;

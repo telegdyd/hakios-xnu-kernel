@@ -84,6 +84,7 @@ struct isp {
 	bool            wb_locked;      /* ... and is to stay as it is (LockAWBNow) */
 	float           digital;        /* more gain, for what AE cannot reach with the sensor's */
 	float           zoom;           /* the picture is the middle 1/zoom of the sensor each way (1: the whole of it) */
+	bool            shading_turned; /* the tuning's lens shading is for the picture half round (the sensor turns it itself) */
 	bool            turned;         /* the picture turned half round (a sensor mounted the other way up) */
 	bool            fit_preview;    /* preserve the sensor's aspect before the display scaler */
 	float           ccm[3][3];      /* the colour matrix, camera RGB (white balanced) to linear sRGB; rows sum to 1 */
