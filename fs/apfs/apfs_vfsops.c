@@ -1026,6 +1026,7 @@ apfs_mount_common(mount_t mp, vnode_t devvp, vfs_context_t ctx, uint32_t contain
 	am->am_mp = mp;
 	am->am_devvp = devvp;
 	am->am_devblock = devblock;
+	am->am_devblocks = devblocks;
 
 	dc = kalloc_type(struct apfs_devctx, Z_WAITOK | Z_ZERO);
 	if (dc == NULL) {
@@ -1403,13 +1404,24 @@ apfs_vfs_getattr(mount_t mp, struct vfs_attr *fsap, __unused vfs_context_t ctx)
 	}
 	struct apfs_mount *am = APFS_MP(mp);
 	uint64_t files = am->am_vol.num_files + am->am_vol.num_dirs;
+	uint64_t blocks = am->am_nx.block_count, space = 0;
+
+	/*
+	 * On an iPhone the system and the data volume are one container's, and each says the container's size and free
+	 * space (Settings' iPhone Storage takes the space used from this volume). Here they are a container each, in one
+	 * partition: the system volume says the partition's size and what the data volume has free. f_bused is its own.
+	 */
+	if (am->am_devblocks != 0 && apfs_rw_space_beside(am->am_devvp, &space)) {
+		blocks = am->am_devblocks * am->am_devblock / am->am_nx.block_size;
+		space = space / am->am_nx.block_size;
+	}
 
 	VFSATTR_RETURN(fsap, f_objcount, files);
 	VFSATTR_RETURN(fsap, f_bsize, am->am_nx.block_size);
 	VFSATTR_RETURN(fsap, f_iosize, am->am_nx.block_size);
-	VFSATTR_RETURN(fsap, f_blocks, am->am_nx.block_count);
-	VFSATTR_RETURN(fsap, f_bfree, 0);
-	VFSATTR_RETURN(fsap, f_bavail, 0);
+	VFSATTR_RETURN(fsap, f_blocks, blocks);
+	VFSATTR_RETURN(fsap, f_bfree, space);
+	VFSATTR_RETURN(fsap, f_bavail, space);
 	VFSATTR_RETURN(fsap, f_bused, am->am_vol.alloc_count);
 	VFSATTR_RETURN(fsap, f_files, files);
 	VFSATTR_RETURN(fsap, f_ffree, 0);

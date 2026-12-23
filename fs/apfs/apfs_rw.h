@@ -17,6 +17,8 @@ int apfs_rw_unmount(mount_t mp, int mntflags, vfs_context_t ctx);
 int apfs_rw_root(mount_t mp, vnode_t *vpp, vfs_context_t ctx);
 int apfs_rw_vget(mount_t mp, ino64_t ino, vnode_t *vpp, vfs_context_t ctx);
 int apfs_rw_vfs_getattr(mount_t mp, struct vfs_attr *fsap, vfs_context_t ctx);
+/* The bytes free in the read-write volume on another part of DEVVP's disk; false: there is none */
+bool apfs_rw_space_beside(vnode_t devvp, uint64_t *bytes);
 int apfs_rw_sync(mount_t mp, int waitfor, vfs_context_t ctx);
 
 /* Every read-write volume's transaction committed, its files' pages first (the run is ending: loader_return) */

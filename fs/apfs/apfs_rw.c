@@ -3025,6 +3025,27 @@ apfs_rw_vfs_getattr(mount_t mp, struct vfs_attr *fsap, __unused vfs_context_t ct
 	return 0;
 }
 
+bool
+apfs_rw_space_beside(vnode_t devvp, uint64_t *bytes)
+{
+	dev_t dev = vnode_specrdev(devvp);
+	bool found = false;
+
+	lck_mtx_lock(&apfs_rw_list_lock);
+	for (struct apfs_rwmount *rm = apfs_rw_mounts; rm != NULL && !found; rm = rm->rm_next) {
+		dev_t its = vnode_specrdev(rm->rm_devvp);
+
+		if (major(its) == major(dev) && its != dev) {
+			rw_lock_shared(rm);
+			*bytes = apfs_w_space(&rm->rm_w) * rm->rm_w.bs;
+			rw_unlock_shared(rm);
+			found = true;
+		}
+	}
+	lck_mtx_unlock(&apfs_rw_list_lock);
+	return found;
+}
+
 /* ---- what it has done: sysctl kern.apfs_rw ---- */
 
 static int

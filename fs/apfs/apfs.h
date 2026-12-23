@@ -65,6 +65,7 @@ struct apfs_mount {
 	struct apfs_nx     am_nx;
 	struct apfs_vol    am_vol;
 	uint32_t           am_devblock;
+	uint64_t           am_devblocks;   /* the whole device, in them */
 	bool               am_owns_devvp;  /* we opened it, so we close it */
 	bool               am_shares_devvp; /* another container of a device one of ours has open: not opened again */
 	dev_t              am_rdev;         /* the device, for those other containers to find (apfs_mounts) */

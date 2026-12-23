@@ -10,12 +10,18 @@
  *
  * There is no IOStorage family in this kernel: IOMedia is declared here, so that matching by the class
  * (IOServiceMatching("IOMedia")) finds it as well as matching by the BSD name.
+ *
+ * What is around it on an iPhone is here too, as far as something looks for it: the device it is the media of, and on
+ * it the APFS container with the volume of the role "System". Settings' iPhone Storage asks for the capacity that way
+ * (spaceattributiond, 27.2: APFSContainerGetBootDevice takes the BSD name two above the AppleAPFSVolume whose "Role" has
+ * "System"; the capacity is the "Size" of the first IOMedia below that one's IOBlockStorageDevice). None can be opened.
  */
 #include <IOKit/IOLib.h>
 #include <IOKit/IOBSD.h>
 #include <IOKit/IOKitKeys.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOService.h>
+#include <libkern/c++/OSArray.h>
 #include <libkern/c++/OSBoolean.h>
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSString.h>
@@ -31,14 +37,74 @@ class IOMedia : public IOService
 
 OSDefineMetaClassAndStructors(IOMedia, IOService);
 
+class IOBlockStorageDevice : public IOService
+{
+	OSDeclareDefaultStructors(IOBlockStorageDevice);
+};
+
+OSDefineMetaClassAndStructors(IOBlockStorageDevice, IOService);
+
+class AppleAPFSContainer : public IOService
+{
+	OSDeclareDefaultStructors(AppleAPFSContainer);
+};
+
+OSDefineMetaClassAndStructors(AppleAPFSContainer, IOService);
+
+class AppleAPFSVolume : public IOService
+{
+	OSDeclareDefaultStructors(AppleAPFSVolume);
+};
+
+OSDefineMetaClassAndStructors(AppleAPFSVolume, IOService);
+
+/* MADE (its properties set, or none) put under PROVIDER and published; the registry holds it then */
+static bool
+media_attach(IOService * made, IOService * provider)
+{
+	if (!made->attach(provider)) {
+		return false;
+	}
+	if (!made->start(provider)) {
+		made->detach(provider);
+		return false;
+	}
+	made->registerService();
+	return true;
+}
+
+/* The container on MEDIA, and its system volume */
+static void
+media_volumes(IOService * media)
+{
+	AppleAPFSContainer * container = OSTypeAlloc(AppleAPFSContainer);
+	AppleAPFSVolume * system = OSTypeAlloc(AppleAPFSVolume);
+	const OSObject * role = OSString::withCString("System");
+	OSArray * roles = role != NULL ? OSArray::withObjects(&role, 1) : NULL;
+
+	if (container != NULL && system != NULL && roles != NULL && container->init() && system->init()) {
+		system->setName("System");
+		system->setProperty("Role", roles);
+		if (!media_attach(container, media) || !media_attach(system, container)) {
+			IOLog("media: no APFS container in the registry\n");
+		}
+	}
+	OSSafeReleaseNULL(roles);
+	OSSafeReleaseNULL(role);
+	OSSafeReleaseNULL(system);
+	OSSafeReleaseNULL(container);
+}
+
 int
 hakios_media_publish(const char *bsd_name, uint64_t bytes, uint32_t block_size, int major, int minor)
 {
 	IOMedia * made = OSTypeAlloc(IOMedia);
+	IOBlockStorageDevice * device = OSTypeAlloc(IOBlockStorageDevice);
 	IOService * platform = IOService::getPlatform();
 
-	if (made == NULL || platform == NULL || !made->init()) {
+	if (made == NULL || device == NULL || platform == NULL || !made->init() || !device->init()) {
 		OSSafeReleaseNULL(made);
+		OSSafeReleaseNULL(device);
 		return ENOMEM;
 	}
 	made->setName("HakiOS Media");
@@ -56,17 +122,14 @@ hakios_media_publish(const char *bsd_name, uint64_t bytes, uint32_t block_size, 
 	made->setProperty("Open", true);
 	made->setProperty("Content", "GUID_partition_scheme");
 	made->setProperty("Content Hint", "");
-	if (!made->attach(platform)) {
+	if (!media_attach(device, platform) || !media_attach(made, device)) {
 		made->release();
+		device->release();
 		return ENXIO;
 	}
-	if (!made->start(platform)) {
-		made->detach(platform);
-		made->release();
-		return ENXIO;
-	}
-	made->registerService();
-	made->release();        /* (the registry holds it) */
+	media_volumes(made);
+	made->release();        /* (the registry holds them) */
+	device->release();
 	IOLog("media: %s, %llu bytes in blocks of %u (MobileGestalt's TotalDiskCapacity)\n", bsd_name, bytes, block_size);
 	return 0;
 }
