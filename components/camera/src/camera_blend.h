@@ -2,6 +2,7 @@
 #define HAKIOS_CAMERA_BLEND_H
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 /* An NV12 picture as it lies in memory. */
@@ -20,8 +21,12 @@ struct blend_place {
 	float           alike;          /* how well they agree there: 1 the same */
 };
 
-/* From the reckoned scale (the lenses' focal lengths and the zoom): looked for around it, in some milliseconds. */
-struct blend_place blend_find(const struct blend_picture *from, const struct blend_picture *to, float reckoned);
+/*
+ * From the reckoned scale (the lenses' focal lengths and the zoom): looked for around it, in some milliseconds, `apply' calling
+ * its function for 0 to n - 1, in any order and at once where it can (NULL: one after another).
+ */
+typedef void (*blend_apply)(size_t n, void *context, void (*piece)(void *, size_t));
+struct blend_place blend_find(const struct blend_picture *from, const struct blend_picture *to, float reckoned, blend_apply apply);
 
 struct blend_mix {
 	struct blend_place place;       /* now: with the zoom each of them has */

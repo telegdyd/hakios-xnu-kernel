@@ -108,8 +108,34 @@ alike(const struct small *o, const struct small *n, float scale, float dx, float
 	return (float)((on - so * sn / count) / sqrt(vo * vn));
 }
 
+#define SCALES  13
+struct search {
+	const struct small *o, *n;
+	float reckoned;
+	struct blend_place best[SCALES];
+};
+
+static void
+search_scale(void *context, size_t i)
+{
+	struct search *s = context;
+	struct blend_place best = { .alike = -1 };
+	const float scale = s->reckoned * powf(1.03f, (float)i - SCALES / 2);
+
+	for (int y = -5; y <= 5; y++) {
+		for (int x = -8; x <= 8; x++) {
+			const float dx = x * 1.0f / SMALL_W, dy = y * 1.0f / SMALL_W, q = alike(s->o, s->n, scale, dx, dy, 2);
+
+			if (q > best.alike) {
+				best = (struct blend_place){ .scale = scale, .dx = dx, .dy = dy, .alike = q };
+			}
+		}
+	}
+	s->best[i] = best;
+}
+
 struct blend_place
-blend_find(const struct blend_picture *from, const struct blend_picture *to, float reckoned)
+blend_find(const struct blend_picture *from, const struct blend_picture *to, float reckoned, blend_apply apply)
 {
 	struct blend_place best = { .scale = reckoned }, none = best;
 	struct small *o = malloc(2 * sizeof(*o)), *n = o + 1;
@@ -120,19 +146,17 @@ blend_find(const struct blend_picture *from, const struct blend_picture *to, flo
 	}
 	shrink(from, SMALL_W, o);
 	shrink(to, SMALL_W, n);
-	best.alike = -1;
-	for (int s = -6; s <= 6; s++) {
-		const float scale = reckoned * powf(1.03f, s);
-
-		for (int y = -5; y <= 5; y++) {
-			for (int x = -8; x <= 8; x++) {
-				const float dx = x * 1.0f / SMALL_W, dy = y * 1.0f / SMALL_W, q = alike(o, n, scale, dx, dy, 2);
-
-				if (q > best.alike) {
-					best = (struct blend_place){ .scale = scale, .dx = dx, .dy = dy, .alike = q };
-				}
-			}
+	struct search s = { .o = o, .n = n, .reckoned = reckoned };
+	if (apply != NULL) {
+		apply(SCALES, &s, search_scale);
+	} else {
+		for (size_t i = 0; i < SCALES; i++) {
+			search_scale(&s, i);
 		}
+	}
+	best.alike = -1;
+	for (size_t i = 0; i < SCALES; i++) {
+		best = s.best[i].alike > best.alike ? s.best[i] : best;
 	}
 	if (best.alike < 0.5f) {
 		free(o);
@@ -169,7 +193,7 @@ blend_find(const struct blend_picture *from, const struct blend_picture *to, flo
 	plain = alike(o, n, reckoned, 0, 0, 1);
 	free(o);
 	/* (sure of it: they look alike there, and more so than where they were thought to be) */
-	if (best.alike < 0.8f || best.alike < plain) {
+	if (best.alike < 0.7f || best.alike < plain) {
 		none.alike = best.alike;
 		return none;
 	}

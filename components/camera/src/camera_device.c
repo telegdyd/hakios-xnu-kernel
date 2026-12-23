@@ -2341,6 +2341,12 @@ mix_picture(CVPixelBufferRef pb)
 	    .chroma_stride = (uint32_t)CVPixelBufferGetBytesPerRowOfPlane(pb, 1) };
 }
 
+static void
+mix_at_once(size_t n, void *context, void (*piece)(void *, size_t))
+{
+	dispatch_apply_f(n, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), context, piece);
+}
+
 /* Where the old picture lies in the first new one, cut at `cut'; and with it how long the lenses are against one another. */
 static void
 mix_find(const struct blend_picture *from, const struct blend_picture *to, const struct hakios_camera_frame *f, float cut)
@@ -2349,7 +2355,7 @@ mix_find(const struct blend_picture *from, const struct blend_picture *to, const
 	const uint64_t t0 = mach_absolute_time();
 	const int lens = f->sensor == sensor_uw ? 1 : f->sensor == sensor_tele ? 2 : 0;
 
-	mix.place = blend_find(from, to, reckoned);
+	mix.place = blend_find(from, to, reckoned, mix_at_once);
 	mix.place_cut = cut;
 	mix.found = true;
 	say("from lens to lens: the last picture is at %.3f %.3f, %.3f of its size (%.3f reckoned), alike %.2f%s, %.1f ms", mix.place.dx,

@@ -88,7 +88,7 @@ main(int argc, char **argv)
 		struct blend_picture n = picture(1654, 1240, cases[k].s, cases[k].dx, cases[k].dy, cases[k].gain, cases[k].cb, cases[k].noise, 1);
 		struct blend_picture made = picture(1654, 1240, 1, 0, 0, 1, 0, 0, 0);
 		const double t0 = ms();
-		const struct blend_place p = blend_find(&o, &n, cases[k].reckoned);
+		const struct blend_place p = blend_find(&o, &n, cases[k].reckoned, NULL);
 		const double t1 = ms();
 
 		printf("%u: scale %.3f (%.3f) at %.4f %.4f (%.4f %.4f), alike %.3f%s, %.1f ms\n", k, p.scale, cases[k].s, p.dx, p.dy, cases[k].dx,
@@ -139,7 +139,7 @@ main(int argc, char **argv)
 				n.luma[(size_t)j * n.luma_stride + i] = (uint8_t)(n.luma[(size_t)j * n.luma_stride + i] * dark);
 			}
 		}
-		const struct blend_place p = blend_find(&o, &n, 1.1f);
+		const struct blend_place p = blend_find(&o, &n, 1.1f, NULL);
 
 		printf("nothing to go by, %d: alike %.3f\n", k, p.alike);
 		assert(!p.sure && p.scale == 1.1f && p.dx == 0 && p.dy == 0);
