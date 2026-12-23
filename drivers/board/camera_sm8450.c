@@ -1930,7 +1930,7 @@ cci_dev_read(vm_offset_t cci, uint8_t slave, uint16_t reg, unsigned reg_bytes, u
 static bool af_ois_eeprom_read;
 static struct hakios_cam_rail ois_rail;
 static bool ois_rail_held;
-static bool ois_active;
+static bool ois_active, ois_still;      /* (still: servo on, no stabilization) */
 static uint32_t cam_eeprom_at = UINT32_MAX;
 static char cam_eeprom_hex[2 * 0x700 + 24] = "";
 static char cam_module_light[200] = "";
@@ -2189,6 +2189,7 @@ ois_up(vm_offset_t cci)
 	(void)ois_ram_read32(cci, OIS_REG_GYRO_X, &gx);
 	(void)ois_ram_read32(cci, OIS_REG_GYRO_Y, &gy);
 	ois_active = true;
+	ois_still = false;
 	snprintf(ois_status_str, sizeof(ois_status_str), "active fw=%#x/%#x servo=%#x ois=%#x",
 	    fw0, fw1, servo_rd, ois_rd);
 	cam_log("cam_probe: ois: LC898128 up in %u ms (fw=%#x/%#x servo=%#x ois=%#x gyro=%#x/%#x)\n",
@@ -2198,6 +2199,24 @@ fail:
 	err = hakios_cam_rail_vote("ldoi6", 2800, -1, &ois_rail, false);
 	ois_rail_held = false;
 	cam_log("cam_probe: ois: ldoi6 restore after init failure %d\n", err);
+}
+
+static bool stream_lens_still;          /* HAKIOS_CAMERA_STILL_LENS, until the last close */
+extern void hakios_ssc_camera(bool on) __attribute__((weak));   /* (board/ssc.c: the frames' motion) */
+
+/* The lens held in its middle, or moving against the hand, as it is wanted now: between two frames, when that changed. */
+static void
+ois_follow(vm_offset_t cci)
+{
+	const bool still = __atomic_load_n(&stream_lens_still, __ATOMIC_ACQUIRE);
+
+	if (!ois_active || still == ois_still) {
+		return;
+	}
+	ois_still = still;
+	bool written = ois_ram_write32(cci, OIS_REG_OIS_CTRL, still ? 0u : 1u);
+	cam_log("cam_probe: ois: the lens %s%s\n", still ? "held in its middle" : "moves again", written ? "" : ": write failed");
+	snprintf(ois_status_str, sizeof(ois_status_str), "active, %s%s", still ? "still" : "moving", written ? "" : " (write failed)");
 }
 
 static void
@@ -5319,6 +5338,7 @@ stream_frames(const struct sensor_hw *hw, struct hakios_smmu_context *ctx, bool 
 		if (focus) {
 			af_move(hw->cci, position);
 		}
+		ois_follow(hw->cci);
 		last_abs = now;
 		last_ms = stream_ms();
 		if (next < 0) {
@@ -5732,6 +5752,9 @@ stream_open_dev(__unused dev_t dev, __unused int flags, __unused int type, __unu
 	bool broken = stream_broken;
 	stream_open = !broken;
 	lck_mtx_unlock(&stream_lock);
+	if (!broken && hakios_ssc_camera != NULL) {
+		hakios_ssc_camera(true);
+	}
 	cam_log("cam_probe: stream: opened by %s%s\n", who, broken ? " (camera off: EIO)" : "");
 	return broken ? EIO : 0;
 }
@@ -5751,7 +5774,11 @@ stream_close_dev(__unused dev_t dev, __unused int flags, __unused int type, __un
 	stream_view_pending = false;
 	stream_target_fps = 30u;
 	stream_target_wide = false;
+	stream_lens_still = false;
 	lck_mtx_unlock(&stream_lock);
+	if (hakios_ssc_camera != NULL) {
+		hakios_ssc_camera(false);
+	}
 	wakeup(&stream_open);
 	thread_wakeup((event_t)&stream_irq.frames);
 	char who[32];
@@ -6134,6 +6161,9 @@ stream_write_dev(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 		wakeup(&stream_open);
 		wakeup(&stream_sequence);
 		thread_wakeup((event_t)&stream_irq.frames);
+		return 0;
+	case HAKIOS_CAMERA_STILL_LENS:
+		__atomic_store_n(&stream_lens_still, c.a != 0, __ATOMIC_RELEASE);
 		return 0;
 	case HAKIOS_CAMERA_FOCUS:
 		lck_mtx_lock(&stream_lock);

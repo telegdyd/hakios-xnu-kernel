@@ -99,6 +99,7 @@ static const struct {
 };
 
 static volatile bool display_on = true;
+static volatile bool camera_on;          /* a camera's frames come: each is given the motion of the phone it was taken in */
 
 /* what streams: the sensors' users say (kern.hakios.sensors_wanted); the orientation and the brightness at the start */
 static volatile uint32_t wanted = 1u << HAKIOS_MOTION_ACCEL | 1u << HAKIOS_MOTION_LIGHT | 1u << HAKIOS_MOTION_STEPS |
@@ -129,6 +130,47 @@ static struct {
 
 static void say_raw(unsigned s, uint32_t message, const uint8_t *data, size_t length);
 
+/*
+ * When a motion sample was taken, on our own clock. The hub's timer is the one mach_absolute_time() counts by, a constant
+ * apart until the phone sleeps: that constant is the least time a sample took to come here, of those of the last seconds.
+ * (Taken as they came, a frame's motion was up to some milliseconds off.) With ssc_lock held.
+ */
+static uint64_t
+sample_time(unsigned s, uint64_t hub_time, uint64_t now)
+{
+	static uint64_t apart, least, since, last[HAKIOS_MOTION_SENSORS], window;
+	uint64_t its = now - hub_time, time;
+
+	if (s > HAKIOS_MOTION_MAG || hub_time == 0) {
+		return now;
+	}
+	if (window == 0) {
+		nanoseconds_to_absolutetime(2 * NSEC_PER_SEC, &window);
+		apart = least = its;
+		since = now;
+	}
+	if ((int64_t)(its - least) < 0) {
+		least = its;
+	}
+	if ((int64_t)(its - apart) < 0) {
+		apart = its;
+	}
+	if (now - since > window) {
+		apart = least;
+		least = its;
+		since = now;
+	}
+	time = hub_time + apart;
+	if (time > now || now - time > window) {
+		time = now;
+	}
+	if (time <= last[s]) {
+		time = last[s] + 1;
+	}
+	last[s] = time;
+	return time;
+}
+
 /* A sample into the latest and into the ring. With ssc_lock held. */
 static uint32_t
 keep_sample(unsigned s, uint64_t hub_time, const uint32_t v[3], int32_t accuracy)
@@ -141,7 +183,7 @@ keep_sample(unsigned s, uint64_t hub_time, const uint32_t v[3], int32_t accuracy
 	memcpy(ssc.motion.sample[s].v, v, sizeof(ssc.motion.sample[s].v));
 	ssc.motion.sample[s].accuracy = accuracy;
 	ssc.ring.count[s] = count;
-	ssc.ring.sample[s][at].time = now;
+	ssc.ring.sample[s][at].time = sample_time(s, hub_time, now);
 	memcpy(ssc.ring.sample[s][at].v, v, sizeof(ssc.ring.sample[s][at].v));
 	ssc.ring.sample[s][at].accuracy = accuracy;
 	return count;
@@ -1007,6 +1049,9 @@ follow_wanted(struct stream_watch watch[])
 {
 	uint32_t want = display_on ? wanted : (wanted & (1u << HAKIOS_MOTION_STEPS | 1u << HAKIOS_MOTION_PICKUP));
 
+	if (camera_on && display_on) {
+		want |= 1u << HAKIOS_MOTION_ACCEL | 1u << HAKIOS_MOTION_GYRO;
+	}
 	for (unsigned s = 0; s < HAKIOS_MOTION_SENSORS; s++) {
 		struct stream_watch *w = &watch[s];
 		uint32_t bit = 1u << s;
@@ -1253,6 +1298,12 @@ void
 hakios_ssc_display(bool on)
 {
 	display_on = on;
+}
+
+void
+hakios_ssc_camera(bool on)
+{
+	camera_on = on;
 }
 
 void

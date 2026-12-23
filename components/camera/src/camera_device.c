@@ -59,6 +59,7 @@
 #endif
 #include "camera_isp.h"
 #include "camera_merge.h"
+#include "camera_motion.h"
 #include "camera_still.h"
 #include "camera_tap.h"
 
@@ -165,7 +166,8 @@ static uint32_t sensor_tele = HAKIOS_CAMERA_NONE;
  */
 enum {
 	MD_PORT, MD_PTS, MD_EXPOSURE, MD_AGC, MD_ISP_DGAIN, MD_SENSOR_DGAIN, MD_ISO_BASE, MD_FRAME_RATE, MD_LUX, MD_SNR,
-	MD_AF_STATUS, MD_FOCUSING, MD_AE_STABLE, MD_AE_LOCKED, MD_AWB_STABLE, MD_AWB_LOCKED, MD_AF_LOCKED, MD_ZOOM, MD_EXPOSURE_BIAS, MD_EXPOSURE_BIAS_ID, MD_KEYS
+	MD_AF_STATUS, MD_FOCUSING, MD_AE_STABLE, MD_AE_LOCKED, MD_AWB_STABLE, MD_AWB_LOCKED, MD_AF_LOCKED, MD_ZOOM, MD_EXPOSURE_BIAS, MD_EXPOSURE_BIAS_ID,
+	MD_MOTION, MD_ROWS_SKEW, MD_FRAME_SKEW, MD_RAW_WIDTH, MD_RAW_HEIGHT, MD_RAW_CROP, MD_READOUT, MD_QUADRA, MD_LENS, MD_FOCUS_AT, MD_KEYS
 };
 static const char *const md_names[MD_KEYS] = {
 	"kFigCaptureStreamMetadata_PortType", "kFigCaptureSampleBufferAttachmentKey_OriginalPresentationTimeStamp",
@@ -176,6 +178,11 @@ static const char *const md_names[MD_KEYS] = {
 	"kFigCaptureStreamMetadata_AWBStable", "kFigCaptureStreamMetadata_AWBLocked", "kFigCaptureStreamMetadata_AFLocked",
 	"kFigCaptureStreamMetadata_ZoomFactor", "kFigCaptureStreamMetadata_ExposureBias",
 	"kFigCaptureStreamMetadata_ExposureBiasCommandID",
+	"kFigCaptureStreamMetadata_ISPMotionData", "kFigCaptureStreamMetadata_RollingShutterSkew",
+	"kFigCaptureStreamMetadata_FrameRollingShutterSkew", "kFigCaptureStreamMetadata_RawSensorWidth",
+	"kFigCaptureStreamMetadata_RawSensorHeight", "kFigCaptureStreamMetadata_TotalSensorCropRect",
+	"kFigCaptureStreamMetadata_SensorReadoutRect", "kFigCaptureStreamMetadata_QuadraBinningFactor",
+	"kFigCaptureSampleBufferMetadata_LensPositionPrecomputed", "kFigCaptureStreamMetadata_CurrentFocusPosition",
 };
 static CFStringRef md_key[MD_KEYS];
 #define still_zoom_attachment   CFSTR("hakios.still-zoom")      /* on a photograph: the zoom the graph is to cut */
@@ -525,6 +532,7 @@ struct output {
 	bool            said_shape;
 	bool            video_range;
 	uint32_t        last_w, last_h;
+	float           cut;            /* the zoom its picture is made with: of the sensor's middle, 1 for as much as fits */
 	float           measured_bias;  /* most recent preview compensation sampled at the output */
 	uint64_t        delivered, refused;
 	uint64_t        render_ns, render_count;
@@ -686,6 +694,7 @@ stream_of(CMBaseObjectRef o)
 	return derived_storage(o);
 }
 
+bool hakios_camera_steady;              /* the graph steadies the movie (inject_capture.c) */
 bool hakios_camera_no_border;           /* the wide camera's zoom comes without the graph's border (inject_capture.c) */
 
 static float
@@ -735,6 +744,10 @@ stream_copy_property(CMBaseObjectRef o, CFStringRef key, CFAllocatorRef allocato
 		 */
 		put(info, "ModuleLensID", number_i(1));
 		put(info, "ModuleActuatorID", number_i((s->camera->front || s->camera->super_wide) ? 0 : 1));
+		/* (the actuator is looked at only for a module that has a focus; without, the back camera's lens is not found) */
+		if (!s->camera->front && !s->camera->super_wide) {
+			put(info, "ModuleFocusID", number_i(1));
+		}
 		put(info, "ModuleIntegratorID", number_i(1));
 		value = info;
 	} else if (key_is(key, "UniqueID") || key_is(key, "ModelID")) {
@@ -2028,6 +2041,70 @@ md_put(CFMutableDictionaryRef m, int key, CFTypeRef value)
 	}
 }
 
+/* the focal length of a sensor's lens for a picture as wide as its usual mode is: 23, 14, 77 and 26 mm of a small-picture camera */
+static float
+lens_focal(const struct hakios_camera_frame *f)
+{
+	return f->sensor == f->darwin_front ? 0.751f : f->sensor == sensor_uw ? 0.478f : f->sensor == sensor_tele ? 2.110f : 0.679f;
+}
+
+static CFDictionaryRef
+rect_dict(double x, double y, double w, double h)
+{
+	CFMutableDictionaryRef d = (CFMutableDictionaryRef)new_dict();
+
+	put(d, "X", number_f(x));
+	put(d, "Y", number_f(y));
+	put(d, "Width", number_f(w));
+	put(d, "Height", number_f(h));
+	return d;
+}
+
+static uint64_t
+ticks_of_ns(uint64_t ns)
+{
+	static mach_timebase_info_data_t base;
+
+	if (base.denom == 0) {
+		mach_timebase_info(&base);
+	}
+	return ns * base.denom / base.numer;
+}
+
+/*
+ * What a picture's motion is known by: the phone's while it was exposed, how long its rows were read one after another,
+ * which part of the sensor's frame it is and how long the lens is in its pixels. The graph takes a frame's time for the
+ * end of its first row; ours is the last row's (the frame done), and the motion's times are moved on by the readout to go
+ * with it.
+ */
+static void
+motion_metadata(CFMutableDictionaryRef m, int output, const struct output *out, CVPixelBufferRef pb, const struct hakios_camera_frame *f)
+{
+	const uint64_t readout = (uint64_t)f->height * f->line_ns, exposure = (uint64_t)f->exposure_lines * f->line_ns;
+	const double width = (double)CVPixelBufferGetWidth(pb), height = (double)CVPixelBufferGetHeight(pb);
+	/* its pixels for one of the frame's */
+	const double much = fmax(width / f->width, height / f->height) * fmaxf(1, out->cut);
+	const double w = fmin(f->width, width / much), h = fmin(f->height, height / much);
+	/* (turned by us, its first row is the last that was read: as if all were read at once, in the middle) */
+	const bool turned = f->upside_down == 1;
+	const int64_t skew = turned ? 0 : (int64_t)(readout / 1000);
+
+	if (much <= 0 || f->line_ns == 0) {
+		return;
+	}
+	md_put(m, MD_MOTION, hakios_motion_copy(output, f->time - ticks_of_ns(readout + exposure), f->time - ticks_of_ns(exposure / 2),
+	    ticks_of_ns(turned ? readout / 2 : readout), f->sensor == f->darwin_front));
+	md_put(m, MD_ROWS_SKEW, number_i(skew));
+	md_put(m, MD_FRAME_SKEW, number_i((int64_t)(skew * h / f->height)));
+	md_put(m, MD_RAW_WIDTH, number_i(f->width));
+	md_put(m, MD_RAW_HEIGHT, number_i(f->height));
+	md_put(m, MD_RAW_CROP, rect_dict((f->width - w) / 2, (f->height - h) / 2, w, h));
+	md_put(m, MD_READOUT, rect_dict(0, 0, f->width, f->height));
+	md_put(m, MD_QUADRA, number_i(1));
+	md_put(m, MD_LENS, number_f(lens_focal(f) * (f->full_width != 0 && f->area_width != 0 ?
+	    (double)f->full_width / f->area_width : 1) * f->width * much));
+}
+
 /* the frame's metadata, as H10ISP's stream gives them (see md_names) */
 static CFDictionaryRef
 frame_metadata(const struct isp *isp, const struct hakios_camera_frame *f, const struct isp_stats *st, CFStringRef port,
@@ -2056,6 +2133,8 @@ frame_metadata(const struct isp *isp, const struct hakios_camera_frame *f, const
 	/* Frame statistics use AFStatus 2 for an active scan, then 1 for the settled lens. */
 	md_put(m, MD_AF_STATUS, number_i(f->focus == HAKIOS_CAMERA_NO_FOCUS ? 0 : focusing ? 2 : 1));
 	md_put(m, MD_FOCUSING, number_i(0));
+	/* (of 255) */
+	md_put(m, MD_FOCUS_AT, number_i(f->focus == HAKIOS_CAMERA_NO_FOCUS ? 0 : f->focus * 255 / 1023));
 	md_put(m, MD_AE_STABLE, CFRetain(ae_locked || !isp->asked ? kCFBooleanTrue : kCFBooleanFalse));
 	md_put(m, MD_AE_LOCKED, CFRetain(ae_locked ? kCFBooleanTrue : kCFBooleanFalse));
 	md_put(m, MD_EXPOSURE_BIAS, number_i(bias.gain));
@@ -2087,6 +2166,17 @@ planes_drawable(CVPixelBufferRef pb, uint32_t pf, uint32_t width, uint32_t heigh
 	    CVPixelBufferGetHeightOfPlane(pb, 1) >= ((size_t)height + 1) / 2;
 }
 
+static int
+output_number(const struct output *out)
+{
+	for (int i = 0; i < OUTPUTS; i++) {
+		if (strcmp(out->name, output_names[i]) == 0) {
+			return i;
+		}
+	}
+	return 0;
+}
+
 /* A picture to the graph, with what goes along with it; takes over the hold on PB. */
 static void
 hand_over(struct output *out, CVPixelBufferRef pb, const struct hakios_camera_frame *f, CFDictionaryRef metadata, bool still,
@@ -2106,6 +2196,7 @@ hand_over(struct output *out, CVPixelBufferRef pb, const struct hakios_camera_fr
 			CVBufferSetAttachment(pb, still_zoom_attachment, left, kCVAttachmentMode_ShouldNotPropagate);
 			md_put(m, MD_ZOOM, left);
 		}
+		motion_metadata(m, output_number(out), out, pb, f);
 		CVBufferSetAttachment(pb, md_attachment, m, kCVAttachmentMode_ShouldPropagate);
 		CFRelease(m);
 	}
@@ -2190,6 +2281,10 @@ deliver(struct stream *s, struct output *out, const struct isp *isp, const struc
 	 */
 	const float still_zoom = isp->zoom;
 	struct isp whole;
+
+	if (still) {
+		out->cut = 1;
+	}
 
 	if (still) {
 		whole = *isp;
@@ -3634,6 +3729,7 @@ stills_pending(struct stream *s)
 #define OFFERS  3
 struct direct {
 	struct hakios_camera_view view;         /* as last sent; id 0: none in force */
+	float           cut[256];               /* ... and the zoom of the sensor's own that it is */
 	float           shown[256], rest[256];  /* by a view's id: the zoom to report with it, and what is left to enlarge */
 	uint64_t        sent[256];              /* ... and the last frame there was as it was sent */
 	uint32_t        seen;                   /* the view of the last frame that had one */
@@ -3826,7 +3922,7 @@ direct_offer(struct direct *d, struct stream *s, int device, const struct hakios
 		return direct_none(d, device, "%ux%u and %ux%u refused before", v.cut[0].width, v.cut[0].height, v.cut[1].width,
 		    v.cut[1].height);
 	}
-	if (v.id == 0 || memcmp(&v, &d->view, sizeof(v)) != 0 || d->rest[v.id] != rest || d->shown[v.id] != shown) {
+	if (v.id == 0 || memcmp(&v, &d->view, sizeof(v)) != 0 || d->rest[v.id] != rest || d->shown[v.id] != shown || d->cut[v.id] != zoom) {
 		struct {
 			struct hakios_camera_command c;
 			struct hakios_camera_view v;
@@ -3843,6 +3939,7 @@ direct_offer(struct direct *d, struct stream *s, int device, const struct hakios
 		}
 		send.v.id = v.id = v.id % 255 + 1;
 		d->shown[v.id] = shown;
+		d->cut[v.id] = zoom;
 		d->rest[v.id] = rest;
 		d->sent[v.id] = f->sequence;
 		if (write(device, &send, sizeof(send)) != (ssize_t)sizeof(send)) {
@@ -3944,6 +4041,7 @@ worker(void *context)
 	struct still_job still_job = { .lock = PTHREAD_MUTEX_INITIALIZER, .changed = PTHREAD_COND_INITIALIZER,
 	    .up = { .fd = -1 } };
 	bool warmed = false;                    /* the ICP asked up for the sensor in use */
+	bool lens_still = false;                /* HAKIOS_CAMERA_STILL_LENS as last sent */
 	int device = open(HAKIOS_CAMERA_DEVICE, O_RDWR), failures = 0, faults = 0;
 
 	pthread_setname_np("hakios-camera");
@@ -4090,6 +4188,14 @@ worker(void *context)
 		pthread_mutex_unlock(&active->lock);
 		if (viewing) {
 			ife_scale_sent = 0;
+		}
+		const bool steady = __atomic_load_n(&hakios_camera_steady, __ATOMIC_ACQUIRE) && active->out[0].video_range;
+		if (steady != lens_still) {
+			struct hakios_camera_command lc = { .command = HAKIOS_CAMERA_STILL_LENS, .a = steady };
+
+			lens_still = steady;
+			(void)write(device, &lc, sizeof(lc));
+			say("the picture is %s", steady ? "steadied by the graph: the lens is held in its middle" : "no more steadied: the lens moves again");
 		}
 		if (has_preview && graph_now && out0_w > 0) {
 			const uint32_t mode = want_fps | (uint32_t)wide << 16;
@@ -4534,6 +4640,7 @@ worker(void *context)
 			/* the CPU's stills where the IFE would blow out the same frame's highlights */
 			const uint8_t *processed = preview_using_raw || (still && !native_ife) ? NULL : preview;
 			bool delivered;
+			out->cut = f->view != 0 ? direct.cut[f->view] : isp.zoom;
 			if (!still && f->view != 0) {
 				const int k = out == direct.o[0].out ? 0 : out == direct.o[1].out ? 1 : -1;
 				if (k >= 0 && taken[k] != NULL) {
@@ -4637,6 +4744,7 @@ worker(void *context)
 						struct isp visp = isp;
 						visp.zoom = f->view != 0 ? direct.rest[f->view] : isp.zoom;
 						preview_from_shadow = f->view != 0;
+						other->out[0].cut = f->view != 0 ? direct.cut[f->view] : isp.zoom;
 						(void)deliver(other, &other->out[0], &visp, f, raw, processed, false, false, omd);
 						preview_from_shadow = false;
 					}

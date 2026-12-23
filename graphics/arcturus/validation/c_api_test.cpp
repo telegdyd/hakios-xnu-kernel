@@ -1153,6 +1153,7 @@ TEST(c_api_multisample_draw_and_resolve) {
 TEST(c_api_texture_over_an_iosurface_refuses_by_name) {
     arcturus_engine_device* d = arcturus_engine_open_fake();
     CHECK(arcturus_engine_texture_new_iosurface(d, 1234, 0, 80, 64, 64, ARCTURUS_ENGINE_TEXTURE_USAGE_RENDER_TARGET) == nullptr);
+    CHECK(arcturus_engine_buffer_new_iosurface(d, 1234) == nullptr);   // (no such surface)
     CHECK(strstr(arcturus_engine_error(), "IOSurface 1234: the driver gave no buffer for it: no such surface") != nullptr);
     CHECK(arcturus_engine_texture_new_iosurface(d, 1234, 1, 80, 64, 64, ARCTURUS_ENGINE_TEXTURE_USAGE_RENDER_TARGET) == nullptr);
     CHECK(strstr(arcturus_engine_error(), "plane 1 of IOSurface 1234: a single-plane surface (plane 0) is what is served") != nullptr);

@@ -83,6 +83,8 @@ enum {
 	                                 * HAKIOS_CAMERA_IFE_SCALE's; another size, stride: fast-restarts session; the rest between two frames */
 	HAKIOS_CAMERA_FPS = 7,         /* the sensor's mode: a: frames a second (30, 60, 120, 240), b: 1 for a 16:9 video, which may
 	                                 * have a mode of that shape; the best there is of them; fast-restarts session */
+	HAKIOS_CAMERA_STILL_LENS = 10, /* a: 1: the lens that moves against the hand's shaking is held in its middle (the picture is
+	                                 * steadied by the phone's motion, which knows nothing of the lens's), 0: it moves */
 };
 
 struct hakios_camera_command {

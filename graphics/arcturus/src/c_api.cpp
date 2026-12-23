@@ -458,6 +458,19 @@ arcturus_engine_buffer* arcturus_engine_buffer_new(arcturus_engine_device* d, ui
     return r;
 }
 
+arcturus_engine_buffer* arcturus_engine_buffer_new_iosurface(arcturus_engine_device* d, unsigned surfaceId) {
+    std::string why;
+    SurfaceInfo s;
+    std::shared_ptr<Buffer> b = surfaceBuffer(*d->gpu, surfaceId, &s, &why);
+    if (b == nullptr) {
+        failed(why);
+        return nullptr;
+    }
+    auto* r = new arcturus_engine_buffer;
+    r->buffer = std::move(b);
+    return r;
+}
+
 void arcturus_engine_buffer_free(arcturus_engine_buffer* b) { delete b; }
 void* arcturus_engine_buffer_contents(arcturus_engine_buffer* b) { return b->buffer->contents(); }
 uint64_t arcturus_engine_buffer_length(arcturus_engine_buffer* b) { return b->buffer->length(); }

@@ -64,7 +64,7 @@ struct hakios_motion_ring {
 	uint32_t version;               /* HAKIOS_MOTION_VERSION */
 	uint32_t count[HAKIOS_MOTION_SENSORS];
 	struct {
-		uint64_t time;          /* mach_absolute_time() when the kernel had it */
+		uint64_t time;          /* mach_absolute_time() when it was taken (accel, gyro, mag), or when the kernel had it */
 		uint32_t v[3];
 		int32_t accuracy;
 	} sample[HAKIOS_MOTION_SENSORS][HAKIOS_MOTION_RING];
@@ -87,6 +87,8 @@ void hakios_ssc_dsp_up_ex(const struct hakios_qrtr_ops *transport, bool from_slp
 void hakios_ssc_dsp_down(void);
 /* Screen off/on: pause everything except steps and raise to wake when off. */
 void hakios_ssc_display(bool on);
+/* A camera's frames come, or no more: the gyroscope streams with them. */
+void hakios_ssc_camera(bool on);
 /* The sensors' domain served its files over FastRPC (board/fastrpc.c). */
 void hakios_fastrpc_dsp_up(void);
 void hakios_fastrpc_dsp_up_ops(const struct hakios_fastrpc_ops *ops, bool from_slpi);

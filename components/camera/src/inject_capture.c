@@ -356,18 +356,118 @@ vendor_factory(Class self, SEL selector, void *create)
 }
 
 /*
- * Video stabilization, of which this hardware has none: the capture graph's VIS pipeline needs the ISP's
- * processing session, and without it the graph is torn down -- the preview too. 0 is "none", in the
- * method the stack computes it by and in the type the application's configuration brings.
+ * A movie is steadied by the graph (BWVISNode), from the phone's motion that comes with each frame (camera_motion.c). An
+ * iPhone 11 has its ISP turn the picture for most formats (3: in strips, 4: by a mesh), or as it comes (1); the same is
+ * done by the GPU (2) for the others, and here for all of them. Not above 60 frames a second: those formats ask the
+ * ISP for it, and there is no margin in their pictures.
  */
+typedef int (*int_getter)(id, SEL);
+static int_getter original_steady_standard, original_steady_cinematic;
+
 static int
-no_stabilization(__unused id self, __unused SEL selector)
+steady_type(int type)
 {
-	return 0;
+	return type == 3 || type == 4 ? 2 : type;
+}
+
+static int
+steady_standard(id self, SEL selector)
+{
+	return steady_type(original_steady_standard(self, selector));
+}
+
+static int
+steady_cinematic(id self, SEL selector)
+{
+	return steady_type(original_steady_cinematic(self, selector));
+}
+
+/* ... and the application's own word for the type, where it brings one */
+static int_getter original_steady_type;
+
+static int
+connection_steady_type(id self, SEL selector)
+{
+	return steady_type(original_steady_type(self, selector));
+}
+
+extern bool hakios_camera_steady;       /* camera_device.c holds the lens still then */
+/*
+ * The margin a picture is steadied in is asked for as more picture, and for 4K video that is 4224 pixels across; the widest
+ * read here is 4000. So it is 4 % of 3840 there, all that the sensor has.
+ */
+#define WIDEST  4000
+struct part { double x, y; };
+struct extent { int32_t width, height; };
+typedef void (*margin_fn)(id, SEL, struct part);
+typedef struct part (*margin_get_fn)(id, SEL);
+typedef void (*extent_fn)(id, SEL, struct extent);
+static margin_fn original_set_margin;
+static extent_fn original_set_extent;
+
+static void
+set_extent(id self, SEL selector, struct extent size)
+{
+	typedef struct extent (*extent_get_fn)(id, SEL);
+	const struct part asked = ((margin_get_fn)objc_msgSend)(self, sel_registerName("visOverscan"));
+	struct extent scaled = ((extent_get_fn)objc_msgSend)(self, sel_registerName("cropDimensionsWhenFESIsEnabled"));
+	struct extent crop = scaled.width > 0 && scaled.height > 0 ? scaled : ((extent_get_fn)objc_msgSend)(self, sel_registerName("sensorCropDimensions"));
+	struct part margin = asked;
+
+	/* (its margin says whether a movie is steadied; the front and the back camera's never run together) */
+	__atomic_store_n(&hakios_camera_steady, margin.x > 0, __ATOMIC_RELEASE);
+	if (margin.x > 0 && size.width > 0 && size.height > 0) {
+		const double widest = scaled.width > 0 && scaled.width < WIDEST ? scaled.width : WIDEST;
+
+		if (size.width <= widest && size.width * (1 + margin.x) > widest) {
+			margin.x = widest / size.width - 1;
+		}
+		if (crop.width > 0 && crop.height > 0) {
+			const double most = (1 + margin.x) * size.width * crop.height / crop.width / size.height - 1;
+
+			margin.y = margin.y > most ? (most > 0 ? most : 0) : margin.y;
+		}
+		say("hakios: cameracaptured: a margin of %.1f x %.1f %% to steady %dx%d in (%.1f x %.1f %% asked for, of %dx%d)\n", 100 * margin.x,
+		    100 * margin.y, size.width, size.height, 100 * asked.x, 100 * asked.y, crop.width, crop.height);
+		if (margin.x != asked.x || margin.y != asked.y) {
+			original_set_margin(self, sel_registerName("setVisOverscan:"), margin);
+		}
+	}
+	original_set_extent(self, selector, size);
+}
+
+/*
+ * The stabilizer's renderer has a controller of Apple's scaler made with it (FigM2MController: AppleM2ScalerCSCDriver),
+ * which only a BT.2020 picture's conversion is for, and is not made without one. There is no such scaler here: a
+ * controller of nothing is what the stabilizer gets, and only it: elsewhere there being none is what has the other way taken.
+ */
+typedef id (*init_fn)(id, SEL);
+static init_fn original_scaler_init;
+static int_getter original_steady_prepare;
+static _Thread_local bool steady_preparing;
+
+static id
+scaler_init(id self, SEL selector)
+{
+	id made = original_scaler_init(self, selector);
+
+	return made != NULL || !steady_preparing ? made : class_createInstance(objc_getClass("FigM2MController"), 0);
+}
+
+static int
+steady_prepare(id self, SEL selector)
+{
+	steady_preparing = true;
+	const int error = original_steady_prepare(self, selector);
+	steady_preparing = false;
+
+	if (error != 0) {
+		say("hakios: cameracaptured: the stabilizer: error %d\n", error);
+	}
+	return error;
 }
 
 /* A photograph's quality prioritization, "speed" at the most: one frame, no SIS bracket nothing here fuses */
-typedef int (*int_getter)(id, SEL);
 static int_getter original_quality;
 
 static int
@@ -984,17 +1084,6 @@ emit_sample_buffer(id self, SEL selector, void *sample_buffer)
 	}
 }
 
-/*
- * Time-lapse asks for its stills with the motion of the phone in them (offline stabilisation). The motion comes with each
- * frame from Apple's ISP; there is none with ours yet, so BWMotionAttachmentsNode refuses (-12787) and the whole session with
- * it: Camera opened straight into Time-lapse stayed black. To come out once the streams give ispMotionData.
- */
-static BOOL
-no_motion_in_stills(__unused id self, __unused SEL selector)
-{
-	return NO;
-}
-
 /* The portrait filters' prewarming: nobody takes a portrait here */
 static void
 no_prewarm(__unused id self, __unused SEL selector, __unused unsigned version, __unused BOOL styles)
@@ -1074,8 +1163,31 @@ camera_init(void)
 	    "B@:", (IMP)no_bool, NULL);
 	replace("BWMultiStreamCameraSourceNodeConfiguration", "geometricDistortionCorrectionOnPreviewOutputEnabled",
 	    "B@:", (IMP)no_bool, NULL);
-	replace("FigVideoCaptureConnectionConfiguration", "videoStabilizationMethod", "i@:", (IMP)no_stabilization, NULL);
-	replace("FigVideoCaptureConnectionConfiguration", "videoStabilizationType", "i@:", (IMP)no_stabilization, NULL);
+	if (replace("FigCaptureSourceVideoFormat", "stabilizationTypeOverrideForStandard", "i@:", (IMP)steady_standard, &was)) {
+		original_steady_standard = (int_getter)was;
+	}
+	if (replace("FigCaptureSourceVideoFormat", "stabilizationTypeOverrideForCinematic", "i@:", (IMP)steady_cinematic, &was)) {
+		original_steady_cinematic = (int_getter)was;
+	}
+	/* (its own init, not NSObject's) */
+	if (class_getInstanceMethod(objc_getClass("FigM2MController"), sel_registerName("init")) !=
+	    class_getInstanceMethod(objc_getClass("NSObject"), sel_registerName("init")) &&
+	    replace("FigM2MController", "init", "@@:", (IMP)scaler_init, &was)) {
+		original_scaler_init = (init_fn)was;
+		if (replace("BWVISProcessorController", "prepareToProcess", "i@:", (IMP)steady_prepare, &was)) {
+			original_steady_prepare = (int_getter)was;
+		}
+	}
+	if (replace("FigVideoCaptureConnectionConfiguration", "videoStabilizationType", "i@:", (IMP)connection_steady_type, &was)) {
+		original_steady_type = (int_getter)was;
+	}
+	if ((was = class_getMethodImplementation(objc_getClass("BWMultiStreamCameraSourceNodeConfiguration"),
+	    sel_registerName("setVisOverscan:"))) != NULL) {
+		original_set_margin = (margin_fn)was;
+		if (replace("BWMultiStreamCameraSourceNodeConfiguration", "setVideoCaptureDimensions:", "v@:{}", (IMP)set_extent, &was)) {
+			original_set_extent = (extent_fn)was;
+		}
+	}
 	if (replace("FigCaptureStillImageSettings", "qualityPrioritization", "i@:", (IMP)quality_prioritization, &was)) {
 		original_quality = (int_getter)was;
 	}
@@ -1121,7 +1233,6 @@ camera_init(void)
 	 * 8 a second) and every one of them was black, green where the zoom button's glass took its colour. The wide
 	 * camera's buffer is passed on as it is; the Preview Scaler after it makes it the preview's size.
 	 */
-	replace("FigCaptureIrisSinkConfiguration", "optimizesImagesForOfflineVideoStabilization", "B@:", (IMP)no_motion_in_stills, NULL);
 	replace("BWCrossoverNode", "renderSampleBuffer:forInput:", "v@:^{}@", (IMP)crossover_render, NULL);
 	if (replace("BWPixelBufferTransferRenderer",
 	    "doPixelRotationTransferWithSession:sourceBuffer:sourceRect:destinationBuffer:destinationRect:blackFillUnalignedEdges:",

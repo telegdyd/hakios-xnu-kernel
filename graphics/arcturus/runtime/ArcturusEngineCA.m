@@ -553,6 +553,7 @@ _Static_assert(sizeof(struct MTLTargetDeviceArch) == 24 && __builtin_offsetof(st
 	NSUInteger _callerLength;
 }
 - (instancetype)initWithHakiosDevice:(ArcturusDevice *)device length:(NSUInteger)length;
+- (instancetype)initWithHakiosDevice:(ArcturusDevice *)device memory:(arcturus_engine_buffer *)memory;
 - (void)hakiosSetDeallocator:(void (^)(void *, NSUInteger))deallocator bytes:(void *)bytes length:(NSUInteger)length;
 - (arcturus_engine_buffer *)hakiosBuffer;
 - (void *)contents;
@@ -4132,6 +4133,20 @@ hm_print_callers(const char *what)
 	return buffer;
 }
 
+/* a surface's own memory as a buffer: CMCapture's video stabilizer repeats a movie's last rows in it with a kernel (the
+ * encoder reads whole blocks of 16 rows, and 1080 is not) */
+- (id)newBufferWithIOSurface:(IOSurfaceRef)surface
+{
+	arcturus_engine_buffer *memory = surface != NULL ? arcturus_engine_buffer_new_iosurface(_gpu, IOSurfaceGetID(surface)) : NULL;
+
+	if (memory == NULL) {
+		hm_print("refused: a buffer over IOSurface %u: %s\n", surface != NULL ? IOSurfaceGetID(surface) : 0,
+			 surface != NULL ? arcturus_engine_error() : "no surface");
+		return nil;
+	}
+	return [[ArcturusBuffer alloc] initWithHakiosDevice:self memory:memory];
+}
+
 /* the layout of a texture's bytes as -newTextureWithBytesNoCopy: here reads them (ArcturusTextureLayout says what) */
 - (id)newTextureLayoutWithDescriptor:(MTLTextureDescriptor *)descriptor isHeapOrBufferBacked:(BOOL)backed
 {
@@ -6239,6 +6254,19 @@ HM_REFUSES_OUT_LOUD
 		[self release];
 		return nil;
 	}
+	_device = [device retain];
+	return self;
+}
+
+/* over memory that is there already, which it takes */
+- (instancetype)initWithHakiosDevice:(ArcturusDevice *)device memory:(arcturus_engine_buffer *)memory
+{
+	self = [super init];
+	if (self == nil) {
+		arcturus_engine_buffer_free(memory);
+		return nil;
+	}
+	_buffer = memory;
 	_device = [device retain];
 	return self;
 }
