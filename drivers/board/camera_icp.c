@@ -2317,11 +2317,8 @@ svc_patch_iq(const struct icp_iq_params *iq, uint32_t iq_flags)
 			uint32_t wr = clamp_u32(iq->wb_r_q12, 0x0800u, 0x7fffu);
 			uint32_t wg = clamp_u32(iq->wb_g_q12, 0x0800u, 0x7fffu);
 			uint32_t wb = clamp_u32(iq->wb_b_q12, 0x0800u, 0x7fffu);
-			uint32_t dg_word = dg << 16;
-			w[14] = dg_word;
-			w[15] = dg_word;
-			w[16] = dg_word;
-			w[17] = dg_word;
+			/* (0x2e70, 0x2e74: Q10, a channel in each half; the four after them are the black level) */
+			w[12] = w[13] = ((dg * 1028u + 2048u) >> 12) * 0x10001u;
 			w[30] = wr;
 			w[31] = wb;
 			w[32] = ((1u << 24) + wr / 2u) / wr;

@@ -4530,8 +4530,9 @@ ife_ccm_q7_field(int16_t v)
  * IPP_RUP_AUP (at ipp_configure() before frame 1, or stream_arm() on every subsequent frame).
  *
  * Register map (verified against Android snap-20261119-013855 req0-op0/req270-op1 and BPS):
- *   0x3b70..0x3b74: 4-ch pre-gain Q10 (req270-op1 set 0x181e181e = 6.03x; neutral baseline 0x04040404)
- *   0x3b78..0x3b84: 4-ch digital gain, Q12 in upper 16 bits (twin of BPS 0x2e78..0x2e84)
+ *   0x3b70..0x3b74: 4-ch digital gain, Q10, a channel in each half (req270-op1 set 0x181e181e = 6.03x; 1.0x is 0x04040404;
+ *                   twin of BPS 0x2e70..0x2e74)
+ *   0x3b78..0x3b84: 4-ch black level taken away before it, 64 of 1023 being 0x10000000 (twin of BPS 0x2e78..0x2e84)
  *   0x3d78..0x3d84: WB R/B gains (Q12) and round(2^24 / g) reciprocals (twin of BPS 0x3078..0x3084)
  *   0x4568..0x4570: Demosaic/ABF G/B/R gains, Q11 in upper 16 bits (twin of BPS 0x3868..0x3870)
  *   0x5868..0x587c: 3x3 CCM, signed 12-bit Q7, input columns R, B, G (twin of BPS 0x4b68..0x4b7c)
@@ -4542,6 +4543,9 @@ ife_apply_iq(vm_offset_t ife, const struct stream_iq *iq, bool reset_baseline)
 	if (reset_baseline) {
 		write_reg(ife + 0x3b70, 0x04040404u);
 		write_reg(ife + 0x3b74, 0x04040404u);
+		for (uint32_t c = 0; c < 4; c++) {
+			write_reg(ife + 0x3b78 + 4 * c, 0x10000000u);
+		}
 		write_reg(ife + 0x3d70, 0x00006020u);
 	}
 	if (reset_baseline || (iq->flags & HAKIOS_CAMERA_IQ_GAINS)) {
@@ -4549,12 +4553,10 @@ ife_apply_iq(vm_offset_t ife, const struct stream_iq *iq, bool reset_baseline)
 		uint32_t wr = ife_clamp_u32(iq->wb_r_q12, 0x0800u, 0x7fffu);
 		uint32_t wg = ife_clamp_u32(iq->wb_g_q12, 0x0800u, 0x7fffu);
 		uint32_t wb = ife_clamp_u32(iq->wb_b_q12, 0x0800u, 0x7fffu);
-		uint32_t dg_word = dg << 16;
+		uint32_t dg_word = ((dg * 1028u + 2048u) >> 12) * 0x10001u;
 
-		write_reg(ife + 0x3b78, dg_word);
-		write_reg(ife + 0x3b7c, dg_word);
-		write_reg(ife + 0x3b80, dg_word);
-		write_reg(ife + 0x3b84, dg_word);
+		write_reg(ife + 0x3b70, dg_word);
+		write_reg(ife + 0x3b74, dg_word);
 
 		write_reg(ife + 0x3d78, wr);
 		write_reg(ife + 0x3d7c, wb);
@@ -4869,7 +4871,8 @@ stream_offer(struct hakios_camera_offer *o)
 
 /*
  * The oldest slot that is neither being read nor the one just written; -1 if none. Under stream_lock. Not one whose picture's
- * memory another has that is read, written or new, unless there is no other.
+ * memory another has that is read, written or new, unless there is no other. (New: the last one counted, before the one just
+ * done. One more of them, and the slots go round four at a time.)
  */
 static int
 stream_pick(int writing)
@@ -4885,7 +4888,7 @@ stream_pick(int writing)
 		bool shared = false;
 		for (int k = i % (int)STREAM_PICTURES; k < (int)STREAM_SLOTS; k += (int)STREAM_PICTURES) {
 			shared |= k != i && (k == writing || stream_slot[k].state == SLOT_READING || stream_slot[k].state == SLOT_WRITING ||
-			    (stream_slot[k].state == SLOT_READY && stream_slot[k].sequence + 2 > stream_sequence));
+			    (stream_slot[k].state == SLOT_READY && stream_slot[k].sequence >= stream_sequence));
 		}
 		if (!shared && (pick < 0 || stream_slot[i].sequence < stream_slot[pick].sequence)) {
 			pick = i;
