@@ -4431,7 +4431,7 @@ worker(void *context)
 			static uint32_t last_sensor = HAKIOS_CAMERA_NONE;
 
 			if (f->sensor != last_sensor && last_time != 0 && f->time > last_time) {
-				say("another lens: no picture for %u ms (camera %u to %u)", (unsigned)(still_ms(f->time) - still_ms(last_time)), last_sensor, f->sensor);
+				say("another lens: no picture for %u ms (camera %u to %u)", (unsigned)(still_ms(last_time) - still_ms(f->time)), last_sensor, f->sensor);
 			}
 			last_time = f->time;
 			last_sensor = f->sensor;
