@@ -6442,6 +6442,44 @@ stream_mode_use(void)
 	return kept;
 }
 
+/*
+ * The view of the last session on this sensor's frame: pictures of the same sizes, of the whole frame as far as their shape
+ * goes. So another sensor begins with the pictures that are wanted of it, and not twice: it began with a picture of its
+ * whole frame, and as the view asked for after the first of them was of another size the session was made again, a third of a
+ * second more without a picture. False when the frame is smaller than a picture. Under stream_lock.
+ */
+static bool
+stream_view_fit(void)
+{
+	struct hakios_camera_view v = stream_view;
+
+	if (v.id == 0) {
+		return false;
+	}
+	for (unsigned n = 0; n < (v.cut[1].width ? 2u : 1u); n++) {
+		struct hakios_camera_cut *t = &v.cut[n];
+		const uint32_t in_w = ife_in.width, in_h = ife_in.height;
+
+		if (t->width > in_w || t->height > in_h) {
+			return false;
+		}
+		if ((uint64_t)t->width * in_h >= (uint64_t)t->height * in_w) {
+			t->scaled_width = t->width;
+			t->scaled_height = (uint32_t)(((uint64_t)in_h * t->width + in_w - 1) / in_w + 1) & ~1u;
+		} else {
+			t->scaled_height = t->height;
+			t->scaled_width = (uint32_t)(((uint64_t)in_w * t->height + in_h - 1) / in_h + 1) & ~1u;
+		}
+		t->scaled_width = MIN(t->scaled_width, in_w & ~1u);
+		t->scaled_height = MIN(t->scaled_height, in_h & ~1u);
+		t->x = ((t->scaled_width - t->width) / 2) & ~1u;
+		t->y = ((t->scaled_height - t->height) / 2) & ~1u;
+	}
+	stream_view = v;
+	stream_view_pending = true;
+	return true;
+}
+
 static void
 stream_serve(bool from_probe)
 {
@@ -6450,7 +6488,7 @@ stream_serve(bool from_probe)
 	cam_log("cam_probe: %s serving /dev/hakios-camera (IMX789 mode 1, %u x %u RAW10 BGGR)%s\n",
 	    from_probe ? "level 4" : "cam=5", RAW_WIDTH, RAW_HEIGHT,
 	    stream_fail_after ? ", the first session to fail after 3 frames" : "");
-	unsigned sessions = 0;
+	unsigned sessions = 0, sensor_was = active_sensor;
 	struct stream_persist ps = { 0 };
 	for (;;) {
 		lck_mtx_lock(&stream_lock);
@@ -6479,8 +6517,11 @@ stream_serve(bool from_probe)
 		}
 		lck_mtx_lock(&stream_lock);
 		const bool shape_kept = stream_mode_use();
+		const bool fitted = stream_ife && want != sensor_was && stream_view_fit();
+
+		sensor_was = want;
 		/* (the scalers make nothing larger: with more asked for than the sensor has, the IFE stops in the first frame) */
-		if (stream_ife && (!shape_kept || stream_target_full_w > ife_in.width || stream_target_full_h > ife_in.height ||
+		if (stream_ife && !fitted && (!shape_kept || stream_target_full_w > ife_in.width || stream_target_full_h > ife_in.height ||
 		    (stream_view.id != 0 && (stream_view.cut[0].scaled_width > ife_in.width || stream_view.cut[0].scaled_height > ife_in.height ||
 		    stream_view.cut[1].scaled_width > ife_in.width || stream_view.cut[1].scaled_height > ife_in.height)))) {
 			bzero(&stream_view, sizeof(stream_view));

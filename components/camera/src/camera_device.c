@@ -4269,7 +4269,9 @@ worker(void *context)
 			want_w = (want_w < head.width ? want_w : head.width) & ~15u;
 			uint32_t want_h = ((uint32_t)((uint64_t)want_w * head.height / head.width) + 4) & ~7u;
 			want_h = want_h < head.height ? want_h : head.height & ~7u;
-			if (!viewing && ife_scale_sent != want_w) {
+			/* (another sensor's first frames have the last one's view already, fitted to it: the same sizes, no new start) */
+			const bool fitted = head.view != 0 && direct.view.id == 0 && !ife_iq.sent;
+			if (!viewing && !fitted && ife_scale_sent != want_w) {
 				struct hakios_camera_command sc = {
 					.command = HAKIOS_CAMERA_IFE_SCALE, .a = want_w, .b = want_h,
 				};
@@ -4424,7 +4426,13 @@ worker(void *context)
 			switched_to = want;
 			continue;
 		}
-		if (f->view != 0) {
+		if (f->view != 0 && direct.view.id == 0) {
+			/* (a view the kernel fitted to this sensor, of all of its frame: the rest of the zoom is drawn) */
+			const float z = f->sensor == sensor_tele && sensor_tele != HAKIOS_CAMERA_NONE ? tele_zoom(f, eff_zoom) : eff_zoom;
+
+			direct.shown[f->view] = eff_zoom;
+			direct.cut[f->view] = direct.rest[f->view] = z;
+		} else if (f->view != 0) {
 			direct.seen = f->view;
 		}
 		eff_zoom = direct_zoom(&direct, f, eff_zoom);
