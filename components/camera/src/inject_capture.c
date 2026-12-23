@@ -363,11 +363,43 @@ vendor_factory(Class self, SEL selector, void *create)
  */
 typedef int (*int_getter)(id, SEL);
 static int_getter original_steady_standard, original_steady_cinematic;
+extern double hakios_camera_widest(void);       /* camera_device.c: of the camera the graph is made for */
+#define WIDEST  4000
+
+/* the camera a stabilizer is being chosen for: its format is asked of the request just before */
+typedef id (*format_fn)(id, SEL);
+static format_fn original_required_format;
+static int device_type;
+
+static id
+required_format(id self, SEL selector)
+{
+	device_type = ((int (*)(id, SEL))objc_msgSend)(self, sel_registerName("sourceDeviceType"));
+	return original_required_format(self, selector);
+}
 
 static int
 steady_type(int type)
 {
 	return type == 3 || type == 4 ? 2 : type;
+}
+
+/*
+ * 4K of the ultra-wide by itself, which is 4K60: that mode of it has 3840 pixels and nothing beside to steady the picture in,
+ * so as with Slo-mo the GPU has no part in it. (Asked for more, the processors made each picture larger: 39 a second.)
+ */
+#define ULTRA_WIDE_ALONE 7
+static bool
+steady_none(id format)
+{
+	static int said = -1;
+
+	if (device_type != said) {
+		said = device_type;
+		say("hakios: cameracaptured: a stabilizer for a camera of type %d\n", said);
+	}
+	return device_type == ULTRA_WIDE_ALONE &&
+	    ((CMVideoDimensions (*)(id, SEL))objc_msgSend)(format, sel_registerName("dimensions")).width == 3840;
 }
 
 /* (a format that says nothing: with a camera whose frames bring their motion the ISP would be taken to do it) */
@@ -376,7 +408,7 @@ steady_standard(id self, SEL selector)
 {
 	const int type = original_steady_standard(self, selector);
 
-	return type == 0 ? 2 : steady_type(type);
+	return steady_none(self) ? 1 : type == 0 ? 2 : steady_type(type);
 }
 
 static int
@@ -384,7 +416,7 @@ steady_cinematic(id self, SEL selector)
 {
 	const int type = original_steady_cinematic(self, selector);
 
-	return type == 0 ? 2 : steady_type(type);
+	return steady_none(self) ? 1 : type == 0 ? 2 : steady_type(type);
 }
 
 /* ... and the application's own word for the type, where it brings one */
@@ -401,7 +433,6 @@ extern bool hakios_camera_steady;       /* camera_device.c holds the lens still 
  * The margin a picture is steadied in is asked for as more picture, and for 4K video that is 4224 pixels across; the widest
  * read here is 4000. So it is 4 % of 3840 there, all that the sensor has.
  */
-#define WIDEST  4000
 struct part { double x, y; };
 struct extent { int32_t width, height; };
 typedef void (*margin_fn)(id, SEL, struct part);
@@ -419,10 +450,8 @@ set_extent(id self, SEL selector, struct extent size)
 	struct extent crop = scaled.width > 0 && scaled.height > 0 ? scaled : ((extent_get_fn)objc_msgSend)(self, sel_registerName("sensorCropDimensions"));
 	struct part margin = asked;
 
-	/* (its margin says whether a movie is steadied; the front and the back camera's never run together) */
-	__atomic_store_n(&hakios_camera_steady, margin.x > 0, __ATOMIC_RELEASE);
 	if (margin.x > 0 && size.width > 0 && size.height > 0) {
-		const double widest = scaled.width > 0 && scaled.width < WIDEST ? scaled.width : WIDEST;
+		const double most_there = hakios_camera_widest(), widest = scaled.width > 0 && scaled.width < most_there ? scaled.width : most_there;
 
 		if (size.width <= widest && size.width * (1 + margin.x) > widest) {
 			margin.x = widest / size.width - 1;
@@ -438,6 +467,8 @@ set_extent(id self, SEL selector, struct extent size)
 			original_set_margin(self, sel_registerName("setVisOverscan:"), margin);
 		}
 	}
+	/* (its margin says whether a movie is steadied; the front and the back camera's never run together) */
+	__atomic_store_n(&hakios_camera_steady, margin.x > 0, __ATOMIC_RELEASE);
 	original_set_extent(self, selector, size);
 }
 
@@ -1184,6 +1215,9 @@ camera_init(void)
 	    "B@:", (IMP)no_bool, NULL);
 	replace("BWMultiStreamCameraSourceNodeConfiguration", "geometricDistortionCorrectionOnPreviewOutputEnabled",
 	    "B@:", (IMP)no_bool, NULL);
+	if (replace("FigCaptureSourceConfiguration", "requiredFormat", "@@:", (IMP)required_format, &was)) {
+		original_required_format = (format_fn)was;
+	}
 	if (replace("FigCaptureSourceVideoFormat", "stabilizationTypeOverrideForStandard", "i@:", (IMP)steady_standard, &was)) {
 		original_steady_standard = (int_getter)was;
 	}

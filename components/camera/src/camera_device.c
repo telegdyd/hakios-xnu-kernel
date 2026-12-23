@@ -5646,6 +5646,15 @@ device_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 
 static unsigned requests, relinquishes;
 
+static bool only_super_wide;            /* the streams asked for last are the ultra-wide's alone */
+
+/* the widest picture of the camera: the ultra-wide is by itself for 4K60 alone, beside the main one for all else */
+double
+hakios_camera_widest(void)
+{
+	return __atomic_load_n(&only_super_wide, __ATOMIC_ACQUIRE) ? 3840 : 4000;
+}
+
 static OSStatus
 device_request_streams(CMBaseObjectRef o, CFArrayRef streams, CFDictionaryRef options)
 {
@@ -5669,10 +5678,13 @@ device_request_streams(CMBaseObjectRef o, CFArrayRef streams, CFDictionaryRef op
 		if (n == 1) {
 			CMBaseObjectRef st = (CMBaseObjectRef)CFArrayGetValueAtIndex(streams, 0);
 
+			__atomic_store_n(&only_super_wide, st != NULL && stream_of(st)->camera->super_wide, __ATOMIC_RELEASE);
+
 			if (st != NULL) {
 				(void)stream_begin(st, false);
 			}
 		} else if (n > 1) {
+			__atomic_store_n(&only_super_wide, false, __ATOMIC_RELEASE);
 			/* Multi-stream request (BackWideDual): start the Wide stream initially; ActiveStreams / MasterStream switches lenses. */
 			CMBaseObjectRef pick = (CMBaseObjectRef)CFArrayGetValueAtIndex(streams, 0);
 			for (CFIndex i = 0; i < n; i++) {
