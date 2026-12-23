@@ -3329,23 +3329,27 @@ stills_pending(struct stream *s)
 }
 
 /*
- * The IFE's picture made as the graph's one moving output wants it: its size, its colours' range, the zoom and the shape of it
- * cut out by the IFE (HAKIOS_CAMERA_IFE_VIEW), and written into the graph's own buffers, a few of them offered ahead
- * (HAKIOS_CAMERA_OFFER). A frame none was there for, or one the IFE cannot finish -- a picture larger than the sensor's
- * pixels at that zoom, one to be turned round -- comes as a copy of the same view, drawn from there as before.
+ * The IFE's pictures made as the graph's moving outputs want them -- one, or a recording's and its preview -- their size, their
+ * colours' range, the zoom and the shape of them cut out by the IFE (HAKIOS_CAMERA_IFE_VIEW), and written into the graph's own
+ * buffers, a few of them offered ahead (HAKIOS_CAMERA_OFFER). A frame none was there for, or one the IFE cannot finish -- a
+ * picture larger than the sensor's pixels at that zoom, one to be turned round -- comes as a copy of the first picture, and
+ * is drawn from there as before.
  */
 #define OFFERS  3
 struct direct {
 	struct hakios_camera_view view;         /* as last sent; id 0: none in force */
 	float           shown[256], rest[256];  /* by a view's id: the zoom to report with it, and what is left to enlarge */
-	uint32_t        refused_w, refused_h;   /* a size the kernel would not take: as before for those */
-	struct output   *out;
-	CFTypeRef       pool;
-	unsigned        n;
-	struct {
-		CVPixelBufferRef pb;
-		uint32_t        sid;
-	} offered[OFFERS];
+	uint32_t        refused_w, refused_h, refused_w2;       /* sizes the kernel would not take: as before for those */
+	struct direct_output {
+		struct output   *out;           /* [0]: the larger picture's */
+		CFTypeRef       pool;
+		CVPixelBufferRef spare;         /* from the pool, still to be offered */
+		unsigned        n;
+		struct {
+			CVPixelBufferRef pb;
+			uint32_t        sid;
+		} offered[OFFERS];
+	} o[2];
 	uint64_t        given, copied;
 };
 
@@ -3360,24 +3364,37 @@ direct_take_back(struct direct *d, int device)
 {
 	struct hakios_camera_offer none = { 0 };
 
-	if (d->n != 0) {
+	if (d->o[0].n != 0 || d->o[1].n != 0) {
 		(void)ioctl(device, HAKIOS_CAMERA_OFFER, &none);
 	}
-	while (d->n != 0) {
-		CVPixelBufferRelease(d->offered[--d->n].pb);
+	for (int k = 0; k < 2; k++) {
+		while (d->o[k].n != 0) {
+			CVPixelBufferRelease(d->o[k].offered[--d->o[k].n].pb);
+		}
+		if (d->o[k].spare != NULL) {
+			CVPixelBufferRelease(d->o[k].spare);
+			d->o[k].spare = NULL;
+		}
 	}
-	d->out = NULL;
-	d->pool = NULL;
 }
 
-/* The view for a WIDTH x HEIGHT picture of F's sensor at ZOOM; *rest: how much larger still it is to be made. */
-static struct hakios_camera_view
-direct_view(const struct hakios_camera_frame *f, uint32_t width, uint32_t height, uint32_t stride, bool video, float zoom, float *rest)
+/* No view from here on. */
+static bool
+direct_none(struct direct *d, int device)
+{
+	direct_take_back(d, device);
+	memset(d->o, 0, sizeof(d->o));
+	d->view.id = 0;
+	return false;
+}
+
+/* The cut for a WIDTH x HEIGHT picture of F's sensor at ZOOM; *rest: how much larger still it is to be made. */
+static struct hakios_camera_cut
+direct_cut(const struct hakios_camera_frame *f, uint32_t width, uint32_t height, uint32_t stride, float zoom, float *rest)
 {
 	/* the scale at which the picture is just covered, then the zoom, as far as there are pixels */
 	float cover = fmaxf((float)width / f->width, (float)height / f->height), scale = cover * fmaxf(1, zoom);
-	struct hakios_camera_view v = { .width = width, .height = height, .stride = stride,
-	    .flags = video ? HAKIOS_CAMERA_VIEW_VIDEO_RANGE : 0 };
+	struct hakios_camera_cut v = { .width = width, .height = height, .stride = stride };
 
 	*rest = fmaxf(1, scale);
 	scale = fminf(1, scale);
@@ -3391,132 +3408,164 @@ direct_view(const struct hakios_camera_frame *f, uint32_t width, uint32_t height
 }
 
 /*
- * Before a frame is read: the view as it is to be now, and buffers offered up to OFFERS. True while the kernel's pictures are,
- * or are about to be, a view's. `whole': something needs the whole frame. Called with the stream's lock held.
+ * Before a frame is read: the view as it is to be now, and buffers offered up to OFFERS an output. True while the kernel's
+ * pictures are, or are about to be, a view's. `whole': something needs the whole frame. Called with the stream's lock held.
  */
 static bool
 direct_offer(struct direct *d, struct stream *s, int device, const struct hakios_camera_frame *f, float zoom, float shown, bool whole)
 {
-	struct output *out = NULL;
+	struct output *outs[OUTPUTS];
+	CVPixelBufferRef like[2] = { NULL, NULL };
+	struct hakios_camera_view v = { .id = d->view.id };
 	unsigned moving = 0;
+	float rest = 1;
+	OSType pf = 0;
 
 	for (int i = 0; s->graph_running && i < OUTPUTS; i++) {
 		struct output *o = &s->out[i];
 
 		if (strcmp(o->name, "StillImage") != 0 && o->handler != NULL && output_pool(o) != NULL && (o->enabled || i == 0)) {
-			out = o;
-			moving++;
+			outs[moving++] = o;
 		}
 	}
-	if (whole || moving != 1) {
-		direct_take_back(d, device);
-		d->view.id = 0;
-		return false;
+	if (whole || moving == 0 || moving > 2) {
+		return direct_none(d, device);
 	}
-	if (d->out != out || d->pool != output_pool(out)) {
-		direct_take_back(d, device);
-		d->out = out;
-		d->pool = output_pool(out);
-	}
-	do {
-		CVPixelBufferRef pb = d->n < OFFERS ? output_buffer(out) : NULL;
-		CVPixelBufferRef like = pb != NULL ? pb : d->n != 0 ? d->offered[0].pb : NULL;
-		struct hakios_camera_offer offer = { 0 };
-		uint32_t pf, width, height, stride;
-		float rest;
+	for (unsigned k = 0; k < 2; k++) {
+		const struct direct_output *a = &d->o[k];
+		bool there = a->out == NULL ? moving < 2 && k == 1 : false;
 
-		if (like == NULL) {
+		for (unsigned i = 0; i < moving; i++) {
+			there |= a->out == outs[i] && a->pool == output_pool(outs[i]);
+		}
+		if (!there) {
+			direct_take_back(d, device);
+			memset(d->o, 0, sizeof(d->o));
+			for (unsigned i = 0; i < moving; i++) {
+				d->o[i].out = outs[i];
+				d->o[i].pool = output_pool(outs[i]);
+			}
+			break;
+		}
+	}
+	for (unsigned k = 0; k < moving; k++) {
+		struct direct_output *a = &d->o[k];
+
+		if (a->n < OFFERS && a->spare == NULL) {
+			a->spare = output_buffer(a->out);
+		}
+		like[k] = a->spare != NULL ? a->spare : a->n != 0 ? a->offered[0].pb : NULL;
+		if (like[k] == NULL) {
 			return d->view.id != 0;         /* (none to spare: the frame comes as a copy) */
 		}
-		pf = CVPixelBufferGetPixelFormatType(like);
-		width = (uint32_t)CVPixelBufferGetWidth(like);
-		height = (uint32_t)CVPixelBufferGetHeight(like);
-		stride = (uint32_t)CVPixelBufferGetBytesPerRowOfPlane(like, 0);
-		if ((pf != PF_420F && pf != PF_420V) || CVPixelBufferGetIOSurface(like) == NULL ||
-		    CVPixelBufferGetBytesPerRowOfPlane(like, 1) != stride || (width == d->refused_w && height == d->refused_h)) {
-			if (pb != NULL) {
-				CVPixelBufferRelease(pb);
-			}
-			direct_take_back(d, device);
-			d->view.id = 0;
-			return false;
+	}
+	if (moving == 2 && CVPixelBufferGetWidth(like[1]) > CVPixelBufferGetWidth(like[0])) {
+		if (d->o[0].n != 0 || d->o[1].n != 0) {
+			return direct_none(d, device);
 		}
-		struct hakios_camera_view v = direct_view(f, width, height, stride, pf == PF_420V, zoom, &rest);
-		v.id = d->view.id;
-		if (v.id == 0 || memcmp(&v, &d->view, sizeof(v)) != 0 || d->rest[v.id] != rest || d->shown[v.id] != shown) {
-			struct {
-				struct hakios_camera_command c;
-				struct hakios_camera_view v;
-			} send = { { .command = HAKIOS_CAMERA_IFE_VIEW, .bytes = sizeof(v) }, v };
-			_Static_assert(sizeof(send) == sizeof(send.c) + sizeof(send.v), "what the kernel reads");
-			bool other = v.width != d->view.width || v.height != d->view.height || v.stride != d->view.stride || v.id == 0;
+		struct direct_output a = d->o[0];
+		CVPixelBufferRef l = like[0];
 
-			send.v.id = v.id = v.id % 255 + 1;
-			d->shown[v.id] = shown;
-			d->rest[v.id] = rest;
-			if (write(device, &send, sizeof(send)) != (ssize_t)sizeof(send)) {
-				say("%s: no %ux%u view from the kernel (%s): drawn from the whole frame", out->name, width, height,
-				    strerror(errno));
-				d->refused_w = width;
-				d->refused_h = height;
-				if (pb != NULL) {
-					CVPixelBufferRelease(pb);
+		d->o[0] = d->o[1];
+		d->o[1] = a;
+		like[0] = like[1];
+		like[1] = l;
+	}
+	for (unsigned k = 0; k < moving; k++) {
+		OSType its = CVPixelBufferGetPixelFormatType(like[k]);
+		uint32_t width = (uint32_t)CVPixelBufferGetWidth(like[k]), height = (uint32_t)CVPixelBufferGetHeight(like[k]);
+		uint32_t stride = (uint32_t)CVPixelBufferGetBytesPerRowOfPlane(like[k], 0);
+		float its_rest;
+
+		if ((its != PF_420F && its != PF_420V) || (k != 0 && its != pf) || CVPixelBufferGetIOSurface(like[k]) == NULL ||
+		    CVPixelBufferGetBytesPerRowOfPlane(like[k], 1) != stride) {
+			return direct_none(d, device);
+		}
+		pf = its;
+		v.cut[k] = direct_cut(f, width, height, stride, zoom, &its_rest);
+		rest = fmaxf(rest, its_rest);
+	}
+	v.flags = pf == PF_420V ? HAKIOS_CAMERA_VIEW_VIDEO_RANGE : 0;
+	if (v.cut[0].width == d->refused_w && v.cut[0].height == d->refused_h && v.cut[1].width == d->refused_w2) {
+		return direct_none(d, device);
+	}
+	if (v.id == 0 || memcmp(&v, &d->view, sizeof(v)) != 0 || d->rest[v.id] != rest || d->shown[v.id] != shown) {
+		struct {
+			struct hakios_camera_command c;
+			struct hakios_camera_view v;
+		} send = { { .command = HAKIOS_CAMERA_IFE_VIEW, .bytes = sizeof(v) }, v };
+		_Static_assert(sizeof(send) == sizeof(send.c) + sizeof(send.v), "what the kernel reads");
+		bool other = v.id == 0;
+
+		for (int k = 0; k < 2; k++) {
+			other |= v.cut[k].width != d->view.cut[k].width || v.cut[k].height != d->view.cut[k].height ||
+			    v.cut[k].stride != d->view.cut[k].stride;
+		}
+		send.v.id = v.id = v.id % 255 + 1;
+		d->shown[v.id] = shown;
+		d->rest[v.id] = rest;
+		if (write(device, &send, sizeof(send)) != (ssize_t)sizeof(send)) {
+			say("no %ux%u and %ux%u view from the kernel (%s): drawn from the whole frame", v.cut[0].width, v.cut[0].height,
+			    v.cut[1].width, v.cut[1].height, strerror(errno));
+			d->refused_w = v.cut[0].width;
+			d->refused_h = v.cut[0].height;
+			d->refused_w2 = v.cut[1].width;
+			return direct_none(d, device);
+		}
+		for (unsigned k = 0; other && k < moving; k++) {
+			say("%s: %ux%u stride %u %s from the IFE at %u,%u of %ux%u", d->o[k].out->name, v.cut[k].width, v.cut[k].height,
+			    v.cut[k].stride, pf == PF_420V ? "video range" : "full range", v.cut[k].x, v.cut[k].y, v.cut[k].scaled_width,
+			    v.cut[k].scaled_height);
+		}
+		d->view = v;
+	}
+	for (unsigned k = 0; k < moving; k++) {
+		d->o[k].out->video_range = pf == PF_420V;
+		d->o[k].out->last_w = v.cut[k].width;
+		d->o[k].out->last_h = v.cut[k].height;
+	}
+	if (rest > 1.001f || f->upside_down) {
+		/* (a frame or two that are on their way into them are lost) */
+		direct_take_back(d, device);
+		return true;
+	}
+	for (unsigned k = 0; k < moving; k++) {
+		struct direct_output *a = &d->o[k];
+
+		while (a->n < OFFERS && (a->spare != NULL || (a->spare = output_buffer(a->out)) != NULL)) {
+			struct hakios_camera_offer offer = { .surface = IOSurfaceGetID(CVPixelBufferGetIOSurface(a->spare)), .cut = k };
+
+			if (ioctl(device, HAKIOS_CAMERA_OFFER, &offer) != 0) {
+				if (errno == EBUSY || errno == EINVAL) {
+					CVPixelBufferRelease(a->spare);
+					a->spare = NULL;
 				}
+				return true;            /* (else the session with that view is still to begin) */
+			}
+			a->offered[a->n].pb = a->spare;
+			a->offered[a->n++].sid = offer.surface;
+			a->spare = NULL;
+			if (offer.held < a->n) {
+				/* a session ended with some of them */
 				direct_take_back(d, device);
-				d->view.id = 0;
-				return false;
+				return true;
 			}
-			if (other) {
-				say("%s: %ux%u stride %u %s from the IFE at %u,%u of %ux%u", out->name, width, height, stride,
-				    pf == PF_420V ? "video range" : "full range", v.x, v.y, v.scaled_width, v.scaled_height);
-			}
-			d->view = v;
 		}
-		out->video_range = pf == PF_420V;
-		out->last_w = width;
-		out->last_h = height;
-		if (rest > 1.001f || f->upside_down) {
-			/* (a frame or two that are on their way into them are lost) */
-			if (pb != NULL) {
-				CVPixelBufferRelease(pb);
-			}
-			if (d->n != 0) {
-				direct_take_back(d, device);
-				d->out = out;
-				d->pool = output_pool(out);
-			}
-			return true;
-		}
-		if (pb == NULL) {
-			return true;
-		}
-		offer.surface = IOSurfaceGetID(CVPixelBufferGetIOSurface(pb));
-		if (ioctl(device, HAKIOS_CAMERA_OFFER, &offer) != 0) {
-			CVPixelBufferRelease(pb);       /* (the session with that view is still to begin) */
-			return true;
-		}
-		d->offered[d->n].pb = pb;
-		d->offered[d->n++].sid = offer.surface;
-		if (offer.held < d->n) {
-			/* a session ended with some of them */
-			direct_take_back(d, device);
-			d->out = out;
-			d->pool = output_pool(out);
-			return true;
-		}
-	} while (d->n < OFFERS);
+	}
 	return true;
 }
 
-/* The buffer of that surface, taken off those offered. */
+/* The buffer of that surface, taken off those offered for that picture. */
 static CVPixelBufferRef
-direct_taken(struct direct *d, uint32_t sid)
+direct_taken(struct direct *d, int k, uint32_t sid)
 {
-	for (unsigned i = 0; sid != 0 && i < d->n; i++) {
-		if (d->offered[i].sid == sid) {
-			CVPixelBufferRef pb = d->offered[i].pb;
+	struct direct_output *a = &d->o[k];
 
-			d->offered[i] = d->offered[--d->n];
+	for (unsigned i = 0; sid != 0 && i < a->n; i++) {
+		if (a->offered[i].sid == sid) {
+			CVPixelBufferRef pb = a->offered[i].pb;
+
+			a->offered[i] = a->offered[--a->n];
 			return pb;
 		}
 	}
@@ -3549,7 +3598,7 @@ worker(void *context)
 	bool was_ae_locked = false;
 	struct flash flash = { .fd = -1 };
 	struct direct direct = { 0 };
-	CVPixelBufferRef taken = NULL;  /* the graph's buffer that the frame in hand was written into */
+	CVPixelBufferRef taken[2] = { NULL, NULL };     /* the graph's buffers that the frame in hand was written into */
 	struct still_job still_job = { .lock = PTHREAD_MUTEX_INITIALIZER, .changed = PTHREAD_COND_INITIALIZER };
 	int device = open(HAKIOS_CAMERA_DEVICE, O_RDWR), failures = 0;
 
@@ -3583,9 +3632,11 @@ worker(void *context)
 	while (__atomic_load_n(&s->running, __ATOMIC_ACQUIRE) && failures < 5) {
 		ssize_t n;
 
-		if (taken != NULL) {
-			CVPixelBufferRelease(taken);    /* (a frame that was not given to the graph) */
-			taken = NULL;
+		for (int k = 0; k < 2; k++) {
+			if (taken[k] != NULL) {
+				CVPixelBufferRelease(taken[k]);
+				taken[k] = NULL;
+			}
 		}
 		bool co_running = partner != NULL && __atomic_load_n(&partner->running, __ATOMIC_ACQUIRE);
 		struct stream *active = s;
@@ -3598,7 +3649,7 @@ worker(void *context)
 			/* (another sensor, or another start: its views begin anew) */
 			direct_take_back(&direct, device);
 			direct.view.id = 0;
-			direct.refused_w = direct.refused_h = 0;
+			direct.refused_w = direct.refused_h = direct.refused_w2 = 0;
 			n = read(device, &head, sizeof(head));
 			if (n != (ssize_t)sizeof(head)) {
 				failures += n < 0 && errno == EAGAIN ? 0 : 1;
@@ -3754,7 +3805,9 @@ worker(void *context)
 			if (ioctl(device, HAKIOS_CAMERA_READ, &req) == 0) {
 				n = (ssize_t)bytes;
 				got_raw = want_raw;
-				taken = direct_taken(&direct, ((const struct hakios_camera_frame *)buffer)->surface);
+				for (int k = 0; k < 2; k++) {
+					taken[k] = direct_taken(&direct, k, ((const struct hakios_camera_frame *)buffer)->surface[k]);
+				}
 			} else if (errno == ENOTTY) {
 				ioctl_read_ok = false;
 				n = read(device, buffer, head.header_bytes + raw_cap +
@@ -3980,8 +4033,8 @@ worker(void *context)
 			memcpy(lw, window, sizeof(lw));
 			if (f->view != 0 && luma != NULL) {
 				/* the window is of the whole frame, the picture a piece of it: as if the sensor were that piece */
-				const struct hakios_camera_view *v = &direct.view;
-				const bool whole = v->id == 0;
+				const struct hakios_camera_cut *v = &direct.view.cut[0];
+				const bool whole = direct.view.id == 0;
 				const float sw = whole ? f->preview_width : v->scaled_width, sh = whole ? f->preview_height : v->scaled_height;
 
 				for (int i = 0; i < 4; i++) {
@@ -3992,14 +4045,14 @@ worker(void *context)
 				}
 				lf.width = (uint32_t)(f->width * (f->preview_width / sw) + 0.5f);
 				lf.height = (uint32_t)((uint64_t)lf.width * f->preview_height / f->preview_width);
-				luma = f->surface == 0 ? preview : NULL;
-				if (taken != NULL && CVPixelBufferLockBaseAddress(taken, kCVPixelBufferLock_ReadOnly) == kCVReturnSuccess) {
-					luma = CVPixelBufferGetBaseAddressOfPlane(taken, 0);
+				luma = f->surface[0] == 0 ? preview : NULL;
+				if (taken[0] != NULL && CVPixelBufferLockBaseAddress(taken[0], kCVPixelBufferLock_ReadOnly) == kCVReturnSuccess) {
+					luma = CVPixelBufferGetBaseAddressOfPlane(taken[0], 0);
 				}
 			}
 			af_frame(device, &af, &isp, f, got_raw ? raw : NULL, luma, &lf, lw, window, af_locked, af_now);
-			if (taken != NULL && luma != NULL) {
-				CVPixelBufferUnlockBaseAddress(taken, kCVPixelBufferLock_ReadOnly);
+			if (taken[0] != NULL && luma != NULL) {
+				CVPixelBufferUnlockBaseAddress(taken[0], kCVPixelBufferLock_ReadOnly);
 			}
 		}
 		s->frames++;
@@ -4092,20 +4145,35 @@ worker(void *context)
 			const uint8_t *processed = preview_using_raw || (still && !native_ife) ? NULL : preview;
 			bool delivered;
 			if (!still && f->view != 0) {
-				if (taken != NULL) {
-					/* (written where it is to be: nothing to draw) */
-					hand_over(out, taken, f, metadata, false, 1);
-					taken = NULL;
+				const int k = out == direct.o[0].out ? 0 : out == direct.o[1].out ? 1 : -1;
+				if (k >= 0 && taken[k] != NULL) {
+					/* (written where it is to be: nothing to draw; kept until the next frame, for the other output) */
+					hand_over(out, (CVPixelBufferRef)CFRetain(taken[k]), f, metadata, false, 1);
 					delivered = true;
 					direct.given++;
-				} else if (f->surface != 0) {
+				} else if (f->surface[0] != 0 && taken[0] == NULL) {
 					continue;       /* (into a buffer taken back meanwhile) */
 				} else {
+					/* from the first picture, wherever it is */
+					const uint8_t *from = preview;
 					struct isp visp = isp;
+
+					if (taken[0] != NULL) {
+						if (CVPixelBufferLockBaseAddress(taken[0], kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) {
+							continue;
+						}
+						from = CVPixelBufferGetBaseAddressOfPlane(taken[0], 0);
+					}
 					visp.zoom = direct.rest[f->view];
 					preview_from_shadow = true;     /* its colours are done, their range too */
-					delivered = deliver(active, out, &visp, f, raw, preview, false, false, metadata);
+					/* (its chroma follows its luma without a gap, or it is not drawn from) */
+					delivered = (taken[0] == NULL || (const uint8_t *)CVPixelBufferGetBaseAddressOfPlane(taken[0], 1) ==
+					    from + (size_t)f->preview_stride * f->preview_height) &&
+					    deliver(active, out, &visp, f, raw, from, false, false, metadata);
 					preview_from_shadow = false;
+					if (taken[0] != NULL) {
+						CVPixelBufferUnlockBaseAddress(taken[0], kCVPixelBufferLock_ReadOnly);
+					}
 					direct.copied++;
 				}
 			} else if (!still && i > 0 && processed == NULL && cpu_shadow != NULL && cpu_shadow_w > 0) {
@@ -4174,7 +4242,7 @@ worker(void *context)
 						other->metadata = CFRetain(omd);
 						pthread_mutex_unlock(&other->metadata_lock);
 					}
-					if (need_prime && f->surface == 0) {
+					if (need_prime && f->surface[0] == 0) {
 						const uint8_t *processed = preview_using_raw ? NULL : preview;
 						struct isp visp = isp;
 						visp.zoom = f->view != 0 ? direct.rest[f->view] : isp.zoom;
@@ -4217,8 +4285,10 @@ worker(void *context)
 		}
 		isp.digital = auto_digital;
 	}
-	if (taken != NULL) {
-		CVPixelBufferRelease(taken);
+	for (int k = 0; k < 2; k++) {
+		if (taken[k] != NULL) {
+			CVPixelBufferRelease(taken[k]);
+		}
 	}
 	direct_take_back(&direct, device);
 	still_end(&still_job);

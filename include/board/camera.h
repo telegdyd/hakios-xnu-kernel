@@ -50,7 +50,9 @@ struct hakios_camera_frame {
 	/* (camera-sm8450) a full-range NV12 picture after the RAW10 bytes, Y then UV with the same stride; 0 x 0: none.
 	 * The rest of the header is true of both. */
 	uint32_t        preview_width, preview_height, preview_stride;
-	uint32_t        surface;        /* the IOSurface that picture was written into, of those offered; 0: none, it follows as ever */
+	uint32_t        surface[2];     /* the IOSurfaces a view's pictures were written into, of those offered; [0] 0: none, that
+	                                 * picture follows as ever; [1] 0: there is no second picture with this frame */
+	uint32_t        reserved;
 };
 
 #define HAKIOS_CAMERA_NO_FOCUS 0xffffffffu
@@ -91,23 +93,27 @@ struct hakios_camera_shading {
 	uint16_t        gain[4][HAKIOS_CAMERA_SHADING_H][HAKIOS_CAMERA_SHADING_W];
 };
 
-/* The IFE's picture as its taker wants it: the sensor's whole frame made scaled_width by scaled_height (no more than it has),
- * and of that width by height from x, y on. */
-struct hakios_camera_view {
+/* A picture of the IFE's as its taker wants it: the sensor's whole frame made scaled_width by scaled_height (no more than it
+ * has), and of that width by height from x, y on. */
+struct hakios_camera_cut {
 	uint32_t        width, height, stride;
 	uint32_t        scaled_width, scaled_height, x, y;      /* all even */
+};
+/* The two it makes of a frame: [0] the larger; [1] another (a recording's preview), into surfaces only, or width 0. */
+struct hakios_camera_view {
+	struct hakios_camera_cut cut[2];
 	uint32_t        flags;
 	uint32_t        id;             /* 1 to 255, for the frames' headers */
 };
 #define HAKIOS_CAMERA_VIEW_VIDEO_RANGE (1u << 0) /* 16 to 235 and 16 to 240, else 0 to 255 */
 
 /*
- * An IOSurface of the view's size and stride (NV12) for one of the next frames to be written into, without a copy: the
- * frame's header names it, and it is the taker's again. ESTALE: no such session yet, offer it again. surface 0: those offered
- * are taken back, none of them comes any more. held: how many the kernel has now.
+ * An IOSurface of a cut's size and stride (NV12) for that picture of one of the next frames to be written into, without a
+ * copy: the frame's header names it, and it is the taker's again. ESTALE: no such session yet, offer it again. surface 0:
+ * those offered are taken back, none of them comes any more. held: how many the kernel has now for that cut.
  */
 struct hakios_camera_offer {
-	uint32_t        surface, held;
+	uint32_t        surface, held, cut;
 };
 #define HAKIOS_CAMERA_OFFER _IOWR('C', 2, struct hakios_camera_offer)
 
@@ -128,7 +134,7 @@ struct hakios_camera_read {
 #define HAKIOS_CAMERA_READ _IOWR('C', 1, struct hakios_camera_read)
 
 /* (the kernel and the Darwin side are built apart: what they exchange keeps its size, or both change together) */
-_Static_assert(sizeof(struct hakios_camera_frame) == 136, "a frame's header is 136 bytes");
+_Static_assert(sizeof(struct hakios_camera_frame) == 144, "a frame's header is 144 bytes");
 _Static_assert(sizeof(struct hakios_camera_command) == 24, "a command is 24 bytes");
 
 #endif /* _SYS_HAKIOS_CAMERA_H_ */
