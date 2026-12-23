@@ -28,6 +28,7 @@
 #include <libkern/c++/OSString.h>
 #include <libkern/c++/OSSymbol.h>
 #include <kern/thread_call.h>
+#include <kern/backtrace.h>
 #include <sys/systm.h>
 #include <sys/proc.h>
 #include <sys/sysctl.h>
@@ -1445,6 +1446,8 @@ class IOSurfaceSendRight : public OSObject
 
 public:
 	MiniIOSurface * surface;
+	bool travels;                           /* counted by surfaceTravels() */
+	uint32_t maker;                         /* gPortMakers[] of a big surface's, + 1 */
 	struct mini_event_data * ev;            /* an IOSurfaceSharedEvent's, not a surface's */
 
 	virtual bool
@@ -1457,6 +1460,70 @@ public:
 
 OSDefineMetaClassAndStructors(IOSurfaceSendRight, OSObject);
 
+/*
+ * A surface with a port is in use until the port goes (IOSurfaceCreateMachPort's documentation), so that one on its way to
+ * another program is not taken for free by its maker's pool as soon as the maker lets go of it: the next picture was
+ * written over it, or its colours' description was gone when the other program looked (a movie read as fast as it can be
+ * stopped with kCMSampleBufferError_InvalidMediaFormat). Not so a port made with kSurfacePortWires: that is IOSurface's
+ * wiring assertion, which a pool of CoreVideo's has for every surface of its own as long as the pool is there. Called with
+ * gSurfaceLock held.
+ */
+enum { kSurfacePortWires = 1 };                 /* IOSurfaceClientCreateMachPortWithOptions()'s */
+
+static void
+surfaceTravels(MiniIOSurface * s, int delta)
+{
+	s->useCount[0] += delta;
+	s->shared()->useCount = (uint64_t) s->useCount[1] << 32 | s->useCount[0];
+}
+
+/*
+ * Who makes the ports of the surfaces of 1 MB and more, by the program and its calls, and how many of each are there still:
+ * a port that is never given back keeps its surface out of its pool. Under gSurfaceLock.
+ */
+enum { PORT_MAKERS = 48, PORT_CALLS = 14 };
+static struct {
+	char name[17];
+	uint32_t made, alive;
+	uintptr_t calls[PORT_CALLS];
+} gPortMakers[PORT_MAKERS];
+
+/* kern.surfaces_ports: those with ports there, a line each: the program, made, alive, the calls (the nearest first). */
+static int
+surfacesPortsSysctl(struct sysctl_oid * oidp, void * arg1 __unused, int arg2 __unused, struct sysctl_req * req)
+{
+	enum { ROOM = 3900 };
+	char * text = IONewZero(char, ROOM);
+	size_t at = 0;
+	int error;
+
+	if (text == NULL || gSurfaceLock == NULL) {
+		if (text != NULL) {
+			IODelete(text, char, ROOM);
+		}
+		return ENOMEM;
+	}
+	IOLockLock(gSurfaceLock);
+	for (uint32_t i = 0; i < PORT_MAKERS && gPortMakers[i].made != 0 && at < ROOM - 300; i++) {
+		if (gPortMakers[i].alive == 0) {
+			continue;
+		}
+		at += scnprintf(text + at, ROOM - at, "%s: %u made, %u there:", gPortMakers[i].name, gPortMakers[i].made,
+		    gPortMakers[i].alive);
+		for (uint32_t c = 0; c < PORT_CALLS && gPortMakers[i].calls[c] != 0; c++) {
+			at += scnprintf(text + at, ROOM - at, " %lx", gPortMakers[i].calls[c]);
+		}
+		at += scnprintf(text + at, ROOM - at, "\n");
+	}
+	IOLockUnlock(gSurfaceLock);
+	error = sysctl_handle_string(oidp, text, 0, req);
+	IODelete(text, char, ROOM);
+	return error;
+}
+
+SYSCTL_PROC(_kern, OID_AUTO, surfaces_ports, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, surfacesPortsSysctl, "A",
+    "Who made the ports of the big IOSurfaces that are there still");
+
 void
 IOSurfaceSendRight::free(void)
 {
@@ -1468,6 +1535,12 @@ IOSurfaceSendRight::free(void)
 	if (surface != NULL) {
 		/* (the right's hold, taken by makeSendRight(): not one of the kernel's, which MiniIOSurfaceDrop() would count off) */
 		IOLockLock(gSurfaceLock);
+		if (travels) {
+			surfaceTravels(surface, -1);
+		}
+		if (maker != 0) {
+			gPortMakers[maker - 1].alive--;
+		}
 		surfaceUnhold(surface);
 		IOLockUnlock(gSurfaceLock);
 	}
@@ -1624,7 +1697,7 @@ public:
 	virtual IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments * args,
 	    IOExternalMethodDispatch * dispatch, OSObject * target, void * reference) APPLE_KEXT_OVERRIDE;
 	virtual IOExternalTrap * getTargetAndTrapForIndex(IOService ** targetP, UInt32 index) APPLE_KEXT_OVERRIDE;
-	static mach_port_name_t makeSendRight(task_t task, MiniIOSurface * surface);
+	static mach_port_name_t makeSendRight(task_t task, MiniIOSurface * surface, uint64_t options = 0);
 };
 
 OSDefineMetaClassAndStructors(IOSurfaceRootUserClient, IOUserClient);
@@ -2197,18 +2270,41 @@ IOSurfaceRootUserClient::methodLookupFromPort(IOExternalMethodArguments * args)
 }
 
 mach_port_name_t
-IOSurfaceRootUserClient::makeSendRight(task_t task, MiniIOSurface * s)
+IOSurfaceRootUserClient::makeSendRight(task_t task, MiniIOSurface * s, uint64_t options)
 {
 	IOSurfaceSendRight * right;
 	mach_port_name_t name = 0;
+	uintptr_t calls[PORT_CALLS] = { 0 };
+	char program[17] = "?";
 
 	right = OSTypeAlloc(IOSurfaceSendRight);
 	if (right == NULL || !right->init()) {
 		OSSafeReleaseNULL(right);
 		return 0;
 	}
+	if (s->info.allocSize >= (1u << 20)) {
+		proc_selfname(program, sizeof(program));
+		backtrace_user(calls, PORT_CALLS, NULL, NULL);
+	}
 	IOLockLock(gSurfaceLock);
 	surfaceHold(s);                         /* for as long as the send right exists */
+	right->travels = (options & kSurfacePortWires) == 0;
+	if (right->travels) {
+		surfaceTravels(s, 1);
+	}
+	for (uint32_t i = 0; s->info.allocSize >= (1u << 20) && i < PORT_MAKERS; i++) {
+		if (gPortMakers[i].made == 0) {
+			strlcpy(gPortMakers[i].name, program, sizeof(gPortMakers[i].name));
+			memcpy(gPortMakers[i].calls, calls, sizeof(calls));
+		} else if (strncmp(gPortMakers[i].name, program, sizeof(program)) != 0 ||
+		    memcmp(gPortMakers[i].calls, calls, sizeof(calls)) != 0) {
+			continue;
+		}
+		gPortMakers[i].made++;
+		gPortMakers[i].alive++;
+		right->maker = i + 1;
+		break;
+	}
 	IOLockUnlock(gSurfaceLock);
 	right->surface = s;
 	copyPortNameForObjectInTask(task, right, &name);
@@ -2245,7 +2341,7 @@ IOSurfaceRootUserClient::methodCreatePort(IOExternalMethodArguments * args)
 		}
 		return kIOReturnNotFound;
 	}
-	name = makeSendRight(fTask, s);
+	name = makeSendRight(fTask, s, args->scalarInputCount > 1 ? args->scalarInput[1] : 0);
 	{
 		static unsigned made;
 
