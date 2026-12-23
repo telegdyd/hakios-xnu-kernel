@@ -3187,7 +3187,7 @@ movie_init(struct iris_dec_session *d, const struct hakios_surface_view *v, uint
 		/* (a whole frame a second and the changes between: half of what whole frames alone took, and half as much again
 		 * for twice the frames, which differ less) */
 		bitrate = is_4k ? 32000000u : 14000000u;
-		if (fps > 30u) {
+		for (uint32_t rate = 30u; rate < fps; rate *= 2u) {
 			bitrate += bitrate / 2u;
 		}
 	}
@@ -3483,7 +3483,8 @@ movie_in_locked(struct hakios_iris_movie_in *r, void **surface, const struct hak
 {
 	struct iris_dec_session *d = &dec_sess;
 	const uint32_t w = r->width, h = r->height;
-	if (w < 320u || w > 4096u || (w & 15u) || h < 240u || h > 2160u || (h & 1u) || r->fps > 120u || (r->color_info >> 30) ||
+	if (w < 320u || w > 4096u || (w & 15u) || h < 240u || h > 2160u || (h & 1u) || r->fps > 240u ||
+	    (uint64_t)w * h * r->fps > 3840ull * 2160ull * 60ull || (r->color_info >> 30) ||
 	    (v->format != '420v' && v->format != '420f') || v->planes != 2 ||
 	    v->plane[0].stride < w || v->plane[1].stride < w || v->plane[0].rows < h || v->plane[1].rows < h / 2) {
 		return EINVAL;

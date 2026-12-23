@@ -261,6 +261,37 @@ one_camera_each_side(void)
 	    sizeof(answers) / sizeof(answers[0]));
 }
 
+/* What the identity's cameras have and these have not. The ultra-wide's sensor has no mode above 60 frames a second: in
+ * Slo-mo 0.5x was offered and gave 30. The front camera has no 4K at 60: Video said it and kept the rate from before. */
+enum { CAPTURE_MODE_SLOMO = 2 };
+static BOOL (*original_super_wide)(id, SEL, long, long, long);
+
+static BOOL
+super_wide_but_slomo(id self, SEL selector, long mode, long position, long configuration)
+{
+	return mode != CAPTURE_MODE_SLOMO && original_super_wide(self, selector, mode, position, configuration);
+}
+
+static void
+only_these_cameras_rates(void)
+{
+	Class capabilities = objc_getClass("CAMCaptureCapabilities");
+	Method m = capabilities == Nil ? NULL : class_getInstanceMethod(capabilities,
+	    sel_registerName("isSuperWideSupportedForMode:devicePosition:videoConfiguration:"));
+
+	if (m == NULL) {
+		say("hakios: Camera: Slo-mo's ultra-wide is the identity's\n");
+		return;
+	}
+	original_super_wide = (BOOL (*)(id, SEL, long, long, long))method_setImplementation(m, (IMP)super_wide_but_slomo);
+	m = class_getInstanceMethod(capabilities, sel_registerName("isFront4k60VideoSupported"));
+	if (m == NULL) {
+		say("hakios: Camera: the front camera's 4K at 60 is the identity's\n");
+		return;
+	}
+	method_setImplementation(m, (IMP)not_here);
+}
+
 /* The iOS 27 mode dial places an adaptive-luminance backdrop below its titles and the liquid lens. On negroni
  * that backdrop sometimes turns white. Give its existing masked container a fixed color instead. */
 static Class loupe_backdrop_class;
@@ -456,6 +487,7 @@ camera_app_init(void)
 			one_camera_each_side();
 		} else {
 			say("hakios: Camera: BackWideDual enabled (0.5x ultra-wide + 1x wide)\n");
+			only_these_cameras_rates();
 			if (strstr(cams, "ov08a10") != NULL) {
 				hook_tele_zoom_pill();
 			}
