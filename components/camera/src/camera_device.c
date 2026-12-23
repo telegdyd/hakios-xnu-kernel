@@ -4076,7 +4076,7 @@ worker(void *context)
 	size_t bytes = 0, raw_cap = 0, preview_cap = 0;
 	uint32_t tuned_for = ~0u;
 	uint32_t switched_to = HAKIOS_CAMERA_NONE;
-	uint32_t ife_scale_sent = 0;
+	uint32_t ife_scale_sent = 0, beside_sent = HAKIOS_CAMERA_NONE;
 	uint32_t fps_sent = 30u;                /* the mode asked of the kernel: frames a second, and a video's shape << 16 */
 	bool has_preview = false, preview_using_raw = false, ioctl_read_ok = true;
 	struct ife_iq_state ife_iq = { 0 };
@@ -4279,6 +4279,23 @@ worker(void *context)
 					ife_scale_sent = want_w;
 				}
 			}
+		}
+
+		/*
+		 * The lens the zoom comes to next runs already: from 1x the ultra-wide, where the graph has it, from 2x on the
+		 * telephoto; beside either of those the main one. Nothing beside the front camera, nor beside Slo-mo.
+		 */
+		uint32_t next = HAKIOS_CAMERA_NONE;
+		if (graph_now && !active->camera->front && want_fps <= 60) {
+			const bool far = shown_now >= (beside_sent == sensor_tele ? 1.8f : 2.0f);
+
+			next = head.sensor != head.darwin_back ? head.darwin_back : far ? sensor_tele : co_running ? sensor_uw : HAKIOS_CAMERA_NONE;
+		}
+		if (next != beside_sent) {
+			struct hakios_camera_command bc = { .command = HAKIOS_CAMERA_BESIDE, .a = next };
+
+			beside_sent = next;
+			(void)write(device, &bc, sizeof(bc));
 		}
 
 		bool recording_now = hakios_iris_movie_active();

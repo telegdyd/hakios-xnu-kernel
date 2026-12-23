@@ -85,6 +85,8 @@ enum {
 	                                 * have a mode of that shape; the best there is of them; fast-restarts session */
 	HAKIOS_CAMERA_STILL_LENS = 10, /* a: 1: the lens that moves against the hand's shaking is held in its middle (the picture is
 	                                 * steadied by the phone's motion, which knows nothing of the lens's), 0: it moves */
+	HAKIOS_CAMERA_BESIDE = 11,     /* another sensor to run beside the one in use, a which (HAKIOS_CAMERA_NONE: none), for
+	                                 * HAKIOS_CAMERA_SENSOR to go over to it between two frames */
 };
 
 struct hakios_camera_command {

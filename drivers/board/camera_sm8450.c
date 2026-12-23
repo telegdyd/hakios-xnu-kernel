@@ -78,7 +78,13 @@ static unsigned active_sensor;
 #define GCC_PA          ((vm_offset_t)hakios_board()->clocks.gcc + (CAMERA.gcc_ahb_branch & ~0xfffu))
 #define CAMCC_PA        ((vm_offset_t)CAMERA.camcc)
 #define CAMCC_SIZE      0x20000UL
-#define CCI_PA          ((vm_offset_t)CAMERA.cci + (vm_offset_t)SENSOR->cci * 0x1000UL)
+/*
+ * The sensor whose wires the code below drives: its power, clock, pins, CCI master, CSIPHY and focus motor. It is the active one
+ * but for the moments the camera's thread, which alone does this, looks after another that runs beside it (lens_beside()).
+ */
+static unsigned wired_sensor;
+#define WIRED           (&hakios_board()->cameras.sensors[wired_sensor])
+#define CCI_PA(n)       ((vm_offset_t)CAMERA.cci + (vm_offset_t)(n) * 0x1000UL)
 /* the sensor's pins, one 4 KiB page each from the lowest of them on (cam_wiring()) */
 static unsigned tlmm_first;
 static vm_size_t tlmm_size;
@@ -86,8 +92,8 @@ static vm_size_t tlmm_size;
 #define TLMM_SIZE       tlmm_size
 #define GDSC_CLK        0x1320c
 #define TITAN_GDSCR     CAMERA.top_gdsc
-#define MCLK_RCG        CAMERA.mclk_rcg[SENSOR->mclk]
-#define MCLK_BRANCH     CAMERA.mclk_branch[SENSOR->mclk]
+#define MCLK_RCG        CAMERA.mclk_rcg[WIRED->mclk]
+#define MCLK_BRANCH     CAMERA.mclk_branch[WIRED->mclk]
 
 #define CLK_ENABLE      (1u << 0)
 #define CLK_HWCG        (1u << 1)
@@ -103,7 +109,7 @@ static vm_size_t tlmm_size;
 #define CCI_RESET          0x004
 #define CCI_START          0x008
 #define CCI_HALT           0x034
-#define CCI_M              ((unsigned)SENSOR->cci_master)
+#define CCI_M              ((unsigned)WIRED->cci_master)
 #define CCI_M_SCL_CTL      (0x100u + CCI_M * 0x100u)
 #define CCI_M_READ_DATA    (0x118u + CCI_M * 0x100u)
 #define CCI_M_READ_LEVEL   (0x11cu + CCI_M * 0x100u)
@@ -216,9 +222,9 @@ static const unsigned rail_shutdown[] = { 3, 4, 2, 1, 0 };
 
 /* the camera's AHB, XO, HF AXI and SF AXI branches in GCC, from the page GCC_PA maps (cam_wiring()) */
 static uint32_t gcc_gates[4];
-/* SM8450 CCI clocks: CPAS AHB, CAMNOC AXI and CCI0/CCI1 (updated in cam_wiring()). */
-static uint32_t cam_gates[] = { 0x13164, 0x131ac, 0x13144 };
-static uint32_t cam_sources[] = { 0x10034, 0x13194, 0x1312c };
+/* SM8450 CCI clocks: CPAS AHB, CAMNOC AXI and both CCIs' (a sensor and the one beside it may be on one each). */
+static const uint32_t cam_gates[] = { 0x13164, 0x131ac, 0x13144, 0x13160 };
+static const uint32_t cam_sources[] = { 0x10034, 0x13194, 0x1312c, 0x13148 };
 static unsigned pins[4];   /* the board's: MCLK, SDA, SCL, RESET (cam_wiring()) */
 enum { MCLK_PIN, SDA_PIN, SCL_PIN, RESET_PIN };
 
@@ -228,10 +234,10 @@ struct clock_source {
 };
 
 struct cam_probe {
-	vm_offset_t gcc, camcc, cci, tlmm;
+	vm_offset_t gcc, camcc, cci, tlmm, ccis[2];     /* cci: the wired sensor's; ccis: both, of the camera's own part */
 	uint32_t gcc_owned, cam_owned;
-	uint32_t gdsc_saved, irq0_saved, irq1_saved;
-	bool gdsc_gate_owned, gdsc_changed, cci_started, mclk_owned, reset_high;
+	uint32_t gdsc_saved, irq0_saved[2], irq1_saved[2];
+	bool gdsc_gate_owned, gdsc_changed, cci_started[2], mclk_owned, reset_high;
 	struct clock_source sources[sizeof(cam_sources) / sizeof(cam_sources[0])], mclk_source;
 	struct hakios_cam_rail rails[sizeof(rails) / sizeof(rails[0])];
 	struct {
@@ -239,6 +245,27 @@ struct cam_probe {
 		bool changed;
 	} pins[sizeof(pins) / sizeof(pins[0])];
 };
+
+/*
+ * A sensor as it is now, each its own: one gives the frames, and another may run beside it (lens_beside()), so that the picture
+ * goes over to it between two frames. The camera's thread alone has to do with these.
+ */
+enum lens_stage { LENS_OFF, LENS_INIT, LENS_MODE, LENS_STABILIZER, LENS_FOCUS, LENS_EXPOSURE, LENS_READY };
+struct cam_lens {
+	enum lens_stage stage;          /* what is to be done next */
+	unsigned at;                    /* ... and how far into its table */
+	bool mapped, answers, running;  /* running: it streams into its CSIPHY, whether the CSID listens or not */
+	unsigned mode;
+	struct cam_probe cam;           /* its pins, supplies and clock (the rest of it is not used) */
+	const char *rail_names[5];
+	uint32_t phy_gates;
+	struct clock_source timer;
+	vm_offset_t phy, cci;
+	uint32_t lines, gain, frame_lines;
+	uint32_t focus;                 /* its motor's code and place: HAKIOS_CAMERA_NO_FOCUS while it is not driven */
+};
+static struct cam_lens lenses[4];
+#define af_code (lenses[wired_sensor].focus)
 
 struct cam_reg {
 	uint16_t addr;
@@ -289,7 +316,7 @@ struct cam_sensor_tab {
 	uint16_t shading[4][HAKIOS_CAMERA_SHADING_H][HAKIOS_CAMERA_SHADING_W];
 };
 static struct cam_sensor_tab sensor_tabs[4];
-static struct cam_sensor_tab *cam_cur = &sensor_tabs[0];
+static struct cam_sensor_tab *cam_cur = &sensor_tabs[0], *wired = &sensor_tabs[0];   /* the active sensor's, the wired one's */
 
 /*
  * The modes for video, by the numbers of the sensors' files; the usual one is not here. A `stretch' of 2 is a mode with its
@@ -540,10 +567,6 @@ cam_clocks_up(struct cam_probe *cam)
 			return false;
 		}
 	}
-	if (read_reg(cam->camcc + MCLK_BRANCH) & CLK_ENABLE) {
-		cam_log("cam_probe: MCLK0 already enabled\n");
-		return false;
-	}
 	for (unsigned i = 0; i < sizeof(cam_sources) / sizeof(cam_sources[0]); i++) {
 		if (!source_acquire(cam->camcc + cam_sources[i], &cam->sources[i])) {
 			cam_log("cam_probe: clock source %#x did not update\n", cam_sources[i]);
@@ -576,21 +599,25 @@ cci_reset(vm_offset_t cci, bool all)
 static bool
 cci_start(struct cam_probe *cam)
 {
-	vm_offset_t cci = cam->cci;
-	uint32_t version = read_reg(cci);
-	cam_log("cam_probe: CCI%u version %#x\n", (unsigned)SENSOR->cci, version);
-	if (version == 0 || version == UINT32_MAX) {
-		return false;
+	const unsigned n = WIRED->cci;
+	vm_offset_t cci = cam->ccis[n];
+
+	if (!cam->cci_started[n]) {
+		uint32_t version = read_reg(cci);
+		cam_log("cam_probe: CCI%u version %#x\n", n, version);
+		if (version == 0 || version == UINT32_MAX) {
+			return false;
+		}
+		cam->irq0_saved[n] = read_reg(cci + CCI_IRQ_MASK_0);
+		cam->irq1_saved[n] = read_reg(cci + CCI_IRQ_MASK_1);
+		cam->cci_started[n] = true;
+		write_reg(cci + CCI_IRQ_MASK_0, CCI_MASK_0);
+		if (!cci_reset(cci, true)) {
+			return false;
+		}
+		write_reg(cci + CCI_IRQ_MASK_0, CCI_MASK_0);
+		write_reg(cci + CCI_IRQ_MASK_1, CCI_MASK_1);
 	}
-	cam->irq0_saved = read_reg(cci + CCI_IRQ_MASK_0);
-	cam->irq1_saved = read_reg(cci + CCI_IRQ_MASK_1);
-	cam->cci_started = true;
-	write_reg(cci + CCI_IRQ_MASK_0, CCI_MASK_0);
-	if (!cci_reset(cci, true)) {
-		return false;
-	}
-	write_reg(cci + CCI_IRQ_MASK_0, CCI_MASK_0);
-	write_reg(cci + CCI_IRQ_MASK_1, CCI_MASK_1);
 	write_reg(cci + CCI_M_RD_THRESH, 0x30); /* read threshold */
 	return true;
 }
@@ -612,9 +639,9 @@ cci_timing(vm_offset_t cci)
 static bool
 cci_chip_id(vm_offset_t cci)
 {
-	uint8_t slave7 = cam_cur->slave7 ? cam_cur->slave7 : 0x1au;
-	uint16_t id_addr = cam_cur->id_addr;
-	uint16_t want_id = cam_cur->chip_id ? cam_cur->chip_id : 0x0789u;
+	uint8_t slave7 = wired->slave7 ? wired->slave7 : 0x1au;
+	uint16_t id_addr = wired->id_addr;
+	uint16_t want_id = wired->chip_id ? wired->chip_id : 0x0789u;
 	const uint32_t commands[] = {
 		1u | (uint32_t)slave7 << 4, /* SET_PARAM, 7-bit slave address */
 		6,                          /* LOCK */
@@ -645,10 +672,10 @@ cci_chip_id(vm_offset_t cci)
 			uint32_t data = read_reg(cci + CCI_M_READ_DATA);
 			cci_clear(cci, status);
 			uint32_t id = ((data >> 8) & 0xffu) << 8 | ((data >> 16) & 0xffu);
-			cam_log("cam_probe: %s chip ID 0x%04x (expected 0x%04x)\n", SENSOR->chip, id, want_id);
+			cam_log("cam_probe: %s chip ID 0x%04x (expected 0x%04x)\n", WIRED->chip, id, want_id);
 			return id == want_id;
 		}
-		cam_log("cam_probe: CCI%u M%u read attempt %u, IRQ status %#x\n", (unsigned)SENSOR->cci, CCI_M, attempt + 1, status);
+		cam_log("cam_probe: CCI%u M%u read attempt %u, IRQ status %#x\n", (unsigned)WIRED->cci, CCI_M, attempt + 1, status);
 		cci_clear(cci, status);
 		write_reg(cci + CCI_HALT, CCI_M_HALT_REQ);
 		(void)poll_reg(cci + CCI_IRQ_STATUS_0, CCI_M_HALT_ACK, CCI_M_HALT_ACK, CCI_TIMEOUT_US);
@@ -704,7 +731,7 @@ sensor_probe(struct cam_probe *cam)
 {
 	pin_acquire(cam, RESET_PIN, GPIO_OUT);
 	pin_acquire(cam, MCLK_PIN, 1u << 2); /* cam_mclk, no pull, 2 mA */
-	if (cam_cur->mclk_before_reset) {
+	if (wired->mclk_before_reset) {
 		spin_us(1000); /* IMX615 pwrup: RESET=0 + 1 ms before rails */
 	}
 	for (unsigned i = 0; i < sizeof(rails) / sizeof(rails[0]); i++) {
@@ -719,7 +746,7 @@ sensor_probe(struct cam_probe *cam)
 			return false;
 		}
 	}
-	if (cam_cur->mclk_before_reset) {
+	if (wired->mclk_before_reset) {
 		if (!source_acquire(cam->camcc + MCLK_RCG, &cam->mclk_source) ||
 		    !gate_acquire(cam->camcc + MCLK_BRANCH, true, &cam->mclk_owned)) {
 			return false;
@@ -727,7 +754,7 @@ sensor_probe(struct cam_probe *cam)
 		spin_us(1000);
 		write_reg(pin_reg(cam, RESET_PIN) + 4, GPIO_IO_OUT);
 		cam->reset_high = true;
-		spin_us(cam_cur->mclk_delay_us ? cam_cur->mclk_delay_us : 1000u);
+		spin_us(wired->mclk_delay_us ? wired->mclk_delay_us : 1000u);
 	} else {
 		write_reg(pin_reg(cam, RESET_PIN) + 4, GPIO_IO_OUT);
 		cam->reset_high = true;
@@ -736,7 +763,7 @@ sensor_probe(struct cam_probe *cam)
 		    !gate_acquire(cam->camcc + MCLK_BRANCH, true, &cam->mclk_owned)) {
 			return false;
 		}
-		spin_us(cam_cur->mclk_delay_us ? cam_cur->mclk_delay_us : 1000u);
+		spin_us(wired->mclk_delay_us ? wired->mclk_delay_us : 1000u);
 	}
 	pin_acquire(cam, SDA_PIN, 1u << 2 | 3u); /* cci_i2c, pull-up, 2 mA */
 	pin_acquire(cam, SCL_PIN, 1u << 2 | 3u);
@@ -747,8 +774,9 @@ sensor_probe(struct cam_probe *cam)
 	return cci_chip_id(cam->cci);
 }
 
+/* The wired sensor's part: its pins, clock, reset and supplies. */
 static bool
-cam_restore(struct cam_probe *cam)
+lens_restore(struct cam_probe *cam)
 {
 	bool ok = pin_restore(cam, SCL_PIN);
 	ok = pin_restore(cam, SDA_PIN) && ok;
@@ -770,15 +798,26 @@ cam_restore(struct cam_probe *cam)
 	}
 	ok = pin_restore(cam, RESET_PIN) && ok;
 	ok = pin_restore(cam, MCLK_PIN) && ok;
-	if (cam->cci_started) {
-		cci_clear(cam->cci, CCI_MASK_0);
-		write_reg(cam->cci + CCI_IRQ_CLEAR_1, CCI_MASK_1);
-		write_reg(cam->cci + CCI_IRQ_CLEAR, 1);
-		write_reg(cam->cci + CCI_IRQ_MASK_0, cam->irq0_saved);
-		write_reg(cam->cci + CCI_IRQ_MASK_1, cam->irq1_saved);
-	}
 	if (cam->mclk_source.changed) {
 		ok = source_set(cam->camcc + MCLK_RCG, cam->mclk_source.rate) && ok;
+	}
+	return ok;
+}
+
+static bool
+cam_restore(struct cam_probe *cam)
+{
+	bool ok = lens_restore(cam);
+	for (unsigned n = 0; n < 2; n++) {
+		if (cam->cci_started[n]) {
+			const vm_offset_t cci = cam->ccis[n];
+
+			cci_clear(cci, CCI_MASK_0);
+			write_reg(cci + CCI_IRQ_CLEAR_1, CCI_MASK_1);
+			write_reg(cci + CCI_IRQ_CLEAR, 1);
+			write_reg(cci + CCI_IRQ_MASK_0, cam->irq0_saved[n]);
+			write_reg(cci + CCI_IRQ_MASK_1, cam->irq1_saved[n]);
+		}
 	}
 	ok = gates_release(cam->camcc, cam_gates, sizeof(cam_gates) / sizeof(cam_gates[0]), cam->cam_owned) && ok;
 	for (unsigned i = sizeof(cam_sources) / sizeof(cam_sources[0]); i-- > 0;) {
@@ -1341,16 +1380,16 @@ cam_tpg_capture(void)
 #define CAM_TABLES_MODE    1u
 static struct cam_reg cam_regs_pool[4096];
 static unsigned cam_regs_used;
-#define cam_init_regs           (cam_cur->init_regs)
-#define cam_mode_regs           (cam_cur->mode_regs)
-#define cam_holdon_regs         (cam_cur->holdon_regs)
-#define cam_holdoff_regs        (cam_cur->holdoff_regs)
-#define cam_init_count          (cam_cur->init_count)
-#define cam_mode_count          (cam_cur->mode_count)
-#define cam_holdon_count        (cam_cur->holdon_count)
-#define cam_holdoff_count       (cam_cur->holdoff_count)
+#define cam_init_regs           (wired->init_regs)
+#define cam_mode_regs           (wired->mode_regs)
+#define cam_holdon_regs         (wired->holdon_regs)
+#define cam_holdoff_regs        (wired->holdoff_regs)
+#define cam_init_count          (wired->init_count)
+#define cam_mode_count          (wired->mode_count)
+#define cam_holdon_count        (wired->holdon_count)
+#define cam_holdoff_count       (wired->holdoff_count)
 #define CAM_TABLES_MODULE       (cam_cur->file ? cam_cur->file : "camera-imx789.tab")
-#define CAM_TABLES_SETTLE       (cam_cur->settle)
+#define CAM_TABLES_SETTLE       (wired->settle)
 #define CAM_TABLES_FRAME_LENGTH (cam_cur->frame_length)
 #define CAM_TABLES_FPS_MILLI    (cam_cur->fps_milli)
 #define RAW_WIDTH               (cam_cur->width)
@@ -1364,13 +1403,13 @@ static unsigned cam_regs_used;
 #define IMX789_MODE_SELECT 0x0100u
 
 /* the sensor's CSIPHY (csiphy-v2.1.0), 0x2000 apart from the SoC file's first */
-#define CSIPHY1_PA         ((vm_offset_t)CAMERA.csiphy + 0x2000UL * SENSOR->csiphy)
+#define CSIPHY1_PA         ((vm_offset_t)CAMERA.csiphy + 0x2000UL * WIRED->csiphy)
 #define CSIPHY_SIZE        0x2000UL
 #define CPHY_LANE_ENABLE   0x2au /* CPHY_LANE_0 | CPHY_LANE_1 | CPHY_LANE_2 (cam_csiphy_dev.h) for lane assign 0x210 */
 #define DPHY_LANE_ENABLE_4 0xd5u /* DPHY_LANE_0..3 | DPHY_CLK_LN (cam_csiphy_dev.h) for 4-lane D-PHY 0x3210 */
 #define DPHY_LANE_ENABLE_2 0x85u /* DPHY_LANE_0..1 | DPHY_CLK_LN (bit 7 = 0xe00) for 2-lane D-PHY 0x10 */
 /* CSID 680 RX cfg0: (lanes - 1), lane map, phy_num = CSIPHY index + 1, bit 24 = C-PHY. */
-#define SENSOR_RX_CFG0     ((cam_cur->lanes - 1u) | (cam_cur->lane_assign << 4) | ((SENSOR->csiphy + 1u) << 20) | (cam_cur->cphy ? (1u << 24) : 0u))
+#define SENSOR_RX_CFG0     ((wired->lanes - 1u) | (wired->lane_assign << 4) | ((WIRED->csiphy + 1u) << 20) | (wired->cphy ? (1u << 24) : 0u))
 
 /*
  * Lucid EVO PLLs (camcc-waipio.c cam_cc_pll0_config / cam_cc_pll3_config, clk-alpha-pll.c
@@ -1418,11 +1457,13 @@ static struct {
 	uint32_t cmd, rate;
 } sensor_sources[] = {
 	{ 0x10018, 0 }, { 0x1104c, 5u | 1u << 8 }, { 0x13174, 5u | 1u << 8 }, { 0x11018, 1u | 6u << 8 },
-	{ 0x15104, 1u | 3u << 8 }, { 0x13194, 1u | 3u << 8 }, /* [4]: the sensor's CSIPHY timer (cam_wiring()) */
+	{ 0x13194, 1u | 3u << 8 },
 };
-#define CAMNOC_AXI_SOURCE  5u /* index in sensor_sources: level 1 owns its saved rate */
+#define CSIPHY_TIMER_RATE  (1u | 3u << 8)
+#define CAMNOC_AXI_SOURCE  4u /* index in sensor_sources: level 1 owns its saved rate */
 /* Level 2's gates plus CSIPHY1 and its timer (live DT csiphy1 clocks). */
-static uint32_t sensor_gates[] = { 0x1316c, 0x1318c, 0x15100, 0x11048, 0x11030, 0x11038, 0x15120, 0x1511c }; /* [6], [7]: cam_wiring() */
+static const uint32_t sensor_gates[] = { 0x1316c, 0x1318c, 0x15100, 0x11048, 0x11030, 0x11038 };
+static uint32_t lens_gates[2];          /* the wired sensor's CSIPHY and its timer (lens_wire()) */
 
 /* csiphy_3ph_v2_1_0_reg trio 0 (cam_csiphy_2_1_0_hwreg.h); trios 1 and 2 are +0x400 and +0x800. */
 #define PHY_SETTLE_LO      0x100u
@@ -1595,7 +1636,7 @@ static const struct {
 static void
 csiphy_start_dphy(vm_offset_t phy, unsigned settle)
 {
-	uint32_t lanes = cam_cur->lanes == 2 ? 2u : 4u;
+	uint32_t lanes = wired->lanes == 2 ? 2u : 4u;
 	uint32_t lane_en = lanes == 2 ? DPHY_LANE_ENABLE_2 : DPHY_LANE_ENABLE_4;
 	write_reg(phy + 0x1014, 0);
 	write_reg(phy + 0x1000, 1);
@@ -1629,15 +1670,15 @@ csiphy_start_dphy(vm_offset_t phy, unsigned settle)
 	spin_us(100);
 	write_reg(phy + 0x1000, 0x02); /* CSIPHY_2PH_REGS reset exit */
 	spin_us(100);
-	cam_log("cam_probe: CSIPHY%u %u-lane D-PHY settle %u, lanes %#x\n", (unsigned)SENSOR->csiphy, lanes, settle, read_reg(phy + 0x1014));
+	cam_log("cam_probe: CSIPHY%u %u-lane D-PHY settle %u, lanes %#x\n", (unsigned)WIRED->csiphy, lanes, settle, read_reg(phy + 0x1014));
 }
 
 static __unused void
 csiphy_start(vm_offset_t phy, unsigned settle)
 {
-	if (cam_cur->cphy) {
+	if (wired->cphy) {
 		static const struct cphy_rate *const rates[] = { &cphy_rate0, &cphy_rate1, &cphy_rate3, &cphy_rate4 };
-		const uint64_t link = (uint64_t)cam_cur->modes[cam_cur->mode].pixel_clock * 10u / 3u;
+		const uint64_t link = (uint64_t)wired->modes[wired->mode].pixel_clock * 10u / 3u;
 		unsigned r = 0;
 
 		while (r + 1 < sizeof(rates) / sizeof(rates[0]) && rates[r]->bandwidth < link) {
@@ -1724,7 +1765,7 @@ cci_recover(vm_offset_t cci, uint32_t status)
 static bool
 cci_write8(vm_offset_t cci, uint16_t reg, uint8_t value)
 {
-	uint8_t slave7 = cam_cur->slave7 ? cam_cur->slave7 : 0x1au;
+	uint8_t slave7 = wired->slave7 ? wired->slave7 : 0x1au;
 	const uint32_t commands[] = {
 		1u | (uint32_t)slave7 << 4,
 		9u | 3u << 4 | (uint32_t)(reg >> 8) << 8 | (uint32_t)(reg & 0xffu) << 16 | (uint32_t)value << 24,
@@ -1737,7 +1778,7 @@ cci_write8(vm_offset_t cci, uint16_t reg, uint8_t value)
 			return true;
 		}
 		cam_log("cam_probe: CCI%u M%u write %#06x = %#04x attempt %u, IRQ status %#x\n",
-		    (unsigned)SENSOR->cci, CCI_M, reg, value, attempt + 1, status);
+		    (unsigned)WIRED->cci, CCI_M, reg, value, attempt + 1, status);
 		if (!cci_recover(cci, status)) {
 			return false;
 		}
@@ -1748,7 +1789,7 @@ cci_write8(vm_offset_t cci, uint16_t reg, uint8_t value)
 static __unused bool
 cci_read8(vm_offset_t cci, uint16_t reg, uint8_t *value)
 {
-	uint8_t slave7 = cam_cur->slave7 ? cam_cur->slave7 : 0x1au;
+	uint8_t slave7 = wired->slave7 ? wired->slave7 : 0x1au;
 	const uint32_t commands[] = {
 		1u | (uint32_t)slave7 << 4, 6, 0xbu | 2u << 4 | (uint32_t)(reg >> 8) << 8 | (uint32_t)(reg & 0xffu) << 16, 0xau | 1u << 4, 7,
 	};
@@ -1776,7 +1817,7 @@ static bool cci_dev_write(vm_offset_t cci, uint8_t slave, const uint8_t *bytes, 
 static bool
 cci_write16(vm_offset_t cci, uint16_t reg, uint16_t value)
 {
-	uint8_t slave7 = cam_cur->slave7 ? cam_cur->slave7 : 0x1au;
+	uint8_t slave7 = wired->slave7 ? wired->slave7 : 0x1au;
 	const uint8_t bytes[4] = {
 		(uint8_t)(reg >> 8), (uint8_t)(reg & 0xffu),
 		(uint8_t)(value >> 8), (uint8_t)(value & 0xffu),
@@ -1785,7 +1826,7 @@ cci_write16(vm_offset_t cci, uint16_t reg, uint16_t value)
 		return true;
 	}
 	cam_log("cam_probe: CCI%u M%u write16 %#06x = %#06x failed\n",
-	    (unsigned)SENSOR->cci, CCI_M, reg, value);
+	    (unsigned)WIRED->cci, CCI_M, reg, value);
 	return false;
 }
 
@@ -1796,7 +1837,7 @@ cci_table(vm_offset_t cci, const struct cam_reg *regs, unsigned count, const cha
 		bool ok = regs[i].data_bytes == 2 ? cci_write16(cci, regs[i].addr, regs[i].data) :
 		    cci_write8(cci, regs[i].addr, (uint8_t)regs[i].data);
 		if (!ok) {
-			cam_log("cam_probe: %s %s write %u/%u (%#06x = %#06x, %ub) failed\n", SENSOR->chip, name, i + 1, count,
+			cam_log("cam_probe: %s %s write %u/%u (%#06x = %#06x, %ub) failed\n", WIRED->chip, name, i + 1, count,
 			    regs[i].addr, regs[i].data, (unsigned)regs[i].data_bytes);
 			return false;
 		}
@@ -1822,14 +1863,14 @@ sensor_turns(unsigned idx)
 static __unused bool
 sensor_turn(vm_offset_t cci)
 {
-	return !sensor_turns(active_sensor) || cci_write8(cci, 0x0101, 3);
+	return !sensor_turns(wired_sensor) || cci_write8(cci, 0x0101, 3);
 }
 
 static bool
 sensor_stream_set(vm_offset_t cci, bool on)
 {
-	const struct cam_reg *regs = on ? cam_cur->on_regs : cam_cur->off_regs;
-	unsigned count = on ? cam_cur->on_count : cam_cur->off_count;
+	const struct cam_reg *regs = on ? wired->on_regs : wired->off_regs;
+	unsigned count = on ? wired->on_count : wired->off_count;
 	if (regs && count > 0) {
 		return cci_table(cci, regs, count, on ? "stream on" : "stream off");
 	}
@@ -1915,7 +1956,7 @@ cci_dev_read(vm_offset_t cci, uint8_t slave, uint16_t reg, unsigned reg_bytes, u
  * The module's P24C128E EEPROM (0xa0, 7-bit 0x50) is read once: its first 256 bytes are in
  * kern.hakios.cam_eeprom (from 0x04, the PDAF gain map's 17 x 13), for the colour work to come.
  */
-#define AF_SLAVE        ((uint8_t)(strcmp(SENSOR->chip, "OV08A10") == 0 ? 0x0fu : 0x0cu))
+#define AF_SLAVE        ((uint8_t)(strcmp(WIRED->chip, "OV08A10") == 0 ? 0x0fu : 0x0cu))
 #define AF_OIS_SLAVE    0x24
 #define AF_START_CODE   400u
 #define AF_STEP         48u
@@ -1958,7 +1999,6 @@ SYSCTL_STRING(_kern_hakios, OID_AUTO, cam_af_cal, CTLFLAG_RD | CTLFLAG_LOCKED, a
     "calibrated rear AF travel bounds and factory codes from LC898128 flash");
 SYSCTL_STRING(_kern_hakios, OID_AUTO, cam_ois, CTLFLAG_RD | CTLFLAG_LOCKED, ois_status_str, 0,
     "rear LC898128 OIS state");
-static uint32_t af_code = HAKIOS_CAMERA_NO_FOCUS; /* the lens's code and place: HAKIOS_CAMERA_NO_FOCUS while it is not driven */
 
 static bool
 af_write_code(vm_offset_t cci, uint32_t code)
@@ -2122,7 +2162,7 @@ ois_wait_ready(vm_offset_t cci, uint32_t *last_status)
 static void
 ois_power(void)
 {
-	if (strcmp(SENSOR->chip, "IMX789") != 0) {
+	if (strcmp(WIRED->chip, "IMX789") != 0) {
 		return;
 	}
 	bzero(&ois_rail, sizeof(ois_rail));
@@ -2141,7 +2181,7 @@ ois_power(void)
 static void
 ois_up(vm_offset_t cci)
 {
-	if (strcmp(SENSOR->chip, "IMX789") != 0 || !ois_rail_held) {
+	if (strcmp(WIRED->chip, "IMX789") != 0 || !ois_rail_held) {
 		return;
 	}
 	uint32_t fw0 = 0, fw1 = 0, st = 0;
@@ -2223,7 +2263,7 @@ ois_follow(vm_offset_t cci)
 {
 	const bool still = __atomic_load_n(&stream_lens_still, __ATOMIC_ACQUIRE);
 
-	if (!ois_active || still == ois_still) {
+	if (!ois_active || still == ois_still || strcmp(WIRED->chip, "IMX789") != 0) {
 		return;
 	}
 	ois_still = still;
@@ -2235,7 +2275,7 @@ ois_follow(vm_offset_t cci)
 static void
 ois_park(vm_offset_t cci)
 {
-	if (!ois_rail_held) {
+	if (!ois_rail_held || strcmp(WIRED->chip, "IMX789") != 0) {
 		return;
 	}
 	bool ois_off = true, servo_off = true;
@@ -2259,7 +2299,7 @@ ois_park(vm_offset_t cci)
 static void
 cam_read_eeprom(vm_offset_t cci)
 {
-	const uint8_t slave = strcmp(SENSOR->chip, "IMX615") == 0 ? 0x54 : 0x50;
+	const uint8_t slave = strcmp(WIRED->chip, "IMX615") == 0 ? 0x54 : 0x50;
 	const uint32_t from = cam_eeprom_at;
 	uint8_t data[8];
 
@@ -2267,10 +2307,10 @@ cam_read_eeprom(vm_offset_t cci)
 		return;
 	}
 	cam_eeprom_at = UINT32_MAX;
-	int n = snprintf(cam_eeprom_hex, sizeof(cam_eeprom_hex), "%s@%x:", SENSOR->chip, from & 0xffffu);
+	int n = snprintf(cam_eeprom_hex, sizeof(cam_eeprom_hex), "%s@%x:", WIRED->chip, from & 0xffffu);
 	for (unsigned at = 0; at < 0x700; at += 8) {
 		if (!cci_dev_read(cci, slave, (uint16_t)(from + at), 2, data, 8)) {
-			cam_log("cam_probe: the %s's EEPROM does not answer at %#x\n", SENSOR->chip, from + at);
+			cam_log("cam_probe: the %s's EEPROM does not answer at %#x\n", WIRED->chip, from + at);
 			break;
 		}
 		for (unsigned i = 0; i < 8; i++) {
@@ -2287,18 +2327,18 @@ cam_read_eeprom(vm_offset_t cci)
 static void
 cam_read_module_light(vm_offset_t cci)
 {
-	const uint8_t slave = strcmp(SENSOR->chip, "IMX615") == 0 ? 0x54 : 0x50;
+	const uint8_t slave = strcmp(WIRED->chip, "IMX615") == 0 ? 0x54 : 0x50;
 	uint8_t data[56];
 	uint32_t ratio[2][2] = { { 0 } };
 	unsigned good = 0;
 
-	if (cam_cur->module_read || strcmp(SENSOR->chip, "IMX789") == 0) {
+	if (wired->module_read || strcmp(WIRED->chip, "IMX789") == 0) {
 		return;
 	}
-	cam_cur->module_read = true;
+	wired->module_read = true;
 	for (unsigned at = 0; at < sizeof(data); at += 8) {
 		if (!cci_dev_read(cci, slave, (uint16_t)(0x20 + at), 2, data + at, 8)) {
-			cam_log("cam_probe: the %s's EEPROM does not answer: its colours are the reference module's\n", SENSOR->chip);
+			cam_log("cam_probe: the %s's EEPROM does not answer: its colours are the reference module's\n", WIRED->chip);
 			return;
 		}
 	}
@@ -2328,14 +2368,14 @@ cam_read_module_light(vm_offset_t cci)
 		}
 	}
 	if (good < 2) {
-		cam_log("cam_probe: the %s's EEPROM has no colours of the module\n", SENSOR->chip);
+		cam_log("cam_probe: the %s's EEPROM has no colours of the module\n", WIRED->chip);
 		return;
 	}
 	size_t n = strlen(cam_module_light);
-	snprintf(cam_module_light + n, sizeof(cam_module_light) - n, "%s %u %u %u %u;", SENSOR->chip, ratio[0][0], ratio[0][1],
+	snprintf(cam_module_light + n, sizeof(cam_module_light) - n, "%s %u %u %u %u;", WIRED->chip, ratio[0][0], ratio[0][1],
 	    ratio[1][0], ratio[1][1]);
 	cam_log("cam_probe: the %s against its reference module: red %u blue %u by daylight, red %u blue %u by a bulb, of 4096\n",
-	    SENSOR->chip, ratio[0][0], ratio[0][1], ratio[1][0], ratio[1][1]);
+	    WIRED->chip, ratio[0][0], ratio[0][1], ratio[1][0], ratio[1][1]);
 }
 
 /* With the sensor up: the AK7377 out of standby and the lens at its starting code. */
@@ -2344,7 +2384,7 @@ af_up(vm_offset_t cci)
 {
 	static const uint8_t standby[2] = { 0x02, 0x40 }, active[2] = { 0x02, 0x00 };
 	af_code = HAKIOS_CAMERA_NO_FOCUS;
-	if (SENSOR->focus_motor != HAKIOS_FOCUS_AK7377) {
+	if (WIRED->focus_motor != HAKIOS_FOCUS_AK7377) {
 		return;
 	}
 	if (!cci_dev_write(cci, AF_SLAVE, standby, 2)) {
@@ -2465,6 +2505,7 @@ raw_mean(const struct raw_stats *s)
 
 struct sensor_hw {
 	vm_offset_t csid, ife, phy, cci, camnoc;
+	bool phy_stays;                 /* the sensor runs on when the CSID is taken from it */
 };
 
 /* After the write master has stopped: CSID0's RX and RDI0 off, CSIPHY1 in reset, CSID0 reset. */
@@ -2478,7 +2519,9 @@ rdi_teardown(const struct sensor_hw *hw)
 	write_reg(hw->csid + CSID_RDI_MASK, 0);
 	write_reg(hw->csid + CSID_BUF_MASK, 0);
 	write_reg(hw->csid + CSID_RX_MASK, 0);
-	csiphy_stop(hw->phy);
+	if (!hw->phy_stays) {
+		csiphy_stop(hw->phy);
+	}
 	return csid_reset(hw->csid);
 }
 
@@ -2689,7 +2732,7 @@ struct sensor_path {
 	struct clock_source sources[sizeof(sensor_sources) / sizeof(sensor_sources[0])];
 	bool pll_ours[sizeof(cam_plls) / sizeof(cam_plls[0])], pll_tried[sizeof(cam_plls) / sizeof(cam_plls[0])];
 	uint32_t gates, gdsc, saved_route, saved_qos[sizeof(rdi_qos) / sizeof(rdi_qos[0])];
-	bool gdsc_changed, routed, power_held, keep_power;
+	bool gdsc_changed, routed, power_held, up;
 	vm_offset_t cpas, top;
 	struct sensor_hw hw;
 	const struct cam_pll *plls; /* cam_plls unless set */
@@ -2713,23 +2756,22 @@ path_step(struct sensor_path *p, const char *next)
 }
 
 static bool
-sensor_path_up(struct sensor_path *p)
+sensor_base_up(struct sensor_path *p)
 {
+	p->up = true;
 	struct cam_probe *cam = &p->cam;
 	path_step(p, "MMIO mappings");
 	cam->gcc = map_registers(GCC_PA, 0x1000);
 	cam->camcc = map_registers(CAMCC_PA, CAMCC_SIZE);
-	cam->cci = map_registers(CCI_PA, 0x1000);
-	cam->tlmm = map_registers(TLMM_PA, TLMM_SIZE);
+	cam->ccis[0] = map_registers(CCI_PA(0), 0x1000);
+	cam->ccis[1] = map_registers(CCI_PA(1), 0x1000);
 	p->cpas = map_registers(CPAS_PA, 0x1000);
 	p->hw.camnoc = map_registers(CAMNOC_PA, CAMNOC_SIZE);
 	p->hw.csid = map_registers(CSID_PA, 0x1000);
 	p->top = map_registers(CSID_TOP_PA, 0x1000);
 	p->hw.ife = map_registers(IFE_PA, IFE_SIZE);
-	p->hw.phy = map_registers(CSIPHY1_PA, CSIPHY_SIZE);
-	p->hw.cci = cam->cci;
-	if (!cam->gcc || !cam->camcc || !cam->cci || !cam->tlmm || !p->cpas || !p->hw.camnoc || !p->hw.csid || !p->top ||
-	    !p->hw.ife || !p->hw.phy) {
+	if (!cam->gcc || !cam->camcc || !cam->ccis[0] || !cam->ccis[1] || !p->cpas || !p->hw.camnoc || !p->hw.csid || !p->top ||
+	    !p->hw.ife) {
 		return false;
 	}
 	if (!p->power_held) {
@@ -2782,23 +2824,14 @@ sensor_path_up(struct sensor_path *p)
 	if (!poll_reg(cam->camcc + IFE_GDSCR, GDSC_POWERED, GDSC_POWERED, 500)) {
 		return false;
 	}
-	path_step(p, "capture and CSIPHY1 clock gates");
+	path_step(p, "capture clock gates");
 	if (!gates_acquire(cam->camcc, sensor_gates, sizeof(sensor_gates) / sizeof(sensor_gates[0]), 0, &p->gates)) {
 		return false;
 	}
 	path_step(p, "capture block versions or active DMA");
-	cam_log("cam_probe: camera %#x, CSID %#x, IFE bus %#x, CSIPHY1 %#x\n", read_reg(p->cpas), read_reg(p->hw.csid),
-	    read_reg(p->hw.ife + 0xc00), read_reg(p->hw.phy + 0x10a4));
+	cam_log("cam_probe: camera %#x, CSID %#x, IFE bus %#x\n", read_reg(p->cpas), read_reg(p->hw.csid), read_reg(p->hw.ife + 0xc00));
 	if (read_reg(p->cpas) != 0x00060800 || !read_reg(p->hw.csid) || read_reg(p->hw.csid) == UINT32_MAX ||
 	    (read_reg(p->hw.ife + IFE_WM_RDI0 + WM_CFG) & WM_ENABLE) || (read_reg(p->hw.csid + CSID_RDI_CFG0) & RDI_ENABLE)) {
-		return false;
-	}
-	path_step(p, "CCI0 reset");
-	if (!cci_start(cam)) {
-		return false;
-	}
-	path_step(p, "sensor power and chip ID");
-	if (!sensor_probe(cam)) {
 		return false;
 	}
 	p->saved_route = read_reg(p->top);
@@ -2812,18 +2845,11 @@ sensor_path_up(struct sensor_path *p)
 	return true;
 }
 
-/* Stream off first if *streaming; true if everything went back as it was. */
+/* True if everything went back as it was. */
 static bool
-sensor_path_down(struct sensor_path *p, bool *streaming)
+sensor_base_down(struct sensor_path *p)
 {
 	struct cam_probe *cam = &p->cam;
-	if (*streaming) {
-		*streaming = !cci_write8(cam->cci, IMX789_MODE_SELECT, 0);
-		delay(40000);
-	}
-	if (p->hw.phy && p->gates) {
-		csiphy_stop(p->hw.phy);
-	}
 	bool restored = true;
 	if (p->routed) {
 		for (unsigned i = 0; i < sizeof(rdi_qos) / sizeof(rdi_qos[0]); i++) {
@@ -2853,24 +2879,276 @@ sensor_path_down(struct sensor_path *p, bool *streaming)
 			pll_down(cam->camcc, &p->plls[i]);
 		}
 	}
-	if (cam->gcc && cam->camcc && cam->cci && cam->tlmm) {
+	if (cam->gcc && cam->camcc && cam->ccis[0] && cam->ccis[1]) {
 		restored = cam_restore(cam) && restored;
 	}
-	if (!p->keep_power) {
+	if (p->power_held) {
 		restored = hakios_cam_power_vote(&p->power, HAKIOS_RPMH_CAMERA, false) && restored;
-		p->power_held = false;
 	}
-	unmap_registers(p->hw.phy, CSIPHY_SIZE);
 	unmap_registers(p->hw.ife, IFE_SIZE);
 	unmap_registers(p->top, 0x1000);
 	unmap_registers(p->hw.csid, 0x1000);
 	unmap_registers(p->hw.camnoc, CAMNOC_SIZE);
 	unmap_registers(p->cpas, 0x1000);
-	unmap_registers(cam->tlmm, TLMM_SIZE);
-	unmap_registers(cam->cci, 0x1000);
+	unmap_registers(cam->ccis[1], 0x1000);
+	unmap_registers(cam->ccis[0], 0x1000);
 	unmap_registers(cam->camcc, CAMCC_SIZE);
 	unmap_registers(cam->gcc, 0x1000);
+	const struct cam_pll *plls = p->plls;
+	const char *step = p->step;
+
+	bzero(p, sizeof(*p));
+	p->plls = plls;
+	p->step = step;
 	return restored;
+}
+
+/* ---- each sensor by itself ---- */
+
+/* The low-level code on that sensor's wires, from the board's sensor@N (cam_wiring_sensor() looked them over). */
+static void
+lens_wire(unsigned idx)
+{
+	const struct hakios_camera_sensor *w = &hakios_board()->cameras.sensors[idx];
+
+	wired_sensor = idx;
+	wired = &sensor_tabs[idx];
+	const struct hakios_camera_supply *supply[] = { &w->vana, &w->vdig, &w->vio, NULL, &w->vaux };
+	for (unsigned i = 0; i < 5; i++) {
+		if (supply[i] == NULL) {
+			rails[i].name = w->focus_supply[0] ? w->focus_supply : NULL;
+			rails[i].mv = w->focus_mv;
+			rails[i].mode = -1;
+		} else if (supply[i]->kind == HAKIOS_SUPPLY_RPMH && supply[i]->rpmh[0]) {
+			rails[i].name = supply[i]->rpmh;
+			rails[i].mv = supply[i]->mv;
+			rails[i].mode = supply[i]->ldo == 0xff ? -1 : supply[i]->ldo;
+		} else {
+			rails[i].name = NULL;
+			rails[i].mv = 0;
+			rails[i].mode = -1;
+		}
+	}
+	pins[MCLK_PIN] = w->mclk_pin;
+	pins[SDA_PIN] = w->sda;
+	pins[SCL_PIN] = w->scl;
+	pins[RESET_PIN] = w->reset;
+	unsigned last = 0;
+	tlmm_first = ~0u;
+	for (unsigned i = 0; i < 4; i++) {
+		tlmm_first = MIN(tlmm_first, pins[i]);
+		last = MAX(last, pins[i]);
+	}
+	tlmm_size = (vm_size_t)(last - tlmm_first + 1) * 0x1000;
+	lens_gates[0] = CAMERA.csiphy_branch[w->csiphy];
+	lens_gates[1] = CAMERA.csiphy_timer_branch[w->csiphy];
+}
+
+/* The wired sensor powered, clocked and answering; the camera's own part is up. */
+static bool
+lens_up(struct sensor_path *p)
+{
+	struct cam_lens *l = &lenses[wired_sensor];
+	const vm_offset_t camcc = p->cam.camcc, timer = camcc + CAMERA.csiphy_timer_rcg[WIRED->csiphy];
+
+	l->focus = HAKIOS_CAMERA_NO_FOCUS;
+	l->mapped = true;
+	l->cam.gcc = p->cam.gcc;
+	l->cam.camcc = camcc;
+	l->cci = l->cam.cci = p->cam.ccis[WIRED->cci];
+	l->cam.tlmm = map_registers(TLMM_PA, TLMM_SIZE);
+	l->phy = map_registers(CSIPHY1_PA, CSIPHY_SIZE);
+	for (unsigned i = 0; i < sizeof(rails) / sizeof(rails[0]); i++) {
+		l->rail_names[i] = rails[i].name;
+	}
+	path_step(p, "the sensor's registers");
+	if (!l->cam.tlmm || !l->phy) {
+		return false;
+	}
+	path_step(p, "the sensor's clocks busy");
+	if (((read_reg(camcc + MCLK_BRANCH) | read_reg(camcc + lens_gates[0]) | read_reg(camcc + lens_gates[1])) & CLK_ENABLE) != 0) {
+		return false;
+	}
+	path_step(p, "the sensor's CSIPHY clocks");
+	l->timer.rate = read_reg(timer + 4) & RCG_RATE_MASK;
+	l->timer.changed = true;
+	if (!source_set(timer, CSIPHY_TIMER_RATE) || !gates_acquire(camcc, lens_gates, 2, 0, &l->phy_gates)) {
+		return false;
+	}
+	path_step(p, "CCI reset");
+	if (!cci_start(&p->cam)) {
+		return false;
+	}
+	path_step(p, "sensor power and chip ID");
+	if (!sensor_probe(&l->cam)) {
+		return false;
+	}
+	l->answers = true;
+	return true;
+}
+
+/*
+ * That sensor off, however far it had come, streaming or not (nothing listens to it any more). A supply it switched on that
+ * another sensor needs still -- they have the one for their pins in common -- is the other's to switch off from here on.
+ */
+static bool
+lens_down(struct sensor_path *p, unsigned idx)
+{
+	struct cam_lens *l = &lenses[idx];
+	const unsigned was = wired_sensor;
+	bool ok = true;
+
+	if (!l->mapped) {
+		return true;
+	}
+	lens_wire(idx);
+	if (l->running) {
+		ok = sensor_stream_set(l->cci, false);
+	}
+	if (l->answers) {
+		af_park(l->cci);
+	}
+	ois_park(l->answers ? l->cci : 0);
+	if (l->phy && l->phy_gates) {
+		csiphy_stop(l->phy);
+	}
+	ok = gates_release(p->cam.camcc, lens_gates, 2, l->phy_gates) && ok;
+	if (l->timer.changed) {
+		ok = source_set(p->cam.camcc + CAMERA.csiphy_timer_rcg[WIRED->csiphy], l->timer.rate) && ok;
+	}
+	for (unsigned i = 0; i < sizeof(rails) / sizeof(rails[0]); i++) {
+		for (unsigned k = 0; k < 4 && l->cam.rails[i].changed; k++) {
+			for (unsigned n = 0; k != idx && lenses[k].mapped && n < sizeof(rails) / sizeof(rails[0]); n++) {
+				if (lenses[k].rail_names[n] != NULL && l->rail_names[i] != NULL &&
+				    strcmp(lenses[k].rail_names[n], l->rail_names[i]) == 0) {
+					lenses[k].cam.rails[n] = l->cam.rails[i];
+					l->cam.rails[i].changed = false;
+					break;
+				}
+			}
+		}
+	}
+	if (l->cam.tlmm) {
+		ok = lens_restore(&l->cam) && ok;
+		unmap_registers(l->cam.tlmm, TLMM_SIZE);
+	}
+	if (l->phy) {
+		unmap_registers(l->phy, CSIPHY_SIZE);
+	}
+	bzero(l, sizeof(*l));
+	lens_wire(was);
+	return ok;
+}
+
+static bool
+lenses_down(struct sensor_path *p)
+{
+	bool ok = true;
+
+	for (unsigned i = 0; i < 4; i++) {
+		ok = lens_down(p, i) && ok;
+	}
+	return ok;
+}
+
+static bool stream_exposure(vm_offset_t cci, uint32_t lines, uint32_t gain, uint32_t frame_lines);
+
+/*
+ * The wired sensor on its way to LENS_READY -- powered, its tables written, its motors up, its exposure set, not streaming --
+ * until that time (0: all the way). False when it does not answer.
+ */
+static bool
+lens_step(struct sensor_path *p, uint64_t until)
+{
+	struct cam_lens *l = &lenses[wired_sensor];
+
+	while (l->stage != LENS_READY) {
+		const bool init = l->stage == LENS_INIT;
+		const struct cam_reg *regs = init ? cam_init_regs : cam_mode_regs;
+		const unsigned count = init ? cam_init_count : cam_mode_count;
+
+		switch (l->stage) {
+		case LENS_OFF:
+			if (!lens_up(p)) {
+				return false;
+			}
+			l->mode = wired->mode;
+			ois_power();
+			l->stage = LENS_INIT;
+			break;
+		case LENS_INIT:
+		case LENS_MODE:
+			path_step(p, init ? "the sensor's init table" : "the sensor's mode table");
+			while (l->at < count && (until == 0 || mach_absolute_time() < until)) {
+				if (!cci_table(l->cci, &regs[l->at], 1, init ? "init" : "mode")) {
+					return false;
+				}
+				l->at++;
+			}
+			if (l->at < count) {
+				return true;
+			}
+			l->at = 0;
+			if (!init && !sensor_turn(l->cci)) {
+				return false;
+			}
+			l->stage = init ? LENS_MODE : LENS_STABILIZER;
+			break;
+		case LENS_STABILIZER:
+			ois_up(l->cci);
+			l->stage = LENS_FOCUS;
+			break;
+		case LENS_FOCUS:
+			af_up(l->cci);
+			cam_read_eeprom(l->cci);
+			cam_read_module_light(l->cci);
+			l->stage = LENS_EXPOSURE;
+			break;
+		case LENS_EXPOSURE:
+			path_step(p, "first exposure");
+			if (!stream_exposure(l->cci, l->lines, l->gain, l->frame_lines)) {
+				return false;
+			}
+			/* (SMIA's registers: the OV08A10 has its own, and keeps to the room) */
+			if (cam_test_pattern != 0 && cam_test_pattern <= 2 && wired->exp_kind != EXP_OV16 &&
+			    !(cci_write16(l->cci, 0x0602, 400) && cci_write16(l->cci, 0x0604, 500) && cci_write16(l->cci, 0x0606, 200) &&
+			    cci_write16(l->cci, 0x0608, 500) && cci_write16(l->cci, 0x0600, (uint16_t)cam_test_pattern))) {
+				cam_log("cam_probe: stream: the %s took no test pattern\n", WIRED->chip);
+			}
+			l->stage = LENS_READY;
+			break;
+		case LENS_READY:
+			break;
+		}
+		if (until != 0 && mach_absolute_time() >= until) {
+			return true;
+		}
+	}
+	return true;
+}
+
+/* The camera and the active sensor, for the probe's levels: all of it up, and all of it down again. */
+static bool
+sensor_path_up(struct sensor_path *p)
+{
+	if (!sensor_base_up(p) || !lens_up(p)) {
+		return false;
+	}
+	p->hw.phy = lenses[wired_sensor].phy;
+	p->hw.cci = lenses[wired_sensor].cci;
+	return true;
+}
+
+static bool
+sensor_path_down(struct sensor_path *p, bool *streaming)
+{
+	if (*streaming) {
+		*streaming = !cci_write8(p->hw.cci, IMX789_MODE_SELECT, 0);
+		delay(40000);
+	}
+	bool ok = lenses_down(p);
+
+	return sensor_base_down(p) && ok;
 }
 
 static bool
@@ -3746,7 +4024,9 @@ ipp_teardown(const struct sensor_hw *hw)
 	write_reg(hw->csid + CSID_IPP_CLEAR, UINT32_MAX);
 	write_reg(hw->ife + 0x34, 0);
 	write_reg(hw->ife + 0xc18, 0);
-	csiphy_stop(hw->phy);
+	if (!hw->phy_stays) {
+		csiphy_stop(hw->phy);
+	}
 	return csid_reset(hw->csid);
 }
 
@@ -4393,6 +4673,10 @@ cam_ife_capture(unsigned level, bool *safe)
 
 static bool stream_ife, stream_ife_pref;
 static unsigned stream_target_sensor;
+static uint32_t stream_beside = HAKIOS_CAMERA_NONE;     /* HAKIOS_CAMERA_BESIDE: the sensor to have running as well */
+static uint32_t cam_beside = 1;         /* kern.hakios.cam_beside: 0: none runs beside another (to measure what it costs) */
+SYSCTL_UINT(_kern_hakios, OID_AUTO, cam_beside, CTLFLAG_RW | CTLFLAG_LOCKED, &cam_beside, 0,
+    "1: the lens next in the zoom runs beside the one in use, so that the picture goes over between two frames; 0: it does not");
 static struct ife_capture_layout stream_full, stream_full_default;
 static uint32_t stream_target_full_w, stream_target_full_h, stream_full_max_slot_bytes;
 static uint32_t stream_target_stride;
@@ -4668,20 +4952,20 @@ stream_exposure(vm_offset_t cci, uint32_t lines, uint32_t gain, uint32_t frame_l
 		return false;
 	}
 	bool ok;
-	if (cam_cur->exp_kind == EXP_S5K) {
+	if (wired->exp_kind == EXP_S5K) {
 		uint32_t code = (uint32_t)(((uint64_t)gain * 32u + STREAM_GAIN_UNITY / 2u) / STREAM_GAIN_UNITY);
 		code = MIN(MAX(code, 32u), 2048u);
 		ok = cci_write16(cci, 0x0340, (uint16_t)frame_lines) &&
 		     cci_write16(cci, 0x0202, (uint16_t)lines) &&
 		     cci_write16(cci, 0x0204, (uint16_t)code);
-	} else if (cam_cur->exp_kind == EXP_OV16) {
+	} else if (wired->exp_kind == EXP_OV16) {
 		uint32_t code = (uint32_t)(((uint64_t)gain * 256u + STREAM_GAIN_UNITY / 2u) / STREAM_GAIN_UNITY);
 		code = MIN(MAX(code, 256u), 0x0f80u);
 		ok = cci_write8(cci, 0x380e, (uint8_t)(frame_lines >> 8)) && cci_write8(cci, 0x380f, (uint8_t)frame_lines) &&
 		     cci_write8(cci, 0x3501, (uint8_t)(lines >> 8)) && cci_write8(cci, 0x3502, (uint8_t)lines) &&
 		     cci_write8(cci, 0x3508, (uint8_t)(code >> 8)) && cci_write8(cci, 0x3509, (uint8_t)code);
 	} else {
-		uint32_t scale = cam_cur->gain_scale ? cam_cur->gain_scale : 16384u;
+		uint32_t scale = wired->gain_scale ? wired->gain_scale : 16384u;
 		uint32_t code = scale - (uint32_t)(((uint64_t)scale * STREAM_GAIN_UNITY + gain / 2) / gain);
 		ok = cci_write8(cci, 0x0340, (uint8_t)(frame_lines >> 8)) && cci_write8(cci, 0x0341, (uint8_t)frame_lines) &&
 		     cci_write8(cci, 0x0202, (uint8_t)(lines >> 8)) && cci_write8(cci, 0x0203, (uint8_t)lines) &&
@@ -5010,13 +5294,13 @@ stream_irq_arrived(__unused void *context, __unused uint32_t intid)
 
 /* Wait up to ms for the interrupt count to pass seen; the count now. */
 static uint32_t
-stream_irq_wait(uint32_t seen, uint32_t ms)
+stream_irq_wait(uint32_t seen, uint32_t ms, bool leaving)
 {
 	assert_wait_timeout((event_t)&stream_irq.frames, THREAD_UNINT, ms, NSEC_PER_MSEC);
 	uint32_t now = __atomic_load_n(&stream_irq.frames, __ATOMIC_ACQUIRE);
 	if (now != seen || __atomic_load_n(&stream_irq.fault, __ATOMIC_ACQUIRE) ||
 	    !__atomic_load_n(&stream_open, __ATOMIC_RELAXED) ||
-	    __atomic_load_n(&stream_target_sensor, __ATOMIC_RELAXED) != active_sensor) {
+	    (!leaving && __atomic_load_n(&stream_target_sensor, __ATOMIC_RELAXED) != active_sensor)) {
 		clear_wait(current_thread(), THREAD_AWAKENED);
 		return now;
 	}
@@ -5121,12 +5405,155 @@ stream_irq_fallback(vm_offset_t csid, int writing)
 }
 
 /*
+ * How much light a sensor's frame has for the same time and gain, against the others' (256ths): learned at every change of
+ * lens, from the exposure before it and the one the new lens has come to, for the next one's first frame to be as bright.
+ */
+static uint32_t lens_light[4] = { 256, 256, 256, 256 };
+static uint32_t lens_unanswered;        /* a bit for each that failed beside another: not tried again until the camera is opened anew */
+
+static uint32_t
+lens_line_ns(const struct cam_sensor_tab *t)
+{
+	return (uint32_t)(1000000000000ull / ((uint64_t)t->fps_milli * t->frame_length));
+}
+
+/* The wired sensor's exposure for a picture as bright as the active one's now. */
+static void
+lens_expose_as(struct cam_lens *l, unsigned idx)
+{
+	const uint64_t line = lens_line_ns(wired), ns = (uint64_t)stream_now.lines * STREAM_LINE_NS;
+	const uint64_t want = ns * stream_now.gain / lens_light[active_sensor] * lens_light[idx];
+	uint64_t lines = MIN(MAX(ns / line, STREAM_LINES_MIN), STREAM_FRAME_LINES_MAX - STREAM_MARGIN), gain = want / (lines * line);
+
+	if (gain < STREAM_GAIN_UNITY) {
+		gain = STREAM_GAIN_UNITY;
+		lines = MAX(want / (gain * line), STREAM_LINES_MIN);
+	}
+	l->lines = (uint32_t)lines;
+	l->gain = (uint32_t)MIN(gain, STREAM_GAIN_MAX);
+	l->frame_lines = MAX(l->lines + STREAM_MARGIN, wired->frame_length);
+}
+
+/*
+ * After a frame, some of what there is to do for the sensor beside the active one (HAKIOS_CAMERA_BESIDE): it is powered, its
+ * tables are written and it streams, into a CSIPHY nobody listens to, with the exposure the picture has. When the zoom comes to
+ * it, stream_session() has only the CSID's input to change. What is not asked for any more goes down. A few milliseconds at
+ * a time, between two frames of the picture there is; what fails takes nothing from that one.
+ */
+#define LENS_SLICE_US   7000u
+static void
+lens_beside(struct sensor_path *p, uint64_t frame)
+{
+	lck_mtx_lock(&stream_lock);
+	uint32_t idx = stream_beside;
+	const uint32_t fps = stream_target_fps;
+	const bool wide = stream_target_wide;
+	lck_mtx_unlock(&stream_lock);
+
+	if (idx >= 4 || idx == active_sensor || !sensor_tabs[idx].loaded || (stream_ife_pref && !sensor_tabs[idx].shaded &&
+	    idx != hakios_board()->cameras.darwin_sensor) || fps > 60 || cam_beside == 0 || (lens_unanswered & 1u << idx)) {
+		idx = HAKIOS_CAMERA_NONE;
+	}
+	const unsigned mode = idx < 4 ? cam_mode_pick(&sensor_tabs[idx], fps, wide, !stream_ife_pref || sensor_tabs[idx].shaded) : 0;
+
+	for (unsigned i = 0; i < 4; i++) {
+		struct cam_lens *l = &lenses[i];
+
+		if (i == active_sensor || !l->mapped || (i == idx && l->mode == mode)) {
+			continue;
+		}
+		if (l->focus != HAKIOS_CAMERA_NO_FOCUS && l->focus > 2 * AF_STEP) {
+			lens_wire(i);
+			(void)af_walk(l->cci, l->focus - 2 * AF_STEP, 3000);    /* (down gently, a part at a time) */
+			lens_wire(active_sensor);
+		} else {
+			cam_log("cam_probe: beside: the %s goes off\n", hakios_board()->cameras.sensors[i].chip);
+			(void)lens_down(p, i);
+		}
+		return;
+	}
+	if (idx >= 4 || frame < 3) {
+		return;
+	}
+	struct cam_lens *l = &lenses[idx];
+	uint64_t slice;
+	bool ok = true;
+
+	if (!l->mapped && sensor_tabs[idx].mode != mode) {
+		cam_mode_use(&sensor_tabs[idx], mode);
+	}
+	nanoseconds_to_absolutetime((uint64_t)LENS_SLICE_US * NSEC_PER_USEC, &slice);
+	lens_wire(idx);
+	if (l->stage != LENS_READY) {
+		lens_expose_as(l, idx);
+		ok = lens_step(p, mach_absolute_time() + slice);
+	} else if (!l->running) {
+		csiphy_start(l->phy, CAM_TABLES_SETTLE);
+		ok = l->running = sensor_stream_set(l->cci, true);
+		cam_log("cam_probe: beside: the %s %s, mode %u, exposure %u lines gain %u/%u\n", WIRED->chip, ok ? "runs" : "does not start",
+		    wired->modes[wired->mode].index, l->lines, l->gain, STREAM_GAIN_UNITY);
+	} else if (frame % 8 == 0) {
+		const uint64_t has = (uint64_t)l->lines * l->gain;
+		struct cam_lens as = *l;
+
+		lens_expose_as(&as, idx);
+		const uint64_t wants = (uint64_t)as.lines * as.gain;
+		if (wants * 16 > has * 17 || wants * 17 < has * 16) {
+			l->lines = as.lines;
+			l->gain = as.gain;
+			l->frame_lines = as.frame_lines;
+			ok = stream_exposure(l->cci, l->lines, l->gain, l->frame_lines);
+		}
+	}
+	lens_wire(active_sensor);
+	if (!ok) {
+		cam_log("cam_probe: beside: the %s failed at %s: not beside another until the camera is opened again\n",
+		    hakios_board()->cameras.sensors[idx].chip, p->step);
+		lens_unanswered |= 1u << idx;
+		(void)lens_down(p, idx);
+	}
+}
+
+/*
+ * The CSID told to stop at the end of the frame, in the pause between two: true when it is in one, with nothing on its way to
+ * memory. `done': when the last frame was.
+ */
+static bool stream_halted;
+static bool
+stream_in_pause(uint64_t done)
+{
+	const uint64_t pause = (uint64_t)(stream_now.frame_lines > RAW_HEIGHT ? stream_now.frame_lines - RAW_HEIGHT : 0) * STREAM_LINE_NS;
+	uint64_t since;
+
+	absolutetime_to_nanoseconds(mach_absolute_time() - done, &since);
+	return since + 400000 < pause;
+}
+
+static void
+stream_halt(const struct sensor_hw *hw, uint64_t done)
+{
+	write_reg(hw->csid + CSID_RDI_CTRL, 0); /* halt at the next frame boundary */
+	if (stream_ife) {
+		write_reg(hw->csid + CSID_IPP_CTRL, 0);
+	}
+	stream_halted = done != 0 && stream_in_pause(done);
+}
+
+/*
  * Frames until the session should end; false on a fault. Called with the sensor streaming into slot 0
  * (and slot 1 armed when irq).
  */
 static bool
-stream_frames(const struct sensor_hw *hw, struct hakios_smmu_context *ctx, bool irq, uint64_t *frames, uint64_t *dropped)
+stream_frames(struct sensor_path *p, struct hakios_smmu_context *ctx, bool irq, uint64_t *frames, uint64_t *dropped)
 {
+	const struct sensor_hw *hw = &p->hw;
+	/* the light of the lens before this one, to compare with (lens_light) */
+	static uint64_t light_was;
+	static unsigned light_of;
+	const uint64_t light_before = light_of != active_sensor ? light_was : 0;
+	const unsigned lens_before = light_of;
+	unsigned waits = 0;
+	bool leaving = false;
 	uint32_t pending = 0;
 	int writing = 0;
 	uint64_t last_abs = mach_absolute_time(), started_ms = stream_ms(), last_ms = started_ms;
@@ -5140,6 +5567,14 @@ stream_frames(const struct sensor_hw *hw, struct hakios_smmu_context *ctx, bool 
 		    (stream_ife && stream_full_changed());
 		uint64_t idle = stream_ms() - MAX(stream_last_read, stream_since);
 		lck_mtx_unlock(&stream_lock);
+		/* (to another lens or size in the pause after a frame: else that frame is waited for, and nothing is on its way then) */
+		leaving = open && switching && idle <= STREAM_IDLE_MS && irq && *frames != 0 && !stream_in_pause(last_abs) && waits < 3;
+		if (leaving) {
+			waits++;
+			switching = false;
+		} else if (!open || switching || idle > STREAM_IDLE_MS) {
+			stream_halt(hw, irq && *frames != 0 ? last_abs : 0);
+		}
 		if (!open || switching || idle > STREAM_IDLE_MS) {
 			uint64_t ms = stream_ms() - started_ms;
 			cam_log("cam_probe: stream: ending after %llu frames (%llu dropped): %s; %s, %u wakes over 1 ms late, worst %llu us, "
@@ -5164,7 +5599,7 @@ stream_frames(const struct sensor_hw *hw, struct hakios_smmu_context *ctx, bool 
 				irq = false;
 				continue;
 			}
-			uint32_t count = stream_irq_wait(irq_seen, 100);
+			uint32_t count = stream_irq_wait(irq_seen, 100, leaving);
 			if (__atomic_load_n(&stream_irq.fault, __ATOMIC_ACQUIRE)) {
 				cam_log("cam_probe: stream: buffer completions out of sync\n");
 				return false;
@@ -5338,6 +5773,11 @@ stream_frames(const struct sensor_hw *hw, struct hakios_smmu_context *ctx, bool 
 		}
 		lck_mtx_unlock(&stream_lock);
 		wakeup(&stream_sequence);
+		if (leaving) {
+			last_abs = now;
+			last_ms = stream_ms();
+			continue;
+		}
 		if (view_pending) {
 			ife_view_apply(hw->ife, &view);
 		}
@@ -5401,6 +5841,15 @@ stream_frames(const struct sensor_hw *hw, struct hakios_smmu_context *ctx, bool 
 		if (*frames % 900 == 0 && !hakios_smmu_faults(ctx)) {
 			return false;
 		}
+		light_was = (uint64_t)stream_now.lines * STREAM_LINE_NS * stream_now.gain;
+		light_of = active_sensor;
+		if (*frames == 60 && light_before != 0) {
+			const uint64_t ratio = light_was * lens_light[lens_before] / light_before;
+
+			lens_light[active_sensor] = (uint32_t)MIN(MAX(ratio, 32), 2048);
+			cam_log("cam_probe: beside: the %s's light is %u/256 of what the others are measured by\n", SENSOR->chip, lens_light[active_sensor]);
+		}
+		lens_beside(p, *frames);
 		if (stream_fail_after && *frames == stream_fail_after) {
 			stream_fail_after = 0;
 			cam_log("cam_probe: stream: cam_probe_fail: failing this session after frame %llu\n", stream_sequence);
@@ -5415,8 +5864,7 @@ struct stream_persist {
 	vm_size_t size;
 	vm_size_t mapped;
 	struct hakios_smmu_context *ctx;
-	struct hakios_cam_power power;
-	bool power_held;
+	struct sensor_path path;        /* the camera's power and clocks, and the sensors on them (lenses[]) */
 };
 
 static vm_size_t
@@ -5443,10 +5891,14 @@ stream_max_ring_size(void)
 static void
 stream_persist_release(struct stream_persist *ps, bool safe)
 {
-	if (ps->power_held) {
-		(void)hakios_cam_power_vote(&ps->power, HAKIOS_RPMH_CAMERA, false);
-		ps->power_held = false;
-		bzero(&ps->power, sizeof(ps->power));
+	if (ps->path.up) {
+		hakios_icp_camera_begin();
+		bool restored = lenses_down(&ps->path);
+		restored = sensor_base_down(&ps->path) && restored;
+		hakios_icp_camera_end();
+		if (!restored) {
+			cam_log("cam_probe: stream: the camera's clocks and power did not all go back as they were\n");
+		}
 	}
 	int unmap_error = ps->mapped && safe ? hakios_smmu_unmap(ps->ctx, IFE_IOVA, ps->mapped) : ps->mapped ? EBUSY : 0;
 	int release_error = ps->ctx && !unmap_error ? hakios_smmu_release(ps->ctx) : ps->ctx ? EBUSY : 0;
@@ -5466,14 +5918,11 @@ stream_persist_release(struct stream_persist *ps, bool safe)
 static bool
 stream_session(struct stream_persist *ps)
 {
-	bool ok = false, streaming = false, wm_stopped = true, torn_down = true;
+	bool ok = false, wm_stopped = true, torn_down = true;
+	struct sensor_path *const p = &ps->path;
+	struct cam_lens *const l = &lenses[active_sensor];
 	uint64_t frames = 0, dropped = 0, started = stream_ms();
 	const char *step = "frame ring";
-	struct sensor_path p = {
-		.plls = stream_ife ? pixel_plls : NULL,
-		.power = ps->power,
-		.power_held = ps->power_held,
-	};
 	struct ife_cdm cdm = { .idle = true };
 	bool cdm_released = true;
 	vm_size_t need = round_page(STREAM_RING_BYTES);
@@ -5511,23 +5960,40 @@ stream_session(struct stream_persist *ps)
 		cam_log("cam_probe: stream: ring of %lu KiB allocated and claimed in %llu ms, mapped in %llu ms\n",
 		    (unsigned long)(size / 1024), ring_ms - started, stream_ms() - ring_ms);
 	}
-	hakios_icp_camera_begin();
-	bool path = sensor_path_up(&p);
-	hakios_icp_camera_end();
-	if (!path) {
-		step = p.step;
-		goto out;
+	/* (the RAW10 alone has slower PLLs than the pixel path) */
+	const struct cam_pll *const plls = stream_ife ? pixel_plls : cam_plls;
+	lens_wire(active_sensor);
+	stream_halted = false;
+	if (p->up && p->plls != plls) {
+		hakios_icp_camera_begin();
+		(void)lenses_down(p);
+		(void)sensor_base_down(p);
+		hakios_icp_camera_end();
+	}
+	if (!p->up) {
+		p->plls = plls;
+		hakios_icp_camera_begin();
+		bool path = sensor_base_up(p);
+		hakios_icp_camera_end();
+		if (!path) {
+			step = p->step;
+			goto out;
+		}
+	}
+	if (l->mapped && l->mode != cam_cur->mode) {
+		(void)lens_down(p, active_sensor);
 	}
 	uint64_t up_ms = stream_ms();
-	ois_power();
-	step = "IMX789 init and mode 1 tables";
-	if (!cci_table(p.hw.cci, cam_init_regs, cam_init_count, "init") ||
-	    !cci_table(p.hw.cci, cam_mode_regs, cam_mode_count, "mode") || !sensor_turn(p.hw.cci)) {
-		goto out;
-	}
+	const bool beside = l->running;
 	lck_mtx_lock(&stream_lock);
+	if (beside) {
+		stream_ask.lines = l->lines;
+		stream_ask.gain = l->gain;
+		stream_ask.frame_lines = l->frame_lines;
+	}
 	uint32_t lines = stream_ask.lines, gain = stream_ask.gain, frame_lines = stream_ask.frame_lines;
 	stream_ask.pending = false;
+	stream_ask.focus_pending = false;
 	stream_given = stream_sequence = 0;
 	for (unsigned i = 0; i < STREAM_SLOTS; i++) {
 		stream_slot[i].state = SLOT_FREE;
@@ -5539,32 +6005,25 @@ stream_session(struct stream_persist *ps)
 	stream_ring = ps->kva;
 	lck_mtx_unlock(&stream_lock);
 	stream_limits(&lines, &gain, &frame_lines);
-	cam_log("cam_probe: stream: sensor path up in %llu ms, %u table writes in %llu ms\n", up_ms - started,
-	    cam_init_count + cam_mode_count, stream_ms() - up_ms);
-	step = "lens";
-	ois_up(p.hw.cci);
-	af_up(p.hw.cci);
-	cam_read_eeprom(p.hw.cci);
-	cam_read_module_light(p.hw.cci);
-	lck_mtx_lock(&stream_lock);
-	stream_ask.focus_pending = false;
-	lck_mtx_unlock(&stream_lock);
-	step = "first exposure";
-	if (!stream_exposure(p.hw.cci, lines, gain, frame_lines)) {
+	const bool exposed = l->stage == LENS_READY && l->lines == lines && l->gain == gain && l->frame_lines == frame_lines;
+	l->lines = lines;
+	l->gain = gain;
+	l->frame_lines = frame_lines;
+	if (!lens_step(p, 0) || (!exposed && !stream_exposure(l->cci, lines, gain, frame_lines))) {
+		step = p->step;
 		goto out;
 	}
-	/* (SMIA's registers: the OV08A10 has its own, and keeps to the room) */
-	if (cam_test_pattern != 0 && cam_test_pattern <= 2 && cam_cur->exp_kind != EXP_OV16 &&
-	    !(cci_write16(p.hw.cci, 0x0602, 400) && cci_write16(p.hw.cci, 0x0604, 500) && cci_write16(p.hw.cci, 0x0606, 200) &&
-	    cci_write16(p.hw.cci, 0x0608, 500) && cci_write16(p.hw.cci, 0x0600, (uint16_t)cam_test_pattern))) {
-		cam_log("cam_probe: stream: the %s took no test pattern\n", SENSOR->chip);
-	}
+	p->hw.phy = l->phy;
+	p->hw.cci = l->cci;
+	p->hw.phy_stays = false;
+	cam_log("cam_probe: stream: %s in %llu ms, %u table writes%s\n", SENSOR->chip, stream_ms() - up_ms, cam_init_count + cam_mode_count,
+	    beside ? ": none now, it ran beside the last one" : "");
 	stream_now.lines = lines;
 	stream_now.gain = gain;
 	stream_now.frame_lines = frame_lines;
 	stream_next.from = 0;
 	step = "CSID0 reset";
-	if (!csid_reset(p.hw.csid)) {
+	if (!csid_reset(p->hw.csid)) {
 		goto out;
 	}
 	if (stream_ife) {
@@ -5572,9 +6031,9 @@ stream_session(struct stream_persist *ps)
 		if (!ife_cdm_prepare(&cdm) || !ife_cdm_replay(&cdm)) {
 			goto out;
 		}
-		ife_pixel_configure(&p.hw);
+		ife_pixel_configure(&p->hw);
 		if (!ife_in_native() && !(cam_ife_skip & 2)) {
-			ife_input_size(p.hw.ife);
+			ife_input_size(p->hw.ife);
 		}
 		lck_mtx_lock(&stream_lock);
 		struct hakios_camera_view view = stream_view;
@@ -5584,46 +6043,50 @@ stream_session(struct stream_persist *ps)
 		stream_view_id.from = 0;
 		lck_mtx_unlock(&stream_lock);
 		if (viewed) {
-			ife_view_apply(p.hw.ife, &view);
+			ife_view_apply(p->hw.ife, &view);
 		} else if ((!ife_in_native() && !(cam_ife_skip & 4)) || stream_full.width != FULL_WIDTH || stream_full.height != FULL_HEIGHT) {
-			ife_scale_size(p.hw.ife, stream_full.width, stream_full.height);
+			ife_scale_size(p->hw.ife, stream_full.width, stream_full.height);
 		}
 		lck_mtx_lock(&stream_lock);
 		struct stream_iq iq_init = stream_iq_ask;
 		stream_iq_ask.flags = 0;
 		stream_iq_ask.pending = false;
 		lck_mtx_unlock(&stream_lock);
-		ife_apply_iq(p.hw.ife, &iq_init, true);
+		ife_apply_iq(p->hw.ife, &iq_init, true);
 		uint32_t full = stream_full_iova(0);
 		uint32_t fd = stream_full_iova(STREAM_PICTURES);
-		write_reg(p.hw.ife + IFE_WM_FULL_Y + 0x48, 0);
-		write_reg(p.hw.ife + IFE_WM_FULL_C + 0x48, 0);
-		nv12_wm_start(p.hw.ife + IFE_WM_FULL_Y, full, stream_full.width, stream_full.height, stream_full.stride, 0);
-		nv12_wm_start(p.hw.ife + IFE_WM_FULL_C, full + stream_full.chroma_offset, stream_full.width, stream_full.height / 2,
+		write_reg(p->hw.ife + IFE_WM_FULL_Y + 0x48, 0);
+		write_reg(p->hw.ife + IFE_WM_FULL_C + 0x48, 0);
+		nv12_wm_start(p->hw.ife + IFE_WM_FULL_Y, full, stream_full.width, stream_full.height, stream_full.stride, 0);
+		nv12_wm_start(p->hw.ife + IFE_WM_FULL_C, full + stream_full.chroma_offset, stream_full.width, stream_full.height / 2,
 		    stream_full.stride, 0);
 		if (stream_second.width && !(cam_ife_skip & 8)) {
-			write_reg(p.hw.ife + IFE_WM_DISP_Y + 0x48, 0);
-			write_reg(p.hw.ife + IFE_WM_DISP_C + 0x48, 0);
-			nv12_wm_start(p.hw.ife + IFE_WM_DISP_Y, stream_slot[0].luma[1], stream_second.width, stream_second.height,
+			write_reg(p->hw.ife + IFE_WM_DISP_Y + 0x48, 0);
+			write_reg(p->hw.ife + IFE_WM_DISP_C + 0x48, 0);
+			nv12_wm_start(p->hw.ife + IFE_WM_DISP_Y, stream_slot[0].luma[1], stream_second.width, stream_second.height,
 			    stream_second.stride, 0);
-			nv12_wm_start(p.hw.ife + IFE_WM_DISP_C, stream_slot[0].chroma[1], stream_second.width, stream_second.height / 2,
+			nv12_wm_start(p->hw.ife + IFE_WM_DISP_C, stream_slot[0].chroma[1], stream_second.width, stream_second.height / 2,
 			    stream_second.stride, 0);
 		}
-		nv12_wm_start(p.hw.ife + IFE_WM_FD_Y, fd, FD_WIDTH, FD_HEIGHT, FD_WIDTH, 0);
-		nv12_wm_start(p.hw.ife + IFE_WM_FD_C, fd + FD_Y_BYTES, FD_WIDTH, FD_HEIGHT / 2, FD_WIDTH, 0);
-		ipp_configure(&p.hw);
+		nv12_wm_start(p->hw.ife + IFE_WM_FD_Y, fd, FD_WIDTH, FD_HEIGHT, FD_WIDTH, 0);
+		nv12_wm_start(p->hw.ife + IFE_WM_FD_C, fd + FD_Y_BYTES, FD_WIDTH, FD_HEIGHT / 2, FD_WIDTH, 0);
+		ipp_configure(&p->hw);
 	}
-	csiphy_start(p.hw.phy, CAM_TABLES_SETTLE);
-	cam_rdi_start(p.hw.csid, p.hw.ife + IFE_WM_RDI0, RAW_STRIDE, 0, (uint32_t)IFE_IOVA, SENSOR_RX_CFG0, rx_capture(1));
+	if (!l->running) {
+		csiphy_start(p->hw.phy, CAM_TABLES_SETTLE);
+	}
+	cam_rdi_start(p->hw.csid, p->hw.ife + IFE_WM_RDI0, RAW_STRIDE, 0, (uint32_t)IFE_IOVA, SENSOR_RX_CFG0, rx_capture(1));
 	if (stream_ife) {
-		write_reg(p.hw.csid + CSID_BUF_MASK, STREAM_IFE_DONE);
-		write_reg(p.hw.csid + CSID_IPP_CTRL, 1);
+		write_reg(p->hw.csid + CSID_BUF_MASK, STREAM_IFE_DONE);
+		write_reg(p->hw.csid + CSID_IPP_CTRL, 1);
 	}
-	bool irq = stream_irq_start(&p.hw);
+	bool irq = stream_irq_start(&p->hw);
 	step = "stream on";
-	streaming = true;
-	if (!sensor_stream_set(p.hw.cci, true)) {
-		goto out;
+	if (!l->running) {
+		l->running = true;
+		if (!sensor_stream_set(l->cci, true)) {
+			goto out;
+		}
 	}
 	lck_mtx_lock(&stream_lock);
 	stream_streaming = true;
@@ -5641,7 +6104,7 @@ stream_session(struct stream_persist *ps)
 		    stream_full.width, stream_full.height, stream_full.stride);
 	}
 	step = "frames";
-	ok = stream_frames(&p.hw, ps->ctx, irq, &frames, &dropped);
+	ok = stream_frames(p, ps->ctx, irq, &frames, &dropped);
 out:
 	lck_mtx_lock(&stream_lock);
 	stream_streaming = false;
@@ -5659,44 +6122,43 @@ out:
 	}
 	lck_mtx_unlock(&stream_lock);
 	wakeup(&stream_sequence);
-	(void)stream_irq_stop(p.hw.csid && p.routed ? p.hw.csid : 0);
-	if (p.hw.csid && p.routed) {
-		vm_offset_t wm = p.hw.ife + IFE_WM_RDI0;
-		write_reg(p.hw.csid + CSID_RDI_CTRL, 0); /* halt at the next frame boundary */
-		if (stream_ife) {
-			write_reg(p.hw.csid + CSID_IPP_CTRL, 0);
-		}
-		if (streaming) {
-			streaming = !sensor_stream_set(p.hw.cci, false);
-		}
-		delay(40000);
-		write_reg(wm + WM_CFG, 0);
-		wm_stopped = poll_reg(wm + WM_CFG, WM_ENABLE, 0, 500);
-		cam_log("cam_probe: stream: CSID RX %#x RDI %#x top %#x, packets %u CRC %u ECC %#x, IFE violation %#x overflow %#x "
-		    "image %#x, CAMNOC errvld %#x\n", read_reg(p.hw.csid + CSID_RX_STATUS), read_reg(p.hw.csid + CSID_RDI_STATUS),
-		    read_reg(p.hw.csid + CSID_TOP_STATUS), read_reg(p.hw.csid + 0x240), read_reg(p.hw.csid + 0x248),
-		    read_reg(p.hw.csid + 0x244), read_reg(p.hw.ife + 0xc64), read_reg(p.hw.ife + 0xc68), read_reg(p.hw.ife + 0xc70),
-		    read_reg(p.hw.camnoc + 0x2010));
-		if (stream_ife) {
-			wm_stopped = outputs_stop(&p.hw) && wm_stopped;
-			write_reg(p.hw.csid + CSID_RDI_CFG0, 0);
-			write_reg(p.hw.csid + CSID_RDI_MASK, 0);
-			torn_down = ipp_teardown(&p.hw);
-		} else
-		{
-			torn_down = rdi_teardown(&p.hw);
-		}
-	}
-	cdm_released = ife_cdm_release(&cdm);
-	if (p.hw.cci && p.routed) {
-		af_park(p.hw.cci);
-	}
-	ois_park(p.hw.cci && p.routed ? p.hw.cci : 0);
+	(void)stream_irq_stop(p->hw.csid && p->routed ? p->hw.csid : 0);
+	/* another lens, mode or size at once: the camera stays up, and this sensor with it */
 	lck_mtx_lock(&stream_lock);
 	bool fast_switch = ok && stream_open && (stream_target_sensor != active_sensor ||
 	    stream_mode_wanted() != cam_cur->mode ||
 	    (stream_ife && stream_full_changed()));
 	lck_mtx_unlock(&stream_lock);
+	p->hw.phy_stays = fast_switch && l->running;
+	if (p->hw.csid && p->routed) {
+		vm_offset_t wm = p->hw.ife + IFE_WM_RDI0;
+		if (!stream_halted) {
+			stream_halt(&p->hw, 0);
+		}
+		if (!p->hw.phy_stays && l->running) {
+			l->running = !sensor_stream_set(l->cci, false);
+		}
+		/* (not in a pause: the frame on its way is let come to its end) */
+		delay_for_interval(stream_halted ? 1 : 40, NSEC_PER_MSEC);
+		write_reg(wm + WM_CFG, 0);
+		wm_stopped = poll_reg(wm + WM_CFG, WM_ENABLE, 0, 500);
+		cam_log("cam_probe: stream: CSID RX %#x RDI %#x top %#x, packets %u CRC %u ECC %#x, IFE violation %#x overflow %#x "
+		    "image %#x, CAMNOC errvld %#x\n", read_reg(p->hw.csid + CSID_RX_STATUS), read_reg(p->hw.csid + CSID_RDI_STATUS),
+		    read_reg(p->hw.csid + CSID_TOP_STATUS), read_reg(p->hw.csid + 0x240), read_reg(p->hw.csid + 0x248),
+		    read_reg(p->hw.csid + 0x244), read_reg(p->hw.ife + 0xc64), read_reg(p->hw.ife + 0xc68), read_reg(p->hw.ife + 0xc70),
+		    read_reg(p->hw.camnoc + 0x2010));
+		if (stream_ife) {
+			wm_stopped = outputs_stop(&p->hw) && wm_stopped;
+			write_reg(p->hw.csid + CSID_RDI_CFG0, 0);
+			write_reg(p->hw.csid + CSID_RDI_MASK, 0);
+			torn_down = ipp_teardown(&p->hw);
+		} else
+		{
+			torn_down = rdi_teardown(&p->hw);
+		}
+	}
+	cdm_released = ife_cdm_release(&cdm);
+	const bool streaming = l->running && !p->hw.phy_stays;
 	/* No reader has a surface's picture after this: every slot is FREE, or one is still in it. */
 	lck_mtx_lock(&stream_lock);
 	while (stream_readers) {
@@ -5705,32 +6167,23 @@ out:
 	lck_mtx_unlock(&stream_lock);
 	/* (with the IFE perhaps writing still they stay, and so does the context below) */
 	bool unmapped = wm_stopped && !streaming && (!ps->ctx || stream_unmap_all(ps->ctx));
-	bool can_keep = fast_switch && !streaming && wm_stopped && unmapped && torn_down && cdm_released && p.power_held;
-	p.keep_power = can_keep;
-	hakios_icp_camera_begin();
-	bool restored = sensor_path_down(&p, &streaming) && torn_down;
-	hakios_icp_camera_end();
 	bool clean = ps->ctx ? hakios_smmu_faults(ps->ctx) : true;
-	if (can_keep && restored && clean) {
+	if (fast_switch && !streaming && wm_stopped && unmapped && torn_down && cdm_released && clean) {
 		lck_mtx_lock(&stream_lock);
 		while (stream_readers) {
 			(void)msleep(&stream_readers, &stream_lock, PZERO, "hakios-camera-drain", NULL);
 		}
 		stream_ring = 0;
 		lck_mtx_unlock(&stream_lock);
-		ps->power = p.power;
-		ps->power_held = true;
-		cam_log("cam_probe: stream: session ended at %s (fast switch: ring, SMMU and power kept): %llu frames (%llu dropped) in %llu ms; "
-		    "stream stopped %u, write master stopped %u, SMMU clean; clocks restore OK\n",
-		    step, frames, dropped, stream_ms() - started, (unsigned)!streaming, (unsigned)wm_stopped);
+		cam_log("cam_probe: stream: session ended at %s (all kept up%s): %llu frames (%llu dropped) in %llu ms; "
+		    "write master stopped %u, SMMU clean\n", step, stream_halted ? ", between two frames" : "", frames, dropped,
+		    stream_ms() - started, (unsigned)wm_stopped);
 		return true;
 	}
-	if (p.power_held) {
-		restored = hakios_cam_power_vote(&p.power, HAKIOS_RPMH_CAMERA, false) && restored;
-		p.power_held = false;
-	}
-	ps->power_held = false;
-	bzero(&ps->power, sizeof(ps->power));
+	hakios_icp_camera_begin();
+	bool restored = lenses_down(p) && torn_down;
+	restored = sensor_base_down(p) && restored;
+	hakios_icp_camera_end();
 	unmap_error = ps->mapped && unmapped ? hakios_smmu_unmap(ps->ctx, IFE_IOVA, ps->mapped) : ps->mapped ? EBUSY : 0;
 	release_error = ps->ctx && !unmap_error ? hakios_smmu_release(ps->ctx) : ps->ctx ? EBUSY : 0;
 	ps->ctx = NULL;
@@ -5789,6 +6242,8 @@ stream_close_dev(__unused dev_t dev, __unused int flags, __unused int type, __un
 	stream_target_fps = 30u;
 	stream_target_wide = false;
 	stream_lens_still = false;
+	stream_beside = HAKIOS_CAMERA_NONE;
+	lens_unanswered = 0;
 	lck_mtx_unlock(&stream_lock);
 	if (hakios_ssc_camera != NULL) {
 		hakios_ssc_camera(false);
@@ -6176,6 +6631,11 @@ stream_write_dev(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 		wakeup(&stream_sequence);
 		thread_wakeup((event_t)&stream_irq.frames);
 		return 0;
+	case HAKIOS_CAMERA_BESIDE:
+		lck_mtx_lock(&stream_lock);
+		stream_beside = c.a < hakios_board()->cameras.sensor_count ? c.a : HAKIOS_CAMERA_NONE;
+		lck_mtx_unlock(&stream_lock);
+		return 0;
 	case HAKIOS_CAMERA_STILL_LENS:
 		__atomic_store_n(&stream_lens_still, c.a != 0, __ATOMIC_RELEASE);
 		return 0;
@@ -6509,7 +6969,7 @@ stream_serve(bool from_probe)
 		if (!(stream_open && (stream_wanted || stream_target_sensor != active_sensor ||
 		    stream_mode_wanted() != cam_cur->mode ||
 		    (stream_ife && stream_full_changed()))) &&
-		    (ps.kva || ps.ctx || ps.power_held)) {
+		    (ps.kva || ps.ctx || ps.path.up)) {
 			lck_mtx_unlock(&stream_lock);
 			stream_persist_release(&ps, true);
 			lck_mtx_lock(&stream_lock);
@@ -6590,7 +7050,7 @@ cam_probe_thread(void *arg, __unused wait_result_t result)
 	struct cam_probe cam = { 0 };
 	cam.gcc = map_registers(GCC_PA, 0x1000);
 	cam.camcc = map_registers(CAMCC_PA, CAMCC_SIZE);
-	cam.cci = map_registers(CCI_PA, 0x1000);
+	cam.cci = cam.ccis[WIRED->cci] = map_registers(CCI_PA(WIRED->cci), 0x1000);
 	cam.tlmm = map_registers(TLMM_PA, TLMM_SIZE);
 	const char *step = "MMIO map";
 	bool ok = cam.gcc && cam.camcc && cam.cci && cam.tlmm;
@@ -6676,33 +7136,7 @@ cam_wiring_sensor(unsigned idx)
 		cam_cur->mclk_before_reset = is_imx615 || is_ov08a10;
 		cam_cur->mclk_delay_us = is_s5kjn1 ? 10000u : 1000u;
 	}
-	const struct hakios_camera_supply *supply[] = { &w->vana, &w->vdig, &w->vio, NULL, &w->vaux };
-	for (unsigned i = 0; i < 5; i++) {
-		if (supply[i] == NULL) {
-			rails[i].name = w->focus_supply[0] ? w->focus_supply : NULL;
-			rails[i].mv = w->focus_mv;
-			rails[i].mode = -1;
-		} else if (supply[i]->kind == HAKIOS_SUPPLY_RPMH && supply[i]->rpmh[0]) {
-			rails[i].name = supply[i]->rpmh;
-			rails[i].mv = supply[i]->mv;
-			rails[i].mode = supply[i]->ldo == 0xff ? -1 : supply[i]->ldo;
-		} else {
-			rails[i].name = NULL;
-			rails[i].mv = 0;
-			rails[i].mode = -1;
-		}
-	}
-	pins[MCLK_PIN] = w->mclk_pin;
-	pins[SDA_PIN] = w->sda;
-	pins[SCL_PIN] = w->scl;
-	pins[RESET_PIN] = w->reset;
-	unsigned last = 0;
-	tlmm_first = ~0u;
-	for (unsigned i = 0; i < 4; i++) {
-		tlmm_first = MIN(tlmm_first, pins[i]);
-		last = MAX(last, pins[i]);
-	}
-	tlmm_size = (vm_size_t)(last - tlmm_first + 1) * 0x1000;
+	lens_wire(idx);
 	const uint32_t gcc[] = { CAMERA.gcc_ahb_branch, CAMERA.gcc_xo_branch, CAMERA.gcc_hf_axi_branch, CAMERA.gcc_sf_axi_branch };
 	for (unsigned i = 0; i < 4; i++) {
 		if ((gcc[i] & ~0xfffu) != (CAMERA.gcc_ahb_branch & ~0xfffu)) {
@@ -6711,11 +7145,6 @@ cam_wiring_sensor(unsigned idx)
 		}
 		gcc_gates[i] = gcc[i] & 0xfffu;
 	}
-	cam_gates[2] = w->cci ? 0x13160u : 0x13144u;   /* cam_cc_cci_1_clk : cam_cc_cci_0_clk */
-	cam_sources[2] = w->cci ? 0x13148u : 0x1312cu; /* cam_cc_cci_1_clk_src : cam_cc_cci_0_clk_src */
-	sensor_sources[4].cmd = CAMERA.csiphy_timer_rcg[w->csiphy];
-	sensor_gates[6] = CAMERA.csiphy_branch[w->csiphy];
-	sensor_gates[7] = CAMERA.csiphy_timer_branch[w->csiphy];
 	return true;
 }
 
