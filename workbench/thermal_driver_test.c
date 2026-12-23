@@ -732,6 +732,54 @@ step_for_the_gpu(void)
 	CHECK(hakios_thermal_step(&of) == 5 && of == 5, "hot: 5 of 5, not %u of %u", hakios_thermal_step(NULL), of);
 }
 
+static volatile int battery_c = -273;
+int
+hakios_battery_temperature(void)
+{
+	return battery_c;
+}
+
+/*
+ * th_case: the chip's trips are the chip's own, the battery stands for the case, and the GPU is told only of the case
+ * and of a chip at critical; the battery's temperature unknown, the careful defaults hold, for the GPU as well
+ */
+static void
+limit_for_the_case(void)
+{
+	battery_c = 35;
+	phone(800);
+	boot_args = "thermal=2 th_trip=900 th_clear=850 th_critical=1050 th_case=45 th_case_full=50 th_period_ms=100";
+	hakios_thermal_init();
+	usleep(400000);
+	CHECK(get("step") == 0, "80 C under a trip of 90, the battery cool: %u", get("step"));
+	phone(910);
+	WAIT_FOR(get("step") == 5, 2000);
+	CHECK(get("step") == 5 && hakios_thermal_step(NULL) == 0, "91 C: the processors all the way (%u), the GPU by its own sensors (%u)",
+	    get("step"), hakios_thermal_step(NULL));
+	phone(1060);
+	WAIT_FOR(hakios_thermal_step(NULL) == 5, 1000);
+	CHECK(hakios_thermal_step(NULL) == 5, "critical: the GPU too: %u", hakios_thermal_step(NULL));
+	phone(500);
+	WAIT_FOR(get("step") == 0, 2000);
+	CHECK(get("step") == 0 && hakios_thermal_step(NULL) == 0, "cool again: %u, the GPU %u", get("step"), hakios_thermal_step(NULL));
+	battery_c = 47;
+	WAIT_FOR(get("step") == 2, 1000);
+	usleep(400000);
+	CHECK(get("step") == 2 && hakios_thermal_step(NULL) == 2, "the battery at 47: about half, and it stays there: %u, the GPU %u",
+	    get("step"), hakios_thermal_step(NULL));
+	battery_c = 50;
+	WAIT_FOR(get("step") == 5, 1000);
+	CHECK(get("step") == 5 && hakios_thermal_step(NULL) == 5, "at 50: all of it: %u", get("step"));
+	battery_c = 44;
+	WAIT_FOR(get("step") == 0, 1000);
+	CHECK(get("step") == 0 && hakios_thermal_step(NULL) == 0, "at 44: nothing: %u", get("step"));
+	battery_c = -273;
+	phone(720);
+	WAIT_FOR(get("step") == 5, 2000);
+	CHECK(get("step") == 5 && hakios_thermal_step(NULL) == 5, "the battery unknown, 72 C: the careful limits: %u, the GPU %u",
+	    get("step"), hakios_thermal_step(NULL));
+}
+
 /* thermal=2 on a chip without EPSS whose firmware gives no SCMI levels: looking only, and said */
 static void
 scmi_without_levels(void)
@@ -769,7 +817,7 @@ main(int argc, char **argv)
 		{ "tuned_while_running", tuned_while_running }, { "thresholds_held_to_sense", thresholds_held_to_sense }, { "unknown_board", unknown_board }, { "board_without_thermal", board_without_thermal },
 		{ "bad_policy", bad_policy }, { "clear_at_the_trip", clear_at_the_trip }, { "said_off", said_off },
 		{ "slowest_period", slowest_period }, { "too_short_a_period", too_short_a_period }, { "scmi_heat_and_cool", scmi_heat_and_cool }, { "scmi_refused", scmi_refused }, { "scmi_refused_at_critical", scmi_refused_at_critical },
-		{ "said_every_tenth_look", said_every_tenth_look }, { "below_freezing_said", below_freezing_said }, { "step_for_the_gpu", step_for_the_gpu },
+		{ "said_every_tenth_look", said_every_tenth_look }, { "below_freezing_said", below_freezing_said }, { "step_for_the_gpu", step_for_the_gpu }, { "limit_for_the_case", limit_for_the_case },
 		{ "scmi_without_levels", scmi_without_levels }, { "quiesce_when_cool", quiesce_when_cool },
 	};
 

@@ -57,6 +57,10 @@ main(void)
 		s = th_next_step(s, 6, 500, &p);
 	}
 	CHECK(s == 0, "cool: all given back: %u", s);
+	/* the case: in proportion, from the first degree of it */
+	CHECK(th_case_step(17, 44, 45, 50) == 0 && th_case_step(17, 45, 45, 50) == 3 && th_case_step(17, 47, 45, 50) == 8 &&
+	    th_case_step(17, 49, 45, 50) == 14 && th_case_step(17, 50, 45, 50) == 17 && th_case_step(17, 90, 45, 50) == 17, "the case");
+	CHECK(th_case_step(17, -273, 45, 50) == 0 && th_case_step(17, 60, 50, 50) == 0, "no reading, no range: nothing");
 	/* rows */
 	CHECK(th_row(20, 8, 0) == 20 && th_row(20, 8, 5) == 15 && th_row(20, 8, 12) == 8 && th_row(20, 8, 99) == 8, "rows");
 	CHECK(th_row(5, 9, 3) == 5, "a floor above the top: the top, untouched");

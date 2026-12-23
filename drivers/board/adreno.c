@@ -5611,8 +5611,8 @@ gpu_dcvs_start(void)
 	    "bus votes %s\n",
 	    gpu_profile->speeds[1].khz / 1000, gpu_profile->speeds[dcvs_top].khz / 1000,
 	    dcvs_auto ? "by the GPU's load" : "fixed (gpu_dcvs=0)",
-	    tsens.phys != 0 ? "one speed less from 75 degrees, the slowest from 85" : "NONE: the slowest",
-	    hakios_thermal_step != NULL ? "as far down as the processors" : "not in this kernel",
+	    tsens.phys != 0 ? "one speed less each look from 95 degrees, the slowest from 105" : "NONE: the slowest",
+	    hakios_thermal_step != NULL ? "its hold for the case, or for all" : "not in this kernel",
 	    dcvs_has_bus ? "with each speed" : "left alone");
 	return true;
 }

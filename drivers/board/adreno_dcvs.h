@@ -16,23 +16,24 @@
                                                  * long without one: a new burst, at the fastest allowed at once */
 
 /*
- * The fastest speed the GPU's own two sensors allow: from 75 degrees on (the hotter of the two) one below the top,
- * from 85 the slowest; back up only 5 degrees below where it went down. A sensor without a reading: the slowest,
- * as for the hottest (missing is not 0 degrees). `valid`: bit 0 and 1, which of the two have a reading.
+ * The fastest speed the GPU's own two sensors allow, from what they allowed at the last look: from 95 degrees on (the
+ * hotter of the two; Qualcomm's junction limit for the Adreno, stock's gpuss trip "tj_cfg", its 5 degrees back) one
+ * less each look, up again one each look from 90 down; the slowest at once from 105. A sensor without a reading: the
+ * slowest, as for the hottest (missing is not 0 degrees). `valid`: bit 0 and 1, which of the two have a reading.
  */
 static inline unsigned
 adreno_thermal_cap(unsigned previous, unsigned top, unsigned valid, int32_t t0, int32_t t1)
 {
 	int32_t hottest = t0 > t1 ? t0 : t1;
-	unsigned warm = top > 1 ? top - 1 : 1;
 
-	if (valid != 3 || hottest >= 85000 || (previous <= 1 && hottest >= 80000)) {
+	if (valid != 3 || hottest >= 105000) {
 		return 1;
 	}
-	if (hottest >= 75000 || (previous < top && hottest >= 70000)) {
-		return warm;
+	previous = previous < 1 ? 1 : previous > top ? top : previous;
+	if (hottest >= 95000) {
+		return previous > 1 ? previous - 1 : 1;
 	}
-	return top;
+	return hottest <= 90000 && previous < top ? previous + 1 : previous;
 }
 
 /*

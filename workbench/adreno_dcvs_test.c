@@ -12,18 +12,21 @@ main(void)
 {
 	uint64_t last = 0;
 
-	/* the hotter sensor counts; down at 75 and 85, back up 5 degrees lower; a sensor without a reading: the slowest */
-	assert(adreno_thermal_cap(3, 3, 3, 74000, 75000) == 2);
-	assert(adreno_thermal_cap(3, 3, 3, 74999, 60000) == 3);
-	assert(adreno_thermal_cap(3, 3, 3, 85000, 60000) == 1);
-	assert(adreno_thermal_cap(1, 3, 3, 80000, 60000) == 1);
-	assert(adreno_thermal_cap(1, 3, 3, 79900, 60000) == 2);
-	assert(adreno_thermal_cap(2, 3, 3, 70000, 60000) == 2);
-	assert(adreno_thermal_cap(2, 3, 3, 69900, 60000) == 3);
+	/* the hotter sensor counts; one down a look from 95, one up from 90 down, the slowest from 105 or without a reading */
+	assert(adreno_thermal_cap(3, 3, 3, 94000, 95000) == 2);
+	assert(adreno_thermal_cap(2, 3, 3, 95000, 60000) == 1);
+	assert(adreno_thermal_cap(1, 3, 3, 95000, 60000) == 1);
+	assert(adreno_thermal_cap(3, 3, 3, 94999, 60000) == 3);
+	assert(adreno_thermal_cap(2, 3, 3, 90001, 60000) == 2);
+	assert(adreno_thermal_cap(2, 3, 3, 60000, 90000) == 3);
+	assert(adreno_thermal_cap(3, 3, 3, 90000, 60000) == 3);
+	assert(adreno_thermal_cap(5, 5, 3, 105000, 60000) == 1);
+	assert(adreno_thermal_cap(0, 3, 3, 92000, 0) == 1);
+	assert(adreno_thermal_cap(9, 3, 3, 92000, 0) == 3);
 	for (unsigned valid = 0; valid < 3; valid++) {
 		assert(adreno_thermal_cap(3, 3, valid, 30000, 30000) == 1);
 	}
-	assert(adreno_thermal_cap(5, 5, 3, 76000, 0) == 4);
+	assert(adreno_thermal_cap(5, 5, 3, 96000, 0) == 4);
 	assert(adreno_thermal_cap(1, 1, 3, 30000, 30000) == 1);
 
 	/* the SoC's limiter: nothing held back the top, all of it the slowest, in between to the nearest speed */

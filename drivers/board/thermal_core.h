@@ -81,6 +81,20 @@ th_next_step(uint32_t step, uint32_t most, int32_t hottest, const struct th_poli
 	return step > most ? most : step;
 }
 
+/*
+ * How far the case's heat holds everything back, of `most`: nothing below `from`, all of it from `full`, and in
+ * between in proportion. The battery's temperature (whole degrees) stands for the case's: it follows minutes later, so
+ * a step more each look, as for the chip, would be at the floor before it had moved.
+ */
+static inline uint32_t
+th_case_step(uint32_t most, int32_t c, int32_t from, int32_t full)
+{
+	if (c < from || full <= from) {
+		return 0;
+	}
+	return c >= full ? most : (most * (uint32_t)(c - from + 1) + (uint32_t)(full - from) / 2) / (uint32_t)(full - from + 1);
+}
+
 /* a group's row at `step`: its top row, so many lower, never below its floor */
 static inline uint32_t
 th_row(uint32_t top, uint32_t floor, uint32_t step)

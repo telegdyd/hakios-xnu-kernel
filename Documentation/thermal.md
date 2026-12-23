@@ -28,6 +28,17 @@ at full white is heat as well, and an iPhone dims when hot. The GPU's speed is n
 belongs to its GMU (`adreno_speed`). `hakios_thermal_step()` exposes how far things are held back, for when the
 GPU driver wants to follow.
 
+### A limit for the case, and the chip's own limits (`th_case=`)
+
+A chip may be far hotter than a hand may hold: stock kernels hold the processors back from 90 to 110 °C and the GPU from
+95 °C, and have a second limit for the case. With `th_case=45 th_case_full=50` the battery's temperature stands for the case:
+
+- everything (processors, GPU, panel) is held back in proportion between 45 and 50 °C of the battery;
+- `th_trip`, `th_clear` and `th_critical` can then be the chip's own (the OnePlus 10 Pro: 90, 85 and 105 °C);
+- the GPU goes by its own two sensors (one speed less a look from 95 °C, back from 90 °C), and all the way down when
+  the chip is at critical;
+- while the battery's temperature is not known, the defaults (70, 62, 95 °C) hold, for the GPU as well.
+
 ## Boot arguments and sysctl
 
 | Boot argument | Default (`boot26.py`) | |

@@ -264,6 +264,8 @@ beside the code, so the file named in each heading has the full explanation.
 
 | Argument | What the source says |
 | --- | --- |
+| `th_case` | th_case=N th_case_full=N in degrees of the battery, which stands for the case: held back in proportion between them (default 0: not looked at) |
+| `th_case_full` | th_case=N th_case_full=N in degrees of the battery (default 50) |
 | `th_clear` | th_trip=N th_clear=N th_critical=N in tenths of a degree (default 700, 620, 950) |
 | `th_critical` | th_trip=N th_clear=N th_critical=N in tenths of a degree (default 700, 620, 950) |
 | `th_period_ms` | th_period_ms=N how often it looks (default 1000) |

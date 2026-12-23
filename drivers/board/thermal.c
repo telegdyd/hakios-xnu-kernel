@@ -30,6 +30,10 @@
  *                      ten seconds, nothing written
  *   thermal=2          held back as above
  *   th_trip=N th_clear=N th_critical=N   in tenths of a degree (default 700, 620, 950)
+ *   th_case=N th_case_full=N   degrees of the battery, which stands for the case: everything is held back in
+ *                      proportion between them, whatever the chip's sensors say (default 0: not looked at). With it the
+ *                      chip's trips can be the chip's own (stock's 90 to 110 C), as the case has a limit of its own; and
+ *                      while the battery's temperature is not known, the defaults above hold
  *   th_period_ms=N     how often it looks (default 1000)
  *
  * sysctl hw.thermal: hottest (tenths of a degree), step and most (how far held back, of how far it can
@@ -42,7 +46,8 @@
  *
  * Adding a device: the TSENS controllers ("tsens_tm_physical") and the frequency block ("cpufreq-hw") in its
  * SoC's file, the floors in its board file. GPU frequency is not touched here: the GPU's speed belongs to
- * its GMU (bsd/dev/board/adreno.c, boot-arg adreno_speed); hakios_thermal_step() tells it how far to go.
+ * its GMU (bsd/dev/board/adreno.c, boot-arg adreno_speed); hakios_thermal_step() tells it how far to go (with th_case
+ * only for the case and at critical: its own two sensors hold it back otherwise).
  */
 #include <kern/clock.h>
 #include <kern/sched_prim.h>
@@ -95,7 +100,12 @@ static uint32_t top_row[TH_DOMAINS], floor_row[TH_DOMAINS], row_now[TH_DOMAINS];
 static unsigned groups;                         /* how many groups of cores the board has */
 static bool scmi;                               /* the groups are SCMI performance domains (no EPSS) */
 static volatile int32_t hottest = TH_NONE;
-static volatile uint32_t step, most;
+static volatile uint32_t step, most;            /* how far everything is held back: the more of the two below */
+static uint32_t chip_step, case_step;           /* for the chip's sensors, for the case */
+static volatile uint32_t gpu_step;              /* what the GPU, which has sensors of its own, is told */
+static int32_t case_from, case_full = 50;       /* boot-args th_case, th_case_full: degrees of the battery */
+static const struct th_policy careful = { 700, 620, 950 };      /* the defaults: nothing but the chip known */
+extern int hakios_battery_temperature(void) __attribute__((weak));
 
 #define HAKIOS_MMIO_SYNC
 #include "mmio.h"
@@ -287,30 +297,40 @@ th_thread(__unused void *argument, __unused wait_result_t result)
 			if (now.clear < now.trip && now.trip < now.critical) {
 				in_force = now;
 			}
-			next = th_next_step(step, most, t, &in_force);
+			int battery = case_from > 0 && hakios_battery_temperature != NULL ? hakios_battery_temperature() : -273;
+			const struct th_policy *by = case_from > 0 && battery == -273 ? &careful : &in_force;
+
+			next = th_next_step(chip_step, most, t, by);
 			/*
 			 * nothing given back while a sensor that has answered before is silent: the hottest of the others may be
 			 * cool, but the silent one may be the one that was hot -- the processors' own, under them -- and taking the
 			 * others' word for it gave the rows back, a step a look, to a phone that was held back because that one was
 			 * hot. Held more when another is hot, given back once every sensor that answers answers again.
 			 */
-			if (silent != 0 && next < step) {
+			if (silent != 0 && next < chip_step) {
 				if (!held_for_silence) {
 					say("thermal: %u sensor%s that answered before %s silent: held back %u of %u, nothing given back until "
-					    "every one answers again\n", silent, silent == 1 ? "" : "s", silent == 1 ? "is" : "are", step, most);
+					    "every one answers again\n", silent, silent == 1 ? "" : "s", silent == 1 ? "is" : "are", chip_step, most);
 				}
 				held_for_silence = true;
-				next = step;
+				next = chip_step;
 			} else if (silent == 0) {
 				held_for_silence = false;
 			}
-			step = next;
+			chip_step = next;
+			case_step = battery == -273 ? 0 : th_case_step(most, battery, case_from, case_full);
+			step = MAX(chip_step, case_step);
+			/* (with a limit for the case the GPU goes by its own sensors, but for that limit and a chip at critical) */
+			gpu_step = by == &careful || case_from <= 0 ? step : t >= by->critical ? most : case_step;
 			apply(step);
 			if (step != said_step) {
 				char rows[48], degrees[16];
 
 				say("thermal: %s C: held back %u of %u (rows %s)\n", tenths_text(t, degrees, sizeof(degrees)),
 				    step, most, rows_text(row_now, rows, sizeof(rows)));
+				if (case_step != 0) {
+					say("thermal: the battery %d C: %u of it for the case\n", battery, case_step);
+				}
 				said_step = step;
 			}
 		}
@@ -329,14 +349,14 @@ th_thread(__unused void *argument, __unused wait_result_t result)
 	}
 }
 
-/* how far the processors are held back now, 0 to `*of` (for the GPU's driver, should it want to follow) */
+/* how far the GPU's driver is to hold it back, 0 to `*of`: as the processors, or less where it has its own limits */
 uint32_t
 hakios_thermal_step(uint32_t *of)
 {
 	if (of != NULL) {
 		*of = most;
 	}
-	return step;
+	return gpu_step;
 }
 
 /* ---- sysctl hw.thermal ---------------------------------------------------------------------------- */
@@ -414,6 +434,17 @@ hakios_thermal_init(void)
 	}
 	if (PE_parse_boot_argn("th_critical", &value, sizeof(value))) {
 		policy.critical = value;
+	}
+	if (PE_parse_boot_argn("th_case", &value, sizeof(value)) && value >= 0 && value <= 60) {
+		case_from = value;
+	}
+	if (PE_parse_boot_argn("th_case_full", &value, sizeof(value)) && value <= 60) {
+		case_full = value;
+	}
+	if (case_from > 0 && case_full <= case_from) {
+		say("thermal: th_case %d is not below th_case_full %d: 45 and 50\n", case_from, case_full);
+		case_from = 45;
+		case_full = 50;
 	}
 	if (PE_parse_boot_argn("th_period_ms", &value, sizeof(value)) && value >= 100 && value <= 10000) {
 		period_ms = (uint32_t)value;
