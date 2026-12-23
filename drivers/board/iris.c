@@ -3402,14 +3402,14 @@ movie_direct(const struct hakios_surface_view *v, uint32_t row)
 }
 
 /* The input's layout for the session, from its first frame: rows as that surface has them if the encoder can read them.
- * The encoder takes the chroma from a multiple of 64 rows after the luma (told 1112 or 1120 it read from 1088); the planes
- * are entered into its address space each by itself, with a page at least between them. */
+ * The encoder takes the chroma from the picture's rows made up to a multiple of 64, whatever it is told (told 1112, 1120
+ * or 1152 for 1080 rows it read from 1088: green at the top of a square movie). */
 static void
 movie_layout(struct iris_dec_session *d, const struct hakios_surface_view *v, uint32_t width, uint32_t height)
 {
 	const uint32_t stride = v->plane[0].stride;
 	d->row = !(stride & 127u) && stride <= HAKIOS_IRIS_MAX_STRIDE && movie_direct(v, stride) ? stride : iris_align(width, 128u);
-	d->lines = iris_align(height + 8192u / d->row + 2u, 64u);
+	d->lines = iris_align(height, 64u);
 }
 
 static bool
@@ -3600,12 +3600,13 @@ movie_let_go(struct iris_dec_session *d)
 /* SURFACE's memory in the encoder's address space, laid out as the session's input: the luma's pages, blank ones to where
  * the chroma's begin, those, and blank ones to the end of what the encoder may read. A chroma that begins elsewhere in its
  * page than the encoder will look (1080 rows of 1920) gets memory of its own there, filled for every frame. Takes over the
- * hold on SURFACE when it gives a place; NULL when it cannot be read where it lies. */
+ * hold on SURFACE when it gives a place; NULL when it cannot be read where it lies: the planes are entered each by itself,
+ * and where fewer rows lie between them than take up a page (1920 of 1080, none) they would share one. */
 static struct movie_map *
 movie_map_surface(struct iris_dec_session *d, void *surface, uint32_t sid, const struct hakios_surface_view *v)
 {
 	struct movie_map *m = NULL;
-	if (!movie_direct(v, d->row)) {
+	if (!movie_direct(v, d->row) || d->row * (d->lines - d->crop_height) < 4096u) {
 		return NULL;
 	}
 	for (unsigned i = 0; i < MOVIE_MAPS; i++) {
