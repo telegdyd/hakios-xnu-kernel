@@ -8,6 +8,10 @@ What goes on a phone is built one way, and checked before it is used. These rule
 - Build what goes on a phone only with `tools/build-image BOARD`. It builds the firmware, loader, kernel, small image,
   payload, `boot_a` and system image from committed trees and the inputs named in `~/.config/hakios/inputs/BOARD`,
   into `~/ncommon/images/<commit>-<package commit>/` with `build.json`. Commit first: it refuses uncommitted changes.
+- When `~/.config/hakios/build-host` names a faster machine, `tools/build-image` builds there by itself and brings the
+  checked build back to the same folder; when that machine does not answer, it builds here and says so. The command is
+  the same: never build on that machine by hand or copy a build from it. `--local` builds here (only when something
+  about that machine is what fails).
 - `--kernel` by default: a kernel, loader or small-image change is built with `tools/build-image BOARD --kernel` (no
   system image) and tried, tested and measured by RAM run (the run boots the system already on the flash). Once it is
   done, the same build is installed as a kernel install (`install-boot-a.ps1 -KernelOnly`: `boot_a` alone, over the
