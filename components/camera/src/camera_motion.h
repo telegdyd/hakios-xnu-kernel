@@ -14,6 +14,6 @@
  * frame, their times moved on by `later'; `whole': those still on their way are waited for, some milliseconds. NULL without
  * memory.
  */
-CFDataRef hakios_motion_copy(int output, uint64_t from, uint64_t until, uint64_t later, bool front, bool whole);
+CFDataRef hakios_motion_copy(int output, uint64_t from, uint64_t until, uint64_t later, bool whole);
 
 #endif

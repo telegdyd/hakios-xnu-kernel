@@ -2,8 +2,9 @@
  * The phone's motion with each frame, as an iPhone's ISP gives it ("ISPMotionData" in a frame's metadata): what the capture
  * graph steadies a movie by (BWVISNode) and has in the stills of Time-lapse.
  *
- * It is the phone's attitude, sampled: quaternions that turn the camera's axes (x along a picture's rows, y down its columns,
- * z out of the lens) into those of a room at rest, whichever it is, for only the turn from one to another counts. Here they
+ * It is the phone's attitude, sampled: quaternions that turn the phone's axes (x to the right of the screen, y up it, z out of
+ * it) into those of a room at rest, whichever it is, for only the turn from one to another counts. The graph knows how each
+ * camera sits in the phone, the front one too: measured with made-up turns about each axis while the phone lay still. Here they
  * are the gyroscope's 200 samples a second (kern.hakios.motion_ring, at the times they were taken), added up. No drift is
  * taken out: over the second or so that the graph looks at there is none to speak of.
  *
@@ -160,11 +161,8 @@ newest(void)
 }
 
 CFDataRef
-hakios_motion_copy(int output, uint64_t from, uint64_t until, uint64_t later, bool front, bool whole)
+hakios_motion_copy(int output, uint64_t from, uint64_t until, uint64_t later, bool whole)
 {
-	static const double r = 0.70710678118654752;
-	/* the camera's axes to the device's: the back one's rows go down the phone, its columns to the left of the screen */
-	const double axes[2][4] = { { 0, r, -r, 0 }, { r, 0, 0, -r } };
 	const uint64_t step = ticks(0.005);
 	const bool by_time = output == MOTION_OUTPUTS - 1;
 	struct isp_motion d = { 0 };
@@ -200,16 +198,14 @@ hakios_motion_copy(int output, uint64_t from, uint64_t until, uint64_t later, bo
 	for (; first < m.count; first++) {
 		const uint64_t at = first % KEPT;
 		uint64_t time = m.kept[at].time + later;
-		double q[4];
 
 		if (time <= last) {
 			time = last + 1;        /* (another mode's frames are read faster) */
 		}
 		last = time;
-		times(m.kept[at].q, axes[front], q);
 		d.sample[d.count].time = time;
 		for (int i = 0; i < 4; i++) {
-			d.sample[d.count].q[i] = (int32_t)lrint(q[i] * (1 << 30));
+			d.sample[d.count].q[i] = (int32_t)lrint(m.kept[at].q[i] * (1 << 30));
 		}
 		for (int i = 0; i < 3; i++) {
 			d.sample[d.count].gravity[i] = (int32_t)lrintf(m.kept[at].gravity[i] * 65536);

@@ -131,19 +131,24 @@ static struct {
 static void say_raw(unsigned s, uint32_t message, const uint8_t *data, size_t length);
 
 /*
- * When a motion sample was taken, on our own clock. The hub's timer is the one mach_absolute_time() counts by, a constant
- * apart until the phone sleeps: that constant is the least time a sample took to come here, of those of the last seconds.
+ * When a motion sample was taken, on our own clock. The hub's timer is the counter mach_absolute_time() is made of, which
+ * is scaled to 24 MHz (unscaled, a sample's time was up to 0.4 s off). So scaled they are a constant apart until the phone
+ * sleeps: that constant is the least time a sample took to come here, of those of the last seconds.
  * (Taken as they came, a frame's motion was up to some milliseconds off.) With ssc_lock held.
  */
+extern uint64_t ml_timebase_from_counter(uint64_t count);
+
 static uint64_t
 sample_time(unsigned s, uint64_t hub_time, uint64_t now)
 {
 	static uint64_t apart, least, since, last[HAKIOS_MOTION_SENSORS], window;
-	uint64_t its = now - hub_time, time;
+	uint64_t its, time;
 
 	if (s > HAKIOS_MOTION_MAG || hub_time == 0) {
 		return now;
 	}
+	hub_time = ml_timebase_from_counter(hub_time);
+	its = now - hub_time;
 	if (window == 0) {
 		nanoseconds_to_absolutetime(2 * NSEC_PER_SEC, &window);
 		apart = least = its;

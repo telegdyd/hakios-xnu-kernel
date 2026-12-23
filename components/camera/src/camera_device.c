@@ -2138,7 +2138,7 @@ motion_metadata(CFMutableDictionaryRef m, int output, const struct output *out, 
 		return;
 	}
 	md_put(m, MD_MOTION, hakios_motion_copy(output, f->time - ticks_of_ns(readout + exposure), f->time - ticks_of_ns(exposure / 2),
-	    ticks_of_ns(turned ? readout / 2 : readout), f->sensor == f->darwin_front, __atomic_load_n(&steadied, __ATOMIC_ACQUIRE)));
+	    ticks_of_ns(turned ? readout / 2 : readout), __atomic_load_n(&steadied, __ATOMIC_ACQUIRE)));
 	md_put(m, MD_ROWS_SKEW, number_i(skew));
 	md_put(m, MD_FRAME_SKEW, number_i((int64_t)(skew * h / f->height)));
 	md_put(m, MD_RAW_WIDTH, number_i(f->width));
