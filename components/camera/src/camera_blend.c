@@ -11,6 +11,9 @@
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef __aarch64__
+#include <arm_neon.h>
+#endif
 
 #define SMALL_W 64
 #define SMALL_H 48              /* (at most: as many as the picture's shape has) */
@@ -285,7 +288,36 @@ blend_match(struct blend_mix *m, const struct blend_picture *from, const struct 
 struct columns {
 	uint32_t *at;
 	uint8_t *part;
+	/* for eight bytes made at once: where their samples begin, and which of the sixteen from there on each is of */
+	struct eight {
+		uint32_t from;
+		uint8_t left[8], right[8], part[8];
+	} *eights;              /* NULL: the samples are too far apart for it */
 };
+
+/* The columns' eights, `step' bytes a sample; false when some eight of them are not within sixteen bytes. */
+static bool
+columns_eights(struct columns *c, uint32_t n, uint32_t step)
+{
+	const uint32_t each = 8 / step;
+
+	for (uint32_t i = 0; i + each <= n; i += each) {
+		struct eight *e = &c->eights[i / each];
+
+		e->from = c->at[i] * step;
+		for (uint32_t k = 0; k < 8; k++) {
+			const uint32_t at = (c->at[i + k / step] * step + k % step) - e->from;
+
+			if (at + step > 15) {
+				return false;
+			}
+			e->left[k] = (uint8_t)at;
+			e->right[k] = (uint8_t)(at + step);
+			e->part[k] = c->part[i + k / step];
+		}
+	}
+	return true;
+}
 
 /* a row of 'step' (1 luma, 2 chroma) interleaved bytes, between two rows and along them */
 static void
@@ -308,15 +340,32 @@ sample_row(const uint8_t *src, uint32_t stride, uint32_t rows, uint32_t bytes, f
 		memcpy(to, a, bytes);
 		return;
 	}
+	uint32_t done = 0;
+#ifdef __aarch64__
+	if (c->eights != NULL) {
+		const uint32_t each = 8 / step;
+
+		/* (sixteen bytes are read for eight: not past the row's end) */
+		for (; done + each <= n && c->eights[done / each].from + 16 <= bytes; done += each) {
+			const struct eight *e = &c->eights[done / each];
+			const uint8x16_t src16 = vld1q_u8(a + e->from);
+			const uint8x8_t l = vqtbl1_u8(src16, vld1_u8(e->left)), r = vqtbl1_u8(src16, vld1_u8(e->right)), q = vld1_u8(e->part);
+			/* l * (256 - q) + r * q */
+			const uint16x8_t sum = vmlsl_u8(vmlal_u8(vshll_n_u8(l, 8), r, q), l, q);
+
+			vst1_u8(to + (size_t)done * step, vrshrn_n_u16(sum, 8));
+		}
+	}
+#endif
 	if (step == 1) {
-		for (uint32_t i = 0; i < n; i++) {
+		for (uint32_t i = done; i < n; i++) {
 			const uint8_t *p = a + c->at[i];
 			const uint32_t q = c->part[i];
 
 			to[i] = (uint8_t)((p[0] * (256 - q) + p[1] * q + 128) >> 8);
 		}
 	} else {
-		for (uint32_t i = 0; i < n; i++) {
+		for (uint32_t i = done; i < n; i++) {
 			const uint8_t *p = a + 2 * c->at[i];
 			const uint32_t q = c->part[i];
 
@@ -339,22 +388,25 @@ blend_rows(const struct blend_mix *m, const struct blend_picture *from, const st
 	const uint32_t w = made->width, h = made->height;
 	const float shape = (float)h / w;
 	const bool still = m->a == 1 && m->bx == 0 && m->by == 0, both = from != NULL && m->old > 0;
-	/* the two pictures' columns, then the old one's part at each; rows of the two and for between */
-	uint8_t *room = malloc((size_t)w * (4 * sizeof(uint32_t) + 4 + 2 * sizeof(uint16_t)) + 4 * ((size_t)w + 64) + 4096);
+	/* the two pictures' columns, then the old one's part at each; rows of the two and for between; the columns by eights */
+	const size_t eights = w / 8 + 1;
+	uint8_t *room = malloc((size_t)w * (4 * sizeof(uint32_t) + 4 + 2) + 4 * ((size_t)w + 64) + 4096 +
+	    4 * eights * sizeof(struct eight));
 
 	if (room == NULL) {
 		return;
 	}
-	uint32_t *at = (uint32_t *)(void *)room;
-	uint16_t *share[2] = { (uint16_t *)(void *)(at + 4 * w), (uint16_t *)(void *)(at + 4 * w) + w };
-	uint8_t *part = (uint8_t *)(share[1] + w), *tmp = part + 4 * w, *row_n = tmp + w + 1024, *row_o = row_n + w + 1024;
+	struct eight *by_eight = (struct eight *)(void *)room;
+	uint32_t *at = (uint32_t *)(void *)(by_eight + 4 * eights);
+	uint8_t *share[2] = { (uint8_t *)(at + 4 * w), (uint8_t *)(at + 4 * w) + w };    /* a byte of the row its own */
+	uint8_t *part = share[1] + w, *tmp = part + 4 * w, *row_n = tmp + w + 1024, *row_o = row_n + w + 1024;
 	struct columns cn[2], co[2];
 
 	for (int k = 0; k < 2; k++) {
 		const uint32_t n = w >> k;
 
-		cn[k] = (struct columns){ at + (0 + k) * w, part + (0 + k) * w };
-		co[k] = (struct columns){ at + (2 + k) * w, part + (2 + k) * w };
+		cn[k] = (struct columns){ at + (0 + k) * w, part + (0 + k) * w, by_eight + (0 + k) * eights };
+		co[k] = (struct columns){ at + (2 + k) * w, part + (2 + k) * w, by_eight + (2 + k) * eights };
 		for (uint32_t i = 0; i < n; i++) {
 			const float x = (i + 0.5f) / n - 0.5f;
 			float u = (m->a * x + m->bx + 0.5f) * n - 0.5f;
@@ -367,12 +419,20 @@ blend_rows(const struct blend_mix *m, const struct blend_picture *from, const st
 				float edge = (0.5f - fabsf(ox)) / 0.06f;        /* (it ends softly within the new one) */
 
 				edge = edge < 0 ? 0 : edge > 1 ? 1 : edge;
-				share[k][i] = (uint16_t)(edge * m->old * 256);
+				memset(share[k] + ((size_t)i << k), (int)(edge * m->old * 255), 1u << k);
 				u = (ox + 0.5f) * n - 0.5f;
 				u = u < 0 ? 0 : u > n - 1.001f ? n - 1.001f : u;
 				co[k].at[i] = (uint32_t)u;
 				co[k].part[i] = (uint8_t)((u - (uint32_t)u) * 255.99f);
 			}
+		}
+	}
+	for (int k = 0; k < 2; k++) {
+		if (!columns_eights(&cn[k], w >> k, k + 1)) {
+			cn[k].eights = NULL;
+		}
+		if (both && !columns_eights(&co[k], w >> k, k + 1)) {
+			co[k].eights = NULL;
 		}
 	}
 	uint8_t light[256];
@@ -393,7 +453,19 @@ blend_rows(const struct blend_mix *m, const struct blend_picture *from, const st
 			sample_row(sn, tn, rows, w, still ? j : ((m->a * y + m->by) / shape + 0.5f) * rows - 0.5f, still ? NULL : &cn[k], n, k + 1,
 			    tmp, row_n);
 			if (k == 0) {
-				for (uint32_t i = 0; i < w; i++) {
+				uint32_t i = 0;
+#ifdef __aarch64__
+				/* (x - black) * light + black, light in 8192ths */
+				const int16x8_t black = vdupq_n_s16((int16_t)m->black);
+				const int16_t by = (int16_t)lrintf(m->light * 8192);
+
+				for (; i + 8 <= w; i += 8) {
+					const int16x8_t x = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(vld1_u8(row_n + i))), black);
+
+					vst1_u8(out + i, vqmovun_s16(vaddq_s16(vqrdmulhq_n_s16(vshlq_n_s16(x, 2), by), black)));
+				}
+#endif
+				for (; i < w; i++) {
 					out[i] = light[row_n[i]];
 				}
 			} else if (add[0] | add[1]) {
@@ -416,8 +488,23 @@ blend_rows(const struct blend_mix *m, const struct blend_picture *from, const st
 			const uint32_t down = (uint32_t)((edge > 1 ? 1 : edge) * 256);
 
 			sample_row(so, ts, rows, w, (oy + 0.5f) * rows - 0.5f, &co[k], n, k + 1, tmp, row_o);
-			for (uint32_t i = 0; i < w; i++) {
-				const uint32_t q = share[k][i >> k] * down >> 8;
+			uint32_t i = 0;
+#ifdef __aarch64__
+			const uint16x8_t much = vdupq_n_u16((uint16_t)down);
+
+			for (; i + 16 <= w; i += 16) {
+				const uint8x16_t s = vld1q_u8(share[k] + i), n16 = vld1q_u8(out + i), o16 = vld1q_u8(row_o + i);
+				const uint8x8_t ql = vshrn_n_u16(vmulq_u16(vmovl_u8(vget_low_u8(s)), much), 8),
+				    qh = vshrn_n_u16(vmulq_u16(vmovl_high_u8(s), much), 8);
+				/* n * (256 - q) + o * q */
+				const uint16x8_t l = vmlsl_u8(vmlal_u8(vshll_n_u8(vget_low_u8(n16), 8), vget_low_u8(o16), ql), vget_low_u8(n16), ql),
+				    h = vmlsl_u8(vmlal_u8(vshll_n_u8(vget_high_u8(n16), 8), vget_high_u8(o16), qh), vget_high_u8(n16), qh);
+
+				vst1q_u8(out + i, vrshrn_high_n_u16(vrshrn_n_u16(l, 8), h, 8));
+			}
+#endif
+			for (; i < w; i++) {
+				const uint32_t q = share[k][i] * down >> 8;
 
 				out[i] = (uint8_t)((out[i] * (256 - q) + row_o[i] * q + 128) >> 8);
 			}
