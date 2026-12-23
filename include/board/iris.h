@@ -99,18 +99,36 @@ struct hakios_iris_dec_close {
 #define HAKIOS_IRIS_DEC_FRAME _IOWR('I', 4, struct hakios_iris_dec_frame)
 #define HAKIOS_IRIS_DEC_CLOSE _IOW('I', 5, struct hakios_iris_dec_close)
 
-/* Synchronous NV12 to HEVC Main. First frame opens the session (id 0).
- * Subsequent frames use the returned id. Each frame is independently coded.
- * width/height/fps/bitrate of 0 default to 1920x1080 @ 30 fps / auto bitrate. color_info as in
- * struct hakios_iris_still, read with the first frame (0: no colour signalling). */
-struct hakios_iris_movie {
-	uint64_t y, uv, output;
-	uint32_t stride, stride_uv, capacity, bytes;
-	uint32_t session_id, width, height, fps;
-	uint32_t bitrate, color_info;
+/*
+ * NV12 to HEVC Main, several frames at a time. IN hands over a frame, by its IOSurface, and comes back at once; OUT waits
+ * for the oldest frame handed over and gives its Annex B stream. Frames come out in the order they went in, each coded by
+ * itself. The first IN opens the session (id 0) and gives its id for the rest. EAGAIN from IN: HAKIOS_IRIS_MOVIE_DEPTH
+ * frames are with the encoder already, take one OUT first. ENOENT from OUT: none is.
+ *
+ * The encoder reads the surface's own memory where its layout allows (rows a multiple of 128 bytes; its chroma too when
+ * it begins where in a page the encoder looks for it), so nobody may draw into it until its frame is out; any other is copied first. Processors' writes are pushed out
+ * of the cache here; what the GPU draws the caller waits for (IOSurfaceLock).
+ * fps and bitrate of 0 are 30 and one for the size. color_info as in struct hakios_iris_still, read with the first frame
+ * (0: no colour signalling).
+ */
+struct hakios_iris_movie_in {
+	uint64_t tag;                   /* given back with the frame */
+	uint32_t surface;               /* IOSurfaceGetID */
+	uint32_t session_id;
+	uint32_t width, height, fps, bitrate, color_info;
+	uint32_t copied;                /* out: what could not be read where it is */
 };
+#define HAKIOS_IRIS_MOVIE_COPIED 1u
+#define HAKIOS_IRIS_MOVIE_COPIED_CHROMA 2u
+struct hakios_iris_movie_out {
+	uint64_t tag, output;
+	uint32_t session_id, capacity, bytes;
+	uint32_t elapsed_us;            /* since the frame was handed over */
+};
+#define HAKIOS_IRIS_MOVIE_DEPTH 3
 #define HAKIOS_IRIS_MOVIE_MAX (8u * 1024 * 1024)
-#define HAKIOS_IRIS_MOVIE_FRAME _IOWR('I', 6, struct hakios_iris_movie)
 #define HAKIOS_IRIS_MOVIE_CLOSE _IOW('I', 7, uint32_t)
+#define HAKIOS_IRIS_MOVIE_IN _IOWR('I', 8, struct hakios_iris_movie_in)
+#define HAKIOS_IRIS_MOVIE_OUT _IOWR('I', 9, struct hakios_iris_movie_out)
 
 #endif

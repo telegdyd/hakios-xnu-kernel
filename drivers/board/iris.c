@@ -26,6 +26,7 @@
 #include <sys/board/mmio_try.h>
 #include <sys/board/carveout.h>
 #include <sys/board/smmu_ctx.h>
+#include <sys/board/surface_view.h>
 #include <sys/param.h>
 #include <sys/proc.h>
 #include <sys/sysctl.h>
@@ -1145,6 +1146,41 @@ iris_sleep_us(uint32_t us)
 	thread_block(THREAD_CONTINUE_NULL);
 }
 
+/* One message from the firmware, if there is one: 1 the answer wanted (to pending[] when it is a buffer), 0 another,
+ * -1 an error; HFI_NOTHING when the queue is empty. */
+#define HFI_NOTHING 2
+static int
+hfi_receive(struct iris_probe *p, uint32_t session, uint32_t wanted)
+{
+	volatile struct hfi_table *table = (volatile struct hfi_table *)p->queues;
+	volatile struct hfi_queue *queue = &table->queue[1];
+	volatile const uint32_t *ring = (volatile const uint32_t *)
+	    (p->queues + sizeof(*table) + HFI_RING_WORDS * sizeof(uint32_t));
+	unsigned consumed = queue->read_index;
+	unsigned end = __atomic_load_n(&queue->write_index, __ATOMIC_ACQUIRE);
+	if (end >= HFI_RING_WORDS || consumed >= HFI_RING_WORDS) {
+		return -1;
+	}
+	if (end == consumed) {
+		return HFI_NOTHING;
+	}
+	unsigned avail = end >= consumed ? end - consumed : HFI_RING_WORDS - consumed + end;
+	unsigned size = ring[consumed];
+	uint32_t words[256];
+	if ((size & 3) || size < 32 || size > sizeof(words) || size / 4 > avail) {
+		iris_log("iris_probe: invalid HFI response size %u indices %u/%u\n", size, consumed, end);
+		return -1;
+	}
+	for (unsigned w = 0; w < size / 4; ++w) {
+		words[w] = ring[consumed];
+		if (++consumed == HFI_RING_WORDS) {
+			consumed = 0;
+		}
+	}
+	__atomic_store_n(&queue->read_index, consumed, __ATOMIC_RELEASE);
+	return hfi_response(p, words, size / 4, session, wanted);
+}
+
 static bool
 hfi_wait(struct iris_probe *p, uint32_t session, uint32_t wanted, struct hfi_buffer *output)
 {
@@ -1155,35 +1191,14 @@ hfi_wait(struct iris_probe *p, uint32_t session, uint32_t wanted, struct hfi_buf
 	p->pending_read = p->pending_count = 0;
 	volatile struct hfi_table *table = (volatile struct hfi_table *)p->queues;
 	volatile struct hfi_queue *queue = &table->queue[1];
-	volatile const uint32_t *ring = (volatile const uint32_t *)
-	    (p->queues + sizeof(*table) + HFI_RING_WORDS * sizeof(uint32_t));
-	unsigned consumed = queue->read_index;
 	uint64_t until;
 	clock_interval_to_deadline(3000, NSEC_PER_MSEC, &until);
 	while (mach_absolute_time() < until) {
-		unsigned end = __atomic_load_n(&queue->write_index, __ATOMIC_ACQUIRE);
-		if (end >= HFI_RING_WORDS || consumed >= HFI_RING_WORDS) {
-			return false;
-		}
-		if (end == consumed) {
+		int result = hfi_receive(p, session, wanted);
+		if (result == HFI_NOTHING) {
 			iris_sleep_us(250);
 			continue;
 		}
-		unsigned avail = end >= consumed ? end - consumed : HFI_RING_WORDS - consumed + end;
-		unsigned size = ring[consumed];
-		uint32_t words[256];
-		if ((size & 3) || size < 32 || size > sizeof(words) || size / 4 > avail) {
-			iris_log("iris_probe: invalid HFI response size %u indices %u/%u\n", size, consumed, end);
-			return false;
-		}
-		for (unsigned w = 0; w < size / 4; ++w) {
-			words[w] = ring[consumed];
-			if (++consumed == HFI_RING_WORDS) {
-				consumed = 0;
-			}
-		}
-		__atomic_store_n(&queue->read_index, consumed, __ATOMIC_RELEASE);
-		int result = hfi_response(p, words, size / 4, session, wanted);
 		if (result) {
 			if (result > 0 && output) {
 				*output = p->pending[p->pending_read++];
@@ -1236,7 +1251,7 @@ hfi_u32_command(struct iris_probe *p, uint32_t session, uint32_t type,
 {
 	uint32_t values[] = { low, high };
 	unsigned bytes = payload_type == HFI_PAYLOAD_NONE ? 0 :
-	    (payload_type == HFI_PAYLOAD_PACK64 ? 8 : 4);
+	    (payload_type == HFI_PAYLOAD_PACK64 || payload_type == HFI_PAYLOAD_U64 ? 8 : 4);
 	return hfi_command(p, session, type, flags, port, payload_type, values, bytes);
 }
 
@@ -1389,14 +1404,21 @@ setup_media(struct iris_probe *p)
 }
 
 static bool
-hfi_queue_buffer(struct iris_probe *p, unsigned type, unsigned index, unsigned port,
-    unsigned iova, unsigned size, unsigned used)
+hfi_queue_picture(struct iris_probe *p, unsigned type, unsigned index, unsigned port,
+    unsigned iova, unsigned size, unsigned used, uint64_t timestamp)
 {
 	const struct hfi_buffer buffer = {
-		.type = type, .index = index, .address = iova, .buffer_size = size, .data_size = used,
+		.type = type, .index = index, .address = iova, .buffer_size = size, .data_size = used, .timestamp = timestamp,
 	};
 	return hfi_command(p, IRIS_SESSION_ID, HFI_CMD_BUFFER, 1, port, HFI_PAYLOAD_STRUCT,
 	    &buffer, sizeof(buffer));
+}
+
+static bool
+hfi_queue_buffer(struct iris_probe *p, unsigned type, unsigned index, unsigned port,
+    unsigned iova, unsigned size, unsigned used)
+{
+	return hfi_queue_picture(p, type, index, port, iova, size, used, 0);
 }
 
 static bool
@@ -1955,6 +1977,26 @@ struct iris_dec_sizes {
 	uint32_t raw_size;
 };
 
+/* A surface whose memory the encoder reads, kept in its address space for the next time it comes round. */
+#define MOVIE_MAPS          12u
+struct movie_map {
+	void *surface;                  /* held; NULL: a free place */
+	const uint8_t *y, *uv;
+	vm_offset_t chroma;             /* the encoder's chroma when it cannot read the surface's (0: it does) */
+	uint32_t chroma_bytes;
+	uint32_t sid, iova, bytes;
+	uint32_t start;                 /* where in its first page the luma begins */
+	unsigned coding;                /* frames of it with the encoder */
+	uint64_t used;
+};
+
+/* A frame with the encoder. */
+struct movie_frame {
+	uint64_t tag, since;
+	uint64_t timestamp;             /* us; the firmware gives it back with the stream */
+	struct movie_map *map;          /* NULL: copied to raw[1 + its place] */
+};
+
 struct iris_dec_session {
 	bool active;
 	uint32_t id;
@@ -1998,6 +2040,15 @@ struct iris_dec_session {
 
 	struct hfi_buffer ready[DEC_READY_RING];
 	unsigned ready_head, ready_tail;
+
+	/* a movie's (movie_init) */
+	uint32_t row, lines;            /* the input's rows, and how many of them its chroma comes after */
+	struct iris_dma_buf blank;      /* what the encoder reads around a surface's planes (not mapped by itself) */
+	struct movie_map maps[MOVIE_MAPS];
+	uint32_t map_iova, map_window;
+	struct movie_frame frames[HAKIOS_IRIS_MOVIE_DEPTH];
+	unsigned in, out;               /* frames handed over and taken out, ever */
+	uint32_t fps;
 };
 
 static struct iris_dec_session dec_sess;
@@ -2617,6 +2668,11 @@ dec_close_locked(struct iris_dec_session *d)
 	for (uint32_t i = 0; i < d->raw_count; ++i) {
 		dec_unmap_buf(d->core.pixels, &d->raw[i]);
 	}
+	for (uint32_t i = 0; i < MOVIE_MAPS; ++i) {
+		if (d->maps[i].surface) {
+			(void)hakios_smmu_unmap(d->core.pixels, d->maps[i].iova, d->maps[i].bytes);
+		}
+	}
 	for (uint32_t i = 0; i < DEC_BS_SLOTS; ++i) {
 		dec_unmap_buf(d->core.smmu, &d->bs[i]);
 	}
@@ -2631,6 +2687,16 @@ dec_close_locked(struct iris_dec_session *d)
 
 	/* Release SMMU contexts, ARP, queues, and power */
 	ok = cleanup(&d->core) && ok;
+
+	for (uint32_t i = 0; i < MOVIE_MAPS; ++i) {
+		if (d->maps[i].surface) {
+			hakios_surface_drop(d->maps[i].surface);
+		}
+		if (d->maps[i].chroma) {
+			kmem_free(kernel_map, d->maps[i].chroma, d->maps[i].chroma_bytes);
+		}
+	}
+	dec_free_buf(&d->blank);
 
 	/* Free all decode buffer backing pages */
 	for (uint32_t i = 0; i < d->dpb_count; ++i) {
@@ -3072,16 +3138,34 @@ dec_frame_locked(struct hakios_iris_dec_frame *req)
 
 /* Reuse the codec's exclusive session, power sequencing and DMA teardown.
  * Linear NV12, its rows 128-byte aligned as the hardware reads them whatever stride it is told (a width of 1440 without
- * it read past the buffer), 64-line coded alignment. One synchronous frame at a time, no B frames. */
+ * it read past the buffer), 64-line coded alignment, no B frames. */
+
+/* Whether the encoder can read V's luma where it lies, in rows of ROW bytes. (CoreVideo's recordings begin 512 bytes into
+ * a page.) */
 static bool
-movie_init(struct iris_dec_session *d, uint32_t width, uint32_t height, uint32_t fps, uint32_t bitrate,
-    uint32_t color_info)
+movie_direct(const struct hakios_surface_view *v, uint32_t row)
+{
+	return v->plane[0].stride == row && !((uintptr_t)v->plane[0].at & 255u);
+}
+
+/* The input's layout for the session, from its first frame: rows as that surface has them if the encoder can read them.
+ * The encoder takes the chroma from a multiple of 64 rows after the luma (told 1112 or 1120 it read from 1088); the planes
+ * are entered into its address space each by itself, with a page at least between them. */
+static void
+movie_layout(struct iris_dec_session *d, const struct hakios_surface_view *v, uint32_t width, uint32_t height)
+{
+	const uint32_t stride = v->plane[0].stride;
+	d->row = !(stride & 127u) && stride <= HAKIOS_IRIS_MAX_STRIDE && movie_direct(v, stride) ? stride : iris_align(width, 128u);
+	d->lines = iris_align(height + 8192u / d->row + 2u, 64u);
+}
+
+static bool
+movie_init(struct iris_dec_session *d, const struct hakios_surface_view *v, uint32_t width, uint32_t height, uint32_t fps,
+    uint32_t bitrate, uint32_t color_info)
 {
 	struct iris_probe *p = &d->core;
 	uint32_t coded_w = iris_align(width, 32u);
 	uint32_t coded_h = iris_align(height, 64u);
-	uint32_t row = iris_align(width, 128u);
-	uint32_t nv12_bytes = row * coded_h * 3u / 2u;
 	bool is_4k = (uint64_t)coded_w * coded_h > 1920ull * 1088ull;
 	if (!fps) {
 		fps = 30u;
@@ -3093,11 +3177,13 @@ movie_init(struct iris_dec_session *d, uint32_t width, uint32_t height, uint32_t
 		}
 	}
 	d->codec = HFI_ENCODE_HEVC;
+	d->fps = fps;
 	d->width = coded_w;
 	d->height = coded_h;
 	d->crop_width = width;
 	d->crop_height = height;
-	d->raw_size = nv12_bytes;
+	movie_layout(d, v, width, height);
+	d->raw_size = d->row * d->lines + d->row * (coded_h / 2u);
 	d->next_media_iova = HFI_IOVA + HFI_DMA_SIZE;
 	d->next_pixel_iova = DEC_PIXEL_IOVA;
 	if (!dec_boot_core(d) ||
@@ -3107,13 +3193,14 @@ movie_init(struct iris_dec_session *d, uint32_t width, uint32_t height, uint32_t
 	}
 	d->session_open = true;
 	const unsigned size = coded_w << 16 | coded_h;
-	const unsigned stride = row << 16;
+	const unsigned stride = d->row << 16;
 	const struct { unsigned key, port, type, value, extra; } controls[] = {
 		{ HFI_PROP_CODEC, HFI_PORT_NONE, HFI_PAYLOAD_ENUM, HFI_ENCODE_HEVC, 0 },
 		{ HFI_PROP_SECURE, HFI_PORT_NONE, HFI_PAYLOAD_U32, 0, 0 },
 		{ HFI_PROP_COLOR, HFI_PORT_RAW, HFI_PAYLOAD_ENUM, HFI_COLOR_NV12, 0 },
-		{ HFI_PROP_RAW, HFI_PORT_RAW, HFI_PAYLOAD_PACK32, size, 0 },
-		{ HFI_PROP_STRIDE, HFI_PORT_RAW, HFI_PAYLOAD_PACK64, stride | coded_h, stride | (coded_h / 2) },
+		/* The picture's own size: told the coded one, it squeezed the padding rows into the picture too (1088 to 1080). */
+		{ HFI_PROP_RAW, HFI_PORT_RAW, HFI_PAYLOAD_PACK32, width << 16 | height, 0 },
+		{ HFI_PROP_STRIDE, HFI_PORT_RAW, HFI_PAYLOAD_U64, stride | d->lines, stride | (d->lines / 2) },
 		/* HFI rejects a coded height not aligned to 16 (e.g. 1080) and retains its 720p default.
 		 * Code full macroblocks and crop any padding rows in the SPS. */
 		{ HFI_PROP_BITSTREAM, HFI_PORT_BITSTREAM, HFI_PAYLOAD_PACK32, size, 0 },
@@ -3141,11 +3228,14 @@ movie_init(struct iris_dec_session *d, uint32_t width, uint32_t height, uint32_t
 	    HFI_PORT_RAW, HFI_PAYLOAD_PACK32, color_info, 0)) {
 		return false;
 	}
-	d->raw_count = d->dpb_count = 2;
+	d->raw_count = 1 + HAKIOS_IRIS_MOVIE_DEPTH;     /* (the rest for frames that must be copied, made when one comes) */
+	d->dpb_count = 2;
+	const unsigned stream = MIN(round_page(coded_w * coded_h * 3u / 2u), HAKIOS_IRIS_MOVIE_MAX);
 	const struct { struct iris_dma_buf *buf; unsigned type, index, bytes; bool pixel; } buffers[] = {
-		{ &d->raw[0], 0, 0, nv12_bytes, true },
-		{ &d->bs[0], 0, 0, HAKIOS_IRIS_MOVIE_MAX, false },
-		{ &d->raw[1], HFI_BUF_VPSS, 0, is_4k ? 16777216u : 4194304u, true },
+		{ &d->bs[0], 0, 0, stream, false },
+		{ &d->bs[1], 0, 0, stream, false },
+		{ &d->bs[2], 0, 0, stream, false },
+		{ &d->raw[0], HFI_BUF_VPSS, 0, is_4k ? 16777216u : 4194304u, true },
 		/* SM8450 firmware reports 21612032 bytes for 1920x1088 Main; scale 4x for UHD. */
 		{ &d->bin, HFI_BUF_BIN, 0, is_4k ? 92274688u : 21612032u, false },
 		{ &d->comv, HFI_BUF_COMV, 0, is_4k ? 4194304u : 1048576u, false },
@@ -3177,31 +3267,202 @@ movie_init(struct iris_dec_session *d, uint32_t width, uint32_t height, uint32_t
 	}
 	d->bs_started = hfi_u32_command(p, IRIS_SESSION_ID, HFI_PROP_QUALITY, 0,
 	    HFI_PORT_BITSTREAM, HFI_PAYLOAD_ENUM, 1, 0) && encoder_port(p, HFI_CMD_START, HFI_PORT_BITSTREAM);
+	d->map_iova = d->next_pixel_iova;
+	d->map_window = (uint32_t)round_page(d->raw_size) + PAGE_SIZE;
 	if (d->bs_started) {
-		iris_log("iris_movie: session %u opened (%ux%u coded %ux%u @ %u fps, %u Mbps)\n",
-		    d->id, width, height, coded_w, coded_h, fps, bitrate / 1000000u);
+		iris_log("iris_movie: session %u opened (%ux%u coded %ux%u @ %u fps, %u Mbps; surface rows %u/%u, chroma %#lx after "
+		    "the luma at %#lx: read as rows of %u, chroma after %u)\n",
+		    d->id, width, height, coded_w, coded_h, fps, bitrate / 1000000u, v->plane[0].stride, v->plane[1].stride,
+		    (unsigned long)(v->plane[1].at - v->plane[0].at), (unsigned long)((uintptr_t)v->plane[0].at & PAGE_MASK),
+		    d->row, d->lines);
 	}
 	return d->bs_started;
 }
 
-static uint64_t movie_copy_abs, movie_code_abs;         /* of the last frames, up to a hundred (iris_lock's) */
-static unsigned movie_frames;
+/* The encoder's address space from *AT to END: the blank memory, over and over. */
+static bool
+movie_map_blank(struct iris_dec_session *d, uint32_t *at, uint32_t end)
+{
+	while (*at < end) {
+		uint32_t part = MIN(end - *at, d->blank.size);
+		if (hakios_smmu_map_kva(d->core.pixels, *at, d->blank.kva, part, HAKIOS_SMMU_READ)) {
+			return false;
+		}
+		*at += part;
+	}
+	return true;
+}
+
+/* A surface out of the encoder's address space, and let go. */
+static bool
+movie_unmap(struct iris_dec_session *d, struct movie_map *m)
+{
+	if (hakios_smmu_unmap(d->core.pixels, m->iova, m->bytes)) {
+		return false;
+	}
+	hakios_surface_drop(m->surface);
+	if (m->chroma) {
+		kmem_free(kernel_map, m->chroma, m->chroma_bytes);
+	}
+	memset(m, 0, sizeof(*m));
+	return true;
+}
+
+/* The surfaces kept mapped that nobody else has any more: their pool made them for a while only, and a dozen of them held
+ * here for the session were 180 MB. */
+static void
+movie_let_go(struct iris_dec_session *d)
+{
+	for (unsigned i = 0; i < MOVIE_MAPS; i++) {
+		struct movie_map *m = &d->maps[i];
+		if (m->surface && !m->coding && hakios_surface_alone(m->surface)) {
+			(void)movie_unmap(d, m);
+		}
+	}
+}
+
+/* SURFACE's memory in the encoder's address space, laid out as the session's input: the luma's pages, blank ones to where
+ * the chroma's begin, those, and blank ones to the end of what the encoder may read. A chroma that begins elsewhere in its
+ * page than the encoder will look (1080 rows of 1920) gets memory of its own there, filled for every frame. Takes over the
+ * hold on SURFACE when it gives a place; NULL when it cannot be read where it lies. */
+static struct movie_map *
+movie_map_surface(struct iris_dec_session *d, void *surface, uint32_t sid, const struct hakios_surface_view *v)
+{
+	struct movie_map *m = NULL;
+	if (!movie_direct(v, d->row)) {
+		return NULL;
+	}
+	for (unsigned i = 0; i < MOVIE_MAPS; i++) {
+		struct movie_map *at = &d->maps[i];
+		if (at->surface == surface) {
+			hakios_surface_drop(surface);           /* (held once already) */
+			return at;
+		}
+		if (!at->coding && (!m || (m->surface && (!at->surface || at->used < m->used)))) {
+			m = at;
+		}
+	}
+	if (!m) {
+		return NULL;
+	}
+	if (!d->blank.kva) {
+		vm_offset_t kva = 0;
+		if (kmem_alloc(kernel_map, &kva, 65536, KMA_KOBJECT | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+			return NULL;
+		}
+		memset((void *)kva, 0x80, 65536);
+		hfi_sync((void *)kva, 65536);
+		d->blank.kva = kva;
+		d->blank.size = 65536;
+	}
+	if (m->surface && !movie_unmap(d, m)) {
+		return NULL;
+	}
+	const uint32_t iova = d->map_iova + (uint32_t)(m - d->maps) * d->map_window;
+	const vm_offset_t y = (vm_offset_t)v->plane[0].at;
+	const uint32_t start = (uint32_t)(y & 4095u), uv_start = (start + d->row * d->lines) & 4095u;
+	vm_offset_t uv = (vm_offset_t)v->plane[1].at;
+	if (v->plane[1].stride != d->row || (uv & 4095u) != uv_start) {
+		const uint32_t bytes = (uint32_t)round_page(uv_start + d->row * (d->crop_height / 2u));
+		if (kmem_alloc(kernel_map, &m->chroma, bytes, KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) !=
+		    KERN_SUCCESS) {
+			m->chroma = 0;
+			return NULL;
+		}
+		m->chroma_bytes = bytes;
+		uv = m->chroma + uv_start;
+	}
+	const vm_offset_t uv_page = uv & ~(vm_offset_t)4095u;
+	const uint32_t luma = (start + d->row * d->crop_height + 4095u) & ~4095u;
+	const uint32_t chroma = (uint32_t)((uv + d->row * (d->crop_height / 2u) - uv_page + 4095u) & ~(vm_offset_t)4095u);
+	const uint32_t uv_iova = iova + ((start + d->row * d->lines) & ~4095u);
+	uint32_t at = iova;
+	bool ok = iova + d->map_window <= DEC_PIXEL_IOVA + DEC_PIXEL_WINDOW &&
+	    !hakios_smmu_map_kva(d->core.pixels, at, y - start, luma, HAKIOS_SMMU_READ);
+	if (ok) {
+		at += luma;
+		ok = movie_map_blank(d, &at, uv_iova) &&
+		    !hakios_smmu_map_kva(d->core.pixels, at, uv_page, chroma, HAKIOS_SMMU_READ);
+	}
+	if (ok) {
+		at += chroma;
+		ok = movie_map_blank(d, &at, iova + d->map_window);
+	}
+	if (!ok) {
+		if (at > iova) {
+			(void)hakios_smmu_unmap(d->core.pixels, iova, at - iova);
+		}
+		if (m->chroma) {
+			kmem_free(kernel_map, m->chroma, m->chroma_bytes);
+			m->chroma = 0;
+		}
+		iris_log("iris_movie: surface %u could not be mapped for the encoder\n", sid);
+		return NULL;
+	}
+	m->surface = surface;
+	m->y = v->plane[0].at;
+	m->uv = v->plane[1].at;
+	m->sid = sid;
+	m->iova = iova;
+	m->start = start;
+	m->bytes = d->map_window;
+	return m;
+}
+
+/* What the processors wrote of BYTES at FROM, out to memory; the lines stay. */
+static void
+movie_clean(const uint8_t *from, uint32_t bytes)
+{
+	for (uintptr_t line = (uintptr_t)from & ~(uintptr_t)63; line < (uintptr_t)from + bytes; line += 64) {
+		__asm__ volatile ("dc cvac, %0" :: "r" (line) : "memory");
+	}
+}
+
+/* V's picture into the copy buffer of PLACE, the rows to code past its last repeated. */
+static bool
+movie_copy(struct iris_dec_session *d, const struct hakios_surface_view *v, struct iris_dma_buf *to)
+{
+	if (!to->kva && !dec_alloc_buf(d->core.pixels, &d->next_pixel_iova, d->map_iova, d->raw_size, to)) {
+		return false;
+	}
+	for (unsigned plane = 0; plane < 2; plane++) {
+		uint8_t *dst = (uint8_t *)to->kva + (plane ? d->row * d->lines : 0);
+		const unsigned rows = d->crop_height >> plane;
+		for (unsigned y = 0; y < (d->height >> plane); y++) {
+			memcpy(dst + (size_t)y * d->row, v->plane[plane].at + (size_t)MIN(y, rows - 1) * v->plane[plane].stride,
+			    d->crop_width);
+		}
+	}
+	hfi_sync((void *)to->kva, d->raw_size);
+	return true;
+}
+
+/* of the last frames, up to a hundred (iris_lock's) */
+static struct {
+	uint64_t in_abs, coded_abs, longest_abs;
+	unsigned frames, copied, chroma, together;
+} movie_cost;
 
 static int
-movie_frame_locked(struct hakios_iris_movie *r, pid_t pid)
+movie_failed(struct iris_dec_session *d, const char *what)
+{
+	iris_log("iris_movie: session %u failed: %s (%u frames in, %u out)\n", d->id, what, d->in, d->out);
+	if (d->core.queues && d->session_open) {
+		log_firmware_debug(&d->core);
+	}
+	d->error = true;
+	dec_close_locked(d);
+	return EIO;
+}
+
+static int
+movie_in_locked(struct hakios_iris_movie_in *r, void **surface, const struct hakios_surface_view *v, pid_t pid)
 {
 	struct iris_dec_session *d = &dec_sess;
-	uint32_t req_w = r->width ? r->width : 1920u;
-	uint32_t req_h = r->height ? r->height : 1080u;
-	if (!r->y || !r->uv || !r->output || !r->capacity || r->capacity > HAKIOS_IRIS_MOVIE_MAX ||
-	    r->output > UINT64_MAX - r->capacity || (r->color_info >> 30) ||
-	    req_w < 320u || req_w > 4096u || (req_w & 15u) ||
-	    req_h < 240u || req_h > 2160u || (req_h & 1u) ||
-	    r->fps > 120u ||
-	    r->stride < req_w || r->stride > HAKIOS_IRIS_MAX_STRIDE ||
-	    r->stride_uv < req_w || r->stride_uv > HAKIOS_IRIS_MAX_STRIDE ||
-	    r->y > UINT64_MAX - (uint64_t)req_h * r->stride ||
-	    r->uv > UINT64_MAX - (uint64_t)(req_h / 2) * r->stride_uv) {
+	const uint32_t w = r->width, h = r->height;
+	if (w < 320u || w > 4096u || (w & 15u) || h < 240u || h > 2160u || (h & 1u) || r->fps > 120u || (r->color_info >> 30) ||
+	    (v->format != '420v' && v->format != '420f') || v->planes != 2 ||
+	    v->plane[0].stride < w || v->plane[1].stride < w || v->plane[0].rows < h || v->plane[1].rows < h / 2) {
 		return EINVAL;
 	}
 	if (!r->session_id) {
@@ -3228,84 +3489,178 @@ movie_frame_locked(struct hakios_iris_movie *r, pid_t pid)
 		if (!d->id) {
 			d->id = dec_next_id++;
 		}
-		if (!movie_init(d, req_w, req_h, r->fps, r->bitrate, r->color_info)) {
-			goto fail;
+		if (!movie_init(d, v, w, h, r->fps, r->bitrate, r->color_info)) {
+			return movie_failed(d, "not opened");
 		}
+		/* (room for the copies below the surfaces' windows) */
+		d->map_iova += HAKIOS_IRIS_MOVIE_DEPTH * (uint32_t)round_page(d->raw_size);
 		r->session_id = d->id;
-		movie_copy_abs = movie_code_abs = 0;
-		movie_frames = 0;
+		memset(&movie_cost, 0, sizeof(movie_cost));
 	} else if (!d->active || d->codec != HFI_ENCODE_HEVC || d->id != r->session_id || d->owner_pid != pid ||
-	    (r->width && r->width != d->crop_width) || (r->height && r->height != d->crop_height)) {
+	    w != d->crop_width || h != d->crop_height) {
 		return EINVAL;
 	}
-	uint64_t began = mach_absolute_time();
-	uint32_t w = d->crop_width, row = iris_align(w, 128u), lines = d->height, h = d->crop_height, nv12_bytes = d->raw_size;
-	for (unsigned plane = 0; plane < 2; plane++) {
-		uint8_t *dst = (uint8_t *)d->raw[0].kva + (plane ? row * lines : 0);
-		uint64_t src = plane ? r->uv : r->y;
-		unsigned pitch = plane ? r->stride_uv : r->stride;
-		unsigned rows = h >> plane;
-		unsigned chunk = pitch == row ? rows : 1;
-		for (unsigned y = 0; y < rows; y += chunk) {
-			if (copyin(src + (uint64_t)y * pitch, dst + (uint64_t)y * row, chunk == 1 ? w : row * (rows - 1) + w)) {
-				dec_close_locked(d);
-				return EFAULT;
+	if (d->in - d->out >= HAKIOS_IRIS_MOVIE_DEPTH) {
+		return EAGAIN;
+	}
+	const uint64_t began = mach_absolute_time();
+	const unsigned place = d->in % HAKIOS_IRIS_MOVIE_DEPTH;
+	struct movie_frame *f = &d->frames[place];
+	struct movie_map *m = movie_map_surface(d, *surface, r->surface, v);
+	uint32_t iova;
+	if (m) {
+		*surface = NULL;
+		movie_clean(m->y, d->row * h);
+		if (m->chroma) {
+			uint8_t *to = (uint8_t *)m->chroma + ((m->start + d->row * d->lines) & 4095u);
+			for (unsigned y = 0; y < h / 2u; y++) {
+				memcpy(to + (size_t)y * d->row, m->uv + (size_t)y * v->plane[1].stride, w);
 			}
+			movie_clean(to, d->row * (h / 2u));
+		} else {
+			movie_clean(m->uv, d->row * (h / 2u));
 		}
-		for (unsigned y = rows; y < (lines >> plane); y++) {
-			memcpy(dst + (uint64_t)y * row, dst + (uint64_t)(rows - 1) * row, row);
+		__asm__ volatile ("dsb sy" ::: "memory");
+		m->used = began;
+		m->coding++;
+		iova = m->iova + m->start;
+	} else {
+		if (!movie_copy(d, v, &d->raw[1 + place])) {
+			return movie_failed(d, "no memory for a copy");
 		}
+		iova = d->raw[1 + place].iova;
 	}
-	hfi_sync((void *)d->raw[0].kva, nv12_bytes);
-	uint64_t copied = mach_absolute_time();
-	struct hfi_buffer out;
-	if (!hfi_queue_buffer(&d->core, HFI_BUF_BITSTREAM, 0, HFI_PORT_BITSTREAM, d->bs[0].iova, d->bs[0].size, 0) ||
-	    !hfi_queue_buffer(&d->core, HFI_BUF_RAW, 0, HFI_PORT_RAW, d->raw[0].iova, nv12_bytes, nv12_bytes) ||
-	    !hfi_wait(&d->core, IRIS_SESSION_ID, HFI_CMD_BUFFER, &out) ||
-	    out.index || out.type != HFI_BUF_BITSTREAM || out.address != d->bs[0].iova || out.address_offset ||
-	    out.data_offset > d->bs[0].size || out.data_size > d->bs[0].size - out.data_offset ||
-	    out.data_size < 5 || out.data_size > r->capacity) {
-		goto fail;
+	r->copied = !m ? HAKIOS_IRIS_MOVIE_COPIED : m->chroma ? HAKIOS_IRIS_MOVIE_COPIED_CHROMA : 0;
+	f->map = m;
+	f->tag = r->tag;
+	f->since = mach_absolute_time();
+	d->in++;
+	movie_cost.in_abs += f->since - began;
+	movie_cost.copied += !m;
+	movie_cost.chroma += m && m->chroma;
+	movie_cost.together += d->in - d->out;
+	/* (the firmware fills whichever stream buffer it likes: as many as there are frames, any of the free ones) */
+	unsigned b = 0;
+	while (b < HAKIOS_IRIS_MOVIE_DEPTH - 1 && d->bs_busy[b]) {
+		b++;
 	}
-	movie_copy_abs += copied - began;
-	movie_code_abs += mach_absolute_time() - copied;
-	if (++movie_frames == 100) {
-		uint64_t copy_ns, code_ns;
-
-		absolutetime_to_nanoseconds(movie_copy_abs / movie_frames, &copy_ns);
-		absolutetime_to_nanoseconds(movie_code_abs / movie_frames, &code_ns);
-		iris_log("iris_movie: %ux%u, 100 frames: %llu us copying one in, %llu us coding it\n", w, h, copy_ns / 1000,
-		    code_ns / 1000);
-		movie_copy_abs = movie_code_abs = 0;
-		movie_frames = 0;
-	}
-	void *bytes = (void *)(d->bs[0].kva + out.data_offset);
-	hfi_sync(bytes, out.data_size);
-	r->bytes = out.data_size;
-	if (copyout(bytes, r->output, r->bytes)) {
-		dec_close_locked(d);
-		return EFAULT;
+	d->bs_busy[b] = true;
+	f->timestamp = (uint64_t)d->in * 1000000u / d->fps;
+	if (!hfi_queue_buffer(&d->core, HFI_BUF_BITSTREAM, b, HFI_PORT_BITSTREAM, d->bs[b].iova, d->bs[b].asked, 0) ||
+	    !hfi_queue_picture(&d->core, HFI_BUF_RAW, place, HFI_PORT_RAW, iova, d->raw_size, d->raw_size, f->timestamp)) {
+		return movie_failed(d, "a frame not queued");
 	}
 	return 0;
-fail:
-	iris_log("iris_movie: encoder failed for session %u\n", d->id);
-	if (d->core.queues && d->session_open) {
-		log_firmware_debug(&d->core);
+}
+
+/* The oldest frame's stream, once it is there; -1 while it is not. */
+static int
+movie_out_locked(struct hakios_iris_movie_out *r, pid_t pid)
+{
+	struct iris_dec_session *d = &dec_sess;
+	struct iris_probe *p = &d->core;
+	if (!r->output || !r->capacity || r->output > UINT64_MAX - r->capacity || !d->active || d->codec != HFI_ENCODE_HEVC ||
+	    d->id != r->session_id || d->owner_pid != pid) {
+		return EINVAL;
 	}
-	d->error = true;
-	dec_close_locked(d);
-	return EIO;
+	if (d->in == d->out) {
+		return ENOENT;
+	}
+	const unsigned place = d->out % HAKIOS_IRIS_MOVIE_DEPTH;
+	struct movie_frame *f = &d->frames[place];
+	while (p->pending_read == p->pending_count) {
+		p->pending_read = p->pending_count = 0;
+		int result = hfi_receive(p, IRIS_SESSION_ID, HFI_CMD_BUFFER);
+		if (result < 0) {
+			return movie_failed(d, "the firmware's answer");
+		}
+		if (result == HFI_NOTHING) {
+			uint64_t ns;
+			absolutetime_to_nanoseconds(mach_absolute_time() - f->since, &ns);
+			return ns > 3 * NSEC_PER_SEC ? movie_failed(d, "a frame not coded in 3 s") : -1;
+		}
+	}
+	const struct hfi_buffer out = p->pending[p->pending_read++];
+	const struct iris_dma_buf *bs = &d->bs[MIN(out.index, HAKIOS_IRIS_MOVIE_DEPTH - 1)];
+	if (out.index >= HAKIOS_IRIS_MOVIE_DEPTH || !d->bs_busy[out.index] || out.timestamp != f->timestamp || out.type != HFI_BUF_BITSTREAM || out.address != bs->iova || out.address_offset ||
+	    out.data_offset > bs->size || out.data_size > bs->size - out.data_offset ||
+	    out.data_size < 5 || out.data_size > r->capacity) {
+		iris_log("iris_movie: of %llu us, stream buffer %u type %u of %llu us, address %#llx offset %u size %u flags %#x\n",
+		    f->timestamp, out.index, out.type, out.timestamp, out.address, out.data_offset, out.data_size, out.flags);
+		return movie_failed(d, "an unexpected stream buffer");
+	}
+	const uint64_t took = mach_absolute_time() - f->since;
+	uint64_t ns;
+	absolutetime_to_nanoseconds(took, &ns);
+	r->tag = f->tag;
+	r->elapsed_us = (uint32_t)(ns / 1000);
+	r->bytes = out.data_size;
+	if (f->map) {
+		f->map->coding--;
+		f->map = NULL;
+	}
+	movie_cost.coded_abs += took;
+	movie_cost.longest_abs = MAX(movie_cost.longest_abs, took);
+	if (++movie_cost.frames == 100) {
+		uint64_t in_ns, coded_ns, longest_ns;
+		absolutetime_to_nanoseconds(movie_cost.in_abs / 100, &in_ns);
+		absolutetime_to_nanoseconds(movie_cost.coded_abs / 100, &coded_ns);
+		absolutetime_to_nanoseconds(movie_cost.longest_abs, &longest_ns);
+		iris_log("iris_movie: %ux%u, 100 frames: %llu us handing one over (%u copied, %u their chroma), coded %llu us later (longest %llu), "
+		    "%u.%02u at a time\n", d->crop_width, d->crop_height, in_ns / 1000, movie_cost.copied, movie_cost.chroma,
+		    coded_ns / 1000, longest_ns / 1000, movie_cost.together / 100, movie_cost.together % 100);
+		memset(&movie_cost, 0, sizeof(movie_cost));
+	}
+	void *bytes = (void *)(bs->kva + out.data_offset);
+	hfi_sync(bytes, out.data_size);
+	int error = copyout(bytes, r->output, r->bytes);
+	d->bs_busy[out.index] = false;  /* (free only now) */
+	d->out++;
+	movie_let_go(d);
+	return error;
+}
+
+static int
+movie_ioctl(u_long cmd, void *data, pid_t pid)
+{
+	int error;
+	if (cmd == HAKIOS_IRIS_MOVIE_IN) {
+		struct hakios_iris_movie_in *r = data;
+		struct hakios_surface_view view;
+		void *surface = hakios_surface_hold(r->surface, &view);
+		if (!surface) {
+			return EINVAL;
+		}
+		lck_mtx_lock(&iris_lock);
+		error = movie_in_locked(r, &surface, &view, pid);
+		lck_mtx_unlock(&iris_lock);
+		if (surface) {
+			hakios_surface_drop(surface);
+		}
+		return error;
+	}
+	/* (the lock is let go between looks, for the next frame to go in meanwhile) */
+	for (;;) {
+		lck_mtx_lock(&iris_lock);
+		error = movie_out_locked(data, pid);
+		lck_mtx_unlock(&iris_lock);
+		if (error != -1) {
+			return error;
+		}
+		iris_sleep_us(250);
+	}
 }
 
 static int
 iris_ioctl(__unused dev_t device, u_long cmd, caddr_t data, __unused int flags, struct proc *proc)
 {
-	if (cmd == HAKIOS_IRIS_MOVIE_FRAME || cmd == HAKIOS_IRIS_MOVIE_CLOSE) {
+	if (cmd == HAKIOS_IRIS_MOVIE_IN || cmd == HAKIOS_IRIS_MOVIE_OUT) {
+		return movie_ioctl(cmd, data, proc_pid(proc));
+	}
+	if (cmd == HAKIOS_IRIS_MOVIE_CLOSE) {
 		int error = EINVAL;
 		lck_mtx_lock(&iris_lock);
-		if (cmd == HAKIOS_IRIS_MOVIE_FRAME) {
-			error = movie_frame_locked((void *)data, proc_pid(proc));
-		} else if (dec_sess.active && dec_sess.codec == HFI_ENCODE_HEVC &&
+		if (dec_sess.active && dec_sess.codec == HFI_ENCODE_HEVC &&
 		    dec_sess.id == *(uint32_t *)data && dec_sess.owner_pid == proc_pid(proc)) {
 			dec_close_locked(&dec_sess);
 			error = 0;

@@ -21,6 +21,7 @@
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreMedia/CoreMedia.h>
 #include <CoreVideo/CoreVideo.h>
+#include <IOSurface/IOSurfaceRef.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -305,24 +306,41 @@ hakios_iris_movie_active(void)
 {
 	return __atomic_load_n(&movie_active_flag, __ATOMIC_ACQUIRE) != 0;
 }
+/*
+ * Iris2 has up to HAKIOS_IRIS_MOVIE_DEPTH frames at a time and reads each from the picture's own memory. movie_encode
+ * hands a picture over and goes back to VideoToolbox at once; movie_collector takes the streams out in order and gives
+ * them to the session. The picture is kept until its stream is out, so that its pool does not give the memory again.
+ * All of it with the lock held, but for the wait in the kernel and the giving.
+ */
 static struct {
 	void *encoder, *session;
 	uint32_t id, frames, width, height;
-	uint64_t enc_ns, enc_max_ns;
-	uint8_t *data;
+	uint64_t enc_us, enc_max_us;
+	unsigned in, taken, done;       /* pictures handed over, streams taken out, streams given to the session */
+	bool failed, said_copied;
+	uint8_t *data;                  /* the collector's, as `format' */
 	CMVideoFormatDescriptionRef format;
+	struct movie_picture {
+		void *request;
+		CVPixelBufferRef pixels;
+		CMTime pts, duration;
+	} pictures[HAKIOS_IRIS_MOVIE_DEPTH];
 } movie;
+static pthread_cond_t movie_changed = PTHREAD_COND_INITIALIZER;
 
-/* The kernel's session and the stream's state let go. The encoder stays known: a Live Photo's is prepared once, with
- * the camera, and completes its frames after every photograph. */
+/* The kernel's session and the stream's state let go, every frame of it given first. The encoder stays known: a Live
+ * Photo's is prepared once, with the camera, and completes its frames after every photograph. */
 static void
 movie_close(void)
 {
+	while (movie.done != movie.in) {
+		pthread_cond_wait(&movie_changed, &lock);
+	}
 	if (movie.id) {
 		ioctl(device, HAKIOS_IRIS_MOVIE_CLOSE, &movie.id);
-		double avg_ms = movie.frames ? (double)movie.enc_ns / (double)movie.frames / 1e6 : 0.0;
-		double max_ms = (double)movie.enc_max_ns / 1e6;
-		say("hakios: iris2: movie closed after %u frames (%ux%u, encode avg %.1f ms max %.1f ms)\n",
+		double avg_ms = movie.frames ? (double)movie.enc_us / (double)movie.frames / 1e3 : 0.0;
+		double max_ms = (double)movie.enc_max_us / 1e3;
+		say("hakios: iris2: movie closed after %u frames (%ux%u, a frame out avg %.1f ms max %.1f ms after it went in)\n",
 		    movie.frames, movie.width, movie.height, avg_ms, max_ms);
 	}
 	if (movie.format) {
@@ -332,7 +350,9 @@ movie_close(void)
 	movie.data = NULL;
 	movie.format = NULL;
 	movie.id = movie.frames = 0;
-	movie.enc_ns = movie.enc_max_ns = 0;
+	movie.enc_us = movie.enc_max_us = 0;
+	movie.in = movie.taken = movie.done = 0;
+	movie.failed = movie.said_copied = false;
 	__atomic_store_n(&movie_active_flag, 0, __ATOMIC_RELEASE);
 }
 
@@ -368,58 +388,68 @@ movie_prepare(void *encoder, void *session, uint64_t dimensions, CFTypeRef spec)
 	return status;
 }
 
-static CMSampleBufferRef
-movie_sample(CVPixelBufferRef pixels, CMTime pts, CMTime duration)
+/* A picture to Iris2. */
+static bool
+movie_hand_over(void *request, CVPixelBufferRef pixels, CMTime pts, CMTime duration)
 {
 	OSType type = CVPixelBufferGetPixelFormatType(pixels);
 	bool full = type == '420f';             /* (Live Photo's; a recording's are '420v') */
-	if ((type != '420v' && !full) || CVPixelBufferGetWidth(pixels) != movie.width ||
+	IOSurfaceRef surface = CVPixelBufferGetIOSurface(pixels);
+	if ((type != '420v' && !full) || surface == NULL || CVPixelBufferGetWidth(pixels) != movie.width ||
 	    CVPixelBufferGetHeight(pixels) != movie.height || CVPixelBufferGetPlaneCount(pixels) != 2) {
-		say("hakios: iris2: unsupported movie input %#x %zux%zu (expected %ux%u)\n", (unsigned)type,
-		    CVPixelBufferGetWidth(pixels), CVPixelBufferGetHeight(pixels), movie.width, movie.height);
-		return NULL;
+		say("hakios: iris2: unsupported movie input %#x %zux%zu (expected %ux%u)%s\n", (unsigned)type,
+		    CVPixelBufferGetWidth(pixels), CVPixelBufferGetHeight(pixels), movie.width, movie.height,
+		    surface == NULL ? ", no surface" : "");
+		return false;
 	}
 	if (device < 0 && (device = open(HAKIOS_IRIS_DEVICE, O_RDWR)) < 0) {
-		return NULL;
+		return false;
 	}
 	if (movie.data == NULL && (movie.data = malloc(HAKIOS_IRIS_MOVIE_MAX)) == NULL) {
-		return NULL;
+		return false;
 	}
+	/* (locked: the GPU done with it) */
 	if (CVPixelBufferLockBaseAddress(pixels, kCVPixelBufferLock_ReadOnly)) {
-		return NULL;
+		return false;
 	}
 	__atomic_store_n(&movie_active_flag, 1, __ATOMIC_RELEASE);
-	struct hakios_iris_movie req = {
-		.y = (uintptr_t)CVPixelBufferGetBaseAddressOfPlane(pixels, 0),
-		.uv = (uintptr_t)CVPixelBufferGetBaseAddressOfPlane(pixels, 1),
-		.stride = (uint32_t)CVPixelBufferGetBytesPerRowOfPlane(pixels, 0),
-		.stride_uv = (uint32_t)CVPixelBufferGetBytesPerRowOfPlane(pixels, 1),
-		.session_id = movie.id, .width = movie.width, .height = movie.height, .fps = hakios_camera_target_fps(),
-		.output = (uintptr_t)movie.data, .capacity = HAKIOS_IRIS_MOVIE_MAX,
+	struct hakios_iris_movie_in in = {
+		.tag = movie.in, .surface = IOSurfaceGetID(surface), .session_id = movie.id,
+		.width = movie.width, .height = movie.height, .fps = hakios_camera_target_fps(),
 		/* (a Live Photo's movie is kept with every photograph: about 4 MB of it, not a recording's rate) */
 		.bitrate = full ? 12000000u : 0, .color_info = full ? signal_color(pixels, true) : 0,
 	};
-	uint64_t t0 = mach_absolute_time();
-	int result = ioctl(device, HAKIOS_IRIS_MOVIE_FRAME, &req);
+	int result = ioctl(device, HAKIOS_IRIS_MOVIE_IN, &in);
 	int error = errno;
-	uint64_t t1 = mach_absolute_time();
 	CVPixelBufferUnlockBaseAddress(pixels, kCVPixelBufferLock_ReadOnly);
 	if (result) {
-		say("hakios: iris2: movie frame %u (%ux%u) failed (%d)\n", movie.frames, movie.width, movie.height, error);
+		say("hakios: iris2: movie picture %u (%ux%u) not taken (%d)\n", movie.in, movie.width, movie.height, error);
+		return false;
+	}
+	if (in.copied == HAKIOS_IRIS_MOVIE_COPIED && !movie.said_copied) {
+		movie.said_copied = true;
+		say("hakios: iris2: %ux%u movie pictures are copied for Iris2 (rows of %zu and %zu bytes)\n", movie.width, movie.height,
+		    CVPixelBufferGetBytesPerRowOfPlane(pixels, 0), CVPixelBufferGetBytesPerRowOfPlane(pixels, 1));
+	}
+	movie.id = in.session_id;
+	movie.pictures[movie.in++ % HAKIOS_IRIS_MOVIE_DEPTH] = (struct movie_picture){ request,
+	    (CVPixelBufferRef)CFRetain(pixels), pts, duration };
+	pthread_cond_broadcast(&movie_changed);
+	return true;
+}
+
+/* The oldest picture's stream, waited for, as a sample. Only the collector's, without the lock: nothing it reads changes
+ * while a picture is out. */
+static CMSampleBufferRef
+movie_sample(uint32_t tag, CMTime pts, CMTime duration, uint32_t *elapsed_us)
+{
+	struct hakios_iris_movie_out req = { .session_id = movie.id, .output = (uintptr_t)movie.data,
+	    .capacity = HAKIOS_IRIS_MOVIE_MAX };
+	if (ioctl(device, HAKIOS_IRIS_MOVIE_OUT, &req) || req.tag != tag) {
+		say("hakios: iris2: movie frame %u (%ux%u) failed (%d)\n", tag, movie.width, movie.height, errno);
 		return NULL;
 	}
-	{
-		static mach_timebase_info_data_t tb;
-		if (tb.denom == 0) {
-			mach_timebase_info(&tb);
-		}
-		uint64_t dt = (t1 - t0) * tb.numer / tb.denom;
-		movie.enc_ns += dt;
-		if (dt > movie.enc_max_ns) {
-			movie.enc_max_ns = dt;
-		}
-	}
-	movie.id = req.session_id;
+	*elapsed_us = req.elapsed_us;
 	const uint8_t *units[64], *sets[3] = { NULL };
 	size_t lengths[64], sizes[3], bytes = 0;
 	unsigned count = nal_units(movie.data, req.bytes, units, lengths, 64);
@@ -444,7 +474,7 @@ movie_sample(CVPixelBufferRef pixels, CMTime pts, CMTime duration)
 	    CMVideoFormatDescriptionCreateFromHEVCParameterSets(NULL, 3, sets, sizes, 4, NULL, &movie.format))) {
 		return NULL;
 	}
-	if (!movie.frames) {
+	if (!tag) {
 		CMVideoDimensions size = CMVideoFormatDescriptionGetDimensions(movie.format);
 		if (size.width != (int32_t)movie.width || size.height != (int32_t)movie.height) {
 			say("hakios: iris2: unexpected HEVC dimensions %dx%d (expected %ux%u)\n",
@@ -478,29 +508,98 @@ movie_sample(CVPixelBufferRef pixels, CMTime pts, CMTime duration)
 	return status ? NULL : sample;
 }
 
+static void *
+movie_collector(__attribute__((unused)) void *arg)
+{
+	pthread_setname_np("hakios.iris2.movie");
+	pthread_mutex_lock(&lock);
+	for (;;) {
+		while (movie.taken == movie.in) {
+			pthread_cond_wait(&movie_changed, &lock);
+		}
+		const uint32_t tag = movie.taken;
+		const struct movie_picture p = movie.pictures[tag % HAKIOS_IRIS_MOVIE_DEPTH];
+		void *session = movie.session;
+		uint32_t us = 0;
+		pthread_mutex_unlock(&lock);
+		CMSampleBufferRef sample = movie_sample(tag, p.pts, p.duration, &us);
+		pthread_mutex_lock(&lock);
+		movie.taken++;
+		if (sample != NULL) {
+			movie.enc_us += us;
+			movie.enc_max_us = us > movie.enc_max_us ? us : movie.enc_max_us;
+			if (!movie.frames++) {
+				say("hakios: iris2: first hardware movie frame\n");
+			}
+		} else {
+			movie.failed = true;
+		}
+		/* (a movie's first picture that failed is movie_encode's to give to the software encoder) */
+		const bool give = sample != NULL || tag != 0;
+		pthread_cond_broadcast(&movie_changed);
+		pthread_mutex_unlock(&lock);
+		if (give) {
+			OSStatus status = emit_frame(session, p.request, sample != NULL ? noErr : ENCODER_MALFUNCTION, 0, sample);
+			if (status) {
+				say("hakios: iris2: movie frame %u not taken by its session (%d)\n", tag, (int)status);
+			}
+		}
+		if (sample != NULL) {
+			CFRelease(sample);
+		}
+		CFRelease(p.pixels);
+		pthread_mutex_lock(&lock);
+		movie.done++;
+		pthread_cond_broadcast(&movie_changed);
+	}
+	return NULL;
+}
+
+static bool
+movie_collecting(void)
+{
+	static bool started;
+	pthread_attr_t attr;
+	pthread_t thread;
+
+	if (!started && pthread_attr_init(&attr) == 0) {
+		pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+		pthread_attr_set_qos_class_np(&attr, QOS_CLASS_USER_INTERACTIVE, 0);
+		started = pthread_create(&thread, &attr, movie_collector, NULL) == 0;
+		pthread_attr_destroy(&attr);
+	}
+	return started;
+}
+
 static OSStatus
 movie_encode(void *encoder, void *request, CVPixelBufferRef pixels, CMTime pts, CMTime duration,
     CFDictionaryRef props, uint32_t *flags)
 {
 	pthread_mutex_lock(&lock);
+	while (movie.encoder == encoder && !movie.failed && movie.in - movie.taken == HAKIOS_IRIS_MOVIE_DEPTH) {
+		pthread_cond_wait(&movie_changed, &lock);
+	}
 	if (movie.encoder == encoder) {
-		void *session = movie.session;
-		CMSampleBufferRef sample = pixels ? movie_sample(pixels, pts, duration) : NULL;
-		if (sample) {
-			if (!movie.frames++) {
-				say("hakios: iris2: first hardware movie frame\n");
+		const bool first = movie.in == 0;
+		if (!movie.failed && pixels && movie_collecting() && movie_hand_over(request, pixels, pts, duration)) {
+			/* (the first is waited for: a movie Iris2 cannot code goes to the software encoder whole) */
+			while (first && !movie.frames && !movie.failed) {
+				pthread_cond_wait(&movie_changed, &lock);
 			}
-			pthread_mutex_unlock(&lock);
-			OSStatus status = emit_frame(session, request, 0, 0, sample);
-			CFRelease(sample);
-			return status;
+			if (!first || !movie.failed) {
+				pthread_mutex_unlock(&lock);
+				if (flags != NULL) {
+					*flags = 1;     /* kVTEncodeInfo_Asynchronous */
+				}
+				return noErr;
+			}
 		}
-		if (movie.frames) {
-			movie_release();
+		const bool begun = movie.frames != 0;
+		movie_release();
+		if (begun) {
 			pthread_mutex_unlock(&lock);
 			return ENCODER_MALFUNCTION;
 		}
-		movie_release();
 	}
 	pthread_mutex_unlock(&lock);
 	return sw_movie_encode(encoder, request, pixels, pts, duration, props, flags);
@@ -515,6 +614,40 @@ movie_complete(void *encoder, void *until)
 	}
 	pthread_mutex_unlock(&lock);
 	return sw_movie_complete(encoder, until);
+}
+
+/* An encoder that goes, its frames completed or not: none may be given to its session after that. (CMBaseClass: version,
+ * storage size, equal, invalidate, finalize, copy description, copy and set property, notification barrier, more.) */
+#define BASE_WORDS      10
+#define BASE_INVALIDATE 3
+#define BASE_FINALIZE   4
+static OSStatus (*sw_invalidate)(void *);
+static void (*sw_finalize)(void *);
+
+static void
+movie_gone(void *encoder)
+{
+	pthread_mutex_lock(&lock);
+	if (movie.encoder == encoder) {
+		movie_release();
+	}
+	pthread_mutex_unlock(&lock);
+}
+
+static OSStatus
+wrapped_invalidate(void *encoder)
+{
+	movie_gone(encoder);
+	return sw_invalidate(encoder);
+}
+
+static void
+wrapped_finalize(void *encoder)
+{
+	movie_gone(encoder);
+	if (sw_finalize != NULL) {
+		sw_finalize(encoder);
+	}
 }
 
 /* One tile of the stream as a sample with four-byte NAL lengths. */
@@ -739,6 +872,19 @@ hakios_iris_wrap_encoder(void *encoder, void (*log)(const char *, ...))
 				copy[ENCODE_TILE / 8] = (uint64_t)(uintptr_t)wrapped_encode;
 				*wrapped_vtable = *original;
 				wrapped_vtable->derived = copy;
+				uint64_t *base = malloc(BASE_WORDS * sizeof(uint64_t));
+				if (base != NULL && original->base != NULL) {
+					memcpy(base, original->base, BASE_WORDS * sizeof(uint64_t));
+					say("hakios: iris2: the encoder's base class: version %llu, %llu bytes, invalidate %#llx finalize %#llx\n",
+					    base[0], base[1], base[BASE_INVALIDATE], base[BASE_FINALIZE]);
+					sw_invalidate = (OSStatus (*)(void *))base[BASE_INVALIDATE];
+					sw_finalize = (void (*)(void *))base[BASE_FINALIZE];
+					if (sw_invalidate != NULL) {
+						base[BASE_INVALIDATE] = (uintptr_t)wrapped_invalidate;
+					}
+					base[BASE_FINALIZE] = (uintptr_t)wrapped_finalize;
+					wrapped_vtable->base = base;
+				}
 				software_vtable = original;
 				ready = true;
 				failed = false;

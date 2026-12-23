@@ -1224,6 +1224,89 @@ surfacesVolatileSysctl(struct sysctl_oid * oidp, void * arg1 __unused, int arg2 
 SYSCTL_PROC(_kern, OID_AUTO, surfaces_volatile, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, surfacesVolatileSysctl, "A",
     "IOSurfaces marked volatile: idle ones and their bytes, then all of them and their bytes (only counted, never purged)");
 
+/*
+ * kern.surfaces_big: the surfaces of 1 MB and more, those alike on one line: how many, size and format, maker, holders (of
+ * them the kernel's), use counts, and how many seconds ago the kernel last had to do with them (the least and the most).
+ */
+static int
+surfacesBigSysctl(struct sysctl_oid * oidp, void * arg1 __unused, int arg2 __unused, struct sysctl_req * req)
+{
+	enum { KINDS = 40, ROOM = 3900 };
+	struct kind {
+		uint32_t width, height, format, holders, kernelHolds, use[2], count;
+		uint64_t least, most;
+		char name[sizeof(((MiniIOSurface *) 0)->maker)];
+	};
+	struct kind * kinds = IONewZero(struct kind, KINDS);
+	char * text = IONewZero(char, ROOM);
+	uint32_t used = 0, left = 0;
+	size_t at = 0;
+	int error = ENOMEM;
+
+	if (kinds != NULL && text != NULL && gSurfaceLock != NULL) {
+		const uint64_t now = mach_absolute_time();
+
+		IOLockLock(gSurfaceLock);
+		for (uint32_t sid = 1; sid < MINISURF_TABLE_SIZE; sid++) {
+			const MiniIOSurface * s = gSurfaceTable[sid];
+			uint64_t ago;
+			uint32_t i = 0;
+
+			if (s == NULL || s->info.allocSize < (1u << 20)) {
+				continue;
+			}
+			while (i < used && !(kinds[i].width == s->info.width && kinds[i].height == s->info.height &&
+			    kinds[i].format == s->info.pixelFormat && kinds[i].holders == s->holders &&
+			    kinds[i].kernelHolds == s->kernelHolds && kinds[i].use[0] == s->useCount[0] &&
+			    kinds[i].use[1] == s->useCount[1] && strncmp(kinds[i].name, s->maker, sizeof(kinds[i].name)) == 0)) {
+				i++;
+			}
+			if (i == KINDS) {
+				left++;
+				continue;
+			}
+			absolutetime_to_nanoseconds(now > s->touched ? now - s->touched : 0, &ago);
+			if (i == used) {
+				used++;
+				kinds[i].width = s->info.width;
+				kinds[i].height = s->info.height;
+				kinds[i].format = s->info.pixelFormat;
+				kinds[i].holders = s->holders;
+				kinds[i].kernelHolds = s->kernelHolds;
+				kinds[i].use[0] = s->useCount[0];
+				kinds[i].use[1] = s->useCount[1];
+				strlcpy(kinds[i].name, s->maker, sizeof(kinds[i].name));
+				kinds[i].least = ago;
+			}
+			kinds[i].count++;
+			kinds[i].least = MIN(kinds[i].least, ago);
+			kinds[i].most = MAX(kinds[i].most, ago);
+		}
+		IOLockUnlock(gSurfaceLock);
+		for (uint32_t i = 0; i < used && at < ROOM - 160; i++) {
+			const struct kind * k = &kinds[i];
+
+			at += scnprintf(text + at, ROOM - at, "%u of %ux%u %c%c%c%c by %s: held %u (kernel %u), use %u %u, %llu-%llu s ago\n",
+			    k->count, k->width, k->height, k->format >> 24, k->format >> 16 & 255, k->format >> 8 & 255, k->format & 255,
+			    k->name, k->holders, k->kernelHolds, k->use[0], k->use[1], k->least / NSEC_PER_SEC, k->most / NSEC_PER_SEC);
+		}
+		if (left != 0) {
+			at += scnprintf(text + at, ROOM - at, "and %u more\n", left);
+		}
+		error = sysctl_handle_string(oidp, text, 0, req);
+	}
+	if (kinds != NULL) {
+		IODelete(kinds, struct kind, KINDS);
+	}
+	if (text != NULL) {
+		IODelete(text, char, ROOM);
+	}
+	return error;
+}
+
+SYSCTL_PROC(_kern, OID_AUTO, surfaces_big, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, surfacesBigSysctl, "A",
+    "The big IOSurfaces, those alike on one line, and who holds them");
+
 void
 MiniIOSurfaceDrop(MiniIOSurface * s)
 {
@@ -1237,6 +1320,62 @@ MiniIOSurfaceDrop(MiniIOSurface * s)
 	s->touched = mach_absolute_time();
 	surfaceUnhold(s);
 	IOLockUnlock(gSurfaceLock);
+}
+
+/* (bsd/sys/board/surface_view.h, which is not seen from iokit/: the same again) */
+struct hakios_surface_view {
+	uint32_t width, height, format;
+	uint32_t planes;
+	struct {
+		const uint8_t * at;
+		uint32_t stride, rows;
+	} plane[2];
+};
+static_assert(sizeof(struct hakios_surface_view) == 48, "surface_view.h");
+extern "C" void * hakios_surface_hold(uint32_t sid, struct hakios_surface_view * view);
+extern "C" void hakios_surface_drop(void * surface);
+extern "C" bool hakios_surface_alone(void * surface);
+
+extern "C" void *
+hakios_surface_hold(uint32_t sid, struct hakios_surface_view * view)
+{
+	MiniIOSurface * s = MiniIOSurfaceCopy(sid);
+
+	if (s == NULL) {
+		return NULL;
+	}
+	bzero(view, sizeof(*view));
+	view->width = s->info.width;
+	view->height = s->info.height;
+	view->format = s->info.pixelFormat;
+	view->planes = s->info.planeCount > 2 ? 2 : s->info.planeCount;
+	for (uint32_t i = 0; i < view->planes; i++) {
+		const struct minisurf_plane * plane = &s->planes[i];
+
+		if (s->kpixels == NULL || !s->holds(plane->offset, (uint64_t) plane->bytesPerRow * plane->height)) {
+			MiniIOSurfaceDrop(s);
+			return NULL;
+		}
+		view->plane[i].at = s->pixels() + plane->offset;
+		view->plane[i].stride = plane->bytesPerRow;
+		view->plane[i].rows = plane->height;
+	}
+	return s;
+}
+
+extern "C" void
+hakios_surface_drop(void * surface)
+{
+	MiniIOSurfaceDrop((MiniIOSurface *) surface);
+}
+
+extern "C" bool
+hakios_surface_alone(void * surface)
+{
+	IOLockLock(gSurfaceLock);
+	const bool alone = ((MiniIOSurface *) surface)->holders == 1;
+	IOLockUnlock(gSurfaceLock);
+	return alone;
 }
 
 MiniIOSurface *
