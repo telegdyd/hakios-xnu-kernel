@@ -1166,23 +1166,33 @@ out:
 bool
 apfs_w_queues_full(struct apfs_w *w)
 {
-	/* (the records a node of 16-byte keys and 8-byte values holds, a root's, which has the least room) */
-	const uint64_t per = (w->bs - 56 - 40) / 28;
-
 	for (int q = 0; q < 2; q++) {
-		uint64_t limit = SM(w)->sm_fq[q].sfq_tree_node_limit, extra, need;
+		/*
+		 * The records a node holds, a root's, which has the least room: 16-byte keys, 8-byte values, 4 bytes of the
+		 * table of contents. The internal pool's blocks are freed one at a time: no values.
+		 */
+		const uint64_t per = (w->bs - 56 - 40) / (q == APFS_SFQ_IP ? 20 : 28);
+		uint64_t limit = SM(w)->sm_fq[q].sfq_tree_node_limit, extra, leaves;
 
 		if (limit == 0) {
 			continue;
 		}
 		/*
 		 * What the commit adds itself: the internal pool's queue a block for every chunk bitmap and chunk-info
-		 * block it moves; the main queue the old blocks of what is written anew (a margin). The main queue's tree
-		 * is kept to half its limit.
+		 * block it moves -- those changed so far, and a margin for the next operation's; the main queue the old
+		 * blocks of what is written anew (a margin). The main queue's tree is kept to half its limit.
 		 */
-		extra = q == APFS_SFQ_IP ? w->chunk_count + w->cib_count + 8 : 512;
-		need = (w->fq[q].count + extra + per - 1) / per;
-		if (need > (q == APFS_SFQ_IP ? limit : (limit + 1) / 2)) {
+		extra = q == APFS_SFQ_IP ? 16 : 512;
+		if (q == APFS_SFQ_IP) {
+			for (uint64_t c = 0; c < w->chunk_count; c++) {
+				extra += w->chunk_bm[c] != NULL && w->chunk_bm[c]->dirty;
+			}
+			for (uint32_t c = 0; c < w->cib_count; c++) {
+				extra += w->cib[c].dirty;
+			}
+		}
+		leaves = (w->fq[q].count + extra + per - 1) / per;
+		if (leaves + (leaves > 1) > (q == APFS_SFQ_IP ? limit : (limit + 1) / 2)) {
 			return true;
 		}
 	}
