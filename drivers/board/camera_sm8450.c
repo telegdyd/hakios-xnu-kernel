@@ -294,26 +294,28 @@ static struct cam_sensor_tab *cam_cur = &sensor_tabs[0];
 /*
  * The modes for video, by the numbers of the sensors' files; the usual one is not here. A `stretch' of 2 is a mode with its
  * frame made twice as long. The IMX789's 4352 x 2448 at 120 fps is more pixels a second than one IFE takes: 120 is 240's
- * 2176 x 1224, every pixel of it two by two of the others'.
+ * 2176 x 1224, every pixel of it two by two of the others'. `rows' is another mode whose rows it reads, at its own clock: the
+ * IMX615's 60 reads all of them with 0.3 ms from one frame to the next, too short to give the IFE its next buffer (one frame
+ * in ten was lost); its 16:9 mode's rows leave 4.4 ms.
  */
 static const struct cam_mode_spec {
 	const char *chip;
 	uint8_t index;
 	uint16_t fps;
 	bool wide;
-	uint8_t pitch, stretch;
+	uint8_t pitch, stretch, rows;
 } cam_mode_specs[] = {
-	{ "IMX789", 2, 60, false, 1, 1 },       /* 4000 x 3008 */
-	{ "IMX789", 17, 30, true, 1, 1 },       /* 4096 x 2304 */
-	{ "IMX789", 18, 60, true, 1, 1 },
-	{ "IMX789", 10, 120, true, 2, 2 },
-	{ "IMX789", 10, 240, true, 2, 1 },
-	{ "IMX615", 2, 60, false, 1, 1 },       /* 3280 x 2464 */
-	{ "IMX615", 3, 30, true, 1, 1 },        /* 3280 x 1856 */
-	{ "IMX615", 7, 120, true, 1, 1 },       /* 1920 x 1080, the middle */
-	{ "S5KJN1SQ03", 7, 30, true, 1, 1 },    /* 4080 x 2296 */
-	{ "S5KJN1SQ03", 3, 60, true, 1, 1 },    /* 3840 x 2160 */
-	{ "OV08A10", 1, 60, true, 1, 1 },       /* 2400 x 1352, the middle */
+	{ "IMX789", 2, 60, false, 1, 1, 0 },    /* 4000 x 3008 */
+	{ "IMX789", 17, 30, true, 1, 1, 0 },    /* 4096 x 2304 */
+	{ "IMX789", 18, 60, true, 1, 1, 0 },
+	{ "IMX789", 10, 120, true, 2, 2, 0 },
+	{ "IMX789", 10, 240, true, 2, 1, 0 },
+	{ "IMX615", 2, 60, true, 1, 1, 3 },     /* 3280 x 1856 */
+	{ "IMX615", 3, 30, true, 1, 1, 0 },     /* 3280 x 1856 */
+	{ "IMX615", 7, 120, true, 1, 1, 0 },    /* 1920 x 1080, the middle */
+	{ "S5KJN1SQ03", 7, 30, true, 1, 1, 0 }, /* 4080 x 2296 */
+	{ "S5KJN1SQ03", 3, 60, true, 1, 1, 0 }, /* 3840 x 2160 */
+	{ "OV08A10", 1, 60, true, 1, 1, 0 },    /* 2400 x 1352, the middle */
 };
 
 /* The frame's place on the sensor, in the usual mode's pixels: every mode is about its middle. */
@@ -6586,6 +6588,34 @@ ctab_table(const char *file, const uint8_t *at, const uint8_t *end, const char *
 	return false;
 }
 
+/* Another mode's rows after the mode's own writes, which are the last in cam_regs_pool[]: SMIA's window and sizes only (the
+ * first and last line, the height made and the height given), not its clock, line or frame length. */
+static bool
+ctab_rows(const char *file, const uint8_t *at, const uint8_t *end, unsigned index, unsigned *count)
+{
+	static const uint16_t window[] = { 0x0346, 0x0347, 0x034a, 0x034b, 0x034e, 0x034f, 0x040e, 0x040f };
+	const unsigned first = cam_regs_used;
+	const struct cam_reg *regs;
+	unsigned n, taken = 0;
+	char name[8];
+
+	snprintf(name, sizeof(name), "res%u", index);
+	if (!ctab_table(file, at, end, name, &regs, &n)) {
+		return false;
+	}
+	for (unsigned i = 0; i < n; i++) {
+		for (unsigned k = 0; k < sizeof(window) / sizeof(window[0]); k++) {
+			if (regs[i].addr == window[k] && regs[i].data_bytes == 1) {
+				cam_regs_pool[first + taken++] = regs[i];
+				break;
+			}
+		}
+	}
+	cam_regs_used = first + taken;
+	*count += taken;
+	return taken == sizeof(window) / sizeof(window[0]);
+}
+
 static bool
 cam_tables_load_sensor(unsigned idx)
 {
@@ -6671,25 +6701,27 @@ cam_tables_load_sensor(unsigned idx)
 		const struct cam_mode_spec *s = &cam_mode_specs[i];
 		struct cam_mode *to = &t->modes[t->modes_count];
 
-		if (strcmp(s->chip, w->chip) != 0 || s->index >= h->modes) {
+		if (strcmp(s->chip, w->chip) != 0 || s->index >= h->modes || s->rows >= h->modes) {
 			continue;
 		}
 		const struct ctab_mode *v = (const struct ctab_mode *)(h + 1) + s->index;
+		const struct ctab_mode *rows = s->rows ? (const struct ctab_mode *)(h + 1) + s->rows : v;
 		const uint32_t its_stride = (v->width * 10u / 8u + 15u) & ~15u;
 		/* (the slots begin on 256 bytes) */
-		const uint32_t its_bytes = (its_stride * v->height + 255u) & ~255u;
-		if (v->lanes != m->lanes || v->cphy != m->cphy || v->data_type != DT_RAW10 || v->width == 0 ||
+		const uint32_t its_bytes = (its_stride * rows->height + 255u) & ~255u;
+		if (v->lanes != m->lanes || v->cphy != m->cphy || v->data_type != DT_RAW10 || v->width == 0 || rows->width != v->width ||
 		    its_bytes > frame_bytes || v->frame_length <= STREAM_MARGIN + STREAM_LINES_MIN ||
 		    v->frame_length * s->stretch > STREAM_FRAME_LINES_MAX || v->fps_milli + 2000u < s->fps * s->stretch * 1000u) {
 			cam_log("cam_probe: %s mode %u is not one for %u fps\n", file, s->index, s->fps);
 			continue;
 		}
-		*to = (struct cam_mode){ .index = s->index, .width = v->width, .height = v->height, .stride = its_stride,
+		*to = (struct cam_mode){ .index = s->index, .width = v->width, .height = rows->height, .stride = its_stride,
 			.frame_bytes = its_bytes, .settle = v->settle, .frame_length = v->frame_length * s->stretch,
 			.fps_milli = v->fps_milli / s->stretch, .pixel_clock = v->pixel_clock, .fps = s->fps, .pitch = s->pitch,
 			.wide = s->wide };
 		snprintf(mode_name, sizeof(mode_name), "res%u", s->index);
-		if (!ctab_table(file, at, end, mode_name, &to->regs, &to->count)) {
+		if (!ctab_table(file, at, end, mode_name, &to->regs, &to->count) ||
+		    (s->rows && !ctab_rows(file, at, end, s->rows, &to->count))) {
 			continue;
 		}
 		cam_log("cam_probe: %s mode %u: %ux%u at %u.%03u fps, %u writes\n", file, s->index, to->width, to->height,
