@@ -2882,11 +2882,11 @@ SYSCTL_DECL(_kern_hakios);
 static char cam_ife_patch[512], cam_ife_peek[512];
 static uint32_t cam_ife_skip;
 SYSCTL_STRING(_kern_hakios, OID_AUTO, cam_ife_patch, CTLFLAG_RW | CTLFLAG_LOCKED, cam_ife_patch, sizeof(cam_ife_patch),
-    "registers another sensor's IFE session writes last (hex; c: CSID, i: IFE): c310=17242 i24=0");
+    "registers an IFE session writes last (hex; c: CSID, i: IFE): c310=17242 i24=0");
 SYSCTL_STRING(_kern_hakios, OID_AUTO, cam_ife_peek, CTLFLAG_RW | CTLFLAG_LOCKED, cam_ife_peek, sizeof(cam_ife_peek),
     "registers logged when an IFE session gives no frame (hex; c: CSID, i: IFE): c38c i5c");
 SYSCTL_UINT(_kern_hakios, OID_AUTO, cam_ife_skip, CTLFLAG_RW | CTLFLAG_LOCKED, &cam_ife_skip, 0,
-    "another sensor's IFE session goes without: 1 its lens shading, 2 the input's size, 4 the scaler's size");
+    "another sensor's IFE session goes without: 1 its lens shading, 2 the input's size, 4 the scaler's size; any: 8 DISP's writing");
 
 /* (the whole of the init stream's own sensor: nothing of the stream is changed) */
 static bool
@@ -2965,7 +2965,7 @@ static const struct {
 /* The stats CLCs' module_cfg words (0xb000-0xc060), switched off. */
 static const uint16_t stats_clcs[] = { 0xb060, 0xb260, 0xb460, 0xb660, 0xb860, 0xba60, 0xbc60, 0xbe60, 0xc060 };
 
-/* FULL's stock IPE input keeps 10-bit samples. Use FD's 8-bit rounding and clamps for linear NV12. */
+/* FULL's stock IPE input keeps 10-bit samples, and so does DISP. Use FD's 8-bit rounding and clamps for linear NV12. */
 static const uint16_t full_round_clamp[] = { 0x9c74, 0x9c88, 0x9e74, 0x9e7c, 0x9e88, 0x9e8c };
 
 /* CSID2's IPP during preview (cfg1 = crop, pix store, early EOF, timestamps; full 4000 x 3008 crop). */
@@ -3599,6 +3599,7 @@ ife_pixel_configure(const struct sensor_hw *hw)
 	for (unsigned i = 0; i < sizeof(full_round_clamp) / sizeof(full_round_clamp[0]); i++) {
 		uint16_t reg = full_round_clamp[i];
 		write_reg(hw->ife + reg, read_reg(hw->ife + reg - 0x2000));
+		write_reg(hw->ife + reg - 0x1800, read_reg(hw->ife + reg - 0x2000));
 	}
 	/*
 	 * The stats CLCs off, and their write masters not started: with them, BAF and BFW stayed busy after
@@ -3791,9 +3792,7 @@ ipp_configure(const struct sensor_hw *hw)
 		write_reg(hw->csid + 0x388, ife_in.height << 16 | ife_in.width);
 	}
 	write_reg(hw->csid + CSID_IPP_CTRL, 0);
-	if (!ife_in_native()) {
-		ife_test_registers(hw, cam_ife_patch, true);
-	}
+	ife_test_registers(hw, cam_ife_patch, true);
 	write_reg(hw->csid + CSID_IPP_CFG0, IPP_CFG0);
 	write_reg(hw->csid + CSID_RUP_AUP, IPP_RUP_AUP);
 }
@@ -4219,7 +4218,7 @@ cam_ife_capture(unsigned level, bool *safe)
 #define STREAM_START_GAIN     (2u * STREAM_GAIN_UNITY)
 #define STREAM_RING_BYTES     ((vm_size_t)STREAM_SLOTS * RAW_FRAME_BYTES)
 #define STREAM_FULL_BASE      round_page(STREAM_RING_BYTES)
-#define STREAM_IFE_DONE       (RDI0_BUF_DONE | FULL_BUF_DONE | FD_BUF_DONE | (stream_second.width ? DISP_BUF_DONE : 0))
+#define STREAM_IFE_DONE       (RDI0_BUF_DONE | FULL_BUF_DONE | FD_BUF_DONE | (stream_second.width && !(cam_ife_skip & 8) ? DISP_BUF_DONE : 0))
 #define STREAM_SECOND_BYTES   0x480000u /* 1920 x 1440 NV12: where the second picture goes when no surface is offered for it */
 #define RDI0_RUP_AUP          (1u << 4 | 1u << 20)
 
@@ -5387,7 +5386,7 @@ stream_session(struct stream_persist *ps)
 		nv12_wm_start(p.hw.ife + IFE_WM_FULL_Y, full, stream_full.width, stream_full.height, stream_full.stride, 0);
 		nv12_wm_start(p.hw.ife + IFE_WM_FULL_C, full + stream_full.chroma_offset, stream_full.width, stream_full.height / 2,
 		    stream_full.stride, 0);
-		if (stream_second.width) {
+		if (stream_second.width && !(cam_ife_skip & 8)) {
 			write_reg(p.hw.ife + IFE_WM_DISP_Y + 0x48, 0);
 			write_reg(p.hw.ife + IFE_WM_DISP_C + 0x48, 0);
 			nv12_wm_start(p.hw.ife + IFE_WM_DISP_Y, stream_slot[0].luma[1], stream_second.width, stream_second.height,
