@@ -43,7 +43,7 @@ import struct
 import subprocess
 import uuid
 import sys
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ProcessPoolExecutor
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(os.path.dirname(HERE))
@@ -621,8 +621,9 @@ def main():
     chosen = list(dict(selection(minimal)).items())      # (one source for each path: the last)
     if PRUNE:
         chosen = [(rel, src) for rel, src in chosen if not pruned(rel)]
-    with ThreadPoolExecutor(os.cpu_count()) as pool:
-        stripped = sum(pool.map(place, chosen))
+    # (processes, not threads: most of place() is Python's own work, which only one thread of a process does at a time)
+    with ProcessPoolExecutor() as pool:
+        stripped = sum(pool.map(place, chosen, chunksize=64))
     lprojs = english_lprojs()
     # an identity of this image, new at every build: var_store keeps LaunchServices' database across boots only while the
     # image on the flash is the one it was made under, as Darwin makes it again after an update and not otherwise

@@ -23,8 +23,10 @@ taken from linux-apfs/apfsprogs' mkapfs (and checked with its apfsck, which has 
 image clean: tools/apfs/check-image.sh).  Hard links are not made: a name is a file.
 """
 import argparse
+import collections
 import concurrent.futures
 import hashlib
+import itertools
 import os
 import stat
 import struct
@@ -63,6 +65,7 @@ DECMPFS_MAGIC = 0x636d7066              # 'cmpf'
 DECMPFS_ZLIB_ATTR, DECMPFS_ZLIB_RSRC = 3, 4
 XATTR_MAX_EMBEDDED = 3804               # the most an attribute's value can hold in its record
 PIECE = 65536
+TASK, TASK_FILES = 64 * PIECE, 256      # what one compression task takes: bytes (whole pieces) and files at most
 
 SM_BITMAP_XID_OFF = 0x150               # (apfsprogs' mkapfs: from a test image)
 IP_BM_TX_MULTIPLIER = 16
@@ -72,10 +75,8 @@ IP_BM_INDEX_INVALID = 0xffff
 def fletcher64(block):
     """The checksum of an object: Fletcher-64 over its 32-bit words after the first eight bytes."""
     words = struct.unpack_from('<%dI' % ((len(block) - 8) // 4), block, 8)
-    s1 = s2 = 0
-    for w in words:
-        s1 = (s1 + w) % 0xffffffff
-        s2 = (s2 + s1) % 0xffffffff
+    sums = list(itertools.accumulate(words))
+    s1, s2 = sums[-1] % 0xffffffff, sum(sums) % 0xffffffff
     c1 = 0xffffffff - ((s1 + s2) % 0xffffffff)
     c2 = 0xffffffff - ((s1 + c1) % 0xffffffff)
     return (c2 << 32) | c1
@@ -331,8 +332,7 @@ class Volume:
         if self.compress:
             # compressed by as many processes as there are processors, taken in the files' order
             pool = concurrent.futures.ProcessPoolExecutor()
-            forks = pool.map(compressed_fork, [n.source for n in files if n.size > 0 and not self.is_plain(n)],
-                             chunksize=16)
+            forks = compressed_forks(pool, [(n.source, n.size) for n in files if n.size > 0 and not self.is_plain(n)])
         for node in files:
             if node.size == 0:
                 continue
@@ -480,26 +480,66 @@ class Volume:
         return recs
 
 
-def compressed_fork(path):
-    """How a file is best kept: ('inline', its zlib stream) when that fits the decmpfs attribute,
-    ('rsrc', its resource fork) when that takes fewer blocks, else (None, None)."""
-    content = open(path, 'rb').read()
-    if len(content) <= PIECE:
-        z = zlib.compress(content, 9)
-        if 16 + len(z) <= XATTR_MAX_EMBEDDED:
-            return 'inline', z
-    rsrc = zlib_rsrc(content)
-    return ('rsrc', rsrc) if div_up(len(rsrc), BS) < div_up(len(content), BS) else (None, None)
+def compressed_forks(pool, files):
+    """How each of FILES, [(path, size)], is best kept, in their order: ('inline', its zlib stream) when that fits the
+    decmpfs attribute, ('rsrc', its resource fork) when that takes fewer blocks, else (None, None).  The work goes to
+    POOL in tasks of about one size, a big file in many and small ones many to a task, so that no process is left
+    with a big file alone at the end; only a few tasks ahead, so that their results do not fill the memory."""
+    def tasks():
+        task, room = [], TASK
+        for path, size in files:
+            for at in range(0, size, TASK):
+                part = min(TASK, size - at)
+                if task and (part > room or len(task) == TASK_FILES):
+                    yield task
+                    task, room = [], TASK
+                task.append((path, at, part))
+                room -= part
+        if task:
+            yield task
+
+    def parts():
+        ahead = collections.deque()
+        for task in tasks():
+            ahead.append(pool.submit(compressed_parts, task))
+            if len(ahead) > 4 * (os.cpu_count() or 1):
+                yield from ahead.popleft().result()
+        while ahead:
+            yield from ahead.popleft().result()
+
+    done = parts()
+    for path, size in files:
+        pieces = [piece for _ in range(0, size, TASK) for piece in next(done)]
+        if size <= PIECE and 16 + len(pieces[0]) <= XATTR_MAX_EMBEDDED and pieces[0][:1] != b'\xff':
+            yield 'inline', pieces[0]
+            continue
+        rsrc = zlib_rsrc(pieces)
+        yield ('rsrc', rsrc) if div_up(len(rsrc), BS) < div_up(size, BS) else (None, None)
 
 
-def zlib_rsrc(content):
+def compressed_parts(task):
+    """For each (path, offset, length) of TASK: its 64 KB pieces, each zlib or, where that is no smaller, stored after
+    a 0xff; a whole small file that fits the decmpfs attribute is zlib in any case, as the attribute has it."""
+    out = []
+    for path, at, length in task:
+        with open(path, 'rb') as f:
+            f.seek(at)
+            content = f.read(length)
+        if len(content) != length:
+            raise RuntimeError('%s is shorter than it was' % path)
+        pieces = []
+        for i in range(0, length, PIECE):
+            chunk = content[i:i + PIECE]
+            z = zlib.compress(chunk, 9)
+            whole = at == 0 and length <= PIECE and 16 + len(z) <= XATTR_MAX_EMBEDDED
+            pieces.append(z if whole or len(z) < len(chunk) else b'\xff' + chunk)
+        out.append(pieces)
+    return out
+
+
+def zlib_rsrc(pieces):
     """A resource fork as decmpfs keeps zlib pieces in it (type 4): an HFS resource fork whose one
-    resource is a table of the 64 KB pieces, each zlib (or stored, after a 0xff)."""
-    pieces = []
-    for at in range(0, len(content), PIECE):
-        chunk = content[at:at + PIECE]
-        z = zlib.compress(chunk, 9)
-        pieces.append(z if len(z) < len(chunk) else b'\xff' + chunk)
+    resource is a table of the 64 KB pieces (compressed_parts)."""
     count = len(pieces)
     table_len = 4 + 8 * count
     body = bytearray(struct.pack('<I', count))
@@ -507,8 +547,7 @@ def zlib_rsrc(content):
     for p in pieces:
         body += struct.pack('<II', off, len(p))
         off += len(p)
-    for p in pieces:
-        body += p
+    body += b''.join(pieces)
     data_off = 0x100
     data = struct.pack('>I', len(body)) + bytes(body)
     # the resource map: Apple's own for these forks (the 'cmpf' resource, id 1, named nothing)
@@ -590,6 +629,12 @@ class Container:
         checkpoint areas and of the space manager, which come before everything else."""
         for v in self.vols:
             v.collect()
+            # the trees: their shapes do not depend on the data's addresses (fixed-size fields)
+            v.place(0)
+            v.fs_tree = Tree(T_FSTREE, VIRTUAL, tree_flags=BTREE_KV_NONALIGNED)
+            v.fs_tree.plan(v.fs_records())
+            v.er_tree = Tree(T_BLOCKREF, PHYSICAL, tree_flags=BTREE_PHYSICAL | BTREE_KV_NONALIGNED)
+            v.er_tree.plan(v.extentref_records())
         guess = 1024
         while True:
             total = self._layout(guess)
@@ -597,6 +642,10 @@ class Container:
                 break
             guess = total + self.slack
         self.block_count = guess
+        for v in self.vols:
+            # the extents are known now: the records again, with them (same sizes, same shape)
+            v.fs_tree.plan(v.fs_records())
+            v.er_tree.plan(v.extentref_records())
 
     def _layout(self, block_count):
         self.bc = block_count
@@ -639,10 +688,7 @@ class Container:
             v.sb_bno = at
             v.omap_bno = at + 1
             at += 2
-            # the trees: their shapes do not depend on the data's addresses (fixed-size fields)
-            v.place(0)
-            v.fs_tree = Tree(T_FSTREE, VIRTUAL, tree_flags=BTREE_KV_NONALIGNED)
-            n_fs = v.fs_tree.plan(v.fs_records())
+            n_fs = v.fs_tree.node_count()
             v.fs_oids = list(range(oid, oid + n_fs))
             oid += n_fs
             v.omap_tree = Tree(T_OMAP, PHYSICAL, fixed=(16, 16), tree_flags=BTREE_PHYSICAL)
@@ -651,8 +697,7 @@ class Container:
             at += n_om
             v.fs_addrs = list(range(at, at + n_fs))
             at += n_fs
-            v.er_tree = Tree(T_BLOCKREF, PHYSICAL, tree_flags=BTREE_PHYSICAL | BTREE_KV_NONALIGNED)
-            n_er = v.er_tree.plan(v.extentref_records())
+            n_er = v.er_tree.node_count()
             v.er_addrs = list(range(at, at + n_er))
             at += n_er
             v.snap_bno = at
@@ -664,9 +709,6 @@ class Container:
         at += self.ip_blocks
         for v in self.vols:
             at = v.place(at)
-            # the extents are known now: the records again, with them (same sizes, same shape)
-            v.fs_tree.plan(v.fs_records())
-            v.er_tree.plan(v.extentref_records())
         self.used_end = at
         return at
 
