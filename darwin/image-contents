@@ -45,6 +45,12 @@ small  line   /etc/rc.jobs  /var/jb/bin/sh /var/jb/prep.sh &
 # system image links to (components/camera/src/hevc_plugin.c)
 small  file   /lib/H264H7.videoencoder  40000
 
+# Photos' analysis (people, things, text): the kernels of Metal's neural networks, without which mediaanalysisd aborts
+# at the first new photo (darwin/tools/mkimage26.py, METAL_LEFT_OUT)
+system file   /System/Library/Frameworks/MetalPerformanceShaders.framework/Frameworks/MPSNeuralNetwork.framework/default.metallib  20000000
+system file   /System/Library/Frameworks/MetalPerformanceShaders.framework/Frameworks/MPSNDArray.framework/default.metallib  60000000
+system file   /System/Library/PrivateFrameworks/Espresso.framework/default.metallib  20000000
+
 # Battery usage (Settings > Battery)
 system file   /System/Library/LaunchDaemons/com.apple.PerfPowerServices.plist
 

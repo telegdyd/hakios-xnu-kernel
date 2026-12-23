@@ -14,7 +14,7 @@ usage: [IOS=DIR] [WALLPAPER=COLOUR] [METAL=1] mkimage26.py [--min | --prune] [--
           left out, and Fonts/AppFonts
   --metal with the system's Metal libraries (.metallib), which select-system.py leaves out, for a boot
           with metal=1: CoreAnimation, Core Image and Metal Performance Shaders read their shaders from
-          them (the machine-learning ones excepted: METAL_LEFT_OUT). About 0.3 GB more: an image for the
+          them (but METAL_LEFT_OUT). About 0.45 GB more: an image for the
           flash (darwin/tools/darwin-write.py), past what one fastboot download takes into RAM; and so with
           the frameworks' resources whole as well (flash_resource: models, tables; 2.6 GB more)
 
@@ -121,12 +121,11 @@ LOCTABLE_KEEP = ('en', 'Base', 'English', 'en_US', 'en_GB')
 MPS = 'System/Library/Frameworks/MetalPerformanceShaders.framework/Frameworks/'
 METAL_FILES = tuple(MPS + f'{name}.framework/default.metallib' for name in ('MPSCore', 'MPSImage', 'MPSFunctions')) + \
     tuple(f'System/Library/PrivateFrameworks/RenderBox.framework/{name}.metallib' for name in ('default', 'archive'))
-# --metal: the Metal libraries that stay out all the same, 0.26 GB of machine learning's and the GPU tools' that
-# nothing on the screen draws with (GESS's MLX, Espresso, MPS's graph and neural network kernels, the GPU trace
-# replayer)
-METAL_LEFT_OUT = ('System/Library/PrivateFrameworks/GESS.framework/', 'System/Library/PrivateFrameworks/Espresso.framework/',
-                  'System/Library/Frameworks/MetalPerformanceShaders.framework/Frameworks/MPSNDArray.framework/',
-                  'System/Library/Frameworks/MetalPerformanceShaders.framework/Frameworks/MPSNeuralNetwork.framework/',
+# --metal: the Metal libraries that stay out all the same, 0.12 GB: GESS's MLX and the GPU trace replayer, which
+# nothing here has asked for. MPS's neural network and array kernels and Espresso's were left out too, as nothing the
+# screen draws with; mediaanalysisd, which finds people and things in new photos, aborted without them ("metallib not
+# found: default.metallib for identifier com.apple.MetalPerformanceShaders.MPSNeuralNetwork", 2026-12-23).
+METAL_LEFT_OUT = ('System/Library/PrivateFrameworks/GESS.framework/',
                   'System/Library/PrivateFrameworks/GPUToolsReplay.framework/')
 METAL = False
 # --metal is the image for the flash, with 8.4 GB of room (SYSTEM_END) rather than a RAM disk's: there the frameworks'
