@@ -1079,6 +1079,15 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 				/* Photo -> Video clears the old output with an explicit
 				 * CFNull before installing the new graph's block. */
 				out->handler = h != NULL && h != kCFNull ? (void *)CFRetain(h) : NULL;
+				/*
+				 * The graph is gone, and its pool with it: the next one gives a configuration of its own, but not to
+				 * an output it does not use, whose old pool kept every frame of a recording (57 of 4K, 780 MB).
+				 */
+				if (out->handler == NULL && out->config != NULL) {
+					let_go(out);
+					CFRelease(out->config);
+					out->config = NULL;
+				}
 			}
 		}
 		/*
