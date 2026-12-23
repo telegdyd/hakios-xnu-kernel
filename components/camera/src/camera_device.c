@@ -59,6 +59,7 @@
 #endif
 #include "camera_isp.h"
 #include "camera_merge.h"
+#include "camera_blend.h"
 #include "camera_motion.h"
 #include "camera_still.h"
 #include "camera_tap.h"
@@ -614,13 +615,16 @@ static const struct camera {
 /* the kernel's sensor whose frames a camera shows: the board's; back wide hands off to telephoto at >= 3x zoom */
 /* the zoom at which the telephoto shows what the main camera does: later in a mode that has the middle of it alone */
 #define TELE_ZOOM       3.11f
+/* how much longer than said the lenses of the ultra-wide (1) and the telephoto (2) are, the main one's as said: learned from
+ * their pictures at each change (mix_find()) */
+static float lens_longer[3] = { 1, 1, 1 };
 
 static float
 tele_zoom(const struct hakios_camera_frame *f, float zoom)
 {
 	const float narrower = f->full_width != 0 && f->area_width != 0 ? (float)f->full_width / f->area_width : 1;
 
-	return fmaxf(1.0f, zoom / (TELE_ZOOM * narrower));
+	return fmaxf(1.0f, zoom / (TELE_ZOOM * lens_longer[2] * narrower));
 }
 
 static uint32_t g_target_fps = 30;
@@ -1007,7 +1011,8 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 		}
 		s->zoom = (float)zoom;
 		if (s->camera->super_wide) {
-			int want = zoom < 1.25 ? 2 : 0;
+			/* (from just under 1x on, 1.92896 of its own: its middle is what the main one had) */
+			int want = zoom < (__atomic_load_n(&dual_selected, __ATOMIC_ACQUIRE) == 2 ? 1.928 : 1.92) ? 2 : 0;
 			if (__atomic_exchange_n(&dual_selected, want, __ATOMIC_ACQ_REL) != want) {
 				say("sync_group: zoom %.2fx -> %s", zoom, want == 2 ? "Back Ultra Wide Camera" : "Back Camera");
 			}
@@ -2086,11 +2091,12 @@ md_put(CFMutableDictionaryRef m, int key, CFTypeRef value)
 	}
 }
 
-/* the focal length of a sensor's lens for a picture as wide as its usual mode is: 23, 14, 77 and 26 mm of a small-picture camera */
+/* the focal length of a sensor's lens for a picture as wide as its usual mode is: 23, 14, 77 and 26 mm of a small-picture camera
+ * (the ultra-wide's by its picture against the main one's: 1.775 times as wide) */
 static float
 lens_focal(const struct hakios_camera_frame *f)
 {
-	return f->sensor == f->darwin_front ? 0.751f : f->sensor == sensor_uw ? 0.478f : f->sensor == sensor_tele ? 2.110f : 0.679f;
+	return f->sensor == f->darwin_front ? 0.751f : f->sensor == sensor_uw ? 0.383f : f->sensor == sensor_tele ? 2.110f : 0.679f;
 }
 
 static CFDictionaryRef
@@ -2228,11 +2234,229 @@ output_number(const struct output *out)
 	return 0;
 }
 
+/*
+ * From one lens of the back to the next (camera_blend.c): the last pictures of the old one, and since when the new one's come.
+ * The frames' thread alone has to do with it. Which picture is how long: a lens's length and the zoom it is cut at, so that a
+ * thing at some place in a picture of 1 is twice as far from the middle in one of 2.
+ */
+#define MIX_NS          500000000.0     /* the new lens's light and place are its own after this */
+#define MIX_OVER_NS     170000000.0     /* the old picture is gone after this */
+#define MIX_MARGIN      1.12f           /* that much more is cut of the new lens meanwhile, for its picture to be moved in */
+static struct {
+	bool on, found;
+	CVPixelBufferRef last[OUTPUTS];
+	float last_long;                /* the old pictures' */
+	uint64_t since;                 /* the first new frame's time */
+	uint32_t sensor;
+	struct blend_place place;       /* in the first new picture, cut at place_cut */
+	float place_cut;
+	float shown;                    /* the cut wanted for the zoom there is now */
+	float crop_was, crop;           /* what the graph takes of the old and of this picture: its zoom, where the frame's is behind */
+	unsigned given;
+	double worst_ms;
+} mix;
+
+static float
+lens_length(const struct hakios_camera_frame *f)
+{
+	const float mode = f->full_width != 0 && f->area_width != 0 ? (float)f->full_width / f->area_width : 1;
+
+	return lens_focal(f) * mode * lens_longer[f->sensor == sensor_uw ? 1 : f->sensor == sensor_tele ? 2 : 0];
+}
+
+/*
+ * The part of the lens's own picture for a zoom as the application has it (1: the main lens's whole; with the ultra-wide beside
+ * it, that one's whole, and 1.92896 where the main one takes over: there both have to show the same).
+ */
+static float
+lens_cut(const struct hakios_camera_frame *f, float shown, bool beside)
+{
+	if (f->sensor == sensor_tele && sensor_tele != HAKIOS_CAMERA_NONE) {
+		return tele_zoom(f, shown);
+	}
+	if (beside && f->sensor == sensor_uw && sensor_uw != HAKIOS_CAMERA_NONE) {
+		struct hakios_camera_frame main_one = { .sensor = f->darwin_back, .darwin_front = f->darwin_front };
+
+		return fmaxf(1, powf(shown, logf(lens_length(&main_one) / lens_length(f)) / logf(1.92896f)));
+	}
+	return shown;
+}
+
+static void
+mix_end(void)
+{
+	for (int i = 0; i < OUTPUTS; i++) {
+		if (mix.last[i] != NULL) {
+			CVPixelBufferRelease(mix.last[i]);
+			mix.last[i] = NULL;
+		}
+	}
+	if (mix.on && mix.given != 0) {
+		say("from lens to lens: %u pictures, the slowest %.1f ms", mix.given, mix.worst_ms);
+	}
+	mix.on = false;
+}
+
+static double
+mix_ns(uint64_t from, uint64_t to)
+{
+	static mach_timebase_info_data_t tb;
+
+	if (tb.denom == 0) {
+		mach_timebase_info(&tb);
+	}
+	return to > from ? (double)(to - from) * tb.numer / tb.denom : 0;
+}
+
+/* The first frame of another lens: `was' the stream the last pictures went to, of a length. */
+static void
+mix_begin(struct stream *was, const struct hakios_camera_frame *f, float last_long, float last_crop)
+{
+	mix_end();
+	mix.crop_was = last_crop;
+	pthread_mutex_lock(&was->lock);
+	for (int i = 0; i < OUTPUTS; i++) {
+		CVPixelBufferRef pb = was->out[i].held[(was->out[i].held_next + HELD - 1) % HELD];
+
+		if (pb != NULL) {
+			mix.last[i] = CVPixelBufferRetain(pb);
+			mix.on = true;
+		}
+	}
+	pthread_mutex_unlock(&was->lock);
+	mix.found = false;
+	mix.given = 0;
+	mix.worst_ms = 0;
+	mix.since = f->time;
+	mix.sensor = f->sensor;
+	mix.last_long = last_long;
+}
+
+static struct blend_picture
+mix_picture(CVPixelBufferRef pb)
+{
+	return (struct blend_picture){ .luma = CVPixelBufferGetBaseAddressOfPlane(pb, 0), .chroma = CVPixelBufferGetBaseAddressOfPlane(pb, 1),
+	    .width = (uint32_t)CVPixelBufferGetWidth(pb), .height = (uint32_t)CVPixelBufferGetHeight(pb),
+	    .luma_stride = (uint32_t)CVPixelBufferGetBytesPerRowOfPlane(pb, 0),
+	    .chroma_stride = (uint32_t)CVPixelBufferGetBytesPerRowOfPlane(pb, 1) };
+}
+
+/* Where the old picture lies in the first new one, cut at `cut'; and with it how long the lenses are against one another. */
+static void
+mix_find(const struct blend_picture *from, const struct blend_picture *to, const struct hakios_camera_frame *f, float cut)
+{
+	const float reckoned = lens_length(f) * cut / mix.last_long;
+	const uint64_t t0 = mach_absolute_time();
+	const int lens = f->sensor == sensor_uw ? 1 : f->sensor == sensor_tele ? 2 : 0;
+
+	mix.place = blend_find(from, to, reckoned);
+	mix.place_cut = cut;
+	mix.found = true;
+	say("from lens to lens: the last picture is at %.3f %.3f, %.3f of its size (%.3f reckoned), alike %.2f%s, %.1f ms", mix.place.dx,
+	    mix.place.dy, mix.place.scale, reckoned, mix.place.alike, mix.place.sure ? "" : ": as reckoned", mix_ns(t0, mach_absolute_time()) / 1e6);
+	/* (what is near is moved, and larger for the lens that is nearer to it: only what is some way off tells the lenses' lengths) */
+	if (mix.place.sure && mix.place.alike > 0.9f && lens != 0 && fabsf(mix.place.dx) < 0.03f && fabsf(mix.place.dy) < 0.03f) {
+		const float seen = lens_longer[lens] * mix.place.scale / reckoned;
+
+		lens_longer[lens] = fminf(fmaxf((lens_longer[lens] + seen) / 2, 0.85f), 1.18f);
+	}
+}
+
+struct mix_job {
+	const struct blend_mix *m;
+	const struct blend_picture *from, *to, *made;
+};
+#define MIX_PIECES      16
+static void
+mix_piece(void *context, size_t i)
+{
+	const struct mix_job *j = context;
+	const uint32_t each = (j->made->height / MIX_PIECES + 1) & ~1u, first = (uint32_t)i * each;
+
+	if (first < j->made->height) {
+		blend_rows(j->m, j->from, j->to, j->made, first, i == MIX_PIECES - 1 || first + each > j->made->height ? j->made->height : first + each);
+	}
+}
+
+/* The new lens's picture PB as it goes over from the old one's: another buffer, or PB itself when there is none or it is over. */
+static CVPixelBufferRef
+mix_apply(struct output *out, CVPixelBufferRef pb, const struct hakios_camera_frame *f)
+{
+	const double ns = mix_ns(mix.since, f->time);
+	const int number = output_number(out);
+	const uint64_t t0 = mach_absolute_time();
+	CVPixelBufferRef last = number < OUTPUTS ? mix.last[number] : NULL, made;
+
+	if (!mix.on || f->sensor != mix.sensor) {
+		return pb;
+	}
+	const float want = mix.shown, cut = out->cut > 0 ? out->cut : 1, more = want / cut;
+	if (ns > MIX_NS && (more < 1.005f || ns > 2 * MIX_NS)) {
+		mix_end();
+		return pb;
+	}
+	const OSType format = CVPixelBufferGetPixelFormatType(pb);
+	if (format != PF_420V && format != PF_420F) {
+		return pb;
+	}
+	if (last != NULL && (CVPixelBufferGetWidth(last) != CVPixelBufferGetWidth(pb) || CVPixelBufferGetHeight(last) != CVPixelBufferGetHeight(pb) ||
+	    CVPixelBufferGetPixelFormatType(last) != format)) {
+		last = NULL;
+	}
+	if ((last == NULL && !mix.found) || (made = output_buffer(out)) == NULL) {
+		return pb;
+	}
+	CVPixelBufferLockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
+	CVPixelBufferLockBaseAddress(made, 0);
+	if (last != NULL) {
+		CVPixelBufferLockBaseAddress(last, kCVPixelBufferLock_ReadOnly);
+	}
+	const struct blend_picture to = mix_picture(pb), into = mix_picture(made), from = last != NULL ? mix_picture(last) : to;
+
+	if (!mix.found) {
+		mix_find(&from, &to, f, cut);
+	}
+	/*
+	 * Where the old picture is in this one, whose cut may be another. What was shown of it is where the picture goes on from:
+	 * the zoom may have gone on further than that lens could follow (from 1x to 0.5x the application takes four frames, and
+	 * the main lens has nothing wider).
+	 */
+	struct blend_mix m = { .place = mix.place, .light = 1, .black = format == PF_420V ? 16 : 0 };
+	const float grown = cut / mix.place_cut, w = (float)fmin(1, fmax(0, 1 - ns / MIX_NS)), gone = (float)fmin(1, (ns + 33e6) / MIX_OVER_NS);
+
+	m.place.scale *= grown;
+	m.place.dx *= grown;
+	m.place.dy *= grown;
+	m.crop_was = mix.crop_was;
+	m.crop = mix.crop;
+	blend_ease(&m, w, last != NULL ? 1 - gone * gone * (3 - 2 * gone) : 0, more);
+	if (last != NULL) {
+		blend_match(&m, &from, &to);
+		m.light = 1 + (m.light - 1) * w;
+		m.cb *= w;
+		m.cr *= w;
+	}
+	struct mix_job job = { &m, last != NULL ? &from : NULL, &to, &into };
+	dispatch_apply_f(MIX_PIECES, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), &job, mix_piece);
+	if (last != NULL) {
+		CVPixelBufferUnlockBaseAddress(last, kCVPixelBufferLock_ReadOnly);
+	}
+	CVPixelBufferUnlockBaseAddress(made, 0);
+	CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
+	CVPixelBufferRelease(pb);
+	mix.given++;
+	mix.worst_ms = fmax(mix.worst_ms, mix_ns(t0, mach_absolute_time()) / 1e6);
+	return made;
+}
+
 /* A picture to the graph, with what goes along with it; takes over the hold on PB. */
 static void
 hand_over(struct output *out, CVPixelBufferRef pb, const struct hakios_camera_frame *f, CFDictionaryRef metadata, bool still,
     float still_zoom)
 {
+	if (mix.on && !still) {
+		pb = mix_apply(out, pb, f);
+	}
 	CVBufferSetAttachment(pb, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_601_4, kCVAttachmentMode_ShouldPropagate);
 	CVBufferSetAttachment(pb, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
 	CVBufferSetAttachment(pb, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_ITU_R_709_2,
@@ -3797,6 +4021,8 @@ struct direct {
 		} offered[OFFERS];
 	} o[2];
 	uint64_t        given, copied;
+	uint8_t         last_id;                /* the last view asked for, of any sensor */
+	uint8_t         fitted;                 /* the view another sensor began with: the kernel's, of its whole frame */
 	char            why[160];               /* no view: what was said of it last */
 };
 
@@ -3989,7 +4215,9 @@ direct_offer(struct direct *d, struct stream *s, int device, const struct hakios
 			other |= v.cut[k].width != d->view.cut[k].width || v.cut[k].height != d->view.cut[k].height ||
 			    v.cut[k].stride != d->view.cut[k].stride;
 		}
-		send.v.id = v.id = v.id % 255 + 1;
+		/* (on from the last sensor's, whose last one is still at work, fitted to this) */
+		send.v.id = v.id = (v.id != 0 ? v.id : d->last_id) % 255 + 1;
+		d->last_id = (uint8_t)v.id;
 		d->shown[v.id] = shown;
 		d->cut[v.id] = zoom;
 		d->rest[v.id] = rest;
@@ -4076,6 +4304,8 @@ worker(void *context)
 	size_t bytes = 0, raw_cap = 0, preview_cap = 0;
 	uint32_t tuned_for = ~0u;
 	uint32_t switched_to = HAKIOS_CAMERA_NONE;
+	struct stream *last_stream = NULL;      /* ... the last delivered picture's, and its lens's length with the zoom */
+	float last_long = 0, last_crop = 1, zoom_before = 1;
 	struct stream *held = NULL;             /* whose pictures the last were: they go on until another lens's come */
 	uint32_t ife_scale_sent = 0, beside_sent = HAKIOS_CAMERA_NONE;
 	uint32_t fps_sent = 30u;                /* the mode asked of the kernel: frames a second, and a video's shape << 16 */
@@ -4261,8 +4491,9 @@ worker(void *context)
 		/* (a photograph has the middle 4000 of the ultra-wide's 4080 pixels: the preview shows the same) */
 		const float inner = icp_stills && !active->out[0].video_range ?
 		    fmaxf(1, fminf(head.width, head.height * 4 / 3.0f) / fminf(icp_at.width, icp_at.height * 4 / 3.0f)) : 1;
+		const float cut_now = lens_cut(&head, shown_now, co_running);
 		const bool viewing = direct_offer(&direct, active, device, &head, inner *
-		    (head.sensor == sensor_tele && sensor_tele != HAKIOS_CAMERA_NONE ? tele_zoom(&head, shown_now) : shown_now), shown_now,
+		    (mix.on && head.sensor == mix.sensor && mix_ns(mix.since, mach_absolute_time()) < MIX_NS ? fmaxf(1, cut_now / MIX_MARGIN) : cut_now), shown_now,
 		    !has_preview || !ife_iq.sent || !ioctl_read_ok || ife_stills > 0 || preview_using_raw || (prime && active->graph_frames < 30));
 		pthread_mutex_unlock(&active->lock);
 		if (viewing) {
@@ -4481,18 +4712,35 @@ worker(void *context)
 
 			if (f->sensor != last_sensor && last_time != 0 && f->time > last_time) {
 				say("another lens: no picture for %u ms (camera %u to %u)", (unsigned)(still_ms(last_time) - still_ms(f->time)), last_sensor, f->sensor);
+				if (last_stream != NULL && last_sensor != f->darwin_front && f->sensor != f->darwin_front && last_long > 0 &&
+				    mix_ns(last_time, f->time) < 450e6) {
+					mix_begin(last_stream, f, last_long, last_crop);
+				}
+			}
+			if (f->sensor != last_sensor && !mix.on) {
+				last_long = 0;
 			}
 			last_time = f->time;
 			last_sensor = f->sensor;
+			mix.shown = lens_cut(f, eff_zoom, co_running);
 		}
-		if (f->view != 0 && direct.view.id == 0) {
-			/* (a view the kernel fitted to this sensor, of all of its frame: the rest of the zoom is drawn) */
-			const float z = f->sensor == sensor_tele && sensor_tele != HAKIOS_CAMERA_NONE ? tele_zoom(f, eff_zoom) : eff_zoom;
+		if (f->view != 0 && (direct.view.id == 0 || f->view == direct.fitted)) {
+			/*
+			 * A view the kernel fitted to this sensor, of all of its frame: the rest of the zoom is drawn. The zoom is the one
+			 * the graph counts on for this picture (see zoom_before), so that it has nothing to add.
+			 */
+			if (!active->camera->super_wide && mix.on) {
+				eff_zoom = fmaxf(1, zoom_before / (co_running ? 1.92896f : 1));
+				mix.shown = lens_cut(f, eff_zoom, co_running);
+			}
+			direct.fitted = f->view;
+			const float z = mix.on ? fmaxf(1, mix.shown / MIX_MARGIN) : mix.shown;
 
 			direct.shown[f->view] = eff_zoom;
 			direct.cut[f->view] = direct.rest[f->view] = z;
 		} else if (f->view != 0) {
 			direct.seen = f->view;
+			direct.fitted = 0;
 		}
 		eff_zoom = direct_zoom(&direct, f, eff_zoom);
 		if (f->full_width != 0) {
@@ -4514,15 +4762,18 @@ worker(void *context)
 			cct = -1;
 			wb_age_ns = 0;
 			isp.asked = false;
-			isp.digital = 1.0f;
+			/* (the lens that ran beside has the last one's exposure, and wants as much more by numbers) */
+			isp.digital = mix.on ? isp.digital : 1.0f;
 			memset(&af, 0, sizeof(af));
+			const float light = isp.tuning != NULL && isp.wb_settled ? isp_cct(&isp) : 0;
 			load_tuning(&isp, f);
 			if (isp.tuning != NULL && isp.tuning->refs >= 4 && isp.tuning->ref[3][0] > 0 && isp.tuning->ref[3][1] > 0) {
-				/* Start from the sensor's D50 reference light so neutral-cell AWB locks immediately on switch. */
+				/* The sensor's D50 reference light, or the light the last lens was found to be in. */
 				float r0 = 1.0f / isp.tuning->ref[3][0], b0 = 1.0f / isp.tuning->ref[3][1];
 				isp.wb[0] = r0 < 0.5f ? 0.5f : r0 > 4.0f ? 4.0f : r0;
 				isp.wb[1] = 1.0f;
 				isp.wb[2] = b0 < 0.5f ? 0.5f : b0 > 4.0f ? 4.0f : b0;
+				isp_light(&isp, light);
 			} else {
 				isp.wb[0] = isp.wb[1] = isp.wb[2] = 1.0f;
 			}
@@ -4571,7 +4822,7 @@ worker(void *context)
 			cct = cct < 0 ? colour_temperature(&isp) : cct + (colour_temperature(&isp) - cct) * isp_share(since, fresh ? 0.2f : 1.0f);
 			isp_tune(&isp, lux, cct);
 		}
-		isp.zoom = (f->sensor == sensor_tele && sensor_tele != HAKIOS_CAMERA_NONE) ? tele_zoom(f, eff_zoom) : eff_zoom;
+		isp.zoom = lens_cut(f, eff_zoom, co_running);
 		isp.turned = f->upside_down == 1;
 		float bias = log2f(requested_bias.gain / 256.0f);
 		if (ae_locked && !was_ae_locked) {
@@ -4739,6 +4990,17 @@ worker(void *context)
 				CFRelease(md[1]);
 			}
 		}
+		/*
+		 * The graph sets a step of its zoom with each picture it is given, and counts on it two pictures later, whatever the
+		 * frame says of itself: what is between the two it takes from the picture's middle. (To the ultra-wide no zoom is
+		 * ever set, all of it is done so; the main one's is in its own numbers where they run together.)
+		 */
+		{
+			const float says = (f->view != 0 ? direct.shown[f->view] : eff_zoom) * (co_running && !active->camera->super_wide ? 1.92896f : 1);
+
+			mix.crop = fminf(fmaxf(zoom_before / says, 1), 4);
+			zoom_before = co_running ? stream_of(all_streams[0])->zoom : active->zoom;
+		}
 		uint64_t t2 = mach_absolute_time();
 		pthread_mutex_lock(&active->lock);
 		if (active->graph_running) {
@@ -4822,6 +5084,12 @@ worker(void *context)
 				active->stills_wanted--;
 				say("the photograph is given (%llu so far, %s)", (unsigned long long)++active->stills_given, active->camera->name);
 			}
+		}
+		if (active->graph_running && active->out[0].delivered != 0) {
+			/* (for the next change of lens) */
+			last_stream = active;
+			last_long = lens_length(f) * mix.shown;
+			last_crop = mix.crop;
 		}
 		uint64_t t3 = mach_absolute_time();
 		if (active->graph_running) {
@@ -4920,6 +5188,7 @@ worker(void *context)
 		}
 	}
 	direct_take_back(&direct, device);
+	mix_end();
 	still_end(&still_job);
 	if (tap_token >= 0) {
 		notify_cancel(tap_token);

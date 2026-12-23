@@ -537,6 +537,20 @@ isp_ae(struct isp *isp, const struct hakios_camera_frame *f, const struct isp_st
 	return true;
 }
 
+void
+isp_light(struct isp *isp, float cct)
+{
+	float rg, bg;
+
+	if (isp->tuning == NULL || isp->tuning->refs < 2 || !(cct > 0)) {
+		return;
+	}
+	line_light(isp->tuning, 1e6f / cct, &rg, &bg);
+	isp->wb[0] = fminf(fmaxf(1 / rg, 0.5f), 4);
+	isp->wb[1] = 1;
+	isp->wb[2] = fminf(fmaxf(1 / bg, 0.5f), 4);
+}
+
 float
 isp_cct(const struct isp *isp)
 {

@@ -102,6 +102,8 @@ struct isp {
 };
 
 void isp_init(struct isp *isp);
+/* the white balance for a light of that colour temperature (isp_cct()'s of another sensor under the same light) */
+void isp_light(struct isp *isp, float cct);
 /*
  * Whether a frame's header is one these functions can read within its lines: RAW10 (format 1), at least 4x4
  * pixels, and each line at least the five bytes of every four pixels long. What the kernel's header says is to

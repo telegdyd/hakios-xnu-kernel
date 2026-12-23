@@ -1,0 +1,403 @@
+/*
+ * From one lens of the back to the next while the zoom goes on: the two do not stand in the same place, are not quite as long as
+ * their makers say and do not see quite the same light. What an iPhone's stitcher does with both running: the new lens's first
+ * picture is laid where the last one's was, as bright and of its colour, the one goes over into the other, and all that
+ * was done to it is let go of over the next half second. (camera_device.c has the pictures and the times.)
+ *
+ * No more than arithmetic: tested on the host (workbench/camera_blend_test.c).
+ */
+#include "camera_blend.h"
+
+#include <math.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define SMALL_W 64
+#define SMALL_H 48              /* (at most: as many as the picture's shape has) */
+
+struct small {
+	int w, h;
+	float at[2 * SMALL_H][2 * SMALL_W];
+};
+
+/* the luma, w across: each the mean of 16 places in its part of the picture */
+static void
+shrink(const struct blend_picture *p, int w, struct small *s)
+{
+	s->w = w;
+	s->h = (int)((uint64_t)w * p->height / p->width);
+	if (s->h > w * SMALL_H / SMALL_W) {
+		s->h = w * SMALL_H / SMALL_W;
+	}
+	for (int y = 0; y < s->h; y++) {
+		for (int x = 0; x < w; x++) {
+			unsigned sum = 0;
+
+			for (int k = 0; k < 16; k++) {
+				const uint32_t py = (uint32_t)((uint64_t)(8 * y + 2 * (k / 4) + 1) * p->height / (8 * (unsigned)s->h));
+				const uint32_t px = (uint32_t)((uint64_t)(8 * x + 2 * (k % 4) + 1) * p->width / (8 * (unsigned)w));
+
+				sum += p->luma[(size_t)py * p->luma_stride + px];
+			}
+			s->at[y][x] = sum / 16.0f;
+		}
+	}
+	/*
+	 * Less what is only lighter to one side, or darker towards the corners as every lens has it: that would be alike in any
+	 * two pictures, and a plain wall "found" where the lenses' middles are.
+	 */
+	const float cx = (w - 1) / 2.0f, cy = (s->h - 1) / 2.0f, every = (float)w * s->h;
+	const float round_mean = ((float)(w * w - 1) + (float)(s->h * s->h - 1)) / 12;
+	double mean = 0, along = 0, down = 0, out = 0, along2 = 0, down2 = 0, out2 = 0;
+
+	for (int y = 0; y < s->h; y++) {
+		for (int x = 0; x < w; x++) {
+			const float u = x - cx, v = y - cy, r = u * u + v * v - round_mean, a = s->at[y][x];
+
+			mean += a, along += a * u, down += a * v, out += a * r, along2 += u * u, down2 += v * v, out2 += (double)r * r;
+		}
+	}
+	for (int y = 0; y < s->h; y++) {
+		for (int x = 0; x < w; x++) {
+			const float u = x - cx, v = y - cy, r = u * u + v * v - round_mean;
+
+			s->at[y][x] -= (float)(mean / every + along / along2 * u + down / down2 * v + out / out2 * r);
+		}
+	}
+}
+
+/* how alike they are where the old one lies in the new one so (normalized: neither's light nor contrast matters) */
+static float
+alike(const struct small *o, const struct small *n, float scale, float dx, float dy, int step)
+{
+	const float cx = (o->w - 1) / 2.0f, cy = (o->h - 1) / 2.0f, nx = (n->w - 1) / 2.0f, ny = (n->h - 1) / 2.0f;
+	double so = 0, sn = 0, oo = 0, nn = 0, on = 0;
+	int count = 0, all = 0;
+
+	for (int y = 0; y < o->h; y += step) {
+		const float v = (y - cy) * scale + dy * n->w + ny;
+		const int y0 = (int)floorf(v);
+
+		for (int x = 0; x < o->w; x += step) {
+			const float u = (x - cx) * scale + dx * n->w + nx;
+			const int x0 = (int)floorf(u);
+
+			all++;
+			if (x0 < 0 || y0 < 0 || x0 + 1 >= n->w || y0 + 1 >= n->h) {
+				continue;
+			}
+			const float fx = u - x0, fy = v - y0;
+			const float *r = n->at[y0], *q = n->at[y0 + 1];
+			const float b = (r[x0] * (1 - fx) + r[x0 + 1] * fx) * (1 - fy) + (q[x0] * (1 - fx) + q[x0 + 1] * fx) * fy;
+			const float a = o->at[y][x];
+
+			so += a, sn += b, oo += a * a, nn += b * b, on += a * b;
+			count++;
+		}
+	}
+	/* (zooming out all of the old one is in the new one, zooming in its middle: a fifth is little enough) */
+	if (count * 5 < all) {
+		return -1;
+	}
+	const double vo = oo - so * so / count, vn = nn - sn * sn / count;
+
+	/* (a plain wall, or the dark: nothing to go by) */
+	if (vo < 1.0 * count || vn < 1.0 * count) {
+		return -1;
+	}
+	return (float)((on - so * sn / count) / sqrt(vo * vn));
+}
+
+struct blend_place
+blend_find(const struct blend_picture *from, const struct blend_picture *to, float reckoned)
+{
+	struct blend_place best = { .scale = reckoned }, none = best;
+	struct small *o = malloc(2 * sizeof(*o)), *n = o + 1;
+	float plain;
+
+	if (o == NULL) {
+		return none;
+	}
+	shrink(from, SMALL_W, o);
+	shrink(to, SMALL_W, n);
+	best.alike = -1;
+	for (int s = -6; s <= 6; s++) {
+		const float scale = reckoned * powf(1.03f, s);
+
+		for (int y = -5; y <= 5; y++) {
+			for (int x = -8; x <= 8; x++) {
+				const float dx = x * 1.0f / SMALL_W, dy = y * 1.0f / SMALL_W, q = alike(o, n, scale, dx, dy, 2);
+
+				if (q > best.alike) {
+					best = (struct blend_place){ .scale = scale, .dx = dx, .dy = dy, .alike = q };
+				}
+			}
+		}
+	}
+	if (best.alike < 0.5f) {
+		free(o);
+		none.alike = best.alike;
+		return none;
+	}
+	shrink(from, 2 * SMALL_W, o);
+	shrink(to, 2 * SMALL_W, n);
+	best.alike = alike(o, n, best.scale, best.dx, best.dy, 1);
+	/* each of the three by turns, ever finer */
+	for (float step = 1; step > 0.1f; step /= 2) {
+		for (bool moved = true; moved;) {
+			moved = false;
+			for (int k = 0; k < 6; k++) {
+				struct blend_place p = best;
+				const float d = (k & 1 ? -1 : 1) * step;
+
+				if (k < 2) {
+					p.dx += d / (2 * SMALL_W);
+				} else if (k < 4) {
+					p.dy += d / (2 * SMALL_W);
+				} else {
+					p.scale *= 1 + 0.015f * d;
+				}
+				p.alike = alike(o, n, p.scale, p.dx, p.dy, 1);
+				if (p.alike > best.alike + 1e-5f && fabsf(p.dx) < 0.2f && fabsf(p.dy) < 0.2f && p.scale < reckoned * 1.3f &&
+				    p.scale > reckoned / 1.3f) {
+					best = p;
+					moved = true;
+				}
+			}
+		}
+	}
+	plain = alike(o, n, reckoned, 0, 0, 1);
+	free(o);
+	/* (sure of it: they look alike there, and more so than where they were thought to be) */
+	if (best.alike < 0.8f || best.alike < plain) {
+		none.alike = best.alike;
+		return none;
+	}
+	best.sure = true;
+	return best;
+}
+
+void
+blend_ease(struct blend_mix *m, float t, float old, float more)
+{
+	t = t < 0 ? 0 : t > 1 ? 1 : t;
+	const float w = t * t * (3 - 2 * t);
+	float room;
+
+	m->old = old < 0 ? 0 : old > 1 ? 1 : old;
+	/* (under 1 while the zoom goes out faster than the lens's own cut follows: as wide as there is) */
+	if (fabsf(more - 1) < 0.002f) {
+		more = 1;
+	}
+	/* (what is shown, of the new picture: from the old one's part to its own; then as much more as is cropped away after this) */
+	m->a = m->crop * powf(m->place.scale / m->crop_was, w) * powf(1 / (more * m->crop), 1 - w);
+	m->bx = m->by = 0;
+	if (m->place.sure) {
+		m->bx = m->place.dx * w;
+		m->by = m->place.dy * w;
+	}
+	/* no further than the new picture goes; m->by is in widths, its room less in a picture wider than high */
+	if (m->a > 1) {
+		m->a = 1;
+	}
+	room = (1 - m->a) / 2;
+	m->bx = m->bx > room ? room : m->bx < -room ? -room : m->bx;
+	m->by = m->by > room * 0.5f ? room * 0.5f : m->by < -room * 0.5f ? -room * 0.5f : m->by;
+}
+
+/* where, in the old picture, the place is that the made one has at x (all from the middle, in widths) */
+static inline float
+in_old(const struct blend_mix *m, float x, float b, float d, float scale)
+{
+	return (m->a * x + b - d) / scale;
+}
+
+void
+blend_match(struct blend_mix *m, const struct blend_picture *from, const struct blend_picture *to)
+{
+	const float shape = (float)to->height / to->width;
+	double yo = 0, yn = 0, co[2] = { 0 }, cn[2] = { 0 };
+	int count = 0;
+
+	for (int j = 0; j < 40; j++) {
+		const float y = ((j + 0.5f) / 40 - 0.5f) * shape, oy = (y - m->place.dy) / m->place.scale;
+
+		for (int i = 0; i < 64; i++) {
+			const float x = (i + 0.5f) / 64 - 0.5f, ox = (x - m->place.dx) / m->place.scale;
+
+			if (fabsf(ox) > 0.49f || fabsf(oy) > 0.49f * shape) {
+				continue;
+			}
+			const uint32_t nx = (uint32_t)((x + 0.5f) * to->width), ny = (uint32_t)((y / shape + 0.5f) * to->height);
+			const uint32_t px = (uint32_t)((ox + 0.5f) * from->width), py = (uint32_t)((oy / shape + 0.5f) * from->height);
+			const int a = from->luma[(size_t)py * from->luma_stride + px], b = to->luma[(size_t)ny * to->luma_stride + nx];
+
+			/* (what is white in either says nothing) */
+			if (a > 230 || b > 230) {
+				continue;
+			}
+			yo += a - m->black;
+			yn += b - m->black;
+			for (int k = 0; k < 2; k++) {
+				co[k] += from->chroma[(size_t)(py / 2) * from->chroma_stride + (px & ~1u) + k];
+				cn[k] += to->chroma[(size_t)(ny / 2) * to->chroma_stride + (nx & ~1u) + k];
+			}
+			count++;
+		}
+	}
+	m->light = 1;
+	m->cb = m->cr = 0;
+	if (count < 100) {
+		return;
+	}
+	const double light = (yo / count + 2) / (yn / count + 2);
+
+	m->light = light < 0.5 ? 0.5f : light > 2 ? 2 : (float)light;
+	m->cb = (float)fmin(fmax((co[0] - cn[0]) / count, -24), 24);
+	m->cr = (float)fmin(fmax((co[1] - cn[1]) / count, -24), 24);
+}
+
+/* Where a row's samples come from: the left one of two, and the right one's part in 256ths. */
+struct columns {
+	uint32_t *at;
+	uint8_t *part;
+};
+
+/* a row of 'step' (1 luma, 2 chroma) interleaved bytes, between two rows and along them */
+static void
+sample_row(const uint8_t *src, uint32_t stride, uint32_t rows, uint32_t bytes, float y, const struct columns *c, uint32_t n, uint32_t step,
+    uint8_t *tmp, uint8_t *to)
+{
+	y = y < 0 ? 0 : y > rows - 1 ? (float)(rows - 1) : y;
+	const uint32_t y0 = (uint32_t)y, y1 = y0 + 1 < rows ? y0 + 1 : y0, f = (uint32_t)((y - y0) * 256), g = 256 - f;
+	const uint8_t *restrict a = src + (size_t)y0 * stride, *restrict b = src + (size_t)y1 * stride;
+
+	if (f != 0) {
+		uint8_t *restrict t = tmp;
+
+		for (uint32_t i = 0; i < bytes; i++) {
+			t[i] = (uint8_t)((a[i] * g + b[i] * f + 128) >> 8);
+		}
+		a = tmp;
+	}
+	if (c == NULL) {
+		memcpy(to, a, bytes);
+		return;
+	}
+	if (step == 1) {
+		for (uint32_t i = 0; i < n; i++) {
+			const uint8_t *p = a + c->at[i];
+			const uint32_t q = c->part[i];
+
+			to[i] = (uint8_t)((p[0] * (256 - q) + p[1] * q + 128) >> 8);
+		}
+	} else {
+		for (uint32_t i = 0; i < n; i++) {
+			const uint8_t *p = a + 2 * c->at[i];
+			const uint32_t q = c->part[i];
+
+			to[2 * i] = (uint8_t)((p[0] * (256 - q) + p[2] * q + 128) >> 8);
+			to[2 * i + 1] = (uint8_t)((p[1] * (256 - q) + p[3] * q + 128) >> 8);
+		}
+	}
+}
+
+static inline uint8_t
+byte(int v)
+{
+	return (uint8_t)(v < 0 ? 0 : v > 255 ? 255 : v);
+}
+
+void
+blend_rows(const struct blend_mix *m, const struct blend_picture *from, const struct blend_picture *to,
+    const struct blend_picture *made, uint32_t first, uint32_t end)
+{
+	const uint32_t w = made->width, h = made->height;
+	const float shape = (float)h / w;
+	const bool still = m->a == 1 && m->bx == 0 && m->by == 0, both = from != NULL && m->old > 0;
+	/* the two pictures' columns, then the old one's part at each; rows of the two and for between */
+	uint8_t *room = malloc((size_t)w * (4 * sizeof(uint32_t) + 4 + 2 * sizeof(uint16_t)) + 4 * ((size_t)w + 64) + 4096);
+
+	if (room == NULL) {
+		return;
+	}
+	uint32_t *at = (uint32_t *)(void *)room;
+	uint16_t *share[2] = { (uint16_t *)(void *)(at + 4 * w), (uint16_t *)(void *)(at + 4 * w) + w };
+	uint8_t *part = (uint8_t *)(share[1] + w), *tmp = part + 4 * w, *row_n = tmp + w + 1024, *row_o = row_n + w + 1024;
+	struct columns cn[2], co[2];
+
+	for (int k = 0; k < 2; k++) {
+		const uint32_t n = w >> k;
+
+		cn[k] = (struct columns){ at + (0 + k) * w, part + (0 + k) * w };
+		co[k] = (struct columns){ at + (2 + k) * w, part + (2 + k) * w };
+		for (uint32_t i = 0; i < n; i++) {
+			const float x = (i + 0.5f) / n - 0.5f;
+			float u = (m->a * x + m->bx + 0.5f) * n - 0.5f;
+
+			u = u < 0 ? 0 : u > n - 1.001f ? n - 1.001f : u;
+			cn[k].at[i] = (uint32_t)u;
+			cn[k].part[i] = (uint8_t)((u - (uint32_t)u) * 255.99f);
+			if (both) {
+				const float ox = in_old(m, x, m->bx, m->place.dx, m->place.scale);
+				float edge = (0.5f - fabsf(ox)) / 0.06f;        /* (it ends softly within the new one) */
+
+				edge = edge < 0 ? 0 : edge > 1 ? 1 : edge;
+				share[k][i] = (uint16_t)(edge * m->old * 256);
+				u = (ox + 0.5f) * n - 0.5f;
+				u = u < 0 ? 0 : u > n - 1.001f ? n - 1.001f : u;
+				co[k].at[i] = (uint32_t)u;
+				co[k].part[i] = (uint8_t)((u - (uint32_t)u) * 255.99f);
+			}
+		}
+	}
+	uint8_t light[256];
+	for (int i = 0; i < 256; i++) {
+		light[i] = byte((int)lrintf((i - m->black) * m->light) + m->black);
+	}
+	const int add[2] = { (int)lrintf(m->cb), (int)lrintf(m->cr) };
+
+	for (int k = 0; k < 2; k++) {
+		const uint32_t n = w >> k, rows = h >> k;
+		const uint8_t *sn = k ? to->chroma : to->luma, *so = both ? (k ? from->chroma : from->luma) : NULL;
+		const uint32_t tn = k ? to->chroma_stride : to->luma_stride, ts = both ? (k ? from->chroma_stride : from->luma_stride) : 0;
+
+		for (uint32_t j = first >> k; j < end >> k; j++) {
+			const float y = ((j + 0.5f) / rows - 0.5f) * shape;
+			uint8_t *restrict out = (k ? made->chroma : made->luma) + (size_t)j * (k ? made->chroma_stride : made->luma_stride);
+
+			sample_row(sn, tn, rows, w, still ? j : ((m->a * y + m->by) / shape + 0.5f) * rows - 0.5f, still ? NULL : &cn[k], n, k + 1,
+			    tmp, row_n);
+			if (k == 0) {
+				for (uint32_t i = 0; i < w; i++) {
+					out[i] = light[row_n[i]];
+				}
+			} else if (add[0] | add[1]) {
+				for (uint32_t i = 0; i < n; i++) {
+					out[2 * i] = byte(row_n[2 * i] + add[0]);
+					out[2 * i + 1] = byte(row_n[2 * i + 1] + add[1]);
+				}
+			} else {
+				memcpy(out, row_n, w);
+			}
+			if (!both) {
+				continue;
+			}
+			const float oy = in_old(m, y, m->by, m->place.dy, m->place.scale) / shape;
+			float edge = (0.5f - fabsf(oy)) / 0.06f;
+
+			if (edge <= 0) {
+				continue;
+			}
+			const uint32_t down = (uint32_t)((edge > 1 ? 1 : edge) * 256);
+
+			sample_row(so, ts, rows, w, (oy + 0.5f) * rows - 0.5f, &co[k], n, k + 1, tmp, row_o);
+			for (uint32_t i = 0; i < w; i++) {
+				const uint32_t q = share[k][i >> k] * down >> 8;
+
+				out[i] = (uint8_t)((out[i] * (256 - q) + row_o[i] * q + 128) >> 8);
+			}
+		}
+	}
+	free(room);
+}

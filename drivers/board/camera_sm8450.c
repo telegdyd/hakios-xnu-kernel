@@ -5803,6 +5803,15 @@ stream_frames(struct sensor_path *p, struct hakios_smmu_context *ctx, bool irq, 
 		}
 		if (view_pending) {
 			ife_view_apply(hw->ife, &view);
+			/*
+			 * What is written before the next frame begins is taken over with it: in the modes for video, whose pause is some
+			 * milliseconds, that frame has the view already. (Said to be the one after's, a frame was shown twice zoomed.)
+			 */
+			if (stream_in_pause(now)) {
+				lck_mtx_lock(&stream_lock);
+				stream_view_id.from--;
+				lck_mtx_unlock(&stream_lock);
+			}
 		}
 		if (iq_pending) {
 			ife_apply_iq(hw->ife, &iq, false);
