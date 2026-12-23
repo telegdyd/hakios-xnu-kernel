@@ -265,7 +265,7 @@ bool encodeAny(pm4::Stream& stream, const Kernel& k, const uint32_t groups[3], u
             // and the glass went without the average of what is behind it. The hole descriptor, as for an image slot
             // the kernel does not store through; Metal itself does not check. A buffer the kernel declares and only reads
             // likewise: Espresso's depthwise_convolution_3x3_* reads its biases [[buffer(1)]] only under a function
-            // constant, and binds none for a layer without them -- refused, every photo's scene analysis failed.
+            // constant, and binds none for a layer without them (mediaanalysisd's networks: 1,740 such dispatches a minute).
             d = bufferIbo(table + kTableHoleAt, 1);
         } else if (k.numBufs != 0 || slot < k.numSsbos) {
             // a text kernel's @buf, or a device buffer (an SSBO) of an AIR kernel: Metal's [[buffer(slot)]]
