@@ -3559,9 +3559,10 @@ static void
 ife_stall_log(const struct sensor_hw *hw, const char *when, uint32_t overflow_us, uint32_t ipp, uint32_t buf)
 {
 	cam_log("cam_probe: ife: %s: IPP status %#x (overflow %s%u us), buf %#x, CAMIF debug %#x %#x, IFE diag %#x %#x "
-	    "frame counts %#x %#x, top status %#x/%#x\n", when, ipp, overflow_us ? "at " : "not seen ", overflow_us ? overflow_us - 1 : 0,
+	    "frame counts %#x %#x, top status %#x/%#x, violation of module %u\n", when, ipp, overflow_us ? "at " : "not seen ", overflow_us ? overflow_us - 1 : 0,
 	    buf, read_reg(hw->csid + 0x340), read_reg(hw->csid + 0x344), read_reg(hw->ife + 0x54), read_reg(hw->ife + 0x58),
-	    read_reg(hw->ife + 0x5c), read_reg(hw->ife + 0x60), read_reg(hw->ife + 0x44), read_reg(hw->ife + 0x48));
+	    read_reg(hw->ife + 0x5c), read_reg(hw->ife + 0x60), read_reg(hw->ife + 0x44), read_reg(hw->ife + 0x48),
+	    read_reg(hw->ife + 0x64));
 	cam_log("cam_probe: ife: %s: top debug a0-e0: %#x %#x %#x %#x %#x %#x %#x %#x %#x %#x %#x %#x %#x %#x %#x %#x %#x, "
 	    "bus debug %#x, WM debug FD Y %#x %#x FULL Y %#x %#x\n", when, read_reg(hw->ife + 0xa0), read_reg(hw->ife + 0xa4),
 	    read_reg(hw->ife + 0xa8), read_reg(hw->ife + 0xac), read_reg(hw->ife + 0xb0), read_reg(hw->ife + 0xb4),
@@ -3652,18 +3653,20 @@ ife_view_size(vm_offset_t ife, const struct hakios_camera_view *v)
 		return;
 	}
 	ife_cut_size(ife, 0x8000, &v->cut[1]);
-	/* What goes on from DISP to its own quarter and sixteenth, which nobody takes: the lines and pixels of each. */
+	/* What goes on from DISP to its own quarter and sixteenth, which nobody takes: the last line and pixel of each, luma, then
+	 * chroma. The quarter is cut to what the sixteenth's chroma divides without a rest: else the IFE stops with a violation. */
+	const uint32_t w4 = (v->cut[1].width / 4) & ~7u, h4 = (v->cut[1].height / 4) & ~7u;
 	for (unsigned c = 0; c < 2; c++) {
-		uint32_t w = v->cut[1].width, h = v->cut[1].height >> c;
+		vm_offset_t at = ife + 0x200 * c;
 
-		write_reg(ife + 0x8904 + 0x200 * c, h - 1);
-		write_reg(ife + 0x8908 + 0x200 * c, w - 1);
-		write_reg(ife + 0x8c68 + 0x200 * c, (h + 3) / 4 - 1);
-		write_reg(ife + 0x8c6c + 0x200 * c, ((w >> c) + 3) / 4 - 1);
-		write_reg(ife + 0x9104 + 0x200 * c, (h + 3) / 4 - 1);
-		write_reg(ife + 0x9108 + 0x200 * c, (w + 3) / 4 - 1);
-		write_reg(ife + 0x9468 + 0x200 * c, MAX(h / 16, 1) - 1);
-		write_reg(ife + 0x946c + 0x200 * c, MAX((w >> c) / 16, 1) - 1);
+		write_reg(at + 0x8904, (v->cut[1].height >> c) - 1);
+		write_reg(at + 0x8908, v->cut[1].width - 1);
+		write_reg(at + 0x8c68, (h4 >> c) - 1);
+		write_reg(at + 0x8c6c, (w4 >> c) - 1);
+		write_reg(at + 0x9104, (h4 >> c) - 1);
+		write_reg(at + 0x9108, w4 - 1);
+		write_reg(at + 0x9468, (h4 >> c) / 4 - 1);
+		write_reg(at + 0x946c, (w4 >> c) / 4 - 1);
 	}
 }
 
