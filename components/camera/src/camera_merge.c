@@ -14,6 +14,14 @@
 
 #include "camera_merge.h"
 
+/* (MERGE_PLAIN: without the vectors, to compare with) */
+#if defined(__ARM_NEON) && defined(__aarch64__) && !defined(MERGE_PLAIN)
+#include <arm_neon.h>
+#define VECTORS 1
+#else
+#define VECTORS 0
+#endif
+
 #define BLOCK   8               /* a weight's square, in cells */
 #define TILE    32              /* a displacement's */
 #define BINS    16
@@ -39,7 +47,24 @@ struct merge {
 static void
 unpack(const uint8_t *g, int w, uint16_t *out)
 {
-	for (int x = 0; x < w; x += 4, g += 5) {
+	int x = 0;
+
+#if VECTORS
+	/* (the last eight one by one: sixteen bytes are read of their ten) */
+	static const uint8_t high[16] = { 0, 255, 1, 255, 2, 255, 3, 255, 5, 255, 6, 255, 7, 255, 8, 255 };
+	static const uint8_t low_bits[16] = { 4, 255, 4, 255, 4, 255, 4, 255, 9, 255, 9, 255, 9, 255, 9, 255 };
+	static const int16_t down[8] = { 0, -2, -4, -6, 0, -2, -4, -6 };
+	const uint8x16_t hi = vld1q_u8(high), lo = vld1q_u8(low_bits);
+	const int16x8_t by = vld1q_s16(down);
+
+	for (; x + 16 <= w; x += 8, g += 10) {
+		const uint8x16_t v = vld1q_u8(g);
+		const uint16x8_t two = vandq_u16(vshlq_u16(vreinterpretq_u16_u8(vqtbl1q_u8(v, lo)), by), vdupq_n_u16(3));
+
+		vst1q_u16(out + x, vsliq_n_u16(two, vreinterpretq_u16_u8(vqtbl1q_u8(v, hi)), 2));
+	}
+#endif
+	for (; x < w; x += 4, g += 5) {
 		out[x] = (uint16_t)(g[0] << 2 | (g[4] & 3));
 		out[x + 1] = (uint16_t)(g[1] << 2 | (g[4] >> 2 & 3));
 		out[x + 2] = (uint16_t)(g[2] << 2 | (g[4] >> 4 & 3));
@@ -50,7 +75,26 @@ unpack(const uint8_t *g, int w, uint16_t *out)
 static void
 pack(const uint16_t *line, int w, uint8_t *g)
 {
-	for (int x = 0; x < w; x += 4, g += 5) {
+	int x = 0;
+
+#if VECTORS
+	static const int16_t up[8] = { 0, 2, 4, 6, 0, 2, 4, 6 };
+	static const uint8_t order[16] = { 0, 1, 2, 3, 8, 4, 5, 6, 7, 9, 255, 255, 255, 255, 255, 255 };
+
+	for (; x + 8 <= w; x += 8, g += 10) {
+		const uint16x8_t v = vld1q_u16(line + x);
+		uint16x8_t two = vshlq_u16(vandq_u16(v, vdupq_n_u16(3)), vld1q_s16(up));
+
+		two = vpaddq_u16(two, two);
+		two = vpaddq_u16(two, two);
+		const uint8x16_t ten = vqtbl1q_u8(vcombine_u8(vshrn_n_u16(v, 2), vmovn_u16(two)), vld1q_u8(order));
+
+		vst1_u8(g, vget_low_u8(ten));
+		vst1q_lane_u8(g + 8, ten, 8);
+		vst1q_lane_u8(g + 9, ten, 9);
+	}
+#endif
+	for (; x < w; x += 4, g += 5) {
 		g[0] = (uint8_t)(line[x] >> 2);
 		g[1] = (uint8_t)(line[x + 1] >> 2);
 		g[2] = (uint8_t)(line[x + 2] >> 2);
@@ -89,7 +133,14 @@ make_grey(void *context, size_t k)
 
 		unpack(line, m->w * 2, a);
 		unpack(line + m->f->stride, m->w * 2, b);
-		for (int x = 0; x < m->w; x++) {
+		int x = 0;
+#if VECTORS
+		for (; x + 8 <= m->w; x += 8) {
+			vst1q_u16(out + x, vaddq_u16(vpaddq_u16(vld1q_u16(a + 2 * x), vld1q_u16(a + 2 * x + 8)),
+			    vpaddq_u16(vld1q_u16(b + 2 * x), vld1q_u16(b + 2 * x + 8))));
+		}
+#endif
+		for (; x < m->w; x++) {
 			out[x] = (uint16_t)(a[2 * x] + a[2 * x + 1] + b[2 * x] + b[2 * x + 1]);
 		}
 	}
@@ -119,8 +170,16 @@ difference(const struct plane *a, const struct plane *b, int x0, int y0, int x1,
 	for (int y = y0; y < y1; y += step, lines++) {
 		const uint16_t *p = a->p + (size_t)y * a->w, *q = b->p + (size_t)(y + dy) * b->w + dx;
 		uint32_t line = 0;
+		int x = x0;
 
-		for (int x = x0; x < x1; x++) {
+#if VECTORS
+		uint32x4_t four = vdupq_n_u32(0);
+		for (; x + 8 <= x1; x += 8) {
+			four = vpadalq_u16(four, vabdq_u16(vld1q_u16(p + x), vld1q_u16(q + x)));
+		}
+		line = vaddvq_u32(four);
+#endif
+		for (; x < x1; x++) {
 			int d = p[x] - q[x];
 			line += (uint32_t)(d < 0 ? -d : d);
 		}
@@ -187,7 +246,7 @@ align_row(void *context, size_t i)
 		struct shift s = search(&m->small[0], &m->small[k], x0 / 4 > 4 ? x0 / 4 - 4 : 0, y0 / 4 > 4 ? y0 / 4 - 4 : 0,
 		    low(x1 / 4 + 4, m->small[0].w), low(y1 / 4 + 4, m->small[0].h), 1, m->whole[k], 3);
 
-		s = search(a, b, x0, y0, x1, y1, 1, finer(s), 3);
+		s = search(a, b, x0, y0, x1, y1, 2, finer(s), 3);       /* (every other line: grey's noise is a quarter as it is) */
 		if (difference(a, b, x0, y0, x1, y1, 1, m->exact[k].x, m->exact[k].y) * 0.95f <=
 		    difference(a, b, x0, y0, x1, y1, 1, s.x, s.y)) {
 			s = m->exact[k];
@@ -205,14 +264,28 @@ align_row(void *context, size_t i)
 					m->var[k][at] = -1;     /* (not in that frame) */
 					continue;
 				}
+#if VECTORS
+				int32x4_t sums = vdupq_n_s32(0), of_squares = sums;
+#endif
 				for (int y = cy; y < cy + BLOCK; y++) {
 					const uint16_t *p = a->p + (size_t)y * a->w + cx, *q = b->p + (size_t)(y + s.y) * b->w + cx + s.x;
+#if VECTORS
+					_Static_assert(BLOCK == 8, "a vector's");
+					const int16x8_t d = vreinterpretq_s16_u16(vsubq_u16(vld1q_u16(q), vld1q_u16(p)));
+					sums = vpadalq_s16(sums, d);
+					of_squares = vmlal_high_s16(vmlal_s16(of_squares, vget_low_s16(d), vget_low_s16(d)), d, d);
+#else
 					for (int x = 0; x < BLOCK; x++) {
 						int d = q[x] - p[x];
 						sum += d;
 						squares += d * d;
 					}
+#endif
 				}
+#if VECTORS
+				sum = vaddvq_s32(sums);
+				squares = vaddlvq_s32(of_squares);
+#endif
 				float off = (float)sum / (BLOCK * BLOCK);
 				m->off[k][at] = off;
 				m->var[k][at] = (float)squares / (BLOCK * BLOCK) - off * off;
@@ -397,7 +470,24 @@ draw_row(void *context, size_t by)
 				const float c = here[bx] + (next[bx] - here[bx]) * down;
 				const float l = here[before] + (next[before] - here[before]) * down;
 				const float r = here[after] + (next[after] - here[after]) * down;
-				for (int x = x0; x < x1; x++) {
+				int x = x0;
+#if VECTORS
+				if (x1 - x0 == BLOCK) {
+					static const float left[4] = { 0.4375f, 0.3125f, 0.1875f, 0.0625f }, right[4] = { 0.0625f, 0.1875f, 0.3125f, 0.4375f };
+					const float32x4_t g[2] = { vfmaq_n_f32(vdupq_n_f32(c), vld1q_f32(left), l - c),
+						vfmaq_n_f32(vdupq_n_f32(c), vld1q_f32(right), r - c) };
+
+					for (int i = 0; i < 2; i++, x += 4) {
+						const uint16x8_t v = vld1q_u16(line + 2 * (x + s.x));
+						float *to = sum + 2 * x;
+
+						vst1q_f32(to, vfmaq_f32(vld1q_f32(to), vcvtq_f32_u32(vmovl_u16(vget_low_u16(v))), vzip1q_f32(g[i], g[i])));
+						vst1q_f32(to + 4, vfmaq_f32(vld1q_f32(to + 4), vcvtq_f32_u32(vmovl_high_u16(v)), vzip2q_f32(g[i], g[i])));
+						vst1q_f32(of + x, vaddq_f32(vld1q_f32(of + x), g[i]));
+					}
+				}
+#endif
+				for (; x < x1; x++) {
 					const float u = ((float)(x - x0) + 0.5f) / BLOCK - 0.5f, g = u < 0 ? c + (l - c) * -u : c + (r - c) * u;
 					sum[2 * x] += g * line[2 * (x + s.x)];
 					sum[2 * x + 1] += g * line[2 * (x + s.x) + 1];
@@ -408,7 +498,19 @@ draw_row(void *context, size_t by)
 		for (int x = 0; x < w; x++) {
 			share[x] = m->lift / of[x];
 		}
-		for (int x = 0; x < w * 2; x++) {
+		int x = 0;
+#if VECTORS
+		const float32x4_t add = vdupq_n_f32(-black * m->lift + black + 0.5f);
+		for (; x + 8 <= w * 2; x += 8) {
+			const float32x4_t each = vld1q_f32(share + x / 2);
+			/* (what is under 0 becomes 0) */
+			const uint32x4_t a = vcvtq_u32_f32(vfmaq_f32(add, vld1q_f32(sum + x), vzip1q_f32(each, each)));
+			const uint32x4_t b = vcvtq_u32_f32(vfmaq_f32(add, vld1q_f32(sum + x + 4), vzip2q_f32(each, each)));
+
+			vst1q_u16(line + x, vminq_u16(vqmovn_high_u32(vqmovn_u32(a), b), vdupq_n_u16(1023)));
+		}
+#endif
+		for (; x < w * 2; x++) {
 			float p = sum[x] * share[x / 2] - black * m->lift + black + 0.5f;
 			line[x] = (uint16_t)(p < 0 ? 0 : p > 1023 ? 1023 : p);
 		}

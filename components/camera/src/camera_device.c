@@ -1076,8 +1076,8 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 			s->flash_stills += STILL_PICTURES;
 		} else {
 			s->stills_wanted += STILL_PICTURES;
-			s->shutter = mach_absolute_time();
 		}
+		s->shutter = mach_absolute_time();
 		unsigned wanted = s->stills_wanted, held = s->flash_stills;
 		pthread_mutex_unlock(&s->lock);
 		say("stream: StillImageCaptureNow (%s, stills_wanted=%u, with the flash %u)", s->camera->name, wanted, held);
