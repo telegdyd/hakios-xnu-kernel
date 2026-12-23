@@ -160,7 +160,7 @@ newest(void)
 }
 
 CFDataRef
-hakios_motion_copy(int output, uint64_t from, uint64_t until, uint64_t later, bool front)
+hakios_motion_copy(int output, uint64_t from, uint64_t until, uint64_t later, bool front, bool whole)
 {
 	static const double r = 0.70710678118654752;
 	/* the camera's axes to the device's: the back one's rows go down the phone, its columns to the left of the screen */
@@ -173,7 +173,7 @@ hakios_motion_copy(int output, uint64_t from, uint64_t until, uint64_t later, bo
 	bool there = gather();
 
 	/* (a sample from after the frame's middle row's exposure is some milliseconds on its way) */
-	for (int i = 0; there && i < 8 && newest() < until && newest() + ticks(0.03) > mach_absolute_time(); i++) {
+	for (int i = 0; whole && there && i < 8 && newest() < until && newest() + ticks(0.03) > mach_absolute_time(); i++) {
 		usleep(1000);
 		there = gather();
 	}

@@ -167,7 +167,8 @@ static uint32_t sensor_tele = HAKIOS_CAMERA_NONE;
 enum {
 	MD_PORT, MD_PTS, MD_EXPOSURE, MD_AGC, MD_ISP_DGAIN, MD_SENSOR_DGAIN, MD_ISO_BASE, MD_FRAME_RATE, MD_LUX, MD_SNR,
 	MD_AF_STATUS, MD_FOCUSING, MD_AE_STABLE, MD_AE_LOCKED, MD_AWB_STABLE, MD_AWB_LOCKED, MD_AF_LOCKED, MD_ZOOM, MD_EXPOSURE_BIAS, MD_EXPOSURE_BIAS_ID,
-	MD_MOTION, MD_ROWS_SKEW, MD_FRAME_SKEW, MD_RAW_WIDTH, MD_RAW_HEIGHT, MD_RAW_CROP, MD_READOUT, MD_QUADRA, MD_LENS, MD_FOCUS_AT, MD_KEYS
+	MD_MOTION, MD_ROWS_SKEW, MD_FRAME_SKEW, MD_RAW_WIDTH, MD_RAW_HEIGHT, MD_RAW_CROP, MD_READOUT, MD_QUADRA, MD_LENS, MD_FOCUS_AT, MD_FOCUS_ID,
+	MD_MANUAL_FOCUS_ID, MD_KEYS
 };
 static const char *const md_names[MD_KEYS] = {
 	"kFigCaptureStreamMetadata_PortType", "kFigCaptureSampleBufferAttachmentKey_OriginalPresentationTimeStamp",
@@ -183,6 +184,7 @@ static const char *const md_names[MD_KEYS] = {
 	"kFigCaptureStreamMetadata_RawSensorHeight", "kFigCaptureStreamMetadata_TotalSensorCropRect",
 	"kFigCaptureStreamMetadata_SensorReadoutRect", "kFigCaptureStreamMetadata_QuadraBinningFactor",
 	"kFigCaptureSampleBufferMetadata_LensPositionPrecomputed", "kFigCaptureStreamMetadata_CurrentFocusPosition",
+	"kFigCaptureStreamMetadata_FocusNowCommandID", "kFigCaptureStreamMetadata_ManualFocusCommandID",
 };
 static CFStringRef md_key[MD_KEYS];
 #define still_zoom_attachment   CFSTR("hakios.still-zoom")      /* on a photograph: the zoom the graph is to cut */
@@ -397,6 +399,8 @@ static const struct prop stream_props[] = {
 	{ "FocusNow", "Collection", "WriteOnly" }, { "PeakTrackingFocusNow", "Collection", "WriteOnly" },
 	{ "LockAFNow", "Boolean", "WriteOnly" }, { "ManualFocusNow", "Collection", "WriteOnly" },
 	{ "AFWindowParams", "Collection", "ReadWrite" }, { "AutoFocusMode", "Number", "ReadWrite" },
+	/* the phone's motion comes with every frame (camera_motion.c): Time-lapse asks for no stills without it */
+	{ "ISPMotionDataEnabled", "Boolean", "ReadWrite" },
 }, device_props[] = {
 	{ "StreamArray", "Collection", "ReadOnly" }, { "Clock", "Clock", "ReadOnly" }, { "ClientIsActive", "Boolean", "ReadWrite" },
 	{ "SupportedSynchronizedStreamsGroups", "Collection", "ReadOnly" }, { "MemoryPoolID", "Number", "ReadWrite" },
@@ -672,6 +676,9 @@ struct stream {
 	struct exposure_bias exposure_bias;
 	bool            af_now;         /* a focus asked for (AutoFocusNow and the like): a search at the next frame */
 	bool            af_locked;      /* LockAFNow: no search but one asked for */
+	/* what a search was asked for with: its number, given back in the frames' metadata once it is done, and to lock then */
+	int32_t         focus_command, manual_focus_command;
+	bool            lock_after_focus;
 	float           af_window[4];   /* AFWindowParams: where to focus, as fractions of the frame (x0, y0, x1, y1) */
 	struct output   out[OUTPUTS];
 	pthread_mutex_t lock;
@@ -694,7 +701,31 @@ stream_of(CMBaseObjectRef o)
 	return derived_storage(o);
 }
 
-bool hakios_camera_steady;              /* the graph steadies the movie (inject_capture.c) */
+bool hakios_camera_steady;              /* the graph has a margin to steady the movie in (inject_capture.c) */
+static bool steadied;                   /* ... and does it: not Slo-mo, whose pictures it leaves to the ISP */
+/* the numbers of the last focus commands that are done: MD_FOCUS_ID, MD_MANUAL_FOCUS_ID */
+static struct { int32_t focus, manual; } focus_done;
+
+/* a number or truth in a command's dictionary; 0 without one */
+static int32_t
+command_number(CFTypeRef command, const char *name)
+{
+	int32_t number = 0;
+
+	if (command != NULL && CFGetTypeID(command) == CFDictionaryGetTypeID()) {
+		CFStringRef key = CFStringCreateWithCString(NULL, name, kCFStringEncodingUTF8);
+		CFTypeRef value = CFDictionaryGetValue(command, key);
+
+		if (value != NULL && CFGetTypeID(value) == CFNumberGetTypeID()) {
+			(void)CFNumberGetValue(value, kCFNumberSInt32Type, &number);
+		} else if (value != NULL && CFGetTypeID(value) == CFBooleanGetTypeID()) {
+			number = CFBooleanGetValue(value);
+		}
+		CFRelease(key);
+	}
+	return number;
+}
+
 bool hakios_camera_no_border;           /* the wide camera's zoom comes without the graph's border (inject_capture.c) */
 
 static float
@@ -1189,8 +1220,13 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 			if (s->af_locked) {
 				s->af_now = false;
 			}
+		} else if (key_is(key, "ManualFocusNow")) {
+			/* (Time-lapse: the lens to stay where it is, which LockAFNow just before it has done) */
+			s->manual_focus_command = command_number(value, "CommandID");
 		} else if (key_is(key, "AutoFocusNow") || key_is(key, "ContinuousAutoFocusNow") || key_is(key, "FocusNow") ||
 		    key_is(key, "PeakTrackingFocusNow")) {
+			s->focus_command = command_number(value, "CommandID");
+			s->lock_after_focus = command_number(value, "LockAfterFocus") != 0;
 			s->af_locked = false;
 			if (value != kCFBooleanFalse) {
 				s->af_now = true;
@@ -2093,7 +2129,7 @@ motion_metadata(CFMutableDictionaryRef m, int output, const struct output *out, 
 		return;
 	}
 	md_put(m, MD_MOTION, hakios_motion_copy(output, f->time - ticks_of_ns(readout + exposure), f->time - ticks_of_ns(exposure / 2),
-	    ticks_of_ns(turned ? readout / 2 : readout), f->sensor == f->darwin_front));
+	    ticks_of_ns(turned ? readout / 2 : readout), f->sensor == f->darwin_front, __atomic_load_n(&steadied, __ATOMIC_ACQUIRE)));
 	md_put(m, MD_ROWS_SKEW, number_i(skew));
 	md_put(m, MD_FRAME_SKEW, number_i((int64_t)(skew * h / f->height)));
 	md_put(m, MD_RAW_WIDTH, number_i(f->width));
@@ -2135,6 +2171,12 @@ frame_metadata(const struct isp *isp, const struct hakios_camera_frame *f, const
 	md_put(m, MD_FOCUSING, number_i(0));
 	/* (of 255) */
 	md_put(m, MD_FOCUS_AT, number_i(f->focus == HAKIOS_CAMERA_NO_FOCUS ? 0 : f->focus * 255 / 1023));
+	if (focus_done.focus != 0) {
+		md_put(m, MD_FOCUS_ID, number_i(focus_done.focus));
+	}
+	if (focus_done.manual != 0) {
+		md_put(m, MD_MANUAL_FOCUS_ID, number_i(focus_done.manual));
+	}
 	md_put(m, MD_AE_STABLE, CFRetain(ae_locked || !isp->asked ? kCFBooleanTrue : kCFBooleanFalse));
 	md_put(m, MD_AE_LOCKED, CFRetain(ae_locked ? kCFBooleanTrue : kCFBooleanFalse));
 	md_put(m, MD_EXPOSURE_BIAS, number_i(bias.gain));
@@ -2598,6 +2640,7 @@ af_frame(int device, struct af *af, const struct isp *isp, const struct hakios_c
 	if (locked) {
 		af->known = false;
 		af->pending = false;
+		af->now = false;
 		af->state = AF_WATCH;
 		return;
 	}
@@ -4189,7 +4232,9 @@ worker(void *context)
 		if (viewing) {
 			ife_scale_sent = 0;
 		}
-		const bool steady = __atomic_load_n(&hakios_camera_steady, __ATOMIC_ACQUIRE) && active->out[0].video_range;
+		const bool steady = __atomic_load_n(&hakios_camera_steady, __ATOMIC_ACQUIRE) && active->out[0].video_range && active->max_fps <= 60;
+
+		__atomic_store_n(&steadied, steady, __ATOMIC_RELEASE);
 		if (steady != lens_still) {
 			struct hakios_camera_command lc = { .command = HAKIOS_CAMERA_STILL_LENS, .a = steady };
 
@@ -4531,6 +4576,16 @@ worker(void *context)
 				CVPixelBufferUnlockBaseAddress(taken[0], kCVPixelBufferLock_ReadOnly);
 			}
 		}
+		pthread_mutex_lock(&s->controls_lock);
+		if (!s->af_now && !af.now && af.state < AF_CLIMB) {
+			if (s->lock_after_focus) {
+				s->lock_after_focus = false;
+				s->af_locked = af_locked = true;
+			}
+			focus_done.focus = s->focus_command;
+		}
+		focus_done.manual = s->manual_focus_command;
+		pthread_mutex_unlock(&s->controls_lock);
 		s->frames++;
 
 		CFDictionaryRef metadata = frame_metadata(&isp, f, &st, active->port, ae_locked, af_locked, af.state >= AF_CLIMB, applied_bias,

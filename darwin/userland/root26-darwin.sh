@@ -580,7 +580,8 @@ echo "/hakios/lib/libhakios-backlight.dylib SpringBoard" >> $T/etc/inject.conf
 echo "/hakios/lib/libhakios-brightness.dylib SpringBoard backboardd Preferences" >> $T/etc/inject.conf
 # cameracaptured, iOS 27's camera daemon: the flashlight's server given the kernel's flashlight (src:
 # components/camera/src/inject_capture.c). It does nothing where the kernel has none (boot-arg torch=3).
-echo "/hakios/lib/libhakios-capture.dylib cameracaptured" >> $T/etc/inject.conf
+# nebulad makes and steadies Time-lapse's movies: the same stabilizer as cameracaptured's.
+echo "/hakios/lib/libhakios-capture.dylib cameracaptured nebulad" >> $T/etc/inject.conf
 echo "/hakios/lib/libhakios-irisdec.dylib videocodecd" >> $T/etc/inject.conf
 # Camera.app: its preview's picture given a size where AVFoundation leaves it none (components/camera/src/inject_camera_app.c)
 echo "/hakios/lib/libhakios-camapp.dylib Camera" >> $T/etc/inject.conf

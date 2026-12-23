@@ -370,16 +370,21 @@ steady_type(int type)
 	return type == 3 || type == 4 ? 2 : type;
 }
 
+/* (a format that says nothing: with a camera whose frames bring their motion the ISP would be taken to do it) */
 static int
 steady_standard(id self, SEL selector)
 {
-	return steady_type(original_steady_standard(self, selector));
+	const int type = original_steady_standard(self, selector);
+
+	return type == 0 ? 2 : steady_type(type);
 }
 
 static int
 steady_cinematic(id self, SEL selector)
 {
-	return steady_type(original_steady_cinematic(self, selector));
+	const int type = original_steady_cinematic(self, selector);
+
+	return type == 0 ? 2 : steady_type(type);
 }
 
 /* ... and the application's own word for the type, where it brings one */
@@ -445,13 +450,14 @@ typedef id (*init_fn)(id, SEL);
 static init_fn original_scaler_init;
 static int_getter original_steady_prepare;
 static _Thread_local bool steady_preparing;
+static bool clips;                      /* this is nebulad (clips_init()) */
 
 static id
 scaler_init(id self, SEL selector)
 {
 	id made = original_scaler_init(self, selector);
 
-	return made != NULL || !steady_preparing ? made : class_createInstance(objc_getClass("FigM2MController"), 0);
+	return made != NULL || !(steady_preparing || clips) ? made : class_createInstance(objc_getClass("FigM2MController"), 0);
 }
 
 static int
@@ -1471,12 +1477,36 @@ preview_path(void)
 	}
 }
 
+/*
+ * nebulad, which makes Time-lapse's movie out of its stills, steadies it by the motion they were given: with the stabilizer
+ * that cameracaptured's movies have, and the same scaler missing. Nothing else of this library is for it.
+ */
+
+static void
+clips_init(void)
+{
+	IMP was;
+
+	if (class_getInstanceMethod(objc_getClass("FigM2MController"), sel_registerName("init")) !=
+	    class_getInstanceMethod(objc_getClass("NSObject"), sel_registerName("init")) &&
+	    replace("FigM2MController", "init", "@@:", (IMP)scaler_init, &was)) {
+		original_scaler_init = (init_fn)was;
+	}
+}
+
 /* CMCapture may come after this library: the methods are replaced once its classes are there */
 static void
 image_added(__unused const struct mach_header *header, __unused intptr_t slide)
 {
 	static bool done;
 
+	if (clips) {
+		if (!done && objc_getClass("FigM2MController") != NULL) {
+			done = true;
+			clips_init();
+		}
+		return;
+	}
 	if (done || objc_getClass("FigFlashlightLocal") == NULL || objc_getClass("BWFigCaptureDeviceVendor") == NULL) {
 		return;
 	}
@@ -1492,6 +1522,14 @@ image_added(__unused const struct mach_header *header, __unused intptr_t slide)
 __attribute__((constructor)) static void
 capture_init(void)
 {
+	clips = strcmp(getprogname(), "nebulad") == 0;
+	if (clips) {
+		if ((hakios_camera_fd = open("/dev/console", O_WRONLY | O_NOCTTY)) < 0) {
+			hakios_camera_fd = 2;
+		}
+		_dyld_register_func_for_add_image(image_added);
+		return;
+	}
 	torch = open("/dev/hakios-torch", O_WRONLY);
 	camera = access("/dev/hakios-camera", F_OK) == 0;
 	if (torch < 0 && !camera) {
