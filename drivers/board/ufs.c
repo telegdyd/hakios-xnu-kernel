@@ -1103,6 +1103,13 @@ ufs_var_ioctl(u_long cmd, caddr_t data)
 	case DKIOCISWRITABLE:
 		*(uint32_t *)data = 1;
 		return 0;
+	case DKIOCISSOLIDSTATE:
+		/*
+		 * Flash. Unsaid, it is taken for a disk that turns: a thread of low priority then has its reads 40 to 200 ms
+		 * apart while others read, not 5 to 25 (the camera's GPU programs took 15 s of a first photograph's time).
+		 */
+		*(uint32_t *)data = 1;
+		return 0;
 	case DKIOCGETMAXBLOCKCOUNTREAD:
 	case DKIOCGETMAXBLOCKCOUNTWRITE:
 		*(uint64_t *)data = ufs_buffer_size / ufs_var_bsize;
@@ -1332,6 +1339,9 @@ ufs_ioctl(dev_t dev, u_long cmd, caddr_t data, __unused int fflag, __unused proc
 		return 0;
 	case DKIOCISWRITABLE:
 		*(uint32_t *)data = 0;  /* the block device, which is what a filesystem would ask */
+		return 0;
+	case DKIOCISSOLIDSTATE:
+		*(uint32_t *)data = 1;
 		return 0;
 	case DKIOCGETMAXBLOCKCOUNTREAD:
 		*(uint64_t *)data = ufs_buffer_size / ufs_bsize[part];
