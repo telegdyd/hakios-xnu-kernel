@@ -4076,6 +4076,7 @@ worker(void *context)
 	size_t bytes = 0, raw_cap = 0, preview_cap = 0;
 	uint32_t tuned_for = ~0u;
 	uint32_t switched_to = HAKIOS_CAMERA_NONE;
+	struct stream *held = NULL;             /* whose pictures the last were: they go on until another lens's come */
 	uint32_t ife_scale_sent = 0, beside_sent = HAKIOS_CAMERA_NONE;
 	uint32_t fps_sent = 30u;                /* the mode asked of the kernel: frames a second, and a video's shape << 16 */
 	bool has_preview = false, preview_using_raw = false, ioctl_read_ok = true;
@@ -4138,6 +4139,31 @@ worker(void *context)
 			int sel = __atomic_load_n(&dual_selected, __ATOMIC_ACQUIRE);
 			active = (sel == 2 && all_streams[2] != NULL) ? stream_of(all_streams[2]) : stream_of(all_streams[0]);
 		}
+		/*
+		 * From one lens of the back to another the kernel goes over between two frames, the other running already
+		 * (HAKIOS_CAMERA_BESIDE): asked for here, and the pictures are the last lens's, for the stream they were for,
+		 * until the first of the other's.
+		 */
+		struct stream *const chosen = active;
+		bool pending = false;
+		if (buffer != NULL && held != NULL && head.sensor != head.darwin_front && !chosen->camera->front) {
+			const float zoom = effective_zoom(chosen, co_running);
+			const uint32_t to = sensor_of(chosen->camera, &head, zoom);
+
+			pending = to != head.sensor;
+			if (pending ? switched_to != to : switched_to != HAKIOS_CAMERA_NONE) {
+				struct hakios_camera_command c = { .command = HAKIOS_CAMERA_SENSOR, .a = to, .b = ~0u };
+
+				switched_to = pending ? to : HAKIOS_CAMERA_NONE;
+				say("stream: %s zoom %.2fx (eff %.2fx) switching sensor %u -> %u", chosen->camera->name, chosen->zoom, zoom,
+				    head.sensor, to);
+				(void)write(device, &c, sizeof(c));
+			}
+			if (pending) {
+				active = held;
+			}
+		}
+		held = active;
 
 		if (buffer == NULL) {
 			/* (another sensor, or another start: its views begin anew) */
@@ -4165,6 +4191,7 @@ worker(void *context)
 					say("the kernel's frames are camera %u's: to %u, the %s", head.sensor, c.a, active->camera->name);
 					(void)write(device, &c, sizeof(c));
 				}
+				usleep(2000);   /* (a look at a frame does not use it up: the same one would be there at once) */
 				continue;
 			}
 			switched_to = HAKIOS_CAMERA_NONE;
@@ -4291,7 +4318,7 @@ worker(void *context)
 
 			next = head.sensor != head.darwin_back ? head.darwin_back : far ? sensor_tele : co_running ? sensor_uw : HAKIOS_CAMERA_NONE;
 		}
-		if (next != beside_sent) {
+		if (next != beside_sent && !pending) {
 			struct hakios_camera_command bc = { .command = HAKIOS_CAMERA_BESIDE, .a = next };
 
 			beside_sent = next;
@@ -4355,6 +4382,10 @@ worker(void *context)
 		 */
 		if (n >= (ssize_t)sizeof(head) && !same_shape(f, &head)) {
 			say("the kernel's frames changed shape (%ux%u, camera %u): sized again", f->width, f->height, f->sensor);
+			if (f->sensor != head.sensor) {
+				has_preview = false;
+				memset(&ife_iq, 0, sizeof(ife_iq));
+			}
 			ife_scale_sent = 0;
 			isp.asked = false;      /* (an exposure in the other mode's lines) */
 			free(buffer);
@@ -4431,7 +4462,8 @@ worker(void *context)
 		 */
 		float eff_zoom = effective_zoom(active, co_running);
 		uint32_t want = sensor_of(active->camera, f, eff_zoom);
-		if (f->sensor != want) {
+		/* (of the back's lenses the start of this loop sees to it) */
+		if (f->sensor != want && (active->camera->front || f->sensor == f->darwin_front)) {
 			struct hakios_camera_command c = { .command = HAKIOS_CAMERA_SENSOR, .a = want, .b = ~0u };
 			say("stream: %s zoom %.2fx (eff %.2fx) switching sensor %u -> %u", active->camera->name, active->zoom, eff_zoom, f->sensor, want);
 			(void)write(device, &c, sizeof(c));

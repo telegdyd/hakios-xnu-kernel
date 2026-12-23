@@ -6105,6 +6105,10 @@ stream_session(struct stream_persist *ps)
 	}
 	step = "frames";
 	ok = stream_frames(p, ps->ctx, irq, &frames, &dropped);
+	/* (the last frame is on its way to its reader: some hundred microseconds) */
+	for (unsigned i = 0; ok && stream_halted && i < 12 && __atomic_load_n(&stream_given, __ATOMIC_RELAXED) < stream_sequence; i++) {
+		delay_for_interval(250, NSEC_PER_USEC);
+	}
 out:
 	lck_mtx_lock(&stream_lock);
 	stream_streaming = false;
@@ -6316,12 +6320,11 @@ stream_acquire_slot(struct hakios_camera_frame *f, int *slot_out, vm_offset_t *a
 			return EIO;
 		}
 		b = -1;
-		if (active_sensor == stream_target_sensor) {
-			for (int i = 0; i < (int)STREAM_SLOTS; i++) {
-				if (stream_slot[i].state == SLOT_READY && stream_slot[i].sequence > stream_given &&
-				    (b < 0 || stream_slot[i].sequence > stream_slot[b].sequence)) {
-					b = i;
-				}
+		/* (with another sensor asked for, this one's still: they are shown until the other's come) */
+		for (int i = 0; i < (int)STREAM_SLOTS; i++) {
+			if (stream_slot[i].state == SLOT_READY && stream_slot[i].sequence > stream_given &&
+			    (b < 0 || stream_slot[i].sequence > stream_slot[b].sequence)) {
+				b = i;
 			}
 		}
 		if (b >= 0 && stream_ring) {
@@ -6397,6 +6400,8 @@ stream_read_dev(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 	vm_offset_t at = 0, preview = 0;
 	int b = -1;
 	bool has_ife = false;
+	/* (what the frames are like, to have room for one: the frame itself is still to be read) */
+	const bool look = uio_resid(uio) <= (user_ssize_t)sizeof(f);
 	int error = stream_acquire_slot(&f, &b, &at, &preview, &full, &has_ife);
 	if (error) {
 		return error;
@@ -6426,6 +6431,13 @@ stream_read_dev(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 		error = uiomove((caddr_t)preview, (int)n, uio);
 	}
 	stream_release_slot(b, false);
+	if (look) {
+		lck_mtx_lock(&stream_lock);
+		if (stream_given == f.sequence) {
+			stream_given--;
+		}
+		lck_mtx_unlock(&stream_lock);
+	}
 	return error;
 }
 
@@ -6623,6 +6635,9 @@ stream_write_dev(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 		if (stream_target_sensor != c.a) {
 			cam_log("cam_probe: stream: switching sensor %u -> %u (%s)\n", stream_target_sensor, c.a,
 			    hakios_board()->cameras.sensors[c.a].chip);
+			if (stream_beside == c.a) {
+				stream_beside = stream_target_sensor;   /* (they change places) */
+			}
 			stream_target_sensor = c.a;
 			stream_wanted = true;
 		}
