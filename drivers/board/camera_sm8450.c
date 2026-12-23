@@ -595,14 +595,18 @@ cci_start(struct cam_probe *cam)
 	return true;
 }
 
+/*
+ * 400 kHz of the 19.2 MHz the CCI has (i2c-qcom-cci.c, I2C_MODE_FAST at that clock). At I2C's 100 kHz a sensor's tables took
+ * 170 to 190 ms, all of it with no picture when a lens is changed.
+ */
 static void
 cci_timing(vm_offset_t cci)
 {
-	write_reg(cci + CCI_M_SCL_CTL + 0x00, 78u << 16 | 114u);
-	write_reg(cci + CCI_M_SCL_CTL + 0x04, 28u << 16 | 28u);
-	write_reg(cci + CCI_M_SCL_CTL + 0x08, 10u << 16 | 77u);
-	write_reg(cci + CCI_M_SCL_CTL + 0x0c, 118);
-	write_reg(cci + CCI_M_SCL_CTL + 0x10, 1u << 8 | 6u << 4 | 1u); /* SCL stretch, hold and spike widths */
+	write_reg(cci + CCI_M_SCL_CTL + 0x00, 20u << 16 | 28u);
+	write_reg(cci + CCI_M_SCL_CTL + 0x04, 21u << 16 | 21u);
+	write_reg(cci + CCI_M_SCL_CTL + 0x08, 13u << 16 | 18u);
+	write_reg(cci + CCI_M_SCL_CTL + 0x0c, 32);
+	write_reg(cci + CCI_M_SCL_CTL + 0x10, 6u << 4 | 3u);    /* SCL stretch, hold and spike widths */
 }
 
 static bool
@@ -2116,7 +2120,7 @@ ois_wait_ready(vm_offset_t cci, uint32_t *last_status)
  * (matches semco_imx789_MP.bin OISDriver centeringOnSettings/stillModeSettings/oisEnableSettings).
  */
 static void
-ois_up(vm_offset_t cci)
+ois_power(void)
 {
 	if (strcmp(SENSOR->chip, "IMX789") != 0) {
 		return;
@@ -2131,12 +2135,21 @@ ois_up(vm_offset_t cci)
 		return;
 	}
 	ois_rail_held = true;
+}
+
+/* (ois_power() a while before: the chip starts by itself meanwhile) */
+static void
+ois_up(vm_offset_t cci)
+{
+	if (strcmp(SENSOR->chip, "IMX789") != 0 || !ois_rail_held) {
+		return;
+	}
 	uint32_t fw0 = 0, fw1 = 0, st = 0;
 	unsigned waited_ms = 0;
 	bool ready = false;
-	for (unsigned i = 0; i < 30; i++) {
-		delay_for_interval(10, NSEC_PER_MSEC);
-		waited_ms += 10;
+	for (unsigned i = 0; i < 150; i++) {
+		delay_for_interval(2, NSEC_PER_MSEC);
+		waited_ms += 2;
 		if (ois_ram_read32(cci, OIS_REG_FW_VER0, &fw0) && fw0 != 0 && fw0 != 0xffffffffu) {
 			ready = true;
 			break;
@@ -2196,7 +2209,7 @@ ois_up(vm_offset_t cci)
 	    waited_ms, fw0, fw1, servo_rd, ois_rd, gx, gy);
 	return;
 fail:
-	err = hakios_cam_rail_vote("ldoi6", 2800, -1, &ois_rail, false);
+	int err = hakios_cam_rail_vote("ldoi6", 2800, -1, &ois_rail, false);
 	ois_rail_held = false;
 	cam_log("cam_probe: ois: ldoi6 restore after init failure %d\n", err);
 }
@@ -5506,6 +5519,7 @@ stream_session(struct stream_persist *ps)
 		goto out;
 	}
 	uint64_t up_ms = stream_ms();
+	ois_power();
 	step = "IMX789 init and mode 1 tables";
 	if (!cci_table(p.hw.cci, cam_init_regs, cam_init_count, "init") ||
 	    !cci_table(p.hw.cci, cam_mode_regs, cam_mode_count, "mode") || !sensor_turn(p.hw.cci)) {

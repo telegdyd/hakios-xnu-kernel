@@ -4426,6 +4426,16 @@ worker(void *context)
 			switched_to = want;
 			continue;
 		}
+		{
+			static uint64_t last_time;
+			static uint32_t last_sensor = HAKIOS_CAMERA_NONE;
+
+			if (f->sensor != last_sensor && last_time != 0 && f->time > last_time) {
+				say("another lens: no picture for %u ms (camera %u to %u)", (unsigned)(still_ms(f->time) - still_ms(last_time)), last_sensor, f->sensor);
+			}
+			last_time = f->time;
+			last_sensor = f->sensor;
+		}
 		if (f->view != 0 && direct.view.id == 0) {
 			/* (a view the kernel fitted to this sensor, of all of its frame: the rest of the zoom is drawn) */
 			const float z = f->sensor == sensor_tele && sensor_tele != HAKIOS_CAMERA_NONE ? tele_zoom(f, eff_zoom) : eff_zoom;
