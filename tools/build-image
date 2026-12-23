@@ -397,8 +397,16 @@ def parallel_build(jobs, userland, uefi):
         firmware.result()
 
 
+def build_host():
+    """The machine to build on first, or ''. (A file of its own: an older commit's build-image refuses an inputs file
+    with a word it does not know.)"""
+    named = inputs_file('').parent / 'build-host'
+    return named.read_text().strip() if named.is_file() else ''
+
+
 def retention(images):
-    """The newest KEEP builds of each kind stay, and the one the phone's flash holds."""
+    """The newest KEEP builds of each kind stay, and the one the phone's flash holds. Where another machine builds
+    (build-host), one full build is enough: that machine keeps KEEP of its own."""
     for kernel_kind in (False, True):     # (a --kernel build never pushes out the last builds with a system image;
         # one named -ram is a --kernel build from before the option's rename)
         builds = sorted((d for d in images.iterdir() if d.is_dir() and (d / 'build.json').is_file() and
@@ -408,9 +416,10 @@ def retention(images):
         # install is checked against it)
         installed = images / '.installed-system'
         keep = installed.read_text().strip() if installed.is_file() else ''
-        for old in [d for d in builds[KEEP:] if d.name != keep]:
+        count = 1 if not kernel_kind and build_host() else KEEP
+        for old in [d for d in builds[count:] if d.name != keep]:
             shutil.rmtree(old)
-            say(f'removed the older build {old.name} (the newest {KEEP} of its kind are kept)')
+            say(f'removed the older build {old.name} (kept: the newest {count} of its kind, and the one on the phone)')
 
 
 def build_remotely(host, board, package, inputs, tools, options):
@@ -555,9 +564,7 @@ def run(options):
                 commits[label] = clean_commit(tree, label, windows_phase=phase if label == 'common' else None)
                 if (tree / '.githooks').is_dir():
                     git(tree, 'config', 'core.hooksPath', '.githooks')
-        # (a file of its own: an older commit's build-image refuses an inputs file with a word it does not know)
-        named = inputs_path.parent.parent / 'build-host'
-        host = named.read_text().strip() if named.is_file() else ''
+        host = build_host()
         if host and not options.local and build_remotely(host, board, package, inputs, tools, options):
             return
         mirror = Path(os.environ.get('HAKIOS_BUILD_TREE') or Path.home() / 'ncommon' / 'hakios')
