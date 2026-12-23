@@ -1950,6 +1950,7 @@ static LCK_MTX_DECLARE(iris_lock, &iris_group);
 #define DEC_PIXEL_IOVA      0x40000000u
 #define DEC_PIXEL_WINDOW    0x18000000u /* 384 MiB pixel IOVA window (0x40000000..0x58000000) */
 #define DEC_BS_SLOTS        4u
+#define BS_ROOM             5u  /* (a movie has one more: MOVIE_STREAMS) */
 #define DEC_MAX_RAW         16u
 #define DEC_MAX_DPB         20u
 #define DEC_READY_RING      16u
@@ -1990,11 +1991,22 @@ struct movie_map {
 	uint64_t used;
 };
 
+/*
+ * A movie's stream buffers: the firmware has them all from the start, more than there are frames with it, and each again
+ * once it is read, as Qualcomm's driver does it. Given one with each frame, the one just come back, it lost the second
+ * frame's in one session of thirty ("Missing corresponding Output Buffer for FBD") and the recording ended there.
+ */
+#define MOVIE_STREAMS (HAKIOS_IRIS_MOVIE_DEPTH + 2)
+_Static_assert(MOVIE_STREAMS == BS_ROOM, "a movie's stream buffers");
+
 /* A frame with the encoder. */
 struct movie_frame {
 	uint64_t tag, since;
 	uint64_t timestamp;             /* us; the firmware gives it back with the stream */
 	struct movie_map *map;          /* NULL: copied to raw[1 + its place] */
+	bool coded;                     /* its stream is there: */
+	uint32_t stream, offset, bytes; /* the stream buffer it is in, and where */
+	uint64_t took;
 };
 
 struct iris_dec_session {
@@ -2022,10 +2034,10 @@ struct iris_dec_session {
 	bool draining;
 	bool eos_seen;
 	bool error;
-	bool bs_busy[DEC_BS_SLOTS];
+	bool bs_busy[BS_ROOM];
 	bool bs_released;
 
-	struct iris_dma_buf bs[DEC_BS_SLOTS];
+	struct iris_dma_buf bs[BS_ROOM];
 	struct iris_dma_buf persist;
 	struct iris_dma_buf bin;
 	struct iris_dma_buf comv;
@@ -2673,7 +2685,7 @@ dec_close_locked(struct iris_dec_session *d)
 			(void)hakios_smmu_unmap(d->core.pixels, d->maps[i].iova, d->maps[i].bytes);
 		}
 	}
-	for (uint32_t i = 0; i < DEC_BS_SLOTS; ++i) {
+	for (uint32_t i = 0; i < BS_ROOM; ++i) {
 		dec_unmap_buf(d->core.smmu, &d->bs[i]);
 	}
 	dec_unmap_buf(d->core.smmu, &d->persist);
@@ -2705,7 +2717,7 @@ dec_close_locked(struct iris_dec_session *d)
 	for (uint32_t i = 0; i < d->raw_count; ++i) {
 		dec_free_buf(&d->raw[i]);
 	}
-	for (uint32_t i = 0; i < DEC_BS_SLOTS; ++i) {
+	for (uint32_t i = 0; i < BS_ROOM; ++i) {
 		dec_free_buf(&d->bs[i]);
 	}
 	dec_free_buf(&d->persist);
@@ -3235,6 +3247,8 @@ movie_init(struct iris_dec_session *d, const struct hakios_surface_view *v, uint
 		{ &d->bs[0], 0, 0, stream, false },
 		{ &d->bs[1], 0, 0, stream, false },
 		{ &d->bs[2], 0, 0, stream, false },
+		{ &d->bs[3], 0, 0, stream, false },
+		{ &d->bs[4], 0, 0, stream, false },
 		{ &d->raw[0], HFI_BUF_VPSS, 0, is_4k ? 16777216u : 4194304u, true },
 		/* SM8450 firmware reports 21612032 bytes for 1920x1088 Main; scale 4x for UHD. */
 		{ &d->bin, HFI_BUF_BIN, 0, is_4k ? 92274688u : 21612032u, false },
@@ -3267,6 +3281,12 @@ movie_init(struct iris_dec_session *d, const struct hakios_surface_view *v, uint
 	}
 	d->bs_started = hfi_u32_command(p, IRIS_SESSION_ID, HFI_PROP_QUALITY, 0,
 	    HFI_PORT_BITSTREAM, HFI_PAYLOAD_ENUM, 1, 0) && encoder_port(p, HFI_CMD_START, HFI_PORT_BITSTREAM);
+	for (unsigned b = 0; d->bs_started && b < MOVIE_STREAMS; b++) {
+		if (!hfi_queue_buffer(p, HFI_BUF_BITSTREAM, b, HFI_PORT_BITSTREAM, d->bs[b].iova, d->bs[b].asked, 0)) {
+			return false;
+		}
+		d->bs_busy[b] = true;
+	}
 	d->map_iova = d->next_pixel_iova;
 	d->map_window = (uint32_t)round_page(d->raw_size) + PAGE_SIZE;
 	if (d->bs_started) {
@@ -3533,24 +3553,51 @@ movie_in_locked(struct hakios_iris_movie_in *r, void **surface, const struct hak
 	r->copied = !m ? HAKIOS_IRIS_MOVIE_COPIED : m->chroma ? HAKIOS_IRIS_MOVIE_COPIED_CHROMA : 0;
 	f->map = m;
 	f->tag = r->tag;
+	f->coded = false;
 	f->since = mach_absolute_time();
 	d->in++;
 	movie_cost.in_abs += f->since - began;
 	movie_cost.copied += !m;
 	movie_cost.chroma += m && m->chroma;
 	movie_cost.together += d->in - d->out;
-	/* (the firmware fills whichever stream buffer it likes: as many as there are frames, any of the free ones) */
-	unsigned b = 0;
-	while (b < HAKIOS_IRIS_MOVIE_DEPTH - 1 && d->bs_busy[b]) {
-		b++;
-	}
-	d->bs_busy[b] = true;
 	f->timestamp = (uint64_t)d->in * 1000000u / d->fps;
-	if (!hfi_queue_buffer(&d->core, HFI_BUF_BITSTREAM, b, HFI_PORT_BITSTREAM, d->bs[b].iova, d->bs[b].asked, 0) ||
-	    !hfi_queue_picture(&d->core, HFI_BUF_RAW, place, HFI_PORT_RAW, iova, d->raw_size, d->raw_size, f->timestamp)) {
+	if (!hfi_queue_picture(&d->core, HFI_BUF_RAW, place, HFI_PORT_RAW, iova, d->raw_size, d->raw_size, f->timestamp)) {
 		return movie_failed(d, "a frame not queued");
 	}
 	return 0;
+}
+
+/* A stream the firmware gives back, to the frame it is of, by its time. */
+static const char *
+movie_answer(struct iris_dec_session *d, const struct hfi_buffer *out)
+{
+	const struct iris_dma_buf *bs = &d->bs[MIN(out->index, MOVIE_STREAMS - 1)];
+	struct movie_frame *f = NULL;
+
+	for (uint32_t i = d->out; i != d->in; i++) {
+		struct movie_frame *g = &d->frames[i % HAKIOS_IRIS_MOVIE_DEPTH];
+		if (!g->coded && g->timestamp == out->timestamp) {
+			f = g;
+			if (i != d->out && !d->frames[d->out % HAKIOS_IRIS_MOVIE_DEPTH].coded) {
+				iris_log("iris_movie: frame %u's stream is here before frame %u's\n", i, d->out);
+			}
+			break;
+		}
+	}
+	if (!f || out->index >= MOVIE_STREAMS || !d->bs_busy[out->index] || out->type != HFI_BUF_BITSTREAM ||
+	    out->address != bs->iova || out->address_offset || out->data_offset > bs->size ||
+	    out->data_size > bs->size - out->data_offset || out->data_size < 5) {
+		iris_log("iris_movie: stream buffer %u type %u of %llu us, address %#llx offset %u size %u flags %#x\n",
+		    out->index, out->type, out->timestamp, out->address, out->data_offset, out->data_size, out->flags);
+		return "an unexpected stream buffer";
+	}
+	d->bs_busy[out->index] = false;
+	f->stream = out->index;
+	f->offset = out->data_offset;
+	f->bytes = out->data_size;
+	f->took = mach_absolute_time() - f->since;
+	f->coded = true;
+	return NULL;
 }
 
 /* The oldest frame's stream, once it is there; -1 while it is not. */
@@ -3568,7 +3615,15 @@ movie_out_locked(struct hakios_iris_movie_out *r, pid_t pid)
 	}
 	const unsigned place = d->out % HAKIOS_IRIS_MOVIE_DEPTH;
 	struct movie_frame *f = &d->frames[place];
-	while (p->pending_read == p->pending_count) {
+	while (!f->coded) {
+		if (p->pending_read < p->pending_count) {
+			const struct hfi_buffer out = p->pending[p->pending_read++];
+			const char *wrong = movie_answer(d, &out);
+			if (wrong) {
+				return movie_failed(d, wrong);
+			}
+			continue;
+		}
 		p->pending_read = p->pending_count = 0;
 		int result = hfi_receive(p, IRIS_SESSION_ID, HFI_CMD_BUFFER);
 		if (result < 0) {
@@ -3580,21 +3635,16 @@ movie_out_locked(struct hakios_iris_movie_out *r, pid_t pid)
 			return ns > 3 * NSEC_PER_SEC ? movie_failed(d, "a frame not coded in 3 s") : -1;
 		}
 	}
-	const struct hfi_buffer out = p->pending[p->pending_read++];
-	const struct iris_dma_buf *bs = &d->bs[MIN(out.index, HAKIOS_IRIS_MOVIE_DEPTH - 1)];
-	if (out.index >= HAKIOS_IRIS_MOVIE_DEPTH || !d->bs_busy[out.index] || out.timestamp != f->timestamp || out.type != HFI_BUF_BITSTREAM || out.address != bs->iova || out.address_offset ||
-	    out.data_offset > bs->size || out.data_size > bs->size - out.data_offset ||
-	    out.data_size < 5 || out.data_size > r->capacity) {
-		iris_log("iris_movie: of %llu us, stream buffer %u type %u of %llu us, address %#llx offset %u size %u flags %#x\n",
-		    f->timestamp, out.index, out.type, out.timestamp, out.address, out.data_offset, out.data_size, out.flags);
-		return movie_failed(d, "an unexpected stream buffer");
+	if (f->bytes > r->capacity) {
+		return movie_failed(d, "a stream larger than its reader's room");
 	}
-	const uint64_t took = mach_absolute_time() - f->since;
+	const struct iris_dma_buf *bs = &d->bs[f->stream];
+	const uint64_t took = f->took;
 	uint64_t ns;
 	absolutetime_to_nanoseconds(took, &ns);
 	r->tag = f->tag;
 	r->elapsed_us = (uint32_t)(ns / 1000);
-	r->bytes = out.data_size;
+	r->bytes = f->bytes;
 	if (f->map) {
 		f->map->coding--;
 		f->map = NULL;
@@ -3611,11 +3661,14 @@ movie_out_locked(struct hakios_iris_movie_out *r, pid_t pid)
 		    coded_ns / 1000, longest_ns / 1000, movie_cost.together / 100, movie_cost.together % 100);
 		memset(&movie_cost, 0, sizeof(movie_cost));
 	}
-	void *bytes = (void *)(bs->kva + out.data_offset);
-	hfi_sync(bytes, out.data_size);
+	void *bytes = (void *)(bs->kva + f->offset);
+	hfi_sync(bytes, f->bytes);
 	int error = copyout(bytes, r->output, r->bytes);
-	d->bs_busy[out.index] = false;  /* (free only now) */
 	d->out++;
+	if (!hfi_queue_buffer(p, HFI_BUF_BITSTREAM, f->stream, HFI_PORT_BITSTREAM, bs->iova, bs->asked, 0)) {
+		return movie_failed(d, "a stream buffer not given back");
+	}
+	d->bs_busy[f->stream] = true;
 	movie_let_go(d);
 	return error;
 }
