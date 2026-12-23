@@ -966,6 +966,8 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 		const void **keys = calloc((size_t)n + 1, sizeof(void *)), **values = calloc((size_t)n + 1, sizeof(void *));
 
 		CFDictionaryGetKeysAndValues(value, keys, values);
+		bool named[OUTPUTS] = { false };
+		char set[128] = "";
 		for (CFIndex i = 0; i < n; i++) {
 			int k = CFGetTypeID(keys[i]) == CFStringGetTypeID() ? output_index(keys[i]) : -1;
 			struct output *out;
@@ -975,6 +977,9 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 				continue;
 			}
 			out = &s->out[k];
+			named[k] = true;
+			strlcat(set, " ", sizeof(set));
+			strlcat(set, out->name, sizeof(set));
 			if (configs) {
 				if (out->config != NULL) {
 					CFRelease(out->config);
@@ -1002,6 +1007,24 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 				out->handler = h != NULL && h != kCFNull ? (void *)CFRetain(h) : NULL;
 			}
 		}
+		/* The whole set: one left out (Video's second picture, in Photo) is not wanted any more. */
+		for (int k = 0; k < OUTPUTS && (configs || enabled); k++) {
+			struct output *out = &s->out[k];
+
+			if (named[k] || (configs ? out->config == NULL : !out->enabled)) {
+				continue;
+			}
+			strlcat(set, ", not ", sizeof(set));
+			strlcat(set, out->name, sizeof(set));
+			if (configs) {
+				CFRelease(out->config);
+				out->config = NULL;
+				let_go(out);
+			} else {
+				out->enabled = false;
+			}
+		}
+		say("stream: %s %s:%s", s->camera->name, configs ? "configurations" : enabled ? "enabled" : "handlers", set);
 		free(keys);
 		free(values);
 		pthread_mutex_unlock(&s->lock);
