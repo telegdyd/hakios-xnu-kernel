@@ -3539,7 +3539,8 @@ still_submit(struct still_job *j, const struct isp *isp, const struct hakios_cam
 
 	/* (the thread has nothing in hand and waits for busy: what is gathered is the worker's until then) */
 	if (first && j->have > 0 && f->sensor == j->frame.sensor && f->stride == j->frame.stride && f->height == j->frame.height) {
-		if (f->exposure_lines == j->frame.exposure_lines && f->gain == j->frame.gain) {
+		/* (no more than wanted: they go on coming while the darker ones are awaited) */
+		if (j->have < j->burst && j->have < MERGE_MAX && f->exposure_lines == j->frame.exposure_lines && f->gain == j->frame.gain) {
 			uint8_t **more = &j->more[j->have - 1];
 
 			if (*more != NULL || (*more = malloc(bytes)) != NULL) {
