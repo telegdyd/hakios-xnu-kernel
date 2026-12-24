@@ -55,6 +55,8 @@
 #include <sys/sysctl.h>
 #include <unistd.h>
 
+#include "camera_scaler.h"
+
 static int torch = -1;                  /* /dev/hakios-torch */
 static Class device_class, stream_class;
 static Ivar device_ivar, stream_ivar;
@@ -629,12 +631,6 @@ no_bool(__unused id self, __unused SEL selector)
 	return NO;
 }
 
-static id
-no_obj(__unused id self, __unused SEL selector)
-{
-	return nil;
-}
-
 /*
  * N104's formats give their photographs as packed 10-bit buffers ('pf20', "UsesPacked10BitFirmwareStillImage
  * OutputPixelFormat"), which the camera's ISP here does not write (camera_device.c: 420f, 420v, BGRA): the
@@ -859,10 +855,10 @@ without_unsupported(CFDictionaryRef dictionary)
 	bool has_iris_vis = CFDictionaryGetValue(dictionary, CFSTR("IrisVideoStabilizationSupported")) == kCFBooleanTrue;
 	bool has_overcap = CFDictionaryGetValue(dictionary, CFSTR("ConfigureForSpatialOverCaptureSupport")) == kCFBooleanTrue ||
 	    CFDictionaryGetValue(dictionary, CFSTR("SpatialOverCaptureSupported")) == kCFBooleanTrue;
-	bool has_depth = CFDictionaryGetValue(dictionary, CFSTR("SupportedDepthDataFormats")) != NULL ||
-	    CFDictionaryGetValue(dictionary, CFSTR("StagePreviewRenderingSupported")) == kCFBooleanTrue ||
+	/* (Portrait's lights: they want a face's shape from a network that is not there) */
+	bool has_lights = CFDictionaryGetValue(dictionary, CFSTR("StagePreviewRenderingSupported")) == kCFBooleanTrue ||
 	    CFDictionaryGetValue(dictionary, CFSTR("StudioAndContourPreviewRenderingSupported")) == kCFBooleanTrue;
-	if (!has_iris_vis && !has_overcap && !has_depth) {
+	if (!has_iris_vis && !has_overcap && !has_lights) {
 		return CFRetain(dictionary);
 	}
 	CFMutableDictionaryRef copy = CFDictionaryCreateMutableCopy(NULL, 0, dictionary);
@@ -873,8 +869,7 @@ without_unsupported(CFDictionaryRef dictionary)
 		CFDictionarySetValue(copy, CFSTR("ConfigureForSpatialOverCaptureSupport"), kCFBooleanFalse);
 		CFDictionarySetValue(copy, CFSTR("SpatialOverCaptureSupported"), kCFBooleanFalse);
 	}
-	if (has_depth) {
-		CFDictionaryRemoveValue(copy, CFSTR("SupportedDepthDataFormats"));
+	if (has_lights) {
 		CFDictionarySetValue(copy, CFSTR("StagePreviewRenderingSupported"), kCFBooleanFalse);
 		CFDictionarySetValue(copy, CFSTR("StudioAndContourPreviewRenderingSupported"), kCFBooleanFalse);
 	}
@@ -1219,6 +1214,8 @@ with_hdr_formats(CFDictionaryRef plist)
 	CFMutableDictionaryRef all = (CFMutableDictionaryRef)CFPropertyListCreateDeepCopy(NULL, plist, kCFPropertyListMutableContainers);
 	CFArrayRef devices = all != NULL ? CFDictionaryGetValue(all, CFSTR("AVCaptureDevices")) : NULL;
 	const double ahead = 0.5;
+	const int one = 1;
+	CFNumberRef from_camera = CFNumberCreate(NULL, kCFNumberIntType, &one);
 	CFNumberRef ahead_number = CFNumberCreate(NULL, kCFNumberDoubleType, &ahead);
 	const void *keys[] = { CFSTR("PixelFormatType"), CFSTR("CinematicVideoStabilizationExtendedLookAheadDuration") };
 	const void *values[] = { CFSTR("x420"), ahead_number };
@@ -1227,7 +1224,16 @@ with_hdr_formats(CFDictionaryRef plist)
 	int named = 0;
 
 	for (CFIndex i = 0; devices != NULL && i < CFArrayGetCount(devices); i++) {
-		CFDictionaryRef streams = CFDictionaryGetValue(CFArrayGetValueAtIndex(devices, i), CFSTR("MultiStream"));
+		CFMutableDictionaryRef device = (CFMutableDictionaryRef)CFArrayGetValueAtIndex(devices, i);
+		CFDictionaryRef streams = CFDictionaryGetValue(device, CFSTR("MultiStream"));
+
+		if (CFDictionaryContainsKey(device, CFSTR("stillImageDepthDataType"))) {
+			/*
+			 * Where a photograph's depth comes from. An iPhone 11 finds it itself, out of both rear lenses' raw pictures (2), or
+			 * has the front's dot projector (3). 1 is the iPhones' before it: the camera gives it (camera_device.c, depth_attach()).
+			 */
+			CFDictionarySetValue(device, CFSTR("stillImageDepthDataType"), from_camera);
+		}
 		CFDictionaryRef formats = streams != NULL && CFGetTypeID(streams) == CFDictionaryGetTypeID() ?
 		    CFDictionaryGetValue(streams, CFSTR("AVCaptureDeviceFormats")) : NULL;
 
@@ -1252,6 +1258,7 @@ with_hdr_formats(CFDictionaryRef plist)
 	CFRelease(plain);
 	CFRelease(large);
 	CFRelease(ahead_number);
+	CFRelease(from_camera);
 	say("hakios: cameracaptured: %d formats for HDR video\n", named);
 	return all;
 }
@@ -1536,9 +1543,6 @@ camera_init(void)
 	replace("FigCaptureSourceVideoFormat", "configureForSpatialOverCaptureSupport", "B@:", (IMP)no_bool, NULL);
 	replace("FigCaptureSourceVideoFormat", "isStagePreviewRenderingSupported", "B@:", (IMP)no_bool, NULL);
 	replace("FigCaptureSourceVideoFormat", "isStudioAndContourPreviewRenderingSupported", "B@:", (IMP)no_bool, NULL);
-	replace("FigCaptureSourceVideoFormat", "isStillImageDepthSupported", "B@:", (IMP)no_bool, NULL);
-	replace("FigCaptureSourceVideoFormat", "isStreamingDepthSupported", "B@:", (IMP)no_bool, NULL);
-	replace("FigCaptureSourceVideoFormat", "supportedDepthDataFormats", "@@:", (IMP)no_obj, NULL);
 	/* (the dictionary an object or a CFDictionaryRef in the method's types) */
 	if (replace("FigCaptureSourceVideoFormat", "initWithFigCaptureStreamFormatDictionary:", "@@:@", (IMP)format_init, &was) ||
 	    replace("FigCaptureSourceVideoFormat", "initWithFigCaptureStreamFormatDictionary:", "@@:^{}", (IMP)format_init, &was)) {
@@ -1819,9 +1823,10 @@ clips_init(void)
 
 /* CMCapture may come after this library: the methods are replaced once its classes are there */
 static void
-image_added(__unused const struct mach_header *header, __unused intptr_t slide)
+image_added(const struct mach_header *header, __unused intptr_t slide)
 {
 	static bool done;
+	Dl_info image;
 
 	if (clips) {
 		if (!done && objc_getClass("FigM2MController") != NULL) {
@@ -1829,6 +1834,9 @@ image_added(__unused const struct mach_header *header, __unused intptr_t slide)
 			clips_init();
 		}
 		return;
+	}
+	if (camera && dladdr(header, &image) != 0 && image.dli_fname != NULL && strstr(image.dli_fname, "/AppleCVAPhoto") != NULL) {
+		hakios_camera_scaler();
 	}
 	if (done || objc_getClass("FigFlashlightLocal") == NULL || objc_getClass("BWFigCaptureDeviceVendor") == NULL) {
 		return;

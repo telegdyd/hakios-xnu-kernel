@@ -138,7 +138,7 @@ $DYN -dynamiclib -install_name /hakios/lib/libhakios-backlight.dylib -framework 
 # the photograph's HEIC tiles on the phone's video encoder where the kernel has /dev/hakios-iris)
 $DYN -O2 -DHAKIOS_IOS27 -dynamiclib -install_name /hakios/lib/libhakios-capture.dylib -framework CoreFoundation \
 	-framework CoreMedia -framework CoreVideo -framework IOSurface -lobjc -o "$O/libhakios-capture.dylib" \
-	"$RN/../components/camera/src/inject_capture.c" "$RN/../components/camera/src/camera_device.c" "$RN/../components/camera/src/camera_isp.c" "$RN/../components/camera/src/camera_merge.c" "$RN/../components/camera/src/camera_blend.c" "$RN/../components/camera/src/camera_motion.c" "$RN/../components/camera/src/camera_still.c" "$RN/../components/camera/src/iris_tiles.c" \
+	"$RN/../components/camera/src/inject_capture.c" "$RN/../components/camera/src/camera_device.c" "$RN/../components/camera/src/camera_isp.c" "$RN/../components/camera/src/camera_merge.c" "$RN/../components/camera/src/camera_blend.c" "$RN/../components/camera/src/camera_motion.c" "$RN/../components/camera/src/camera_still.c" "$RN/../components/camera/src/camera_scaler.c" "$RN/../components/camera/src/iris_tiles.c" \
 	"$RN/../components/camera/src/hevc_encoder.c"
 # Iris2 hardware HEVC/H.264 decoder for VideoToolbox in videocodecd (/dev/hakios-iris)
 $DYN -O2 -DHAKIOS_IOS27 -dynamiclib -install_name /hakios/lib/libhakios-irisdec.dylib -framework CoreFoundation \

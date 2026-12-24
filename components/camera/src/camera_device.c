@@ -166,7 +166,7 @@ static uint32_t sensor_tele = HAKIOS_CAMERA_NONE;
  * gains with 256 for 1x); lux and SNR are rough.
  */
 enum {
-	MD_PORT, MD_PTS, MD_EXPOSURE, MD_AGC, MD_ISP_DGAIN, MD_SENSOR_DGAIN, MD_ISO_BASE, MD_FRAME_RATE, MD_LUX, MD_SNR,
+	MD_PORT, MD_PTS, MD_EXPOSURE, MD_AGC, MD_ISP_DGAIN, MD_ISP_DGAIN_RANGE, MD_SENSOR_DGAIN, MD_ISO_BASE, MD_FRAME_RATE, MD_LUX, MD_SNR,
 	MD_AF_STATUS, MD_FOCUSING, MD_AE_STABLE, MD_AE_LOCKED, MD_AWB_STABLE, MD_AWB_LOCKED, MD_AF_LOCKED, MD_ZOOM, MD_EXPOSURE_BIAS, MD_EXPOSURE_BIAS_ID,
 	MD_MOTION, MD_ROWS_SKEW, MD_FRAME_SKEW, MD_RAW_WIDTH, MD_RAW_HEIGHT, MD_RAW_CROP, MD_READOUT, MD_QUADRA, MD_LENS, MD_FOCUS_AT, MD_FOCUS_ID,
 	MD_MANUAL_FOCUS_ID, MD_KEYS
@@ -174,6 +174,7 @@ enum {
 static const char *const md_names[MD_KEYS] = {
 	"kFigCaptureStreamMetadata_PortType", "kFigCaptureSampleBufferAttachmentKey_OriginalPresentationTimeStamp",
 	"kFigCaptureStreamMetadata_ExposureTime", "kFigCaptureStreamMetadata_AGC", "kFigCaptureStreamMetadata_ispDGain",
+	"kFigCaptureStreamMetadata_ispDGainRangeExpansionFactor",
 	"kFigCaptureStreamMetadata_sensorDGain", "kFigCaptureStreamMetadata_ISOBase", "kFigCaptureStreamMetadata_CurrentFrameRate",
 	"kFigCaptureStreamMetadata_LuxLevel", "kFigCaptureStreamMetadata_NormalizedSNR", "kFigCaptureStreamMetadata_AFStatus",
 	"kFigCaptureStreamMetadata_FocusingMethod", "kFigCaptureStreamMetadata_AEStable", "kFigCaptureStreamMetadata_AELocked",
@@ -402,6 +403,9 @@ static const struct prop stream_props[] = {
 	{ "AFWindowParams", "Collection", "ReadWrite" }, { "AutoFocusMode", "Number", "ReadWrite" },
 	/* the phone's motion comes with every frame (camera_motion.c): Time-lapse asks for no stills without it */
 	{ "ISPMotionDataEnabled", "Boolean", "ReadWrite" },
+	/* how near each part of the picture is, for Portrait (see depth_attach()) */
+	{ "DepthEngineSupportedOutputConfigurations", "Collection", "ReadOnly" }, { "DepthEngineOutputConfigurations", "Collection", "ReadOnly" },
+	{ "DepthEngineConfiguration", "Collection", "ReadWrite" }, { "DepthEngineEnabled", "Boolean", "ReadWrite" },
 }, device_props[] = {
 	{ "StreamArray", "Collection", "ReadOnly" }, { "Clock", "Clock", "ReadOnly" }, { "ClientIsActive", "Boolean", "ReadWrite" },
 	{ "SupportedSynchronizedStreamsGroups", "Collection", "ReadOnly" }, { "MemoryPoolID", "Number", "ReadWrite" },
@@ -442,6 +446,7 @@ struct fmt {
 #define PF_420F         0x34323066      /* '420f' */
 #define PF_420V         0x34323076      /* '420v' */
 #define PF_BGRA         0x42475241      /* 'BGRA' */
+#define PF_DISPARITY    0x31312e35      /* '11.5': how near, sixteen bits each; what they stand for goes along */
 #define PF_X420         0x78343230      /* 'x420': as 420v, each sample the upper ten bits of sixteen */
 
 /* moving pictures of a video, not the photo preview's */
@@ -692,6 +697,7 @@ struct stream {
 	int32_t         focus_command, manual_focus_command;
 	bool            lock_after_focus;
 	float           af_window[4];   /* AFWindowParams: where to focus, as fractions of the frame (x0, y0, x1, y1) */
+	CFDictionaryRef depth_configuration;    /* DepthEngineConfiguration: how near things are is wanted too (depth_attach()) */
 	struct output   out[OUTPUTS];
 	pthread_mutex_t lock;
 	pthread_t       worker;
@@ -780,6 +786,8 @@ output_is_hdr(const struct output *out)
 	}
 	return format != NULL && CFGetTypeID(format) == CFNumberGetTypeID() && CFNumberGetValue(format, kCFNumberSInt32Type, &is) && is == PF_X420;
 }
+
+static double dict_number(CFDictionaryRef d, const char *name, double otherwise);
 
 static OSStatus
 stream_copy_property(CMBaseObjectRef o, CFStringRef key, CFAllocatorRef allocator, void *out)
@@ -890,6 +898,39 @@ stream_copy_property(CMBaseObjectRef o, CFStringRef key, CFAllocatorRef allocato
 		put(all, "IntermediateTap", CFRetain(one));
 		CFRelease(one);
 		value = all;
+	} else if (key_is(key, "DepthEngineSupportedOutputConfigurations")) {
+		/* (those the formats of the model's AVCaptureSession.plist have) */
+		static const int sizes[][2] = { { 320, 240 }, { 320, 180 }, { 160, 120 }, { 160, 90 } };
+		CFMutableArrayRef all = CFArrayCreateMutable(NULL, 0, &kCFTypeArrayCallBacks);
+		CFNumberRef format = number_i(PF_DISPARITY);
+		CFArrayRef formats = CFArrayCreate(NULL, (const void **)&format, 1, &kCFTypeArrayCallBacks);
+
+		for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++) {
+			CFMutableDictionaryRef one = (CFMutableDictionaryRef)new_dict();
+
+			put(one, "Width", number_i(sizes[i][0]));
+			put(one, "Height", number_i(sizes[i][1]));
+			put(one, "PixelFormats", CFRetain(formats));
+			CFArrayAppendValue(all, one);
+			CFRelease(one);
+		}
+		CFRelease(formats);
+		CFRelease(format);
+		value = all;
+	} else if (key_is(key, "DepthEngineOutputConfigurations")) {
+		CFMutableDictionaryRef all = (CFMutableDictionaryRef)new_dict(), one = (CFMutableDictionaryRef)new_dict();
+
+		pthread_mutex_lock(&s->lock);
+		put(one, "Width", number_i(s->depth_configuration != NULL ? (int)dict_number(s->depth_configuration, "OutputWidth", 320) : 320));
+		put(one, "Height", number_i(s->depth_configuration != NULL ? (int)dict_number(s->depth_configuration, "OutputHeight", 240) : 240));
+		pthread_mutex_unlock(&s->lock);
+		put(all, "NormalizedDX", one);
+		value = all;
+	} else if (key_is(key, "DepthEngineConfiguration") || key_is(key, "DepthEngineEnabled")) {
+		pthread_mutex_lock(&s->lock);
+		value = key_is(key, "DepthEngineEnabled") ? CFRetain(s->depth_configuration != NULL ? kCFBooleanTrue : kCFBooleanFalse) :
+		    s->depth_configuration != NULL ? CFRetain(s->depth_configuration) : new_dict();
+		pthread_mutex_unlock(&s->lock);
 	} else if (key_is(key, "SupportedPropertiesDictionary")) {
 		value = CFRetain(s->supported);
 	} else if (key_is(key, "FocalLength")) {
@@ -1174,6 +1215,25 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 		say("stream: StillImageCaptureNow (%s, stills_wanted=%u, with the flash %u)", s->camera->name, wanted, held);
 		if (flash != NULL) {
 			say_value("stream: with the flash:", key, value);
+		}
+		return 0;
+	}
+	if (key_is(key, "DepthEngineEnabled")) {
+		return 0;
+	}
+	if (key_is(key, "DepthEngineConfiguration")) {
+		CFTypeRef which = value != NULL && CFGetTypeID(value) == CFDictionaryGetTypeID() ? CFDictionaryGetValue(value, CFSTR("EnabledOutputs")) : NULL;
+		const bool on = which != NULL && CFGetTypeID(which) == CFArrayGetTypeID() && CFArrayGetCount(which) != 0;
+
+		pthread_mutex_lock(&s->lock);
+		const bool was = s->depth_configuration != NULL;
+		if (was) {
+			CFRelease(s->depth_configuration);
+		}
+		s->depth_configuration = on ? CFRetain(value) : NULL;
+		pthread_mutex_unlock(&s->lock);
+		if (on != was) {
+			say("stream: %s depth %s", s->camera->name, on ? "wanted" : "not wanted");
 		}
 		return 0;
 	}
@@ -2351,13 +2411,15 @@ frame_metadata(const struct isp *isp, const struct hakios_camera_frame *f, const
 	md_put(m, MD_EXPOSURE, number_f(exposure));
 	md_put(m, MD_AGC, number_i((int64_t)(analog * 256 + 0.5)));
 	md_put(m, MD_ISP_DGAIN, number_i((int64_t)(isp->digital * 256 + 0.5)));
+	md_put(m, MD_ISP_DGAIN_RANGE, number_f(1));     /* (Portrait's blur has no gain to go by without it) */
 	md_put(m, MD_SENSOR_DGAIN, number_i(256));
 	md_put(m, MD_ISO_BASE, number_f(32));
 	md_put(m, MD_FRAME_RATE, number_f(fps));
 	md_put(m, MD_LUX, number_i((int64_t)(lux + 0.5)));
 	md_put(m, MD_SNR, number_f(40 - 10 * log10(total < 1 ? 1 : total)));
-	/* Frame statistics use AFStatus 2 for an active scan, then 1 for the settled lens. */
-	md_put(m, MD_AF_STATUS, number_i(f->focus == HAKIOS_CAMERA_NO_FOCUS ? 0 : focusing ? 2 : 1));
+	/* 2 while it looks for the focus, 4 once the lens has settled: until then iOS has no portrait ("Unsupported"), nor takes the
+	 * focus for stable (-[BWFigVideoCaptureDevice _focusIsStable:]). */
+	md_put(m, MD_AF_STATUS, number_i(f->focus == HAKIOS_CAMERA_NO_FOCUS ? 0 : focusing ? 2 : 4));
 	md_put(m, MD_FOCUSING, number_i(0));
 	/* (of 255) */
 	md_put(m, MD_FOCUS_AT, number_i(f->focus == HAKIOS_CAMERA_NO_FOCUS ? 0 : f->focus * 255 / 1023));
@@ -2630,9 +2692,63 @@ mix_apply(struct output *out, CVPixelBufferRef pb, const struct hakios_camera_fr
 	return made;
 }
 
+static CFStringRef
+depth_attachment(void)
+{
+	static CFStringRef name;
+
+	if (name == NULL) {
+		const CFStringRef *there = dlsym(RTLD_DEFAULT, "kFigCaptureSampleBufferAttachmentKey_DepthData");
+		name = there != NULL ? *there : CFSTR("DepthData");
+	}
+	return name;
+}
+
+/*
+ * How near each part of a picture is, with it, for Portrait: what an iPhone's ISP has of two lenses or of the front's dots
+ * ("NormalizedDX", in the picture's DepthData). Called with the stream's lock held.
+ */
+static void
+depth_attach(struct stream *s, CVPixelBufferRef pb)
+{
+	const uint32_t width = (uint32_t)dict_number(s->depth_configuration, "OutputWidth", 320);
+	const uint32_t height = (uint32_t)dict_number(s->depth_configuration, "OutputHeight", 240);
+	CFMutableDictionaryRef buffer = (CFMutableDictionaryRef)new_dict();
+	CVPixelBufferRef map = NULL;
+
+	CFDictionarySetValue(buffer, kCVPixelBufferIOSurfacePropertiesKey, CFAutorelease(new_dict()));
+	const CVReturn error = CVPixelBufferCreate(NULL, width, height, PF_DISPARITY, buffer, &map);
+	CFRelease(buffer);
+	if (map == NULL) {
+		static bool said;
+		if (!said) {
+			said = true;
+			say("depth: no buffer of %ux%u (%d)", width, height, error);
+		}
+		return;
+	}
+	CVPixelBufferLockBaseAddress(map, 0);
+	uint8_t *to = CVPixelBufferGetBaseAddress(map);
+	const size_t stride = CVPixelBufferGetBytesPerRow(map);
+	for (uint32_t y = 0; y < height; y++) {
+		uint16_t *line = (uint16_t *)(void *)(to + y * stride);
+		for (uint32_t x = 0; x < width; x++) {
+			const float dx = (x + 0.5f) / width - 0.5f, dy = (y + 0.5f) / height - 0.5f;
+			line[x] = dx * dx + dy * dy < 0.04f ? 12000 : 2000;
+		}
+	}
+	CVPixelBufferUnlockBaseAddress(map, 0);
+	CFMutableDictionaryRef d = (CFMutableDictionaryRef)new_dict();
+	put(d, "NormalizedDX", map);
+	put(d, "DisparityNormalizationMultiplier", number_f(1.0 / 16384));
+	put(d, "DisparityNormalizationOffset", number_f(0));
+	CVBufferSetAttachment(pb, depth_attachment(), d, kCVAttachmentMode_ShouldPropagate);
+	CFRelease(d);
+}
+
 /* A picture to the graph, with what goes along with it; takes over the hold on PB. */
 static void
-hand_over(struct output *out, CVPixelBufferRef pb, const struct hakios_camera_frame *f, CFDictionaryRef metadata, bool still,
+hand_over(struct stream *s, struct output *out, CVPixelBufferRef pb, const struct hakios_camera_frame *f, CFDictionaryRef metadata, bool still,
     float still_zoom)
 {
 	if (mix.on && !still) {
@@ -2647,6 +2763,9 @@ hand_over(struct output *out, CVPixelBufferRef pb, const struct hakios_camera_fr
 	CVBufferSetAttachment(pb, kCVImageBufferTransferFunctionKey, hdr ? kCVImageBufferTransferFunction_ITU_R_2100_HLG :
 	    kCVImageBufferTransferFunction_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
 
+	if (s->depth_configuration != NULL && strcmp(out->name, "SecondaryScaler") != 0) {
+		depth_attach(s, pb);
+	}
 	if (metadata != NULL) {
 		CFMutableDictionaryRef m = CFDictionaryCreateMutableCopy(NULL, 0, metadata);
 
@@ -2905,7 +3024,7 @@ deliver(struct stream *s, struct output *out, const struct isp *isp, const struc
 		CVBufferSetAttachment(pb, still_number_attachment, which, kCVAttachmentMode_ShouldPropagate);
 		CFRelease(which);
 	}
-	hand_over(out, pb, f, metadata, still, still_zoom);
+	hand_over(s, out, pb, f, metadata, still, still_zoom);
 	return true;
 }
 
@@ -5262,7 +5381,7 @@ worker(void *context)
 				const int k = out == direct.o[0].out ? 0 : out == direct.o[1].out ? 1 : -1;
 				if (k >= 0 && taken[k] != NULL) {
 					/* (written where it is to be: nothing to draw; kept until the next frame, for the other output) */
-					hand_over(out, (CVPixelBufferRef)CFRetain(taken[k]), f, metadata, false, 1);
+					hand_over(active, out, (CVPixelBufferRef)CFRetain(taken[k]), f, metadata, false, 1);
 					delivered = true;
 					direct.given++;
 				} else if (f->surface[0] != 0 && taken[0] == NULL) {
@@ -5668,6 +5787,11 @@ stream_add_attachments(CMBaseObjectRef o, CMSampleBufferRef sbuf, CFDictionaryRe
 		said = true;
 		say("stream: AddAttachmentsToSampleBuffer (options %s): the frames' metadata %s", options ? "given" : "none",
 		    md_attachment != NULL ? "attached" : "NOT THERE");
+	}
+	/* (how near things are, too: the graph makes a buffer of its own of it, and takes it off this one) */
+	CFTypeRef depth = image != NULL ? CVBufferGetAttachment(image, depth_attachment(), NULL) : NULL;
+	if (depth != NULL) {
+		CMSetAttachment(sbuf, depth_attachment(), depth, kCMAttachmentMode_ShouldPropagate);
 	}
 	if (md_attachment == NULL || sbuf == NULL) {
 		return 0;
