@@ -1369,6 +1369,40 @@ hdr_wide_colour(id self, SEL sel, bool wide, int space, uint32_t source, dimensi
 	return is == COLOUR_P3_HLG ? COLOUR_BT2020_HLG : is;
 }
 
+/*
+ * The preview's image queue, redrawn when it has a new picture. CMCapture makes it asynchronous (kCAImageQueueAsync,
+ * bit 0): the display controller of Apple's phones then shows the pictures on a plane of their own, without the window
+ * server. Here every layer is drawn by the GPU, and an asynchronous queue had the window server draw the whole screen,
+ * the glass included, at each of the panel's 120 refreshes, new picture or not: 314 MHz of the GPU's work for a preview
+ * of 30 pictures a second, which left too little for recording in HDR. (Looked at with every picture: the queue is
+ * made anew with each size, by a method that is not in the class.)
+ */
+static void (*original_preview_render)(id, SEL, void *, id);
+
+static void
+preview_render(id self, SEL sel, void *sample, id input)
+{
+	static unsigned (*get)(void *);
+	static void (*set)(void *, unsigned, unsigned);
+	static bool looked;
+
+	if (!looked) {
+		void *core = dlopen("/System/Library/Frameworks/QuartzCore.framework/QuartzCore", RTLD_LAZY);
+
+		looked = true;
+		get = core ? (unsigned (*)(void *))dlsym(core, "CAImageQueueGetFlags") : NULL;
+		set = core ? (void (*)(void *, unsigned, unsigned))dlsym(core, "CAImageQueueSetFlags") : NULL;
+	}
+	if (get != NULL && set != NULL) {
+		void *queue = ((void *(*)(id, SEL))objc_msgSend)(self, sel_registerName("imageQueue"));
+
+		if (queue != NULL && (get(queue) & 1) != 0) {
+			set(queue, 1, 0);
+		}
+	}
+	original_preview_render(self, sel, sample, input);
+}
+
 static void
 camera_init(void)
 {
@@ -1400,6 +1434,9 @@ camera_init(void)
 	}
 
 
+	if (replace("BWImageQueueSinkNode", "renderSampleBuffer:forInput:", "v@:^{}@", (IMP)preview_render, &was)) {
+		original_preview_render = (void (*)(id, SEL, void *, id))was;
+	}
 	if (!replace_class_method("BWFigCaptureDeviceVendor", "sharedCaptureDeviceVendorWithDefaultDeviceCreateFunction:",
 	    "@@:^?", (IMP)vendor_factory, &was)) {
 		say("hakios: cameracaptured: the camera is left alone\n");
