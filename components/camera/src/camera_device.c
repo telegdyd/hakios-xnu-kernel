@@ -267,7 +267,7 @@ static pthread_mutex_t said_lock = PTHREAD_MUTEX_INITIALIZER;
 static void
 say_value(const char *what, CFStringRef key, CFTypeRef value)
 {
-	char name[160] = "?", text[300] = "";
+	char name[160] = "?", text[600] = "";
 
 	CFStringGetCString(key, name, sizeof(name), kCFStringEncodingUTF8);
 	if (value != NULL) {
@@ -402,6 +402,7 @@ static const struct prop stream_props[] = {
 	{ "AutoFocusNow", "Collection", "WriteOnly" }, { "ContinuousAutoFocusNow", "Collection", "WriteOnly" },
 	{ "FocusNow", "Collection", "WriteOnly" }, { "PeakTrackingFocusNow", "Collection", "WriteOnly" },
 	{ "LockAFNow", "Boolean", "WriteOnly" }, { "ManualFocusNow", "Collection", "WriteOnly" },
+	{ "AEWindowParams", "Collection", "ReadWrite" }, { "Apply3AWindowSettings", "Number", "WriteOnly" },
 	{ "AFWindowParams", "Collection", "ReadWrite" }, { "AutoFocusMode", "Number", "ReadWrite" },
 	/* the phone's motion comes with every frame (camera_motion.c): Time-lapse asks for no stills without it */
 	{ "ISPMotionDataEnabled", "Boolean", "ReadWrite" },
@@ -1360,6 +1361,18 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 		s->awb_locked = key_is(key, "LockAWBNow") && value != kCFBooleanFalse;
 		pthread_mutex_unlock(&s->controls_lock);
 		say_value("stream: white balance:", key, value);
+		return 0;
+	}
+	if (key_is(key, "AEWindowParams") || key_is(key, "Apply3AWindowSettings")) {
+		/*
+		 * Portrait's focus (FigSampleBufferProcessor_Autofocus) gives with every picture where to measure the light and
+		 * where to focus, and then has them taken up together: with the first of them refused, none of it came through, a
+		 * tap's focus included. What it has given so far has a weight of 0, by which the light is measured as before.
+		 */
+		if (key_is(key, "AEWindowParams") && value != NULL && CFGetTypeID(value) == CFDictionaryGetTypeID() &&
+		    dict_number(value, "weight", 0) != 0) {
+			say_once("stream: a window to measure the light in, with a weight (not used)", key, value);
+		}
 		return 0;
 	}
 	if (key_is(key, "AutoFocusNow") || key_is(key, "ContinuousAutoFocusNow") || key_is(key, "FocusNow") ||
