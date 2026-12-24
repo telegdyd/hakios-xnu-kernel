@@ -5392,11 +5392,26 @@ static BOOL
 hm_compress_rt_ok(void)
 {
 	static int on = -1;
+	static double lastLook = -1;
+	static int fromFile = -1;
 
 	if (on < 0) {
 		on = hm_boot_arg_set("metal_ubwc_rt=1");
 	}
-	return on;
+	if (hm_now() - lastLook >= 0.5) {
+		lastLook = hm_now();
+		FILE *f = fopen("/private/var/tmp/hakios-ubwc-rt", "r");
+		int v = -1;
+		if (f != NULL) {
+			if (fscanf(f, "%d", &v) != 1) v = -1;
+			fclose(f);
+		}
+		if (v != fromFile) {
+			fromFile = v;
+			if (v >= 0) hm_print("metal_ubwc_rt=%d from /private/var/tmp/hakios-ubwc-rt\n", v);
+		}
+	}
+	return fromFile >= 0 ? (fromFile != 0) : on;
 }
 
 static BOOL
@@ -8802,6 +8817,8 @@ static unsigned
 hm_gmem_draws(void)
 {
 	static int draws = -1;
+	static double lastLook = -1;
+	static int fromFile = -1;
 
 	if (draws < 0) {
 		char args[1024] = {0};
@@ -8813,7 +8830,20 @@ hm_gmem_draws(void)
 			draws = atoi(at + strlen("metal_gmem_draws="));
 		}
 	}
-	return (unsigned)draws;
+	if (hm_now() - lastLook >= 0.5) {
+		lastLook = hm_now();
+		FILE *f = fopen("/private/var/tmp/hakios-gmem-draws", "r");
+		int v = -1;
+		if (f != NULL) {
+			if (fscanf(f, "%d", &v) != 1) v = -1;
+			fclose(f);
+		}
+		if (v != fromFile) {
+			fromFile = v;
+			if (v >= 0) hm_print("metal_gmem_draws=%d from /private/var/tmp/hakios-gmem-draws\n", v);
+		}
+	}
+	return fromFile >= 0 ? (unsigned)fromFile : (unsigned)draws;
 }
 
 /* metal_fps=sources, armed by /private/var/tmp/hm-sources (a runner makes it before a gesture and removes it after):
@@ -9105,14 +9135,13 @@ hm_fps_note(BOOL present, double gpu, double latency, arcturus_engine_cb *cb)
 				double us;
 
 				if (arcturus_engine_cb_pass_time(cb, i, &kind, &width, &height, &draws, &us) <= (int)i) {
-					/* (in pieces of 8 passes: the console cuts a line at 1023 bytes, and a buffer of CoreAnimation's
-					 * has 37 passes) */
+					/* (in pieces of 3 passes: the loader's log keeps a line's first 256 bytes) */
 					if (all != nil) {
 						NSArray *each = [all componentsSeparatedByString:@"|"];
 						static unsigned listed;
 						listed++;
-						for (NSUInteger k = 1; k < [each count]; k += 8) {
-							NSRange r = NSMakeRange(k, MIN((NSUInteger)8, [each count] - k));
+						for (NSUInteger k = 1; k < [each count]; k += 3) {
+							NSRange r = NSMakeRange(k, MIN((NSUInteger)3, [each count] - k));
 							/* (done at US: the microseconds of mach_absolute_time the tl: lines use, as their M's done) */
 							hm_print("timeline: buffer %u of %.1f ms on the GPU, done at %.0f, %lu passes, from %lu:%s\n", listed, gpu * 1e3,
 								 hm_now() * 1e6, (unsigned long)[each count] - 1, (unsigned long)k - 1,

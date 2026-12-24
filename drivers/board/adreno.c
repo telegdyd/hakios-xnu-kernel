@@ -1191,13 +1191,17 @@ static bool
 smmu_layout(void)
 {
 	uint32_t idr0 = get(&smmu, "idr0", SMMU_IDR0), idr1 = get(&smmu, "idr1", SMMU_IDR1);
+	uint32_t idr2 = get(&smmu, "idr2", SMMU_IDR2);
 
 	smmu_page = idr1 >> 31 ? 0x10000 : 0x1000;
 	smmu_pages = 2u << (idr1 >> 28 & 7);
 	smmu_contexts = idr1 & 0xff;
 	smmu_matches = idr0 & 0xff;
-	printf("adreno: %u: SMMU: %u stream match registers, %u contexts, %u pages of %#x before the contexts' own\n", step,
-	    smmu_matches, smmu_contexts, smmu_pages, smmu_page);
+	printf("adreno: %u: SMMU: %u stream match registers, %u contexts, %u pages of %#x before the contexts' own; "
+	    "idr2 %#x (granules:%s%s%s, ias %u oas %u)\n", step,
+	    smmu_matches, smmu_contexts, smmu_pages, smmu_page, idr2,
+	    (idr2 & (1u << 12)) ? " 4K" : "", (idr2 & (1u << 14)) ? " 16K" : "", (idr2 & (1u << 13)) ? " 64K" : "",
+	    idr2 & 0xf, (idr2 >> 4) & 0xf);
 	if (2 * smmu_pages * smmu_page != smmu.size) {
 		printf("adreno: %u: that makes %#x of registers, the device tree says %#x: not reading further\n", step,
 		    2 * smmu_pages * smmu_page, smmu.size);
@@ -4719,6 +4723,18 @@ uint32_t hakios_gpu_fair_ms = 30;
 SYSCTL_DECL(_kern_hakios);
 SYSCTL_UINT(_kern_hakios, OID_AUTO, gpu_fair_ms, CTLFLAG_RW | CTLFLAG_LOCKED, &hakios_gpu_fair_ms, 0,
     "every program but the window server waits for its last GPU submission, at most this many ms (0: off)");
+
+/* Current requested 3D core clock in kHz, for telemetry (BoardGPU.cpp) and deadline DCVS. */
+uint32_t
+hakios_gpu_current_khz(void)
+{
+	return core_khz;
+}
+
+/* Runtime switch for DCVS policy (0: legacy load policy; 1: frame-deadline policy when wired). */
+uint32_t hakios_gpu_dcvs_policy = 0;
+SYSCTL_UINT(_kern_hakios, OID_AUTO, gpu_dcvs_policy, CTLFLAG_RW | CTLFLAG_LOCKED, &hakios_gpu_dcvs_policy, 0,
+    "GPU DCVS policy (0: load-based, 1: frame-deadline)");
 
 /*
  * The GPU's programs' buffers given back and kept for the next of the same size (iokit/Kernel/BoardGPU.cpp, struct
