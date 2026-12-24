@@ -1258,6 +1258,45 @@ plist_of_url(id self, SEL sel, id url)
 	return made;
 }
 
+/*
+ * Ten bits packed three samples to a word ('p420'), which CMCapture would have its nodes hand on: no unit of this GPU reads
+ * or writes that, nor does the encoder. Whoever says he takes it is made to say the same a sample to a halfword ('x420').
+ */
+static void (*original_supported_formats)(id, SEL, id);
+static void
+supported_formats(id self, SEL sel, id formats)
+{
+	CFArrayRef list = (CFArrayRef)formats;
+	CFMutableArrayRef made = NULL;
+
+	for (CFIndex i = 0; list != NULL && i < CFArrayGetCount(list); i++) {
+		CFNumberRef n = CFArrayGetValueAtIndex(list, i);
+		int32_t f = 0;
+
+		if (CFGetTypeID(n) != CFNumberGetTypeID() || !CFNumberGetValue(n, kCFNumberSInt32Type, &f)) {
+			continue;
+		}
+		if (f == 'p420' || f == 'pf20' || f == 'p422' || f == 'pf22' || f == 'p444' || f == 'pf44') {
+			if (made == NULL) {
+				made = CFArrayCreateMutableCopy(NULL, 0, list);
+			}
+			f = 'x' << 24 | (f & 0xffffff);
+			CFNumberRef plain = CFNumberCreate(NULL, kCFNumberSInt32Type, &f);
+			CFArraySetValueAtIndex(made, i, plain);
+			CFRelease(plain);
+		}
+	}
+	for (CFIndex i = made != NULL ? CFArrayGetCount(made) - 1 : 0; i > 0; i--) {
+		if (CFArrayGetFirstIndexOfValue(made, CFRangeMake(0, i), CFArrayGetValueAtIndex(made, i)) != kCFNotFound) {
+			CFArrayRemoveValueAtIndex(made, i);
+		}
+	}
+	original_supported_formats(self, sel, made != NULL ? (id)made : formats);
+	if (made != NULL) {
+		CFRelease(made);
+	}
+}
+
 static void
 camera_init(void)
 {
@@ -1267,6 +1306,9 @@ camera_init(void)
 
 		if (replace_class_method("NSDictionary", "dictionaryWithContentsOfURL:", "@@:@", (IMP)plist_of_url, &was)) {
 			original_plist = (id (*)(id, SEL, id))was;
+		}
+		if (replace("BWVideoFormatRequirements", "setSupportedPixelFormats:", "v@:@", (IMP)supported_formats, &was)) {
+			original_supported_formats = (void (*)(id, SEL, id))was;
 		}
 	}
 

@@ -530,6 +530,8 @@ static TUNABLE(uint32_t, gGPUPresentMode, "fb_gpu", 1);
 #define R2D_SP_SRC_FLAGS_A7XX   0xb2ca
 #define R2D_TPL1_SRC_CNTL_A7XX  0xb2d2
 #define R2D_FMT_8888            0x30            /* FMT6_8_8_8_8_UNORM; swap WZYX (0) both ways: the bytes as they are */
+#define R2D_FMT_HALF4           0x62            /* FMT6_16_16_16_16_FLOAT */
+#define R2D_SWAP_BGRA           (1u << 10)      /* RB_2D_DST_INFO.COLOR_SWAP WXYZ: red at the third byte */
 #define R2D_IFMT_UNORM8         0x10
 #define R2D_BLIT_CNTL           (R2D_FMT_8888 << 8 | 0xfu << 20 | R2D_IFMT_UNORM8 << 24)
 #define R2D_SRC_FILTER          (1u << 16)
@@ -1030,11 +1032,12 @@ presentTarget(uint64_t panelPhys, uint32_t panelRowBytes, uint32_t panelWidth, u
 /*
  * One blit of the 2D engine, 32-bit pixels as they are (bilinear when the two rectangles differ in size): from a
  * rectangle of SW x SH pixels at SX, SY of memory at SRC (rows SPITCH bytes apart, W x H of them there) to one of DW x DH
- * at DX, DY of memory at DST (DPITCH). arcturus-engine's encodeCopy(), the registers in its order.
+ * at DX, DY of memory at DST (DPITCH). HALF: the source's are four half floats, red first, 0 to 1 of them made BGRA's
+ * bytes. arcturus-engine's encodeCopy(), the registers in its order.
  */
 static void
 pm4Blit(struct present_stream * st, uint64_t src, uint32_t spitch, uint32_t w, uint32_t h, uint32_t sx, uint32_t sy, uint32_t sw,
-    uint32_t sh, uint64_t dst, uint32_t dpitch, uint32_t dx, uint32_t dy, uint32_t dw, uint32_t dh)
+    uint32_t sh, uint64_t dst, uint32_t dpitch, uint32_t dx, uint32_t dy, uint32_t dw, uint32_t dh, bool half = false)
 {
 	bool scaled = sw != dw || sh != dh;
 	const uint32_t rect[6] = {
@@ -1042,10 +1045,10 @@ pm4Blit(struct present_stream * st, uint64_t src, uint32_t spitch, uint32_t w, u
 		dx | dy << 16, (dx + dw - 1) | (dy + dh - 1) << 16,
 	};
 	const uint32_t source[5] = {
-		R2D_FMT_8888 | R2D_SRC_UNK20_UNK22 | (scaled ? R2D_SRC_FILTER : 0), w | h << 15, (uint32_t) src, (uint32_t) (src >> 32),
+		(half ? R2D_FMT_HALF4 : R2D_FMT_8888) | R2D_SRC_UNK20_UNK22 | (scaled ? R2D_SRC_FILTER : 0), w | h << 15, (uint32_t) src, (uint32_t) (src >> 32),
 		(spitch >> 6) << 9,
 	};
-	const uint32_t destination[4] = { R2D_FMT_8888, (uint32_t) dst, (uint32_t) (dst >> 32), dpitch >> 6 };
+	const uint32_t destination[4] = { R2D_FMT_8888 | (half ? R2D_SWAP_BGRA : 0), (uint32_t) dst, (uint32_t) (dst >> 32), dpitch >> 6 };
 	const uint32_t none[3] = { 0, 0, 0 };
 
 	pm4Regs(st, R2D_GRAS_SRC_TL_X, rect, 6);
@@ -1127,14 +1130,16 @@ presentVideoPlanes(struct present_stream * st, const struct MiniIOSurfacePresent
 		 * An underlay (a program's own Metal surface under the frame): its rectangle as it is, for the controller's
 		 * scaler. Drawn by the GPU, so nothing of a processor's to put in memory first.
 		 */
-		if (s->info.bytesPerElement != 4 || s->info.planeCount != 0 || v->sw == 0 || v->sh == 0 || v->sw > 8192 ||
+		const bool half = s->info.pixelFormat == 'RGhA' && s->info.bytesPerElement == 8;
+
+		if ((s->info.bytesPerElement != 4 && !half) || s->info.planeCount != 0 || v->sw == 0 || v->sh == 0 || v->sw > 8192 ||
 		    v->sh > 8192 || v->sx + v->sw > s->info.width || v->sy + v->sh > s->info.height || (v->lumaPitch & 63) ||
 		    v->sw * 4 > v->lumaPitch || v->lumaPhys < v->regionPhys ||
 		    v->lumaPhys + (uint64_t) v->lumaPitch * v->sh > v->regionPhys + v->regionSize) {
 			return false;
 		}
 		pm4Blit(st, gpu, s->info.bytesPerRow, s->info.width, s->info.height, v->sx, v->sy, v->sw, v->sh,
-		    gPresent.video.address + (v->lumaPhys - v->regionPhys), v->lumaPitch, 0, 0, v->sw, v->sh);
+		    gPresent.video.address + (v->lumaPhys - v->regionPhys), v->lumaPitch, 0, 0, v->sw, v->sh, half);
 		return true;
 	}
 	for (unsigned p = 0; p < 2; p++) {

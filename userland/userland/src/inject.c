@@ -4004,6 +4004,15 @@ hakios_init(void)
 			}
 		}
 		/*
+		 * HDR content (the camera's preview in HDR, an HDR movie) is made fit for the display by CoreAnimation's tone
+		 * mapper, for an iPhone 11 in extended-range ten-bit pixels, which nothing here has. In half floats instead,
+		 * BT.709's colours and sRGB's curve: what this panel is, and what the display's driver takes as a layer of its
+		 * own. (The first is read as a float's bits, a FourCC: 'RGhA'; the others are H.273's code points.)
+		 */
+		setenv("CA_HDR_OUTPUT_PIXEL_FORMAT", "2.14111896e+11", 0);
+		setenv("CA_HDR_OUTPUT_PRIMARIES", "1", 0);
+		setenv("CA_HDR_OUTPUT_TRANSFER_FUNCTION", "13", 0);
+		/*
 		 * Boot-arg caenv=NAME=VALUE (as many as wanted): into the window server's environment, for
 		 * CoreAnimation's own switches (CA_LOG_TRIPLE_BUFFERING=1, CA_FORCE_DOUBLE_BUFFERING=1 ...).
 		 */

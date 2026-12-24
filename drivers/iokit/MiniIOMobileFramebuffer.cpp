@@ -3204,6 +3204,13 @@ copyPrefix(const MiniIOSurfacePresentLayer * layers, unsigned count)
 	return count;
 }
 
+/* four half floats a pixel */
+static bool
+halfFloat(const MiniIOSurface * s)
+{
+	return s->info.pixelFormat == FOURCC('R', 'G', 'h', 'A') && s->info.bytesPerElement == 8;
+}
+
 bool
 IOMobileFramebuffer::showOnGPU(const uint8_t * swap, MiniIOSurface ** surfaces, int * target)
 {
@@ -3264,7 +3271,7 @@ IOMobileFramebuffer::showOnGPU(const uint8_t * swap, MiniIOSurface ** surfaces, 
 			vq[3] = ((int64_t) vd[1] + vd[3]) * fPanelHeight / fHeight;
 			continue;
 		}
-		if (s == NULL || s->info.bytesPerElement != 4 || s->info.planeCount != 0) {
+		if (s == NULL || (s->info.bytesPerElement != 4 && !halfFloat(s)) || s->info.planeCount != 0) {
 			continue;                       /* (nothing drawn for it by the processors either) */
 		}
 		memcpy(src, swap + SWAP_SOURCE(layer), sizeof(src));
@@ -3284,7 +3291,7 @@ IOMobileFramebuffer::showOnGPU(const uint8_t * swap, MiniIOSurface ** surfaces, 
 		}
 		if (sx < 0 || sy < 0 || (int64_t) sx + sw > s->info.width || (int64_t) sy + sh > s->info.height ||
 		    (int64_t) sx + sw > INT32_MAX || (int64_t) sy + sh > INT32_MAX ||
-		    !surfaceHolds(s, (uint32_t) (sy + sh), (uint32_t) (sx + sw))) {
+		    !surfaceHolds(s, (uint32_t) (sy + sh), (uint32_t) (sx + sw) * (halfFloat(s) ? 2 : 1))) {
 			continue;
 		}
 		int64_t qx0 = (int64_t) dx * fPanelWidth / fWidth;
@@ -3329,8 +3336,10 @@ IOMobileFramebuffer::showOnGPU(const uint8_t * swap, MiniIOSurface ** surfaces, 
 	/* The bottom RGB surface or the YUV plane goes to VIG2/3. The other pipes carry the
 	 * premultiplied foreground. Only extend this path to display-space BGRA. */
 	bool under = false;
-	if (count > 1 || video != NULL) {
-		for (unsigned i = 0; i < count; i++) {
+	/* (HDR content the window server made the panel's: beneath everything else, or alone) */
+	const bool half = count != 0 && halfFloat(layers[0].surface);
+	if (count > 1 || video != NULL || half) {
+		for (unsigned i = half ? 1 : 0; i < count; i++) {
 			uint32_t fmt = layers[i].surface->info.pixelFormat;
 			if (fmt != 0 && fmt != FOURCC('B', 'G', 'R', 'A')) {
 				fStatRefused[kRefusedStacked]++;
@@ -3338,7 +3347,7 @@ IOMobileFramebuffer::showOnGPU(const uint8_t * swap, MiniIOSurface ** surfaces, 
 			}
 		}
 	}
-	if (count >= 2 && video == NULL && *target >= 0 && gVideo && underTake(&layers[0], *target, &v)) {
+	if ((count >= 2 || half) && video == NULL && *target >= 0 && gVideo && underTake(&layers[0], *target, &v)) {
 		under = true;
 		video = layers[0].surface;
 		count--;
@@ -3352,7 +3361,7 @@ IOMobileFramebuffer::showOnGPU(const uint8_t * swap, MiniIOSurface ** surfaces, 
 			fStatRefused[kRefusedStacked]++;
 			return false;
 		}
-	} else if (count > 1 && video == NULL) {
+	} else if ((count > 1 && video == NULL) || half) {
 		fStatRefused[kRefusedStacked]++;
 		return false;
 	}
@@ -3815,7 +3824,8 @@ IOMobileFramebuffer::videoTake(MiniIOSurface * s, const int32_t * src, int64_t q
 
 /*
  * An underlay for the controller: the four-byte layer L (a program's own Metal surface, under the window server's frame)
- * copied by the GPU as it is into one half of the video memory, the halves in turn, and scaled onto its rectangle of the
+ * or HDR content of half floats, the window server's own making for this panel: sRGB's curve and colours, 1 its white)
+ * copied by the GPU, as it is or made four bytes, into one half of the video memory, the halves in turn, and scaled onto its rectangle of the
  * panel by VIG2/VIG3 as XRGB8888, the frame blended over it by its alpha as over a video. Into fVideoNext and V. The half
  * written is the one the frame before last showed (the caller waits for the last flip to be taken). False: not one it
  * can take (then the processors lay the layers).
@@ -3826,8 +3836,8 @@ IOMobileFramebuffer::underTake(const struct MiniIOSurfacePresentLayer * l, int t
 	const MiniIOSurface * s = l->surface;
 	struct VideoFrame f;
 
-	if (target < 0 || target >= (int) fFlipBuffers || !videoSetUp() || s->info.bytesPerElement != 4 || s->info.planeCount != 0 ||
-	    (s->info.pixelFormat != FOURCC('B', 'G', 'R', 'A') && s->info.pixelFormat != 0)) {
+	if (target < 0 || target >= (int) fFlipBuffers || !videoSetUp() || s->info.planeCount != 0 ||
+	    (!halfFloat(s) && (s->info.bytesPerElement != 4 || (s->info.pixelFormat != FOURCC('B', 'G', 'R', 'A') && s->info.pixelFormat != 0)))) {
 		return false;
 	}
 	uint64_t half = (fVideoRegionSize / 2) & ~0xfffULL;
