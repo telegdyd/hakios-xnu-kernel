@@ -1336,6 +1336,31 @@ format_colour(id self, SEL sel)
 	return is == 0 && ((uint32_t (*)(id, SEL))objc_msgSend)(self, sel_registerName("pixelFormat")) == 'x420' ? COLOUR_BT2020_HLG : is;
 }
 
+/*
+ * A movie in HDR is HLG alone: Dolby Vision's metadata for each picture, which the graph has VideoToolbox work out from all of
+ * its pixels, Iris2 has no way to take. That was 53 ms of the GPU's for one of 4K, for nothing, and the movie was not kept up with.
+ */
+static void (*original_video_settings)(id, SEL, id);
+static void
+video_settings(id self, SEL sel, id settings)
+{
+	const CFStringRef inner = CFSTR("AVVideoCompressionPropertiesKey"), mode = CFSTR("HDRMetadataInsertionMode");
+	CFDictionaryRef properties = settings != NULL ? CFDictionaryGetValue((CFDictionaryRef)settings, inner) : NULL;
+
+	if (properties == NULL || !CFDictionaryContainsKey(properties, mode)) {
+		original_video_settings(self, sel, settings);
+		return;
+	}
+	CFMutableDictionaryRef made = CFDictionaryCreateMutableCopy(NULL, 0, (CFDictionaryRef)settings);
+	CFMutableDictionaryRef own = CFDictionaryCreateMutableCopy(NULL, 0, properties);
+
+	CFDictionarySetValue(own, mode, CFSTR("HDRMetadataInsertionMode_None"));
+	CFDictionarySetValue(made, inner, own);
+	original_video_settings(self, sel, (id)made);
+	CFRelease(own);
+	CFRelease(made);
+}
+
 static int
 hdr_wide_colour(id self, SEL sel, bool wide, int space, uint32_t source, dimensions size, uint32_t wanted, id supported)
 {
@@ -1365,6 +1390,9 @@ camera_init(void)
 		}
 		if (replace("BWVideoFormat", "colorSpaceProperties", "i@:", (IMP)format_colour, &was)) {
 			original_format_colour = (int (*)(id, SEL))was;
+		}
+		if (replace("FigCaptureMovieFileRecordingSettings", "setVideoSettings:", "v@:@", (IMP)video_settings, &was)) {
+			original_video_settings = (void (*)(id, SEL, id))was;
 		}
 		if (replace("BWVideoFormatRequirements", "setSupportedPixelFormats:", "v@:@", (IMP)supported_formats, &was)) {
 			original_supported_formats = (void (*)(id, SEL, id))was;
