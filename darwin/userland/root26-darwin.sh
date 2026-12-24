@@ -583,8 +583,9 @@ echo "/hakios/lib/libhakios-brightness.dylib SpringBoard backboardd Preferences"
 # nebulad makes and steadies Time-lapse's movies: the same stabilizer as cameracaptured's.
 echo "/hakios/lib/libhakios-capture.dylib cameracaptured nebulad" >> $T/etc/inject.conf
 echo "/hakios/lib/libhakios-irisdec.dylib videocodecd" >> $T/etc/inject.conf
-# Camera.app: its preview's picture given a size where AVFoundation leaves it none (components/camera/src/inject_camera_app.c)
-echo "/hakios/lib/libhakios-camapp.dylib Camera" >> $T/etc/inject.conf
+# Camera.app: its preview's picture given a size where AVFoundation leaves it none, and HDR video offered, in Settings as well
+# (components/camera/src/inject_camera_app.c)
+echo "/hakios/lib/libhakios-camapp.dylib Camera Preferences" >> $T/etc/inject.conf
 # locationd: its Mescal signer refused before it asks fairplayd, which never answers here and would hold one of
 # locationd's silos, and every client behind it, for good (src: components/location/inject_locationd.c)
 echo "/hakios/lib/liblocationd-silo.dylib locationd" >> $T/etc/inject.conf

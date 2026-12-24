@@ -12,6 +12,7 @@
  */
 #include <CoreFoundation/CoreFoundation.h>
 #include <fcntl.h>
+#include <mach-o/dyld.h>
 #include <math.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
@@ -503,6 +504,46 @@ hook_tele_zoom_pill(void)
 	}
 }
 
+/*
+ * HDR video. AVFoundation's table of the models has no HDR frame rate for an iPhone 11 (AVGQCameraHDR10BitVideoCaptureMaxFPS),
+ * and by it Camera and its page in Settings hide "HDR Video". These cameras' formats have it (inject_capture.c), up to 60
+ * frames a second in 1080p. Settings opens CameraUI only when its page is.
+ */
+static BOOL
+here(__unused id self, __unused SEL selector)
+{
+	return YES;
+}
+
+static void
+hdr_video(void)
+{
+	static const char *const answers[] = { "isHDR10BitVideoSupported", "isHDR10BitVideoSupports60FPS" };
+	static bool done;
+	Class capabilities = done ? Nil : objc_getClass("CAMCaptureCapabilities");
+
+	if (capabilities == Nil) {
+		return;
+	}
+	done = true;
+	for (unsigned i = 0; i < sizeof(answers) / sizeof(answers[0]); i++) {
+		Method m = class_getInstanceMethod(capabilities, sel_registerName(answers[i]));
+
+		if (m == NULL) {
+			say("hakios: Camera: no %s: HDR video is the identity's\n", answers[i]);
+			continue;
+		}
+		method_setImplementation(m, (IMP)here);
+	}
+	say("hakios: %s: HDR video offered\n", getprogname());
+}
+
+static void
+image_added(__unused const struct mach_header *header, __unused intptr_t slide)
+{
+	hdr_video();
+}
+
 __attribute__((constructor))
 static void
 camera_app_init(void)
@@ -511,6 +552,10 @@ camera_app_init(void)
 	Class layer = objc_getClass("CALayer");
 	Method bounds, frame;
 
+	if (name != NULL && strcmp(name, "Preferences") == 0) {
+		_dyld_register_func_for_add_image(image_added);
+		return;
+	}
 	if (name == NULL || strcmp(name, "Camera") != 0 || layer == Nil) {
 		return;
 	}
@@ -531,6 +576,7 @@ camera_app_init(void)
 				hook_tele_zoom_pill();
 				hook_zoom_most();
 			}
+			hdr_video();
 		}
 	}
 	hook_mode_loupe(layer);

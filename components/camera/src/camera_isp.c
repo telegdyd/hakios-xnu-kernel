@@ -28,6 +28,7 @@ isp_init(struct isp *isp)
 	memset(isp, 0, sizeof(*isp));
 	isp->wb[0] = isp->wb[1] = isp->wb[2] = 1;
 	isp->digital = 1;
+	isp->headroom = 1;
 	isp->zoom = 1;
 	isp->area[2] = isp->area[3] = 1;
 	for (int i = 0; i < 3; i++) {
@@ -37,6 +38,10 @@ isp_init(struct isp *isp)
 		double y = i / 255.0;
 		double linear = y <= 0.04045 ? y / 12.92 : pow((y + 0.055) / 1.055, 2.4);
 		isp->preview_linear[i] = (uint16_t)(linear * WHITE + 0.5);
+		/* (HLG, 16 to 235; its white, 75 % of the signal, as SDR's) */
+		y = fmin(1, fmax(0, (i - 16) / 219.0));
+		linear = y <= 0.5 ? y * y / 3 : (exp((y - 0.55991073) / 0.17883277) + 0.28466892) / 12;
+		isp->preview_hlg[i] = (uint16_t)(linear / 0.265 * WHITE + 0.5);
 	}
 	for (int i = 0; i < 4096; i++) {
 		double v = i >= LUT_WHITE ? 1 : (double)i / LUT_WHITE;
@@ -158,6 +163,10 @@ isp_sharpness_preview(const struct isp *isp, const struct hakios_camera_frame *f
 	double steps = 0, sum = 0;
 	uint32_t n = 0, rows = 0;
 
+	/* (of ten bits in sixteen the upper eight) */
+	const uint32_t wide = f->preview_format == 1 ? 2 : 1;
+	const uint16_t *linear = wide == 2 ? isp->preview_hlg : isp->preview_linear;
+
 	block = block < 2 ? 2 : block;
 	y0 = (y0 * whole - above_it) / height;
 	y1 = (y1 * whole - above_it) / height;
@@ -172,11 +181,11 @@ isp_sharpness_preview(const struct isp *isp, const struct hakios_camera_frame *f
 		uint32_t total[MAX_BLOCKS] = { 0 };
 
 		for (uint32_t y = by; y < by + block; y++) {
-			const uint8_t *p = luma + (size_t)y * f->preview_stride + left;
+			const uint8_t *p = luma + (size_t)y * f->preview_stride + left * wide + wide - 1;
 
-			for (uint32_t bx = 0; bx < blocks; bx++, p += block) {
+			for (uint32_t bx = 0; bx < blocks; bx++, p += block * wide) {
 				for (uint32_t x = 0; x < block; x++) {
-					total[bx] += isp->preview_linear[p[x]];
+					total[bx] += linear[p[x * wide]];
 				}
 			}
 		}
@@ -457,7 +466,7 @@ bool
 isp_ae(struct isp *isp, const struct hakios_camera_frame *f, const struct isp_stats *s, struct hakios_camera_command *c)
 {
 	double now = (double)f->exposure_lines * f->gain / f->gain_unity * isp->digital, ratio, want;
-	double target = 0.15 * WHITE, compensation = exp2(isp->exposure_bias);
+	double target = 0.15 * WHITE / isp->headroom, compensation = exp2(isp->exposure_bias);
 	double green = s->spot_cells ? 0.75 * s->spot_green + 0.25 * s->mean[1] : s->mean[1];
 	double mean = fmax(0.5, green * isp->digital), bright = s->bright * isp->digital;
 	uint32_t shortest = isp->min_frame_lines > f->frame_lines_min ? isp->min_frame_lines : f->frame_lines_min;
@@ -487,11 +496,12 @@ isp_ae(struct isp *isp, const struct hakios_camera_frame *f, const struct isp_st
 		ratio = 0.9 * WHITE / bright > target / mean * 0.5 ? 0.9 * WHITE / bright : target / mean * 0.5;
 	}
 	ratio *= compensation;
-	ratio = ratio < 0.25 ? 0.25 : ratio > 4 ? 4 : ratio;
+	ratio = ratio < 0.25 && !isp->anew ? 0.25 : ratio > 4 ? 4 : ratio;
 	if (ratio > 0.94 && ratio < 1.06 && f->frame_lines >= shortest && f->frame_lines <= longest) {
 		return false;
 	}
-	want = now * pow(ratio, 0.7);
+	want = now * (isp->anew ? ratio : pow(ratio, 0.7));
+	isp->anew = false;
 	if (want <= fast) {
 		lines = want < minimum ? minimum : (uint32_t)want;
 		gain = f->gain_unity;

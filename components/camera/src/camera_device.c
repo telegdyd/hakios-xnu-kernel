@@ -442,15 +442,23 @@ struct fmt {
 #define PF_420F         0x34323066      /* '420f' */
 #define PF_420V         0x34323076      /* '420v' */
 #define PF_BGRA         0x42475241      /* 'BGRA' */
+#define PF_X420         0x78343230      /* 'x420': as 420v, each sample the upper ten bits of sixteen */
+
+/* moving pictures of a video, not the photo preview's */
+static bool
+video_format(OSType format)
+{
+	return format == PF_420V || format == PF_X420;
+}
 
 static CFDictionaryRef
 output_info(int width, int height)
 {
 	CFMutableDictionaryRef o = (CFMutableDictionaryRef)new_dict();
-	CFNumberRef pf[3] = { number_i(PF_420F), number_i(PF_420V), number_i(PF_BGRA) };
-	CFArrayRef pfs = CFArrayCreate(NULL, (const void **)pf, 3, &kCFTypeArrayCallBacks);
+	CFNumberRef pf[4] = { number_i(PF_420F), number_i(PF_420V), number_i(PF_BGRA), number_i(PF_X420) };
+	CFArrayRef pfs = CFArrayCreate(NULL, (const void **)pf, 4, &kCFTypeArrayCallBacks);
 
-	for (int i = 0; i < 3; i++) {
+	for (int i = 0; i < 4; i++) {
 		CFRelease(pf[i]);
 	}
 	put(o, "SupportedPixelFormats", pfs);
@@ -1904,6 +1912,48 @@ render_preview(const struct render_job *j, const uint8_t *preview, uint32_t firs
 	}
 }
 
+/* An HDR picture (P010) of another: what is left of the zoom and the shape cut out of its middle, turned if the sensor is. */
+static void
+render_p010(CVPixelBufferRef pb, const struct hakios_camera_frame *f, const uint8_t *from, const struct isp *isp)
+{
+	const uint32_t w = (uint32_t)CVPixelBufferGetWidth(pb), h = (uint32_t)CVPixelBufferGetHeight(pb);
+	const float zoom = fmaxf(1, isp->zoom), cover = fminf((float)f->preview_width / w, (float)f->preview_height / h) / zoom;
+	const float cw = w * cover, ch = h * cover;
+
+	for (unsigned plane = 0; plane < 2; plane++) {
+		uint8_t *to = CVPixelBufferGetBaseAddressOfPlane(pb, plane);
+		const size_t stride = CVPixelBufferGetBytesPerRowOfPlane(pb, plane);
+		const uint32_t rows = h >> plane, columns = w >> plane, src_w = f->preview_width >> plane, src_h = f->preview_height >> plane;
+		const uint32_t x0 = (uint32_t)((f->preview_width - cw) / 2) >> plane, y0 = (uint32_t)((f->preview_height - ch) / 2) >> plane;
+		const uint32_t step = (uint32_t)(cover * 65536 + 0.5f);
+
+		for (uint32_t y = 0; y < rows; y++) {
+			uint32_t sy = y0 + (uint32_t)(((uint64_t)y * step + step / 2) >> 16);
+
+			sy = sy < src_h ? sy : src_h - 1;
+			const uint8_t *row = from + (plane ? (size_t)f->preview_stride * f->preview_height : 0) +
+			    (size_t)(isp->turned ? src_h - 1 - sy : sy) * f->preview_stride;
+			uint8_t *line = to + y * stride;
+
+			if (step == 65536 && !isp->turned) {
+				memcpy(line, row + ((size_t)x0 << (1 + plane)), (size_t)w * 2);
+				continue;
+			}
+			for (uint32_t x = 0, at = step / 2; x < columns; x++, at += step) {
+				uint32_t sx = x0 + (at >> 16);
+
+				sx = sx < src_w ? sx : src_w - 1;
+				sx = isp->turned ? src_w - 1 - sx : sx;
+				if (plane) {
+					((uint32_t *)line)[x] = ((const uint32_t *)row)[sx];
+				} else {
+					((uint16_t *)line)[x] = ((const uint16_t *)row)[sx];
+				}
+			}
+		}
+	}
+}
+
 static void
 letterbox_preview(const struct render_job *j, uint32_t first, uint32_t end)
 {
@@ -2218,8 +2268,8 @@ planes_drawable(CVPixelBufferRef pb, uint32_t pf, uint32_t width, uint32_t heigh
 		return CVPixelBufferGetBaseAddress(pb) != NULL && CVPixelBufferGetBytesPerRow(pb) >= 4 * (size_t)width;
 	}
 	return CVPixelBufferGetPlaneCount(pb) >= 2 && CVPixelBufferGetBaseAddressOfPlane(pb, 0) != NULL &&
-	    CVPixelBufferGetBaseAddressOfPlane(pb, 1) != NULL && CVPixelBufferGetBytesPerRowOfPlane(pb, 0) >= width &&
-	    CVPixelBufferGetBytesPerRowOfPlane(pb, 1) >= ((size_t)width + 1) / 2 * 2 && CVPixelBufferGetHeightOfPlane(pb, 0) >= height &&
+	    CVPixelBufferGetBaseAddressOfPlane(pb, 1) != NULL && CVPixelBufferGetBytesPerRowOfPlane(pb, 0) >= (size_t)width << (pf == PF_X420) &&
+	    CVPixelBufferGetBytesPerRowOfPlane(pb, 1) >= ((size_t)width + 1) / 2 * 2 << (pf == PF_X420) && CVPixelBufferGetHeightOfPlane(pb, 0) >= height &&
 	    CVPixelBufferGetHeightOfPlane(pb, 1) >= ((size_t)height + 1) / 2;
 }
 
@@ -2463,10 +2513,14 @@ hand_over(struct output *out, CVPixelBufferRef pb, const struct hakios_camera_fr
 	if (mix.on && !still) {
 		pb = mix_apply(out, pb, f);
 	}
-	CVBufferSetAttachment(pb, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_601_4, kCVAttachmentMode_ShouldPropagate);
-	CVBufferSetAttachment(pb, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
-	CVBufferSetAttachment(pb, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_ITU_R_709_2,
-	    kCVAttachmentMode_ShouldPropagate);
+	const bool hdr = CVPixelBufferGetPixelFormatType(pb) == PF_X420;
+
+	CVBufferSetAttachment(pb, kCVImageBufferYCbCrMatrixKey, hdr ? kCVImageBufferYCbCrMatrix_ITU_R_2020 :
+	    kCVImageBufferYCbCrMatrix_ITU_R_601_4, kCVAttachmentMode_ShouldPropagate);
+	CVBufferSetAttachment(pb, kCVImageBufferColorPrimariesKey, hdr ? kCVImageBufferColorPrimaries_ITU_R_2020 :
+	    kCVImageBufferColorPrimaries_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
+	CVBufferSetAttachment(pb, kCVImageBufferTransferFunctionKey, hdr ? kCVImageBufferTransferFunction_ITU_R_2100_HLG :
+	    kCVImageBufferTransferFunction_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
 
 	if (metadata != NULL) {
 		CFMutableDictionaryRef m = CFDictionaryCreateMutableCopy(NULL, 0, metadata);
@@ -2520,12 +2574,12 @@ deliver(struct stream *s, struct output *out, const struct isp *isp, const struc
 		return false;
 	}
 	pf = CVPixelBufferGetPixelFormatType(pb);
-	out->video_range = pf == PF_420V;
+	out->video_range = video_format(pf);
 	width = (uint32_t)CVPixelBufferGetWidth(pb);
 	height = (uint32_t)CVPixelBufferGetHeight(pb);
 	out->last_w = width;
 	out->last_h = height;
-	if (width == 0 || height == 0 || (pf != PF_420F && pf != PF_420V && pf != PF_BGRA)) {
+	if (width == 0 || height == 0 || (pf != PF_420F && pf != PF_420V && pf != PF_BGRA && pf != PF_X420)) {
 		if (out->delivered == 0 && out->said_shape == false) {
 			out->said_shape = true;
 			say("%s: %ux%u %c%c%c%c buffers are not for this ISP", out->name, width, height, pf >> 24, pf >> 16 & 255,
@@ -2539,6 +2593,14 @@ deliver(struct stream *s, struct output *out, const struct isp *isp, const struc
 	 * or whose planes are not, would have them write through a null or short plane -- it is let go, and the frame
 	 * is not given to this output)
 	 */
+	/* (an HDR picture is made of the IFE's own alone, and nothing else of that: until the kernel's are as this output's, none) */
+	const bool hdr = pf == PF_X420;
+	if (strcmp(out->name, "StillImage") == 0) {
+		preview = f->preview_format != 0 ? NULL : preview;
+	} else if (hdr != (f->preview_format == 1) || (hdr && preview == NULL)) {
+		CVPixelBufferRelease(pb);
+		return false;
+	}
 	bool locked = CVPixelBufferLockBaseAddress(pb, 0) == kCVReturnSuccess;
 
 	if (!locked || !planes_drawable(pb, pf, width, height)) {
@@ -2637,7 +2699,9 @@ deliver(struct stream *s, struct output *out, const struct isp *isp, const struc
 	if (beside) {
 		pthread_mutex_unlock(&s->lock);
 	}
-	if (use_preview && !letterbox) {
+	if (hdr) {
+		render_p010(pb, f, preview, isp);
+	} else if (use_preview && !letterbox) {
 		/*
 		 * Run the NEON / memcpy IFE preview path directly on the camera worker thread to avoid
 		 * 24-slice GCD wakeup & barrier stalls during video recording (especially 1080p60 / 4K30).
@@ -2689,7 +2753,7 @@ deliver(struct stream *s, struct output *out, const struct isp *isp, const struc
 			    !use_preview ? "CPU ISP" : from_icp ? "ICP NV12" : "native IFE NV12", (double)elapsed_ns / 1e6);
 		}
 	}
-	if (use_preview && out == &s->out[0] && (out->delivered == 0 || isp->exposure_bias != out->measured_bias)) {
+	if (use_preview && !hdr && out == &s->out[0] && (out->delivered == 0 || isp->exposure_bias != out->measured_bias)) {
 		const uint8_t *luma_plane = CVPixelBufferGetBaseAddressOfPlane(pb, 0);
 		size_t stride = CVPixelBufferGetBytesPerRowOfPlane(pb, 0);
 		uint64_t sum = 0, count = 0;
@@ -2729,7 +2793,7 @@ deliver(struct stream *s, struct output *out, const struct isp *isp, const struc
 static float
 lux_index(const struct isp *isp, const struct hakios_camera_frame *f)
 {
-	double exposure = f->exposure_lines * (double)f->line_ns / 1e9 * f->gain / f->gain_unity * isp->digital;
+	double exposure = f->exposure_lines * (double)f->line_ns / 1e9 * f->gain / f->gain_unity * isp->digital * isp->headroom;
 
 	return (float)(197 + 46 * log2(exposure > 1e-6 ? exposure / 0.0333 : 1e-6 / 0.0333));
 }
@@ -3198,11 +3262,17 @@ ife_push_iq(int device, struct ife_iq_state *q, const struct isp *isp)
 	uint32_t wb_r_q12 = (uint32_t)(wr * 4096.0f + 0.5f);
 	uint32_t wb_g_q12 = (uint32_t)(wg * 4096.0f + 0.5f);
 	uint32_t wb_b_q12 = (uint32_t)(wb * 4096.0f + 0.5f);
-	bool want_ccm = isp->tuning != NULL;
+	/* (HDR's colours are BT.2020's: from sRGB's by this) */
+	static const float wide[3][3] = { { 0.6274f, 0.3293f, 0.0433f }, { 0.0691f, 0.9195f, 0.0114f }, { 0.0164f, 0.0880f, 0.8956f } };
+	const bool hdr = isp->headroom > 1;
+	bool want_ccm = isp->tuning != NULL || hdr || q->has_ccm;
 	int16_t ccm_q7[9];
 	if (want_ccm) {
 		for (int i = 0; i < 9; i++) {
-			ccm_q7[i] = ccm_to_q7(isp->ccm[i / 3][i % 3]);
+			const float *row = wide[i / 3];
+
+			ccm_q7[i] = ccm_to_q7(hdr ? row[0] * isp->ccm[0][i % 3] + row[1] * isp->ccm[1][i % 3] + row[2] * isp->ccm[2][i % 3] :
+			    isp->ccm[i / 3][i % 3]);
 		}
 	}
 	uint32_t flags = 0;
@@ -4009,6 +4079,7 @@ stills_pending(struct stream *s)
  * is drawn from there as before.
  */
 #define OFFERS  3
+#define HDR_HEADROOM 3.77f      /* SDR's white at 0.265 of HLG's brightest light, where BT.2408 has it */
 struct direct {
 	struct hakios_camera_view view;         /* as last sent; id 0: none in force */
 	float           cut[256];               /* ... and the zoom of the sensor's own that it is */
@@ -4189,7 +4260,7 @@ direct_offer(struct direct *d, struct stream *s, int device, const struct hakios
 		uint32_t stride = (uint32_t)CVPixelBufferGetBytesPerRowOfPlane(like[k], 0);
 		float its_rest;
 
-		if ((its != PF_420F && its != PF_420V) || (k != 0 && its != pf) || CVPixelBufferGetIOSurface(like[k]) == NULL ||
+		if ((its != PF_420F && its != PF_420V && its != PF_X420) || (k != 0 && its != pf) || CVPixelBufferGetIOSurface(like[k]) == NULL ||
 		    CVPixelBufferGetBytesPerRowOfPlane(like[k], 1) != stride) {
 			return direct_none(d, device, "%s's %ux%u, format %08x, strides %u and %zu, beside format %08x", d->o[k].out->name, width,
 			    height, (unsigned)its, stride, CVPixelBufferGetBytesPerRowOfPlane(like[k], 1), (unsigned)pf);
@@ -4198,7 +4269,7 @@ direct_offer(struct direct *d, struct stream *s, int device, const struct hakios
 		v.cut[k] = direct_cut(f, width, height, stride, zoom, &its_rest);
 		rest = fmaxf(rest, its_rest);
 	}
-	v.flags = pf == PF_420V ? HAKIOS_CAMERA_VIEW_VIDEO_RANGE : 0;
+	v.flags = pf == PF_X420 ? HAKIOS_CAMERA_VIEW_VIDEO_RANGE | HAKIOS_CAMERA_VIEW_HDR : pf == PF_420V ? HAKIOS_CAMERA_VIEW_VIDEO_RANGE : 0;
 	if (v.cut[0].width > f->width || v.cut[0].height > f->height) {
 		return direct_none(d, device, "%ux%u is larger than the sensor's %ux%u", v.cut[0].width, v.cut[0].height, f->width, f->height);
 	}
@@ -4212,7 +4283,7 @@ direct_offer(struct direct *d, struct stream *s, int device, const struct hakios
 			struct hakios_camera_view v;
 		} send = { { .command = HAKIOS_CAMERA_IFE_VIEW, .bytes = sizeof(v) }, v };
 		_Static_assert(sizeof(send) == sizeof(send.c) + sizeof(send.v), "what the kernel reads");
-		bool other = v.id == 0;
+		bool other = v.id == 0 || v.flags != d->view.flags;
 
 		if (v.id == 0) {
 			d->seen = 0;
@@ -4238,14 +4309,14 @@ direct_offer(struct direct *d, struct stream *s, int device, const struct hakios
 		}
 		for (unsigned k = 0; other && k < moving; k++) {
 			say("%s: %ux%u stride %u %s from the IFE at %u,%u of %ux%u", d->o[k].out->name, v.cut[k].width, v.cut[k].height,
-			    v.cut[k].stride, pf == PF_420V ? "video range" : "full range", v.cut[k].x, v.cut[k].y, v.cut[k].scaled_width,
+			    v.cut[k].stride, pf == PF_X420 ? "HDR" : pf == PF_420V ? "video range" : "full range", v.cut[k].x, v.cut[k].y, v.cut[k].scaled_width,
 			    v.cut[k].scaled_height);
 		}
 		d->view = v;
 		d->why[0] = 0;
 	}
 	for (unsigned k = 0; k < moving; k++) {
-		d->o[k].out->video_range = pf == PF_420V;
+		d->o[k].out->video_range = video_format(pf);
 		d->o[k].out->last_w = v.cut[k].width;
 		d->o[k].out->last_h = v.cut[k].height;
 	}
@@ -4500,7 +4571,7 @@ worker(void *context)
 		const float cut_now = lens_cut(&head, shown_now, co_running);
 		const bool viewing = direct_offer(&direct, active, device, &head, inner *
 		    (mix.on && head.sensor == mix.sensor && mix_ns(mix.since, mach_absolute_time()) < MIX_NS ? fmaxf(1, cut_now / MIX_MARGIN) : cut_now), shown_now,
-		    !has_preview || !ife_iq.sent || !ioctl_read_ok || ife_stills > 0 || preview_using_raw || (prime && active->graph_frames < 30));
+		    !has_preview || !ife_iq.sent || !ioctl_read_ok || ife_stills > 0 || preview_using_raw || (prime && active->graph_frames < 30 && isp.headroom <= 1));
 		pthread_mutex_unlock(&active->lock);
 		if (viewing) {
 			ife_scale_sent = 0;
@@ -4797,7 +4868,12 @@ worker(void *context)
 		isp.wb_locked = awb_locked;
 		if (run_3a) {
 			const uint64_t since = a3_ns;
+			const float headroom = f->preview_format == 1 ? HDR_HEADROOM : 1;
 
+			if (isp.headroom != headroom) {
+				isp.headroom = headroom;
+				isp.anew = true;
+			}
 			a3_ns = 0;
 			wb_age_ns += since;
 			isp_measure(&isp, f, raw, ae_spot ? window : NULL, &st);
@@ -4957,6 +5033,11 @@ worker(void *context)
 			still_drop_more(&still_job);
 		} else if (beside && wanted + other_wanted > 0 && !still_busy(&still_job)) {
 			struct stream *to[2] = { wanted > 0 ? active : NULL, other_wanted > 0 ? other : NULL };
+			/* (a photograph is as bright as ever) */
+			struct isp sisp = isp;
+
+			sisp.digital *= sisp.headroom;
+			sisp.headroom = 1;
 			CFDictionaryRef md[2] = { metadata, to[1] == NULL ? NULL : frame_metadata(&isp, f, &st, other->port, ae_locked,
 			    af_locked, af.state >= AF_CLIMB, applied_bias, other->zoom) };
 
@@ -4979,7 +5060,7 @@ worker(void *context)
 			pthread_mutex_unlock(&asker->lock);
 			/* (with the flash the frames of before are not of its light) */
 			if (first && still_job.have == 0 && !still_job.missed && flash.lit_at == 0 &&
-			    still_past(&still_job, device, &isp, f, shutter, icp_stills, burst, dark, to, md)) {
+			    still_past(&still_job, device, &sisp, f, shutter, icp_stills, burst, dark, to, md)) {
 				if (dark) {
 					still_dark_ask(&still_job, device);
 				}
@@ -4987,7 +5068,7 @@ worker(void *context)
 				if (first && still_job.have == 0) {
 					still_job.shutter = shutter;
 				}
-				still_submit(&still_job, &isp, f, raw, icp_stills, first, burst, to, md);
+				still_submit(&still_job, &sisp, f, raw, icp_stills, first, burst, to, md);
 				if (dark && !still_busy(&still_job) && still_job.have == 1 && still_job.passed == 1) {
 					still_dark_ask(&still_job, device);
 				}
@@ -5144,14 +5225,22 @@ worker(void *context)
 						other->metadata = CFRetain(omd);
 						pthread_mutex_unlock(&other->metadata_lock);
 					}
-					if (need_prime && f->surface[0] == 0) {
-						const uint8_t *processed = preview_using_raw ? NULL : preview;
+					const bool from_taken = need_prime && f->preview_format == 1 && f->surface[0] != 0 && taken[0] != NULL &&
+					    CVPixelBufferLockBaseAddress(taken[0], kCVPixelBufferLock_ReadOnly) == kCVReturnSuccess;
+					const uint8_t *its = from_taken ? CVPixelBufferGetBaseAddressOfPlane(taken[0], 0) : preview;
+
+					if (need_prime && (f->surface[0] == 0 || (from_taken &&
+					    (const uint8_t *)CVPixelBufferGetBaseAddressOfPlane(taken[0], 1) == its + (size_t)f->preview_stride * f->preview_height))) {
+						const uint8_t *processed = preview_using_raw ? NULL : its;
 						struct isp visp = isp;
 						visp.zoom = f->view != 0 ? direct.rest[f->view] : isp.zoom;
 						preview_from_shadow = f->view != 0;
 						other->out[0].cut = f->view != 0 ? direct.cut[f->view] : isp.zoom;
 						(void)deliver(other, &other->out[0], &visp, f, raw, processed, false, false, omd);
 						preview_from_shadow = false;
+					}
+					if (from_taken) {
+						CVPixelBufferUnlockBaseAddress(taken[0], kCVPixelBufferLock_ReadOnly);
 					}
 					if (need_other_still) {
 						for (int i = 0; i < OUTPUTS; i++) {

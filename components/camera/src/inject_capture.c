@@ -1198,10 +1198,78 @@ replace_class_method(const char *class_name, const char *selector, const char *t
 	return true;
 }
 
+/*
+ * HDR video. What CMCapture knows of this phone's formats is its model's AVCaptureSession.plist, and an iPhone 11 records no
+ * HDR; a format's "Variants" are made besides it, each with what it says otherwise, and one whose pixels are 'x420', ten bits,
+ * is an HDR one to all of iOS (its colours BT.2020's, its light HLG's: -[FigCaptureSourceVideoFormat supportedColorSpaces]).
+ * So they are added as the plist is read.
+ */
+static const char *const hdr_formats[] = { "1080p30", "UHD30", "1080p60", "UHD60" };
+
+static CFTypeRef
+with_hdr_formats(CFDictionaryRef plist)
+{
+	CFMutableDictionaryRef all = (CFMutableDictionaryRef)CFPropertyListCreateDeepCopy(NULL, plist, kCFPropertyListMutableContainers);
+	CFArrayRef devices = all != NULL ? CFDictionaryGetValue(all, CFSTR("AVCaptureDevices")) : NULL;
+	const void *key = CFSTR("PixelFormatType"), *ten = CFSTR("x420");
+	CFDictionaryRef variant = CFDictionaryCreate(NULL, &key, &ten, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+	int named = 0;
+
+	for (CFIndex i = 0; devices != NULL && i < CFArrayGetCount(devices); i++) {
+		CFDictionaryRef streams = CFDictionaryGetValue(CFArrayGetValueAtIndex(devices, i), CFSTR("MultiStream"));
+		CFDictionaryRef formats = streams != NULL && CFGetTypeID(streams) == CFDictionaryGetTypeID() ?
+		    CFDictionaryGetValue(streams, CFSTR("AVCaptureDeviceFormats")) : NULL;
+
+		for (unsigned k = 0; formats != NULL && k < sizeof(hdr_formats) / sizeof(hdr_formats[0]); k++) {
+			CFStringRef name = CFStringCreateWithCString(NULL, hdr_formats[k], kCFStringEncodingUTF8);
+			CFMutableDictionaryRef format = (CFMutableDictionaryRef)CFDictionaryGetValue(formats, name);
+
+			if (format != NULL && !CFDictionaryContainsKey(format, CFSTR("Variants"))) {
+				CFStringRef ours = CFStringCreateWithFormat(NULL, NULL, CFSTR("%@_x420"), name);
+				CFDictionaryRef variants = CFDictionaryCreate(NULL, (const void **)&ours, (const void **)&variant, 1,
+				    &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+
+				CFDictionarySetValue(format, CFSTR("Variants"), variants);
+				CFRelease(variants);
+				CFRelease(ours);
+				named++;
+			}
+			CFRelease(name);
+		}
+	}
+	CFRelease(variant);
+	say("hakios: cameracaptured: %d formats for HDR video\n", named);
+	return all;
+}
+
+static id (*original_plist)(id, SEL, id);
+static id
+plist_of_url(id self, SEL sel, id url)
+{
+	id made = original_plist(self, sel, url);
+	CFStringRef name = made != NULL && url != NULL ? CFURLCopyLastPathComponent((CFURLRef)url) : NULL;
+
+	if (name != NULL && CFEqual(name, CFSTR("AVCaptureSession.plist")) && CFDictionaryContainsKey((CFDictionaryRef)made, CFSTR("AVCaptureDevices"))) {
+		made = (id)CFAutorelease(with_hdr_formats((CFDictionaryRef)made));
+	}
+	if (name != NULL) {
+		CFRelease(name);
+	}
+	return made;
+}
+
 static void
 camera_init(void)
 {
 	IMP was;
+	{
+		IMP was;
+
+		if (replace_class_method("NSDictionary", "dictionaryWithContentsOfURL:", "@@:@", (IMP)plist_of_url, &was)) {
+			original_plist = (id (*)(id, SEL, id))was;
+		}
+	}
+
 
 	if (!replace_class_method("BWFigCaptureDeviceVendor", "sharedCaptureDeviceVendorWithDefaultDeviceCreateFunction:",
 	    "@@:^?", (IMP)vendor_factory, &was)) {

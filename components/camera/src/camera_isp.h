@@ -90,7 +90,11 @@ struct isp {
 	bool            fit_preview;    /* preserve the sensor's aspect before the display scaler */
 	float           ccm[3][3];      /* the colour matrix, camera RGB (white balanced) to linear sRGB; rows sum to 1 */
 	struct isp_lsc  lsc;
+	float           headroom;       /* how much brighter than SDR's white the picture's brightest is (HDR; 1: no more): so much less
+	                                 * is every exposure, and HLG's curve has its white where it belongs */
+	bool            anew;           /* it is another one than the frames in hand have: AE goes there at once */
 	uint16_t        preview_linear[256]; /* full-range preview luma converted to the meter's linear scale */
+	uint16_t        preview_hlg[256];       /* and the upper 8 bits of an HDR one */
 	uint8_t         gamma[4096];    /* linear (959 above black is 3836) to 8 bits, sRGB's curve */
 	uint32_t        asked_lines, asked_gain, asked_frame_lines;     /* what AE asked for last */
 	uint64_t        asked_sequence; /* which frame prompted the request */

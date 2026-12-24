@@ -54,7 +54,7 @@ struct hakios_camera_frame {
 	uint32_t        preview_width, preview_height, preview_stride;
 	uint32_t        surface[2];     /* the IOSurfaces a view's pictures were written into, of those offered; [0] 0: none, that
 	                                 * picture follows as ever; [1] 0: there is no second picture with this frame */
-	uint32_t        reserved;
+	uint32_t        preview_format; /* 0: NV12, 1: P010 as of a HAKIOS_CAMERA_VIEW_HDR */
 	/* (camera-sm8450) where the frame is on the sensor, in pixels of its usual mode, which is full_width by full_height: a mode
 	 * for video reads a part of it, or a little more at the sides. full_width 0: the frame is all of it */
 	int32_t         area_x, area_y;
@@ -117,6 +117,10 @@ struct hakios_camera_view {
 	uint32_t        id;             /* 1 to 255, for the frames' headers */
 };
 #define HAKIOS_CAMERA_VIEW_VIDEO_RANGE (1u << 0) /* 16 to 235 and 16 to 240, else 0 to 255 */
+/* for HDR video: ten bits a sample, the upper ones of sixteen (P010, and strides twice as long), 64 to 940 and 64 to 960; the
+ * light by HLG's curve, 1 its brightest, and Y, Cb and Cr by BT.2020's matrix -- the colours are BT.2020's when the colour
+ * matrix sent (HAKIOS_CAMERA_IQ) makes them so. The frames' header has preview_format 1 */
+#define HAKIOS_CAMERA_VIEW_HDR         (1u << 1)
 
 /*
  * An IOSurface of a cut's size and stride (NV12) for that picture of one of the next frames to be written into, without a
