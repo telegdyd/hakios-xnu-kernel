@@ -1065,29 +1065,36 @@ dict_number(CFDictionaryRef d, const char *name, double otherwise)
 	return n;
 }
 
-/* AFWindowParams: the first window, as fractions of the frame; none (or not one) is the middle */
+/*
+ * AFWindowParams, as fractions of the frame: what the windows with a weight cover together (a tap's square comes as 4 x 4 of
+ * them); none is the middle. `whole': what they count the frame as, 1000 or, for the lenses of a group, 1.
+ */
 static void
-af_window(struct stream *s, CFTypeRef value)
+af_window(struct stream *s, CFTypeRef value, double whole)
 {
-	CFDictionaryRef w = NULL;
-	double x0, y0, width, height;
+	const CFIndex n = value != NULL && CFGetTypeID(value) == CFArrayGetTypeID() ? CFArrayGetCount(value) : 0;
+	double x0 = 1, y0 = 1, x1 = 0, y1 = 0, width, height;
 
-	if (value != NULL && CFGetTypeID(value) == CFArrayGetTypeID() && CFArrayGetCount(value) > 0) {
-		w = CFArrayGetValueAtIndex(value, 0);
+	for (CFIndex i = 0; i < n; i++) {
+		CFDictionaryRef w = CFArrayGetValueAtIndex(value, i);
+
+		if (CFGetTypeID(w) != CFDictionaryGetTypeID() || !((width = dict_number(w, "width", 0)) > 0) ||
+		    !((height = dict_number(w, "height", 0)) > 0) || dict_number(w, "weight", 1) <= 0) {
+			continue;
+		}
+		/* (fmin and fmax leave out what is not a number) */
+		x0 = fmin(x0, dict_number(w, "hStart", 0) / whole);
+		y0 = fmin(y0, dict_number(w, "vStart", 0) / whole);
+		x1 = fmax(x1, fmin(1, (dict_number(w, "hStart", 0) + width) / whole));
+		y1 = fmax(y1, fmin(1, (dict_number(w, "vStart", 0) + height) / whole));
 	}
-	if (w == NULL || CFGetTypeID(w) != CFDictionaryGetTypeID() || !((width = dict_number(w, "width", 0)) > 0) ||
-	    !((height = dict_number(w, "height", 0)) > 0)) {
+	if (!(x1 > x0) || !(y1 > y0)) {
 		s->af_window[0] = s->af_window[1] = 0.3f;
 		s->af_window[2] = s->af_window[3] = 0.7f;
 		return;
 	}
-	x0 = dict_number(w, "hStart", 0) / 1000;
-	y0 = dict_number(w, "vStart", 0) / 1000;
-	/* (at most the whole frame: isp_sharpness() takes fractions of it, and a NaN start is its left or top) */
-	width = width > 1000 ? 1 : width / 1000;
-	height = height > 1000 ? 1 : height / 1000;
-	x0 = isnan(x0) ? 0 : x0;
-	y0 = isnan(y0) ? 0 : y0;
+	width = fmin(1, x1 - x0);
+	height = fmin(1, y1 - y0);
 	/* (at least a tenth of the frame each way, about the middle of what was asked) */
 	if (width < 0.1) {
 		x0 -= (0.1 - width) / 2;
@@ -1392,7 +1399,7 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 		}
 		pthread_mutex_lock(&s->controls_lock);
 		if (key_is(key, "AFWindowParams")) {
-			af_window(s, value);
+			af_window(s, value, 1000);
 		} else if (key_is(key, "LockAFNow")) {
 			s->af_locked = value != kCFBooleanFalse;
 			if (s->af_locked) {
@@ -6066,6 +6073,7 @@ static const struct prop sync_group_props[] = {
 	{ "SupportedStreams", "Collection", "ReadOnly" },
 	{ "ActiveStreams", "Collection", "ReadWrite" },
 	{ "BaseZoomFactorsByPortType", "Collection", "ReadWrite" },
+	{ "AFWindowParamsByPortType", "Collection", "ReadWrite" },
 	{ "SynchronizationPrimaryStream", "Object", "ReadWrite" },
 	{ "PrimaryStreamConfiguration", "Collection", "ReadWrite" },
 	{ "PrimaryStreamConfigurationSupportedKeys", "Collection", "ReadOnly" },
@@ -6208,6 +6216,25 @@ sync_group_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 			g->master_stream = items[0];
 			dual_primary = items[0] == all_streams[2] ? 2 : 0;
 			__atomic_store_n(&dual_selected, dual_primary, __ATOMIC_RELEASE);
+		}
+		return 0;
+	}
+	if (key_is(key, "AFWindowParamsByPortType")) {
+		/*
+		 * Where to focus, for each lens in its own frame. Without this property iOS gives one window for all of them, of the
+		 * widest's frame: a tap came out halfway to the middle of the main camera's.
+		 */
+		if (value != NULL && CFGetTypeID(value) == CFDictionaryGetTypeID()) {
+			for (CFIndex i = 0; i < CFArrayGetCount(g->supported_streams); i++) {
+				struct stream *s = stream_of((CMBaseObjectRef)CFArrayGetValueAtIndex(g->supported_streams, i));
+				CFTypeRef windows = CFDictionaryGetValue(value, s->port);
+
+				if (windows != NULL) {
+					pthread_mutex_lock(&s->controls_lock);
+					af_window(s, windows, 1);
+					pthread_mutex_unlock(&s->controls_lock);
+				}
+			}
 		}
 		return 0;
 	}
