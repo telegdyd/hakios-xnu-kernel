@@ -515,6 +515,16 @@ here(__unused id self, __unused SEL selector)
 	return YES;
 }
 
+/* 4K at 60 is recorded without: the camera has no such format in ten bits (inject_capture.c says why). */
+#define VIDEO_4K60 9    /* (as Camera counts what "Record Video" offers; 1080p at 60 is 1) */
+static BOOL (*original_hdr_for)(id, SEL, long, long);
+
+static BOOL
+hdr_for(id self, SEL selector, long configuration, long encoding)
+{
+	return configuration != VIDEO_4K60 && original_hdr_for(self, selector, configuration, encoding);
+}
+
 static void
 hdr_video(void)
 {
@@ -534,6 +544,12 @@ hdr_video(void)
 			continue;
 		}
 		method_setImplementation(m, (IMP)here);
+	}
+	Method each = class_getInstanceMethod(capabilities, sel_registerName("isHDR10BitVideoSupportedForVideoConfiguration:videoEncodingBehavior:"));
+
+	if (each != NULL) {
+		original_hdr_for = (BOOL (*)(id, SEL, long, long))method_getImplementation(each);
+		method_setImplementation(each, (IMP)hdr_for);
 	}
 	say("hakios: %s: HDR video offered\n", getprogname());
 }

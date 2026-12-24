@@ -1937,39 +1937,80 @@ render_preview(const struct render_job *j, const uint8_t *preview, uint32_t firs
 	}
 }
 
-/* An HDR picture (P010) of another: what is left of the zoom and the shape cut out of its middle, turned if the sensor is. */
-static void
-render_p010(CVPixelBufferRef pb, const struct hakios_camera_frame *f, const uint8_t *from, const struct isp *isp)
+/*
+ * An HDR picture (P010) of another: what is left of the zoom and the shape cut out of its middle, turned if the sensor is. Which
+ * sample goes where along a row is reckoned once, sixteen bytes of the row at a time as one look into a table; the rows are for
+ * several processors. (One, sample by sample, took 26 to 32 ms for one of 4K: a movie of the 3x lens, which has to be made
+ * larger, came down to 14 pictures a second.)
+ */
+#define WIDE_PIECES 4u
+struct wide_block {
+	uint32_t from;          /* where in the source's row its bytes are ... */
+	uint8_t which[16];      /* ... and which of the thirty-two from there on */
+};
+struct wide_job {
+	struct wide_plane {
+		uint8_t *to;
+		const uint8_t *from;
+		size_t stride, from_stride;
+		uint32_t rows, columns, src_w, src_h, x0, y0, unit;
+		struct wide_block *blocks;      /* NULL: a plain copy of each row, or sample by sample */
+	} plane[2];
+	uint32_t step;
+	bool turned;
+	volatile uint32_t done;
+};
+
+static inline uint32_t
+wide_column(const struct wide_job *j, const struct wide_plane *p, uint32_t x)
 {
-	const uint32_t w = (uint32_t)CVPixelBufferGetWidth(pb), h = (uint32_t)CVPixelBufferGetHeight(pb);
-	const float zoom = fmaxf(1, isp->zoom), cover = fminf((float)f->preview_width / w, (float)f->preview_height / h) / zoom;
-	const float cw = w * cover, ch = h * cover;
+	uint32_t sx = p->x0 + (uint32_t)(((uint64_t)x * j->step + j->step / 2) >> 16);
 
-	for (unsigned plane = 0; plane < 2; plane++) {
-		uint8_t *to = CVPixelBufferGetBaseAddressOfPlane(pb, plane);
-		const size_t stride = CVPixelBufferGetBytesPerRowOfPlane(pb, plane);
-		const uint32_t rows = h >> plane, columns = w >> plane, src_w = f->preview_width >> plane, src_h = f->preview_height >> plane;
-		const uint32_t x0 = (uint32_t)((f->preview_width - cw) / 2) >> plane, y0 = (uint32_t)((f->preview_height - ch) / 2) >> plane;
-		const uint32_t step = (uint32_t)(cover * 65536 + 0.5f);
+	sx = sx < p->src_w ? sx : p->src_w - 1;
+	return j->turned ? p->src_w - 1 - sx : sx;
+}
 
-		for (uint32_t y = 0; y < rows; y++) {
-			uint32_t sy = y0 + (uint32_t)(((uint64_t)y * step + step / 2) >> 16);
+static void
+wide_piece(void *context, size_t piece)
+{
+	struct wide_job *j = context;
 
-			sy = sy < src_h ? sy : src_h - 1;
-			const uint8_t *row = from + (plane ? (size_t)f->preview_stride * f->preview_height : 0) +
-			    (size_t)(isp->turned ? src_h - 1 - sy : sy) * f->preview_stride;
-			uint8_t *line = to + y * stride;
+	for (unsigned k = 0; k < 2; k++) {
+		const struct wide_plane *p = &j->plane[k];
+		const uint32_t end = (uint32_t)(p->rows * (piece + 1) / WIDE_PIECES);
+		const uint8_t *last = NULL;
 
-			if (step == 65536 && !isp->turned) {
-				memcpy(line, row + ((size_t)x0 << (1 + plane)), (size_t)w * 2);
+		for (uint32_t y = (uint32_t)(p->rows * piece / WIDE_PIECES); y < end; y++) {
+			uint32_t sy = p->y0 + (uint32_t)(((uint64_t)y * j->step + j->step / 2) >> 16), x = 0;
+
+			sy = sy < p->src_h ? sy : p->src_h - 1;
+			const uint8_t *row = p->from + (size_t)(j->turned ? p->src_h - 1 - sy : sy) * p->from_stride;
+			uint8_t *line = p->to + y * p->stride;
+
+			if (j->step == 65536 && !j->turned) {
+				memcpy(line, row + (size_t)p->x0 * p->unit, (size_t)p->columns * p->unit);
 				continue;
 			}
-			for (uint32_t x = 0, at = step / 2; x < columns; x++, at += step) {
-				uint32_t sx = x0 + (at >> 16);
+			if (row == last) {
+				memcpy(line, line - p->stride, (size_t)p->columns * p->unit);
+				continue;
+			}
+			last = row;
+#ifdef __aarch64__
+			if (p->blocks != NULL) {
+				const uint32_t each = 16 / p->unit;
 
-				sx = sx < src_w ? sx : src_w - 1;
-				sx = isp->turned ? src_w - 1 - sx : sx;
-				if (plane) {
+				for (; x + each <= p->columns; x += each) {
+					const struct wide_block *b = &p->blocks[x / each];
+
+					vst1q_u8(line + (size_t)x * p->unit, vqtbl2q_u8(vld1q_u8_x2(row + b->from), vld1q_u8(b->which)));
+				}
+			}
+#endif
+			for (; x < p->columns; x++) {
+				const uint32_t sx = wide_column(j, p, x);
+
+				if (p->unit == 4) {
 					((uint32_t *)line)[x] = ((const uint32_t *)row)[sx];
 				} else {
 					((uint16_t *)line)[x] = ((const uint16_t *)row)[sx];
@@ -1977,6 +2018,65 @@ render_p010(CVPixelBufferRef pb, const struct hakios_camera_frame *f, const uint
 			}
 		}
 	}
+	__atomic_fetch_add(&j->done, 1, __ATOMIC_RELEASE);
+}
+
+/* The looks for one plane's row, false where sixteen bytes made come from further apart than thirty-two. */
+static bool
+wide_blocks(const struct wide_job *j, const struct wide_plane *p, struct wide_block *b)
+{
+	const uint32_t each = 16 / p->unit, bytes = p->src_w * p->unit;
+
+	if (bytes < 32) {
+		return false;
+	}
+	for (uint32_t x = 0; x + each <= p->columns; x += each, b++) {
+		uint32_t first = UINT32_MAX;
+
+		for (uint32_t i = 0; i < each; i++) {
+			const uint32_t at = wide_column(j, p, x + i) * p->unit;
+
+			first = at < first ? at : first;
+		}
+		b->from = first + 32 <= bytes ? first : bytes - 32;
+		for (uint32_t i = 0; i < 16; i++) {
+			const uint32_t at = wide_column(j, p, x + i / p->unit) * p->unit + i % p->unit - b->from;
+
+			if (at >= 32) {
+				return false;
+			}
+			b->which[i] = (uint8_t)at;
+		}
+	}
+	return true;
+}
+
+static void
+render_p010(CVPixelBufferRef pb, const struct hakios_camera_frame *f, const uint8_t *from, const struct isp *isp)
+{
+	const uint32_t w = (uint32_t)CVPixelBufferGetWidth(pb), h = (uint32_t)CVPixelBufferGetHeight(pb);
+	const float zoom = fmaxf(1, isp->zoom), cover = fminf((float)f->preview_width / w, (float)f->preview_height / h) / zoom;
+	const float cw = w * cover, ch = h * cover;
+	struct wide_job j = { .step = (uint32_t)(cover * 65536 + 0.5f), .turned = isp->turned };
+	struct wide_block *blocks = malloc(2 * (w / 8 + 1) * sizeof(*blocks));
+
+	for (unsigned k = 0; k < 2; k++) {
+		struct wide_plane *p = &j.plane[k];
+
+		*p = (struct wide_plane){ .to = CVPixelBufferGetBaseAddressOfPlane(pb, k), .stride = CVPixelBufferGetBytesPerRowOfPlane(pb, k),
+		    .from = from + (k ? (size_t)f->preview_stride * f->preview_height : 0), .from_stride = f->preview_stride,
+		    .rows = h >> k, .columns = w >> k, .src_w = f->preview_width >> k, .src_h = f->preview_height >> k,
+		    .x0 = (uint32_t)((f->preview_width - cw) / 2) >> k, .y0 = (uint32_t)((f->preview_height - ch) / 2) >> k, .unit = 2u << k };
+		if (blocks != NULL && wide_blocks(&j, p, blocks + k * (w / 8 + 1))) {
+			p->blocks = blocks + k * (w / 8 + 1);
+		}
+	}
+	dispatch_apply_f(WIDE_PIECES, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), &j, wide_piece);
+	/* (the pieces' writes before those of whoever reads the picture next: see render_job's) */
+	while (__atomic_load_n(&j.done, __ATOMIC_ACQUIRE) < WIDE_PIECES) {
+		usleep(100);
+	}
+	free(blocks);
 }
 
 static void
@@ -4223,6 +4323,7 @@ direct_offer(struct direct *d, struct stream *s, int device, const struct hakios
 	CVPixelBufferRef like[2] = { NULL, NULL };
 	struct hakios_camera_view v = { .id = d->view.id };
 	unsigned moving = 0;
+	bool smaller = false;
 	float rest = 1;
 	OSType pf = 0;
 
@@ -4291,6 +4392,16 @@ direct_offer(struct direct *d, struct stream *s, int device, const struct hakios
 			    height, (unsigned)its, stride, CVPixelBufferGetBytesPerRowOfPlane(like[k], 1), (unsigned)pf);
 		}
 		pf = its;
+		if (pf == PF_X420 && (width > f->width || height > f->height)) {
+			/* (4K of the front and the 3x lens: the view without one is in eight bits. As large as the sensor has it, then,
+			 * and made larger here) */
+			const float fits = fminf((float)f->width / width, (float)f->height / height);
+
+			width = (uint32_t)(width * fits / 2 + 0.01f) * 2;
+			height = (uint32_t)(height * fits / 2 + 0.01f) * 2;
+			stride = (width * 2 + 63) & ~63u;
+			smaller = true;
+		}
 		v.cut[k] = direct_cut(f, width, height, stride, zoom, &its_rest);
 		rest = fmaxf(rest, its_rest);
 	}
@@ -4342,10 +4453,10 @@ direct_offer(struct direct *d, struct stream *s, int device, const struct hakios
 	}
 	for (unsigned k = 0; k < moving; k++) {
 		d->o[k].out->video_range = video_format(pf);
-		d->o[k].out->last_w = v.cut[k].width;
-		d->o[k].out->last_h = v.cut[k].height;
+		d->o[k].out->last_w = (uint32_t)CVPixelBufferGetWidth(like[k]);
+		d->o[k].out->last_h = (uint32_t)CVPixelBufferGetHeight(like[k]);
 	}
-	if (rest > 1.001f || f->upside_down == 1) {
+	if (rest > 1.001f || f->upside_down == 1 || smaller) {
 		/* (a frame or two that are on their way into them are lost) */
 		direct_take_back(d, device);
 		return true;
