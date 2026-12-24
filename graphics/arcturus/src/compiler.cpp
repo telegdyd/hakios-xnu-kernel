@@ -1078,8 +1078,9 @@ bool lowerIboToBindless(nir_builder* b, nir_intrinsic_instr* intr, void* data) {
 // A compute kernel's constant buffers numbered 0, 1, 2 ... in the order of their Metal indices, UBO_BUFFER saying which each
 // is (Kernel::uboBuffer). On the A730 an ldc through one of the high descriptors of the non-bindless table reads zeros: MPS
 // has a convolution's biases, weights and parameters at [[buffer(28)]] to 30, and every convolution of every network came
-// out as zeros, its parameters pushed and right. Nothing else had an index above 11. Left alone where an index is
-// not a constant or is past the table.
+// out as zeros, its parameters pushed and right. Where the table stops being read is not known: up to 10 is seen to work
+// (many_ubo_id), so a kernel that reads no higher one keeps its numbers. Left alone where an index is not a constant or is
+// past the table.
 void packUbos(nir_shader* nir, uint8_t uboBuffer[32]) {
     struct Uses {
         uint32_t used = 0;
@@ -1105,7 +1106,7 @@ void packUbos(nir_shader* nir, uint8_t uboBuffer[32]) {
             }
         }
     }
-    if (!uses.known || uses.used == 0 || (uses.used & (uses.used + 1)) == 0) return;   // (none, or without a gap already)
+    if (!uses.known || (uses.used >> 11) == 0 || (uses.used & (uses.used + 1)) == 0) return;   // (low, or without a gap already)
     uint32_t n = 0;
     for (uint32_t u = 0; u < 32; u++) {
         if (((uses.used >> u) & 1) == 0) continue;
