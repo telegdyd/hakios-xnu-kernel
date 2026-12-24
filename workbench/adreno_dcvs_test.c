@@ -101,6 +101,117 @@ main(void)
 	assert(adreno_busy_pct(1000, 0, 999999) == -1);
 	assert(adreno_busy_pct(1000, 0, 1000000001) == -1);
 	assert(adreno_busy_pct(0, 0, 50000000) == 0);
+
+	/* --- C1 frame-deadline policy (5-speed and 12-speed tables) --- */
+	{
+		static const uint32_t khz5[5] = { 220000, 317000, 492000, 640000, 818000 };
+		static const uint32_t khz12[12] = {
+			220000, 285000, 317000, 350000, 421000, 492000,
+			545000, 599000, 640000, 734000, 791000, 818000
+		};
+		struct adreno_dcvs_deadline st;
+		uint64_t t = 1000000000ull;
+		unsigned lvl;
+
+		/* 1. Steady 120 Hz light UI (2.9 ms at 640 MHz = 1.856e9 cycles -> fits 5.55 ms at 350 MHz on 12-speed) */
+		adreno_dcvs_deadline_init(&st, 4);
+		lvl = 4; /* 640 MHz on 5-speed */
+		for (unsigned f = 0; f < 30; f++) {
+			/* simulate constant GPU work (~1.856e9 cycles) scaled by current speed */
+			uint32_t gpu_us = (uint32_t)(1856000000ull / khz5[lvl - 1]);
+			t += 8333333ull;
+			lvl = adreno_dcvs_frame(&st, lvl, 5, 5, khz5, gpu_us, 8333, 5500, false, t);
+		}
+		/* 1.856e9 / 492000 = 3772 us <= 5500*0.85=4675 us; 1.856e9 / 317000 = 5854 us > 5500 -> settles at level 3 (492 MHz) */
+		assert(lvl == 3);
+
+		/* Same workload on 12-speed table: 1.856e9 / 421000 = 4408 us <= 4675 us -> settles at level 5 (421 MHz) or 4 (350 MHz) */
+		adreno_dcvs_deadline_init(&st, 9);
+		lvl = 9; /* 640 MHz on 12-speed */
+		for (unsigned f = 0; f < 60; f++) {
+			uint32_t gpu_us = (uint32_t)(1856000000ull / khz12[lvl - 1]);
+			t += 8333333ull;
+			lvl = adreno_dcvs_frame(&st, lvl, 12, 12, khz12, gpu_us, 8333, 5500, false, t);
+		}
+		assert(lvl == 5); /* 421 MHz: 4.4 ms < 4.675 ms margin; 350 MHz would be 5.3 ms > 4.675 ms margin */
+
+		/* 2. Sudden burst / heavy Control Center frame (10 ms at 492 MHz) raises speed at once */
+		adreno_dcvs_deadline_init(&st, 3);
+		t += 8333333ull;
+		lvl = adreno_dcvs_frame(&st, 3, 5, 5, khz5, 10000, 8333, 5500, true, t);
+		assert(lvl == 5); /* 4.92e9 cycles > 5500 * 640000 = 3.52e9 -> jumps to top */
+
+		/* 3. Late frame bumps at least one level even if gpu_us was small */
+		adreno_dcvs_deadline_init(&st, 2);
+		t += 8333333ull;
+		lvl = adreno_dcvs_frame(&st, 2, 5, 5, khz5, 1000, 8333, 5500, true, t);
+		assert(lvl == 3);
+
+		/* 4. 10 fps idle wallpaper (light 1.5 ms frames every 100 ms): stays at speed 1, does not boost to top */
+		adreno_dcvs_deadline_init(&st, 1);
+		lvl = 1;
+		for (unsigned f = 0; f < 20; f++) {
+			t += 100000000ull;
+			lvl = adreno_dcvs_frame(&st, lvl, 5, 5, khz5, 1500, 8333, 5500, false, t);
+			assert(lvl == 1);
+			t += 50000000ull;
+			lvl = adreno_dcvs_deadline_tick(&st, lvl, 5, 5, true, 5, false, true, false, t);
+			assert(lvl == 1);
+		}
+
+		/* 5. Wake after pause: non-touch returns to last_needed (not top); touch bumps by 1 */
+		adreno_dcvs_deadline_init(&st, 2);
+		st.last_needed = 2;
+		t += 500000000ull;
+		assert(adreno_dcvs_wake(&st, 1, 5, 5, false, t) == 2);
+		assert(adreno_dcvs_wake(&st, 1, 5, 5, true, t) == 3);
+
+		/* 6. Background work without WS frames is capped at middle speed; full-screen app can reach cap */
+		adreno_dcvs_deadline_init(&st, 1);
+		t += 500000000ull; /* WS quiet */
+		lvl = 1;
+		for (unsigned i = 0; i < 10; i++) {
+			t += 50000000ull;
+			lvl = adreno_dcvs_deadline_tick(&st, lvl, 5, 5, true, 90, true, true, false, t);
+		}
+		assert(lvl == 3); /* capped at bg_cap(5) = 3 (492 MHz) */
+		for (unsigned i = 0; i < 10; i++) {
+			t += 50000000ull;
+			lvl = adreno_dcvs_deadline_tick(&st, lvl, 5, 5, true, 90, true, true, true, t);
+		}
+		assert(lvl == 5); /* full-screen app allowed up to cap */
+
+		/* 7. Heat cap always respected across frame, wake, and tick */
+		assert(adreno_dcvs_frame(&st, 3, 5, 2, khz5, 10000, 8333, 5500, true, t) == 2);
+		assert(adreno_dcvs_wake(&st, 1, 5, 2, true, t) == 2);
+		assert(adreno_dcvs_deadline_tick(&st, 5, 5, 2, true, 95, true, true, true, t) == 2);
+
+		/* 8. No busy reading (busy_valid = false): pending -> bg_cap, idle -> steps down */
+		adreno_dcvs_deadline_init(&st, 1);
+		t += 500000000ull;
+		lvl = adreno_dcvs_deadline_tick(&st, 1, 5, 5, false, 0, true, true, false, t);
+		assert(lvl == 3);
+		t += 200000000ull;
+		lvl = adreno_dcvs_deadline_tick(&st, lvl, 5, 5, false, 0, false, false, false, t);
+		assert(lvl == 2);
+		t += 200000000ull;
+		lvl = adreno_dcvs_deadline_tick(&st, lvl, 5, 5, false, 0, false, false, false, t);
+		assert(lvl == 1);
+
+		/* 9. Exhaustive bounds check for 1..12 speeds */
+		for (unsigned top = 1; top <= 12; top++) {
+			for (unsigned cap = 1; cap <= top; cap++) {
+				adreno_dcvs_deadline_init(&st, 1);
+				unsigned g1 = adreno_dcvs_frame(&st, 1, top, cap, khz12, 4000, 8333, 5500, false, t);
+				unsigned g2 = adreno_dcvs_wake(&st, 1, top, cap, true, t);
+				unsigned g3 = adreno_dcvs_deadline_tick(&st, top, top, cap, true, 80, true, true, false, t + 500000000ull);
+				assert(g1 >= 1 && g1 <= cap);
+				assert(g2 >= 1 && g2 <= cap);
+				assert(g3 >= 1 && g3 <= cap);
+			}
+		}
+	}
+
 	puts("adreno_dcvs_test: ok");
 	return 0;
 }
