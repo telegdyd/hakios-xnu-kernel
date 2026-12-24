@@ -4735,7 +4735,7 @@ cam_ife_capture(unsigned level, bool *safe)
 #define STREAM_RING_BYTES     ((vm_size_t)STREAM_SLOTS * RAW_FRAME_BYTES)
 #define STREAM_FULL_BASE      round_page(STREAM_RING_BYTES)
 #define STREAM_IFE_DONE       (RDI0_BUF_DONE | FULL_BUF_DONE | FD_BUF_DONE | (stream_second.width && !(cam_ife_skip & 8) ? DISP_BUF_DONE : 0))
-#define STREAM_SECOND_BYTES   0x480000u /* 1920 x 1440 NV12: where the second picture goes when no surface is offered for it */
+#define STREAM_SECOND_BYTES   0x800000u /* 1920 x 1440 P010: where the second picture goes when no surface is offered for it */
 #define RDI0_RUP_AUP          (1u << 4 | 1u << 20)
 
 static bool stream_ife, stream_ife_pref;
