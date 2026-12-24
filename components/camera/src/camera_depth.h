@@ -24,6 +24,12 @@ bool hakios_depth_fill(CVPixelBufferRef map);
  */
 bool hakios_depth_subject(float where[4]);
 
+/*
+ * A focus window of the picture that has somebody in part of it, made smaller to lie on them: half on them and half on what is
+ * behind, its depth would be neither's, and nothing out of focus.
+ */
+void hakios_depth_narrow(float window[4]);
+
 /* Portrait is over: what has been seen is forgotten */
 void hakios_depth_over(void);
 

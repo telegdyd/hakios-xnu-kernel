@@ -25,11 +25,12 @@
 #define WIDE    256
 #define HIGH    256
 /*
- * How near a person is, and the rest, in HAKIOS_DEPTH_UNIT. AppleCVAPhoto takes nothing from 0.55 on for a depth; and the two
- * have to be 0.3 apart at least, or iOS finds the background too near for a portrait ("Place subject within 2.5 metres").
+ * How near a person is, and the rest, in HAKIOS_DEPTH_UNIT. AppleCVAPhoto takes nothing from 0.55 on for a depth, and all
+ * that is within 0.2 of what is focused on for sharp; closer than 0.3 to each other iOS finds the background too near for a
+ * portrait ("Place subject within 2.5 metres").
  */
-#define NEAR    6000
-#define FAR     500
+#define NEAR    8000
+#define FAR     100
 
 @interface NSObject (hakios_vision)
 - (id)initWithCVPixelBuffer:(CVPixelBufferRef)picture orientation:(uint32_t)orientation options:(NSDictionary *)options;
@@ -301,6 +302,42 @@ hakios_depth_subject(float where[4])
 	memcpy(where, turned[mask_turn & 3], sizeof(turned[0]));
 	pthread_mutex_unlock(&lock);
 	return there;
+}
+
+void
+hakios_depth_narrow(float window[4])
+{
+	/* (the picture's upper left to its lower right, in the mask as it stands upright) */
+	const float *w = window;
+
+	pthread_mutex_lock(&lock);
+	const float upright[4][4] = { { w[0], w[1], w[2], w[3] }, { 1 - w[3], w[0], 1 - w[1], w[2] }, { 1 - w[2], 1 - w[3], 1 - w[0], 1 - w[1] },
+				      { w[1], 1 - w[2], w[3], 1 - w[0] } };
+	const float *u = upright[mask_turn & 3];
+	const int x0 = MAX(0, (int)(u[0] * mask_wide)), x1 = MIN((int)mask_wide, (int)ceilf(u[2] * mask_wide));
+	const int y0 = MAX(0, (int)(u[1] * mask_high)), y1 = MIN((int)mask_high, (int)ceilf(u[3] * mask_high));
+	uint64_t all = 0, along = 0, down = 0;
+
+	for (int y = y0; somebody && y < y1; y++) {
+		for (int x = x0; x < x1; x++) {
+			all += mask[y][x];
+			along += (uint64_t)mask[y][x] * x;
+			down += (uint64_t)mask[y][x] * y;
+		}
+	}
+	const float part = x1 > x0 && y1 > y0 ? all / (255.0f * (x1 - x0) * (y1 - y0)) : 0;
+
+	if (part > 0.2f && part < 0.98f) {
+		/* a third of the window, about the middle of what of them is in it */
+		const float x = (along / (float)all + 0.5f) / mask_wide, y = (down / (float)all + 0.5f) / mask_high;
+		const float wide = (u[2] - u[0]) / 6, high = (u[3] - u[1]) / 6;
+		const float s[4] = { fmaxf(0, x - wide), fmaxf(0, y - high), fminf(1, x + wide), fminf(1, y + high) };
+		const float turned[4][4] = { { s[0], s[1], s[2], s[3] }, { s[1], 1 - s[2], s[3], 1 - s[0] },
+					     { 1 - s[2], 1 - s[3], 1 - s[0], 1 - s[1] }, { 1 - s[3], s[0], 1 - s[1], s[2] } };
+
+		memcpy(window, turned[mask_turn & 3], sizeof(turned[0]));
+	}
+	pthread_mutex_unlock(&lock);
 }
 
 void

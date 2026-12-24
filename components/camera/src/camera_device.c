@@ -2810,11 +2810,17 @@ focus_window(const struct stream *s, float window[4])
 	float who[4];
 
 	memcpy(window, w, 4 * sizeof(float));
-	if (s->depth_configuration == NULL || fabsf(w[0] + w[2] - 1) > 0.02f || fabsf(w[1] + w[3] - 1) > 0.02f || !hakios_depth_subject(who)) {
+	if (s->depth_configuration == NULL) {
 		return;
 	}
 	/* (the picture is the frame's middle) */
 	const float cut = fmaxf(1, s->out[0].cut);
+	if (fabsf(w[0] + w[2] - 1) > 0.02f || fabsf(w[1] + w[3] - 1) > 0.02f || !hakios_depth_subject(who)) {
+		for (int i = 0; i < 4; i++) {
+			who[i] = fminf(1, fmaxf(0, 0.5f + (w[i] - 0.5f) * cut));
+		}
+		hakios_depth_narrow(who);
+	}
 	for (int i = 0; i < 4; i++) {
 		window[i] = 0.5f + (who[i] - 0.5f) / cut;
 	}
