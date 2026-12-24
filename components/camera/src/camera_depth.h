@@ -1,0 +1,33 @@
+/* How near each part of the camera's picture is, for Portrait (camera_depth.m) */
+#ifndef CAMERA_DEPTH_H
+#define CAMERA_DEPTH_H
+
+#include <CoreVideo/CoreVideo.h>
+#include <stdbool.h>
+
+/*
+ * A picture the camera gives: it is looked at once the one before has been, on a thread of its own, and the caller goes on.
+ * `turn': how it is to be turned to stand upright, clockwise, in quarters.
+ */
+void hakios_depth_see(CVPixelBufferRef picture, int turn);
+
+/*
+ * Into MAP ('11.5'), how near things were in the newest picture that has been looked at: a number to be multiplied by
+ * HAKIOS_DEPTH_UNIT, the nearer the larger. False: nobody is seen, all of it is as far.
+ */
+bool hakios_depth_fill(CVPixelBufferRef map);
+#define HAKIOS_DEPTH_UNIT       (1.0 / 16384)
+
+/*
+ * Where whoever is seen is, for the focus: the upper part of them, as fractions of the picture as it was given (x0, y0, x1, y1).
+ * It moves only once they have. False: nobody is seen.
+ */
+bool hakios_depth_subject(float where[4]);
+
+/* Portrait is over: what has been seen is forgotten */
+void hakios_depth_over(void);
+
+/* camera_device.c: a line for the console */
+void hakios_camera_say(const char *format, ...) __attribute__((format(printf, 1, 2)));
+
+#endif

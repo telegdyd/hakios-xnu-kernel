@@ -60,6 +60,7 @@
 #include "camera_isp.h"
 #include "camera_merge.h"
 #include "camera_blend.h"
+#include "camera_depth.h"
 #include "camera_motion.h"
 #include "camera_still.h"
 #include "camera_tap.h"
@@ -168,7 +169,7 @@ static uint32_t sensor_tele = HAKIOS_CAMERA_NONE;
 enum {
 	MD_PORT, MD_PTS, MD_EXPOSURE, MD_AGC, MD_ISP_DGAIN, MD_ISP_DGAIN_RANGE, MD_SENSOR_DGAIN, MD_ISO_BASE, MD_FRAME_RATE, MD_LUX, MD_SNR,
 	MD_AF_STATUS, MD_FOCUSING, MD_AE_STABLE, MD_AE_LOCKED, MD_AWB_STABLE, MD_AWB_LOCKED, MD_AF_LOCKED, MD_ZOOM, MD_EXPOSURE_BIAS, MD_EXPOSURE_BIAS_ID,
-	MD_MOTION, MD_ROWS_SKEW, MD_FRAME_SKEW, MD_RAW_WIDTH, MD_RAW_HEIGHT, MD_RAW_CROP, MD_READOUT, MD_QUADRA, MD_LENS, MD_FOCUS_AT, MD_FOCUS_ID,
+	MD_MOTION, MD_ROWS_SKEW, MD_FRAME_SKEW, MD_RAW_WIDTH, MD_RAW_HEIGHT, MD_RAW_CROP, MD_READOUT, MD_QUADRA, MD_LENS, MD_FOCUS_AT, MD_FOCUS_DISTANCE, MD_FOCUS_REGION, MD_FOCUS_REGION_TYPE, MD_FOCUS_ID,
 	MD_MANUAL_FOCUS_ID, MD_KEYS
 };
 static const char *const md_names[MD_KEYS] = {
@@ -186,6 +187,7 @@ static const char *const md_names[MD_KEYS] = {
 	"kFigCaptureStreamMetadata_RawSensorHeight", "kFigCaptureStreamMetadata_TotalSensorCropRect",
 	"kFigCaptureStreamMetadata_SensorReadoutRect", "kFigCaptureStreamMetadata_QuadraBinningFactor",
 	"kFigCaptureSampleBufferMetadata_LensPositionPrecomputed", "kFigCaptureStreamMetadata_CurrentFocusPosition",
+	"kFigCaptureStreamMetadata_FocusDistance", "kFigCaptureStreamMetadata_FocusRegion", "kFigCaptureStreamMetadata_FocusRegionType",
 	"kFigCaptureStreamMetadata_FocusNowCommandID", "kFigCaptureStreamMetadata_ManualFocusCommandID",
 };
 static CFStringRef md_key[MD_KEYS];
@@ -556,6 +558,7 @@ struct output {
 	uint64_t        render_ns, render_count;
 	CVPixelBufferRef held[HELD];            /* the pictures given last, kept from the pool (see deliver) */
 	unsigned        held_next;
+	unsigned        most;                   /* the pictures the graph may have at once, 0: as many as it likes */
 	bool            said_pool;
 	bool            said_lock;
 };
@@ -563,6 +566,8 @@ struct output {
 static void let_go(struct output *out);
 
 #define OUTPUTS 3
+/* those out at once in Portrait: OFFERS and HELD, the delay the graph has of its own, and three for the blur */
+#define DEPTH_PICTURES  16
 static const char *const output_names[OUTPUTS] = { "PrimaryScaler", "SecondaryScaler", "StillImage" };
 
 #define MAX_ZOOM        30              /* (15x: the factors are the ultra-wide's) */
@@ -788,6 +793,38 @@ output_is_hdr(const struct output *out)
 }
 
 static double dict_number(CFDictionaryRef d, const char *name, double otherwise);
+
+/*
+ * How far the lens is focused, in centimetres: Portrait says "Move farther away" by it, under 21, and iOS counts to 150. The
+ * main camera's module has its motor's codes for four distances in its flash (kern.hakios.cam_af_cal), which are 5 m, 1 m,
+ * 50 cm and 10 cm: they lie on one line over the distance's reciprocal, as a lens's travel does, to three hundredths.
+ */
+static double
+focus_distance(const struct hakios_camera_frame *f)
+{
+	static unsigned far_code, near_code;
+	static bool asked;
+
+	if (!asked) {
+		char text[128] = "";
+		size_t size = sizeof(text) - 1;
+		unsigned least, most, start, second, middle;
+
+		if (sysctlbyname("kern.hakios.cam_af_cal", text, &size, NULL, 0) == 0 && text[0] != '\0') {
+			asked = true;
+			if (sscanf(text, "min=%u max=%u start=%u inf=%u inf2=%u mid=%u macro=%u", &least, &most, &start, &far_code, &second, &middle,
+			    &near_code) != 7) {
+				far_code = near_code = 0;
+			}
+		}
+	}
+	if (f->focus == HAKIOS_CAMERA_NO_FOCUS || f->sensor != f->darwin_back || near_code <= far_code) {
+		return 150;
+	}
+	const double reciprocal = 1 / 500.0 + ((double)f->focus - far_code) * (1 / 10.0 - 1 / 500.0) / (near_code - far_code);
+
+	return reciprocal > 1 / 150.0 ? 1 / reciprocal : 150;
+}
 
 static OSStatus
 stream_copy_property(CMBaseObjectRef o, CFStringRef key, CFAllocatorRef allocator, void *out)
@@ -1231,7 +1268,11 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 			CFRelease(s->depth_configuration);
 		}
 		s->depth_configuration = on ? CFRetain(value) : NULL;
+		s->out[0].most = on ? DEPTH_PICTURES : 0;
 		pthread_mutex_unlock(&s->lock);
+		if (!on && was) {
+			hakios_depth_over();
+		}
 		if (on != was) {
 			say("stream: %s depth %s", s->camera->name, on ? "wanted" : "not wanted");
 		}
@@ -2272,6 +2313,24 @@ output_buffer(struct output *out)
 		}
 		return NULL;
 	}
+	if (out->most != 0) {
+		/*
+		 * Portrait's blur waits for the GPU several times a picture. What it does not keep up with waited in a row without
+		 * an end, 2.5 MB each and 7 more for the GPU's copy, until the memory was gone: past `most' a picture is left out, as
+		 * an iPhone's ISP leaves it out for want of a buffer.
+		 */
+		CFNumberRef most = number_i(out->most);
+		const void *key[] = { kCVPixelBufferPoolAllocationThresholdKey }, *is[] = { most };
+		CFDictionaryRef limit = CFDictionaryCreate(NULL, key, is, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+
+		if (CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(NULL, pool, limit, &pb) != kCVReturnSuccess) {
+			pb = NULL;
+			out->refused++;
+		}
+		CFRelease(limit);
+		CFRelease(most);
+		return pb;
+	}
 	for (unsigned i = 0; CVPixelBufferPoolCreatePixelBuffer(NULL, pool, &pb) != kCVReturnSuccess && i < HELD; i++) {
 		/* a pool that will not grow that far: the oldest picture kept is the one to have */
 		unsigned oldest = (out->held_next + i) % HELD;
@@ -2422,6 +2481,7 @@ frame_metadata(const struct isp *isp, const struct hakios_camera_frame *f, const
 	md_put(m, MD_AF_STATUS, number_i(f->focus == HAKIOS_CAMERA_NO_FOCUS ? 0 : focusing ? 2 : 4));
 	md_put(m, MD_FOCUSING, number_i(0));
 	/* (of 255) */
+	md_put(m, MD_FOCUS_DISTANCE, number_f(focus_distance(f)));
 	md_put(m, MD_FOCUS_AT, number_i(f->focus == HAKIOS_CAMERA_NO_FOCUS ? 0 : f->focus * 255 / 1023));
 	if (focus_done.focus != 0) {
 		md_put(m, MD_FOCUS_ID, number_i(focus_done.focus));
@@ -2709,7 +2769,7 @@ depth_attachment(void)
  * ("NormalizedDX", in the picture's DepthData). Called with the stream's lock held.
  */
 static void
-depth_attach(struct stream *s, CVPixelBufferRef pb)
+depth_attach(struct stream *s, CVPixelBufferRef pb, bool moving)
 {
 	const uint32_t width = (uint32_t)dict_number(s->depth_configuration, "OutputWidth", 320);
 	const uint32_t height = (uint32_t)dict_number(s->depth_configuration, "OutputHeight", 240);
@@ -2727,23 +2787,37 @@ depth_attach(struct stream *s, CVPixelBufferRef pb)
 		}
 		return;
 	}
-	CVPixelBufferLockBaseAddress(map, 0);
-	uint8_t *to = CVPixelBufferGetBaseAddress(map);
-	const size_t stride = CVPixelBufferGetBytesPerRow(map);
-	for (uint32_t y = 0; y < height; y++) {
-		uint16_t *line = (uint16_t *)(void *)(to + y * stride);
-		for (uint32_t x = 0; x < width; x++) {
-			const float dx = (x + 0.5f) / width - 0.5f, dy = (y + 0.5f) / height - 0.5f;
-			line[x] = dx * dx + dy * dy < 0.04f ? 12000 : 2000;
-		}
+	if (moving) {
+		hakios_depth_see(pb, hakios_motion_turn(s->camera->front));
 	}
-	CVPixelBufferUnlockBaseAddress(map, 0);
+	hakios_depth_fill(map);
 	CFMutableDictionaryRef d = (CFMutableDictionaryRef)new_dict();
 	put(d, "NormalizedDX", map);
-	put(d, "DisparityNormalizationMultiplier", number_f(1.0 / 16384));
+	put(d, "DisparityNormalizationMultiplier", number_f(HAKIOS_DEPTH_UNIT));
 	put(d, "DisparityNormalizationOffset", number_f(0));
 	CVBufferSetAttachment(pb, depth_attachment(), d, kCVAttachmentMode_ShouldPropagate);
 	CFRelease(d);
+}
+
+/*
+ * Where to focus, of the frame: where iOS says; and in Portrait on who is seen, as long as nobody has tapped elsewhere (until
+ * then it says the middle), as an iPhone does by the faces its ISP finds.
+ */
+static void
+focus_window(const struct stream *s, float window[4])
+{
+	const float *w = s->af_window;
+	float who[4];
+
+	memcpy(window, w, 4 * sizeof(float));
+	if (s->depth_configuration == NULL || fabsf(w[0] + w[2] - 1) > 0.02f || fabsf(w[1] + w[3] - 1) > 0.02f || !hakios_depth_subject(who)) {
+		return;
+	}
+	/* (the picture is the frame's middle) */
+	const float cut = fmaxf(1, s->out[0].cut);
+	for (int i = 0; i < 4; i++) {
+		window[i] = 0.5f + (who[i] - 0.5f) / cut;
+	}
 }
 
 /* A picture to the graph, with what goes along with it; takes over the hold on PB. */
@@ -2764,8 +2838,10 @@ hand_over(struct stream *s, struct output *out, CVPixelBufferRef pb, const struc
 	    kCVImageBufferTransferFunction_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
 
 	if (s->depth_configuration != NULL && strcmp(out->name, "SecondaryScaler") != 0) {
-		depth_attach(s, pb);
+		depth_attach(s, pb, !still);
 	}
+	float focus[4];
+	focus_window(s, focus);
 	if (metadata != NULL) {
 		CFMutableDictionaryRef m = CFDictionaryCreateMutableCopy(NULL, 0, metadata);
 
@@ -2775,6 +2851,12 @@ hand_over(struct stream *s, struct output *out, CVPixelBufferRef pb, const struc
 			CVBufferSetAttachment(pb, still_zoom_attachment, left, kCVAttachmentMode_ShouldNotPropagate);
 			md_put(m, MD_ZOOM, left);
 		}
+		/* (where it is focused, of the whole frame: what is as far as this Portrait leaves sharp; 1: not a face's) */
+		const CGRect at = CGRectMake(focus[0], focus[1], focus[2] - focus[0], focus[3] - focus[1]);
+		CFDictionaryRef region = CGRectCreateDictionaryRepresentation(at);
+		md_put(m, MD_FOCUS_REGION, CFArrayCreate(NULL, (const void **)&region, 1, &kCFTypeArrayCallBacks));
+		md_put(m, MD_FOCUS_REGION_TYPE, number_i(1));
+		CFRelease(region);
 		motion_metadata(m, output_number(out), out, pb, f);
 		CVBufferSetAttachment(pb, md_attachment, m, kCVAttachmentMode_ShouldPropagate);
 		CFRelease(m);
@@ -5002,11 +5084,12 @@ worker(void *context)
 				say("focus: repeated tap at %.3f %.3f", x, y);
 			}
 		}
-		memcpy(window, s->af_window, sizeof(window));
+		focus_window(s, window);
 		if (f->upside_down == 1) {
 			/* (it is a place in the picture as given, turned half round; what is measured is the sensor's) */
-			const float *w = s->af_window;
+			float w[4];
 
+			memcpy(w, window, sizeof(w));
 			window[0] = 1 - w[2];
 			window[1] = 1 - w[3];
 			window[2] = 1 - w[0];
