@@ -354,7 +354,7 @@ TOUCH_CHIPS = ('touch-goodix', 'touch-ft3658u', 'touch-ft5x06', 'touch-s3908')
 FT5X06_CONTACTS, FT5X06_COORDINATE_MAX, FT5X06_ANALOG_MV = 10, 0xfff, (2600, 3600)
 # ... and of a Synaptics S3908 (board/s3908_report.h): its report config may give a coordinate up to 32 bits; 16 kept
 S3908_COORDINATE_MAX = 0xffff
-GPU_SPEEDS = 5          # (struct hakios_board: gpu.speeds_khz)
+GPU_SPEEDS = 15         # (struct hakios_board: gpu.speeds_khz; GMU perf table holds 16 slots incl. off)
 # the accelerometer's ranges an LSM6DSO has (board/lsm6dso_core.h), in g; a BMI160 has the same four (board/bmi160_core.h)
 IMU_FULL_SCALES = (2, 4, 8, 16)
 # the motion sensor's chips, each a feature: board/imu.c drives the one the board lists, on the one [imu]

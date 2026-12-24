@@ -21,7 +21,7 @@ struct adreno_board_profile {
 	uint32_t gcc_debug_gpucc;
 	bool zap_must_authenticate;             /* stop when TrustZone does not confirm the zap shader */
 	uint32_t speed_count, default_speed;    /* speeds[0] is "off": the board's speeds follow from 1 */
-	struct adreno_speed speeds[6];
+	struct adreno_speed speeds[16];
 };
 
 /* A642's patch high nibble encodes target, not patch: GMU expects it in [31:28]. */
@@ -42,7 +42,7 @@ adreno_profile_for_board(void)
 	struct adreno_board_profile *p = &adreno_of_board;
 
 	if ((!hakios_board_has(HAKIOS_HAS_GPU_A660) && !hakios_board_has(HAKIOS_HAS_GPU_A730)) || board->gpu.chip_id == 0 || board->gpu.speed_count == 0 ||
-	    board->gpu.speed_count > 5) {
+	    board->gpu.speed_count > 15) {
 		return NULL;
 	}
 	p->board = board->name;
