@@ -381,25 +381,48 @@ struct SurfaceEntry {
     SurfaceInfo info;
 };
 std::map<std::pair<const Gpu*, uint32_t>, SurfaceEntry> gSurfaceIds;
-constexpr size_t kRecentSurfaces = 4;
-std::vector<std::pair<const Gpu*, std::shared_ptr<Buffer>>> gRecentSurfaces;   // (the last one wrapped at the back)
+//
+// And more of them, up to kBusySurfaces, for kBusyNs after their last wrap: Portrait's blur goes round a dozen surfaces and
+// more a picture (the camera's, the depth's, the mattes', the filters', from a pool each), a texture anew for each use, and
+// opening and closing them was three fifths of its thread's time. trimSurfaceBuffers() lets go of those nothing has wrapped
+// since, for a program that has stopped.
+constexpr size_t kRecentSurfaces = 4, kBusySurfaces = 32;
+constexpr int64_t kBusyNs = 1000000000;
+struct RecentSurface {
+    const Gpu* first;
+    std::shared_ptr<Buffer> second;
+    int64_t at;   // when it was wrapped last
+};
+std::vector<RecentSurface> gRecentSurfaces;   // (the last one wrapped at the back)
+
+void dropSurfaces(int64_t now, std::vector<std::shared_ptr<Buffer>>* dropped) {
+    while (gRecentSurfaces.size() > kRecentSurfaces && (gRecentSurfaces.size() > kBusySurfaces || now - gRecentSurfaces.front().at > kBusyNs)) {
+        dropped->push_back(std::move(gRecentSurfaces.front().second));
+        gRecentSurfaces.erase(gRecentSurfaces.begin());
+    }
+}
 
 // with the lock held: B wrapped just now; what falls out of the recent ones goes to *DROPPED, let go by the caller after
 // the lock (its deleter takes the lock)
-void keepRecent(const Gpu* gpu, const std::shared_ptr<Buffer>& b, std::vector<std::shared_ptr<Buffer>>* dropped) {
+void keepRecent(Gpu* gpu, const std::shared_ptr<Buffer>& b, std::vector<std::shared_ptr<Buffer>>* dropped) {
     for (auto it = gRecentSurfaces.begin(); it != gRecentSurfaces.end(); ++it) {
         if (it->second == b) {
             gRecentSurfaces.erase(it);
             break;
         }
     }
-    gRecentSurfaces.emplace_back(gpu, b);
-    while (gRecentSurfaces.size() > kRecentSurfaces) {
-        dropped->push_back(std::move(gRecentSurfaces.front().second));
-        gRecentSurfaces.erase(gRecentSurfaces.begin());
-    }
+    const int64_t now = gpu->transport().nowNs();
+    gRecentSurfaces.push_back(RecentSurface{gpu, b, now});
+    dropSurfaces(now, dropped);
 }
 }  // namespace
+
+bool trimSurfaceBuffers(Gpu& gpu) {
+    std::vector<std::shared_ptr<Buffer>> dropped;   // (let go after the lock)
+    std::lock_guard<std::mutex> g(gSurfaceLock);
+    dropSurfaces(gpu.transport().nowNs(), &dropped);
+    return gRecentSurfaces.size() > kRecentSurfaces;
+}
 
 void forgetSurfaceBuffers(const Gpu* gpu) {
     std::vector<std::shared_ptr<Buffer>> dropped;

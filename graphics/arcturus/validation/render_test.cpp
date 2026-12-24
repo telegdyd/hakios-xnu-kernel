@@ -40,6 +40,7 @@
 #include "fixtures/tri_flat_fs_air.hpp"
 #include "fixtures/tri_flat_vs_air.hpp"
 #include <chrono>
+#include <thread>
 
 #include "test.hpp"
 
@@ -4038,7 +4039,12 @@ TEST(a_texture_over_an_iosurface_draws_into_the_surfaces_memory) {
         auto o = Texture::wrapSurface(*r.gpu, 20 + k, d, &why);
         CHECK(o != nullptr);
     }
-    CHECK_EQ(r.fake->liveBuffers(), withSurface - 1 + 4);   // surface 7's let go, the four others kept
+    CHECK_EQ(r.fake->liveBuffers(), withSurface + 4);       // all five kept: they were in use a moment ago
+    CHECK(trimSurfaceBuffers(*r.gpu));
+    CHECK_EQ(r.fake->liveBuffers(), withSurface + 4);
+    std::this_thread::sleep_for(std::chrono::milliseconds(1050));
+    CHECK(!trimSurfaceBuffers(*r.gpu));
+    CHECK_EQ(r.fake->liveBuffers(), withSurface - 1 + 4);   // a second on, surface 7's let go, the four others kept
     px = r.fake->surfaceBytes(7);
     CHECK(px.size() >= 4 && memcmp(px.data(), want, 4) == 0);
     // ...and a surface whose rows start at an offset and are 320 bytes apart (64-aligned, not 256-aligned): the Clear

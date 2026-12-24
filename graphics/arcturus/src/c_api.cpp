@@ -811,6 +811,8 @@ uint64_t arcturus_engine_texture_allocated_bytes(arcturus_engine_texture* t) { r
 
 uint32_t arcturus_engine_surface_written(arcturus_engine_device* d, unsigned surfaceId) { return d->gpu->surfaceWritten(surfaceId); }
 
+int arcturus_engine_surfaces_trim(arcturus_engine_device* d) { return trimSurfaceBuffers(*d->gpu) ? 1 : 0; }
+
 arcturus_engine_kernel* arcturus_engine_kernel_ycbcr(arcturus_engine_device* d) {
     return arcturus_engine_kernel_compile_for_device(d, kernels::ycbcr_rgb_bc, kernels::ycbcr_rgb_bc_size, nullptr, 0);
 }

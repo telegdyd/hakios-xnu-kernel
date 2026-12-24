@@ -107,6 +107,9 @@ std::shared_ptr<Buffer> bufferAt(uint64_t address, uint64_t* offset);
 std::shared_ptr<Buffer> surfaceBuffer(Gpu& gpu, uint32_t surfaceId, SurfaceInfo* info, std::string* why);
 // B, which surfaceBuffer gave for a texture that was then refused, not kept for the next wrap
 void forgetSurfaceBuffer(const Gpu* gpu, const std::shared_ptr<Buffer>& b);
+// the buffers kept only because their surfaces were in use a moment ago (surfaceBuffer) let go of; true: some are left, to be
+// asked for again in a second
+bool trimSurfaceBuffers(Gpu& gpu);
 
 class CommandBuffer : public std::enable_shared_from_this<CommandBuffer> {
 public:

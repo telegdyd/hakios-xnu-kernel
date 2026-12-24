@@ -98,6 +98,7 @@
 #include <IOKit/IOKitLib.h>
 #include <dlfcn.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <execinfo.h>
 #include <ptrauth.h>
 #include <mach-o/dyld.h>
@@ -5736,6 +5737,38 @@ hm_publish_springboard_surface_format(IOSurfaceRef surface, MTLPixelFormat forma
  * surface's own pixels (arcturus-engine asks the kernel for the surface's memory as a GPU buffer), so drawing into it is
  * drawing into what the compositor reads. A refusal here is LOUD and named, never a quiet nil: the earlier plug-in's
  * nil became a drawable with a nil texture that CoreAnimation asserted on somewhere else. */
+/* whether this program has had six pictures of two planes converted within a second: it shows or works on a video */
+static BOOL hm_ycbcr_often(void)
+{
+	static double last[6];
+	static unsigned at;
+	static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+	const double now = hm_now();
+
+	pthread_mutex_lock(&lock);
+	const BOOL often = last[at] != 0 && now - last[at] < 1;
+	last[at] = now;
+	at = (at + 1) % 6;
+	pthread_mutex_unlock(&lock);
+	return often;
+}
+
+/* A second and a half on, the surfaces kept open for this program let go of if it has stopped using them, and so on until all are */
+static void hm_surfaces_later(arcturus_engine_device *gpu)
+{
+	static atomic_bool waiting;
+
+	if (atomic_exchange(&waiting, true)) {
+		return;
+	}
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1500 * NSEC_PER_MSEC), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+		atomic_store(&waiting, false);
+		if (arcturus_engine_surfaces_trim(gpu)) {
+			hm_surfaces_later(gpu);
+		}
+	});
+}
+
 - (id)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor iosurface:(IOSurfaceRef)surface plane:(NSUInteger)plane
 {
 	if (hm_timeline_on() && descriptor != nil && [descriptor width] * [descriptor height] >= 500000) {
@@ -5747,6 +5780,7 @@ hm_publish_springboard_surface_format(IOSurfaceRef surface, MTLPixelFormat forma
 	arcturus_engine_texture *texture;
 	ArcturusTexture *t;
 
+	hm_surfaces_later(_gpu);
 	/* The kernel hands the surface's memory to the GPU by its ID (arcturus-engine: Texture::wrapSurface), so the texture's
 	 * rows are the surface's: what the display or another process reads is what is drawn. Only the descriptor's shape is
 	 * checked here; the rows, the FourCC against the format and the size are arcturus-engine's to judge, by name. */
@@ -5952,8 +5986,11 @@ hm_publish_springboard_surface_format(IOSurfaceRef surface, MTLPixelFormat forma
 		 * and only ever written through replace, and SpringBoard's heavy frames read a 1105x1160 one most after the
 		 * wallpaper) */
 		/* A surface the GPU writes (the camera's preview, out of cameracaptured's filters) is a video: converted anew
-		 * for every frame, by the GPU too, into plain rows (no kernel stores into a compressed texture here). */
-		if ([descriptor pixelFormat] == 500 && arcturus_engine_surface_written(_gpu, IOSurfaceGetID(surface)) != 0) {
+		 * for every frame, by the GPU too, into plain rows (no kernel stores into a compressed texture here). So are
+		 * those of a program that has one converted after the other, whoever writes them (the camera's own pictures, read
+		 * by Portrait's blur: the processor took 15 ms for each). */
+		if ([descriptor pixelFormat] == 500 &&
+		    (hm_ycbcr_often() || arcturus_engine_surface_written(_gpu, IOSurfaceGetID(surface)) != 0)) {
 			const unsigned both = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
 			arcturus_engine_texture *drawn = arcturus_engine_texture_new_levels(_gpu, 2, 70, (unsigned)[descriptor width],
 											      (unsigned)[descriptor height], 1, both);
