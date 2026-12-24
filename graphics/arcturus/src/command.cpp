@@ -482,6 +482,19 @@ std::shared_ptr<Buffer> surfaceBuffer(Gpu& gpu, uint32_t surfaceId, SurfaceInfo*
     return b;
 }
 
+std::shared_ptr<Buffer> hostBuffer(Gpu& gpu, void* address, uint64_t length, std::function<void()> gone, std::string* why) {
+    int error = 0;
+    std::unique_ptr<Bo> bo = gpu.hostBo(address, length, &error);
+    if (bo == nullptr) {
+        *why = "the driver gave no buffer for " + std::to_string(length) + " bytes of the caller's own: " +
+               (error == EINVAL ? std::string("not whole pages") : std::string(strerror(error)));
+        return nullptr;
+    }
+    auto b = std::make_shared<Buffer>(std::move(bo), length);
+    b->setGone(std::move(gone));
+    return b;
+}
+
 // --- CommandBuffer ----------------------------------------------------------------------------------------------
 
 bool CommandBuffer::fail(const std::string& why) {
@@ -758,6 +771,10 @@ void CommandBuffer::finish(Status s, bool recycle) {
     // (the queue kept alive to the end of this, whatever the handlers let go of: on the waiter's thread the waiter
     // holds it too, but a refused commit finishes on the committing thread, a deferred one on the Deferrer's)
     const std::shared_ptr<CommandQueue> queue = owner_;
+    // (before anybody hears that it is done; uses_ names Bos that kept_ keeps till below)
+    for (const BoUse& u : uses_) {
+        if (u.write && u.bo->host()) u.bo->seenByProcessor();
+    }
     status_ = s;
     if (s == kCompleted && counts_.binnedPasses != 0) queue_.checkVsc();
     if (s == kCompleted && tuning_) {

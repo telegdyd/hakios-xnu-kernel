@@ -3616,6 +3616,16 @@ void FakeGpu::hung() {
 }
 
 void FakeGpu::run(const Job& job) {
+    // (callers' own memory: the hardware reads and writes it where it is)
+    struct Hosts {
+        FakeGpu& g;
+        explicit Hosts(FakeGpu& gpu) : g(gpu) {
+            for (auto& [handle, address] : g.host_) memcpy(g.buffers_.at(handle).bytes.data(), reinterpret_cast<void*>(uintptr_t(address)), g.buffers_.at(handle).bytes.size());
+        }
+        ~Hosts() {
+            for (auto& [handle, address] : g.host_) memcpy(reinterpret_cast<void*>(uintptr_t(address)), g.buffers_.at(handle).bytes.data(), g.buffers_.at(handle).bytes.size());
+        }
+    } hosts(*this);
     stats_.submits++;
     // a submission starts with nothing loaded and no pass begun: the hardware keeps no state across them that this models
     // (the registers it does keep, regs_, stay)
@@ -3754,7 +3764,19 @@ int FakeGpu::call(uint32_t request, void* data, size_t size) {
             const uint64_t lo = gone->second.iova, hi = lo + gone->second.bytes.size();
             for (auto u = ubwc_.lower_bound(lo); u != ubwc_.end() && u->first < hi;) u = ubwc_.erase(u);
         }
+        host_.erase(handle);
         return buffers_.erase(handle) ? 0 : ENOENT;
+    }
+    case kHakiosUserMemory: {
+        if (size != sizeof(HakiosUserMemory)) return EINVAL;
+        auto* u = static_cast<HakiosUserMemory*>(data);
+        if (u->address % 4096 != 0 || u->size % 4096 != 0 || u->size == 0) return EINVAL;
+        Buffer b{nextIova_, std::vector<uint8_t>(u->size)};
+        nextIova_ += (u->size + 0xffff) & ~0xffffull;
+        u->handle = nextHandle_++;
+        host_[u->handle] = u->address;
+        buffers_.emplace(u->handle, std::move(b));
+        return 0;
     }
     case kHakiosSurface: {
         if (size != sizeof(HakiosSurface)) return EINVAL;

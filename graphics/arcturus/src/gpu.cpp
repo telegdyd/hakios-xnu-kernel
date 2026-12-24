@@ -196,13 +196,42 @@ std::unique_ptr<Bo> Gpu::surfaceBo(uint32_t surfaceId, SurfaceInfo* out, int* er
     return std::unique_ptr<Bo>(new Bo(*this, s.handle, s.size, info.value, t_->map(s.handle, s.size)));
 }
 
+std::unique_ptr<Bo> Gpu::hostBo(void* address, uint64_t size, int* error) {
+    HakiosUserMemory u{uint64_t(uintptr_t(address)), size, 0, 0};
+    if ((*error = t_->call(kHakiosUserMemory, &u, sizeof(u))) != 0) {
+        return nullptr;
+    }
+    MsmGemInfo info{};
+    info.handle = u.handle;
+    info.info = kInfoGetIova;
+    if ((*error = t_->call(kGemInfo, &info, sizeof(info))) != 0) {
+        DrmGemClose c{u.handle, 0};
+        t_->call(kGemClose, &c, sizeof(c));
+        return nullptr;
+    }
+    std::unique_ptr<Bo> bo(new Bo(*this, u.handle, size, info.value, address));
+    bo->host_ = true;
+    return bo;
+}
+
+void Bo::seenByProcessor() const {
+#if defined(__APPLE__) && defined(__aarch64__)
+    // (a line read ahead before the GPU wrote it is stale; none is dirty that the program did not write meanwhile)
+    if (host_) {
+        const uintptr_t end = uintptr_t(cpu_) + size_;
+        for (uintptr_t p = uintptr_t(cpu_); p < end; p += 64) __asm__ volatile("dc civac, %0" : : "r"(p) : "memory");
+        __asm__ volatile("dsb ish" : : : "memory");
+    }
+#endif
+}
+
 uint32_t Gpu::surfaceWritten(uint32_t surfaceId) {
     HakiosSurfaceWritten w{surfaceId, 0};
     return t_->call(kHakiosSurfaceWritten, &w, sizeof(w)) == 0 ? w.written : 0;
 }
 
 void Gpu::disown(Bo& bo) {
-    if (bo.cpu_ != nullptr) {
+    if (bo.cpu_ != nullptr && !bo.host_) {
         t_->unmap(bo.handle_, bo.cpu_);
         bo.cpu_ = nullptr;
     }
@@ -241,7 +270,7 @@ void Gpu::release(Bo& bo) {
         closeCached(gone);
         return;
     }
-    if (bo.cpu_ != nullptr) {
+    if (bo.cpu_ != nullptr && !bo.host_) {
         t_->unmap(bo.handle_, bo.cpu_);
     }
     DrmGemClose c{bo.handle_, 0};

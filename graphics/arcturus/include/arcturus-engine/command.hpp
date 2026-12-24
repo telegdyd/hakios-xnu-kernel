@@ -59,6 +59,12 @@ inline bool reopenGmemFloor() { return gReopenGmemFloor.load(std::memory_order_r
 class Buffer {
 public:
     Buffer(std::unique_ptr<Bo> bo, uint64_t length) : bo_(std::move(bo)), length_(length) {}
+    ~Buffer() {
+        bo_.reset();   // (the pages the GPU's no more, before their owner hears of it)
+        if (gone_) gone_();
+    }
+    // called as the last user lets go: a caller's own memory (hostBuffer) is its to free again
+    void setGone(std::function<void()> gone) { gone_ = std::move(gone); }
     uint64_t length() const { return length_; }
     void* contents() const { return bo_->cpu(); }
     uint64_t gpuAddress() const { return bo_->gpuAddress(); }
@@ -79,8 +85,13 @@ private:
     uint64_t length_;
     std::atomic<bool> gpuOnly_{false};
     mutable std::atomic<bool> discarded_{false};
+    std::function<void()> gone_;
 };
 
+// LENGTH bytes of the caller's own memory at ADDRESS, whole pages from a page's start, as a buffer the GPU reads and
+// writes in place (Metal's -newBufferWithBytesNoCopy:). GONE is called once nothing uses it any more, the GPU included;
+// not when nullptr is returned.
+std::shared_ptr<Buffer> hostBuffer(Gpu& gpu, void* address, uint64_t length, std::function<void()> gone, std::string* why);
 // a texture's memory: what is in it is undefined, as Metal has it (a buffer the Gpu kept may be given again as it was)
 std::shared_ptr<Buffer> newBuffer(Gpu& gpu, uint64_t length, std::string* why, uint64_t minBacking = 0);
 // a buffer's memory: all 0, as Metal's -newBufferWithLength: gives it and as the kernel's new memory is

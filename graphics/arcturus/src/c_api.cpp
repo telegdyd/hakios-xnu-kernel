@@ -471,6 +471,21 @@ arcturus_engine_buffer* arcturus_engine_buffer_new_iosurface(arcturus_engine_dev
     return r;
 }
 
+arcturus_engine_buffer* arcturus_engine_buffer_new_host(arcturus_engine_device* d, void* address, uint64_t length, void (*gone)(void*),
+                                                         void* context) {
+    std::string why;
+    std::function<void()> call;
+    if (gone != nullptr) call = [gone, context] { gone(context); };
+    std::shared_ptr<Buffer> b = hostBuffer(*d->gpu, address, length, std::move(call), &why);
+    if (b == nullptr) {
+        failed(why);
+        return nullptr;
+    }
+    auto* r = new arcturus_engine_buffer;
+    r->buffer = std::move(b);
+    return r;
+}
+
 void arcturus_engine_buffer_free(arcturus_engine_buffer* b) { delete b; }
 void* arcturus_engine_buffer_contents(arcturus_engine_buffer* b) { return b->buffer->contents(); }
 uint64_t arcturus_engine_buffer_length(arcturus_engine_buffer* b) { return b->buffer->length(); }

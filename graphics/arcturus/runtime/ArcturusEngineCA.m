@@ -4115,19 +4115,58 @@ hm_print_callers(const char *what)
 	return buffer;
 }
 
-/* The GPU's memory is the kernel's allocation and nothing else: an application's own pages cannot be handed to it as
- * they are. So the bytes are copied into GPU memory as the buffer is made, and the deallocator is kept and called when
- * the buffer goes, as Metal promises. What the copy loses is the sharing: a write by the GPU is not seen in the caller's
- * pages, nor a later write by the caller in the GPU's. QuartzCore's one caller (CA::OGL::MetalContext::
- * copy_image_to_texture) wraps a decoded image to blit it into a texture at once, which loses neither; refusing it had
- * left those textures as whatever memory they were given. */
+/* what Metal promises to call when a no-copy buffer goes */
+struct hm_no_copy {
+	void (^deallocator)(void *, NSUInteger);
+	void *bytes;
+	NSUInteger length;
+};
+
+static void
+hm_no_copy_gone(void *context)
+{
+	struct hm_no_copy *n = context;
+
+	n->deallocator(n->bytes, n->length);
+	[n->deallocator release];
+	free(n);
+}
+
+/* An application's own pages, wired and read and written by the GPU where they are (BoardGPU.cpp, userBuffer): Espresso's
+ * networks give their inputs and take their results through such buffers, and with a copy in place of the sharing every
+ * network came out as zeros. Bytes that are no whole pages (Metal asks for them, and QuartzCore's
+ * CA::OGL::MetalContext::copy_image_to_texture hands an image as it lies) are copied into GPU memory as the buffer is made:
+ * enough for a caller that wrote them before and reads nothing back. */
 - (id)newBufferWithBytesNoCopy:(void *)bytes length:(NSUInteger)length options:(MTLResourceOptions)options
 		   deallocator:(void (^)(void *, NSUInteger))deallocator
 {
+	const NSUInteger page = (NSUInteger)getpagesize();
+
+	if (bytes != NULL && length != 0 && ((uintptr_t)bytes | length) % page == 0) {
+		struct hm_no_copy *n = NULL;
+
+		if (deallocator != nil && (n = calloc(1, sizeof(*n))) != NULL) {
+			n->deallocator = [deallocator copy];
+			n->bytes = bytes;
+			n->length = length;
+		}
+		if (deallocator == nil || n != NULL) {
+			arcturus_engine_buffer *memory = arcturus_engine_buffer_new_host(_gpu, bytes, length, n != NULL ? hm_no_copy_gone : NULL, n);
+
+			if (memory != NULL) {
+				return [[ArcturusBuffer alloc] initWithHakiosDevice:self memory:memory];
+			}
+			HM_ONCE("a no-copy buffer of %lu bytes cannot be shared (%s): copied\n", (unsigned long)length, arcturus_engine_error());
+			if (n != NULL) {
+				[n->deallocator release];
+				free(n);
+			}
+		}
+	}
 	ArcturusBuffer *buffer = [self newBufferWithBytes:bytes length:length options:options];
 
-	HM_ONCE("a no-copy buffer was asked for; its bytes are copied into GPU memory, so neither side sees the other's later "
-		"writes\n");
+	HM_ONCE("a no-copy buffer was asked for of bytes that are no whole pages; they are copied into GPU memory, so neither "
+		"side sees the other's later writes\n");
 	if (buffer != nil && deallocator != nil) {
 		[buffer hakiosSetDeallocator:deallocator bytes:bytes length:length];
 	}

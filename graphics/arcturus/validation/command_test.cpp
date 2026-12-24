@@ -130,6 +130,37 @@ TEST(a_command_buffer_longer_than_one_indirect_buffer_runs_whole) {
     CHECK_EQ(r.fake->stats().faults, 0u);
 }
 
+TEST(a_callers_own_memory_is_read_and_written_in_place) {
+    alignas(4096) static uint8_t mine[3 * 4096];
+    Rig r;
+    std::string why;
+    std::atomic<int> gone{0};
+    CHECK(hostBuffer(*r.gpu, mine + 16, 4096, [&] { gone++; }, &why) == nullptr);   // not from a page's start
+    CHECK(hostBuffer(*r.gpu, mine, 4000, [&] { gone++; }, &why) == nullptr);        // not whole pages
+    CHECK_EQ(gone.load(), 0);
+    auto h = hostBuffer(*r.gpu, mine, sizeof(mine), [&] { gone++; }, &why);
+    auto b = buffer(r, sizeof(mine));
+    CHECK(h != nullptr);
+    CHECK(h->contents() == mine);
+    // what the caller writes after the buffer was made is what the GPU reads...
+    for (size_t i = 0; i < sizeof(mine); i++) mine[i] = uint8_t(i * 7);
+    auto cb = r.queue->commandBuffer();
+    CHECK(cb->copy(*h, 0, *b, 4096, 4096));
+    CHECK(cb->fill(*h, 8192, 4096, 0x5a));
+    cb->keep(h);
+    h.reset();
+    CHECK_EQ(gone.load(), 0);                                                     // (the GPU has it still)
+    cb->commit();
+    cb->waitUntilCompleted();
+    CHECK(memcmp(static_cast<uint8_t*>(b->contents()) + 4096, mine, 4096) == 0);
+    // ...and what the GPU writes is in the caller's memory
+    bool filled = true;
+    for (size_t i = 8192; i < sizeof(mine); i++) filled = filled && mine[i] == 0x5a;
+    CHECK(filled && mine[8191] == uint8_t(8191 * 7));
+    cb.reset();
+    CHECK_EQ(gone.load(), 1);
+}
+
 TEST(copy_then_fill_in_one_buffer_keeps_order) {
     Rig r;
     auto a = buffer(r, 4096), b = buffer(r, 4096);

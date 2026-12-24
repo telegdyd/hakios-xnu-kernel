@@ -386,6 +386,7 @@ private:
         uint32_t handle = 0;          // the open buffer's, 0 when none
     };
     std::map<uint32_t, Surface> surfaces_;
+    std::map<uint32_t, uint64_t> host_;   // a buffer of the caller's own memory -> where that is (copied in and out about a run)
     std::map<uint32_t, uint32_t> bufferSurface_;   // an open surface buffer's handle -> the surface's ID
     std::set<uint32_t> queues_;
     // one counter for every queue, as the kernel keeps it (it reads no queue id): the last fence handed out, the last done

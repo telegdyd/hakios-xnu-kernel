@@ -34,6 +34,7 @@ enum Request : uint32_t {
     kWaitFence = 0x47,
     kSubmitQueueNew = 0x4a,
     kSubmitQueueClose = 0x4b,
+    kHakiosUserMemory = 0x7b,       // hakios's own: whole pages of the caller's own memory as a buffer (BoardGPU.cpp, userBuffer)
     kHakiosSurfaceWritten = 0x79,   // hakios's own: which submission last wrote an IOSurface's pixels (0 none)
     kHakiosSurface = 0x7e,   // hakios's own (hakios.gpu.cpp surfaceBuffer): an IOSurface's memory as a buffer, by the surface's ID
 };
@@ -58,6 +59,7 @@ struct MsmWaitFence { uint32_t fence, flags; MsmTimespec timeout; uint32_t queue
 struct MsmSubmitQueue { uint32_t flags, prio, id; };
 struct DrmGemClose { uint32_t handle, pad; };
 struct HakiosSurfaceWritten { uint32_t surface, written; };
+struct HakiosUserMemory { uint64_t address, size; uint32_t handle, flags; };
 // struct hakios_surface (hakios.gpu.cpp): SURFACE the IOSurface's ID in; HANDLE kHakiosDescribe for a description alone,
 // else back the buffer (the same handle again while this client holds the surface's buffer); SIZE the buffer's bytes
 // (whole pages), OFFSET where the pixels start in it, ROW_BYTES, and the surface's WIDTH, HEIGHT, PIXEL_FORMAT (a
@@ -69,6 +71,7 @@ static_assert(sizeof(MsmParam) == 24 && sizeof(MsmGemNew) == 16 && sizeof(MsmGem
 static_assert(sizeof(MsmSubmitCmd) == 32 && sizeof(MsmSubmitBo) == 16 && sizeof(MsmGemSubmit) == 72, "msm_drm.h layout");
 static_assert(sizeof(MsmWaitFence) == 32, "msm_drm.h layout");
 static_assert(sizeof(HakiosSurface) == 40, "hakios.gpu.cpp layout");
+static_assert(sizeof(HakiosUserMemory) == 24, "BoardGPU.cpp layout");
 
 // what the kernel says of an IOSurface whose memory became a buffer
 struct SurfaceInfo {
@@ -140,7 +143,10 @@ public:
     uint32_t handle() const { return handle_; }
     uint64_t size() const { return size_; }
     uint64_t gpuAddress() const { return iova_; }
-    void* cpu() const { return cpu_; }      // write-combined: write it in order, read it rarely
+    void* cpu() const { return cpu_; }      // write-combined: write it in order, read it rarely (host(): ordinary memory)
+    bool host() const { return host_; }     // the caller's own pages (Gpu::hostBo)
+    // host(): what the GPU wrote, seen by the processor -- its lines of these bytes dropped from the cache
+    void seenByProcessor() const;
 
 private:
     friend class Gpu;
@@ -154,6 +160,7 @@ private:
     bool owned_ = true;   // false: another Bo owns the handle (Gpu::disown)
     bool counted_ = false;   // in Gpu::allocatedBytes: memory this driver asked for (not an IOSurface's)
     uint32_t flags_ = 0;     // newBo's flags (its cache's key); last, so that the members before keep their places
+    bool host_ = false;
 };
 
 struct BoUse {
@@ -210,6 +217,10 @@ public:
     // (command.cpp: surfaceBuffer). nullptr with *error: ENOENT no such surface, ENOTSUP a surface around a program's
     // own memory, ENOMEM.
     std::unique_ptr<Bo> surfaceBo(uint32_t surfaceId, SurfaceInfo* info, int* error);
+    // SIZE bytes of the caller's own memory at ADDRESS (both whole pages) as a buffer: the same bytes, wired while the Bo
+    // lives. The kernel pushes them out of the cache with every submission that names them; what the GPU writes is for the
+    // processor after seenByProcessor(). nullptr with *error (EINVAL: not whole pages, ENOMEM, EIO: cannot be wired).
+    std::unique_ptr<Bo> hostBo(void* address, uint64_t size, int* error);
     // the last submission of any program that wrote the surface's pixels: 0 for none, or where the driver cannot say
     uint32_t surfaceWritten(uint32_t surfaceId);
     // a Bo whose handle another Bo already owns (surfaceBo's second answer for a surface): its mapping undone, the
