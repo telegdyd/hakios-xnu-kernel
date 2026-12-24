@@ -1186,7 +1186,7 @@ TEST(a_kernels_constant_buffers_are_numbered_without_gaps) {
         std::printf("       %s\n", why.c_str());
         return;
     }
-    CHECK_EQ(k->kernel.numUbos, 3u);
+    CHECK_EQ(k->kernel.numUbos, 2u);   // (the third is pushed into the constants whole, and needs no descriptor)
     CHECK_EQ(k->kernel.bufferOfUbo(0), 28u);
     CHECK_EQ(k->kernel.bufferOfUbo(1), 29u);
     CHECK_EQ(k->kernel.bufferOfUbo(2), 30u);

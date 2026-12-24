@@ -7073,14 +7073,39 @@ store_pointer_phi_places(struct air_ctx *c, const struct ptr_phi *pp, const stru
 
 static bool
 resolve_pointer_phi(struct air_ctx *c, const struct air_inst *in, const bool *live,
-                    const int *taken_succ, unsigned my_block)
+                    const bool *walked, const int *taken_succ, unsigned my_block)
 {
    struct air_val *first = NULL;
+   bool later = false;     /* an operand from a block the walk has not come to */
+   bool later_null = false;
    bool carried = false;   /* an operand over a loop edge, or offsets same_ptr cannot equate */
    bool nullable = false;  /* an operand that is `null` */
    for (unsigned k = 0; k < in->num_operands; k++) {
-      if (!in->targets[k] || !live[in->targets[k]->index])
+      if (!in->targets[k])
          continue;
+      if (!live[in->targets[k]->index]) {
+         /* Not live, or not live YET: the block at the end of an outer loop is after its
+          * header in the walk, and nothing has branched to it. Passed over, the edge that
+          * steps the pointer was lost without a word: MPS's convolutions walk their weights
+          * through three nested loops, and every row of the kernel after the first was
+          * multiplied by the first one's. (A loop of one block is its own latch, and live.)
+          * It counts as an edge that changes the pointer; should the block never be
+          * entered, there is no store and the register holds the other edges'. */
+         if (walked[in->targets[k]->index] || undef_operand(in->operands[k]) ||
+             in->operands[k] == &in->base)
+            continue;
+         const struct air_constant *lk = air_value_as_constant(in->operands[k]);
+         struct hash_entry *le = _mesa_hash_table_search(c->values, in->operands[k]);
+         const struct air_val *lv = le ? le->data : NULL;
+         if (lk && lk->ckind == AIR_CONST_NULL)
+            later_null = true;
+         else if (lv && first && lv->kind == AIR_VAL_PTR && first->ptr.class == lv->ptr.class &&
+                  first->ptr.binding == lv->ptr.binding && first->ptr.is_image == lv->ptr.is_image &&
+                  same_ptr(&first->ptr, &lv->ptr))
+            continue;
+         later = true;
+         continue;
+      }
       /* AND THE EDGE, not just the block. A block whose branch folded still
        * EXECUTES -- it is live -- but one of its two edges does not exist, and
        * a phi on the far side of the one that does not must not count the
@@ -7133,6 +7158,16 @@ resolve_pointer_phi(struct air_ctx *c, const struct air_inst *in, const bool *li
    if (!first)
       return air_error(c, "instruction: a phi of pointers with no reachable operand%s",
                        nullable ? " but null" : "");
+   /* memory alone has an offset to step; a texture's or a sampler's handle is one resource
+    * whatever edge it comes over, as long as the edges name the same (the store of the edge
+    * does not check those, which have no register) */
+   if (later && !first->ptr.is_image &&
+       (first->ptr.class == AIR_PTR_UBO || first->ptr.class == AIR_PTR_SSBO ||
+        first->ptr.class == AIR_PTR_SHARED || first->ptr.class == AIR_PTR_SCRATCH ||
+        first->ptr.class == AIR_PTR_CONSTANT_DATA)) {
+      carried = true;
+      nullable |= later_null;
+   }
    if (nullable)
       carried = true;
    if (!carried) {
@@ -7345,11 +7380,14 @@ translate_body(struct air_ctx *c)
     * it says a branch's single pruned edge.
     */
    int *taken_succ = rzalloc_array(c->mem_ctx, int, MAX2(f->num_blocks, 1));
+   /* the blocks the walk has been at, entered or not: of the others `live` says nothing yet */
+   bool *walked = rzalloc_array(c->mem_ctx, bool, MAX2(f->num_blocks, 1));
    for (unsigned i = 0; i < f->num_blocks; i++)
       taken_succ[i] = -1;
 
    for (unsigned oi = 0; oi < num_order; oi++) {
       unsigned bi = order[oi];
+      walked[bi] = true;
       if (!live[bi])
          continue;
       const struct air_block *blk = &f->blocks[bi];
@@ -7362,7 +7400,7 @@ translate_body(struct air_ctx *c)
          if (in->op != AIR_OP_PHI)
             continue;
          if (in->base.type->kind == AIR_TYPE_POINTER) {
-            if (!resolve_pointer_phi(c, in, live, taken_succ, bi))
+            if (!resolve_pointer_phi(c, in, live, walked, taken_succ, bi))
                return false;
             continue;
          }
