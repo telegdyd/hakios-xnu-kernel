@@ -5,10 +5,11 @@
 #include <stddef.h>
 #include <stdint.h>
 
-/* An NV12 picture as it lies in memory. */
+/* An NV12 picture as it lies in memory; or, wide, a P010 one: ten bits a sample, the upper ones of sixteen. All of a mix alike. */
 struct blend_picture {
 	uint8_t         *luma, *chroma;
 	uint32_t        width, height, luma_stride, chroma_stride;
+	bool            wide;
 };
 
 /*
@@ -34,8 +35,8 @@ struct blend_mix {
 	float           a, bx, by;      /* the picture made shows at x what the new one has at a * x + b */
 	float           old;            /* how much of the old picture: 1 to 0 */
 	float           light;          /* the new one's luma above black times this ... */
-	float           cb, cr;         /* ... and this added to its chroma */
-	int             black;          /* 16 for video range, 0 for full */
+	float           cb, cr;         /* ... and this added to its chroma (both of 256) */
+	int             black;          /* 16 for video range, 0 for full (of 256 as well) */
 };
 
 /*

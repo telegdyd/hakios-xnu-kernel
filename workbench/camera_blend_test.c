@@ -6,6 +6,7 @@
 #include <assert.h>
 #include <math.h>
 #include <stdio.h>
+#include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -69,9 +70,76 @@ ms(void)
 	return t.tv_sec * 1e3 + t.tv_nsec / 1e6;
 }
 
+/* the same picture of ten bits a sample, the upper ones of sixteen */
+static struct blend_picture
+widened(const struct blend_picture *p)
+{
+	struct blend_picture q = { .width = p->width, .height = p->height, .luma_stride = 2 * p->width + 128, .chroma_stride = 2 * p->width + 128,
+		.wide = true };
+
+	q.luma = malloc((size_t)q.luma_stride * q.height);
+	q.chroma = malloc((size_t)q.chroma_stride * q.height / 2);
+	for (uint32_t k = 0; k < 2; k++) {
+		for (uint32_t y = 0; y < p->height >> k; y++) {
+			const uint8_t *from = (k ? p->chroma : p->luma) + (size_t)y * (k ? p->chroma_stride : p->luma_stride);
+			uint16_t *to = (uint16_t *)(void *)((k ? q.chroma : q.luma) + (size_t)y * q.luma_stride);
+
+			for (uint32_t x = 0; x < p->width; x++) {
+				to[x] = (uint16_t)(from[x] << 8);
+			}
+		}
+	}
+	return q;
+}
+
+/* Ten bits' mix as eight bits': false when it is another picture. */
+static bool
+wide_alike(void)
+{
+	struct blend_picture o = picture(2304, 1296, 1, 0, 0, 1, 0, 3, 1), n = picture(2304, 1296, 1.05f, 12, -7, 0.8f, 4, 3, 1);
+	struct blend_picture made = picture(2304, 1296, 1, 0, 0, 1, 0, 0, 0), wo = widened(&o), wn = widened(&n), wm = widened(&made);
+	struct blend_mix m = { .place = blend_find(&o, &n, 1.03f, NULL), .light = 1, .black = 16, .crop_was = 1, .crop = 1 }, w = m;
+	unsigned most = 0;
+	double sum = 0;
+	struct timespec a, b;
+
+	w.place = blend_find(&wo, &wn, 1.03f, NULL);
+	blend_ease(&m, 0.6f, 0.5f, 1.08f);
+	blend_match(&m, &o, &n);
+	blend_ease(&w, 0.6f, 0.5f, 1.08f);
+	blend_match(&w, &wo, &wn);
+	const bool same = fabsf(m.place.dx - w.place.dx) < 1e-4f && fabsf(m.light - w.light) < 1e-3f && fabsf(m.cb - w.cb) < 0.01f;
+
+	blend_rows(&m, &o, &n, &made, 0, made.height);
+	clock_gettime(CLOCK_MONOTONIC, &a);
+	blend_rows(&w, &wo, &wn, &wm, 0, wm.height);
+	clock_gettime(CLOCK_MONOTONIC, &b);
+	for (uint32_t k = 0; k < 2; k++) {
+		for (uint32_t y = 0; y < made.height >> k; y++) {
+			const uint8_t *p = (k ? made.chroma : made.luma) + (size_t)y * made.luma_stride;
+			const uint16_t *q = (const uint16_t *)(const void *)((k ? wm.chroma : wm.luma) + (size_t)y * wm.luma_stride);
+
+			for (uint32_t x = 0; x < made.width; x++) {
+				const unsigned d = (unsigned)abs(p[x] * 4 - (q[x] >> 6));
+
+				most = d > most ? d : most;
+				sum += d;
+			}
+		}
+	}
+	sum /= made.width * made.height * 1.5;
+	printf("ten bits: %.2f of 1023 from the eight bits' on average, %u at the most; found and matched %s; %.1f ms on one processor\n", sum,
+	    most, same ? "alike" : "OTHERWISE", (b.tv_sec - a.tv_sec) * 1e3 + (b.tv_nsec - a.tv_nsec) / 1e6);
+	return same && sum < 3 && most < 24;
+}
+
 int
 main(int argc, char **argv)
 {
+	if (!wide_alike()) {
+		printf("FAILED: ten bits are mixed otherwise\n");
+		return 1;
+	}
 	(void)argv;
 	if (argc < 2) {
 		puts("lens-to-lens");

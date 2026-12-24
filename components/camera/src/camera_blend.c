@@ -18,6 +18,13 @@
 #define SMALL_W 64
 #define SMALL_H 48              /* (at most: as many as the picture's shape has) */
 
+/* a sample of 256: of ten bits the upper eight */
+static inline unsigned
+sample(const struct blend_picture *p, const uint8_t *plane, uint32_t stride, uint32_t x, uint32_t y)
+{
+	return plane[(size_t)y * stride + (p->wide ? 2 * x + 1 : x)];
+}
+
 struct small {
 	int w, h;
 	float at[2 * SMALL_H][2 * SMALL_W];
@@ -40,7 +47,7 @@ shrink(const struct blend_picture *p, int w, struct small *s)
 				const uint32_t py = (uint32_t)((uint64_t)(8 * y + 2 * (k / 4) + 1) * p->height / (8 * (unsigned)s->h));
 				const uint32_t px = (uint32_t)((uint64_t)(8 * x + 2 * (k % 4) + 1) * p->width / (8 * (unsigned)w));
 
-				sum += p->luma[(size_t)py * p->luma_stride + px];
+				sum += sample(p, p->luma, p->luma_stride, px, py);
 			}
 			s->at[y][x] = sum / 16.0f;
 		}
@@ -257,7 +264,7 @@ blend_match(struct blend_mix *m, const struct blend_picture *from, const struct 
 			}
 			const uint32_t nx = (uint32_t)((x + 0.5f) * to->width), ny = (uint32_t)((y / shape + 0.5f) * to->height);
 			const uint32_t px = (uint32_t)((ox + 0.5f) * from->width), py = (uint32_t)((oy / shape + 0.5f) * from->height);
-			const int a = from->luma[(size_t)py * from->luma_stride + px], b = to->luma[(size_t)ny * to->luma_stride + nx];
+			const int a = (int)sample(from, from->luma, from->luma_stride, px, py), b = (int)sample(to, to->luma, to->luma_stride, nx, ny);
 
 			/* (what is white in either says nothing) */
 			if (a > 230 || b > 230) {
@@ -266,8 +273,8 @@ blend_match(struct blend_mix *m, const struct blend_picture *from, const struct 
 			yo += a - m->black;
 			yn += b - m->black;
 			for (int k = 0; k < 2; k++) {
-				co[k] += from->chroma[(size_t)(py / 2) * from->chroma_stride + (px & ~1u) + k];
-				cn[k] += to->chroma[(size_t)(ny / 2) * to->chroma_stride + (nx & ~1u) + k];
+				co[k] += sample(from, from->chroma, from->chroma_stride, (px & ~1u) + k, py / 2);
+				cn[k] += sample(to, to->chroma, to->chroma_stride, (nx & ~1u) + k, ny / 2);
 			}
 			count++;
 		}
@@ -381,6 +388,98 @@ byte(int v)
 	return (uint8_t)(v < 0 ? 0 : v > 255 ? 255 : v);
 }
 
+/* The same of P010: a place's two columns and rows, 32768ths between them; no more bits than ten in what is made. */
+struct wide_column {
+	uint32_t at;
+	int32_t part, share;    /* (share: the old picture's, 0 to 32767) */
+};
+
+static void
+wide_row(const uint8_t *src, uint32_t stride, uint32_t rows, float y, const struct wide_column *c, uint32_t n, uint32_t step, int32_t *to)
+{
+	y = y < 0 ? 0 : y > rows - 1 ? (float)(rows - 1) : y;
+	const uint32_t y0 = (uint32_t)y, y1 = y0 + 1 < rows ? y0 + 1 : y0;
+	const int32_t f = (int32_t)((y - y0) * 1024), g = 1024 - f;
+	const uint16_t *restrict a = (const uint16_t *)(const void *)(src + (size_t)y0 * stride);
+	const uint16_t *restrict b = (const uint16_t *)(const void *)(src + (size_t)y1 * stride);
+
+	/* (ten bits by ten of the rows' parts and eleven of the columns') */
+	for (uint32_t i = 0; i < n; i++) {
+		const uint32_t at = c[i].at * step;
+
+		for (uint32_t k = 0; k < step; k++) {
+			const int32_t l = (a[at + k] >> 6) * g + (b[at + k] >> 6) * f;
+			const int32_t r = (a[at + step + k] >> 6) * g + (b[at + step + k] >> 6) * f;
+
+			to[i * step + k] = l + (int32_t)(((int64_t)(r - l) * c[i].part) >> 15);         /* 1024ths */
+		}
+	}
+}
+
+static void
+wide_rows(const struct blend_mix *m, const struct blend_picture *from, const struct blend_picture *to,
+    const struct blend_picture *made, uint32_t first, uint32_t end)
+{
+	const uint32_t w = made->width, h = made->height;
+	const float shape = (float)h / w;
+	const bool both = from != NULL && m->old > 0;
+	struct wide_column *cn = malloc(2 * (size_t)w * sizeof(*cn) + 2 * (size_t)w * sizeof(int32_t)), *co = cn + w;
+
+	if (cn == NULL) {
+		return;
+	}
+	int32_t *row_n = (int32_t *)(void *)(co + w), *row_o = row_n + w;
+
+	for (int k = 0; k < 2; k++) {
+		const uint32_t n = w >> k, rows = h >> k, step = k + 1;
+		const int32_t zero = k ? 0 : m->black * 4 * 1024;
+		const float light = k ? 1 : m->light, add[2] = { k ? m->cb * 4 * 1024 : 0, k ? m->cr * 4 * 1024 : 0 };
+
+		for (uint32_t i = 0; i < n; i++) {
+			const float x = (i + 0.5f) / n - 0.5f;
+			float u = (m->a * x + m->bx + 0.5f) * n - 0.5f;
+
+			u = u < 0 ? 0 : u > n - 1.001f ? n - 1.001f : u;
+			cn[i] = (struct wide_column){ (uint32_t)u, (int32_t)((u - (uint32_t)u) * 32767), 0 };
+			if (both) {
+				const float ox = in_old(m, x, m->bx, m->place.dx, m->place.scale);
+				float edge = (0.5f - fabsf(ox)) / 0.06f;
+
+				edge = edge < 0 ? 0 : edge > 1 ? 1 : edge;
+				u = (ox + 0.5f) * n - 0.5f;
+				u = u < 0 ? 0 : u > n - 1.001f ? n - 1.001f : u;
+				co[i] = (struct wide_column){ (uint32_t)u, (int32_t)((u - (uint32_t)u) * 32767), (int32_t)(edge * m->old * 32767) };
+			}
+		}
+		for (uint32_t j = first >> k; j < end >> k; j++) {
+			const float y = ((j + 0.5f) / rows - 0.5f) * shape;
+			uint16_t *restrict out = (uint16_t *)(void *)((k ? made->chroma : made->luma) +
+			    (size_t)j * (k ? made->chroma_stride : made->luma_stride));
+			const float oy = both ? in_old(m, y, m->by, m->place.dy, m->place.scale) / shape : 1;
+			float edge = (0.5f - fabsf(oy)) / 0.06f;
+
+			edge = edge < 0 ? 0 : edge > 1 ? 1 : edge;
+			wide_row(k ? to->chroma : to->luma, k ? to->chroma_stride : to->luma_stride, rows,
+			    ((m->a * y + m->by) / shape + 0.5f) * rows - 0.5f, cn, n, step, row_n);
+			if (edge > 0) {
+				wide_row(k ? from->chroma : from->luma, k ? from->chroma_stride : from->luma_stride, rows,
+				    (oy + 0.5f) * rows - 0.5f, co, n, step, row_o);
+			}
+			for (uint32_t i = 0; i < w; i++) {
+				float v = (row_n[i] - zero) * light + zero + add[i & 1];
+
+				if (edge > 0) {
+					v += (row_o[i] - v) * (co[i / step].share * (1 / 32767.0f) * edge);
+				}
+				const int32_t t = ((int32_t)v + 512) >> 10;
+
+				out[i] = (uint16_t)((t < 0 ? 0 : t > 1023 ? 1023 : t) << 6);
+			}
+		}
+	}
+	free(cn);
+}
+
 void
 blend_rows(const struct blend_mix *m, const struct blend_picture *from, const struct blend_picture *to,
     const struct blend_picture *made, uint32_t first, uint32_t end)
@@ -388,6 +487,11 @@ blend_rows(const struct blend_mix *m, const struct blend_picture *from, const st
 	const uint32_t w = made->width, h = made->height;
 	const float shape = (float)h / w;
 	const bool still = m->a == 1 && m->bx == 0 && m->by == 0, both = from != NULL && m->old > 0;
+
+	if (to->wide) {
+		wide_rows(m, from, to, made, first, end);
+		return;
+	}
 	/* the two pictures' columns, then the old one's part at each; rows of the two and for between; the columns by eights */
 	const size_t eights = w / 8 + 1;
 	uint8_t *room = malloc((size_t)w * (4 * sizeof(uint32_t) + 4 + 2) + 4 * ((size_t)w + 64) + 4096 +

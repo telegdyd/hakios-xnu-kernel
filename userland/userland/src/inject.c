@@ -4013,6 +4013,11 @@ hakios_init(void)
 		setenv("CA_HDR_OUTPUT_PRIMARIES", "1", 0);
 		setenv("CA_HDR_OUTPUT_TRANSFER_FUNCTION", "13", 0);
 		/*
+		 * And its frames keep no room above white: with room for twice as much, all of the interface was drawn at half its
+		 * light while Photos showed an HDR movie, for a backlight to be turned up that is not.
+		 */
+		setenv("CA_FRAMEBUFFER_EDR_HEADROOM", "1", 0);
+		/*
 		 * Boot-arg caenv=NAME=VALUE (as many as wanted): into the window server's environment, for
 		 * CoreAnimation's own switches (CA_LOG_TRIPLE_BUFFERING=1, CA_FORCE_DOUBLE_BUFFERING=1 ...).
 		 */

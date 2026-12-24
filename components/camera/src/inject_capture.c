@@ -1203,6 +1203,9 @@ replace_class_method(const char *class_name, const char *selector, const char *t
  * HDR; a format's "Variants" are made besides it, each with what it says otherwise, and one whose pixels are 'x420', ten bits,
  * is an HDR one to all of iOS (its colours BT.2020's, its light HLG's: -[FigCaptureSourceVideoFormat supportedColorSpaces]).
  * So they are added as the plist is read.
+ *
+ * The stabilizer looks ahead for a second and a half of frames, all of them kept: of 4K in ten bits 27 MB each, 2.2 GB in all
+ * with what else holds one, and the phone's memory was gone. Half a second there.
  */
 static const char *const hdr_formats[] = { "1080p30", "UHD30", "1080p60", "UHD60" };
 
@@ -1211,8 +1214,12 @@ with_hdr_formats(CFDictionaryRef plist)
 {
 	CFMutableDictionaryRef all = (CFMutableDictionaryRef)CFPropertyListCreateDeepCopy(NULL, plist, kCFPropertyListMutableContainers);
 	CFArrayRef devices = all != NULL ? CFDictionaryGetValue(all, CFSTR("AVCaptureDevices")) : NULL;
-	const void *key = CFSTR("PixelFormatType"), *ten = CFSTR("x420");
-	CFDictionaryRef variant = CFDictionaryCreate(NULL, &key, &ten, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+	const double ahead = 0.5;
+	CFNumberRef ahead_number = CFNumberCreate(NULL, kCFNumberDoubleType, &ahead);
+	const void *keys[] = { CFSTR("PixelFormatType"), CFSTR("CinematicVideoStabilizationExtendedLookAheadDuration") };
+	const void *values[] = { CFSTR("x420"), ahead_number };
+	CFDictionaryRef plain = CFDictionaryCreate(NULL, keys, values, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+	CFDictionaryRef large = CFDictionaryCreate(NULL, keys, values, 2, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
 	int named = 0;
 
 	for (CFIndex i = 0; devices != NULL && i < CFArrayGetCount(devices); i++) {
@@ -1226,6 +1233,7 @@ with_hdr_formats(CFDictionaryRef plist)
 
 			if (format != NULL && !CFDictionaryContainsKey(format, CFSTR("Variants"))) {
 				CFStringRef ours = CFStringCreateWithFormat(NULL, NULL, CFSTR("%@_x420"), name);
+				CFDictionaryRef variant = strncmp(hdr_formats[k], "UHD", 3) == 0 ? large : plain;
 				CFDictionaryRef variants = CFDictionaryCreate(NULL, (const void **)&ours, (const void **)&variant, 1,
 				    &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
 
@@ -1237,7 +1245,9 @@ with_hdr_formats(CFDictionaryRef plist)
 			CFRelease(name);
 		}
 	}
-	CFRelease(variant);
+	CFRelease(plain);
+	CFRelease(large);
+	CFRelease(ahead_number);
 	say("hakios: cameracaptured: %d formats for HDR video\n", named);
 	return all;
 }

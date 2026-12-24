@@ -2413,7 +2413,7 @@ mix_picture(CVPixelBufferRef pb)
 	return (struct blend_picture){ .luma = CVPixelBufferGetBaseAddressOfPlane(pb, 0), .chroma = CVPixelBufferGetBaseAddressOfPlane(pb, 1),
 	    .width = (uint32_t)CVPixelBufferGetWidth(pb), .height = (uint32_t)CVPixelBufferGetHeight(pb),
 	    .luma_stride = (uint32_t)CVPixelBufferGetBytesPerRowOfPlane(pb, 0),
-	    .chroma_stride = (uint32_t)CVPixelBufferGetBytesPerRowOfPlane(pb, 1) };
+	    .chroma_stride = (uint32_t)CVPixelBufferGetBytesPerRowOfPlane(pb, 1), .wide = CVPixelBufferGetPixelFormatType(pb) == PF_X420 };
 }
 
 static void
@@ -2477,7 +2477,7 @@ mix_apply(struct output *out, CVPixelBufferRef pb, const struct hakios_camera_fr
 		return pb;
 	}
 	const OSType format = CVPixelBufferGetPixelFormatType(pb);
-	if (format != PF_420V && format != PF_420F) {
+	if (format != PF_420V && format != PF_420F && format != PF_X420) {
 		return pb;
 	}
 	if (last != NULL && (CVPixelBufferGetWidth(last) != CVPixelBufferGetWidth(pb) || CVPixelBufferGetHeight(last) != CVPixelBufferGetHeight(pb) ||
@@ -2502,7 +2502,7 @@ mix_apply(struct output *out, CVPixelBufferRef pb, const struct hakios_camera_fr
 	 * the zoom may have gone on further than that lens could follow (from 1x to 0.5x the application takes four frames, and
 	 * the main lens has nothing wider).
 	 */
-	struct blend_mix m = { .place = mix.place, .light = 1, .black = format == PF_420V ? 16 : 0 };
+	struct blend_mix m = { .place = mix.place, .light = 1, .black = format == PF_420F ? 0 : 16 };
 	const float grown = cut / mix.place_cut, w = (float)fmin(1, fmax(0, 1 - ns / MIX_NS)), gone = (float)fmin(1, (ns + 33e6) / MIX_OVER_NS);
 
 	m.place.scale *= grown;
@@ -4543,7 +4543,8 @@ worker(void *context)
 			if (head.preview_width >= 2 && !(head.preview_width & 1) && head.preview_height >= 2 &&
 			    !(head.preview_height & 1) && head.preview_stride >= head.preview_width) {
 				size_t pbytes = (size_t)head.preview_stride * head.preview_height * 3 / 2;
-				size_t max_ife = (size_t)4096 * 3008 * 3 / 2;
+				/* (the largest there is: later frames may have a larger picture than this one; HDR's samples are two bytes) */
+				size_t max_ife = (size_t)4096 * 2 * 3008 * 3 / 2;
 				preview_cap = pbytes > max_ife ? pbytes : max_ife;
 				has_preview = true;
 			}
