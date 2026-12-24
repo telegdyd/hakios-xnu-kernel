@@ -395,9 +395,10 @@ static bool
 movie_hand_over(void *request, CVPixelBufferRef pixels, CMTime pts, CMTime duration, bool key)
 {
 	OSType type = CVPixelBufferGetPixelFormatType(pixels);
-	bool full = type == '420f';             /* (Live Photo's; a recording's are '420v') */
+	bool full = type == '420f';             /* (Live Photo's; a recording's are '420v', in HDR 'x420') */
+	const bool ten = type == 'x420';
 	IOSurfaceRef surface = CVPixelBufferGetIOSurface(pixels);
-	if ((type != '420v' && !full) || surface == NULL || CVPixelBufferGetWidth(pixels) != movie.width ||
+	if ((type != '420v' && !full && !ten) || surface == NULL || CVPixelBufferGetWidth(pixels) != movie.width ||
 	    CVPixelBufferGetHeight(pixels) != movie.height || CVPixelBufferGetPlaneCount(pixels) != 2) {
 		say("hakios: iris2: unsupported movie input %#x %zux%zu (expected %ux%u)%s\n", (unsigned)type,
 		    CVPixelBufferGetWidth(pixels), CVPixelBufferGetHeight(pixels), movie.width, movie.height,
@@ -420,7 +421,7 @@ movie_hand_over(void *request, CVPixelBufferRef pixels, CMTime pts, CMTime durat
 		.tag = movie.in, .surface = IOSurfaceGetID(surface), .session_id = movie.id,
 		.width = movie.width, .height = movie.height, .fps = camera_fps ? camera_fps : movie.fps ? movie.fps : 30u,
 		/* (a Live Photo's movie is kept with every photograph: about 3 MB of it, not a recording's rate) */
-		.bitrate = camera_fps == 0 ? movie.bitrate : full ? 8000000u : 0, .color_info = full ? signal_color(pixels, true) : 0,
+		.bitrate = camera_fps == 0 ? movie.bitrate : full ? 8000000u : 0, .color_info = full || ten ? signal_color(pixels, full) : 0,
 		.key = key,
 	};
 	int result = ioctl(device, HAKIOS_IRIS_MOVIE_IN, &in);

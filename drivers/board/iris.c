@@ -194,6 +194,7 @@ extern const uint8_t *hakios_image_file(const char *dir, const char *name, uint6
 #define HFI_DECODE_HEVC     3u
 #define HFI_ENCODE_HEVC     4u
 #define HFI_COLOR_NV12      1u
+#define HFI_COLOR_P010      3u
 #define HFI_MODE_PSC        1u
 #define HFI_BUF_FLAG_RELEASE 0x00000001u
 #define HFI_BUF_FW_RELEASE  0x00000001u
@@ -3390,7 +3391,7 @@ dec_frame_locked(struct hakios_iris_dec_frame *req)
 }
 
 /* A movie coded: a session like the decoders', beside them.
- * Linear NV12, its rows 128-byte aligned as the hardware reads them whatever stride it is told (a width of 1440 without
+ * Linear NV12, or P010 for a movie in HDR ('x420', coded as Main 10), its rows 128-byte aligned (P010's 256) as the hardware reads them whatever stride it is told (a width of 1440 without
  * it read past the buffer), coded sizes of whole 32s, no B frames. */
 
 /* Whether the encoder can read V's luma where it lies, in rows of ROW bytes. (CoreVideo's recordings begin 512 bytes into
@@ -3408,7 +3409,14 @@ static void
 movie_layout(struct iris_dec_session *d, const struct hakios_surface_view *v, uint32_t width, uint32_t height)
 {
 	const uint32_t stride = v->plane[0].stride;
-	d->row = !(stride & 127u) && stride <= HAKIOS_IRIS_MAX_STRIDE && movie_direct(v, stride) ? stride : iris_align(width, 128u);
+	if (d->bit_depth == 10) {
+		/* (two bytes a sample; rows of whole 256s) */
+		d->row = !(stride & 255u) && stride <= HAKIOS_IRIS_MAX_STRIDE && movie_direct(v, stride) ? stride : iris_align(width * 2u, 256u);
+		d->lines = iris_align(height, 32u);
+		return;
+	}
+	d->row = !(stride & 127u) && stride <= HAKIOS_IRIS_MAX_STRIDE && movie_direct(v, stride) ? stride :
+	    iris_align(width * (d->bit_depth / 8u), 128u);
 	d->lines = iris_align(height, 32u);
 }
 
@@ -3437,6 +3445,7 @@ movie_init(struct iris_dec_session *d, const struct hakios_surface_view *v, uint
 		for (uint32_t rate = 30u; rate < fps; rate *= 2u) {
 			bitrate += bitrate / 2u;
 		}
+		bitrate += v->format == 'x420' ? bitrate / 4u : 0;
 	}
 	d->codec = HFI_ENCODE_HEVC;
 	d->fps = fps;
@@ -3444,6 +3453,8 @@ movie_init(struct iris_dec_session *d, const struct hakios_surface_view *v, uint
 	d->height = coded_h;
 	d->crop_width = width;
 	d->crop_height = height;
+	d->bit_depth = v->format == 'x420' ? 10 : 8;
+	const bool ten = d->bit_depth == 10;
 	movie_layout(d, v, width, height);
 	d->raw_size = d->row * d->lines + d->row * (coded_h / 2u);
 	d->next_media_iova = HFI_IOVA + HFI_DMA_SIZE;
@@ -3455,11 +3466,11 @@ movie_init(struct iris_dec_session *d, const struct hakios_surface_view *v, uint
 	}
 	d->session_open = true;
 	const unsigned size = coded_w << 16 | coded_h;
-	const unsigned stride = d->row << 16;
+	const unsigned stride = (ten ? d->row / 2u : d->row) << 16;    /* (in samples) */
 	const struct { unsigned key, port, type, value, extra; } controls[] = {
 		{ HFI_PROP_CODEC, HFI_PORT_NONE, HFI_PAYLOAD_ENUM, HFI_ENCODE_HEVC, 0 },
 		{ HFI_PROP_SECURE, HFI_PORT_NONE, HFI_PAYLOAD_U32, 0, 0 },
-		{ HFI_PROP_COLOR, HFI_PORT_RAW, HFI_PAYLOAD_ENUM, HFI_COLOR_NV12, 0 },
+		{ HFI_PROP_COLOR, HFI_PORT_RAW, HFI_PAYLOAD_ENUM, ten ? HFI_COLOR_P010 : HFI_COLOR_NV12, 0 },
 		/* The picture's own size: told the coded one, it squeezed the padding rows into the picture too (1088 to 1080). */
 		{ HFI_PROP_RAW, HFI_PORT_RAW, HFI_PAYLOAD_PACK32, width << 16 | height, 0 },
 		{ HFI_PROP_STRIDE, HFI_PORT_RAW, HFI_PAYLOAD_U64, stride | d->lines, stride | (d->lines / 2) },
@@ -3469,7 +3480,7 @@ movie_init(struct iris_dec_session *d, const struct hakios_surface_view *v, uint
 		{ HFI_PROP_CROP, HFI_PORT_BITSTREAM, HFI_PAYLOAD_PACK64, 0, (coded_w - width) << 16 | (coded_h - height) },
 		{ HFI_PROP_STAGE, HFI_PORT_NONE, HFI_PAYLOAD_U32, 2, 0 },
 		{ HFI_PROP_PIPE, HFI_PORT_NONE, HFI_PAYLOAD_U32, 4, 0 },
-		{ HFI_PROP_PROFILE, HFI_PORT_BITSTREAM, HFI_PAYLOAD_ENUM, 0, 0 },
+		{ HFI_PROP_PROFILE, HFI_PORT_BITSTREAM, HFI_PAYLOAD_ENUM, ten ? 2 : 0, 0 },    /* (Main 10, Main) */
 		{ HFI_PROP_FRAME_RATE, HFI_PORT_BITSTREAM, HFI_PAYLOAD_Q16, fps << 16, 0 },
 		{ HFI_PROP_GOP, HFI_PORT_BITSTREAM, HFI_PAYLOAD_U32, fps - 1u, 0 },     /* (a whole frame, then so many of changes) */
 		{ HFI_PROP_B_FRAMES, HFI_PORT_BITSTREAM, HFI_PAYLOAD_U32, 0, 0 },
@@ -3493,20 +3504,23 @@ movie_init(struct iris_dec_session *d, const struct hakios_surface_view *v, uint
 	d->raw_count = 1 + HAKIOS_IRIS_MOVIE_DEPTH;     /* (the rest for frames that must be copied, made when one comes) */
 	d->dpb_count = 2;
 	const unsigned stream = MIN(round_page(coded_w * coded_h * 3u / 2u), HAKIOS_IRIS_MOVIE_MAX);
+	/* (the pictures it keeps for itself are a third larger of ten bits, and what goes between its halves by a quarter) */
+	const unsigned kept = ten ? (is_4k ? 25165824u : 6291456u) : is_4k ? 16777216u : 4194304u;
+	const unsigned bins = is_4k ? 92274688u : 21612032u;
 	const struct { struct iris_dma_buf *buf; unsigned type, index, bytes; bool pixel; } buffers[] = {
 		{ &d->bs[0], 0, 0, stream, false },
 		{ &d->bs[1], 0, 0, stream, false },
 		{ &d->bs[2], 0, 0, stream, false },
 		{ &d->bs[3], 0, 0, stream, false },
 		{ &d->bs[4], 0, 0, stream, false },
-		{ &d->raw[0], HFI_BUF_VPSS, 0, is_4k ? 16777216u : 4194304u, true },
+		{ &d->raw[0], HFI_BUF_VPSS, 0, kept, true },
 		/* SM8450 firmware reports 21612032 bytes for 1920x1088 Main; scale 4x for UHD. */
-		{ &d->bin, HFI_BUF_BIN, 0, is_4k ? 92274688u : 21612032u, false },
+		{ &d->bin, HFI_BUF_BIN, 0, ten ? (bins / 4u * 5u + 4095u) & ~4095u : bins, false },
 		{ &d->comv, HFI_BUF_COMV, 0, is_4k ? 4194304u : 1048576u, false },
 		{ &d->non_comv, HFI_BUF_NON_COMV, 0, is_4k ? 4194304u : 1048576u, false },
 		{ &d->line, HFI_BUF_LINE, 0, is_4k ? 8388608u : 2097152u, false },
-		{ &d->dpb[0], HFI_BUF_DPB, 0, is_4k ? 16777216u : 4194304u, true },
-		{ &d->dpb[1], HFI_BUF_DPB, 1, is_4k ? 16777216u : 4194304u, true },
+		{ &d->dpb[0], HFI_BUF_DPB, 0, kept, true },
+		{ &d->dpb[1], HFI_BUF_DPB, 1, kept, true },
 	};
 	if (!dec_queue_buffer(d, HFI_BUF_ARP, 0, HFI_PORT_NONE, IRIS_ARP_IOVA, IRIS_ARP_SIZE, 0)) {
 		return false;
@@ -3546,9 +3560,9 @@ movie_init(struct iris_dec_session *d, const struct hakios_surface_view *v, uint
 		return false;
 	}
 	if (d->bs_started) {
-		iris_log("iris_movie: session %u opened (%ux%u coded %ux%u @ %u fps, %u Mbps; surface rows %u/%u, chroma %#lx after "
+		iris_log("iris_movie: session %u opened (%ux%u coded %ux%u @ %u fps, %u Mbps, %u bits; surface rows %u/%u, chroma %#lx after "
 		    "the luma at %#lx: read as rows of %u, chroma after %u)\n",
-		    d->id, width, height, coded_w, coded_h, fps, bitrate / 1000000u, v->plane[0].stride, v->plane[1].stride,
+		    d->id, width, height, coded_w, coded_h, fps, bitrate / 1000000u, d->bit_depth, v->plane[0].stride, v->plane[1].stride,
 		    (unsigned long)(v->plane[1].at - v->plane[0].at), (unsigned long)((uintptr_t)v->plane[0].at & PAGE_MASK),
 		    d->row, d->lines);
 	}
@@ -3707,7 +3721,7 @@ movie_copy(struct iris_dec_session *d, const struct hakios_surface_view *v, stru
 		const unsigned rows = d->crop_height >> plane;
 		for (unsigned y = 0; y < (d->height >> plane); y++) {
 			memcpy(dst + (size_t)y * d->row, v->plane[plane].at + (size_t)MIN(y, rows - 1) * v->plane[plane].stride,
-			    d->crop_width);
+			    d->crop_width * (d->bit_depth == 10 ? 2u : 1u));
 		}
 	}
 	hfi_sync((void *)to->kva, d->raw_size);
@@ -3745,11 +3759,11 @@ static int
 movie_in_locked(struct hakios_iris_movie_in *r, void **surface, const struct hakios_surface_view *v, pid_t pid)
 {
 	struct iris_dec_session *d;
-	const uint32_t w = r->width, h = r->height;
+	const uint32_t w = r->width, h = r->height, bytes = v->format == 'x420' ? 2u : 1u;
 	if (w < 320u || w > 4096u || (w & 1u) || h < 240u || h > 2160u || (h & 1u) || r->fps > 240u ||
 	    (uint64_t)w * h * r->fps > 3840ull * 2160ull * 60ull || (r->color_info >> 30) ||
-	    (v->format != '420v' && v->format != '420f') || v->planes != 2 ||
-	    v->plane[0].stride < w || v->plane[1].stride < w || v->plane[0].rows < h || v->plane[1].rows < h / 2) {
+	    (v->format != '420v' && v->format != '420f' && v->format != 'x420') || v->planes != 2 ||
+	    v->plane[0].stride < w * bytes || v->plane[1].stride < w * bytes || v->plane[0].rows < h || v->plane[1].rows < h / 2) {
 		return EINVAL;
 	}
 	if (!r->session_id) {
@@ -3766,7 +3780,8 @@ movie_in_locked(struct hakios_iris_movie_in *r, void **surface, const struct hak
 		}
 		r->session_id = d->id;
 		memset(&movie_cost, 0, sizeof(movie_cost));
-	} else if (!(d = movie_find(r->session_id, pid)) || w != d->crop_width || h != d->crop_height) {
+	} else if (!(d = movie_find(r->session_id, pid)) || w != d->crop_width || h != d->crop_height ||
+	    d->bit_depth != (bytes == 2 ? 10u : 8u)) {
 		return EINVAL;
 	}
 	if (d->error) {
@@ -3790,7 +3805,7 @@ movie_in_locked(struct hakios_iris_movie_in *r, void **surface, const struct hak
 		if (m->chroma) {
 			uint8_t *to = (uint8_t *)m->chroma + ((m->start + d->row * d->lines) & 4095u);
 			for (unsigned y = 0; y < h / 2u; y++) {
-				memcpy(to + (size_t)y * d->row, m->uv + (size_t)y * v->plane[1].stride, w);
+				memcpy(to + (size_t)y * d->row, m->uv + (size_t)y * v->plane[1].stride, w * bytes);
 			}
 			movie_clean(to, d->row * (h / 2u));
 		} else {
