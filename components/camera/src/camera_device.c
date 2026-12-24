@@ -170,7 +170,7 @@ enum {
 	MD_PORT, MD_PTS, MD_EXPOSURE, MD_AGC, MD_ISP_DGAIN, MD_ISP_DGAIN_RANGE, MD_SENSOR_DGAIN, MD_ISO_BASE, MD_FRAME_RATE, MD_LUX, MD_SNR,
 	MD_AF_STATUS, MD_FOCUSING, MD_AE_STABLE, MD_AE_LOCKED, MD_AWB_STABLE, MD_AWB_LOCKED, MD_AF_LOCKED, MD_ZOOM, MD_EXPOSURE_BIAS, MD_EXPOSURE_BIAS_ID,
 	MD_MOTION, MD_ROWS_SKEW, MD_FRAME_SKEW, MD_RAW_WIDTH, MD_RAW_HEIGHT, MD_RAW_CROP, MD_READOUT, MD_QUADRA, MD_LENS, MD_FOCUS_AT, MD_FOCUS_DISTANCE, MD_FOCUS_REGION, MD_FOCUS_REGION_TYPE, MD_FOCUS_ID,
-	MD_MANUAL_FOCUS_ID, MD_KEYS
+	MD_MANUAL_FOCUS_ID, MD_AF_STABLE, MD_FOCUS_PEAKS, MD_KEYS
 };
 static const char *const md_names[MD_KEYS] = {
 	"kFigCaptureStreamMetadata_PortType", "kFigCaptureSampleBufferAttachmentKey_OriginalPresentationTimeStamp",
@@ -189,6 +189,7 @@ static const char *const md_names[MD_KEYS] = {
 	"kFigCaptureSampleBufferMetadata_LensPositionPrecomputed", "kFigCaptureStreamMetadata_CurrentFocusPosition",
 	"kFigCaptureStreamMetadata_FocusDistance", "kFigCaptureStreamMetadata_FocusRegion", "kFigCaptureStreamMetadata_FocusRegionType",
 	"kFigCaptureStreamMetadata_FocusNowCommandID", "kFigCaptureStreamMetadata_ManualFocusCommandID",
+	"kFigCaptureStreamMetadata_AFStable", "kFigCaptureStreamMetadata_FocusPeakSumArray",
 };
 static CFStringRef md_key[MD_KEYS];
 #define still_zoom_attachment   CFSTR("hakios.still-zoom")      /* on a photograph: the zoom the graph is to cut */
@@ -730,6 +731,7 @@ bool hakios_camera_steady;              /* the graph has a margin to steady the 
 static bool steadied;                   /* ... and does it: not Slo-mo, whose pictures it leaves to the ISP */
 /* the numbers of the last focus commands that are done: MD_FOCUS_ID, MD_MANUAL_FOCUS_ID */
 static struct { int32_t focus, manual; } focus_done;
+static float focus_sharpness;           /* the last sharpness measured where it focuses (af_frame()) */
 
 /* a number or truth in a command's dictionary; 0 without one */
 static int32_t
@@ -2508,11 +2510,19 @@ frame_metadata(const struct isp *isp, const struct hakios_camera_frame *f, const
 	 * focus for stable (-[BWFigVideoCaptureDevice _focusIsStable:]). */
 	md_put(m, MD_AF_STATUS, number_i(f->focus == HAKIOS_CAMERA_NO_FOCUS ? 0 : focusing ? 2 : 4));
 	md_put(m, MD_FOCUSING, number_i(0));
-	/* (of 255) */
 	/* (in centimetres, 150 the most: Portrait says "Move farther away" by it, under 21) */
 	const double metres = focus_metres(f);
 	md_put(m, MD_FOCUS_DISTANCE, number_f(metres > 0 && metres < 1.5 ? 100 * metres : 150));
-	md_put(m, MD_FOCUS_AT, number_i(f->focus == HAKIOS_CAMERA_NO_FOCUS ? 0 : f->focus * 255 / 1023));
+	md_put(m, MD_FOCUS_AT, number_i(f->focus == HAKIOS_CAMERA_NO_FOCUS ? 0 : f->focus * 255 / 1023));     /* (of 255) */
+	/*
+	 * Whether the lens is at rest and how sharp it is there: without both, iOS (_FigImageControl_Focus) never takes a focus it
+	 * asked for as done, and every tap after a session's first waits for that for good. A photograph's sharpest picture is
+	 * chosen by the second (-[BWStillImageTimeMachine copyBestFrame]).
+	 */
+	CFNumberRef sharpness = number_i((int64_t)(focus_sharpness * 100000));
+	md_put(m, MD_AF_STABLE, CFRetain(focusing ? kCFBooleanFalse : kCFBooleanTrue));
+	md_put(m, MD_FOCUS_PEAKS, CFArrayCreate(NULL, (const void **)&sharpness, 1, &kCFTypeArrayCallBacks));
+	CFRelease(sharpness);
 	if (focus_done.focus != 0) {
 		md_put(m, MD_FOCUS_ID, number_i(focus_done.focus));
 	}
@@ -3360,6 +3370,7 @@ af_frame(int device, struct af *af, const struct isp *isp, const struct hakios_c
 			return;
 		}
 	}
+	focus_sharpness = sharpness;
 	af->sum_sharpness += sharpness;
 	af->sum_level += level;
 	if (++af->measured < needed) {
