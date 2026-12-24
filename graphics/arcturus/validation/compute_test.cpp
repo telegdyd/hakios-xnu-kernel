@@ -668,13 +668,19 @@ TEST(a_texture_dispatch_that_does_not_fit_is_refused_before_anything_reaches_the
         CHECK(cb->dispatch(k, groups, local, bind({}, {writeOnly.get()})));
         if (!cb->error().empty()) std::printf("       %s\n", cb->error().c_str());
     }
-    // a sampled texture with nothing at its index: the null texture, as for a draw (AppleCVAPhoto's kernels are given no
+    // a sampled texture with nothing at its index: the descriptor of none, all zeros (AppleCVAPhoto's kernels are given no
     // person's mask where there is none)
     for (const Bindings& b : {bind({}, {u32.get()}), bind({}, {u32.get(), nullptr})}) {
         const uint32_t groups[3] = {8, 4, 1}, local[3] = {8, 8, 1};
         auto cb = r.queue->commandBuffer();
         CHECK(cb->dispatch(texCopyLike(), groups, local, b));
         CHECK(cb->error().empty());
+        cb->commit();
+        cb->waitUntilCompleted();
+        const auto s = r.fake->stats();
+        bool none = s.lastDispatch.tex.size() == 2;
+        for (uint32_t i = 0; none && i < 16; i++) none = s.lastDispatch.tex[1].dword[i] == 0;
+        CHECK(none);
     }
     // ... or the wrong class or usage; the image at 0 is fine
     CHECK(has(refused(r, texCopyLike(), bind({}, {u32.get(), f32.get()})), "texture 1 is R32Float (float); tex_copy reads it as texture2d<uint>"));
@@ -702,7 +708,7 @@ TEST(a_texture_dispatch_that_does_not_fit_is_refused_before_anything_reaches_the
         k.numTextureSlots = 33;
         CHECK(has(refused(r, k, bind({}, {u32.get(), u32.get()})), "tex_copy names texture or sampler indices past 31: the tables hold 32"));
     }
-    CHECK_EQ(r.fake->stats().submits, 0u);
+    CHECK_EQ(r.fake->stats().submits, 2u);   // (the two with nothing at a sampled index)
 }
 
 // --- positive dispatches: the descriptors the fake reads back are the textures' ----------------------------------------------
@@ -1106,7 +1112,7 @@ TEST(the_three_texture_kernels_compiled_in_process_dispatch_on_the_fake) {
     {
         const uint32_t groups[3] = {8, 4, 1}, local[3] = {8, 8, 1};
         auto cb = r.queue->commandBuffer();
-        CHECK(cb->dispatch(copy->kernel, groups, local, bind({}, {out.get()})));   // (the null texture at 1)
+        CHECK(cb->dispatch(copy->kernel, groups, local, bind({}, {out.get()})));   // (nothing at 1)
     }
     CHECK(has(refused(r, sample->kernel, bind({Binding{result.get(), 0}}, {rgba.get()})), "tex_sample_gid: no sampler bound at index 0"));
     {

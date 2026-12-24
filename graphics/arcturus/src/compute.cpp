@@ -334,7 +334,12 @@ bool encodeAny(pm4::Stream& stream, const Kernel& k, const uint32_t groups[3], u
         for (uint32_t t = 0; t < numTex; t++) {
             if (k.textures[t].kind != kTexSampled) continue;
             const Texture* tex = nullptr;
-            if ((k.textures[t].isNull || ((bindings.nullMask >> t) & 1) != 0) && t < bindings.textures.size() && bindings.textures[t] != nullptr) {
+            const bool empty = t >= bindings.textures.size() || bindings.textures[t] == nullptr;
+            // Nothing bound at a slot the kernel samples: the zero descriptor stays, which reads as zeros and has no size, as
+            // turnip has it for Vulkan's nullDescriptor and as Apple's GPUs answer. Portrait's blur (AppleCVAPhoto) gives its
+            // kernels no person's mask where there is none, and they ask (is_null_texture); refused, nothing was blurred.
+            if (empty && !k.textures[t].isNull) continue;
+            if (k.textures[t].isNull && !empty) {
                 // the null texture's slot, bound by the dispatch (CommandBuffer::dispatchAny), read in whatever shape the
                 // kernel asks, as a draw reads it (render.cpp)
                 tex = bindings.textures[t];
@@ -778,13 +783,10 @@ bool CommandBuffer::dispatchAny(const Kernel& k, const uint32_t* groups, const B
     const Bindings* b = &bindings;
     std::shared_ptr<Buffer> scratch;
     // the null texture's slot (air.get_null_texture_*) is the front end's, not the application's: the queue's texture
-    // goes there, as a draw binds it (render.cpp). And so it does at a sampled slot the application left empty, as for a
-    // draw: Portrait's blur (AppleCVAPhoto) gives its kernels no person's mask where there is none, and no picture before
-    // the first; its command buffers were refused whole, and nothing was blurred.
+    // goes there, as a draw binds it (render.cpp)
     std::shared_ptr<Texture> null;
     for (uint32_t i = 0; i < kMaxTextureSlots && i < k.numTextureSlots; i++) {
-        const bool unbound = i >= bindings.textures.size() || bindings.textures[i] == nullptr;
-        if (k.textures[i].kind != kTexSampled || (!k.textures[i].isNull && !unbound)) continue;
+        if (k.textures[i].kind != kTexSampled || !k.textures[i].isNull) continue;
         if (null == nullptr && (null = queue_.nullTexture(&why)) == nullptr) {
             return fail(std::string("no null texture: ") + why);
         }
@@ -794,7 +796,6 @@ bool CommandBuffer::dispatchAny(const Kernel& k, const uint32_t* groups, const B
         }
         if (withScratch.textures.size() <= i) withScratch.textures.resize(i + 1, nullptr);
         withScratch.textures[i] = null.get();
-        if (!k.textures[i].isNull) withScratch.nullMask |= 1u << i;
     }
     if (null != nullptr) keepAlive(null);
     if (k.pvtmemSize != 0) {

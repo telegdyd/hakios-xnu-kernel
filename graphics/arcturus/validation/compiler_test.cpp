@@ -1173,6 +1173,23 @@ TEST(a_kernel_packing_halves_into_bytes_compiles) {
     if (k == nullptr) std::printf("       %s\n", why.c_str());
 }
 
+// Whether a texture is there is the GPU's to say, by its size: tex_none asks it of a slot the program may leave empty
+// (Portrait's disparityMasks of the person's mask, which was taken for there)
+TEST(whether_a_texture_is_bound_is_asked_of_its_size) {
+    if (!hasCompiler()) {
+        std::printf("       (no compiler in this build: the null texture query did not run)\n");
+        return;
+    }
+    std::vector<uint8_t> bc = bitcodeOf("tex_none");
+    std::string why;
+    auto k = compileAir(bc.data(), bc.size(), &why, {}, 0x07030001);
+    CHECK(k != nullptr);
+    if (!k) { std::printf("       %s\n", why.c_str()); return; }
+    CHECK(k->listing.find("getsize") != std::string::npos);
+    CHECK_EQ(k->kernel.textures[1].kind, uint8_t(kTexSampled));
+    CHECK_EQ(k->kernel.textures[1].isNull, uint8_t(0));
+}
+
 // constant buffers at the top of Metal's table are numbered from 0 for the hardware, and the kernel says which each is
 TEST(a_kernels_constant_buffers_are_numbered_without_gaps) {
     if (!hasCompiler()) return;
