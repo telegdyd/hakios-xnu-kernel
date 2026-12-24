@@ -1408,6 +1408,32 @@ preview_render(id self, SEL sel, void *sample, id input)
 	original_preview_render(self, sel, sample, input);
 }
 
+/*
+ * A movie of 4K at 60 in HDR: its viewfinder shows every other picture. The stabilizer waits for the GPU with each picture, 16.4
+ * of the 16.7 ms there are, behind the turning of the preview's (10 ms in ten bits) and the drawing of the screen; the movie had
+ * 46 of its 60 pictures a second. That movie alone has a preview of its own in ten bits, 1920 x 1080: with the others the
+ * preview is made of the movie's pictures.
+ */
+static void (*original_stitcher_render)(id, SEL, void *, id);
+
+static void
+stitcher_render(id self, SEL sel, void *sample, id input)
+{
+	static double shown;
+	CVPixelBufferRef picture = sample != NULL ? CMSampleBufferGetImageBuffer(sample) : NULL;
+
+	if (picture != NULL && CVPixelBufferGetPixelFormatType(picture) == 'x420' && CVPixelBufferGetWidth(picture) == 1920) {
+		const double at = CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp(sample));
+
+		/* (30 a second and slower are all shown) */
+		if (at > shown && at - shown < 0.025) {
+			return;
+		}
+		shown = at;
+	}
+	original_stitcher_render(self, sel, sample, input);
+}
+
 static void
 camera_init(void)
 {
@@ -1439,6 +1465,9 @@ camera_init(void)
 	}
 
 
+	if (replace("BWPreviewStitcherNode", "renderSampleBuffer:forInput:", "v@:^{}@", (IMP)stitcher_render, &was)) {
+		original_stitcher_render = (void (*)(id, SEL, void *, id))was;
+	}
 	if (replace("BWImageQueueSinkNode", "renderSampleBuffer:forInput:", "v@:^{}@", (IMP)preview_render, &was)) {
 		original_preview_render = (void (*)(id, SEL, void *, id))was;
 	}
