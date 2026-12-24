@@ -2491,7 +2491,9 @@ IOSurfaceRootUserClient::methodRemoveValue(IOExternalMethodArguments * args, con
 		if (key[0] == 0) {
 			OSObject * made = s->values->getObject(kCreationProperties);
 
-			OSSafeRetain(made);
+			if (made != NULL) {
+				made->retain();
+			}
 			s->values->flushCollection();
 			if (made != NULL) {
 				s->values->setObject(kCreationProperties, made);

@@ -89,6 +89,8 @@ enum class PixelFormat : uint32_t {
     // ycbcr_matrix (fixed_frag's fc_has_ycbcr_matrix). The TP's NV12 format reads exactly that. Over a surface alone,
     // and for reading alone.
     kYCbCr8_420_2P = 500,
+    // and 505, the same over an 'x420' or 'xf20' one: ten bits a sample, the upper ones of sixteen (HDR video)
+    kYCbCr10_420_2P = 505,
     // the extended-range formats: 10-bit codes c read as (c - 384) / 510, so -0.75 to 1.25 (CoreVideo's 'w30r', 'w40a',
     // 'b3a8'). The A730 has no such format. Stored as RGBA16Float, which holds every XR value exactly, samples, filters,
     // blends and is written as one, so no shader knows the difference (FormatInfo::extendedRange). CoreAnimation's

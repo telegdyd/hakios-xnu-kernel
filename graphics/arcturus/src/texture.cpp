@@ -100,6 +100,7 @@ constexpr FormatInfo kFormats[] = {
     {PixelFormat::kDepth32FloatStencil8, FMT6_32_FLOAT, 4, WZYX, false, false, kElemFloat, "Depth32Float_Stencil8", true, true},
     // NV12: R8_G8B8_420_UNORM, WZYX (fd6_format_table.c:357): Y in x, Cb in y, Cr in z, and no alpha, so w reads one
     {PixelFormat::kYCbCr8_420_2P, FMT6_R8_G8B8_2PLANE_420_UNORM, 1, WZYX, false, false, kElemFloat, "YCbCr8_420_2P", false, false, true},
+    {PixelFormat::kYCbCr10_420_2P, FMT6_P010, 2, WZYX, false, false, kElemFloat, "YCbCr10_420_2P", false, false, true},
     // ASTC: 16 bytes a block, sampled alone, LDR and sRGB the same storage (fd6_format_table.c:324-337 _T_)
     {PixelFormat::kASTC_4x4_LDR, FMT6_ASTC_4x4, 16, WZYX, true, false, kElemFloat, "ASTC_4x4_LDR", false, false, false, 4, 4},
     {PixelFormat::kEAC_R11Unorm, FMT6_ETC2_R11_UNORM, 8, WZYX, false, false, kElemFloat, "EAC_R11Unorm", false, false, false, 4, 4},
@@ -1369,15 +1370,17 @@ std::shared_ptr<Texture> Texture::wrapSurfacePlane(Gpu& gpu, uint32_t surfaceId,
     return adopt(new Texture(std::move(buffer), desc, info, plane.rowBytes, plane.offset, pitchAlign, surfaceId));
 }
 
-// A '420f' or '420v' surface as one YCbCr8_420_2P texture: plane 0 the luma rows the kernel describes, plane 1 the
+// A '420f' or '420v' surface as one YCbCr8_420_2P texture, an 'x420' or 'xf20' one as YCbCr10_420_2P: plane 0 the luma rows the kernel describes, plane 1 the
 // interleaved CbCr rows at half the size the caller read off the surface. Both must be rows the TP takes from their
 // own addresses (64-byte pitches and starts, as for any linear texture here) and lie inside the surface's memory.
 std::shared_ptr<Texture> Texture::wrapTwoPlanes(std::shared_ptr<Buffer> buffer, const SurfaceInfo& s, const std::string& name, const TextureDesc& desc,
                                                 const FormatInfo* info, const SurfacePlane* chroma, std::string* why) {
-    const uint32_t f420 = 0x34323066u, v420 = 0x34323076u;   // '420f', '420v'
-    if (s.planes != 2 || chroma == nullptr || (s.pixelFormat != f420 && s.pixelFormat != v420)) {
+    const bool ten = info->bytesPerPixel == 2;
+    const uint32_t full = ten ? 0x78663230u : 0x34323066u, video = ten ? 0x78343230u : 0x34323076u;   // 'xf20' or '420f', 'x420' or '420v'
+    const std::string pair = ten ? "'xf20' or 'x420'" : "'420f' or '420v'";
+    if (s.planes != 2 || chroma == nullptr || (s.pixelFormat != full && s.pixelFormat != video)) {
         refuse(why, std::string("a ") + info->name + " texture over " + name + " of " + n(s.planes) + " plane(s) and pixel format " + n(s.pixelFormat) +
-                        (chroma == nullptr ? " with no second plane given" : "") + ": a two-plane '420f' or '420v' surface and its second plane are what it takes");
+                        (chroma == nullptr ? " with no second plane given" : "") + ": a two-plane " + pair + " surface and its second plane are what it takes");
         return nullptr;
     }
     if (desc.usage != kTextureUsageRead || desc.mipLevels != 1) {
@@ -1389,12 +1392,12 @@ std::shared_ptr<Texture> Texture::wrapTwoPlanes(std::shared_ptr<Buffer> buffer, 
         refuse(why, "a " + n(desc.width) + " x " + n(desc.height) + " texture over the " + n(s.width) + " x " + n(s.height) + " " + name);
         return nullptr;
     }
-    const uint64_t cw = (uint64_t(desc.width) + 1) / 2, ch = (uint64_t(desc.height) + 1) / 2;
+    const uint64_t cw = (uint64_t(desc.width) + 1) / 2 * info->bytesPerPixel, ch = (uint64_t(desc.height) + 1) / 2;
     // (the chroma plane's offset is the caller's, any 64-bit value: its end is summed with the overflow seen, not wrapped
     // round to a small number that fits)
     uint64_t chromaEnd = 0;
     const bool chromaWraps = __builtin_add_overflow(chroma->offset, uint64_t(chroma->rowBytes) * ch, &chromaEnd);
-    if (s.rowBytes % 64 != 0 || s.offset % 64 != 0 || s.rowBytes < desc.width || uint64_t(s.offset) + uint64_t(s.rowBytes) * desc.height > s.size ||
+    if (s.rowBytes % 64 != 0 || s.offset % 64 != 0 || s.rowBytes < uint64_t(desc.width) * info->bytesPerPixel || uint64_t(s.offset) + uint64_t(s.rowBytes) * desc.height > s.size ||
         chroma->rowBytes % 64 != 0 || chroma->offset % 64 != 0 || chroma->rowBytes < 2 * cw || chromaWraps || chromaEnd > s.size) {
         refuse(why, name + "'s planes, luma rows of " + n(s.rowBytes) + " bytes from " + n(s.offset) + ", chroma rows of " + n(chroma->rowBytes) + " from " +
                         n(chroma->offset) + ", in its " + n(s.size) + " bytes: each plane wants a pitch and a start that are multiples of 64 bytes, rows that "

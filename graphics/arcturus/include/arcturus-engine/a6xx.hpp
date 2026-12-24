@@ -108,6 +108,7 @@ enum a6xx_format : uint32_t {
     FMT6_32_32_32_FLOAT = 116,     // a6xx.xml.h:129  a float3 attribute
     FMT6_32_32_32_32_FLOAT = 130,  // a6xx.xml.h:133  RGBA32Float
     FMT6_R8_G8B8_2PLANE_420_UNORM = 142,   // a6xx.xml.h:139  NV12: Y and an interleaved CbCr plane at half size (fd6_format_table.c:357-358)
+    FMT6_P010 = 154,                       // a6xx.xml.h  the same of 16-bit samples, the ten bits upmost ('x420')
     FMT6_32_32_32_32_UINT = 131,   // a6xx.xml.h:134  RGBA32Uint
     // vertex attribute formats (render.cpp's kVertexFormats; fd6_format_table.c's V column)
     FMT6_8_SNORM = 4,              // a6xx.xml.h:65

@@ -593,7 +593,8 @@ _Static_assert(sizeof(struct MTLTargetDeviceArch) == 24 && __builtin_offsetof(st
 	BOOL _swizzled;                     /* a swizzled view: _texture is the core's, read through _swizzle */
 	MTLTextureSwizzleChannels _swizzle;
 	void (^_deallocator)(void *, NSUInteger);   /* a no-copy texture's: its caller's bytes are given back at dealloc */
-	int _ycbcr;                         /* a two-plane surface read as RGBA8 converted from it: 0 not, 1 BT.601, 2 BT.709 */
+	int _ycbcr;                         /* a two-plane surface read as RGBA8 converted from it: 0 not, 1 BT.601, 2 BT.709, 3 BT.2020 */
+	BOOL _ycbcrTen;                     /* ... of ten bits a sample, the upper ones of sixteen ('x420'), into RGB10A2 */
 	BOOL _ycbcrFull;                    /* ... '420f' (full range) rather than '420v' (video range) */
 	uint32_t _ycbcrWritten;             /* ... the last GPU submission that wrote the surface when it was converted */
 	arcturus_engine_texture *_planes[2];   /* ... converted by the GPU (-hakiosDrawYCbCr): the surface's two planes, */
@@ -5819,10 +5820,11 @@ hm_publish_springboard_surface_format(IOSurfaceRef surface, MTLPixelFormat forma
 	 * One plane of a surface of several as a plain texture: an R8 view of a '420f' surface's luma, an RG8 one of its
 	 * chroma -- what a kernel writes a frame through (PosterBoard's, over a 1024x2048 '420f': refused as "2 planes" until
 	 * 30.11). The plane where the surface's own description puts it, at the GPU's alignment or refused by name. (The
-	 * private two-plane formats, 500 and 540, below: both planes as one texture, sampled.)
+	 * private two-plane formats, 500 and 540, and of ten bits 505 and 543, below: both planes as one texture, sampled.)
 	 */
+	const BOOL ten = [descriptor pixelFormat] == 505 || [descriptor pixelFormat] == 543;
 	if (IOSurfaceGetPlaneCount(surface) > 1 && plane < IOSurfaceGetPlaneCount(surface) && [descriptor pixelFormat] != 500 &&
-	    [descriptor pixelFormat] != 540) {
+	    [descriptor pixelFormat] != 540 && !ten) {
 		const uint8_t *base = IOSurfaceGetBaseAddress(surface), *at = IOSurfaceGetBaseAddressOfPlane(surface, plane);
 		arcturus_engine_texture *one = base != NULL && at != NULL && at >= base ?
 			arcturus_engine_texture_new_iosurface_plane(_gpu, IOSurfaceGetID(surface), (unsigned)[descriptor pixelFormat],
@@ -5848,17 +5850,18 @@ hm_publish_springboard_surface_format(IOSurfaceRef surface, MTLPixelFormat forma
 		[t hakiosSetIOSurface:surface plane:plane];
 		return t;
 	}
-	if ([descriptor pixelFormat] == 540 && IOSurfaceGetPlaneCount(surface) == 2 && plane == 0 &&
+	if (([descriptor pixelFormat] == 540 || [descriptor pixelFormat] == 543) && IOSurfaceGetPlaneCount(surface) == 2 && plane == 0 &&
 	    (usage & ~(MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView)) == 0) {
 		/* RGB8_420_2P (540) is the planes' own values, R Cr, G Y, B Cb, with no conversion: the texture unit's NV12
 		 * format (YCbCr8_420_2P's, FMT6_R8_G8B8_2PLANE_420_UNORM) returns (Y, Cb, Cr), so 540 is that texture over
 		 * the surface's two planes read through the swizzle (blue, red, green, one). It reads the memory as it is when
 		 * the GPU samples it: a copy made at encode time missed what a kernel had written into the surface's planes
 		 * since (VideoToolbox's transfer in Photos writes its '420f' thumbnails through R8Uint and R32Uint textures
-		 * over plane 0, which moves no seed), and the grid sampled the black it was made from. */
+		 * over plane 0, which moves no seed), and the grid sampled the black it was made from. 543 (RGB10_420_2P) is the
+		 * same over an 'x420' surface, the camera's HDR frames as CMCapture's filters and stabilizer read them. */
 		const uint64_t chromaAt = (uint64_t)((const uint8_t *)IOSurfaceGetBaseAddressOfPlane(surface, 1) -
 						     (const uint8_t *)IOSurfaceGetBaseAddress(surface));
-		arcturus_engine_texture *planes = arcturus_engine_texture_new_iosurface2(_gpu, IOSurfaceGetID(surface), 0, 500, (unsigned)[descriptor width],
+		arcturus_engine_texture *planes = arcturus_engine_texture_new_iosurface2(_gpu, IOSurfaceGetID(surface), 0, ten ? 505 : 500, (unsigned)[descriptor width],
 										    (unsigned)[descriptor height], (unsigned)MTLTextureUsageShaderRead, chromaAt,
 										    (unsigned)IOSurfaceGetBytesPerRowOfPlane(surface, 1));
 		arcturus_engine_texture *swizzled = planes == NULL ? NULL : arcturus_engine_texture_new_swizzled(planes, 4, 2, 3, 1);
@@ -5867,7 +5870,7 @@ hm_publish_springboard_surface_format(IOSurfaceRef surface, MTLPixelFormat forma
 			arcturus_engine_texture_free(planes);   /* (the swizzled texture keeps the memory) */
 		}
 		if (swizzled != NULL) {
-			HM_ONCE("a two-plane YCbCr surface sampled as format 540 is the surface's two planes as one texture, read through "
+			HM_ONCE("a two-plane YCbCr surface sampled as format 540 or 543 is the surface's two planes as one texture, read through "
 				"the swizzle (blue, red, green, one): live, no copy\n");
 			t = [[ArcturusTexture alloc] initWithHakiosDevice:self texture:swizzled descriptor:descriptor usage:MTLTextureUsageShaderRead];
 			[t hakiosSetIOSurface:surface plane:0];
@@ -5875,6 +5878,29 @@ hm_publish_springboard_surface_format(IOSurfaceRef surface, MTLPixelFormat forma
 		}
 		HM_ONCE("a two-plane YCbCr surface sampled as format 540 could not be its planes as they lie (%s): it is read through an "
 			"RGBA8 copy\n", arcturus_engine_error());
+		if (ten) {
+			return hm_refuse_texture([NSString stringWithFormat:@"a ten-bit two-plane surface as format 543: %s", arcturus_engine_error()]);
+		}
+	}
+	if ([descriptor pixelFormat] == 505 && IOSurfaceGetPlaneCount(surface) == 2 && plane == 0) {
+		/* the same as 500 of an HDR picture, always by the GPU: a camera's or a decoder's, new with every frame. What
+		 * it is by its curve (HLG, PQ) stays so: CoreAnimation's shaders take it from there. */
+		const unsigned both = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+		arcturus_engine_texture *drawn = arcturus_engine_texture_new_levels(_gpu, 2, 90, (unsigned)[descriptor width],
+										      (unsigned)[descriptor height], 1, both);
+
+		if (drawn == NULL) {
+			return hm_refuse_texture([NSString stringWithFormat:@"a %lux%lu RGB10A2 copy of a two-plane surface: %s",
+							    (unsigned long)[descriptor width], (unsigned long)[descriptor height], arcturus_engine_error()]);
+		}
+		t = [[ArcturusTexture alloc] initWithHakiosDevice:self texture:drawn descriptor:descriptor usage:MTLTextureUsageShaderRead];
+		if (![t hakiosTakePlanes:surface]) {
+			[t release];
+			return hm_refuse_texture([NSString stringWithFormat:@"the planes of a ten-bit surface: %s", arcturus_engine_error()]);
+		}
+		HM_ONCE("a ten-bit two-plane YCbCr surface sampled as format 505 is converted by the GPU into RGB10A2\n");
+		[t hakiosShadowYCbCr:surface format:[descriptor pixelFormat]];
+		return t;
 	}
 	if (([descriptor pixelFormat] == 500 || [descriptor pixelFormat] == 540) && IOSurfaceGetPlaneCount(surface) == 2 && plane == 0) {
 		/* the private two-plane formats a decoded picture is sampled through, read and never drawn into: 500,
@@ -6645,20 +6671,28 @@ HM_REFUSES_OUT_LOUD
 {
 	CFTypeRef matrix = IOSurfaceCopyValue(surface, CFSTR("IOSurfaceYCbCrMatrix"));
 
-	_ycbcr = 1;
+	_ycbcrTen = format == (MTLPixelFormat)505;
+	_ycbcr = _ycbcrTen ? 3 : 1;             /* (an HDR picture that does not say is BT.2020) */
 	_ycbcrFormat = format;
 	if (matrix != NULL) {
 		if (CFGetTypeID(matrix) == CFStringGetTypeID() && CFStringFind((CFStringRef)matrix, CFSTR("709"), 0).location != kCFNotFound) {
 			_ycbcr = 2;
+		} else if (CFGetTypeID(matrix) == CFStringGetTypeID() && CFStringFind((CFStringRef)matrix, CFSTR("601"), 0).location != kCFNotFound) {
+			_ycbcr = 1;
+		} else if (CFGetTypeID(matrix) == CFStringGetTypeID() && CFStringFind((CFStringRef)matrix, CFSTR("2020"), 0).location != kCFNotFound) {
+			_ycbcr = 3;
 		}
 		CFRelease(matrix);
 	}
-	_ycbcrFull = IOSurfaceGetPixelFormat(surface) != 0x34323076;   /* not '420v' */
+	_ycbcrFull = IOSurfaceGetPixelFormat(surface) != (_ycbcrTen ? 0x78343230 : 0x34323076);   /* not 'x420', '420v' */
 	if (_ycbcrRows != NULL) {
 		/* what -hakiosConvertYCbCr does for each pixel, as rows for (Y, Cb, Cr, 1) */
-		const float kr = _ycbcr == 2 ? 0.2126f : 0.299f, kb = _ycbcr == 2 ? 0.0722f : 0.114f, kg = 1.0f - kr - kb;
-		const float ys = _ycbcrFull ? 1.0f : 255.0f / 219.0f, yo = _ycbcrFull ? 0.0f : -16.0f / 219.0f;
-		const float cs = _ycbcrFull ? 1.0f : 255.0f / 224.0f, co = -128.0f / 255.0f;
+		const float kr = _ycbcr == 3 ? 0.2627f : _ycbcr == 2 ? 0.2126f : 0.299f;
+		const float kb = _ycbcr == 3 ? 0.0593f : _ycbcr == 2 ? 0.0722f : 0.114f, kg = 1.0f - kr - kb;
+		/* (ten bits' 1023 is 65472 of 65535, and 64 to 940 and 64 to 960 of it the video range) */
+		const float whole = _ycbcrTen ? 65535.0f / 65472.0f : 1.0f, most = _ycbcrTen ? 1023.0f : 255.0f, step = _ycbcrTen ? 4.0f : 1.0f;
+		const float ys = whole * (_ycbcrFull ? 1.0f : most / (219.0f * step)), yo = _ycbcrFull ? 0.0f : -16.0f / 219.0f;
+		const float cs = whole * (_ycbcrFull ? 1.0f : most / (224.0f * step)), co = -128.0f * step / most / whole;
 		const float rv = 2.0f * (1.0f - kr) * cs, bu = 2.0f * (1.0f - kb) * cs, gu = -kb * bu / kg, gv = -kr * rv / kg;
 		const float rows[12] = {ys, 0, rv, yo + rv * co, ys, gu, gv, yo + (gu + gv) * co, ys, bu, 0, yo + bu * co};
 
@@ -6689,6 +6723,7 @@ static arcturus_engine_kernel *hm_ycbcr_kernel;
 	}
 	for (size_t p = 0; p < 2; p++) {
 		_planes[p] = arcturus_engine_texture_new_iosurface_plane(gpu, IOSurfaceGetID(surface),
+			IOSurfaceGetBytesPerElementOfPlane(surface, 0) == 2 ? (p == 0 ? (unsigned)MTLPixelFormatR16Unorm : (unsigned)MTLPixelFormatRG16Unorm) :
 			p == 0 ? (unsigned)MTLPixelFormatR8Unorm : (unsigned)MTLPixelFormatRG8Unorm, (unsigned)IOSurfaceGetWidthOfPlane(surface, p),
 			(unsigned)IOSurfaceGetHeightOfPlane(surface, p), (unsigned)MTLTextureUsageShaderRead,
 			(uint64_t)((const uint8_t *)IOSurfaceGetBaseAddressOfPlane(surface, p) - base), (unsigned)IOSurfaceGetBytesPerRowOfPlane(surface, p),
@@ -7053,6 +7088,9 @@ hm_xr_to_surface(OSType layout, const uint8_t *in, size_t texel, uint8_t *p0, ui
 		_shadowSeed = seed;
 		_ycbcrWritten = written;
 		return;
+	}
+	if (_ycbcrTen) {
+		return;         /* (said above; the last picture stays) */
 	}
 	if (IOSurfaceLock(_iosurface, kIOSurfaceLockReadOnly, NULL) != kIOReturnSuccess) {
 		return;

@@ -4174,6 +4174,19 @@ TEST(a_two_plane_surface_is_one_ycbcr_texture) {
             CHECK_EQ(sc.dword[0] & A6XX_TEX_CONST_0_FMT__MASK, c.dword[0] & A6XX_TEX_CONST_0_FMT__MASK);
         }
     }
+    // the same of ten bits over an 'x420' surface: P010, its rows twice as long
+    {
+        r.fake->addSurface(13, 64, 64, 128, 0x78343230u, 0, 2);
+        TextureDesc ten = d;
+        ten.format = PixelFormat::kYCbCr10_420_2P;
+        std::string w;
+        auto x = Texture::wrapSurface(*r.gpu, 13, ten, &w, &chroma);
+        CHECK(x != nullptr);
+        if (x != nullptr) CHECK_EQ((x->sampledDescriptor().dword[0] & A6XX_TEX_CONST_0_FMT__MASK) >> A6XX_TEX_CONST_0_FMT__SHIFT, uint32_t(FMT6_P010));
+        CHECK(Texture::wrapSurface(*r.gpu, 11, ten, &w, &chroma) == nullptr);
+        const Texture::SurfacePlane shortRows{128 * 64, 64};
+        CHECK(Texture::wrapSurface(*r.gpu, 13, ten, &w, &shortRows) == nullptr);
+    }
     // refused: no second plane, a one-plane surface, a usage it does not serve, a chroma plane off the end, a texture
     // of its own memory, and a CPU write
     auto refusedWith = [&](uint32_t id, const TextureDesc& desc, const Texture::SurfacePlane* p, const char* want) {
