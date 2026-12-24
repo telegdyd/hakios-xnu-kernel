@@ -3415,8 +3415,7 @@ movie_layout(struct iris_dec_session *d, const struct hakios_surface_view *v, ui
 		d->lines = iris_align(height, 32u);
 		return;
 	}
-	d->row = !(stride & 127u) && stride <= HAKIOS_IRIS_MAX_STRIDE && movie_direct(v, stride) ? stride :
-	    iris_align(width * (d->bit_depth / 8u), 128u);
+	d->row = !(stride & 127u) && stride <= HAKIOS_IRIS_MAX_STRIDE && movie_direct(v, stride) ? stride : iris_align(width, 128u);
 	d->lines = iris_align(height, 32u);
 }
 

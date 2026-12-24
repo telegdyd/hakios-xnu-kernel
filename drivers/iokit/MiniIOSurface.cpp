@@ -45,6 +45,8 @@ static_assert(offsetof(struct minisurf_shared, attachments) == 0x34, "shared lay
 static_assert(sizeof(struct minisurf_shared) == 0xb8, "shared layout");
 static_assert(sizeof(struct minisurf_result) + 20 * sizeof(struct minisurf_plane) == MINISURF_RESULT_MAX, "result size");
 
+static const char kCreationProperties[] = "CreationProperties";
+
 /* IOConnectCallMethod selectors of IOSurfaceRootUserClient (Darwin 16.5) */
 enum {
 	kSurfaceMethodCreate            = 0,
@@ -1090,8 +1092,16 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 		if (n != NULL) {
 			s->values->setObject("HakiosAskedPixelFormat", n);
 			n->release();
-			s->updateValuesState();
 		}
+	}
+	/*
+	 * kIOSurfaceCreationProperties: every surface has this one value, and nobody expects a surface without any.
+	 * CoreAnimation tone-maps an HDR layer by IOSurfaceCopyAllValues of its surface, NULL when there are none, and looks
+	 * into that unasked: backboardd crashed with the camera's first HDR frame (2026-12-24).
+	 */
+	if (s->values != NULL) {
+		s->values->setObject(kCreationProperties, props);
+		s->updateValuesState();
 	}
 	sh->pixelSizeCasting = (uint8_t) dictNumber(props, "IOSurfacePixelSizeCastingAllowed", 1);
 	sh->displayable = 1;
@@ -2479,7 +2489,14 @@ IOSurfaceRootUserClient::methodRemoveValue(IOExternalMethodArguments * args, con
 		const char * key = (const char *) in + VALUE_HEADER;
 
 		if (key[0] == 0) {
+			OSObject * made = s->values->getObject(kCreationProperties);
+
+			OSSafeRetain(made);
 			s->values->flushCollection();
+			if (made != NULL) {
+				s->values->setObject(kCreationProperties, made);
+			}
+			OSSafeReleaseNULL(made);
 		} else {
 			s->values->removeObject(key);
 		}
