@@ -1173,6 +1173,25 @@ TEST(a_kernel_packing_halves_into_bytes_compiles) {
     if (k == nullptr) std::printf("       %s\n", why.c_str());
 }
 
+// constant buffers at the top of Metal's table are numbered from 0 for the hardware, and the kernel says which each is
+TEST(a_kernels_constant_buffers_are_numbered_without_gaps) {
+    if (!hasCompiler()) return;
+    std::vector<uint8_t> bc = bitcodeOf("high_ubo_id");
+    CHECK(!bc.empty());
+    if (bc.empty()) return;
+    std::string why;
+    auto k = compileAir(bc.data(), bc.size(), &why, {});
+    CHECK(k != nullptr);
+    if (k == nullptr) {
+        std::printf("       %s\n", why.c_str());
+        return;
+    }
+    CHECK_EQ(k->kernel.numUbos, 3u);
+    CHECK_EQ(k->kernel.bufferOfUbo(0), 28u);
+    CHECK_EQ(k->kernel.bufferOfUbo(1), 29u);
+    CHECK_EQ(k->kernel.bufferOfUbo(2), 30u);
+}
+
 // a buffer the kernel only reads is told from one it writes, whatever the function constant that closes the read says:
 // the dispatch takes it unbound (compute.cpp), as Espresso's convolutions without a bias leave it
 TEST(a_kernel_says_which_of_its_buffers_it_only_reads) {

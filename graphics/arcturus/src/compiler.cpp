@@ -386,6 +386,7 @@ struct Translation {
     uint32_t* bin = nullptr;              // the assembled binary (ralloc'd under the variant)
     uint8_t fbTargets[kMaxTextureSlots] = {};   // lowerFbRead's slots: n + 1 where colour attachment n is read
     uint32_t fbSamples = 1;               // the samples of the targets those slots read (compileStage's FB_SAMPLES)
+    uint8_t uboBuffer[32] = {};           // packUbos: Kernel::uboBuffer
     Translation() = default;
     Translation(const Translation&) = delete;
     Translation& operator=(const Translation&) = delete;
@@ -1074,6 +1075,59 @@ bool lowerIboToBindless(nir_builder* b, nir_intrinsic_instr* intr, void* data) {
     return true;
 }
 
+// A compute kernel's constant buffers numbered 0, 1, 2 ... in the order of their Metal indices, UBO_BUFFER saying which each
+// is (Kernel::uboBuffer). On the A730 an ldc through one of the high descriptors of the non-bindless table reads zeros: MPS
+// has a convolution's biases, weights and parameters at [[buffer(28)]] to 30, and every convolution of every network came
+// out as zeros, its parameters pushed and right. Nothing else had an index above 11. Left alone where an index is
+// not a constant or is past the table.
+void packUbos(nir_shader* nir, uint8_t uboBuffer[32]) {
+    struct Uses {
+        uint32_t used = 0;
+        bool known = true;
+        uint8_t place[32] = {};
+    } uses;
+    auto source = [](nir_intrinsic_instr* intr) -> nir_src* {
+        switch (intr->intrinsic) {
+        case nir_intrinsic_load_ubo: case nir_intrinsic_load_ubo_vec4: case nir_intrinsic_get_ubo_size:
+            return &intr->src[0];
+        default:
+            return nullptr;
+        }
+    };
+    nir_foreach_function_impl(impl, nir) {
+        nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+                if (instr->type != nir_instr_type_intrinsic) continue;
+                nir_src* s = source(nir_instr_as_intrinsic(instr));
+                if (s == nullptr) continue;
+                if (!nir_src_is_const(*s) || nir_src_as_uint(*s) >= 32) uses.known = false;
+                else uses.used |= 1u << nir_src_as_uint(*s);
+            }
+        }
+    }
+    if (!uses.known || uses.used == 0 || (uses.used & (uses.used + 1)) == 0) return;   // (none, or without a gap already)
+    uint32_t n = 0;
+    for (uint32_t u = 0; u < 32; u++) {
+        if (((uses.used >> u) & 1) == 0) continue;
+        uses.place[u] = uint8_t(n);
+        uboBuffer[n++] = uint8_t(u + 1);
+    }
+    nir_foreach_function_impl(impl, nir) {
+        nir_builder b = nir_builder_create(impl);
+        nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+                if (instr->type != nir_instr_type_intrinsic) continue;
+                nir_src* s = source(nir_instr_as_intrinsic(instr));
+                if (s == nullptr) continue;
+                b.cursor = nir_before_instr(instr);
+                nir_src_rewrite(s, nir_imm_int(&b, uses.place[nir_src_as_uint(*s)]));
+            }
+        }
+        nir_metadata_preserve(impl, nir_metadata_control_flow);
+    }
+    nir->info.num_ubos = uint8_t(n);
+}
+
 bool lowerHalfDerivative(nir_builder* b, nir_intrinsic_instr* intr, void*) {
     switch (intr->intrinsic) {
     case nir_intrinsic_ddx: case nir_intrinsic_ddx_fine: case nir_intrinsic_ddx_coarse:
@@ -1239,6 +1293,7 @@ bool compileVariant(Translation& t, PassOrder order, std::string* why) {
     if (order == PassOrder::kCompute) {
         nir_lower_io(nir, nir_variable_mode(nir_var_shader_in | nir_var_shader_out), ir3_glsl_type_size,
                      nir_lower_io_use_interpolated_input_intrinsics);
+        packUbos(nir, t.uboBuffer);
     }
     ir3_shader_nir_options nirOptions{};
     nir_shader_intrinsics_pass(nir, lowerHalfDerivative, nir_metadata_control_flow, nullptr);
@@ -1432,6 +1487,7 @@ bool fillKernel(Translation& t, const KernelHome& out, uint32_t highestSampler, 
                                    ? int32_t(cs->allocs.consts[IR3_CONST_ALLOC_DRIVER_PARAMS].offset_vec4)
                                    : -1;
     k.numUbos = cs->num_ubos;
+    memcpy(k.uboBuffer, t.uboBuffer, sizeof(k.uboBuffer));
     k.numSsbos = v->num_ssbos;
     k.ssboUndeclared = 0;
     k.ssboReadOnly = 0;

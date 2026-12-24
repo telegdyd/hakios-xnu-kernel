@@ -180,6 +180,10 @@ struct Kernel {
     // constants close the read leaves such a buffer unbound (a convolution without a bias), and that is no refusal
     // either: the hole descriptor reads as zeros. A buffer the kernel writes is still refused when nothing is bound.
     uint32_t ssboReadOnly = 0;
+    // The constant buffer UBO n is: [[buffer(uboBuffer[n] - 1)]], or n itself where it is 0. A compute kernel's are
+    // numbered without gaps (compiler.cpp: packUbos).
+    uint8_t uboBuffer[32] = {};
+    uint32_t bufferOfUbo(uint32_t n) const { return n < 32 && uboBuffer[n] != 0 ? uboBuffer[n] - 1u : n; }
 };
 
 } // namespace arcturus::engine
