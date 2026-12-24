@@ -1306,7 +1306,11 @@ void passStart(pm4::Stream& stream, uint32_t W, uint32_t H, uint64_t table, cons
         // A pass with draws: freedreno's A7XX batch start and sysmem pass begin, as it wrote them for FD730
         // (gen7.cpp; device-info/2026-11-08-initial/metal-a730-draw/tri.txt). RB_CCU_CNTL2 is batchStart's.
         if (o.batchStart) crumb(stream, kTraceGen7Start);
-        if (o.batchStart) gen7::drawStatic(stream, table + kTableBorderColorAt, gA730Trace);
+        if (o.batchStart) {
+            uint32_t ccu = o.gen7FastClear ? 0u : A6XX_RB_CCU_CNTL_GMEM_FAST_CLEAR_DISABLE;
+            if (o.gen7ConcurrentResolve) ccu |= A6XX_RB_CCU_CNTL_CONCURRENT_RESOLVE;
+            gen7::drawStatic(stream, table + kTableBorderColorAt, gA730Trace, ccu);
+        }
         if (o.batchStart) crumb(stream, kTraceBatchStart);
         if (o.passBegin) {
             gen7::sysmemPassBegin(stream, W, H);
@@ -5444,7 +5448,11 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
     // Rewriting equal state can trigger work on gen7 (early preambles among it). The A6xx shadow does not model
     // those side effects: A730 probe 9r corrupts its joined draws with deduplication, and is exact without it.
     // Keep every draw's state until the gen7 shadow has its own hardware validation.
-    if (a730) options.dedupRegs = false;
+    if (a730) {
+        options.dedupRegs = false;
+        if (gmemOff_ & (1u << 26)) options.gen7FastClear = true;
+        if (gmemOff_ & (1u << 27)) options.gen7ConcurrentResolve = true;
+    }
     const bool cheap = cheapBreaks() && options.batchStart && options.ccuCntl && !options.ccuConcurrentResolve &&
                        !options.tailTimestampBit && options.tailCcuFlush && options.tailDepthFlush &&
                        options.tailCacheFlush && !options.tailRbDone;

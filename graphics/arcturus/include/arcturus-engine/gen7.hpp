@@ -178,8 +178,9 @@ void batchStart(pm4::Stream& stream);
 void raw(pm4::Stream& stream, uint32_t a7xxOffset, uint32_t value);
 // What a 3D pass needs after batchStart: fd6_emit_static_regs(A7XX)'s non-magic part, the VFD fetch sizes zeroed,
 // the border colour bases, the A7XX-only tables
-// (TRACE: render::setA730Trace's address, for its steps 13-15; 0 for none)
-void drawStatic(pm4::Stream& stream, uint64_t borderColors, uint64_t trace = 0);
+// (TRACE: render::setA730Trace's address, for its steps 13-15; 0 for none; CCU_CNTL: RB_CCU_CNTL static half)
+void drawStatic(pm4::Stream& stream, uint64_t borderColors, uint64_t trace = 0,
+                uint32_t ccuCntl = a6xx::A6XX_RB_CCU_CNTL_GMEM_FAST_CLEAR_DISABLE);
 // A sysmem pass's begin over a W x H window (fd6_emit_sysmem_prep, A7XX)
 void sysmemPassBegin(pm4::Stream& stream, uint32_t W, uint32_t H);
 void event(pm4::Stream& stream, a6xx::vgt_event_type event, uint64_t address = 0, uint32_t value = 0, bool write = false);
