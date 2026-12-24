@@ -1934,9 +1934,14 @@ HM_REFUSES_OUT_LOUD
 	_used += size;
 	return resource;
 }
+/* (what is in it is not said by Metal: MPS has its scratch memory here, one buffer for each step, and having it zeroed was a
+ * sixth of what Portrait's blur took of the processor) */
 - (id)newBufferWithLength:(NSUInteger)length options:(MTLResourceOptions)options
 {
-	return [self hakiosCounted:[_device newBufferWithLength:length options:options]];
+	arcturus_engine_buffer *memory = arcturus_engine_buffer_new_as_is([(ArcturusDevice *)_device hakiosDevice], length);
+
+	(void)options;
+	return memory == NULL ? nil : [self hakiosCounted:[[ArcturusBuffer alloc] initWithHakiosDevice:(ArcturusDevice *)_device memory:memory]];
 }
 - (id)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor
 {
@@ -5737,22 +5742,6 @@ hm_publish_springboard_surface_format(IOSurfaceRef surface, MTLPixelFormat forma
  * surface's own pixels (arcturus-engine asks the kernel for the surface's memory as a GPU buffer), so drawing into it is
  * drawing into what the compositor reads. A refusal here is LOUD and named, never a quiet nil: the earlier plug-in's
  * nil became a drawable with a nil texture that CoreAnimation asserted on somewhere else. */
-/* whether this program has had six pictures of two planes converted within a second: it shows or works on a video */
-static BOOL hm_ycbcr_often(void)
-{
-	static double last[6];
-	static unsigned at;
-	static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
-	const double now = hm_now();
-
-	pthread_mutex_lock(&lock);
-	const BOOL often = last[at] != 0 && now - last[at] < 1;
-	last[at] = now;
-	at = (at + 1) % 6;
-	pthread_mutex_unlock(&lock);
-	return often;
-}
-
 /* A second and a half on, the surfaces kept open for this program let go of if it has stopped using them, and so on until all are */
 static void hm_surfaces_later(arcturus_engine_device *gpu)
 {
@@ -5986,11 +5975,11 @@ static void hm_surfaces_later(arcturus_engine_device *gpu)
 		 * and only ever written through replace, and SpringBoard's heavy frames read a 1105x1160 one most after the
 		 * wallpaper) */
 		/* A surface the GPU writes (the camera's preview, out of cameracaptured's filters) is a video: converted anew
-		 * for every frame, by the GPU too, into plain rows (no kernel stores into a compressed texture here). So are
-		 * those of a program that has one converted after the other, whoever writes them (the camera's own pictures, read
-		 * by Portrait's blur: the processor took 15 ms for each). */
+		 * for every frame, by the GPU too, into plain rows (no kernel stores into a compressed texture here). So is any of
+		 * another program's than the window server, which has photographs that stay (the camera's own pictures, read by
+		 * Portrait's blur: the processor took 15 ms for each, and one texture is made for each of a pool's surfaces). */
 		if ([descriptor pixelFormat] == 500 &&
-		    (hm_ycbcr_often() || arcturus_engine_surface_written(_gpu, IOSurfaceGetID(surface)) != 0)) {
+		    (!hm_window_server() || arcturus_engine_surface_written(_gpu, IOSurfaceGetID(surface)) != 0)) {
 			const unsigned both = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
 			arcturus_engine_texture *drawn = arcturus_engine_texture_new_levels(_gpu, 2, 70, (unsigned)[descriptor width],
 											      (unsigned)[descriptor height], 1, both);

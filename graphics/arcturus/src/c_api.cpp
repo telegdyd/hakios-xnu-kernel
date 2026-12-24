@@ -441,14 +441,14 @@ unsigned arcturus_engine_kernel_execution_width(arcturus_engine_kernel* k) { ret
 unsigned arcturus_engine_kernel_threadgroup_memory(arcturus_engine_kernel* k) { return k->kernel->threadgroupBytes; }
 unsigned arcturus_engine_kernel_imageblock_data_size(arcturus_engine_kernel* k) { return k->kernel->imageblockDataSize; }
 
-arcturus_engine_buffer* arcturus_engine_buffer_new(arcturus_engine_device* d, uint64_t length) {
+static arcturus_engine_buffer* bufferOf(arcturus_engine_device* d, uint64_t length, bool zeroed) {
     std::string why;
     const uint64_t logical = length ? length : 1;
     if (logical > UINT64_MAX - 63) { failed("buffer length overflows its constant-load padding"); return nullptr; }
     // ir3 pushes constants in 64-byte ranges, even for a 16-byte float4 at the end of a larger buffer. Keep Metal's
     // logical length, but reserve a tail beyond it: rounding the logical length alone leaves an aligned buffer's
     // final binding with no padding. The backing is all 0 (newZeroedBuffer) and Gpu::newBo rounds it to whole pages.
-    auto b = newZeroedBuffer(*d->gpu, logical, &why, logical + 63);
+    auto b = zeroed ? newZeroedBuffer(*d->gpu, logical, &why, logical + 63) : newBuffer(*d->gpu, logical, &why, logical + 63);
     if (b == nullptr) {
         failed(why);
         return nullptr;
@@ -457,6 +457,10 @@ arcturus_engine_buffer* arcturus_engine_buffer_new(arcturus_engine_device* d, ui
     r->buffer = std::move(b);
     return r;
 }
+
+arcturus_engine_buffer* arcturus_engine_buffer_new(arcturus_engine_device* d, uint64_t length) { return bufferOf(d, length, true); }
+
+arcturus_engine_buffer* arcturus_engine_buffer_new_as_is(arcturus_engine_device* d, uint64_t length) { return bufferOf(d, length, false); }
 
 arcturus_engine_buffer* arcturus_engine_buffer_new_iosurface(arcturus_engine_device* d, unsigned surfaceId) {
     std::string why;

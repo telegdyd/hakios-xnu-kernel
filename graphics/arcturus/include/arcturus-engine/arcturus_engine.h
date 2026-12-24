@@ -76,6 +76,8 @@ uint64_t arcturus_engine_gpu_id(arcturus_engine_device *device);
 int arcturus_engine_has_compiler(void);
 
 arcturus_engine_buffer *arcturus_engine_buffer_new(arcturus_engine_device *device, uint64_t length);
+/* ... with whatever this program had in that memory before: a heap's */
+arcturus_engine_buffer *arcturus_engine_buffer_new_as_is(arcturus_engine_device *device, uint64_t length);
 /* -newBufferWithIOSurface: -- a buffer that is IOSurface SURFACE_ID's memory, every plane of it (the kernel's surface buffer,
  * as arcturus_engine_texture_new_iosurface has it). NULL with the reason. */
 arcturus_engine_buffer *arcturus_engine_buffer_new_iosurface(arcturus_engine_device *device, unsigned surface_id);
