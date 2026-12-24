@@ -6208,12 +6208,14 @@ TEST(a_surface_reads_in_the_formats_of_its_fourccs_size) {
     Rig r;
     r.fake->addSurface(8, 64, 64, 128, 0x4c303068u);   // 'L00h'
     r.fake->addSurface(9, 64, 64, 256, 0x41424344u);   // 'ABCD', not a format
+    r.fake->addSurface(10, 64, 64, 128, 0x68646973u);  // 'hdis': how near, a half
     TextureDesc d;
     d.format = PixelFormat::kR16Float;
     d.width = d.height = 64;
     d.usage = kTextureUsageRead;
     std::string why;
     CHECK(Texture::wrapSurface(*r.gpu, 8, d, &why) != nullptr);
+    CHECK(Texture::wrapSurface(*r.gpu, 10, d, &why) != nullptr);
     TextureDesc four = d;
     four.format = PixelFormat::kRGBA8Unorm;
     CHECK(Texture::wrapSurface(*r.gpu, 8, four, &why) == nullptr);

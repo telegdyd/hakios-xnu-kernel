@@ -1288,6 +1288,9 @@ std::shared_ptr<Texture> Texture::wrapSurface(Gpu& gpu, uint32_t surfaceId, cons
         {0x41303038u, 1},   // 'A008': alpha alone (Weather's sky masks, which backboardd reads as A8Unorm)
         {0x4c303068u, 2},   // 'L00h': one half
         {0x4c303066u, 4},   // 'L00f': one float
+        {0x68646973u, 2}, {0x68646570u, 2},   // 'hdis', 'hdep': how near or far, a half (Portrait's blur reads and writes them)
+        {0x66646973u, 4}, {0x66646570u, 4},   // 'fdis', 'fdep': ... a float
+        {0x31312e35u, 2}, {0x31332e33u, 2},   // '11.5', '13.3': ... in fixed point
         {0x32433068u, 4},   // '2C0h': two halves
         {0x32433066u, 8},   // '2C0f': two floats
         {0x52476841u, 8},   // 'RGhA': four halves
