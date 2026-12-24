@@ -4,7 +4,7 @@
  *
  * Registers hardware-accelerated 'hvc1' (frame + tiled HEIC) and 'avc1' (frame) decoders via
  * VTRegisterVideoDecoderWithInfo with higher rating than Apple's software decoders. Unsupported streams
- * (e.g. 10-bit HDR, > 4096 px, monochrome or 4:2:2/4:4:4 profiles, or a second concurrent session when Iris2 is
+ * (e.g. > 4096 px, monochrome or 4:2:2/4:4:4 profiles, or a second concurrent session when Iris2 is
  * busy) fall back cleanly to Apple's software decoders (VCPHEVC / H264SW), and so does a session whose first access
  * unit Iris2 refuses.
  */
@@ -302,9 +302,23 @@ extract_extradata(CMVideoFormatDescriptionRef fmt, uint32_t codec, uint8_t **out
 	return true;
 }
 
-static bool
-is_8bit_format(CMVideoFormatDescriptionRef fmt)
+/* A stream's bits a sample, as its hvcC says it. */
+static unsigned
+hevc_depth(CMVideoFormatDescriptionRef fmt)
 {
+	CFDictionaryRef atoms = CMFormatDescriptionGetExtension(fmt, kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms);
+	CFDataRef cfg = atoms && CFGetTypeID(atoms) == CFDictionaryGetTypeID() ? CFDictionaryGetValue(atoms, CFSTR("hvcC")) : NULL;
+
+	return cfg && CFGetTypeID(cfg) == CFDataGetTypeID() && CFDataGetLength(cfg) >= 23 ? (CFDataGetBytePtr(cfg)[17] & 7u) + 8u : 8u;
+}
+
+/* Eight bits, or HEVC's ten (HDR movies): what Iris2 gives as NV12 and P010. An HEIC's tiles are of eight. */
+static bool
+is_known_format(CMVideoFormatDescriptionRef fmt)
+{
+	if (CMFormatDescriptionGetMediaSubType(fmt) == kCMVideoCodecType_HEVC && hevc_depth(fmt) == 10) {
+		return true;
+	}
 	CFNumberRef bpc = CMFormatDescriptionGetExtension(fmt, CFSTR("BitsPerComponent"));
 	if (bpc && CFGetTypeID(bpc) == CFNumberGetTypeID()) {
 		int v = 8;
@@ -323,7 +337,7 @@ is_8bit_format(CMVideoFormatDescriptionRef fmt)
 }
 
 /*
- * Iris2 decodes 8-bit 4:2:0 HEVC (Main, Main 10, Main Still Picture) and H.264 Baseline, Main and High. Anything else,
+ * Iris2 decodes 4:2:0 HEVC of 8 and 10 bits (Main, Main 10, Main Still Picture) and H.264 Baseline, Main and High. Anything else,
  * such as the monochrome Range Extensions stream an HEIC keeps its alpha in, the firmware refuses
  * (H265_SPS_UNSUPPORTED_PROFILE): those go to the software decoder before a session is opened.
  */
@@ -351,7 +365,7 @@ iris_supports_stream(CMVideoFormatDescriptionRef fmt, uint32_t codec, char *why,
 		unsigned chroma = b[16] & 3u, depth_y = (b[17] & 7u) + 8u, depth_c = (b[18] & 7u) + 8u;
 		/* general_profile_compatibility_flag[j] is bit 31 - j */
 		bool main_family = (profile >= 1 && profile <= 3) || (compat & (7u << 28)) != 0;
-		if (!main_family || chroma != 1 || depth_y != 8 || depth_c != 8) {
+		if (!main_family || chroma != 1 || depth_y != depth_c || (depth_y != 8 && depth_y != 10)) {
 			snprintf(why, why_len, "HEVC profile %u chroma %u depth %u/%u", profile, chroma, depth_y, depth_c);
 			return false;
 		}
@@ -372,7 +386,9 @@ static void
 configure_pixel_attrs(struct dec_session *s, CMVideoFormatDescriptionRef fmt)
 {
 	CFBooleanRef full = CMFormatDescriptionGetExtension(fmt, kCMFormatDescriptionExtension_FullRangeVideo);
-	s->pixel_fmt = (full == kCFBooleanTrue) ?
+	const bool ten = CMFormatDescriptionGetMediaSubType(fmt) == kCMVideoCodecType_HEVC && hevc_depth(fmt) == 10;
+	s->pixel_fmt = ten ? (full == kCFBooleanTrue ? kCVPixelFormatType_420YpCbCr10BiPlanarFullRange :
+	    kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange) : (full == kCFBooleanTrue) ?
 	    kCVPixelFormatType_420YpCbCr8BiPlanarFullRange :
 	    kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
 	CFTypeRef p = CMFormatDescriptionGetExtension(fmt, kCMFormatDescriptionExtension_ColorPrimaries);
@@ -407,6 +423,17 @@ configure_pixel_attrs(struct dec_session *s, CMVideoFormatDescriptionRef fmt)
 	}
 }
 
+/* two planes of as many bits as the stream's */
+static bool
+fits_stream(const struct dec_session *s, OSType format)
+{
+	const bool ten = s->pixel_fmt == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange ||
+	    s->pixel_fmt == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange;
+
+	return ten ? format == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange || format == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange :
+	    format == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange || format == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange;
+}
+
 static CVPixelBufferRef
 alloc_pixel_buffer(struct dec_session *s, uint32_t w, uint32_t h)
 {
@@ -416,8 +443,7 @@ alloc_pixel_buffer(struct dec_session *s, uint32_t w, uint32_t h)
 		if (pool && CVPixelBufferPoolCreatePixelBuffer(NULL, pool, &pb) == kCVReturnSuccess && pb) {
 			if (CVPixelBufferGetWidth(pb) == w && CVPixelBufferGetHeight(pb) == h &&
 			    CVPixelBufferGetPlaneCount(pb) == 2 &&
-			    (CVPixelBufferGetPixelFormatType(pb) == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ||
-			     CVPixelBufferGetPixelFormatType(pb) == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange)) {
+			    fits_stream(s, CVPixelBufferGetPixelFormatType(pb))) {
 				goto attach;
 			}
 			CFRelease(pb);
@@ -542,7 +568,7 @@ open_iris_session(struct dec_session *s, CMVideoFormatDescriptionRef fmt, bool i
 {
 	CMVideoDimensions dim = CMVideoFormatDescriptionGetDimensions(fmt);
 	if (dim.width < 16 || dim.height < 16 || dim.width > (int)HAKIOS_IRIS_DEC_MAX_DIM ||
-	    dim.height > (int)HAKIOS_IRIS_DEC_MAX_DIM || !is_8bit_format(fmt)) {
+	    dim.height > (int)HAKIOS_IRIS_DEC_MAX_DIM || !is_known_format(fmt) || (is_tile && hevc_depth(fmt) != 8)) {
 		return false;
 	}
 	char why[64];
@@ -641,14 +667,12 @@ avc_begin(void *dec, void *vt_session, CMVideoFormatDescriptionRef fmt)
 }
 
 static bool
-is_usable_nv12_pb(CVPixelBufferRef pb, uint32_t w, uint32_t h)
+is_usable_pb(const struct dec_session *s, CVPixelBufferRef pb, uint32_t w, uint32_t h)
 {
 	if (!pb || CFGetTypeID(pb) != CVPixelBufferGetTypeID()) {
 		return false;
 	}
-	OSType fmt = CVPixelBufferGetPixelFormatType(pb);
-	return (fmt == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ||
-	        fmt == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange) &&
+	return fits_stream(s, CVPixelBufferGetPixelFormatType(pb)) &&
 	       CVPixelBufferGetPlaneCount(pb) == 2 &&
 	       CVPixelBufferGetWidth(pb) >= w && CVPixelBufferGetHeight(pb) >= h;
 }
@@ -694,7 +718,7 @@ iris_decode_one(struct dec_session *s, void *request, CMSampleBufferRef sample,
 
 	CVPixelBufferRef pb = NULL;
 	bool own_pb = false;
-	if (dst_pb && is_usable_nv12_pb(dst_pb, s->width, s->height)) {
+	if (dst_pb && is_usable_pb(s, dst_pb, s->width, s->height)) {
 		pb = dst_pb;
 	} else {
 		pb = alloc_pixel_buffer(s, s->width, s->height);
@@ -917,7 +941,7 @@ iris_can_accept_hevc(void *dec, CMVideoFormatDescriptionRef fmt)
 	}
 	CMVideoDimensions dim = CMVideoFormatDescriptionGetDimensions(fmt);
 	bool ok = CMFormatDescriptionGetMediaSubType(fmt) == kCMVideoCodecType_HEVC &&
-	    (uint32_t)dim.width == s->width && (uint32_t)dim.height == s->height && is_8bit_format(fmt);
+	    (uint32_t)dim.width == s->width && (uint32_t)dim.height == s->height && is_known_format(fmt);
 	pthread_mutex_unlock(&g_lock);
 	return ok ? noErr : VT_ERR_NOT_AVAILABLE;
 }
@@ -933,7 +957,7 @@ iris_can_accept_avc(void *dec, CMVideoFormatDescriptionRef fmt)
 	}
 	CMVideoDimensions dim = CMVideoFormatDescriptionGetDimensions(fmt);
 	bool ok = CMFormatDescriptionGetMediaSubType(fmt) == kCMVideoCodecType_H264 &&
-	    (uint32_t)dim.width == s->width && (uint32_t)dim.height == s->height && is_8bit_format(fmt);
+	    (uint32_t)dim.width == s->width && (uint32_t)dim.height == s->height && is_known_format(fmt);
 	pthread_mutex_unlock(&g_lock);
 	return ok ? noErr : VT_ERR_NOT_AVAILABLE;
 }

@@ -765,6 +765,22 @@ output_index(CFStringRef name)
 	return -1;
 }
 
+/* whether the graph's buffers for an output are HDR's */
+static bool
+output_is_hdr(const struct output *out)
+{
+	CFTypeRef pool = out->config != NULL ? CFDictionaryGetValue(out->config, CFSTR("BufferPool")) : NULL;
+	CFDictionaryRef made = pool != NULL && CFGetTypeID(pool) == CVPixelBufferPoolGetTypeID() ?
+	    CVPixelBufferPoolGetPixelBufferAttributes((CVPixelBufferPoolRef)pool) : NULL;
+	CFTypeRef format = made != NULL ? CFDictionaryGetValue(made, kCVPixelBufferPixelFormatTypeKey) : NULL;
+	int32_t is = 0;
+
+	if (format != NULL && CFGetTypeID(format) == CFArrayGetTypeID() && CFArrayGetCount(format) != 0) {
+		format = CFArrayGetValueAtIndex(format, 0);
+	}
+	return format != NULL && CFGetTypeID(format) == CFNumberGetTypeID() && CFNumberGetValue(format, kCFNumberSInt32Type, &is) && is == PF_X420;
+}
+
 static OSStatus
 stream_copy_property(CMBaseObjectRef o, CFStringRef key, CFAllocatorRef allocator, void *out)
 {
@@ -852,18 +868,25 @@ stream_copy_property(CMBaseObjectRef o, CFStringRef key, CFAllocatorRef allocato
 		 * 11's 12 MP format uses packed 10-bit stills), and with no entry for it every start of the
 		 * session failed there (BWMultiStreamCameraSourceNode.m:15630, err -12780: some 160 tries a
 		 * run, the preview black, no photograph): H10ISP gives an entry for every output, as here --
-		 * the attachments this stream's buffers carry (see deliver()), its only colour space.
+		 * the attachments this stream's buffers carry (see hand_over()).
 		 */
 		CFMutableDictionaryRef all = (CFMutableDictionaryRef)new_dict();
 		const void *keys[] = { kCVImageBufferColorPrimariesKey, kCVImageBufferYCbCrMatrixKey, kCVImageBufferTransferFunctionKey };
 		const void *values[] = { kCVImageBufferColorPrimaries_ITU_R_709_2, kCVImageBufferYCbCrMatrix_ITU_R_601_4,
 					 kCVImageBufferTransferFunction_ITU_R_709_2 };
+		const void *hdr[] = { kCVImageBufferColorPrimaries_ITU_R_2020, kCVImageBufferYCbCrMatrix_ITU_R_2020,
+				      kCVImageBufferTransferFunction_ITU_R_2100_HLG };
 		CFDictionaryRef one = CFDictionaryCreate(NULL, keys, values, 3, &kCFTypeDictionaryKeyCallBacks,
 		    &kCFTypeDictionaryValueCallBacks);
+		CFDictionaryRef wide = CFDictionaryCreate(NULL, keys, hdr, 3, &kCFTypeDictionaryKeyCallBacks,
+		    &kCFTypeDictionaryValueCallBacks);
 
+		pthread_mutex_lock(&s->lock);
 		for (int i = 0; i < OUTPUTS; i++) {
-			put(all, output_names[i], CFRetain(one));
+			put(all, output_names[i], CFRetain(output_is_hdr(&s->out[i]) ? wide : one));
 		}
+		pthread_mutex_unlock(&s->lock);
+		CFRelease(wide);
 		put(all, "IntermediateTap", CFRetain(one));
 		CFRelease(one);
 		value = all;
@@ -894,6 +917,8 @@ stream_copy_property(CMBaseObjectRef o, CFStringRef key, CFAllocatorRef allocato
 	} else if (key_is(key, "ZoomFactor")) {
 		value = number_f(s->zoom);
 	} else if (key_is(key, "SupportedColorSpaces")) {
+		/* (4 would be HDR video's BT.2020 as it is, but with two of them every video's frames are held to an iPhone's:
+		 * BT.709's matrix, for one. inject_capture.c, hdr_colour(), says it for HDR alone) */
 		CFNumberRef srgb = number_i(0);
 
 		value = CFArrayCreate(NULL, (const void **)&srgb, 1, &kCFTypeArrayCallBacks);

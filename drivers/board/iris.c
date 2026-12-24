@@ -2123,7 +2123,7 @@ iris_align(uint32_t v, uint32_t a)
 }
 
 static void
-dec_calc_sizes(uint32_t codec, uint32_t w, uint32_t h, uint32_t min_out, struct iris_dec_sizes *s)
+dec_calc_sizes(uint32_t codec, uint32_t w, uint32_t h, uint32_t min_out, bool ten, struct iris_dec_sizes *s)
 {
 	const uint32_t pipes = 4u;
 	const uint32_t delay = 2u;
@@ -2239,10 +2239,18 @@ dec_calc_sizes(uint32_t codec, uint32_t w, uint32_t h, uint32_t min_out, struct 
 	uint32_t uv_sz = iris_align(ubwc_y_stride * ubwc_uv_scl, 4096u);
 	uint32_t ym_sz = iris_align(y_meta_stride * y_meta_scl, 4096u);
 	uint32_t uvm_sz = iris_align(uv_meta_stride * uv_meta_scl, 4096u);
+	if (ten) {
+		/* TP10 UBWC: three samples in four bytes, tiles of 48 by 4 */
+		ubwc_y_stride = iris_align(iris_align(w, 192u) * 4u / 3u, 256u);
+		y_sz = iris_align(ubwc_y_stride * ubwc_y_scl, 4096u);
+		uv_sz = iris_align(ubwc_y_stride * ubwc_uv_scl, 4096u);
+		ym_sz = iris_align(iris_align((w + 47u) / 48u, 64u) * iris_align((h + 3u) / 4u, 16u), 4096u);
+		uvm_sz = iris_align(iris_align((((w + 1u) >> 1) + 23u) / 24u, 64u) * iris_align((((h + 1u) >> 1) + 3u) / 4u, 16u), 4096u);
+	}
 	s->dpb = (y_sz + uv_sz + ym_sz + uvm_sz) << 1;
 
-	/* Linear NV12 output */
-	s->raw_stride_y = iris_align(w, 128u);
+	/* Linear NV12 output; of ten bits P010 */
+	s->raw_stride_y = ten ? iris_align(w * 2u, 256u) : iris_align(w, 128u);
 	s->raw_scanlines_y = iris_align(h, 32u);
 	s->raw_stride_uv = s->raw_stride_y;
 	s->raw_scanlines_uv = s->raw_scanlines_y / 2u;
@@ -2611,7 +2619,7 @@ dec_subscribe_psc(struct iris_dec_session *d, uint32_t port, bool force_invalid_
 		    HFI_PAYLOAD_U32, d->poc_type, 0);
 	} else {
 		ok = hfi_u32_command(d->core, d->hfi, HFI_PROP_BIT_DEPTH, 0, port,
-		    HFI_PAYLOAD_U32, (8u << 16) | 8u, 0) &&
+		    HFI_PAYLOAD_U32, d->bit_depth == 10 ? 10u << 16 | 10u : 8u << 16 | 8u, 0) &&
 		    hfi_u32_command(d->core, d->hfi, HFI_PROP_TIER, 0, port,
 		    HFI_PAYLOAD_U32, d->tier, 0);
 	}
@@ -2621,8 +2629,9 @@ dec_subscribe_psc(struct iris_dec_session *d, uint32_t port, bool force_invalid_
 static bool
 dec_start_output_port(struct iris_dec_session *d)
 {
-	if (d->bit_depth && d->bit_depth != 8u) {
-		iris_log("iris_dec: unsupported %u-bit stream (only 8-bit NV12 supported)\n", d->bit_depth);
+	const bool ten = d->bit_depth == 10u && d->codec == HFI_DECODE_HEVC;
+	if (d->bit_depth && d->bit_depth != 8u && !ten) {
+		iris_log("iris_dec: unsupported %u-bit stream\n", d->bit_depth);
 		return false;
 	}
 	if (!d->width || !d->height || d->width > HAKIOS_IRIS_DEC_MAX_DIM || d->height > HAKIOS_IRIS_DEC_MAX_DIM) {
@@ -2643,7 +2652,7 @@ dec_start_output_port(struct iris_dec_session *d)
 		dpb_n = DEC_MAX_DPB;
 	}
 	struct iris_dec_sizes sz;
-	dec_calc_sizes(d->codec, d->width, d->height, dpb_n, &sz);
+	dec_calc_sizes(d->codec, d->width, d->height, dpb_n, ten, &sz);
 	d->stride_y = sz.raw_stride_y;
 	d->scanlines_y = sz.raw_scanlines_y;
 	d->stride_uv = sz.raw_stride_uv;
@@ -2652,9 +2661,9 @@ dec_start_output_port(struct iris_dec_session *d)
 
 	/* Output port properties */
 	if (!hfi_u32_command(d->core, d->hfi, HFI_PROP_COLOR, 0, HFI_PORT_RAW,
-	    HFI_PAYLOAD_U32, HFI_COLOR_NV12, 0) ||
-	    !hfi_u32_command(d->core, d->hfi, HFI_PROP_STRIDE, 0, HFI_PORT_RAW,
-	    HFI_PAYLOAD_PACK64, (d->stride_y << 16) | d->scanlines_y, (d->stride_uv << 16) | d->scanlines_uv) ||
+	    HFI_PAYLOAD_U32, ten ? HFI_COLOR_P010 : HFI_COLOR_NV12, 0) ||
+	    !hfi_u32_command(d->core, d->hfi, HFI_PROP_STRIDE, 0, HFI_PORT_RAW,       /* (in samples) */
+	    HFI_PAYLOAD_PACK64, (d->stride_y >> ten) << 16 | d->scanlines_y, (d->stride_uv >> ten) << 16 | d->scanlines_uv) ||
 	    !hfi_u32_command(d->core, d->hfi, HFI_PROP_HOST_COUNT, 0, HFI_PORT_RAW,
 	    HFI_PAYLOAD_U32, 64u, 0) ||
 	    !hfi_u32_command(d->core, d->hfi, HFI_PROP_PRIORITY, 0, HFI_PORT_NONE,
@@ -2712,7 +2721,7 @@ dec_handle_ipsc(struct iris_dec_session *d)
 
 	/* Check if input internal buffers need to grow (initial hint was smaller than stream) */
 	struct iris_dec_sizes sz;
-	dec_calc_sizes(d->codec, d->width, d->height, d->fw_min_out ? d->fw_min_out : 4u, &sz);
+	dec_calc_sizes(d->codec, d->width, d->height, d->fw_min_out ? d->fw_min_out : 4u, d->bit_depth == 10u, &sz);
 	uint32_t media_limit = HFI_IOVA + DEC_MEDIA_WINDOW;
 	struct { struct iris_dma_buf *b; uint32_t type; uint32_t need; } ints[] = {
 		{ &d->bin, HFI_BUF_BIN, sz.bin },
@@ -3107,7 +3116,7 @@ dec_open_locked(struct hakios_iris_dec_open *req, struct proc *proc)
 
 	/* Queue ARP + PERSIST + input internal buffers (pre-size for 64-aligned CTU dims & 12 refs to avoid IPSC realloc) */
 	struct iris_dec_sizes sz;
-	dec_calc_sizes(d->codec, iris_align(d->width, 64u), iris_align(d->height, 64u), 12u, &sz);
+	dec_calc_sizes(d->codec, iris_align(d->width, 64u), iris_align(d->height, 64u), 12u, false, &sz);
 	uint32_t media_limit = HFI_IOVA + DEC_MEDIA_WINDOW;
 	uint32_t bs_size = MAX(512u * 1024u, MIN(HAKIOS_IRIS_DEC_MAX_INPUT, d->width * d->height));
 
@@ -3194,7 +3203,8 @@ dec_copyout_frame(struct iris_dec_session *d, const struct hfi_buffer *b, struct
 	if (b->index >= d->raw_count) {
 		return EIO;
 	}
-	uint32_t w = d->crop_width;
+	const bool ten = d->bit_depth == 10u;
+	uint32_t w = d->crop_width << ten;      /* (bytes) */
 	uint32_t h = d->crop_height;
 	uint32_t dst_sy = req->output_stride_y ? req->output_stride_y : w;
 	uint32_t dst_suv = req->output_stride_uv ? req->output_stride_uv : dst_sy;
@@ -3207,9 +3217,9 @@ dec_copyout_frame(struct iris_dec_session *d, const struct hfi_buffer *b, struct
 
 	const uint8_t *base = (const uint8_t *)d->raw[b->index].kva + b->data_offset;
 	hfi_sync(base, d->raw_size);
-	const uint8_t *src_y = base + (size_t)d->crop_top * d->stride_y + d->crop_left;
+	const uint8_t *src_y = base + (size_t)d->crop_top * d->stride_y + (d->crop_left << ten);
 	const uint8_t *src_uv = base + (size_t)d->stride_y * d->scanlines_y +
-	    (size_t)(d->crop_top / 2u) * d->stride_uv + (d->crop_left & ~1u);
+	    (size_t)(d->crop_top / 2u) * d->stride_uv + ((d->crop_left & ~1u) << ten);
 
 	if (dst_sy == d->stride_y && d->crop_left == 0 && d->crop_top == 0 && w == d->stride_y) {
 		if (copyout(src_y, dst_y, (size_t)dst_sy * h) != 0) {
@@ -3235,7 +3245,7 @@ dec_copyout_frame(struct iris_dec_session *d, const struct hfi_buffer *b, struct
 		}
 	}
 
-	req->out_width = w;
+	req->out_width = d->crop_width;
 	req->out_height = h;
 	req->out_timestamp = b->timestamp;
 	req->out_flags |= HAKIOS_IRIS_DEC_OUT_FRAME;

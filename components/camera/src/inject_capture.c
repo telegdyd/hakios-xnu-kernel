@@ -1297,6 +1297,43 @@ supported_formats(id self, SEL sel, id formats)
 	}
 }
 
+/*
+ * What colours a camera's frames are of (BWColorSpaceProperties). HDR ones are an iPhone sensor's, P3 with BT.709's matrix (5),
+ * unless the stream says it has BT.2020's (6): then nothing is converted. These have, from the IFE on (camera_device.c). Taken
+ * for P3, they were converted once more on their way into a movie, which came out dark and grey.
+ */
+enum { COLOUR_P3_HLG = 5, COLOUR_BT2020_HLG = 6 };
+typedef struct { int32_t width, height; } dimensions;
+static int (*original_colour)(id, SEL, int, uint32_t, dimensions, uint32_t, id);
+static int (*original_wide_colour)(id, SEL, bool, int, uint32_t, dimensions, uint32_t, id);
+
+static int
+hdr_colour(id self, SEL sel, int space, uint32_t source, dimensions size, uint32_t wanted, id supported)
+{
+	const int is = original_colour(self, sel, space, source, size, wanted, supported);
+
+	return is == COLOUR_P3_HLG ? COLOUR_BT2020_HLG : is;
+}
+
+/* A format between two nodes says nothing of its colours where a node changes none (the stabilizer's): the movie's encoder
+ * then took ten bits for BT.709's. */
+static int (*original_format_colour)(id, SEL);
+static int
+format_colour(id self, SEL sel)
+{
+	const int is = original_format_colour(self, sel);
+
+	return is == 0 && ((uint32_t (*)(id, SEL))objc_msgSend)(self, sel_registerName("pixelFormat")) == 'x420' ? COLOUR_BT2020_HLG : is;
+}
+
+static int
+hdr_wide_colour(id self, SEL sel, bool wide, int space, uint32_t source, dimensions size, uint32_t wanted, id supported)
+{
+	const int is = original_wide_colour(self, sel, wide, space, source, size, wanted, supported);
+
+	return is == COLOUR_P3_HLG ? COLOUR_BT2020_HLG : is;
+}
+
 static void
 camera_init(void)
 {
@@ -1306,6 +1343,18 @@ camera_init(void)
 
 		if (replace_class_method("NSDictionary", "dictionaryWithContentsOfURL:", "@@:@", (IMP)plist_of_url, &was)) {
 			original_plist = (id (*)(id, SEL, id))was;
+		}
+		if (replace_class_method("BWVideoFormat",
+		    "colorSpacePropertiesWithSourceColorSpace:sourcePixelFormat:sourceDimensions:requestedPixelFormat:supportedColorSpaces:",
+		    "i@:iI{}I@", (IMP)hdr_colour, &was)) {
+			original_colour = (int (*)(id, SEL, int, uint32_t, dimensions, uint32_t, id))was;
+		}
+		if (replace_class_method("BWVideoFormat", "colorSpacePropertiesForSourceThatSupportsWideColor:sourceColorSpace:"
+		    "sourcePixelFormat:sourceDimensions:requestedPixelFormat:supportedColorSpaces:", "i@:BiI{}I@", (IMP)hdr_wide_colour, &was)) {
+			original_wide_colour = (int (*)(id, SEL, bool, int, uint32_t, dimensions, uint32_t, id))was;
+		}
+		if (replace("BWVideoFormat", "colorSpaceProperties", "i@:", (IMP)format_colour, &was)) {
+			original_format_colour = (int (*)(id, SEL))was;
 		}
 		if (replace("BWVideoFormatRequirements", "setSupportedPixelFormats:", "v@:@", (IMP)supported_formats, &was)) {
 			original_supported_formats = (void (*)(id, SEL, id))was;
@@ -1367,6 +1416,9 @@ camera_init(void)
 	replace("FigCaptureSourceVideoFormat", "usesPacked10BitFirmwareStillImageOutputPixelFormat", "B@:",
 	    (IMP)no_packed_stills, NULL);
 	replace("FigCaptureSourceVideoFormat", "isHDRSupported", "B@:", (IMP)no_hdr, NULL);
+	/* The stabilizer turns an iPhone sensor's P3 colours into HDR's BT.2020 while it draws. These frames have BT.2020's from
+	 * the IFE on; and with that to do it draws both planes at once, which this GPU does not (nothing of an HDR movie came). */
+	replace("BWVISProcessorControllerConfiguration", "p3ToBT2020ConversionEnabled", "B@:", (IMP)no_bool, NULL);
 	replace("FigCaptureSourceVideoFormat", "isSpatialOverCaptureSupported", "B@:", (IMP)no_bool, NULL);
 	replace("FigCaptureSourceVideoFormat", "configureForSpatialOverCaptureSupport", "B@:", (IMP)no_bool, NULL);
 	replace("FigCaptureSourceVideoFormat", "isStagePreviewRenderingSupported", "B@:", (IMP)no_bool, NULL);
