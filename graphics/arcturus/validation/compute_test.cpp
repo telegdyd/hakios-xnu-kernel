@@ -668,9 +668,15 @@ TEST(a_texture_dispatch_that_does_not_fit_is_refused_before_anything_reaches_the
         CHECK(cb->dispatch(k, groups, local, bind({}, {writeOnly.get()})));
         if (!cb->error().empty()) std::printf("       %s\n", cb->error().c_str());
     }
-    // a sampled texture with nothing at its index, or the wrong class or usage; the image at 0 is fine
-    CHECK(has(refused(r, texCopyLike(), bind({}, {u32.get()})), "tex_copy: no texture bound at index 1"));
-    CHECK(has(refused(r, texCopyLike(), bind({}, {u32.get(), nullptr})), "tex_copy: no texture bound at index 1"));
+    // a sampled texture with nothing at its index: the null texture, as for a draw (AppleCVAPhoto's kernels are given no
+    // person's mask where there is none)
+    for (const Bindings& b : {bind({}, {u32.get()}), bind({}, {u32.get(), nullptr})}) {
+        const uint32_t groups[3] = {8, 4, 1}, local[3] = {8, 8, 1};
+        auto cb = r.queue->commandBuffer();
+        CHECK(cb->dispatch(texCopyLike(), groups, local, b));
+        CHECK(cb->error().empty());
+    }
+    // ... or the wrong class or usage; the image at 0 is fine
     CHECK(has(refused(r, texCopyLike(), bind({}, {u32.get(), f32.get()})), "texture 1 is R32Float (float); tex_copy reads it as texture2d<uint>"));
     {
         // (a read of a texture made without shader-read usage: served, as above)
@@ -1097,7 +1103,11 @@ TEST(the_three_texture_kernels_compiled_in_process_dispatch_on_the_fake) {
     if (!s.lastDispatch.samp.empty()) CHECK_EQ(s.lastDispatch.samp[0].dword[0], 0x920u);
     CHECK_EQ(s.dispatches, 3u);
     // the refusals hold for the real kernels too
-    CHECK(has(refused(r, copy->kernel, bind({}, {out.get()})), "tex_copy: no texture bound at index 1"));
+    {
+        const uint32_t groups[3] = {8, 4, 1}, local[3] = {8, 8, 1};
+        auto cb = r.queue->commandBuffer();
+        CHECK(cb->dispatch(copy->kernel, groups, local, bind({}, {out.get()})));   // (the null texture at 1)
+    }
     CHECK(has(refused(r, sample->kernel, bind({Binding{result.get(), 0}}, {rgba.get()})), "tex_sample_gid: no sampler bound at index 0"));
     {
         const uint32_t g[3] = {8, 4, 1}, l[3] = {8, 8, 1};   // no shader-write usage asked for (above)
