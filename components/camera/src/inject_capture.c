@@ -1337,28 +1337,33 @@ format_colour(id self, SEL sel)
 }
 
 /*
- * A movie in HDR is HLG alone: Dolby Vision's metadata for each picture, which the graph has VideoToolbox work out from all of
- * its pixels, Iris2 has no way to take. That was 53 ms of the GPU's for one of 4K, for nothing, and the movie was not kept up with.
+ * A movie in HDR is HLG alone: Dolby Vision's metadata for each picture, which VideoToolbox works out from all of its pixels,
+ * Iris2 has no way to take. That was 53 ms of the GPU's for one of 4K, for nothing, and the movie was not kept up with. The
+ * graph asks for it as it starts a recording in HDR (HDRMetadataInsertionMode_Auto), in the settings that come to the encoder
+ * attached to the recording's first picture. A session takes the property only before that one, so it is changed there.
  */
-static void (*original_video_settings)(id, SEL, id);
+static void (*original_encoder_render)(id, SEL, void *, id);
+
 static void
-video_settings(id self, SEL sel, id settings)
+encoder_render(id self, SEL sel, void *sample, id input)
 {
-	const CFStringRef inner = CFSTR("AVVideoCompressionPropertiesKey"), mode = CFSTR("HDRMetadataInsertionMode");
-	CFDictionaryRef properties = settings != NULL ? CFDictionaryGetValue((CFDictionaryRef)settings, inner) : NULL;
+	const CFStringRef which = CFSTR("RecordingVideoSettings"), inner = CFSTR("AVVideoCompressionPropertiesKey"),
+	    mode = CFSTR("HDRMetadataInsertionMode");
+	CFDictionaryRef settings = sample != NULL ? CMGetAttachment(sample, which, NULL) : NULL;
+	CFDictionaryRef properties = settings != NULL && CFGetTypeID(settings) == CFDictionaryGetTypeID() ?
+	    CFDictionaryGetValue(settings, inner) : NULL;
 
-	if (properties == NULL || !CFDictionaryContainsKey(properties, mode)) {
-		original_video_settings(self, sel, settings);
-		return;
+	if (properties != NULL && CFDictionaryContainsKey(properties, mode)) {
+		CFMutableDictionaryRef made = CFDictionaryCreateMutableCopy(NULL, 0, settings);
+		CFMutableDictionaryRef own = CFDictionaryCreateMutableCopy(NULL, 0, properties);
+
+		CFDictionarySetValue(own, mode, CFSTR("HDRMetadataInsertionMode_None"));
+		CFDictionarySetValue(made, inner, own);
+		CMSetAttachment(sample, which, made, 1 /* kCMAttachmentMode_ShouldPropagate */);
+		CFRelease(own);
+		CFRelease(made);
 	}
-	CFMutableDictionaryRef made = CFDictionaryCreateMutableCopy(NULL, 0, (CFDictionaryRef)settings);
-	CFMutableDictionaryRef own = CFDictionaryCreateMutableCopy(NULL, 0, properties);
-
-	CFDictionarySetValue(own, mode, CFSTR("HDRMetadataInsertionMode_None"));
-	CFDictionarySetValue(made, inner, own);
-	original_video_settings(self, sel, (id)made);
-	CFRelease(own);
-	CFRelease(made);
+	original_encoder_render(self, sel, sample, input);
 }
 
 static int
@@ -1425,8 +1430,8 @@ camera_init(void)
 		if (replace("BWVideoFormat", "colorSpaceProperties", "i@:", (IMP)format_colour, &was)) {
 			original_format_colour = (int (*)(id, SEL))was;
 		}
-		if (replace("FigCaptureMovieFileRecordingSettings", "setVideoSettings:", "v@:@", (IMP)video_settings, &was)) {
-			original_video_settings = (void (*)(id, SEL, id))was;
+		if (replace("BWVideoCompressorNode", "renderSampleBuffer:forInput:", "v@:^{}@", (IMP)encoder_render, &was)) {
+			original_encoder_render = (void (*)(id, SEL, void *, id))was;
 		}
 		if (replace("BWVideoFormatRequirements", "setSupportedPixelFormats:", "v@:@", (IMP)supported_formats, &was)) {
 			original_supported_formats = (void (*)(id, SEL, id))was;
