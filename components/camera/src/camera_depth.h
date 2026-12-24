@@ -12,11 +12,11 @@
 void hakios_depth_see(CVPixelBufferRef picture, int turn);
 
 /*
- * Into MAP ('11.5'), how near things were in the newest picture that has been looked at: a number to be multiplied by
- * HAKIOS_DEPTH_UNIT, the nearer the larger. False: nobody is seen, all of it is as far.
+ * Into MAP ('11.5'), how near things were in the newest picture that has been looked at: 1 over their distance in metres, in
+ * HAKIOS_DEPTH_UNIT. `distance': the person's. False: nobody is seen, all of it is as far.
  */
-bool hakios_depth_fill(CVPixelBufferRef map);
-#define HAKIOS_DEPTH_UNIT       (1.0 / 16384)
+bool hakios_depth_fill(CVPixelBufferRef map, float distance);
+#define HAKIOS_DEPTH_UNIT       (1.0 / 2048)
 
 /*
  * Where whoever is seen is, for the focus: the upper part of them, as fractions of the picture as it was given (x0, y0, x1, y1).

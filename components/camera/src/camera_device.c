@@ -702,6 +702,7 @@ struct stream {
 	int32_t         focus_command, manual_focus_command;
 	bool            lock_after_focus;
 	float           af_window[4];   /* AFWindowParams: where to focus, as fractions of the frame (x0, y0, x1, y1) */
+	float           person_distance;        /* whoever is in Portrait's picture, in metres (person_at()) */
 	CFDictionaryRef depth_configuration;    /* DepthEngineConfiguration: how near things are is wanted too (depth_attach()) */
 	struct output   out[OUTPUTS];
 	pthread_mutex_t lock;
@@ -795,12 +796,12 @@ output_is_hdr(const struct output *out)
 static double dict_number(CFDictionaryRef d, const char *name, double otherwise);
 
 /*
- * How far the lens is focused, in centimetres: Portrait says "Move farther away" by it, under 21, and iOS counts to 150. The
- * main camera's module has its motor's codes for four distances in its flash (kern.hakios.cam_af_cal), which are 5 m, 1 m,
- * 50 cm and 10 cm: they lie on one line over the distance's reciprocal, as a lens's travel does, to three hundredths.
+ * How far the lens is focused, in metres; 0: not known. The main camera's module has its motor's codes for four distances in
+ * its flash (kern.hakios.cam_af_cal), which are 5 m, 1 m, 50 cm and 10 cm: they lie on one line over the distance's
+ * reciprocal, as a lens's travel does, to three hundredths.
  */
 static double
-focus_distance(const struct hakios_camera_frame *f)
+focus_metres(const struct hakios_camera_frame *f)
 {
 	static unsigned far_code, near_code;
 	static bool asked;
@@ -819,11 +820,25 @@ focus_distance(const struct hakios_camera_frame *f)
 		}
 	}
 	if (f->focus == HAKIOS_CAMERA_NO_FOCUS || f->sensor != f->darwin_back || near_code <= far_code) {
-		return 150;
+		return 0;
 	}
-	const double reciprocal = 1 / 500.0 + ((double)f->focus - far_code) * (1 / 10.0 - 1 / 500.0) / (near_code - far_code);
+	return 1 / fmax(0.1, 0.2 + ((double)f->focus - far_code) * (10 - 0.2) / (near_code - far_code));
+}
 
-	return reciprocal > 1 / 150.0 ? 1 / reciprocal : 150;
+/*
+ * Whoever is in Portrait's picture is where the lens has settled: a selfie's arm away where it has no motor, and what the
+ * telephoto is for where its motor's codes are not known.
+ */
+static void
+person_at(struct stream *s, const struct hakios_camera_frame *f, bool focusing)
+{
+	const double metres = focus_metres(f), is = metres > 0 ? fmin(3, fmax(0.3, metres)) : s->camera->front ? 0.6 : 1.8;
+
+	if (s->person_distance <= 0) {
+		s->person_distance = (float)is;
+	} else if (!focusing) {
+		s->person_distance += ((float)is - s->person_distance) * 0.2f;
+	}
 }
 
 static OSStatus
@@ -2481,7 +2496,9 @@ frame_metadata(const struct isp *isp, const struct hakios_camera_frame *f, const
 	md_put(m, MD_AF_STATUS, number_i(f->focus == HAKIOS_CAMERA_NO_FOCUS ? 0 : focusing ? 2 : 4));
 	md_put(m, MD_FOCUSING, number_i(0));
 	/* (of 255) */
-	md_put(m, MD_FOCUS_DISTANCE, number_f(focus_distance(f)));
+	/* (in centimetres, 150 the most: Portrait says "Move farther away" by it, under 21) */
+	const double metres = focus_metres(f);
+	md_put(m, MD_FOCUS_DISTANCE, number_f(metres > 0 && metres < 1.5 ? 100 * metres : 150));
 	md_put(m, MD_FOCUS_AT, number_i(f->focus == HAKIOS_CAMERA_NO_FOCUS ? 0 : f->focus * 255 / 1023));
 	if (focus_done.focus != 0) {
 		md_put(m, MD_FOCUS_ID, number_i(focus_done.focus));
@@ -2790,7 +2807,7 @@ depth_attach(struct stream *s, CVPixelBufferRef pb, bool moving)
 	if (moving) {
 		hakios_depth_see(pb, hakios_motion_turn(s->camera->front));
 	}
-	hakios_depth_fill(map);
+	hakios_depth_fill(map, s->person_distance);
 	CFMutableDictionaryRef d = (CFMutableDictionaryRef)new_dict();
 	put(d, "NormalizedDX", map);
 	put(d, "DisparityNormalizationMultiplier", number_f(HAKIOS_DEPTH_UNIT));
@@ -5342,6 +5359,7 @@ worker(void *context)
 		pthread_mutex_unlock(&s->controls_lock);
 		s->frames++;
 
+		person_at(active, f, af.state >= AF_CLIMB);
 		CFDictionaryRef metadata = frame_metadata(&isp, f, &st, active->port, ae_locked, af_locked, af.state >= AF_CLIMB, applied_bias,
 		    f->view != 0 ? direct.shown[f->view] : eff_zoom);
 

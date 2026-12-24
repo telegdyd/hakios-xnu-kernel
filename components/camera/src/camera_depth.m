@@ -25,12 +25,11 @@
 #define WIDE    256
 #define HIGH    256
 /*
- * How near a person is, and the rest, in HAKIOS_DEPTH_UNIT. AppleCVAPhoto takes nothing from 0.55 on for a depth, and all
- * that is within 0.2 of what is focused on for sharp; closer than 0.3 to each other iOS finds the background too near for a
- * portrait ("Place subject within 2.5 metres").
+ * How near things are is 1 over their distance in metres. AppleCVAPhoto takes no number from 8192 on for a depth (4 in
+ * HAKIOS_DEPTH_UNIT: 25 cm), and all that is within 0.2 of what is focused on for sharp. The background is as if it were
+ * ten times as far off as the person, whatever it is.
  */
-#define NEAR    8000
-#define FAR     100
+#define NEAREST 8000
 
 @interface NSObject (hakios_vision)
 - (id)initWithCVPixelBuffer:(CVPixelBufferRef)picture orientation:(uint32_t)orientation options:(NSDictionary *)options;
@@ -249,8 +248,9 @@ hakios_depth_see(CVPixelBufferRef picture, int turn)
 }
 
 bool
-hakios_depth_fill(CVPixelBufferRef map)
+hakios_depth_fill(CVPixelBufferRef map, float distance)
 {
+	const float near = fminf(NEAREST, 1 / fmaxf(0.1f, distance) / (float)HAKIOS_DEPTH_UNIT), far = near / 10;
 	const size_t width = CVPixelBufferGetWidth(map), height = CVPixelBufferGetHeight(map);
 
 	if (CVPixelBufferLockBaseAddress(map, 0) != kCVReturnSuccess) {
@@ -273,7 +273,7 @@ hakios_depth_fill(CVPixelBufferRef map)
 
 		for (size_t x = 0; x < width; x++) {
 			if (!there) {
-				line[x] = FAR;
+				line[x] = (uint16_t)far;
 				continue;
 			}
 			const float u = (x + 0.5f) / width, mx = x0 + right_x * u + down_x * v, my = y0 + right_y * u + down_y * v;
@@ -282,7 +282,7 @@ hakios_depth_fill(CVPixelBufferRef map)
 			const float is = (mask[iy][ix] * (1 - fx) + mask[iy][ix + 1] * fx) * (1 - fy) +
 			    (mask[iy + 1][ix] * (1 - fx) + mask[iy + 1][ix + 1] * fx) * fy;
 
-			line[x] = (uint16_t)(FAR + (NEAR - FAR) * is / 255);
+			line[x] = (uint16_t)(far + (near - far) * is / 255);
 		}
 	}
 	pthread_mutex_unlock(&lock);
