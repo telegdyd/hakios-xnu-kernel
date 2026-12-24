@@ -1409,6 +1409,55 @@ preview_render(id self, SEL sel, void *sample, id input)
 }
 
 /*
+ * The stabilizer's own pictures of 4K in ten bits, a dozen of 27 MB, are made with the viewfinder. Made one by one as a
+ * recording began, 12 to 16 ms each with the stabilizer waiting, they put it behind: of 60 pictures a second some 20 were
+ * lost in each of the first two.
+ */
+static void (*original_steady_live)(id, SEL);
+
+static void
+steady_live(id self, SEL sel)
+{
+	original_steady_live(self, sel);
+	id output = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("output"));
+	id format = output != NULL ? ((id (*)(id, SEL))objc_msgSend)(output, sel_registerName("videoFormat")) : NULL;
+	id pool = output != NULL ? ((id (*)(id, SEL))objc_msgSend)(output, sel_registerName("preparedPixelBufferPool")) : NULL;
+
+	if (pool == NULL && output != NULL) {
+		pool = ((id (*)(id, SEL))objc_msgSend)(output, sel_registerName("livePixelBufferPool"));
+	}
+	if (format == NULL || pool == NULL || ((uint32_t (*)(id, SEL))objc_msgSend)(format, sel_registerName("pixelFormat")) != 'x420' ||
+	    ((unsigned long (*)(id, SEL))objc_msgSend)(format, sel_registerName("width")) < 3840) {
+		return;
+	}
+	((void (*)(id, SEL, void (^)(void)))objc_msgSend)(pool, sel_registerName("preallocateWithCompletionHandler:"), ^{ });
+}
+
+/*
+ * The sensor's pictures for a movie of 4K at 60 in HDR: ten more than the graph has made, which are those the stabilizer looks
+ * ahead for (half a second, see with_hdr_formats()) and four, another four as a recording begins. Whatever holds the
+ * stabilizer up for longer than those last costs pictures, and the beginning of a recording does. All are made at once, not
+ * while they are waited for.
+ */
+#define MORE_PICTURES 10
+typedef id (*pool_init_fn)(id, SEL, id, unsigned long, id, BOOL, id, BOOL, BOOL);
+static pool_init_fn original_pool_init;
+
+static id
+pool_init(id self, SEL sel, id format, unsigned long capacity, id name, BOOL clients, id memory, BOOL pressure, BOOL report)
+{
+	const bool more = format != NULL && capacity > 30 &&
+	    ((uint32_t (*)(id, SEL))objc_msgSend)(format, sel_registerName("pixelFormat")) == 'x420' &&
+	    ((unsigned long (*)(id, SEL))objc_msgSend)(format, sel_registerName("width")) > 3840;
+	id pool = original_pool_init(self, sel, format, capacity + (more ? MORE_PICTURES : 0), name, clients, memory, pressure, report);
+
+	if (more && pool != NULL) {
+		((void (*)(id, SEL, void (^)(void)))objc_msgSend)(pool, sel_registerName("preallocateWithCompletionHandler:"), ^{ });
+	}
+	return pool;
+}
+
+/*
  * A movie of 4K at 60 in HDR: its viewfinder shows every other picture. The stabilizer waits for the GPU with each picture, 16.4
  * of the 16.7 ms there are, behind the turning of the preview's (10 ms in ten bits) and the drawing of the screen; the movie had
  * 46 of its 60 pictures a second. That movie alone has a preview of its own in ten bits, 1920 x 1080: with the others the
@@ -1465,6 +1514,15 @@ camera_init(void)
 	}
 
 
+	if (class_getInstanceMethod(objc_getClass("BWPixelBufferPool"), sel_registerName("preallocateWithCompletionHandler:")) != NULL &&
+	    replace("BWVISNode", "prepareForCurrentConfigurationToBecomeLive", "v@:", (IMP)steady_live, &was)) {
+		original_steady_live = (void (*)(id, SEL))was;
+	}
+	if (class_getInstanceMethod(objc_getClass("BWPixelBufferPool"), sel_registerName("preallocateWithCompletionHandler:")) != NULL &&
+	    replace("BWPixelBufferPool", "initWithVideoFormat:capacity:name:clientProvidesPool:memoryPool:providesBackPressure:"
+	    "reportSlowBackPressureAllocations:", "@@:@Q@B@BB", (IMP)pool_init, &was)) {
+		original_pool_init = (pool_init_fn)was;
+	}
 	if (replace("BWPreviewStitcherNode", "renderSampleBuffer:forInput:", "v@:^{}@", (IMP)stitcher_render, &was)) {
 		original_stitcher_render = (void (*)(id, SEL, void *, id))was;
 	}
