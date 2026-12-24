@@ -96,6 +96,8 @@ struct CompiledKernel {
     // the buffers whose bound addresses the kernel compares (two [[buffer]] arguments asked whether they are one): words
     // 8 + 2k, 9 + 2k of the same constant buffer, the address plus offset bound at runtimeAddressBindings[k]
     std::vector<uint32_t> runtimeAddressBindings;
+    // whether it asks for its SIMD group's width or a lane, or works across the group: only then can it tell the width
+    bool usesSimdGroup = false;
 };
 
 // a vertex or fragment function compiled here (render.hpp's Stage), owning what its Stage points into

@@ -437,7 +437,13 @@ void arcturus_engine_kernel_threadgroup_size(arcturus_engine_kernel* k, unsigned
 }
 
 unsigned arcturus_engine_kernel_max_threads(arcturus_engine_kernel*) { return compute::kMaxLocalThreads; }
-unsigned arcturus_engine_kernel_execution_width(arcturus_engine_kernel* k) { return k->kernel->kernel.doubleThreadsize ? 128 : 64; }
+// 32, as on every Apple GPU, for a kernel that cannot tell: libraries size their threadgroups by it for kernels with 32
+// written into them (MetalPerformanceShaders' image pyramid left half of each level unwritten at 64). One that asks for
+// the width or works across its SIMD group is told what the hardware gives it.
+unsigned arcturus_engine_kernel_execution_width(arcturus_engine_kernel* k) {
+    if (!k->kernel->usesSimdGroup) return 32;
+    return k->kernel->kernel.doubleThreadsize ? 128 : 64;
+}
 unsigned arcturus_engine_kernel_threadgroup_memory(arcturus_engine_kernel* k) { return k->kernel->threadgroupBytes; }
 unsigned arcturus_engine_kernel_imageblock_data_size(arcturus_engine_kernel* k) { return k->kernel->imageblockDataSize; }
 

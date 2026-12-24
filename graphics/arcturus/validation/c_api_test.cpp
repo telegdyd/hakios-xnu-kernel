@@ -530,7 +530,14 @@ TEST(c_api_library_and_kernel) {
     unsigned tg[3] = {7, 7, 7};
     arcturus_engine_kernel_threadgroup_size(k, tg);
     CHECK_EQ(tg[0], 0u);   // the dispatch's to choose
-    CHECK_EQ(arcturus_engine_kernel_execution_width(k), 64u);
+    CHECK_EQ(arcturus_engine_kernel_execution_width(k), 32u);   // it never asks: Apple's width, which libraries have built in
+    {
+        std::vector<uint8_t> asks = readFile("out/host/kernels/width_id.bc");
+        arcturus_engine_kernel* w = arcturus_engine_kernel_compile_bitcode(asks.data(), asks.size());
+        CHECK(w != nullptr);
+        if (w != nullptr) CHECK_EQ(arcturus_engine_kernel_execution_width(w), 64u);   // it asks: the hardware's
+        if (w != nullptr) arcturus_engine_kernel_free(w);
+    }
     CHECK_EQ(arcturus_engine_kernel_max_threads(k), 1024u);
     // dispatched on the fake GPU: well formed, and the kernel outlives the handle while in flight
     arcturus_engine_device* d = arcturus_engine_open_fake();

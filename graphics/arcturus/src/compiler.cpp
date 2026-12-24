@@ -1730,6 +1730,7 @@ std::unique_ptr<CompiledKernel> compileAirOnce(const void* bitcode, size_t size,
     if (!walkTextures(t.nir, out->kernel, &highestSampler, why, &t.info)) return nullptr;
     if (!nullTextures(t, out->kernel, true, why)) return nullptr;
     if (!inlineSamplersOf(t, &out->inlineSamplers, why)) return nullptr;
+    out->usesSimdGroup = usesSubgroup(t.nir);
     if (!compileVariant(t, PassOrder::kCompute, why)) return nullptr;
     KernelHome home{out->kernel, out->words, out->immediates, out->resources, out->name, out->listing};
     if (!fillKernel(t, home, highestSampler, why)) return nullptr;
@@ -2220,7 +2221,7 @@ void kernelCacheSave(const std::string& path, const CompiledKernel& k) {
     cacheResources(w, k.resources);
     cacheSamplers(w, k.inlineSamplers);
     for (uint32_t v : {k.threadgroupBytes, uint32_t(k.hasThreadgroupArg), k.threadgroupArgBase, k.imageblockDataSize, k.imageblockBase,
-                       k.numThreadgroupArgs, k.threadgroupBasesUbo})
+                       k.numThreadgroupArgs, k.threadgroupBasesUbo, uint32_t(k.usesSimdGroup)})
         w.u32(v);
     w.u32(uint32_t(k.runtimeAddressBindings.size()));
     w.raw(k.runtimeAddressBindings.data(), k.runtimeAddressBindings.size() * 4);
@@ -2249,6 +2250,7 @@ std::unique_ptr<CompiledKernel> kernelCacheLoad(const std::string& path, bool tr
     k->imageblockBase = r.u32();
     k->numThreadgroupArgs = r.u32();
     k->threadgroupBasesUbo = r.u32();
+    k->usesSimdGroup = r.u32() != 0;
     k->runtimeAddressBindings.resize(r.count(4));
     r.raw(k->runtimeAddressBindings.data(), k->runtimeAddressBindings.size() * 4);
     k->name = r.str();
