@@ -388,6 +388,8 @@ struct Translation {
     uint32_t fbSamples = 1;               // the samples of the targets those slots read (compileStage's FB_SAMPLES)
     uint8_t uboBuffer[32] = {};           // packUbos: Kernel::uboBuffer
     bool buffersAsTextures = false;       // readOnlyBuffers: Kernel::bindlessTex
+    uint8_t uboIbos[32] = {};             // tablesAsTextures: Kernel::uboIbos
+    uint32_t numUboIbos = 0;
     Translation() = default;
     Translation(const Translation&) = delete;
     Translation& operator=(const Translation&) = delete;
@@ -1305,7 +1307,7 @@ bool knowsOnlyItsPlace(nir_shader* nir) {
 // (isam), through the texture unit's own cache, where an ldib goes to the GPU's one second-level cache each time. A neural
 // network's convolution, whose threads all read the same weights, spent most of its time on those. (A texture made over the
 // memory of a buffer bound beside it is not looked for: Metal leaves what is read then open without a fence.)
-bool readOnlyBuffers(nir_shader* nir) {
+bool readOnlyBuffers(nir_shader* nir, bool* writesNone) {
     std::vector<nir_intrinsic_instr*> loads;
     nir_foreach_function_impl(impl, nir) {
         nir_foreach_block(block, impl) {
@@ -1318,7 +1320,7 @@ bool readOnlyBuffers(nir_shader* nir) {
                 }
                 const char* name = nir_intrinsic_infos[intr->intrinsic].name;
                 if (strstr(name, "store_ssbo") != nullptr || strstr(name, "ssbo_atomic") != nullptr || strstr(name, "store_global") != nullptr ||
-                    strstr(name, "global_atomic") != nullptr || strstr(name, "barrier") != nullptr) {
+                    strstr(name, "global_atomic") != nullptr) {
                     return false;
                 }
             }
@@ -1327,7 +1329,42 @@ bool readOnlyBuffers(nir_shader* nir) {
     for (nir_intrinsic_instr* intr : loads) {
         nir_intrinsic_set_access(intr, gl_access_qualifier(nir_intrinsic_access(intr) | ACCESS_CAN_REORDER | ACCESS_NON_WRITEABLE));
     }
+    *writesNone = true;
     return !loads.empty();
+}
+
+// ...and its constant buffers likewise, where it reads them at an offset it computes: a table, as the weights a convolution
+// goes through for every slice, eight vectors to two texels. (What is at a known offset is pushed into the constants, which
+// nothing is faster than.) Each gets a descriptor behind the images'; PLACES says whose.
+struct TableTextures {
+    const uint8_t* uboBuffer;
+    uint32_t first, basesUbo;
+    uint8_t* places;
+    uint32_t count = 0;
+};
+bool tablesAsTextures(nir_builder* b, nir_intrinsic_instr* intr, void* data) {
+    auto& to = *static_cast<TableTextures*>(data);
+    if (intr->intrinsic != nir_intrinsic_load_ubo || nir_src_is_const(intr->src[1]) || !nir_src_is_const(intr->src[0]) ||
+        (intr->def.bit_size != 32 && intr->def.bit_size != 16)) {
+        return false;
+    }
+    const uint32_t n = uint32_t(nir_src_as_uint(intr->src[0]));
+    if (n >= 32) return false;
+    const uint32_t buffer = to.uboBuffer[n] != 0 ? to.uboBuffer[n] - 1u : n;   // (Kernel::bufferOfUbo)
+    if (to.basesUbo != 0 && buffer == to.basesUbo - 1) return false;            // (no buffer behind that one)
+    uint32_t place = 0;
+    while (place < to.count && to.places[place] != buffer + 1) place++;
+    if (place == to.count) to.places[to.count++] = uint8_t(buffer + 1);
+    b->cursor = nir_before_instr(&intr->instr);
+    _nir_bindless_resource_ir3_indices set{};
+    set.desc_set = 0;
+    nir_def* index = _nir_build_bindless_resource_ir3(b, 32, nir_imm_int(b, to.first + place), set);
+    _nir_load_ssbo_indices how{};
+    how.access = gl_access_qualifier(ACCESS_CAN_REORDER | ACCESS_NON_WRITEABLE);
+    how.align_mul = nir_intrinsic_align_mul(intr);
+    how.align_offset = nir_intrinsic_align_offset(intr);
+    nir_def_replace(&intr->def, _nir_build_load_ssbo(b, intr->def.num_components, intr->def.bit_size, index, intr->src[1].ssa, how));
+    return true;
 }
 
 bool compileVariant(Translation& t, PassOrder order, std::string* why) {
@@ -1355,8 +1392,15 @@ bool compileVariant(Translation& t, PassOrder order, std::string* why) {
     // (every stage: a compute kernel's table is its dispatch's, the vertex and fragment stages' the draw's one 3D table,
     // SP_BINDLESS_BASE[0] -- render.cpp)
     if (compiler->gen >= 7) {
-        if (nir->info.stage == MESA_SHADER_COMPUTE && getenv("ARCTURUS_ENGINE_LDIB") == nullptr) t.buffersAsTextures = readOnlyBuffers(nir);
+        bool writesNone = false;
+        if (nir->info.stage == MESA_SHADER_COMPUTE && getenv("ARCTURUS_ENGINE_LDIB") == nullptr) t.buffersAsTextures = readOnlyBuffers(nir, &writesNone);
         unsigned numSsbos = nir->info.num_ssbos;
+        if (writesNone && numSsbos + nir->info.num_images + 32 <= 64) {
+            TableTextures to{t.uboBuffer, numSsbos + nir->info.num_images, t.info.threadgroup_bases_ubo, t.uboIbos};
+            nir_shader_intrinsics_pass(nir, tablesAsTextures, nir_metadata_control_flow, &to);
+            t.numUboIbos = to.count;
+            t.buffersAsTextures = t.buffersAsTextures || to.count != 0;
+        }
         nir_shader_intrinsics_pass(nir, lowerIboToBindless, nir_metadata_control_flow, &numSsbos);
     }
     ir3_nir_lower_io_to_temporaries(nir);
@@ -1558,7 +1602,9 @@ bool fillKernel(Translation& t, const KernelHome& out, uint32_t highestSampler, 
         if (!declared) k.ssboUndeclared |= 1u << slot;
         else if (!written) k.ssboReadOnly |= 1u << slot;
     }
-    k.numIbos = v->num_ibos;
+    k.numIbos = v->num_ibos + t.numUboIbos;
+    memcpy(k.uboIbos, t.uboIbos, sizeof(k.uboIbos));
+    k.numUboIbos = t.numUboIbos;
     k.numSamp = numSamp;
     for (uint32_t i = 0; i < kMaxUboRanges; i++) {
         if (i < cs->ubo_state.num_enabled) {
