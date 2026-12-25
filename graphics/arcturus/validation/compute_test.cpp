@@ -1426,3 +1426,25 @@ TEST(a_dispatch_samples_a_compressed_render_target_and_stores_into_none) {
     copy.textures[1].element = kElemFloat;
     CHECK(has(refused(r, copy, bind({}, {c.get(), rows.get()})), "tex_copy addresses texture 0 as an image, and it is compressed"));
 }
+
+// a grid cut anew: the same threads, waves full and compact; one that is so already, and one too small to matter, as they were
+TEST(a_grid_is_cut_into_compact_threadgroups) {
+    struct { uint32_t g[3], t[3]; bool changed; } cases[] = {
+        {{6, 1, 84}, {1, 32, 4}, true},      // Espresso's depthwise_convolution_3x3_no_multiplier: columns
+        {{6, 8, 42}, {4, 4, 2}, true},       // its 1x1 convolution: waves half empty
+        {{10, 8, 1}, {16, 16, 1}, false},    // AppleCVAPhoto's
+        {{1024, 1, 1}, {256, 1, 1}, false},  // a buffer's elements
+        {{7, 13, 1}, {1, 1, 1}, true},       // a thread a group
+        {{2, 1, 1}, {8, 4, 1}, false},
+    };
+    for (auto& c : cases) {
+        uint32_t g[3] = {c.g[0], c.g[1], c.g[2]}, t[3] = {c.t[0], c.t[1], c.t[2]};
+        CHECK_EQ(uint32_t(compute::regroup(g, t)), uint32_t(c.changed));
+        for (int i = 0; i < 3; i++) CHECK_EQ(g[i] * t[i], c.g[i] * c.t[i]);
+        CHECK(t[0] * t[1] * t[2] <= compute::kMaxLocalThreads);
+        if (!c.changed) CHECK(memcmp(t, c.t, sizeof(t)) == 0 && memcmp(g, c.g, sizeof(g)) == 0);
+        const uint32_t was = c.g[0] * c.g[1] * c.g[2] * ((c.t[0] * c.t[1] * c.t[2] + 63) / 64), now = g[0] * g[1] * g[2] * ((t[0] * t[1] * t[2] + 63) / 64);
+        CHECK(now <= was * 5 / 4);
+        std::printf("       %ux%ux%u of %ux%ux%u: %ux%ux%u of %ux%ux%u, %u waves for %u\n", c.g[0], c.g[1], c.g[2], c.t[0], c.t[1], c.t[2], g[0], g[1], g[2], t[0], t[1], t[2], now, was);
+    }
+}

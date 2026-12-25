@@ -1277,6 +1277,29 @@ bool usesSubgroup(nir_shader* nir) {
     return false;
 }
 
+// CompiledKernel::anyGrouping. vote_ieq and vote_feq (Metal's simd_is_uniform) are no matter: they ask whether whichever
+// threads run together hold the same, and whoever asks is right with either answer
+bool knowsOnlyItsPlace(nir_shader* nir) {
+    nir_foreach_function_impl(impl, nir) {
+        nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+                // (a sample with no level is of level 0 in a kernel; a derivative is of the quad a thread is in)
+                if (instr->type == nir_instr_type_tex && nir_instr_as_tex(instr)->op == nir_texop_lod) return false;
+                if (instr->type == nir_instr_type_alu && strncmp(nir_op_infos[nir_instr_as_alu(instr)->op].name, "fdd", 3) == 0) return false;
+                if (instr->type != nir_instr_type_intrinsic) continue;
+                const nir_intrinsic_op op = nir_instr_as_intrinsic(instr)->intrinsic;
+                if (op == nir_intrinsic_vote_ieq || op == nir_intrinsic_vote_feq) continue;
+                const char* name = nir_intrinsic_infos[op].name;
+                for (const char* word : {"local_invocation", "workgroup", "shared", "barrier", "quad", "subgroup", "ballot", "vote", "shuffle",
+                                         "reduce", "scan", "read_invocation", "read_first_invocation", "elect", "rotate", "ddx", "ddy"}) {
+                    if (strstr(name, word) != nullptr) return false;
+                }
+            }
+        }
+    }
+    return true;
+}
+
 bool compileVariant(Translation& t, PassOrder order, std::string* why) {
     ir3_compiler* compiler = theCompiler();
     nir_shader* nir = t.nir;
@@ -1731,6 +1754,7 @@ std::unique_ptr<CompiledKernel> compileAirOnce(const void* bitcode, size_t size,
     if (!nullTextures(t, out->kernel, true, why)) return nullptr;
     if (!inlineSamplersOf(t, &out->inlineSamplers, why)) return nullptr;
     out->usesSimdGroup = usesSubgroup(t.nir);
+    out->anyGrouping = knowsOnlyItsPlace(t.nir) && !t.info.has_threadgroup_arg && t.info.threadgroup_bytes == 0 && t.info.imageblock_data_size == 0;
     if (!compileVariant(t, PassOrder::kCompute, why)) return nullptr;
     KernelHome home{out->kernel, out->words, out->immediates, out->resources, out->name, out->listing};
     if (!fillKernel(t, home, highestSampler, why)) return nullptr;
@@ -2221,7 +2245,8 @@ void kernelCacheSave(const std::string& path, const CompiledKernel& k) {
     cacheResources(w, k.resources);
     cacheSamplers(w, k.inlineSamplers);
     for (uint32_t v : {k.threadgroupBytes, uint32_t(k.hasThreadgroupArg), k.threadgroupArgBase, k.imageblockDataSize, k.imageblockBase,
-                       k.numThreadgroupArgs, k.threadgroupBasesUbo, uint32_t(k.usesSimdGroup)})
+                       k.numThreadgroupArgs, k.threadgroupBasesUbo, uint32_t(k.usesSimdGroup),
+                       uint32_t(k.anyGrouping)})
         w.u32(v);
     w.u32(uint32_t(k.runtimeAddressBindings.size()));
     w.raw(k.runtimeAddressBindings.data(), k.runtimeAddressBindings.size() * 4);
@@ -2251,6 +2276,7 @@ std::unique_ptr<CompiledKernel> kernelCacheLoad(const std::string& path, bool tr
     k->numThreadgroupArgs = r.u32();
     k->threadgroupBasesUbo = r.u32();
     k->usesSimdGroup = r.u32() != 0;
+    k->anyGrouping = r.u32() != 0;
     k->runtimeAddressBindings.resize(r.count(4));
     r.raw(k->runtimeAddressBindings.data(), k->runtimeAddressBindings.size() * 4);
     k->name = r.str();

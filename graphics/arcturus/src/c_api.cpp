@@ -1311,7 +1311,8 @@ int arcturus_engine_cb_dispatch2(arcturus_engine_cb* cb, arcturus_engine_kernel*
                               arcturus_engine_texture* const* textures, unsigned textureCount,
                               arcturus_engine_sampler* const* samplers, unsigned samplerCount) {
     syncAll(cb);
-    const uint32_t g[3] = {groups[0], groups[1], groups[2]}, t[3] = {threads[0], threads[1], threads[2]};
+    uint32_t g[3] = {groups[0], groups[1], groups[2]}, t[3] = {threads[0], threads[1], threads[2]};
+    if (k->kernel->anyGrouping && k->kernel->kernel.localSizeVariable) compute::regroup(g, t);
     return dispatchWith(cb, k, t, buffers, offsets, count, textures, textureCount, samplers, samplerCount,
                         [&](const Bindings& b) { return cb->cb->dispatch(k->kernel->kernel, g, t, b); });
 }
