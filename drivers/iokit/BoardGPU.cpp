@@ -325,7 +325,7 @@ extern "C" uint32_t hakios_gpu_fair_ms;       /* (board/adreno.c, where sysctl k
 /*
  * gpu_turn_us (adreno_turn.h): gpu_fair_ms leaves one submission of each program ahead of the window server's next
  * frame. Of those, the ones that would hold that frame up are given after it. Not a program's full-screen picture: that
- * is what the frame is for. (0: off; 1000 by default -- board/adreno.c.)
+ * is what the frame is for. (0, off, by default: board/adreno.c.)
  */
 #include "adreno_turn.h"
 extern "C" uint32_t hakios_gpu_turn_us;

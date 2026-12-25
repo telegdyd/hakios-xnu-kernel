@@ -4737,8 +4737,11 @@ SYSCTL_UINT(_kern_hakios, OID_AUTO, gpu_dcvs_policy, CTLFLAG_RW | CTLFLAG_LOCKED
 /*
  * gpu_turn_us (iokit/Kernel/BoardGPU.cpp, adreno_turn.h): a program's work that would still be worked on when the window
  * server's next frame is due waits for that frame to be given first, until so many microseconds after its time (0: never).
+ * Off: with 1000, on the OnePlus 10 Pro, 1 to 10 submissions waited in the interface's steps and three unlocks, and the
+ * window server stood behind others' work as long as without (0.7 s in three unlocks, half its submissions, 1.5 ms each:
+ * most likely the wallpaper's own full-screen pictures, which are not held back).
  */
-uint32_t hakios_gpu_turn_us = 1000;
+uint32_t hakios_gpu_turn_us = 0;
 SYSCTL_UINT(_kern_hakios, OID_AUTO, gpu_turn_us, CTLFLAG_RW | CTLFLAG_LOCKED, &hakios_gpu_turn_us, 0,
     "a program's work waits for the window server's next frame until this long after it is due (0: never)");
 

@@ -1075,7 +1075,7 @@ static struct {
 } gStillStat;
 static LCK_MTX_DECLARE(gRestLock, &gStillGroup);        /* the display's memory speed given up or taken back; before gStillLock */
 static bool gResting;                                   /* ... given up (gRestLock) */
-static uint32_t gRests;
+static uint32_t gRests, gRestBack;                       /* times given up; the longest it took to have it back, microseconds */
 static bool gTouched;                                   /* a touch on a still screen, for holdLook() */
 static uint32_t gStillFrames;                           /* the frame counter as the last flip was written */
 static uint32_t gFlipFlushBits;                         /* CTL_FLUSH's of a flip */
@@ -1110,8 +1110,11 @@ static void
 restEnd(void)
 {
 	if (gResting) {
+		const uint64_t began = mach_absolute_time();
+
 		(void) hakios_display_rests(false);
 		gResting = false;
+		gRestBack = MAX(gRestBack, (uint32_t) micros(mach_absolute_time() - began));
 	}
 }
 
@@ -1211,7 +1214,7 @@ stillLook(thread_call_param_t, thread_call_param_t)
 	if (gStillAsleep || gPanelAsleep) {
 		__atomic_store_n(&gStill.armed, 0, __ATOMIC_SEQ_CST);
 	} else if (__atomic_load_n(&gStill.on, __ATOMIC_SEQ_CST) == 0 &&
-	    !still_sent((mdssRead(kDPUCTLs[FLIP_CTL] + CTL_FLUSH) & gFlipFlushBits) != 0,
+	    mach_absolute_time() >= __atomic_load_n(&gStill.last, __ATOMIC_SEQ_CST) + usToAbs((uint64_t) ms * 1000) && !still_sent((mdssRead(kDPUCTLs[FLIP_CTL] + CTL_FLUSH) & gFlipFlushBits) != 0,
 	    __atomic_load_n(&gStillFrames, __ATOMIC_SEQ_CST), intfRead(INTF_FRAME_COUNT))) {
 		if (++looks < STILL_LOOKS) {
 			again = mach_absolute_time() + usToAbs(STILL_LOOK_US);
@@ -1220,10 +1223,9 @@ stillLook(thread_call_param_t, thread_call_param_t)
 			gStillStat.unsent++;
 			__atomic_store_n(&gStill.armed, 0, __ATOMIC_SEQ_CST);
 		}
-	} else if ((again = still_look(&gStill, mach_absolute_time(), usToAbs((uint64_t) ms * 1000))) == 0) {
+	} else if (looks = 0, (again = still_look(&gStill, mach_absolute_time(), usToAbs((uint64_t) ms * 1000))) == 0) {
 		uint32_t wanted = refreshDivWanted(true);
 
-		looks = 0;
 		gStillStat.divided++;
 		gStillStat.since = mach_absolute_time();
 		if (wanted != gRefreshDivNow) {
@@ -1425,9 +1427,9 @@ sysctl_fb_still_state SYSCTL_HANDLER_ARGS
 	lck_spin_unlock(&gStillLock);
 	int size = snprintf(text, sizeof(text), "div %u, still %u, %u times for %llu ms in all; back for a swap %u, a flip %u, "
 	    "a touch %u, refreshes asked for %u; up %llu ms; panel held %u (told %u), %u times, commands %u failed %u; first frame "
-	    "after it %u us, longest %u, over 25 ms %u; memory given up %u, %u times; not sent whole %u", div, on, divided, micros(ticks) / 1000, back[kMovedSwap],
+	    "after it %u us, longest %u, over 25 ms %u; memory given up %u, %u times, back in %u us at most; not sent whole %u", div, on, divided, micros(ticks) / 1000, back[kMovedSwap],
 	    back[kMovedFlip], back[kMovedTouch], back[kMovedRefreshes], micros(mach_absolute_time()) / 1000, gHeld, told,
-	    gHoldStat.held, sets, failed, gHoldStat.last, gHoldStat.longest, gHoldStat.late, gResting, gRests, gStillStat.unsent);
+	    gHoldStat.held, sets, failed, gHoldStat.last, gHoldStat.longest, gHoldStat.late, gResting, gRests, gRestBack, gStillStat.unsent);
 
 	return SYSCTL_OUT(req, text, (size_t) size + 1);
 }
