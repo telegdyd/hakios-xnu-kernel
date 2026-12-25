@@ -88,6 +88,8 @@ extern kern_return_t kernel_thread_start_priority(thread_continue_t, void *, int
 #define APFS_RW_MAX_XATTR       (16u << 20)
 #define APFS_RW_IO_MAX          (1u << 20)      /* one device request */
 
+extern void loader_log_line(const char * line);         /* osfmk/arm64/loader_return.c */
+
 static LCK_GRP_DECLARE(apfs_rw_grp, "apfs-rw");
 
 struct apfs_rwnode;
@@ -117,6 +119,8 @@ struct apfs_rwmount {
 	bool                 rm_commit_now;     /* it has grown too big to wait for its age */
 	bool                 rm_broken;         /* half of an operation is in it: never committed */
 	const char          *rm_broken_why;
+	const char          *rm_broken_cause;   /* the writer's own words for it, and the error */
+	int                  rm_broken_error;
 	bool                 rm_stopping;
 	bool                 rm_committer_on;
 	struct apfs_rwnode **rm_hash;
@@ -376,6 +380,22 @@ rw_clean_error(int error)
 	}
 }
 
+/* Nothing more is written to the volume: why, for kern.apfs_rw, and in the loader's log, which outlasts the run */
+static void
+rw_broke(struct apfs_rwmount *rm, const char *what, int error, const char *cause)
+{
+	char line[200];
+
+	rm->rm_broken = true;
+	rm->rm_broken_why = what;
+	rm->rm_broken_cause = cause;
+	rm->rm_broken_error = error;
+	snprintf(line, sizeof(line), "apfs-rw: %s failed (%d, %s): nothing more is written to this volume; it stays as the last "
+	    "commit left it\n", what, error, cause != NULL ? cause : "");
+	printf("%s", line);
+	loader_log_line(line);
+}
+
 /* A changing operation's end (the lock held): the transaction has changes, or is broken */
 /* The transaction has changes (the lock held): the committer told when it is the first, to count the age from it */
 static void
@@ -397,10 +417,7 @@ rw_changed(struct apfs_rwmount *rm, int error, const char *what)
 		rw_mark_dirty(rm);
 		rm->rm_ops++;
 	} else if (!rw_clean_error(error) && !rm->rm_broken) {
-		rm->rm_broken = true;
-		rm->rm_broken_why = what;
-		printf("apfs-rw: %s failed half-way (%d, %s): nothing more is written to this volume; it stays as the last "
-		    "commit left it\n", what, error, rm->rm_w.why != NULL ? rm->rm_w.why : "");
+		rw_broke(rm, what, error, rm->rm_w.why);
 	}
 	if (error == 0 && (rm->rm_w.ndirty > APFS_RW_DIRTY_MAX || apfs_w_queues_full(&rm->rm_w))) {
 		rm->rm_commit_now = true;
@@ -484,13 +501,9 @@ rw_commit(struct apfs_rwmount *rm, bool push)
 		if ((error = apfs_wvol_open(&rm->rm_w, (uint32_t)rm->rm_volume, &rm->rm_v)) != 0) {
 			printf("apfs-rw: the volume does not open after a commit (%d)\n", error);
 		}
-	} else {
-		printf("apfs-rw: the commit failed (%d, %s): nothing more is written to this volume\n", error,
-		    rm->rm_w.why != NULL ? rm->rm_w.why : "");
 	}
 	if (error != 0) {
-		rm->rm_broken = true;
-		rm->rm_broken_why = "a commit";
+		rw_broke(rm, "a commit", error, rm->rm_w.why);
 		rw_unlock(rm);
 		lck_mtx_unlock(&rm->rm_cmtx);
 		return error;
@@ -502,10 +515,7 @@ rw_commit(struct apfs_rwmount *rm, bool push)
 	rw_lock_at(rm, "rw_commit (after the writes)");
 	apfs_w_io_done(&rm->rm_w, l, error);
 	if (error != 0) {
-		rm->rm_broken = true;
-		rm->rm_broken_why = "a commit's writes";
-		printf("apfs-rw: a commit's writes failed (%d): nothing more is written to this volume; it stays as the last "
-		    "commit whose writes went out\n", error);
+		rw_broke(rm, "a commit's writes", error, NULL);
 	} else {
 		apfs_w_trim(&rm->rm_w, APFS_RW_KEEP_BLOCKS);
 		absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
@@ -3063,13 +3073,18 @@ apfs_rw_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused i
 	for (struct apfs_rwmount *rm = apfs_rw_mounts; rm != NULL && used < 4000; rm = rm->rm_next) {
 		used += (size_t)snprintf(buf + used, 8192 - used,
 		    "%s: xid %llu, %llu free of %llu, %llu commits (%llu ms, longest %llu ms), %llu ops, %llu fsyncs, %llu purged, "
-		    "%llu blocks held (%llu dirty)%s%s%s\n", vfs_statfs(rm->rm_mp)->f_mntonname, (unsigned long long)rm->rm_w.xid,
+		    "%llu blocks held (%llu dirty), %llu and %llu runs freed and kept%s%s%s\n", vfs_statfs(rm->rm_mp)->f_mntonname, (unsigned long long)rm->rm_w.xid,
 		    (unsigned long long)apfs_w_space(&rm->rm_w), (unsigned long long)rm->rm_w.block_count,
 		    (unsigned long long)rm->rm_commits, (unsigned long long)rm->rm_commit_us / 1000,
 		    (unsigned long long)rm->rm_commit_us_max / 1000, (unsigned long long)rm->rm_ops,
 		    (unsigned long long)rm->rm_fsyncs, (unsigned long long)rm->rm_purged, (unsigned long long)rm->rm_w.nblocks,
-		    (unsigned long long)rm->rm_w.ndirty, rm->rm_broken ? ", BROKEN at " : "",
+		    (unsigned long long)rm->rm_w.ndirty, (unsigned long long)rm->rm_w.fq[APFS_SFQ_IP].count,
+		    (unsigned long long)rm->rm_w.fq[APFS_SFQ_MAIN].count, rm->rm_broken ? ", BROKEN at " : "",
 		    rm->rm_broken ? rm->rm_broken_why : "", rm->rm_dirty ? ", changes not committed yet" : "");
+		if (rm->rm_broken) {
+			used += (size_t)snprintf(buf + used, 8192 - used, "  broken by error %d: %s\n", rm->rm_broken_error,
+			    rm->rm_broken_cause != NULL ? rm->rm_broken_cause : "(no reason given)");
+		}
 		used += (size_t)snprintf(buf + used, 8192 - used,
 		    "  us/count: device reads %llu/%llu, writes %llu/%llu, flushes %llu/%llu; make %llu/%llu, vnode_create %llu/%llu, "
 		    "remove %llu/%llu, purge %llu, blockmap %llu/%llu, a write's metadata %llu/%llu, cluster_write %llu, "
