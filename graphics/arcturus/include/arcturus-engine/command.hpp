@@ -214,7 +214,7 @@ public:
     enum PassKind : uint32_t { kPassDraw = 0, kPassCopy = 1, kPassClear = 2, kPassDispatch = 3 };
     struct PassTime { PassKind kind; uint32_t width, height, draws; double us; uint32_t tiles = 0; uint64_t tuneKey = 0; uint8_t attached = 0, touched = 0; std::string sysmemWhy;
                      std::string first, last; const char* lastRaw = nullptr; uintptr_t target = 0; };   // FIRST / LAST: the program (or kernel) of its first and last draw, copied (setNamePasses); TARGET: its first attachment, to tell a pass opened again on the same one   // ATTACHED / TOUCHED: the colour attachments set, and those its draws wrote or read (a GMEM pass's)   // tiles 0: in sysmem; tuneKey: CommandQueue::preferGmem's
-    static constexpr uint32_t kMaxProfiled = 64;
+    static constexpr uint32_t kMaxProfiled = 256;   // (a neural network is some 200 dispatches)
     void setProfile(bool on) { profile_ = on; }
     // ...and each draw of a sysmem pass on its own, the first kMaxProfiledDraws: a wait for idle before it and after it,
     // the counter at both (so the draws no longer overlap: what each costs alone), with its program's name. Which

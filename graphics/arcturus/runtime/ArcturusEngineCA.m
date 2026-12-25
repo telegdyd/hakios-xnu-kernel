@@ -8938,7 +8938,12 @@ hm_fps_note(BOOL present, double gpu, double latency, arcturus_engine_cb *cb)
 						hm_print("sources: buffer %u: %d passes (%u draws, %u dispatches, %u copies, %u clears), %.1f ms on the GPU\n", buffer, n,
 							 draws, dispatches, copies, clears, gpu * 1e3);
 					}
-					if (n >= 3 && (listed < 3 || (unsigned)n > most)) {
+					const char *opened = "", *closed = "";
+					unsigned long unused = 0;
+
+					/* (one begun before the file was there has no names) */
+					if (n >= 3) arcturus_engine_cb_pass_names(cb, 0, &opened, &closed, &unused);
+					if (n >= 3 && opened[0] != 0 && (listed < 3 || (unsigned)n > most)) {
 						unsigned long targets[64];
 						unsigned ntargets = 0;
 						listed++;
