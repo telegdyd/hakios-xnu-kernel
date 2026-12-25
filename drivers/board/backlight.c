@@ -1526,10 +1526,14 @@ hakios_backlight_init(void)
  * to the panel's memory and the loader sees a lit display. One core, interrupts off.
  */
 extern void hakios_display_rails_leaving(void) __attribute__((weak));
+extern void hakios_display_rests_leaving(void) __attribute__((weak));
 
 void
 hakios_display_power_quiesce(void)
 {
+	if (hakios_display_rests_leaving != NULL) {
+		hakios_display_rests_leaving();                 /* (the memory's speed for the frames below: soc_sleep.c) */
+	}
 	if (profile.backend == BL_DCS && !panel_asleep && hold_now != 0 && dp_regs_on()) {
 		(void)hold_send(0);                             /* (before the last frames are waited for) */
 		hold_now = 0;

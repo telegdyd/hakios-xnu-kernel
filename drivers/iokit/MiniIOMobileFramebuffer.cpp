@@ -304,13 +304,24 @@ static TUNABLE_WRITEABLE(uint32_t, gRefreshDiv, "fb_refresh_div", 1);
 #define REFRESH_DIV_MOST        10u
 /*
  * Boot-arg fb_still=MS, or sysctl kern.hakios.fb_still=MS at any time: once nothing has moved for so many milliseconds (no
- * swap, no touch), the picture is sent at every REFRESH_DIV_MOST'th refresh only, until something does (stillMoved()). The
- * panel shows it from its own memory meanwhile, at its full rate. 0: never.
+ * swap, no touch) and the panel has the last frame whole, no more are sent (fb_on_demand, below; without it: at every
+ * REFRESH_DIV_MOST'th refresh only), until something does (stillMoved()). The panel shows it from its own memory
+ * meanwhile. Longer than a 60 Hz frame, shorter than a 30 Hz video's: nothing is sent between those. 0: never.
  * The next frame then waits for the panel's next refresh and no longer: measured 1 to 11 ms after the divider went back to 1,
  * wherever in the count of ten that was (the OnePlus 10 Pro; the same with the auto-refresh taken off and on again).
  */
-static TUNABLE_WRITEABLE(uint32_t, gStillMs, "fb_still", 50);
-#define STILL_MS_LEAST          40u                     /* (longer than a flush waits to be taken, and than a 30 Hz video's frame) */
+static TUNABLE_WRITEABLE(uint32_t, gStillMs, "fb_still", 20);
+#define STILL_MS_LEAST          17u
+#define STILL_LOOK_US           3000u                   /* ... looked at again so often while the panel has not all of the last frame */
+#define STILL_LOOKS             60u                     /* ... and so often at most: something is wrong, every refresh stays sent */
+/*
+ * Boot-arg fb_on_demand=1 (the default), or sysctl kern.hakios.fb_on_demand at any time: a still screen is not sent at all, and
+ * after REST_MS of that the display's part of the memory's speed is given up as well (board/soc_sleep.c
+ * hakios_display_rests()): nothing fetches. Taken back before the next frame is sent. 0: a still screen is sent 12 times a second.
+ */
+static TUNABLE_WRITEABLE(uint32_t, gOnDemand, "fb_on_demand", 1);
+#define REST_MS                 150u
+extern "C" bool hakios_display_rests(bool resting) __attribute__((weak));
 #define STILL_MS_MOST           60000u
 /*
  * Boot-arg fb_panel_hold=MS, or sysctl kern.hakios.fb_panel_hold=MS at any time: once the picture has been sent less often
@@ -1059,9 +1070,15 @@ static thread_call_t gStillCall;
 static bool gStillAsleep;                               /* the panel asleep, or going to: its register is board/backlight.c's */
 enum { kMovedSwap, kMovedFlip, kMovedTouch, kMovedRefreshes, kMovedKinds };
 static struct {
-	uint32_t divided, back[kMovedKinds];
+	uint32_t divided, back[kMovedKinds], unsent;
 	uint64_t since, ticks;                          /* divided since; and for so long in all before */
 } gStillStat;
+static LCK_MTX_DECLARE(gRestLock, &gStillGroup);        /* the display's memory speed given up or taken back; before gStillLock */
+static bool gResting;                                   /* ... given up (gRestLock) */
+static uint32_t gRests;
+static bool gTouched;                                   /* a touch on a still screen, for holdLook() */
+static uint32_t gStillFrames;                           /* the frame counter as the last flip was written */
+static uint32_t gFlipFlushBits;                         /* CTL_FLUSH's of a flip */
 static thread_call_t gHoldCall;                         /* (one at a time: THREAD_CALL_OPTIONS_ONCE) */
 static uint32_t gHeld;                                  /* fb_panel_hold: what the panel is told, or being told (gStillLock) */
 static struct {
@@ -1078,7 +1095,24 @@ refreshDivWrite(uint32_t wanted)
 		gPanel.periodLocked = true;
 	}
 	__atomic_store_n(&gRefreshDivNow, wanted, __ATOMIC_SEQ_CST);
-	intfWrite(INTF_TEAR_AUTOREFRESH_CONFIG, 0x80000000u | wanted);
+	/* (0: none sent any more; the one on its way is ended) */
+	intfWrite(INTF_TEAR_AUTOREFRESH_CONFIG, wanted == 0 ? 1u : 0x80000000u | wanted);
+}
+
+static uint32_t
+refreshDivWanted(bool still)
+{
+	return still_divider(gRefreshDiv, still, REFRESH_DIV_MOST, gOnDemand ? 0 : REFRESH_DIV_MOST);
+}
+
+/* The memory's speed back for the display, if it was given up: before anything is sent. With gRestLock. */
+static void
+restEnd(void)
+{
+	if (gResting) {
+		(void) hakios_display_rests(false);
+		gResting = false;
+	}
 }
 
 /*
@@ -1089,16 +1123,17 @@ refreshDivWrite(uint32_t wanted)
 static void
 refreshDivApply(void)
 {
+	lck_mtx_lock(&gRestLock);
+	restEnd();
 	lck_spin_lock(&gStillLock);
-	uint32_t wanted = still_divider(gRefreshDiv, gFlipState == 1 && __atomic_load_n(&gStill.on, __ATOMIC_SEQ_CST) != 0,
-	    REFRESH_DIV_MOST);
+	uint32_t wanted = refreshDivWanted(gFlipState == 1 && __atomic_load_n(&gStill.on, __ATOMIC_SEQ_CST) != 0);
 
 	if ((gFlipState == 1 || gFlipState == 6) && !gPanelAsleep && !gStillAsleep && wanted != gRefreshDivNow) {
 		refreshDivWrite(wanted);
 	}
-	const bool held = gHeld != 0;
 	lck_spin_unlock(&gStillLock);
-	if (held) {
+	lck_mtx_unlock(&gRestLock);
+	if (gHoldCall != NULL) {
 		thread_call_enter(gHoldCall);
 	}
 }
@@ -1113,8 +1148,8 @@ stillArm(void)
 }
 
 /*
- * Something moves, or is about to: every refresh sent from now on. Called for every swap, flip and touch; with nothing
- * divided it is a store and two loads.
+ * Something moves, or is about to: every refresh sent from now on. Called for every swap and flip; with nothing divided it
+ * is a store and two loads. It may wait (the memory's speed): a touch goes through holdLook().
  */
 static void
 stillMoved(unsigned kind)
@@ -1122,9 +1157,11 @@ stillMoved(unsigned kind)
 	if (still_active(&gStill, mach_absolute_time())) {
 		/* (the display's hardware off: hakios_fb_panel_asleep() has taken the division back) */
 		if (mdssMapped() && mdssHold()) {
+			lck_mtx_lock(&gRestLock);
+			restEnd();
 			lck_spin_lock(&gStillLock);
 			if (still_back(&gStill)) {
-				uint32_t wanted = still_divider(gRefreshDiv, false, REFRESH_DIV_MOST);
+				uint32_t wanted = refreshDivWanted(false);
 
 				gStillStat.back[kind]++;
 				gStillStat.ticks += mach_absolute_time() - gStillStat.since;
@@ -1140,22 +1177,29 @@ stillMoved(unsigned kind)
 				}
 			}
 			lck_spin_unlock(&gStillLock);
+			lck_mtx_unlock(&gRestLock);
 			mdssRelease();
 		}
 	}
 	stillArm();
 }
 
-/* (a finger or a button: board/input.c, ahead of whatever the interface draws for it) */
+/* (a finger or a button: board/input.c, with its lock, ahead of whatever the interface draws for it) */
 extern "C" void
 hakios_fb_touched(void)
 {
-	stillMoved(kMovedTouch);
+	if (still_active(&gStill, mach_absolute_time())) {
+		__atomic_store_n(&gTouched, true, __ATOMIC_SEQ_CST);
+		thread_call_enter(gHoldCall);
+	} else {
+		stillArm();
+	}
 }
 
 static void
 stillLook(thread_call_param_t, thread_call_param_t)
 {
+	static uint32_t looks;                  /* (one look is due at a time) */
 	const uint32_t ms = gStillMs;
 	uint64_t again = 0;
 
@@ -1166,17 +1210,26 @@ stillLook(thread_call_param_t, thread_call_param_t)
 	lck_spin_lock(&gStillLock);
 	if (gStillAsleep || gPanelAsleep) {
 		__atomic_store_n(&gStill.armed, 0, __ATOMIC_SEQ_CST);
+	} else if (__atomic_load_n(&gStill.on, __ATOMIC_SEQ_CST) == 0 &&
+	    !still_sent((mdssRead(kDPUCTLs[FLIP_CTL] + CTL_FLUSH) & gFlipFlushBits) != 0,
+	    __atomic_load_n(&gStillFrames, __ATOMIC_SEQ_CST), intfRead(INTF_FRAME_COUNT))) {
+		if (++looks < STILL_LOOKS) {
+			again = mach_absolute_time() + usToAbs(STILL_LOOK_US);
+		} else {
+			looks = 0;
+			gStillStat.unsent++;
+			__atomic_store_n(&gStill.armed, 0, __ATOMIC_SEQ_CST);
+		}
 	} else if ((again = still_look(&gStill, mach_absolute_time(), usToAbs((uint64_t) ms * 1000))) == 0) {
-		uint32_t wanted = still_divider(gRefreshDiv, true, REFRESH_DIV_MOST);
+		uint32_t wanted = refreshDivWanted(true);
 
+		looks = 0;
 		gStillStat.divided++;
 		gStillStat.since = mach_absolute_time();
 		if (wanted != gRefreshDivNow) {
 			refreshDivWrite(wanted);
 		}
-		if (gHoldMs != 0 && gHoldCall != NULL) {
-			thread_call_enter_delayed(gHoldCall, gStillStat.since + usToAbs((uint64_t) gHoldMs * 1000));
-		}
+		thread_call_enter_delayed(gHoldCall, gStillStat.since + usToAbs(REST_MS * 1000));
 	}
 	lck_spin_unlock(&gStillLock);
 	mdssRelease();
@@ -1210,6 +1263,32 @@ holdFirstFrame(void)
 	gHoldStat.late += took > 25000;
 }
 
+/* fb_on_demand: the memory's speed given up once nothing has been sent for REST_MS; when to ask again, or 0. */
+static uint64_t
+restLook(void)
+{
+	uint64_t due = 0;
+
+	if (hakios_display_rests == NULL) {
+		return 0;
+	}
+	lck_mtx_lock(&gRestLock);
+	lck_spin_lock(&gStillLock);
+	if (!gResting && gFlipState == 1 && !gStillAsleep && !gPanelAsleep && gRefreshDivNow == 0 &&
+	    __atomic_load_n(&gStill.on, __ATOMIC_SEQ_CST) != 0) {
+		due = gStillStat.since + usToAbs(REST_MS * 1000);
+	}
+	lck_spin_unlock(&gStillLock);
+	/* (whoever has it sent again waits for this lock first) */
+	if (due != 0 && mach_absolute_time() >= due) {
+		due = 0;
+		gResting = hakios_display_rests(true);
+		gRests += gResting;
+	}
+	lck_mtx_unlock(&gRestLock);
+	return due;
+}
+
 /*
  * fb_panel_hold: the panel told what it is to be told now, until that is what it was told (something may move while the
  * commands are on their way: whoever sees gHeld set then has this called once more).
@@ -1219,16 +1298,23 @@ holdLook(thread_call_param_t, thread_call_param_t)
 {
 	uint32_t told = UINT32_MAX;
 
+	if (__atomic_exchange_n(&gTouched, false, __ATOMIC_SEQ_CST)) {
+		stillMoved(kMovedTouch);
+	}
+	const uint64_t rest = restLook();
+
 	for (;;) {
 		uint64_t due = 0;
 
 		lck_spin_lock(&gStillLock);
 		const uint32_t was = gHeld;
-		const uint32_t wanted = gStillAsleep || gPanelAsleep || gFlipState != 1 ? 0 :
-		    still_hold(&gStill, mach_absolute_time(), gStillStat.since, usToAbs((uint64_t) gHoldMs * 1000), gRefreshDivNow, &due);
+		const uint32_t wanted = gStillAsleep || gPanelAsleep || gFlipState != 1 || hakios_panel_hold == NULL ? 0 :
+		    still_hold(&gStill, mach_absolute_time(), gStillStat.since, usToAbs((uint64_t) gHoldMs * 1000),
+		    gRefreshDivNow == 0 ? REFRESH_DIV_MOST : gRefreshDivNow, &due);
 		gHeld = wanted;
 		lck_spin_unlock(&gStillLock);
 		if (wanted == told || (told == UINT32_MAX && wanted == was)) {
+			due = due == 0 || (rest != 0 && rest < due) ? rest : due;
 			if (due != 0) {
 				thread_call_enter_delayed(gHoldCall, due);
 			}
@@ -1254,6 +1340,8 @@ stillSleeps(bool asleep)
 	if (asleep) {
 		bool held = mdssMapped() && mdssHold();
 
+		lck_mtx_lock(&gRestLock);
+		restEnd();
 		lck_spin_lock(&gStillLock);
 		if (still_back(&gStill)) {
 			gStillStat.ticks += mach_absolute_time() - gStillStat.since;
@@ -1264,10 +1352,15 @@ stillSleeps(bool asleep)
 		gStillAsleep = true;
 		gHeld = 0;                      /* (board/backlight.c has the panel at its full rate before it sleeps) */
 		lck_spin_unlock(&gStillLock);
+		lck_mtx_unlock(&gRestLock);
 		if (held) {
 			mdssRelease();
 		}
 	} else {
+		if (mdssMapped() && mdssHold()) {
+			__atomic_store_n(&gStillFrames, intfRead(INTF_FRAME_COUNT), __ATOMIC_SEQ_CST);  /* (it began anew) */
+			mdssRelease();
+		}
 		lck_spin_lock(&gStillLock);
 		gStillAsleep = false;
 		lck_spin_unlock(&gStillLock);
@@ -1294,13 +1387,30 @@ sysctl_fb_still SYSCTL_HANDLER_ARGS
 	return 0;
 }
 SYSCTL_PROC(_kern_hakios, OID_AUTO, fb_still, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, sysctl_fb_still,
-    "IU", "milliseconds without a frame or a touch until the picture is sent at every 10th refresh only (0: never)");
+    "IU", "milliseconds without a frame or a touch until the picture is not sent any more (0: never)");
+
+static int
+sysctl_fb_on_demand SYSCTL_HANDLER_ARGS
+{
+#pragma unused(arg1, arg2)
+	uint32_t value = gOnDemand;
+	int error = sysctl_handle_int(oidp, &value, 0, req);
+
+	if (error != 0 || req->newptr == USER_ADDR_NULL) {
+		return error;
+	}
+	gOnDemand = value != 0;
+	stillMoved(kMovedRefreshes);
+	return 0;
+}
+SYSCTL_PROC(_kern_hakios, OID_AUTO, fb_on_demand, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, sysctl_fb_on_demand,
+    "IU", "a still screen: 1 not sent at all, 0 sent at every 10th refresh");
 
 static int
 sysctl_fb_still_state SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
-	char text[448];
+	char text[512];
 	uint32_t told = 0, sets = 0, failed = 0;
 
 	if (hakios_panel_hold_state != NULL) {
@@ -1315,9 +1425,9 @@ sysctl_fb_still_state SYSCTL_HANDLER_ARGS
 	lck_spin_unlock(&gStillLock);
 	int size = snprintf(text, sizeof(text), "div %u, still %u, %u times for %llu ms in all; back for a swap %u, a flip %u, "
 	    "a touch %u, refreshes asked for %u; up %llu ms; panel held %u (told %u), %u times, commands %u failed %u; first frame "
-	    "after it %u us, longest %u, over 25 ms %u", div, on, divided, micros(ticks) / 1000, back[kMovedSwap],
+	    "after it %u us, longest %u, over 25 ms %u; memory given up %u, %u times; not sent whole %u", div, on, divided, micros(ticks) / 1000, back[kMovedSwap],
 	    back[kMovedFlip], back[kMovedTouch], back[kMovedRefreshes], micros(mach_absolute_time()) / 1000, gHeld, told,
-	    gHoldStat.held, sets, failed, gHoldStat.last, gHoldStat.longest, gHoldStat.late);
+	    gHoldStat.held, sets, failed, gHoldStat.last, gHoldStat.longest, gHoldStat.late, gResting, gRests, gStillStat.unsent);
 
 	return SYSCTL_OUT(req, text, (size_t) size + 1);
 }
@@ -4105,10 +4215,9 @@ IOMobileFramebuffer::flipSetUp(void)
 		    fFlipHome[0][0], fFlipHome[0][2], fFlipHome[0][3], fFlipHome[0][FLIP_HOME_SCALER]);
 	}
 	if (gStillCall == NULL) {
-		if (hakios_panel_hold != NULL) {
-			gHoldCall = thread_call_allocate_with_options(holdLook, NULL, THREAD_CALL_PRIORITY_KERNEL_HIGH,
-			    THREAD_CALL_OPTIONS_ONCE);
-		}
+		gFlipFlushBits = fFlipFlush;
+		gHoldCall = thread_call_allocate_with_options(holdLook, NULL, THREAD_CALL_PRIORITY_KERNEL_HIGH,
+		    THREAD_CALL_OPTIONS_ONCE);
 		gStillCall = thread_call_allocate(stillLook, NULL);
 	}
 	gFlipState = 1;
@@ -4625,6 +4734,7 @@ IOMobileFramebuffer::flipCommit(int shown, uint64_t phys, uint32_t videoFlush)
 {
 	uint32_t ctl = kDPUCTLs[FLIP_CTL];
 
+	__atomic_store_n(&gStillFrames, intfRead(INTF_FRAME_COUNT), __ATOMIC_SEQ_CST);
 	__asm__ volatile ("dsb sy" ::: "memory");
 	mdssWrite(ctl + CTL_FLUSH, fFlipFlush | videoFlush);
 	fFlipWritten = mach_absolute_time();

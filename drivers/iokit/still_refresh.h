@@ -73,14 +73,25 @@ still_back(struct still_refresh *s)
 	return __atomic_exchange_n(&s->on, 0, __ATOMIC_SEQ_CST) != 0;
 }
 
-/* The divider the controller is to have: the one set by hand if there is one, else MOST on a still screen. */
+/* The divider the controller is to have: the one set by hand if there is one, else AT_REST on a still screen (0: none sent). */
 static inline uint32_t
-still_divider(uint32_t by_hand, bool still, uint32_t most)
+still_divider(uint32_t by_hand, bool still, uint32_t most, uint32_t at_rest)
 {
 	if (by_hand > 1) {
 		return by_hand < most ? by_hand : most;
 	}
-	return still ? most : 1;
+	return still ? at_rest : 1;
+}
+
+/*
+ * Whether the panel has all of the last flip, so that the sending may stop at any point: its flush taken, and two frames
+ * begun since it was written with the counter at FROM. The first of them may have been on its way then; the second one's
+ * beginning (or end: whichever the counter counts) is after the end of the first that shows the flip.
+ */
+static inline bool
+still_sent(bool flush_pending, uint32_t from, uint32_t frames)
+{
+	return !flush_pending && frames - from >= 2;
 }
 
 /*

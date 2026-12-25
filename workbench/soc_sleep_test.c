@@ -349,6 +349,52 @@ bcm_sum_and_sets(void)
 	CHECK(hakios_soc_sleep_quiesce(), "quiesce returns true");
 }
 
+/* the vote a BCM was sent last */
+static uint32_t
+kept(const char *name)
+{
+	int k = keep_slot(name);
+
+	return k >= 0 ? keep[k].sent : 0;
+}
+
+/* the screen lit but nothing sent to it: the display's votes and the lowest row's floor given up, and back before a frame */
+static void
+display_rests_and_back(void)
+{
+	uint32_t low[3] = { 800000, 800000, 800000 }, mid[3] = { 1200000, 1400000, 1400000 }, mc0, mm0;
+
+	setup_board();
+	CHECK(!hakios_display_rests(true), "no floor yet: nothing to give up");
+	hakios_soc_sleep_init();
+	hakios_soc_sleep_follow(low, 3);
+	mc0 = kept("MC0");
+	mm0 = kept("MM0");
+	CHECK(floor_ddr == 547 && floor_display && mm0 != BCM_COMMIT, "in use: %u, MM0 %#x", floor_ddr, mm0);
+
+	CHECK(hakios_display_rests(true), "given up");
+	CHECK(floor_ddr == 200 && !floor_display && (kept("MC0") & 0x3fffu) < (mc0 & 0x3fffu) && kept("MM0") == BCM_COMMIT,
+	    "resting: %u, MC0 %#x MM0 %#x", floor_ddr, kept("MC0"), kept("MM0"));
+	/* the processors' look meanwhile changes nothing of it; faster processors have their own row, and slow ones 200 again */
+	hakios_soc_sleep_follow(low, 3);
+	CHECK(floor_ddr == 200 && !floor_display && kept("MM0") == BCM_COMMIT, "looked at: %u", floor_ddr);
+	hakios_soc_sleep_follow(mid, 3);
+	CHECK(floor_ddr == 1017 && !floor_display && kept("MM0") == BCM_COMMIT, "faster: %u", floor_ddr);
+	hakios_soc_sleep_follow(low, 3);
+	CHECK(floor_ddr == 200, "slow again: %u", floor_ddr);
+
+	CHECK(hakios_display_rests(false), "back");
+	CHECK(floor_ddr == 547 && floor_display && kept("MC0") == mc0 && kept("MM0") == mm0, "back: %u, MC0 %#x (%#x) MM0 %#x (%#x)",
+	    floor_ddr, kept("MC0"), mc0, kept("MM0"), mm0);
+
+	/* the run's end while it rests: the votes there before the loader's frames, once */
+	CHECK(hakios_display_rests(true), "given up again");
+	hakios_display_rests_leaving();
+	CHECK(!display_resting, "not resting any more");
+	hakios_display_rests_leaving();
+	CHECK(hakios_soc_sleep_quiesce(), "quiesce returns true");
+}
+
 static void
 floor_follow_and_screen_off(void)
 {
@@ -438,7 +484,7 @@ main(int argc, char **argv)
 {
 	static const struct { const char *name; void (*run)(void); } scenarios[] = {
 		{ "bcm_sum_and_sets", bcm_sum_and_sets },
-		{ "floor_follow_and_screen_off", floor_follow_and_screen_off },
+		{ "floor_follow_and_screen_off", floor_follow_and_screen_off }, { "display_rests", display_rests_and_back },
 		{ "llcc_down_gating_and_collapse", llcc_down_gating_and_collapse },
 	};
 

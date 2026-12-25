@@ -4735,6 +4735,14 @@ SYSCTL_UINT(_kern_hakios, OID_AUTO, gpu_dcvs_policy, CTLFLAG_RW | CTLFLAG_LOCKED
     "GPU DCVS policy (1: frame-deadline, 0: load-based)");
 
 /*
+ * gpu_turn_us (iokit/Kernel/BoardGPU.cpp, adreno_turn.h): a program's work that would still be worked on when the window
+ * server's next frame is due waits for that frame to be given first, until so many microseconds after its time (0: never).
+ */
+uint32_t hakios_gpu_turn_us = 1000;
+SYSCTL_UINT(_kern_hakios, OID_AUTO, gpu_turn_us, CTLFLAG_RW | CTLFLAG_LOCKED, &hakios_gpu_turn_us, 0,
+    "a program's work waits for the window server's next frame until this long after it is due (0: never)");
+
+/*
  * The GPU's programs' buffers given back and kept for the next of the same size (iokit/Kernel/BoardGPU.cpp, struct
  * gpu_kept) are let go once given back longer than this many seconds ago (0: only when their program asks again, as
  * before); sysctl kern.hakios.gpu_kept_seconds. And what every program holds, a line each: sysctl kern.hakios.gpu_memory.
@@ -4778,6 +4786,23 @@ uint32_t
 hakios_gpu_last(void)
 {
 	return gpu_fence;
+}
+
+/* How long the core worked on submission `fence`, in microseconds: 0 when it is not done, or no longer known. */
+uint32_t
+hakios_gpu_took(uint32_t fence)
+{
+	volatile uint64_t *times = (volatile uint64_t *)(core_scratch.memory + GPU_TIMES_AT);
+	const uint32_t slot = fence % GPU_TIMES;
+	uint64_t begin, end;
+
+	if (fence == 0 || gpu_fence - fence >= GPU_TIMES || !hakios_gpu_done(fence)) {
+		return 0;
+	}
+	to_memory((vm_offset_t)&times[2 * slot], 16);
+	begin = times[2 * slot];
+	end = times[2 * slot + 1];
+	return begin != 0 && end > begin && end - begin < 19200000u ? (uint32_t)((end - begin) * 10 / 192) : 0;
 }
 
 /* The core is to write down what time it is: at one end of submission `fence`. */

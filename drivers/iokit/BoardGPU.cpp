@@ -322,6 +322,19 @@ static bool gGPUCached;                         /* boot-arg gpu_cached=1 */
  */
 extern "C" uint32_t hakios_gpu_fair_ms;       /* (board/adreno.c, where sysctl kern.hakios.gpu_fair_ms changes it) */
 #define gGPUFairMs hakios_gpu_fair_ms
+/*
+ * gpu_turn_us (adreno_turn.h): gpu_fair_ms leaves one submission of each program ahead of the window server's next
+ * frame. Of those, the ones that would hold that frame up are given after it. Not a program's full-screen picture: that
+ * is what the frame is for. (0: off; 1000 by default -- board/adreno.c.)
+ */
+#include "adreno_turn.h"
+extern "C" uint32_t hakios_gpu_turn_us;
+extern "C" uint32_t hakios_gpu_took(uint32_t fence);
+#define GPU_TURN_LEAST_US       300u                    /* work shorter than this holds nobody up */
+#define GPU_TURN_MOST_US        3000u                   /* ... and longer than this is waited with for no longer */
+static struct adreno_turn gGPUTurn;                     /* (with the lock) */
+static uint32_t gGPUTurnWaits, gGPUTurnMissed;          /* work that waited so; and of it, that whose frame did not come */
+static uint64_t gGPUTurnWaited;
 extern "C" void hakios_cputop_start(void);
 extern "C" void hakios_display_poll_settle(void);
 static uint64_t gGPUFairWaits, gGPUFairWaited;  /* submissions that waited so, and for how long together (absolute time) */
@@ -1726,6 +1739,7 @@ class HakiosGPUUserClient : public IOUserClient
 	uint32_t                fStrangers;             /* requests that named a buffer the client does not have */
 	uint32_t                fLastFence;             /* this client's last submission */
 	bool                    fYields;                /* ... which the next waits for (gpu_fair_ms): not the window server */
+	uint32_t                fTakes;                 /* microseconds its submissions take, of late (gpu_turn_us) */
 	char                    fName[32];              /* the program's, for what the log says of a submission that hangs */
 	int                     fPid;
 	struct gpu_left *       fLeft;                  /* fLeftRoom of them (GPU_LEFT, grown up to GPU_LEFT_MOST) */
@@ -1748,6 +1762,7 @@ class HakiosGPUUserClient : public IOUserClient
 	IOReturn clientSurfaceBuffer(MiniIOSurface * s, struct hakios_surface * request, uint64_t began);
 	IOReturn gemInfo(struct msm_gem_info * request);
 	IOReturn submit(struct msm_gem_submit * request);
+	void turnWait(const struct msm_gem_submit * request, const struct msm_gem_submit_bo * bos);
 	bool pushTouched(struct gpu_buffer * b, uint64_t began);
 	IOReturn show(const struct hakios_show * request);
 
@@ -2988,6 +3003,49 @@ HakiosGPUUserClient::pushTouched(struct gpu_buffer * b, uint64_t began)
 	return true;
 }
 
+/*
+ * A program's submission just before the window server's next frame, that would still be worked on when it comes: given
+ * after it (gpu_turn_us). With the lock held, which is let go of while waiting.
+ */
+void
+HakiosGPUUserClient::turnWait(const struct msm_gem_submit * request, const struct msm_gem_submit_bo * bos)
+{
+	const uint32_t took = hakios_gpu_took(fLastFence);
+	uint64_t began = mach_absolute_time(), takes, late, until;
+	const uint64_t frame = gGPUTurn.last;
+
+	/* (what its work takes: the longest of late, forgotten a quarter at a time) */
+	fTakes = took > fTakes - fTakes / 4 ? took : fTakes - fTakes / 4;
+	if (hakios_gpu_turn_us == 0 || fTakes < GPU_TURN_LEAST_US) {
+		return;
+	}
+	nanoseconds_to_absolutetime((uint64_t) MIN(fTakes, GPU_TURN_MOST_US) * NSEC_PER_USEC, &takes);
+	nanoseconds_to_absolutetime((uint64_t) MIN(hakios_gpu_turn_us, 4000u) * NSEC_PER_USEC, &late);
+	until = adreno_turn_wait(&gGPUTurn, began, takes, late);
+	if (until == 0) {
+		return;
+	}
+	for (uint32_t i = 0; i < request->nr_bos; i++) {
+		const uint32_t flags = bos[i].flags;
+		struct gpu_buffer * b = (flags & (MSM_SUBMIT_BO_READ | MSM_SUBMIT_BO_WRITE)) == MSM_SUBMIT_BO_READ ? NULL :
+		    buffer(bos[i].handle);
+
+		if (b != NULL && b->surface != NULL && gpuAppSized(b->surface)) {
+			return;
+		}
+	}
+	while (gGPUTurn.last == frame && mach_absolute_time() < until) {
+		AbsoluteTime deadline = until;
+
+		if (IOLockSleepDeadline(gGPULock, &gGPUTurn, deadline, THREAD_UNINT) == THREAD_TIMED_OUT) {
+			break;
+		}
+	}
+	gGPUTurnWaits++;
+	gGPUTurnMissed += gGPUTurn.last == frame;
+	gGPUTurnWaited += mach_absolute_time() - began;
+}
+
 IOReturn
 HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 {
@@ -3052,6 +3110,9 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 		(void)gpuWait(fLastFence, gGPUFairMs);
 		gGPUFairWaits++;
 		gGPUFairWaited += mach_absolute_time() - waited;
+	}
+	if (fYields) {
+		turnWait(request, bos);
 	}
 	/*
 	 * The GPU reads memory and writes memory. What this processor's cache holds of an IOSurface
@@ -3185,6 +3246,13 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 	/* (after the submission given again, too: clientClose() and gpu_fair_ms wait for this one) */
 	fLastFence = request->fence != 0 ? request->fence : fLastFence;
 	hakios_gpu_sent_by(request->fence, fYields ? GPU_SENT_PROGRAM : GPU_SENT_WINDOW_SERVER);
+	if (!fYields && request->fence != 0) {
+		uint64_t refresh;
+
+		nanoseconds_to_absolutetime(NSEC_PER_SEC / 120, &refresh);
+		adreno_turn_frame(&gGPUTurn, mach_absolute_time(), refresh);
+		IOLockWakeup(gGPULock, &gGPUTurn, false);
+	}
 	if (gpu_log && request->fence != 0) {
 		/* "tl: Q FENCE at US: N buffers, B of 4 MB or more, W words of commands": what was given (tl: q: what it took) */
 		uint32_t big = 0, all_words = 0;
@@ -3295,6 +3363,15 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 			IOLog("HakiosGPU: %llu submissions waited for their program's last first (gpu_fair_ms=%u), %llu us each\n",
 			    gGPUFairWaits, gGPUFairMs, gGPUFairWaits ? waited / 1000 / gGPUFairWaits : 0);
 			gGPUFairWaits = gGPUFairWaited = 0;
+		}
+		if (gGPUTurnWaits != 0) {
+			uint64_t waited;
+
+			absolutetime_to_nanoseconds(gGPUTurnWaited, &waited);
+			IOLog("HakiosGPU: %u submissions waited for the window server's frame (gpu_turn_us=%u), %llu us each; %u of them "
+			    "for none\n", gGPUTurnWaits, hakios_gpu_turn_us, waited / 1000 / gGPUTurnWaits, gGPUTurnMissed);
+			gGPUTurnWaits = gGPUTurnMissed = 0;
+			gGPUTurnWaited = 0;
 		}
 		{
 			char line[256];

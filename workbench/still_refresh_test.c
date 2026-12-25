@@ -80,8 +80,14 @@ main(void)
 	assert(!still_active(&s, 6000) && still_look(&s, 5990, 250) == 6250 && !s.on);
 
 	/* the divider: set by hand it stays; else the most on a still screen, and none while something moves */
-	assert(still_divider(1, false, 10) == 1 && still_divider(1, true, 10) == 10 && still_divider(0, false, 10) == 1);
-	assert(still_divider(4, false, 10) == 4 && still_divider(4, true, 10) == 4 && still_divider(99, true, 10) == 10);
+	assert(still_divider(1, false, 10, 10) == 1 && still_divider(1, true, 10, 10) == 10 && still_divider(0, false, 10, 10) == 1);
+	assert(still_divider(4, false, 10, 10) == 4 && still_divider(4, true, 10, 0) == 4 && still_divider(99, true, 10, 0) == 10);
+	/* ... or nothing sent at all */
+	assert(still_divider(1, true, 10, 0) == 0 && still_divider(1, false, 10, 0) == 1);
+
+	/* the panel has the last flip whole: taken, and the second frame after it begun; also over the counter's end */
+	assert(!still_sent(true, 100, 105) && !still_sent(false, 100, 100) && !still_sent(false, 100, 101) && still_sent(false, 100, 102));
+	assert(!still_sent(false, UINT32_MAX, 0) && still_sent(false, UINT32_MAX, 1));
 
 	/* the panel itself held down: once divided for long enough, at the controller's own rate; let go with the division */
 	struct still_refresh h = { .on = 1 };

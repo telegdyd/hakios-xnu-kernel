@@ -273,9 +273,17 @@ static bool floor_display, floor_display_known, floor_usb, floor_usb_known;
 static bool usb_host_link, floor_usb_sleep;
 static int usb_sleep_vote = 1;
 static bool floor_scanout;
+/*
+ * The screen lit, but nothing sent to it (the panel shows its picture from its own memory: iokit's
+ * MiniIOMobileFramebuffer.cpp, fb_on_demand): the display's votes are given up as with the screen off, and so is the part of
+ * the lowest row of the processors' floor that is there for the screen. With keep_lock.
+ */
+static bool display_resting;
+static uint32_t display_rests, floor_want_ddr, floor_want_llcc;
 static bool pcie_bw_needed;
 static int pcie_bw_slot = -1;
-static char floor_line[200];
+static char floor_line[320];
+static void floor_describe(void);
 
 SYSCTL_DECL(_kern_hakios);
 
@@ -284,6 +292,9 @@ ddr_floor_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused
 {
 	if (req->oldptr == USER_ADDR_NULL) {
 		return SYSCTL_OUT(req, floor_line, sizeof(floor_line));
+	}
+	if (keep_on) {
+		floor_describe();               /* (the screen's part comes and goes without a line of its own) */
 	}
 	return SYSCTL_OUT(req, floor_line, strlen(floor_line) + 1);
 }
@@ -441,11 +452,11 @@ static void
 floor_describe(void)
 {
 	snprintf(floor_line, sizeof(floor_line),
-	    "ddr %u MHz (MC0 %u) llcc %u MHz (SH0 %u) changes %u writes %u failed %u%s sets %s %u/%u display %s probe %u usb %s%s drop %#x",
+	    "ddr %u MHz (MC0 %u) llcc %u MHz (SH0 %u) changes %u writes %u failed %u%s sets %s %u/%u display %s probe %u usb %s%s drop %#x, screen's memory %s (given up %u times)",
 	    floor_ddr, keep_mhz(keep_mc0, floor_ddr), floor_llcc, keep_mhz(keep_sh0, floor_llcc), floor_changes,
 	    keep_writes, keep_failures, keep_on ? "" : " (off)", keep_sets ? "on" : "off", keep_sets_n, keep_set_writes,
 	    floor_display ? "on" : "off", keep_probe_mhz, floor_usb ? "in" : "out",
-	    floor_usb_sleep ? (usb_sleep_vote >= 2 ? " (asleep too, with ddr)" : " (asleep too)") : "", keep_drop);
+	    floor_usb_sleep ? (usb_sleep_vote >= 2 ? " (asleep too, with ddr)" : " (asleep too)") : "", keep_drop, display_resting ? "resting" : "in use", display_rests);
 }
 
 static void
@@ -480,17 +491,10 @@ hakios_rpmh_bw(enum hakios_rpmh_client client, const char *bcm, uint32_t vote_a,
 	return done;
 }
 
+/* The display's votes, on or given up: with keep_lock. */
 static void
-floor_display_set(bool on)
+floor_display_votes(bool on)
 {
-	if (!keep_on) {
-		return;
-	}
-	lck_mtx_lock(&keep_lock);
-	if (floor_display_known && on == floor_display) {
-		lck_mtx_unlock(&keep_lock);
-		return;
-	}
 	if (keep_mc0 >= 0) {
 		keep[keep_mc0].ib[HAKIOS_RPMH_DISPLAY] = on ? keep_mhz(keep_mc0, floor_rows[0].ddr_mhz) : 0;
 	}
@@ -501,11 +505,93 @@ floor_display_set(bool on)
 		keep[keep_acv].ib[HAKIOS_RPMH_DISPLAY] = on ? BCM_ACV_APPS : 0;
 	}
 	keep_loader_set(HAKIOS_RPMH_DISPLAY, on);
-	(void)keep_flush();
 	floor_display = on;
 	floor_display_known = true;
+}
+
+static void
+floor_display_set(bool on)
+{
+	if (!keep_on) {
+		return;
+	}
+	lck_mtx_lock(&keep_lock);
+	on = on && !display_resting;
+	if (floor_display_known && on == floor_display) {
+		lck_mtx_unlock(&keep_lock);
+		return;
+	}
+	floor_display_votes(on);
+	(void)keep_flush();
 	lck_mtx_unlock(&keep_lock);
 	floor_describe();
+}
+
+/* The floor asked for (floor_want_*), as votes: with keep_lock. */
+static void
+floor_votes(void)
+{
+	const bool least = display_resting && floor_want_ddr == floor_rows[0].ddr_mhz;
+	const uint32_t ddr_mhz = least ? FLOOR_OFF_DDR : floor_want_ddr, llcc_mhz = least ? FLOOR_OFF_LLCC : floor_want_llcc;
+
+	if (keep_mc0 >= 0) {
+		keep[keep_mc0].ab[HAKIOS_RPMH_CPU] = 0;
+		keep[keep_mc0].ib[HAKIOS_RPMH_CPU] = keep_mhz(keep_mc0, ddr_mhz);
+	}
+	if (keep_sh0 >= 0) {
+		keep[keep_sh0].ab[HAKIOS_RPMH_CPU] = 0;
+		keep[keep_sh0].ib[HAKIOS_RPMH_CPU] = keep_mhz(keep_sh0, llcc_mhz);
+	}
+	floor_ddr = ddr_mhz;
+	floor_llcc = llcc_mhz;
+}
+
+/*
+ * Nothing is sent to the lit screen any more (true), or it is about to be again (false: the votes are back when this
+ * returns). May wait. False: there is no floor to give up (ddr_floor=0), or the votes were not sent.
+ */
+bool
+hakios_display_rests(bool resting)
+{
+	bool done = true;
+
+	if (!keep_on) {
+		return false;
+	}
+	lck_mtx_lock(&keep_lock);
+	if (resting != display_resting) {
+		display_resting = resting;
+		display_rests += resting;
+		floor_display_votes(!resting);
+		floor_votes();
+		done = keep_flush();
+	}
+	lck_mtx_unlock(&keep_lock);
+	return done;
+}
+
+/* At the run's end and on a panic's way out (one processor, no locks), before the last frames are sent. */
+void
+hakios_display_rests_leaving(void)
+{
+	uint32_t a[4], v[4];
+	unsigned n = 0;
+
+	if (!keep_on || !display_resting || rsc_base == 0 || keep_mc0 < 0 || keep_sh0 < 0) {
+		return;
+	}
+	a[n] = keep[keep_mc0].address;
+	v[n++] = BCM_VOTE(0, keep_mhz(keep_mc0, floor_rows[0].ddr_mhz));
+	a[n] = keep[keep_sh0].address;
+	v[n++] = BCM_VOTE(0, keep_mhz(keep_sh0, floor_rows[0].llcc_mhz));
+	for (unsigned i = 0; i < KEEP_LOADER && n < 4; i++) {
+		if (keep_loader_slot[i] >= 0 && keep_loader[i].client == HAKIOS_RPMH_DISPLAY) {
+			a[n] = keep[keep_loader_slot[i]].address;
+			v[n++] = BCM_VOTE(keep_loader[i].ab, keep_loader[i].ib);
+		}
+	}
+	display_resting = false;
+	(void)hakios_rpmh_send_rsc(rsc_base, rsc_tcs_off, a, v, n);
 }
 
 static void mm_display_set(bool on);
@@ -621,22 +707,15 @@ hakios_pcie_bandwidth(bool needed)
 static void
 floor_set(uint32_t ddr_mhz, uint32_t llcc_mhz)
 {
-	if (!keep_on || (ddr_mhz == floor_ddr && llcc_mhz == floor_llcc)) {
-		return;
+	if (!keep_on || (ddr_mhz == floor_want_ddr && llcc_mhz == floor_want_llcc)) {
+		return;                 /* (one thread asks: the processors' speed) */
 	}
 	lck_mtx_lock(&keep_lock);
-	if (keep_mc0 >= 0) {
-		keep[keep_mc0].ab[HAKIOS_RPMH_CPU] = 0;
-		keep[keep_mc0].ib[HAKIOS_RPMH_CPU] = keep_mhz(keep_mc0, ddr_mhz);
-	}
-	if (keep_sh0 >= 0) {
-		keep[keep_sh0].ab[HAKIOS_RPMH_CPU] = 0;
-		keep[keep_sh0].ib[HAKIOS_RPMH_CPU] = keep_mhz(keep_sh0, llcc_mhz);
-	}
+	floor_want_ddr = ddr_mhz;
+	floor_want_llcc = llcc_mhz;
+	floor_votes();
 	(void)keep_flush();
 	lck_mtx_unlock(&keep_lock);
-	floor_ddr = ddr_mhz;
-	floor_llcc = llcc_mhz;
 	floor_changes++;
 	floor_describe();
 }
