@@ -1529,7 +1529,7 @@ diff --git a/bsd/kern/kern_sig.c b/bsd/kern/kern_sig.c
 diff --git a/bsd/kern/kern_sysctl.c b/bsd/kern/kern_sysctl.c
 --- a/bsd/kern/kern_sysctl.c
 +++ b/bsd/kern/kern_sysctl.c
-@@ -452,12 +452,18 @@ sysctl_handle_kern_threadname(  __unused struct sysctl_oid *oidp, __unused void
+@@ -452,12 +452,24 @@ sysctl_handle_kern_threadname(  __unused struct sysctl_oid *oidp, __unused void
  			return error;
  		}
  
@@ -1544,11 +1544,17 @@ diff --git a/bsd/kern/kern_sysctl.c b/bsd/kern/kern_sysctl.c
 +extern uint64_t sched_render_idle_dispatches;
 +SYSCTL_QUAD(_kern_hakios, OID_AUTO, render_idle_dispatches, CTLFLAG_RD | CTLFLAG_LOCKED,
 +    &sched_render_idle_dispatches, "Display thread dispatches with temporary idle fast CPU placement");
++extern int sched_render_pull;
++SYSCTL_INT(_kern_hakios, OID_AUTO, render_pull, CTLFLAG_RW | CTLFLAG_LOCKED, &sched_render_pull, 0,
++    "1: the display thread goes over to the fastest core once that is idle; 0: not");
++extern uint64_t sched_render_pulls;
++SYSCTL_QUAD(_kern_hakios, OID_AUTO, render_pulls, CTLFLAG_RD | CTLFLAG_LOCKED,
++    &sched_render_pulls, "Times the fastest core, going idle, called the display thread over");
 +
  SYSCTL_PROC(_kern, KERN_THREADNAME, threadname, CTLFLAG_ANYBODY | CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED, 0, 0, sysctl_handle_kern_threadname, "A", "");
  
  #define WORKLOAD_CONFIG_MAX_SIZE (128 * 1024 * 1024)
-@@ -2358,10 +2364,31 @@ sysctl_sysctl_bootargs
+@@ -2358,10 +2370,31 @@ sysctl_sysctl_bootargs
  (__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
  {
  	int error;

@@ -50,6 +50,9 @@ a comment beside it in the code. This page is the map.
   sending it elsewhere and clears at dispatch. With no idle candidate the normal
   scheduler decides. This is automatic. The existing `fast_core_pri=0` disables
   this and the general fast-core preference. Direct handoffs are unchanged.
+- That thread goes over to the fastest core once it is idle, in the middle of its work as well: `sched_edge_balance()`
+  calls it (`sched_render_pull_over()`) and `sched_edge_thread_avoid_processor()` lets it go. The kernel runs Edge, which
+  does not use the Clutch hooks of the next point. Boot-arg and sysctl `render_pull` (0: off).
 - The user interface's threads on the faster cores (`sched_fast_core_pri`, boot-arg `fast_core_pri`, 46:
   user-interactive QoS up to the top user priority; 0: off): put on a faster core while one is idle or
   runs something below that band, before an idle slower one, and called back to one as it comes free
