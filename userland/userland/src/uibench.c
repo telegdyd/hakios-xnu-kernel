@@ -11,7 +11,7 @@
  *          uibench state                                what the screen is now (SpringBoard's answer)
  *          uibench do ACTION...                         one action (as in a step), then the state
  *          uibench catrace BACKBOARDD_PID SECONDS        QuartzCore frame and transaction markers (Darwin 27.2)
- *          uibench schedtrace BACKBOARDD_PID SECONDS     the render thread's frames: running, runnable, blocked
+ *          uibench schedtrace BACKBOARDD_PID SECONDS [slices]  the render thread's frames: running, runnable, blocked
  *
  * A step is a line "NAME | BEFORE | ACTION | AFTER" ('#' starts a comment):
  *   BEFORE, AFTER    conditions, all of which must hold: locked=0|1, cc=0|1, switcher=0|1, front=ID|- (the
@@ -231,6 +231,8 @@ threads_print(const char *step)
  *                                                                 (the thread that ended its longest block, and how
  *                                                                 long that block was; 0 when it never blocked)
  *   sched: summary ...                                            the frames by wall time, and the sums
+ *   s CPU AT_US RUN_US TID PRI                                    (schedtrace PID SECONDS slices) each turn a thread
+ *                                                                 had on a fast core, or the render thread on any
  *   sched: who TID PROCESS THREAD ms M                            who held a core while the render thread waited
  *   sched: waker TID PROCESS THREAD missed-ms M missed-wakes N all-ms A all-wakes W
  *                                                                 who ended the render thread's blocks: the blocked
@@ -243,6 +245,7 @@ threads_print(const char *step)
 #define SCHED_MISSED_MS 9.5
 
 static const char *sched_only;         /* (a test: "render" -- the render markers, backboardd's alone; "switch") */
+#define SCHED_SLICE_CPU 4              /* (slices: the first fast core) */
 
 /* TID's process and thread name ("?" and "-" when gone); IDS is scratch */
 static void
@@ -366,6 +369,8 @@ sched_trace(const char *pid_arg, const char *seconds_arg)
 	bool woke_running = false;
 	uint64_t since = 0, frame_at = 0, lost = 0;
 	uint64_t cur[CPUS] = { 0 };                     /* who is on each core, by the last switch seen there */
+	uint64_t cur_at[CPUS] = { 0 }, cur_pri[CPUS] = { 0 };   /* (slices: since when, and its priority then) */
+	const bool slices = sched_only != NULL && strcmp(sched_only, "slices") == 0;
 	double part[4] = { 0 }, sum[4] = { 0 }, wall_sum = 0;
 	unsigned switches = 0, cpus = 0, frames = 0, hist[6] = { 0 };
 	const double bounds[5] = { 8.3, 12, 16.7, 25, 33 };
@@ -449,7 +454,15 @@ sched_trace(const char *pid_arg, const char *seconds_arg)
 				const uint64_t next = e->args[1];
 
 				if (cpu < CPUS) {
+					if (slices && cur_at[cpu] != 0 && at > cur_at[cpu] &&
+					    (cpu >= SCHED_SLICE_CPU || cur[cpu] == render)) {
+						printf("s %d %.0f %.0f %llu %llu\n", cpu, abs_to_ms(cur_at[cpu]) * 1000,
+						    abs_to_ms(at - cur_at[cpu]) * 1000, (unsigned long long)cur[cpu],
+						    (unsigned long long)cur_pri[cpu]);
+					}
 					cur[cpu] = next;
+					cur_at[cpu] = at;
+					cur_pri[cpu] = e->args[3];
 				}
 				if (render == 0) {
 					continue;
