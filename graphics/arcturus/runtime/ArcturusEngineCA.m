@@ -540,6 +540,8 @@ _Static_assert(sizeof(struct MTLTargetDeviceArch) == 24 && __builtin_offsetof(st
 	char _targetName[96];                    /* the bytes _target.name points at, inside the object */
 	id _architecture;                        /* iOS 26 and later: -targetDeviceArchitecture's object, made once */
 	NSString *_name;
+	id _compiler;                            /* -compiler's, made at its first use */
+	dispatch_once_t _compilerOnce;
 }
 - (arcturus_engine_device *)hakiosDevice;
 @end
@@ -5240,7 +5242,41 @@ hm_linked_of(MTLRenderPipelineDescriptor *d, NSString *label, arcturus_engine_li
 	}
 }
 
-/* Metal source needs Metal's own compiler service, which this device has not got; what it compiles is AIR out of a
+/*
+ * What Metal asks its compiler service through. _MTLDevice has none of its own (its -compiler is nil), and each GPU's
+ * driver makes one that names the driver's compiler plug-in, for the service to load. This device compiles in its own
+ * process and has no such plug-in; the service has a name for that, which is also what a simulator's device gives.
+ * What needs it is no compiling: it is the arguments of a stitchable function (-[_MTLFunctionInternal arguments], which
+ * the service reads out of the AIR). Without them CoreImage took every kernel for one of no arguments, and so for a
+ * colour kernel, which cannot look at its neighbours: Portrait's blur map came out nil, and Photos could neither render
+ * nor edit a Portrait photograph.
+ */
+- (id)compiler
+{
+	dispatch_once(&_compilerOnce, ^{
+		Class class = objc_getClass("MTLCompiler");
+		SEL make = sel_getUid("initWithTargetData:cacheUUID:pluginPath:device:compilerFlags:");
+		static const uint8_t none[8];
+		const char *name = [[self name] UTF8String];
+		uint8_t key[32] = "arcturus-engine";       /* (which device's compiled functions a cache holds: there are none) */
+		dispatch_data_t target;
+
+		if (class == Nil || ![class instancesRespondToSelector:make]) {
+			hm_print("refused: Metal's compiler object: this Metal has no %s\n", class == Nil ? "MTLCompiler" : sel_getName(make));
+			return;
+		}
+		if (name != NULL) {
+			strlcpy((char *)key + 16, name, sizeof(key) - 16);
+		}
+		target = dispatch_data_create(none, sizeof(none), NULL, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+		_compiler = ((id (*)(id, SEL, id, const void *, id, id, NSUInteger))objc_msgSend)([class alloc], make, (id)target, key,
+		    @"simulatorDummyPlugin", self, 0);
+		dispatch_release(target);
+	});
+	return _compiler;
+}
+
+/* What this device compiles is AIR out of a
  * .metallib, and that road (newLibraryWithData:, newLibraryWithFile:) is the base class's and works */
 /* Metal Shading Language source is Metal's own to compile into AIR: _MTLDevice sends it to MTLCompilerService, which
  * runs under launchd, and the library that comes back holds AIR like any .metallib, which this plug-in's compiler then
