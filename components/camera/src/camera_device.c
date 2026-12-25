@@ -705,6 +705,9 @@ struct stream {
 	bool            lock_after_focus;
 	float           af_window[4];   /* AFWindowParams: where to focus, as fractions of the frame (x0, y0, x1, y1) */
 	float           person_distance;        /* whoever is in Portrait's picture, in metres (person_at()) */
+	CFDictionaryRef depth_data;             /* the last depth_attach() made, of the mask and the distance it was made of */
+	unsigned        depth_number;
+	float           depth_distance;
 	CFDictionaryRef depth_configuration;    /* DepthEngineConfiguration: how near things are is wanted too (depth_attach()) */
 	struct output   out[OUTPUTS];
 	pthread_mutex_t lock;
@@ -1293,6 +1296,10 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 			CFRelease(s->depth_configuration);
 		}
 		s->depth_configuration = on ? CFRetain(value) : NULL;
+		if (s->depth_data != NULL) {
+			CFRelease(s->depth_data);
+			s->depth_data = NULL;
+		}
 		s->out[0].most = on ? DEPTH_PICTURES : 0;
 		pthread_mutex_unlock(&s->lock);
 		if (!on && was) {
@@ -2818,32 +2825,42 @@ depth_attachment(void)
 static void
 depth_attach(struct stream *s, CVPixelBufferRef pb, bool moving)
 {
-	const uint32_t width = (uint32_t)dict_number(s->depth_configuration, "OutputWidth", 320);
-	const uint32_t height = (uint32_t)dict_number(s->depth_configuration, "OutputHeight", 240);
-	CFMutableDictionaryRef buffer = (CFMutableDictionaryRef)new_dict();
-	CVPixelBufferRef map = NULL;
-
-	CFDictionarySetValue(buffer, kCVPixelBufferIOSurfacePropertiesKey, CFAutorelease(new_dict()));
-	const CVReturn error = CVPixelBufferCreate(NULL, width, height, PF_DISPARITY, buffer, &map);
-	CFRelease(buffer);
-	if (map == NULL) {
-		static bool said;
-		if (!said) {
-			said = true;
-			say("depth: no buffer of %ux%u (%d)", width, height, error);
-		}
-		return;
-	}
 	if (moving) {
 		hakios_depth_see(pb, hakios_motion_turn(s->camera->front));
 	}
-	hakios_depth_fill(map, s->person_distance);
-	CFMutableDictionaryRef d = (CFMutableDictionaryRef)new_dict();
-	put(d, "NormalizedDX", map);
-	put(d, "DisparityNormalizationMultiplier", number_f(HAKIOS_DEPTH_UNIT));
-	put(d, "DisparityNormalizationOffset", number_f(0));
-	CVBufferSetAttachment(pb, depth_attachment(), d, kCVAttachmentMode_ShouldPropagate);
-	CFRelease(d);
+	/* (the last one again until the mask is another or the person has moved: the mask is a new one with every few pictures) */
+	const unsigned number = hakios_depth_number();
+
+	if (s->depth_data == NULL || s->depth_number != number || fabsf(s->depth_distance / s->person_distance - 1) > 0.01f) {
+		const uint32_t width = (uint32_t)dict_number(s->depth_configuration, "OutputWidth", 320);
+		const uint32_t height = (uint32_t)dict_number(s->depth_configuration, "OutputHeight", 240);
+		CFMutableDictionaryRef buffer = (CFMutableDictionaryRef)new_dict();
+		CVPixelBufferRef map = NULL;
+
+		CFDictionarySetValue(buffer, kCVPixelBufferIOSurfacePropertiesKey, CFAutorelease(new_dict()));
+		const CVReturn error = CVPixelBufferCreate(NULL, width, height, PF_DISPARITY, buffer, &map);
+		CFRelease(buffer);
+		if (map == NULL) {
+			static bool said;
+			if (!said) {
+				said = true;
+				say("depth: no buffer of %ux%u (%d)", width, height, error);
+			}
+			return;
+		}
+		hakios_depth_fill(map, s->person_distance);
+		CFMutableDictionaryRef d = (CFMutableDictionaryRef)new_dict();
+		put(d, "NormalizedDX", map);
+		put(d, "DisparityNormalizationMultiplier", number_f(HAKIOS_DEPTH_UNIT));
+		put(d, "DisparityNormalizationOffset", number_f(0));
+		if (s->depth_data != NULL) {
+			CFRelease(s->depth_data);
+		}
+		s->depth_data = d;
+		s->depth_number = number;
+		s->depth_distance = s->person_distance;
+	}
+	CVBufferSetAttachment(pb, depth_attachment(), s->depth_data, kCVAttachmentMode_ShouldPropagate);
 }
 
 /*

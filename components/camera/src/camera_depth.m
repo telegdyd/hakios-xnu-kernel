@@ -48,6 +48,7 @@ static int mask_turn;
 static bool somebody, at_work;
 static float subject[4];                /* the focus's window on them, in the mask */
 static unsigned session;                /* one more each time Portrait is over: what was asked for before counts no more */
+static unsigned number;                 /* the mask's: one more with each, and when it counts no more */
 
 /* Their head and shoulders: the upper third of the mask's weight, SUM / 3. Under the lock. */
 static void
@@ -98,6 +99,7 @@ seen(CVPixelBufferRef made, int turn, unsigned asked)
 		mask_wide = wide;
 		mask_high = high;
 		mask_turn = turn;
+		number++;
 		/* (a hundredth of the picture at least: less is a hand at the edge, or nothing) */
 		const bool before = somebody;
 		somebody = sum > (uint64_t)wide * high * 255 / 100;
@@ -290,6 +292,15 @@ hakios_depth_fill(CVPixelBufferRef map, float distance)
 	return there;
 }
 
+unsigned
+hakios_depth_number(void)
+{
+	pthread_mutex_lock(&lock);
+	const unsigned now = number;
+	pthread_mutex_unlock(&lock);
+	return now;
+}
+
 bool
 hakios_depth_subject(float where[4])
 {
@@ -345,6 +356,7 @@ hakios_depth_over(void)
 {
 	pthread_mutex_lock(&lock);
 	session++;
+	number++;
 	somebody = false;
 	pthread_mutex_unlock(&lock);
 }

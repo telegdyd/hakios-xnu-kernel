@@ -17,6 +17,8 @@ void hakios_depth_see(CVPixelBufferRef picture, int turn);
  */
 bool hakios_depth_fill(CVPixelBufferRef map, float distance);
 #define HAKIOS_DEPTH_UNIT       (1.0 / 2048)
+/* One more each time what hakios_depth_fill() gives may be another: with the same number and distance it is the same */
+unsigned hakios_depth_number(void);
 
 /*
  * Where whoever is seen is, for the focus: the upper part of them, as fractions of the picture as it was given (x0, y0, x1, y1).
