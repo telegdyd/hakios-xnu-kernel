@@ -849,6 +849,7 @@ private:
     void submit(std::shared_ptr<CommandBuffer> cb);
     void waiter(const std::shared_ptr<bool>& orphaned);
     void hand(std::shared_ptr<CommandBuffer> cb);        // to the GPU, piece by piece; each waits in the kernel for the last
+    void giveWay();                                     // until this program's other work has been quiet for a moment
     void feeder();                                      // hands over what is in pieces, and what was committed behind it
     std::unique_ptr<Bo> takeCommandBo(size_t bytes, int* error);
 
@@ -903,6 +904,12 @@ private:
     // how many dispatches make a piece of kPieceUs, by the last buffer that took long in one; 0: none has
     std::atomic<uint32_t> cutEvery_{0};
     static constexpr double kLongUs = 12000, kPieceUs = 5000;
+    // This program's command buffers on the GPU that are in one piece, and when the last of them was done (nanoseconds): a
+    // piece waits for them, and kQuietNs more for the next of a row that a processor makes one of the other's results, as
+    // the camera's viewfinder is; for kGiveWayNs at most, so that what is in pieces comes to its end whatever else goes on
+    static std::atomic<int32_t> whole_;
+    static std::atomic<int64_t> wholeDone_;
+    static constexpr int64_t kQuietNs = 3000000, kGiveWayNs = 40000000;
 public:
     uint32_t cutEvery() const { return cutEvery_.load(std::memory_order_relaxed); }
     void setCutEvery(uint32_t dispatches) { cutEvery_.store(dispatches, std::memory_order_relaxed); }   // (a test's)

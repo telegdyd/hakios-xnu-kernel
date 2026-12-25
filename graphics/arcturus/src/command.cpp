@@ -4,6 +4,8 @@
 #include "arcturus-engine/drawprof.hpp"
 #include "arcturus-engine/gen7.hpp"
 
+#include <thread>
+#include <chrono>
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
@@ -1488,21 +1490,39 @@ void CommandQueue::feeder() {
     feeding_ = false;
 }
 
+std::atomic<int32_t> CommandQueue::whole_{0};
+std::atomic<int64_t> CommandQueue::wholeDone_{0};
+
+void CommandQueue::giveWay() {
+    const int64_t from = gpu_.transport().nowNs();
+    for (;;) {
+        const int64_t now = gpu_.transport().nowNs();
+        if (now - from >= kGiveWayNs) return;
+        const int64_t quiet = now - wholeDone_.load(std::memory_order_acquire);
+        if (whole_.load(std::memory_order_acquire) <= 0 && (quiet < 0 || quiet >= kQuietNs)) return;
+        std::this_thread::sleep_for(std::chrono::microseconds(500));
+    }
+}
+
 void CommandQueue::hand(std::shared_ptr<CommandBuffer> cb) {
     int e = 0;
     const size_t last = cb->cuts_.size();
     cb->faultsAtCommit_ = gKernelTrim.load(std::memory_order_relaxed) ? gpu_.faultsSeen() : gpu_.faults();
     for (size_t i = 0; i < last && e == 0; i++) {
         // (the lock let go between them: the queue is asked other things meanwhile, and whoever commits waits for none of it)
+        giveWay();
         e = gpu_.submit(id_, *cb->commands_, {cb->runs_[i]}, cb->uses_, &cb->fence_);
     }
+    if (last != 0) giveWay();
     if (e != 0 && cb->fence_ != 0) (void)gpu_.wait(id_, cb->fence_, kPatienceNs);   // (the pieces before the refused one run out of its memory)
     std::unique_lock<std::mutex> g(lock_);  // the fences of one queue are handed out in commit order
     if (e == 0) {
+        if (last == 0) whole_.fetch_add(1, std::memory_order_acq_rel);
         e = last != 0 ? gpu_.submit(id_, *cb->commands_, {cb->runs_[last]}, cb->uses_, &cb->fence_)
                       : gpu_.submit(id_, *cb->commands_, cb->runs_, cb->uses_, &cb->fence_);
     }
     if (e != 0) {
+        if (last == 0) whole_.fetch_sub(1, std::memory_order_acq_rel);
         cb->error_ = std::string("the driver refused the submission: ") + strerror(e);
         idle_.push_back(std::move(cb->commands_));
         g.unlock();                         // (the handlers may commit more: not under the queue's lock)
@@ -1533,6 +1553,10 @@ void CommandQueue::waiter(const std::shared_ptr<bool>& orphaned) {
         g.unlock();
         int e = gpu_.wait(id_, cb->fence_, kPatienceNs);
         cb->completedAt_ = gpu_.transport().nowNs();
+        if (cb->cuts_.empty()) {
+            wholeDone_.store(cb->completedAt_, std::memory_order_release);
+            whole_.fetch_sub(1, std::memory_order_acq_rel);
+        }
         // A fence that passed is not yet a submission that ran. When the kernel resets a hung GPU (gpu_recover=1) it
         // gives up everything the GPU had been given, the hung submission and those behind it in the ring, by setting
         // the fence word to the last submission's number -- so their waits end as if they had run (hakios_gpu_recover:
