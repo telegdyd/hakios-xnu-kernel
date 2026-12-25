@@ -679,6 +679,99 @@ dsi_packet(uint8_t type, const uint8_t *buf, uint32_t len, bool low_power, bool 
 	return rc;
 }
 
+/* ---- the panel's own refresh, held down on a still screen ---- */
+
+/*
+ * The panel shows its picture from its own memory at 120 refreshes a second whether or not anything is sent. Told to, it
+ * leaves out so many refreshes after each: 120 / (N + 1) a second (Android's "auto min fps" of this panel, oplus_adfr.c;
+ * the panel's register 0xbd, byte 0x14, between its own keys). A picture that arrives is shown when it does. The caller
+ * has the controller send at the same rate (MiniIOMobileFramebuffer.cpp, fb_panel_hold).
+ * In high speed, as the vendor's device tree has it for these commands. kPanelOn sets the register to 0 at every wake.
+ */
+#define PANEL_HOLD_MOST 0x77u           /* one refresh a second */
+
+static uint32_t hold_now;               /* what the panel was told last (dsi_lock) */
+static bool hold_shut;                  /* the panel asleep, or going to: nothing is sent (dsi_lock) */
+static bool hold_refused;               /* a command was not sent: not held any more until the next boot */
+static uint32_t hold_sets, hold_failed;
+
+/* with dsi_lock, or alone at the run's end */
+static bool
+hold_send(uint32_t left_out)
+{
+	const uint8_t open[] = { 0xf0, 0x5a, 0x5a }, at[] = { 0xb0, 0x00, 0x14, 0xbd }, count[] = { 0xbd, (uint8_t)left_out };
+	const uint8_t latch[] = { 0xf7, 0x0f }, shut[] = { 0xf0, 0xa5, 0xa5 };
+	bool ok;
+
+	if (dsi_packet(0x39, open, sizeof(open), false, true) != 0) {
+		return false;
+	}
+	ok = dsi_packet(0x39, at, sizeof(at), false, true) == 0 &&
+	    dsi_packet(0x15, count, sizeof(count), false, true) == 0 &&
+	    dsi_packet(0x15, latch, sizeof(latch), false, true) == 0;
+	/* (its registers locked again whatever became of the rest) */
+	return dsi_packet(0x39, shut, sizeof(shut), false, true) == 0 && ok;
+}
+
+/*
+ * LEFT_OUT refreshes left out after each one shown, 0: every one shown. Not from an interrupt. False: the panel was not told,
+ * or this board's cannot be. One that fails ends it for the boot: three commands in a row that are not sent would end
+ * the brightness's too.
+ */
+bool
+hakios_panel_hold(uint32_t left_out)
+{
+	bool ok = true;
+
+	if (profile.backend != BL_DCS || !can_sleep || left_out > PANEL_HOLD_MOST) {
+		return false;
+	}
+	lck_mtx_lock(&dsi_lock);
+	if (hold_shut || (hold_refused && left_out != 0)) {
+		ok = left_out == 0;
+	} else if (left_out != hold_now) {
+		hold_now = left_out != 0 ? left_out : hold_now;         /* (told, for the run's end, from the first command on) */
+		ok = hold_send(left_out);
+		hold_sets++;
+		if (ok) {
+			hold_now = left_out;
+		} else {
+			hold_failed++;
+			if (!hold_refused) {
+				say("backlight: panel hold %u NOT SENT: no more of them this boot\n", left_out);
+			}
+			hold_refused = true;
+			if (left_out != 0 && hold_send(0)) {
+				hold_now = 0;
+			}
+		}
+	}
+	lck_mtx_unlock(&dsi_lock);
+	return ok;
+}
+
+/* The panel about to sleep: at its full rate, and told nothing more until it is awake. */
+static void
+hold_shuts(void)
+{
+	lck_mtx_lock(&dsi_lock);
+	if (hold_now != 0) {
+		(void)hold_send(0);
+		hold_now = 0;
+	}
+	hold_shut = true;
+	lck_mtx_unlock(&dsi_lock);
+}
+
+/* What the panel was told last, how often it was told, and how often that failed. */
+void
+hakios_panel_hold_state(uint32_t *now, uint32_t *sets, uint32_t *failed)
+{
+	*now = hold_now;
+	*sets = hold_sets;
+	*failed = hold_failed;
+}
+
 /* ---- the light, followed ------------------------------------------------------------------------- */
 
 /* the light at `level': false when the panel could not be told (then it is to be tried again) */
@@ -862,6 +955,7 @@ sleep_panel(void)
 	if (hakios_fb_panel_asleep != NULL) {
 		hakios_fb_panel_asleep(true);
 	}
+	hold_shuts();
 	sleep_ms(20);
 	autorefresh = rd(intf + INTF_TEAR_AUTOREFRESH_CONFIG);
 	if (autorefresh & (1u << 31)) {
@@ -956,6 +1050,8 @@ wake_panel(bool spin)
 		j = 1;
 	}
 	panel_asleep = false;
+	hold_now = 0;                   /* (kPanelOn set it so) */
+	hold_shut = false;
 	shown_raw = 0;
 	wake_sent = sent;
 	wake_failed = failed;
@@ -1434,6 +1530,10 @@ extern void hakios_display_rails_leaving(void) __attribute__((weak));
 void
 hakios_display_power_quiesce(void)
 {
+	if (profile.backend == BL_DCS && !panel_asleep && hold_now != 0 && dp_regs_on()) {
+		(void)hold_send(0);                             /* (before the last frames are waited for) */
+		hold_now = 0;
+	}
 	if (profile.backend != BL_DCS || !panel_asleep) {
 		return;
 	}

@@ -83,4 +83,23 @@ still_divider(uint32_t by_hand, bool still, uint32_t most)
 	return still ? most : 1;
 }
 
+/*
+ * How many of its refreshes the panel itself is to leave out after each it shows (fb_panel_hold), with the caller's lock:
+ * as many as the controller leaves out, once the screen has been divided since SINCE for QUIET; 0, every one shown.
+ * *DUE: when to ask again, 0 if nothing is to come by itself.
+ */
+static inline uint32_t
+still_hold(const struct still_refresh *s, uint64_t now, uint64_t since, uint64_t quiet, uint32_t divider, uint64_t *due)
+{
+	*due = 0;
+	if (__atomic_load_n(&s->on, __ATOMIC_SEQ_CST) == 0 || quiet == 0 || divider < 2) {
+		return 0;
+	}
+	if (now < since + quiet) {
+		*due = since + quiet;
+		return 0;
+	}
+	return divider - 1;
+}
+
 #endif

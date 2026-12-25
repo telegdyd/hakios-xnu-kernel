@@ -47,6 +47,8 @@ struct dsi_model {
 	uint32_t sent[4096];
 	unsigned sent_n;
 	uint8_t lp_cmds[256];
+	uint8_t told[256][6];           /* ... each of them: its type, its length, its first four bytes */
+	bool told_slow[256];            /* ... in low power mode */
 	unsigned lp_packets, mem_dma_count, mem_dma_len;
 	uint8_t mem_dma_cmd;
 	unsigned errors;                /* something done out of the protocol */
@@ -133,6 +135,9 @@ model_trigger(void)
 		if (m.display_power && b[4] != 0x51) {
 			if (m.lp_packets < sizeof(m.lp_cmds)) {
 				m.lp_cmds[m.lp_packets] = b[4];
+				memcpy(m.told[m.lp_packets], (uint8_t[]){ type, wc, b[4], wc > 1 ? b[5] : 0, wc > 2 ? b[6] : 0,
+				    wc > 3 ? b[7] : 0 }, 6);
+				m.told_slow[m.lp_packets] = (m.dma_ctrl & (1u << 26)) != 0;
 			}
 			m.lp_packets++;
 			if (memory) {
@@ -150,6 +155,8 @@ model_trigger(void)
 		if (m.display_power && (type == 0x05 || b[0] != 0x51)) {
 			if (m.lp_packets < sizeof(m.lp_cmds)) {
 				m.lp_cmds[m.lp_packets] = b[0];
+				memcpy(m.told[m.lp_packets], (uint8_t[]){ type, type == 0x15 ? 2 : 1, b[0], b[1], 0, 0 }, 6);
+				m.told_slow[m.lp_packets] = (m.dma_ctrl & (1u << 26)) != 0;
 			}
 			m.lp_packets++;
 		} else {
@@ -1208,6 +1215,99 @@ display_power_quiesce(void)
 	CHECK(m.errors == 0, "%s", m.error);
 }
 
+/* the five commands that tell the panel to leave out N refreshes after each, from the AT'th it was sent on */
+static bool
+told_hold(unsigned at, uint8_t n)
+{
+	const uint8_t want[5][6] = {
+		{ 0x39, 3, 0xf0, 0x5a, 0x5a, 0 }, { 0x39, 4, 0xb0, 0x00, 0x14, 0xbd }, { 0x15, 2, 0xbd, n, 0, 0 },
+		{ 0x15, 2, 0xf7, 0x0f, 0, 0 }, { 0x39, 3, 0xf0, 0xa5, 0xa5, 0 },
+	};
+
+	for (unsigned i = 0; i < 5; i++) {
+		if (memcmp(m.told[at + i], want[i], 6) != 0 || m.told_slow[at + i]) {
+			return false;
+		}
+	}
+	return true;
+}
+
+/* the panel's own refresh held down and let go; let go before it sleeps and at the run's end; not told while it sleeps */
+static void
+panel_hold(void)
+{
+	phone_display_power();
+	boot_args = "backlight=2 bl_level=500";
+	hakios_backlight_init();
+	WAIT_FOR(m.sent_n >= 1, 2000);
+	settle();
+	m.lp_packets = 0;
+	CHECK(hakios_panel_hold(0) && m.lp_packets == 0, "nothing to let go: %u sent", m.lp_packets);
+	CHECK(!hakios_panel_hold(0x78) && m.lp_packets == 0, "more than the panel takes: %u sent", m.lp_packets);
+	CHECK(hakios_panel_hold(9) && m.lp_packets == 5 && told_hold(0, 9), "held: %u sent", m.lp_packets);
+	CHECK(hakios_panel_hold(9) && m.lp_packets == 5, "held already: %u sent", m.lp_packets);
+	set("level", 400);
+	WAIT_FOR(last_sent() == bl_level_to_raw(400, 1, 2047), 2000);
+	CHECK(last_sent() == bl_level_to_raw(400, 1, 2047), "the light follows on a held panel: %u", last_sent());
+	CHECK(hakios_panel_hold(0) && m.lp_packets == 10 && told_hold(5, 0), "let go: %u sent", m.lp_packets);
+
+	CHECK(hakios_panel_hold(9), "held again");
+	m.lp_packets = 0;
+	set("power", 0);
+	WAIT_FOR(hakios_display_off(), 4000);
+	CHECK(m.lp_packets == 7 && told_hold(0, 0) && m.lp_cmds[5] == 0x28 && m.lp_cmds[6] == 0x10,
+	    "let go, then asleep: %u sent", m.lp_packets);
+	CHECK(!hakios_panel_hold(9) && hakios_panel_hold(0) && m.lp_packets == 7, "asleep: %u sent", m.lp_packets);
+	set("power", 1);
+	WAIT_FOR(!hakios_display_off() && !panel_asleep && m.lp_packets >= 7 + PANEL_ON_PACKETS, 4000);
+	settle();
+	m.lp_packets = 0;
+	CHECK(hakios_panel_hold(9) && m.lp_packets == 5 && told_hold(0, 9), "held after the wake: %u sent", m.lp_packets);
+
+	hakios_display_power_quiesce();
+	CHECK(m.lp_packets == 10 && told_hold(5, 0), "let go at the run's end: %u sent", m.lp_packets);
+	CHECK(m.errors == 0, "%s", m.error);
+}
+
+/* a command lost on the way: let go, not tried again, and the light still follows */
+static void
+panel_hold_refused(void)
+{
+	uint32_t now, sets, failed;
+
+	phone_display_power();
+	boot_args = "backlight=2 bl_level=500";
+	hakios_backlight_init();
+	WAIT_FOR(m.sent_n >= 1, 2000);
+	settle();
+	m.lp_packets = 0;
+	m.deaf_for = 1;
+	CHECK(!hakios_panel_hold(9), "the first of the five lost");
+	CHECK(m.lp_packets == 6 && told_hold(1, 0), "let go at once: %u sent", m.lp_packets);
+	hakios_panel_hold_state(&now, &sets, &failed);
+	CHECK(now == 0 && failed == 1, "now %u failed %u", now, failed);
+	CHECK(!hakios_panel_hold(9) && hakios_panel_hold(0) && m.lp_packets == 6, "not tried again: %u sent", m.lp_packets);
+	set("level", 400);
+	WAIT_FOR(last_sent() == bl_level_to_raw(400, 1, 2047), 2000);
+	CHECK(last_sent() == bl_level_to_raw(400, 1, 2047) && !broken, "the light follows: %u", last_sent());
+	CHECK(m.errors == 0, "%s", m.error);
+}
+
+/* a panel this kernel has no commands of: never told */
+static void
+panel_hold_unknown_panel(void)
+{
+	phone("phone-cmd", false);
+	boot_args = "backlight=2 bl_level=500";
+	hakios_backlight_init();
+	WAIT_FOR(m.sent_n >= 1, 2000);
+	settle();
+	const unsigned sent = m.sent_n;
+	CHECK(!hakios_panel_hold(9) && !hakios_panel_hold(0) && m.sent_n == sent, "%u sent", m.sent_n - sent);
+	hakios_display_power_quiesce();
+	CHECK(m.sent_n == sent && m.errors == 0, "%s", m.error);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1220,7 +1320,8 @@ main(int argc, char **argv)
 		{ "lit_again_after_a_failed_send", lit_again_after_a_failed_send }, { "dark_once_told", dark_once_told },
 		{ "quiesce_after_broken", quiesce_after_broken }, { "controller_error", controller_error },
 		{ "soft_unknown_board", soft_unknown_board }, { "asked_just_before_it_sleeps", asked_just_before_it_sleeps }, { "automatic", automatic_brightness },
-		{ "display_power", display_power }, { "display_power_sleep_wake", display_power_sleep_wake }, { "display_power_quiesce", display_power_quiesce }, { "soft_power", soft_power }, { "display_clock_stays_off", display_clock_stays_off },
+		{ "display_power", display_power }, { "display_power_sleep_wake", display_power_sleep_wake }, { "display_power_quiesce", display_power_quiesce }, { "panel_hold", panel_hold }, { "panel_hold_refused", panel_hold_refused }, { "panel_hold_unknown_panel", panel_hold_unknown_panel },
+		{ "soft_power", soft_power }, { "display_clock_stays_off", display_clock_stays_off },
 		{ "backend_from_boot_arg", backend_from_boot_arg }, { "incomplete_profile", incomplete_profile }, { "no_controller", no_controller },
 		{ "no_range", no_range }, { "lowest_is_dark", lowest_is_dark }, { "one_byte_too_few", one_byte_too_few },
 		{ "least_significant_first", least_significant_first }, { "held_by_the_thermal_cap", held_by_the_thermal_cap },

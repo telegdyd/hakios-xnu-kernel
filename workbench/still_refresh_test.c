@@ -83,6 +83,16 @@ main(void)
 	assert(still_divider(1, false, 10) == 1 && still_divider(1, true, 10) == 10 && still_divider(0, false, 10) == 1);
 	assert(still_divider(4, false, 10) == 4 && still_divider(4, true, 10) == 4 && still_divider(99, true, 10) == 10);
 
+	/* the panel itself held down: once divided for long enough, at the controller's own rate; let go with the division */
+	struct still_refresh h = { .on = 1 };
+	uint64_t due;
+	assert(still_hold(&h, 1500, 1000, 800, 10, &due) == 0 && due == 1800);
+	assert(still_hold(&h, 1800, 1000, 800, 10, &due) == 9 && due == 0);
+	assert(still_hold(&h, 1800, 1000, 800, 4, &due) == 3 && still_hold(&h, 1800, 1000, 800, 1, &due) == 0 && due == 0);
+	assert(still_hold(&h, 1800, 1000, 0, 10, &due) == 0 && due == 0);
+	h.on = 0;
+	assert(still_hold(&h, 1800, 1000, 800, 10, &due) == 0 && due == 0);
+
 	/* both sides at once */
 	pthread_t thread;
 	bool stop = false;
