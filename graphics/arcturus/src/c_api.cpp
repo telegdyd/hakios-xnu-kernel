@@ -290,6 +290,10 @@ arcturus_engine_device* arcturus_engine_open_fake_chip(uint32_t chip) {
 void arcturus_engine_close(arcturus_engine_device* d) { delete d; }
 
 uint64_t arcturus_engine_gpu_id(arcturus_engine_device* d) { return d->gpu->chipId(); }
+bool arcturus_engine_stores_compressed(arcturus_engine_device* d) {
+    const ChipInfo* chip = chipInfo(d->gpu->chipId());
+    return chip != nullptr && chip->generation >= 7;
+}
 
 int arcturus_engine_has_compiler(void) { return hasCompiler() ? 1 : 0; }
 

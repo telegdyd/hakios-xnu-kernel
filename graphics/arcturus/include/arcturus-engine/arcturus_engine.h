@@ -72,6 +72,8 @@ arcturus_engine_device *arcturus_engine_open_fake(void);
 void arcturus_engine_close(arcturus_engine_device *device);
 /* the chip id (0x06030500 on the phone: the kernel's GPU_ID is 0, the chip id is what names the GPU) */
 uint64_t arcturus_engine_gpu_id(arcturus_engine_device *device);
+/* whether its kernels store into compressed textures (Texture::storable): the A730's do, the A635's do not */
+bool arcturus_engine_stores_compressed(arcturus_engine_device *device);
 /* whether kernels can be compiled in this build (MESA=1); without it arcturus_engine_kernel_compile* refuse by name */
 int arcturus_engine_has_compiler(void);
 

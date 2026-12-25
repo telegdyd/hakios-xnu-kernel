@@ -83,6 +83,7 @@ TEST(c_api_compiles_for_each_device_and_specializes_for_the_same_chip) {
     for (uint32_t chip : {0x07030001u, 0x06030500u}) {
         auto* d = arcturus_engine_open_fake_chip(chip);
         CHECK_EQ(arcturus_engine_gpu_id(d), uint64_t(chip));
+        CHECK_EQ(arcturus_engine_stores_compressed(d), chip == 0x07030001u);
         auto* q = arcturus_engine_queue_new(d);
         auto* rt = arcturus_engine_texture_new(d, 2, 70, 64, 64, 5);
         struct arcturus_engine_render_pass pass{};

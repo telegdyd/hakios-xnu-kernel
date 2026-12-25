@@ -5421,25 +5421,26 @@ hm_compress_ok(void)
 }
 
 /*
- * ...and with boot-arg metal_ubwc_rt=1, CoreAnimation's offscreen render targets too: private, drawn into and sampled
- * (RenderTarget | ShaderRead, nothing else: no kernel stores into a compressed texture on this GPU, and a view in
- * another format than its sRGB pair would not read its bytes reinterpreted, the tiles holding every 8-bit format in one
+ * ...and CoreAnimation's offscreen render targets too: private, drawn into and sampled (RenderTarget | ShaderRead,
+ * nothing else, though its compute blurs store into them as well: so only where a kernel can store into a compressed
+ * texture, arcturus_engine_stores_compressed; and a view in another format than its sRGB pair would not read its bytes reinterpreted, the tiles holding every 8-bit format in one
  * order), of 65536 pixels or more -- the 832x1792, 896x1856 and 448x960 textures its
  * backdrop and blur passes draw and then read. An app-open frame is 31 passes, 17.8 ms on the GPU, eight of them over
  * the whole screen at 1-2.6 ms with 1 to 12 draws: some 18 MB a blended full-screen draw at ~14 GB/s, at the memory's
  * ceiling, and the same in GMEM. Compression is what moves fewer bytes. Private storage, because this processor never
  * reads such a texture (Metal forbids -getBytes: and -replaceRegion: on one; the core refuses both on a compressed render
- * target by name). Off until it is measured on the phone; metal_noubwc still turns every compressed texture off.
+ * target by name). On the A730 at 640 MHz, the home pages, the Control Center and Settings: 3233 us a submission against
+ * 3437, the same pictures (2026-12-25). Boot-arg metal_ubwc_rt=0 turns it off, metal_noubwc every compressed texture.
  */
 static BOOL
-hm_compress_rt_ok(void)
+hm_compress_rt_ok(arcturus_engine_device *gpu)
 {
 	static int on = -1;
 	static double lastLook = -1;
 	static int fromFile = -1;
 
 	if (on < 0) {
-		on = hm_boot_arg_set("metal_ubwc_rt=1");
+		on = arcturus_engine_stores_compressed(gpu) && !hm_boot_arg_set("metal_ubwc_rt=0");
 	}
 	if (hm_now() - lastLook >= 0.5) {
 		lastLook = hm_now();
@@ -5493,7 +5494,7 @@ hm_swizzle_identity(MTLTextureSwizzleChannels s)
 
 /* (one read through a swizzle is not: the core's swizzled texture is a second descriptor over plain rows) */
 static BOOL
-hm_compress(MTLTextureDescriptor *descriptor, MTLTextureUsage usage)
+hm_compress(arcturus_engine_device *gpu, MTLTextureDescriptor *descriptor, MTLTextureUsage usage)
 {
 	if (!hm_compress_ok() || [descriptor textureType] != MTLTextureType2D || [descriptor mipmapLevelCount] != 1 || [descriptor sampleCount] != 1 ||
 	    ([descriptor pixelFormat] != MTLPixelFormatRGBA8Unorm && [descriptor pixelFormat] != MTLPixelFormatBGRA8Unorm) ||
@@ -5507,7 +5508,7 @@ hm_compress(MTLTextureDescriptor *descriptor, MTLTextureUsage usage)
 	if (([descriptor usage] & MTLTextureUsagePixelFormatView) != 0 || [descriptor storageMode] != MTLStorageModePrivate) {
 		return NO;
 	}
-	if (hm_compress_rt_ok() && usage == (MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget)) {
+	if (hm_compress_rt_ok(gpu) && usage == (MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget)) {
 		return YES;
 	}
 	if (hm_compress_ibo_ok() && (usage & MTLTextureUsageShaderWrite) != 0 &&
@@ -5730,7 +5731,7 @@ hm_memoryless_give(arcturus_engine_texture *t, unsigned type, unsigned format, u
 	swizzle = [descriptor swizzle];
 	const BOOL swizzled = !hm_swizzle_identity(swizzle);
 	/* (a memoryless texture of one 1D or 2D slice: its memory from hm_memoryless_take, and back there at its dealloc) */
-	const BOOL memoryless = [descriptor storageMode] == MTLStorageModeMemoryless && !hm_compress(descriptor, usage) && !swizzled &&
+	const BOOL memoryless = [descriptor storageMode] == MTLStorageModeMemoryless && !hm_compress(_gpu, descriptor, usage) && !swizzled &&
 				([descriptor textureType] == MTLTextureType2D || [descriptor textureType] == MTLTextureType1D);
 	const unsigned shape[5] = { (unsigned)[descriptor textureType], (unsigned)[descriptor pixelFormat], (unsigned)[descriptor width],
 				    (unsigned)[descriptor height], (unsigned)[descriptor mipmapLevelCount] };
@@ -5755,7 +5756,7 @@ hm_memoryless_give(arcturus_engine_texture *t, unsigned type, unsigned format, u
 	} else if ([descriptor textureType] == MTLTextureType3D) {
 		texture = arcturus_engine_texture_new_3d(_gpu, (unsigned)[descriptor pixelFormat], (unsigned)[descriptor width], (unsigned)[descriptor height],
 						      (unsigned)[descriptor depth], (unsigned)usage);
-	} else if (hm_compress(descriptor, usage)) {
+	} else if (hm_compress(_gpu, descriptor, usage)) {
 		texture = arcturus_engine_texture_new_compressed(_gpu, (unsigned)[descriptor pixelFormat], (unsigned)[descriptor width],
 							      (unsigned)[descriptor height], (unsigned)usage);
 		if (hm_timeline_on()) {
