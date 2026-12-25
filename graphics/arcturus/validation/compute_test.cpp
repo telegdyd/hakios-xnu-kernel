@@ -1436,6 +1436,8 @@ TEST(a_grid_is_cut_into_compact_threadgroups) {
         {{1024, 1, 1}, {256, 1, 1}, false},  // a buffer's elements
         {{7, 13, 1}, {1, 1, 1}, true},       // a thread a group
         {{2, 1, 1}, {8, 4, 1}, false},
+        {{504, 378, 1}, {1, 1, 1}, true},    // a grid of threads no 32x32 divides (dispatchThreads:), CoreImage's
+        {{1511, 2017, 1}, {1, 1, 1}, false}, // ...and one nothing does: a thread a group
     };
     for (auto& c : cases) {
         uint32_t g[3] = {c.g[0], c.g[1], c.g[2]}, t[3] = {c.t[0], c.t[1], c.t[2]};

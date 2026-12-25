@@ -10933,22 +10933,34 @@ hm_rows_texture(ArcturusBlitCommandEncoder *self, arcturus_engine_cb *cb, arctur
 	}
 }
 
-/* Metal counts threads here and threadgroups above; a grid that does not divide evenly is refused rather than rounded,
- * because rounding would run threads the application did not ask for (arcturus-engine has no partial-group support) */
+/* Metal counts threads here and threadgroups above. Where a grid does not divide evenly, Metal has smaller threadgroups at its
+ * edges, which arcturus-engine has not; but along an axis on which the kernel knows its place in the grid and nothing of its
+ * threadgroup, the grid may be cut into any that do divide it (arcturus-engine then picks: compute::regroup). CoreImage's
+ * kernels are all so, Portrait's photograph among them: 504x378 threads in groups of 32x32. Any other is refused, not
+ * rounded up, which would run threads the application did not ask for. */
 - (void)dispatchThreads:(MTLSize)threads threadsPerThreadgroup:(MTLSize)size
 {
-	MTLSize groups;
+	const unsigned axes = _pipeline != nil ? arcturus_engine_kernel_free_axes([_pipeline hakiosKernel]) : 0;
+	NSUInteger grid[3] = { threads.width, threads.height, threads.depth }, local[3] = { size.width, size.height, size.depth };
 
-	if (size.width == 0 || size.height == 0 || size.depth == 0 || threads.width % size.width != 0 ||
-	    threads.height % size.height != 0 || threads.depth % size.depth != 0) {
-		hm_print("refused: %lux%lux%lu threads do not divide into groups of %lux%lux%lu; the command buffer is failed\n",
-			 (unsigned long)threads.width, (unsigned long)threads.height, (unsigned long)threads.depth,
-			 (unsigned long)size.width, (unsigned long)size.height, (unsigned long)size.depth);
-		arcturus_engine_cb_refuse([_commandBuffer hakiosCommandBuffer], "a thread grid that does not divide into its threadgroups");
-		return;
+	for (int i = 0; i < 3; i++) {
+		if (grid[i] == 0) {
+			return;         /* (nothing asked for) */
+		}
+		if (local[i] != 0 && grid[i] % local[i] != 0 && (axes >> i & 1)) {
+			local[i] = 1;
+		}
+		if (local[i] == 0 || grid[i] % local[i] != 0) {
+			hm_print("refused: %lux%lux%lu threads do not divide into groups of %lux%lux%lu, and the kernel's free axes are %u; the "
+				 "command buffer is failed\n",
+				 (unsigned long)threads.width, (unsigned long)threads.height, (unsigned long)threads.depth,
+				 (unsigned long)size.width, (unsigned long)size.height, (unsigned long)size.depth, axes);
+			arcturus_engine_cb_refuse([_commandBuffer hakiosCommandBuffer], "a thread grid that does not divide into its threadgroups");
+			return;
+		}
 	}
-	groups = MTLSizeMake(threads.width / size.width, threads.height / size.height, threads.depth / size.depth);
-	[self dispatchThreadgroups:groups threadsPerThreadgroup:size];
+	[self dispatchThreadgroups:MTLSizeMake(grid[0] / local[0], grid[1] / local[1], grid[2] / local[2])
+	     threadsPerThreadgroup:MTLSizeMake(local[0], local[1], local[2])];
 }
 
 /* An indirect dispatch reads its grid out of GPU memory as it runs (CP_EXEC_CS_INDIRECT): an earlier dispatch may
