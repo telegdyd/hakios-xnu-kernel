@@ -47,6 +47,7 @@ void loader_log_line(const char *line); /* osfmk/arm64/loader_return.c: the log 
 #include "MiniIOSurface.h"
 #include "MiniDrivers.h"
 #include "still_refresh.h"
+#include "scanout_ubwc.h"
 
 extern "C" void hakios_tl(const char * format, ...) __printflike(1, 2);
 /* hakios: once user space owns the console the kernel's IOLog reaches no log we can read: say it in the loader's */
@@ -296,6 +297,13 @@ static TUNABLE(uint32_t, gFps, "fb_fps", 1);
  */
 static TUNABLE_WRITEABLE(uint32_t, gScanout, "fb_scanout", 1);
 /*
+ * fb_ubwc (default 1, with fb_scanout): the window server's frames compressed from the GPU to the display controller
+ * (scanout_ubwc.h): less to write and to fetch for each. A frame is made so or not when the window server makes its
+ * memory, so a change shows in the frames of the next backboardd. What else reads one has the GPU lay it out in plain
+ * rows first (unpackBegin()).
+ */
+static TUNABLE_WRITEABLE(uint32_t, gUBWC, "fb_ubwc", 1);
+/*
  * Boot-arg fb_refresh_div=N, or sysctl kern.hakios.fb_refresh_div=N at any time (refreshDivApply() below): the controller
  * sends the picture at every Nth refresh of the panel only, 1 to 10 (a flip then waits up to 83 ms, under FLIP_TAKEN_MS).
  * For measuring what a still screen's readouts cost; motion is divided too.
@@ -499,6 +507,7 @@ extern "C" bool hakios_display_flip_data(uint64_t * mdss, uint64_t * intf, uint6
 extern "C" bool hakios_display_flip_memory(uint64_t * base, uint64_t * size);
 extern "C" void hakios_gpu_present_scanned(void);    /* (BoardGPU.cpp: kern.hakios.fb_gpu_presents) */
 __attribute__((weak)) extern "C" void hakios_backlight_display(bool on);
+extern "C" bool hakios_gpu_parameter(uint32_t which, uint64_t * value);     /* board/adreno.c */
 extern "C" void psci_smp_display(bool on);  /* arch/arm64/kernel/psci_smp.c */
 __attribute__((weak)) extern "C" bool hakios_display_hold(void);
 __attribute__((weak)) extern "C" void hakios_display_release(void);
@@ -537,7 +546,13 @@ mdssRelease(void)
 #define SSPP_SRC_FORMAT         0x30
 #define SSPP_SRC_UNPACK         0x34
 #define SSPP_SRC_OP_MODE        0x38
+#define SSPP_FETCH_CONFIG       0x48
 #define SSPP_UBWC_ERROR_STATUS  0x138
+#define SSPP_UBWC_STATIC_CTRL   0x144
+#define MDSS_UBWC_DEC_VERSION   0x058                   /* (of the block's first page, before MDSS_WINDOW_FIRST: msm_mdss.c) */
+#define MDSS_UBWC_STATIC        0x144
+#define MDSS_UBWC_CTRL_2        0x150
+#define MDSS_UBWC_PREDICTION    0x154
 #define SSPP_PE_C0_LR           0x100                   /* pixel extension: LR, TB, REQ_PIXELS of C0, C1C2 (+0x10), C3 (+0x20) */
 /* fb_video: what a VIG pipe's fetch is paced by, copied from the pipe the boot loader set up (dpu_hw_sspp.c) */
 static const uint16_t kSSPPQoS[] = { 0x048, 0x060, 0x064, 0x068, 0x06c, 0x074, 0x078, 0x130, 0x134, 0x150 };
@@ -565,6 +580,8 @@ static const uint16_t kSSPPQoS[] = { 0x048, 0x060, 0x064, 0x068, 0x06c, 0x074, 0
 #define LM_BLEND_OPAQUE         0x100                   /* DPU_BLEND_FG_ALPHA_FG_CONST | DPU_BLEND_BG_ALPHA_BG_CONST */
 #define LM_BLEND_PREMULTIPLIED  0x600                   /* FG_ALPHA_FG_CONST | BG_ALPHA_FG_PIXEL | BG_INV_ALPHA */
 #define LM_BLEND_CONST_FG       0x00ff0000u             /* combined alpha: the foreground's 255, the background's 0 */
+#define LM_MISR_CTRL            0x310                   /* a checksum of what the mixer gave: bit 8 on, 9 there, 10 cleared, 31 each frame */
+#define LM_MISR_SIGNATURE       0x314
 #define LM_FLUSH(n)             (6 + (n))               /* LM0..LM4's bits in CTL_FLUSH (dpu_hw_ctl.c) */
 #define CTL_LAYER0              0x00                    /* LM0..LM4 at 0x00..0x10, LM5 at 0x24 */
 #define CTL_TOP                 0x14
@@ -844,24 +861,90 @@ static TUNABLE(uint32_t, gFlipBuffers, "fb_flip_buffers", FLIP_BUFFERS);
  * kern.hakios.fb_scanout=0 at any time: every frame copied, as before.
  */
 #define FLIP_SURFACE            (-2)                    /* fFlipShown: the pipes fetch fFlipSurface */
-#define FLIP_HOME_REGS          15
+#define FLIP_HOME_REGS          19
 /* the flip pipes' registers a surface changes, kept as the boot loader set them (its scaler: only the switch answers off) */
 static const uint32_t kFlipHomeAt[FLIP_HOME_REGS] = {
 	SSPP_SRC_SIZE, SSPP_SRC_XY, SSPP_OUT_SIZE, SSPP_OUT_XY, SSPP_SRC_OP_MODE,
 	SSPP_PE_C0_LR, SSPP_PE_C0_LR + 4, SSPP_PE_C0_LR + 8, SSPP_PE_C0_LR + 0x10, SSPP_PE_C0_LR + 0x14, SSPP_PE_C0_LR + 0x18,
 	SSPP_PE_C0_LR + 0x20, SSPP_PE_C0_LR + 0x24, SSPP_PE_C0_LR + 0x28, VIG_SCALER + QSEED3_OP_MODE,
+	/* (a compressed frame's) */
+	SSPP_SRC_FORMAT, SSPP_SRC_UNPACK, SSPP_SRC2_ADDR, SSPP_SRC_YSTRIDE1,
 };
+#define FLIP_HOME_PACKED        15                      /* kFlipHomeAt: what a compressed frame changes, from here */
 #define FLIP_HOME_SCALER        14                      /* kFlipHomeAt: the scaler's switch */
 #define FLIP_HOME_PE            5                       /* kFlipHomeAt: the pixel extension's nine from here */
 SYSCTL_UINT(_kern_hakios, OID_AUTO, fb_scanout, CTLFLAG_RW | CTLFLAG_LOCKED, &gScanout, 0,
     "fb_scanout: the window server's frames shown by the display controller as they are, not copied");
+SYSCTL_UINT(_kern_hakios, OID_AUTO, fb_ubwc, CTLFLAG_RW | CTLFLAG_LOCKED, &gUBWC, 0,
+    "fb_ubwc: the window server's frames compressed up to the display controller (from its next start on)");
+#define PACKED_FRAMES           6                       /* frames looked at after each change */
+static uint32_t gPackedCheck, gPackedChecked, gPackedDiffer, gPackedUnsure, gPackedSums[3][2], gPackedWrong[3];
+SYSCTL_UINT(_kern_hakios, OID_AUTO, fb_ubwc_check, CTLFLAG_RW | CTLFLAG_LOCKED, &gPackedCheck, 0,
+    "fb_ubwc_check=N: the next N compressed frames compared with plain rows by the display's checksums (fb_ubwc_state)");
+static IOLock * gUnpackLock;                    /* the plain rows of a compressed frame (unpackBegin()) */
+static IOBufferMemoryDescriptor * gUnpackMemory;
 static uint32_t gFlipState;
+static bool gPackedShown;                       /* the decoder is told how frames are compressed: the pipes may read one */
+static uint32_t gPackedFrames, gPackedErrors, gPackedErrorAt, gUnpacked, gUnpackFailed;
+
+bool
+MiniIOMobileFramebufferTakesUBWC(void)
+{
+	uint64_t chip = 0;
+
+	/* (the 2D engine that lays one out again is written for an A7XX: BoardGPU.cpp presentSetUp()) */
+	return gUBWC != 0 && gScanout != 0 && gFlip != 0 && gGPUPresent != 0 && gUnpackLock != NULL &&
+	       hakios_gpu_parameter(0x03, &chip) && (chip >> 24 & 0xff) == 7;
+}
+
+/*
+ * A compressed frame S in plain rows, for the processors: by the GPU, one to one, into memory of the driver's own (kept
+ * once it is asked for). NULL when the GPU does not do it; else unpackEnd() when it has been read.
+ */
+static const uint8_t *
+unpackBegin(MiniIOSurface * s, uint32_t * rowBytes)
+{
+	const uint32_t w = s->info.width, h = s->info.height, row = (w * 4 + 63) & ~63u;
+	struct MiniIOSurfacePresentLayer l = {};
+	uint64_t into = 0;
+	uint32_t fence = 0;
+
+	IOLockLock(gUnpackLock);
+	if (gUnpackMemory == NULL) {
+		/* (its pages wherever they are: in one piece, there was none any more some minutes after the start) */
+		gUnpackMemory = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kIODirectionInOut | kIOMapWriteCombineCache,
+		    round_page((vm_size_t) row * h), PAGE_SIZE);
+	}
+	l.surface = s;
+	l.sw = l.dw = w;
+	l.sh = l.dh = h;
+	if (gUnpackMemory != NULL && gUnpackMemory->getLength() >= (vm_size_t) row * h &&
+	    (into = MiniIOSurfacePresentMemory(gUnpackMemory)) != 0 &&
+	    (fence = MiniIOSurfacePresent(&l, 1, into, row, w, h, NULL, false)) != 0 && MiniIOSurfacePresentDone(fence, 100)) {
+		gUnpacked++;
+		*rowBytes = row;
+		return (const uint8_t *) gUnpackMemory->getBytesNoCopy();
+	}
+	if (gUnpackFailed++ < 4) {
+		IOLog("MiniIOMobileFramebuffer: fb_ubwc: surface %u not unpacked: memory %u bytes, for the GPU at %#llx, fence %u\n", s->sid,
+		    gUnpackMemory != NULL ? (uint32_t) gUnpackMemory->getLength() : 0, into, fence);
+	}
+	IOLockUnlock(gUnpackLock);
+	return NULL;
+}
+
+static void
+unpackEnd(void)
+{
+	IOLockUnlock(gUnpackLock);
+}
 static const uint8_t * volatile gScreenBase;   /* the fb_flip buffer the controller reads (NULL: the panel's own memory) */
 static volatile uint32_t gScreenRowBytes;
 /* Snapshot the plane addresses and geometry together. Their reserved memory stays mapped
  * even if another frame replaces this one while sysctl copies rows out. */
 struct ScreenPlanes {
 	const uint8_t * frame;
+	uint32_t packed;                /* (no `frame`: the surface to have unpacked) */
 	uint32_t pitch, width, height;
 	const uint8_t * under;
 	uint32_t stride, sx, sy, sw, sh, dx, dy, dw, dh, chroma, chromaPitch;
@@ -1067,6 +1150,10 @@ static LCK_GRP_DECLARE(gStillGroup, "hakios still screen");
 static LCK_SPIN_DECLARE(gStillLock, &gStillGroup);      /* the divider's register, and fb_still's division */
 static struct still_refresh gStill;
 static thread_call_t gStillCall;
+static LCK_MTX_DECLARE(gWakeLock, &gFrameHistoryGroup); /* fWakeHome, and the flip it asks for (taken before the surfaces' lock) */
+extern "C" void hakios_fb_panel_wakes(void);
+extern "C" void hakios_fb_frame_event(char kind, uint32_t sid, uint32_t value);
+extern "C" boolean_t preemption_enabled(void);          /* kern/sched_prim.h (interrupts on too) */
 static bool gStillAsleep;                               /* the panel asleep, or going to: its register is board/backlight.c's */
 enum { kMovedSwap, kMovedFlip, kMovedTouch, kMovedRefreshes, kMovedKinds };
 static struct {
@@ -1702,6 +1789,7 @@ public:
 	MiniIOSurface * fScanNext;              /* showOnGPU(): this frame is the surface as it is (held) */
 	IOLock *        fFlipSurfaceLock;
 	bool            fFlipScanOK;            /* the pipes' halves as expected, the window server's frames in pieces for it */
+	bool            fFlipScaledPacked;      /* ... compressed */
 	bool            fFlipScaled;            /* the pipes set for a surface of fFlipScaledW x H, rows fFlipScaledStride */
 	uint32_t        fFlipScaledW, fFlipScaledH, fFlipScaledStride;
 	uint32_t        fFlipHome[2][FLIP_HOME_REGS];   /* the pipes as the boot loader left them (kFlipHomeAt) */
@@ -1759,6 +1847,7 @@ public:
 	uint8_t         fSwap[SWAP_QUEUE][SWAP_SIZE];   /* the swaps on their way to the panel (fb_queue), from fSwapFirst on */
 	MiniIOSurface * fSwapSurfaces[SWAP_QUEUE][SWAP_LAYERS]; /* ... their surfaces, held from SwapEnd on: their maker may let go of them */
 	uint32_t        fSwapFresh[SWAP_QUEUE];         /* ... and the layers each one gave anew (its own SWAP_LAYERS_SET) */
+	bool            fSwapAside[SWAP_QUEUE], fShowAside;     /* the last one once more, to be copied (flipAside) */
 	/*
 	 * The layers as they stand. A swap gives the layers it sets and takes away those it clears; the others stay as the
 	 * swap before left them -- the window server hands an app's Metal layer (Maps: VectorKit's drawable) to the display
@@ -1865,12 +1954,18 @@ public:
 	void flipTo(int buffer);
 	void flipCommit(int shown, uint64_t phys, uint32_t videoFlush);
 	void flipToSurface(MiniIOSurface * s);
-	void flipPipesScaled(const MiniIOSurface * s);
+	void flipPipesScaled(const MiniIOSurface * s, uint32_t plain = 0);     /* PLAIN: S in plain rows so far apart instead */
+	bool packedSum(uint32_t sums[2], uint32_t * wrong);
+	void packedCheck(MiniIOSurface * s, uint64_t phys);
 	void flipPipesHome(void);
 	void flipSurfaceSet(MiniIOSurface * s);
 	void flipSurfaceTaken(void);
 	void flipSurfacePoll(void);
 	void flipSurfaceAsleep(void);
+	void flipAsleepCopied(void);
+	void flipAside(const MiniIOSurface * s);
+	void flipWakes(void);
+	bool            fWakeHome;              /* a frame came while the panel slept: it is in the panel's memory (gWakeLock) */
 	void flipOff(const char * why);
 	void flipHome(void);
 	bool videoSetUp(void);
@@ -2243,6 +2338,7 @@ IOMobileFramebuffer::start(IOService * provider)
 	 */
 	if (gScanout && gFlip && gGPUPresent && fScanCount == 0 && hakios_board_has(HAKIOS_HAS_DISPLAY_FLIP)) {
 		fFlipSurfaceLock = IOLockAlloc();
+		gUnpackLock = IOLockAlloc();
 		if (fFlipSurfaceLock != NULL && MiniIOSurfaceSetScanout(fWidth, fHeight) == 0) {
 			IOLog("MiniIOMobileFramebuffer: fb_scanout: no pieces for the window server's frames: every frame copied\n");
 		}
@@ -2810,6 +2906,10 @@ hakios_fb_panel_asleep(bool asleep)
 		gFlipFramebuffer->flipSurfaceAsleep();
 		return;
 	}
+	if (!asleep && gFlipFramebuffer != NULL && mdssHold()) {
+		hakios_fb_panel_wakes();        /* (one that came as the registers were given back; or the hardware never went off) */
+		mdssRelease();
+	}
 	gPanelAsleep = asleep;
 	if (!asleep) {
 		stillSleeps(false);
@@ -2877,8 +2977,14 @@ IOMobileFramebuffer::record(MiniIOSurface * s)
 		return;
 	}
 	MiniIOSurfaceForProcessors(s);
+	uint32_t stride = s->info.bytesPerRow;
+	const uint8_t * pixels = s->ubwcPitch != 0 ? unpackBegin(s, &stride) : s->pixels();
+
+	if (pixels == NULL) {
+		return;
+	}
 	for (uint32_t y = 0; y < header->height; y++) {
-		const uint32_t * from = (const uint32_t *) (s->pixels() + (size_t) (y * REC_STEP + 1) * s->info.bytesPerRow);
+		const uint32_t * from = (const uint32_t *) (pixels + (size_t) (y * REC_STEP + 1) * stride);
 
 		for (uint32_t x = 0; x < header->width; x++) {
 			uint32_t pixel = from[x * REC_STEP + 1];        /* B G R A in memory */
@@ -2887,6 +2993,9 @@ IOMobileFramebuffer::record(MiniIOSurface * s)
 			*to++ = (uint8_t) (pixel >> 8);
 			*to++ = (uint8_t) pixel;
 		}
+	}
+	if (s->ubwcPitch != 0) {
+		unpackEnd();
 	}
 	fRecUsed += frame_size;
 	if (!fRecWrapped) {
@@ -3502,6 +3611,9 @@ IOMobileFramebuffer::drawLayer(MiniIOSurface * s, const int32_t * src, const int
 	job.pitch = flip ? fFlipRowBytes : fRowBytes;
 	job.pixels = s->pixels();
 	job.stride = s->info.bytesPerRow;
+	if (s->ubwcPitch != 0 && (job.pixels = unpackBegin(s, &job.stride)) == NULL) {
+		return;                 /* (a frame only the GPU can read, and it does not) */
+	}
 	job.sx = sx;
 	job.sy = sy;
 	job.sw = sw;
@@ -3520,6 +3632,9 @@ IOMobileFramebuffer::drawLayer(MiniIOSurface * s, const int32_t * src, const int
 	job.over = flip != NULL || fOver;
 	if (fThreads <= 1 || fDiff || fHelpersStarted + 1 < fThreads) {
 		drawRows(&job, cy0, cy1, fBlendRow);
+		if (s->ubwcPitch != 0) {
+			unpackEnd();
+		}
 		return;
 	}
 	/* shared out: the helpers take their rows, this thread the first share, then waits for them */
@@ -3535,6 +3650,9 @@ IOMobileFramebuffer::drawLayer(MiniIOSurface * s, const int32_t * src, const int
 		IOLockSleep(fHelperLock, &fHelpersBusy, THREAD_UNINT);
 	}
 	IOLockUnlock(fHelperLock);
+	if (s->ubwcPitch != 0) {
+		unpackEnd();
+	}
 }
 
 /*
@@ -3583,6 +3701,7 @@ IOMobileFramebuffer::present(const uint8_t * swap)
 
 	uint64_t now = mach_absolute_time(), period, pause;
 
+	hakios_fb_frame_event('p', swapWord(swap, SWAP_SURFACE(0)), swapWord(swap, SWAP_ID));
 	stillMoved(kMovedSwap);
 	/* (a frame that is late on the panel was late here already, or it was not: for telling whose it is) */
 	nanoseconds_to_absolutetime(NSEC_PER_SEC / refreshHz() * 5 / 4, &period);
@@ -3638,6 +3757,7 @@ IOMobileFramebuffer::present(const uint8_t * swap)
 		memcpy(fSwap[slot] + SWAP_LAYERS_SET, &all, 4);
 	}
 	fSwapFresh[slot] = set & ~cleared;
+	fSwapAside[slot] = false;
 	for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
 		uint32_t sid = swapWord(fSwap[slot], SWAP_SURFACE(layer));
 
@@ -3669,6 +3789,7 @@ IOMobileFramebuffer::presenter(void)
 		memcpy(swap, fSwap[fSwapFirst], SWAP_SIZE);
 		memcpy(surfaces, fSwapSurfaces[fSwapFirst], sizeof(surfaces));
 		fShowFresh = fSwapFresh[fSwapFirst];
+		fShowAside = fSwapAside[fSwapFirst];
 		IOLockUnlock(fSwapLock);
 		if (!bound) {
 			bound = true;           /* (at the first frame: every core is up by then) */
@@ -3912,13 +4033,13 @@ IOMobileFramebuffer::showOnGPU(const uint8_t * swap, MiniIOSurface ** surfaces, 
 	}
 	const unsigned copies = copyPrefix(layers, count);
 	/* A scanout slot can carry the foreground directly. Only the RGB underlay then needs a GPU copy. */
-	if (count == 1 && (video == NULL || under) && !black && full && *target >= 0 && gScanout && fFlipScanOK &&
+	if (count == 1 && (video == NULL || under) && !black && full && *target >= 0 && gScanout && fFlipScanOK && !fShowAside &&
 	    fRecBase == NULL && !fDiff && gVideoTest == 0) {
 		const struct MiniIOSurfacePresentLayer * l = &layers[0];
 		MiniIOSurface * s = l->surface;
 		const uint64_t at = MiniIOSurfaceScanoutAddress(s);
 
-		if (at != 0 && (at & 63) == 0 && (s->info.bytesPerRow & 63) == 0 && s->info.bytesPerRow < 0x10000 &&
+		if (at != 0 && (s->ubwcPitch == 0 || gPackedShown) && (at & 63) == 0 && (s->info.bytesPerRow & 63) == 0 && s->info.bytesPerRow < 0x10000 &&
 		    (s->info.pixelFormat == FOURCC('B', 'G', 'R', 'A') || s->info.pixelFormat == 0) && l->sx == 0 && l->sy == 0 &&
 		    l->sw == s->info.width && l->sh == s->info.height && s->info.width <= fPanelWidth * 4 &&
 		    s->info.height <= fPanelHeight * 4) {
@@ -4055,8 +4176,8 @@ IOMobileFramebuffer::checkOnGPU(void)
 	MiniIOSurface * s = l->surface;
 	uint32_t drawn = fGPUDrawn, close = 0, near = 0, far = 0, worst = 0, wx = 0, wy = 0, expect = 0, got = 0;
 
-	if (fGPULayers != 1 || !MiniIOSurfacePresentDone(gLastPresent, 100)) {
-		IOLog("MiniIOMobileFramebuffer: fb_gpu: check: frame %u not checked (%u layers, or the GPU not done)\n", fGPUFrames,
+	if (fGPULayers != 1 || s->ubwcPitch != 0 || !MiniIOSurfacePresentDone(gLastPresent, 100)) {
+		IOLog("MiniIOMobileFramebuffer: fb_gpu: check: frame %u not checked (%u layers, a compressed one, or the GPU not done)\n", fGPUFrames,
 		    fGPULayers);
 		return;
 	}
@@ -4113,6 +4234,42 @@ IOMobileFramebuffer::checkOnGPU(void)
  * fb_flip: the controller as the boot loader left it (kern.hakios.fb_dpu: VIG0 and VIG1 fetch the panel's memory, its
  * left and right half, for CTL0 and INTF_1), and two buffers after the panel's memory in the boot loader's display memory.
  */
+/*
+ * fb_ubwc: the display's decoder told how the GPU lays compressed pixels out (scanout_ubwc.h). Once: what is in the
+ * block's registers is kept over the display's sleep (board/display_power.h). The power is held.
+ */
+static void
+packedSetUp(const uint32_t * pipes, unsigned count)
+{
+	uint64_t mdss, intf, splash;
+	vm_offset_t top;
+
+	if (!hakios_display_flip_data(&mdss, &intf, &splash) || (top = ml_io_map((vm_offset_t) mdss, 0x1000)) == 0) {
+		return;
+	}
+	volatile uint32_t * at = (volatile uint32_t *) top;
+	const uint32_t version = at[MDSS_UBWC_DEC_VERSION / 4], was = at[MDSS_UBWC_STATIC / 4], mode = at[MDSS_UBWC_CTRL_2 / 4];
+
+	if ((version & 0xf0000000u) == UBWC_DECODER_4_0) {
+		at[MDSS_UBWC_STATIC / 4] = UBWC_DECODER_STATIC;
+		at[MDSS_UBWC_CTRL_2 / 4] = 2;           /* UBWC 4.0's */
+		at[MDSS_UBWC_PREDICTION / 4] = 1;
+		/*
+		 * The pipes' two for compressed frames, which plain ones do not look at: once and for good. Written with each
+		 * change between the two kinds, they took at once, not with the flush, and the frame on its way was read wrong
+		 * (SSPP_UBWC_ERROR_STATUS, after some of fb_ubwc_check's changes).
+		 */
+		for (unsigned i = 0; i < count; i++) {
+			mdssWrite(pipes[i] + SSPP_FETCH_CONFIG, UBWC_PIPE_FETCH);
+			mdssWrite(pipes[i] + SSPP_UBWC_STATIC_CTRL, UBWC_PIPE_STATIC);
+			mdssWrite(pipes[i] + SSPP_UBWC_ERROR_STATUS, 1u << 31);
+		}
+		gPackedShown = true;
+	}
+	IOLog("MiniIOMobileFramebuffer: fb_ubwc: the display's decoder %#x (set %#x, %#x before): compressed frames %s\n", version,
+	    was, mode, gPackedShown ? "shown as they are" : "not known to it: copied by the GPU");
+}
+
 bool
 IOMobileFramebuffer::flipSetUp(void)
 {
@@ -4215,6 +4372,9 @@ IOMobileFramebuffer::flipSetUp(void)
 		IOLog("MiniIOMobileFramebuffer: fb_scanout: the window server's frames %s (pipe 0: size %#x out %#x at %#x, scaler "
 		    "%#x)\n", fFlipScanOK ? "shown by the pipes as they are where they can be" : "copied: the pipes are not as expected",
 		    fFlipHome[0][0], fFlipHome[0][2], fFlipHome[0][3], fFlipHome[0][FLIP_HOME_SCALER]);
+	}
+	if (fFlipScanOK && gUBWC != 0) {
+		packedSetUp(fFlipPipe, fFlipPipeCount);
 	}
 	if (gStillCall == NULL) {
 		gFlipFlushBits = fFlipFlush;
@@ -4609,7 +4769,8 @@ IOMobileFramebuffer::publishScreen(int buffer, MiniIOSurface * surface)
 	const VideoFrame & f = fVideoNext;
 
 	if (surface != NULL) {
-		p.frame = surface->pixels();
+		p.frame = surface->ubwcPitch != 0 ? NULL : surface->pixels();
+		p.packed = surface->ubwcPitch != 0 ? surface->sid : 0;
 		p.pitch = surface->info.bytesPerRow;
 		p.width = surface->info.width;
 		p.height = surface->info.height;
@@ -4696,6 +4857,94 @@ IOMobileFramebuffer::flipTo(int buffer)
 }
 
 /*
+ * The pipes' next picture, set already: flushed, and the mixers' checksums of each of the frames after it was taken. The
+ * picture's is the last; the frames whose sum was another are counted (WRONG): a change that is not whole at once.
+ */
+bool
+IOMobileFramebuffer::packedSum(uint32_t sums[2], uint32_t * wrong)
+{
+	const uint32_t ctl = kDPUCTLs[FLIP_CTL];
+	const uint64_t until = mach_absolute_time() + usToAbs(150000);
+	uint32_t seen[PACKED_FRAMES][2], frames, n = 0;
+
+	for (unsigned m = 0; m < 2; m++) {
+		mdssWrite(LM_BASE(m) + LM_MISR_CTRL, 1u << 10);
+		mdssWrite(LM_BASE(m) + LM_MISR_CTRL, 1u << 31 | 1u << 8 | 1);
+	}
+	stillMoved(kMovedFlip);
+	__asm__ volatile ("dsb sy" ::: "memory");
+	mdssWrite(ctl + CTL_FLUSH, fFlipFlush);
+	while ((mdssRead(ctl + CTL_FLUSH) & fFlipFlush) != 0 && mach_absolute_time() < until) {
+		IODelay(20);
+	}
+	/* (the frame that took the flush is the first; its sum is there when the next one has begun) */
+	frames = intfRead(INTF_FRAME_COUNT);
+	while (n < PACKED_FRAMES && mach_absolute_time() < until) {
+		stillMoved(kMovedFlip);
+		if (intfRead(INTF_FRAME_COUNT) != frames) {
+			frames = intfRead(INTF_FRAME_COUNT);
+			IODelay(300);
+			seen[n][0] = mdssRead(LM_BASE(0) + LM_MISR_SIGNATURE);
+			seen[n][1] = mdssRead(LM_BASE(1) + LM_MISR_SIGNATURE);
+			n++;
+		}
+		IODelay(20);
+	}
+	for (unsigned m = 0; m < 2; m++) {
+		mdssWrite(LM_BASE(m) + LM_MISR_CTRL, 0);
+	}
+	*wrong = 0;
+	if (n < PACKED_FRAMES) {
+		return false;
+	}
+	memcpy(sums, seen[n - 1], sizeof(seen[0]));
+	for (uint32_t i = 0; i < n; i++) {
+		*wrong |= memcmp(seen[i], seen[n - 1], sizeof(seen[0])) != 0 ? 1u << i : 0;
+	}
+	return true;
+}
+
+/*
+ * kern.hakios.fb_ubwc_check=N: each of the next N compressed frames shown, then the same frame laid out in plain rows by
+ * the GPU (into a buffer of fb_flip's, none of which is shown now), then compressed again: the mixers' checksums say
+ * whether the display read the same pixels. A fifth of a second each, on the swap's thread.
+ */
+void
+IOMobileFramebuffer::packedCheck(MiniIOSurface * s, uint64_t phys)
+{
+	struct MiniIOSurfacePresentLayer l = {};
+	uint32_t fence;
+
+	l.surface = s;
+	l.sw = l.dw = s->info.width;
+	l.sh = l.dh = s->info.height;
+	bool sure = packedSum(gPackedSums[0], &gPackedWrong[0]);
+	/* (the buffer named as frames name it, its own rows and size: the GPU keeps a mapping for each it is given) */
+	fence = MiniIOSurfacePresent(&l, 1, fFlipPhys[0], fFlipRowBytes, fPanelWidth, fPanelHeight, NULL, false);
+	if (fence == 0 || !MiniIOSurfacePresentDone(fence, 100)) {
+		gPackedUnsure++;
+		return;
+	}
+	flipPipesScaled(s, fFlipRowBytes);
+	for (unsigned i = 0; i < fFlipPipeCount; i++) {
+		mdssWrite(fFlipPipe[i] + SSPP_SRC0_ADDR, (uint32_t) fFlipPhys[0]);
+	}
+	sure = packedSum(gPackedSums[1], &gPackedWrong[1]) && sure;
+	flipPipesScaled(s);
+	for (unsigned i = 0; i < fFlipPipeCount; i++) {
+		mdssWrite(fFlipPipe[i] + SSPP_SRC0_ADDR, (uint32_t) phys + s->ubwcData);
+		mdssWrite(fFlipPipe[i] + SSPP_SRC2_ADDR, (uint32_t) phys);
+	}
+	sure = packedSum(gPackedSums[2], &gPackedWrong[2]) && sure;
+	if (!sure || memcmp(gPackedSums[0], gPackedSums[2], sizeof(gPackedSums[0])) != 0) {
+		gPackedUnsure++;        /* (the same picture twice is to give the same sums, or they say nothing) */
+	} else {
+		gPackedChecked++;
+		gPackedDiffer += memcmp(gPackedSums[0], gPackedSums[1], sizeof(gPackedSums[0])) != 0;
+	}
+}
+
+/*
  * fb_scanout: the window server's surface S (held by the caller, the hold handed over) to the panel at the next refresh,
  * fetched by the flip pipes and stretched by their scalers, optionally over a copied RGB underlay. It stays held, its shownReading up, until a later flip has taken its place and is taken itself.
  */
@@ -4707,8 +4956,13 @@ IOMobileFramebuffer::flipToSurface(MiniIOSurface * s)
 	OSIncrementAtomic((volatile SInt32 *) &s->shownReading);
 	flipPipesScaled(s);
 	for (unsigned i = 0; i < fFlipPipeCount; i++) {
-		mdssWrite(fFlipPipe[i] + SSPP_SRC0_ADDR, (uint32_t) phys);
+		/* (compressed: the pixels, and in the third place the flag data -- dpu_formats.c) */
+		mdssWrite(fFlipPipe[i] + SSPP_SRC0_ADDR, (uint32_t) phys + s->ubwcData);
+		if (s->ubwcPitch != 0) {
+			mdssWrite(fFlipPipe[i] + SSPP_SRC2_ADDR, (uint32_t) phys);
+		}
 	}
+	gPackedFrames += s->ubwcPitch != 0;
 	uint32_t videoFlush = videoProgram(fVideoNext.valid ? 0 : -1); /* RGB uses its own address */
 
 	gScreenBase = NULL;
@@ -4728,6 +4982,10 @@ IOMobileFramebuffer::flipToSurface(MiniIOSurface * s)
 	}
 	flipSurfaceSet(s);
 	flipCommit(FLIP_SURFACE, phys, videoFlush);
+	if (gPackedCheck != 0 && s->ubwcPitch != 0 && !fVideoNext.valid) {
+		gPackedCheck--;
+		packedCheck(s, phys);
+	}
 }
 
 /* The flush of what flipTo() or flipToSurface() wrote, and what follows it: SHOWN the buffer (or FLIP_SURFACE) now shown. */
@@ -4736,6 +4994,16 @@ IOMobileFramebuffer::flipCommit(int shown, uint64_t phys, uint32_t videoFlush)
 {
 	uint32_t ctl = kDPUCTLs[FLIP_CTL];
 
+	/* (what the pipes made of the compressed frames until now: bit 31 clears it) */
+	for (unsigned i = 0; gPackedShown && i < fFlipPipeCount; i++) {
+		const uint32_t wrong = mdssRead(fFlipPipe[i] + SSPP_UBWC_ERROR_STATUS);
+
+		if (wrong != 0) {
+			gPackedErrors++;
+			gPackedErrorAt = wrong;
+			mdssWrite(fFlipPipe[i] + SSPP_UBWC_ERROR_STATUS, 1u << 31);
+		}
+	}
 	__atomic_store_n(&gStillFrames, intfRead(INTF_FRAME_COUNT), __ATOMIC_SEQ_CST);
 	__asm__ volatile ("dsb sy" ::: "memory");
 	mdssWrite(ctl + CTL_FLUSH, fFlipFlush | videoFlush);
@@ -4777,11 +5045,12 @@ IOMobileFramebuffer::flipCommit(int shown, uint64_t phys, uint32_t videoFlush)
  * filtered as well. Written only when the surface's geometry changes; double-buffered, they take with the flush.
  */
 void
-IOMobileFramebuffer::flipPipesScaled(const MiniIOSurface * s)
+IOMobileFramebuffer::flipPipesScaled(const MiniIOSurface * s, uint32_t plain)
 {
-	const uint32_t w = s->info.width, h = s->info.height, stride = s->info.bytesPerRow;
+	const bool packed = s->ubwcPitch != 0 && plain == 0;
+	const uint32_t w = s->info.width, h = s->info.height, stride = packed ? s->ubwcPitch : plain != 0 ? plain : s->info.bytesPerRow;
 
-	if (fFlipScaled && w == fFlipScaledW && h == fFlipScaledH && stride == fFlipScaledStride) {
+	if (fFlipScaled && w == fFlipScaledW && h == fFlipScaledH && stride == fFlipScaledStride && packed == fFlipScaledPacked) {
 		return;
 	}
 	for (unsigned i = 0; i < fFlipPipeCount; i++) {
@@ -4795,7 +5064,17 @@ IOMobileFramebuffer::flipPipesScaled(const MiniIOSurface * s)
 		mdssWrite(pipe + SSPP_SRC_SIZE, h << 16 | sw);
 		mdssWrite(pipe + SSPP_SRC_XY, x0);
 		mdssWrite(pipe + SSPP_SRC_YSTRIDE0, (fFlipHomeStride[i] & 0xffff0000u) | stride);
-		mdssWrite(pipe + SSPP_SRC_OP_MODE, fFlipHome[i][4] | 0x80000000u);     /* PE_OVERRIDE: the pixel extension below */
+		/* PE_OVERRIDE: the pixel extension below; bit 0, BWC_EN: compressed (scanout_ubwc.h) */
+		mdssWrite(pipe + SSPP_SRC_OP_MODE, fFlipHome[i][4] | 0x80000000u | (packed ? 1u : 0));
+		if (packed) {
+			mdssWrite(pipe + SSPP_SRC_FORMAT, UBWC_PIPE_FORMAT(fFlipHome[i][FLIP_HOME_PACKED]));
+			mdssWrite(pipe + SSPP_SRC_UNPACK, UBWC_PIPE_UNPACK);
+			mdssWrite(pipe + SSPP_SRC_YSTRIDE1, s->ubwcFlagPitch);
+		} else if (fFlipScaled && fFlipScaledPacked) {
+			for (unsigned r = FLIP_HOME_PACKED; r < FLIP_HOME_REGS; r++) {
+				mdssWrite(pipe + kFlipHomeAt[r], fFlipHome[i][r]);
+			}
+		}
 		for (unsigned c = 0; c < 3; c++) {
 			mdssWrite(pipe + SSPP_PE_C0_LR + 0x10 * c, 0);
 			mdssWrite(pipe + SSPP_PE_C0_LR + 0x10 * c + 4, 0);
@@ -4823,6 +5102,7 @@ IOMobileFramebuffer::flipPipesScaled(const MiniIOSurface * s)
 	fFlipScaledW = w;
 	fFlipScaledH = h;
 	fFlipScaledStride = stride;
+	fFlipScaledPacked = packed;
 }
 
 /* ...and as the boot loader left them, for a buffer of the panel's size (no log, no lock: flipHome() on a panic's way) */
@@ -4926,6 +5206,134 @@ IOMobileFramebuffer::flipSurfaceAsleep(void)
 	surfaceUnshown(drop);
 }
 
+/*
+ * What became of the window server's last frames, each way it can be stuck told apart (kern.hakios.fb_frame_events): a swap
+ * begun (b), GPU work that draws into a frame (d; D: one the display reads), the swap come (p), shown (f), waited for (w),
+ * cancelled (c), and the frame on the panel put aside (a: flipAside).
+ */
+#define FRAME_EVENTS            128
+static uint32_t gFlipAsides;
+static struct { uint64_t at; uint32_t sid, value; char kind; } gFrameEvents[FRAME_EVENTS];
+static uint32_t gFrameEventNext;
+
+extern "C" void
+hakios_fb_frame_event(char kind, uint32_t sid, uint32_t value)
+{
+	auto & e = gFrameEvents[OSIncrementAtomic((volatile SInt32 *) &gFrameEventNext) % FRAME_EVENTS];
+
+	e.at = mach_absolute_time();
+	e.sid = sid;
+	e.value = value;
+	e.kind = kind;
+}
+
+/*
+ * From a GPU submission that is to draw into S, which the display reads: S is the frame on the panel, and no newer one is on
+ * its way to take its place (a window server started again does so after each pause: it begins the next frame in the very
+ * surface it showed last; fb_frame_events). No wait would end, and drawn over, it was read half drawn. So the last swap is
+ * shown once more, copied into a buffer of this driver's, and S let go with the flip to that (flipSurfacePoll).
+ */
+void
+IOMobileFramebuffer::flipAside(const MiniIOSurface * s)
+{
+	uint32_t sid = 0;
+
+	if (s == NULL || fSwapLock == NULL || fFlipSurfaceLock == NULL || gPanelAsleep) {
+		return;
+	}
+	IOLockLock(fFlipSurfaceLock);
+	if (fFlipSurface == s) {
+		sid = s->sid;           /* (held, as the one shown) */
+	}
+	IOLockUnlock(fFlipSurfaceLock);
+	if (sid == 0) {
+		return;
+	}
+	IOLockLock(fSwapLock);
+	if (fSwapsWaiting == 0) {
+		const unsigned slot = fSwapFirst, last = (fSwapFirst + SWAP_QUEUE - 1) % SWAP_QUEUE;
+		bool shown = false;
+
+		for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
+			shown = shown || swapWord(fSwap[last], SWAP_SURFACE(layer)) == sid;
+		}
+		if (shown) {
+			memmove(fSwap[slot], fSwap[last], SWAP_SIZE);
+			for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
+				const uint32_t each = swapWord(fSwap[slot], SWAP_SURFACE(layer));
+
+				fSwapSurfaces[slot][layer] = each != 0 ? MiniIOSurfaceCopy(each) : NULL;
+			}
+			fSwapFresh[slot] = 0;           /* (nothing newer is coming for any of them) */
+			fSwapAside[slot] = true;
+			fSwapsWaiting++;
+			gFlipAsides++;
+			hakios_fb_frame_event('a', sid, swapWord(fSwap[slot], SWAP_ID));
+			IOLockWakeup(fSwapLock, fSwap, true);
+		}
+	}
+	IOLockUnlock(fSwapLock);
+}
+
+extern "C" void
+hakios_fb_drawn_into(const MiniIOSurface * s)
+{
+	if (gFlipFramebuffer != NULL) {
+		gFlipFramebuffer->flipAside(s);
+	}
+}
+
+/*
+ * A frame that came while the panel sleeps is in the panel's own memory: what the wake shows. The surface shown before
+ * is not to be fetched again, so the window server has it back at once -- held, each thing drawn into it waited 30 ms
+ * and went on all the same, and the display, back with its registers as they were, fetched it half drawn (compressed, a
+ * frame that cannot be read).
+ */
+void
+IOMobileFramebuffer::flipAsleepCopied(void)
+{
+	MiniIOSurface * drop = NULL;
+
+	lck_mtx_lock(&gWakeLock);
+	fWakeHome = true;
+	if (mdssHold()) {
+		flipWakes();                    /* (its hardware is on: not off yet, or back already) */
+		mdssRelease();
+	} else if (fFlipSurfaceLock != NULL) {
+		IOLockLock(fFlipSurfaceLock);
+		drop = fFlipSurface;
+		fFlipSurface = NULL;
+		IOLockUnlock(fFlipSurfaceLock);
+	}
+	lck_mtx_unlock(&gWakeLock);
+	surfaceUnshown(drop);
+}
+
+/* The pipes to the panel's own memory, if a frame came there while it slept; with gWakeLock held, the registers there. */
+void
+IOMobileFramebuffer::flipWakes(void)
+{
+	if (fWakeHome && gFlipState == 1 && fFlipShown != -1) {
+		fVideoNext.valid = false;
+		flipTo(-1);
+	}
+	fWakeHome = false;
+}
+
+/*
+ * The display's registers as they were, and nothing fetched yet (board/display_power.h, dp_up()). Not where nothing may
+ * wait, a run's end or a panic: flipHome() has the pipes home there.
+ */
+extern "C" void
+hakios_fb_panel_wakes(void)
+{
+	if (gFlipFramebuffer != NULL && preemption_enabled()) {
+		lck_mtx_lock(&gWakeLock);
+		gFlipFramebuffer->flipWakes();
+		lck_mtx_unlock(&gWakeLock);
+	}
+}
+
 /* fb_flip off: the controller back at the panel's own memory. */
 void
 IOMobileFramebuffer::flipOff(const char * why)
@@ -4963,8 +5371,10 @@ IOMobileFramebuffer::flipHome(void)
 		refreshDivWrite(1);     /* (who draws there next has no divider; no lock, as above) */
 	}
 	const bool surface = fFlipShown == FLIP_SURFACE && fFlipSurface != NULL && fBase != NULL;
+	/* (a frame came while the panel slept, and the pipes are not told yet: it is in the panel's memory already) */
+	const bool copied = fFlipShown == FLIP_SURFACE && fFlipSurface == NULL && fBase != NULL;
 
-	if (!surface && (fFlipShown < 0 || fFlipShown >= (int) fFlipBuffers || fBase == NULL)) {
+	if (!surface && !copied && (fFlipShown < 0 || fFlipShown >= (int) fFlipBuffers || fBase == NULL)) {
 		if (fVideoOn) {
 			fVideoNext.valid = false;
 			mdssWrite(ctl + CTL_FLUSH, videoProgram(-1));
@@ -4975,7 +5385,18 @@ IOMobileFramebuffer::flipHome(void)
 		loader_log_line(line);
 		return;
 	}
-	if (surface) {
+	if (copied) {
+		/* (nothing to put there) */
+	} else if (surface && fFlipSurface->ubwcPitch != 0) {
+		/* (fb_ubwc: compressed, and the GPU is not to be asked now: black, for whoever draws there next) */
+		for (uint32_t y = 0; y < fPanelHeight; y++) {
+			uint64_t * to = (uint64_t *) (fBase + (size_t) y * fRowBytes);
+
+			for (uint32_t x = 0; x + 1 < fPanelWidth; x += 2) {
+				to[x / 2] = 0xff000000ff000000ull;
+			}
+		}
+	} else if (surface) {
 		/* fb_scanout: the window server's surface on the panel, stretched into the panel's memory (nearest pixel) */
 		const MiniIOSurface * s = fFlipSurface;
 		const uint32_t w = s->info.width, h = s->info.height;
@@ -5403,7 +5824,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 			/* fb_yuv: how much of this layer lets the video through, row by row, for the first swaps with one */
 			static unsigned profiled;
 
-			if (profiled < 3 && s->info.height != 0 &&
+			if (profiled < 3 && s->ubwcPitch == 0 && s->info.height != 0 &&
 			    s->holds((uint64_t) (s->info.height - 1) * s->info.bytesPerRow, (uint64_t) s->info.width * 4)) {
 				char line[512];
 				size_t n = 0;
@@ -5522,8 +5943,12 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 		} else {
 			flipTo(-1);
 		}
+	} else if (!mdss && gPanelAsleep && fFlipTried && gFlipState == 1 && fFlipShown != -1 &&
+	    (!onGPU || MiniIOSurfacePresentDone(gLastPresent, FLIP_TAKEN_MS))) {
+		flipAsleepCopied();
 	}
 	drawn = mach_absolute_time();
+	hakios_fb_frame_event('f', swapWord(swap, SWAP_SURFACE(0)), swapWord(swap, SWAP_ID));
 	if (recorded != NULL) {
 		record(recorded);
 	}
@@ -6030,6 +6455,7 @@ IOMobileFramebufferUserClient::method(uint32_t selector, IOExternalMethodArgumen
 			return kIOReturnBadArgument;
 		}
 		out[0] = OSIncrementAtomic(&fOwner->fSwapID) + 1;
+		hakios_fb_frame_event('b', 0, (uint32_t) out[0]);
 		args->scalarOutputCount = 1;
 		return kIOReturnSuccess;
 
@@ -6055,6 +6481,7 @@ IOMobileFramebufferUserClient::method(uint32_t selector, IOExternalMethodArgumen
 		return kIOReturnSuccess;
 
 	case kFBMethodSwapWait:                         /* a swap is on the screen as soon as it is made */
+		hakios_fb_frame_event('w', args->scalarInputCount > 1 ? (uint32_t) in[1] : 0, args->scalarInputCount > 0 ? (uint32_t) in[0] : 0);
 		if (gTouchLat) {
 			hakios_tl("tl: w %llu %#llx %#llx at %llu\n", args->scalarInputCount > 0 ? in[0] : 0,
 			    args->scalarInputCount > 1 ? in[1] : 0, args->scalarInputCount > 2 ? in[2] : 0, micros(mach_absolute_time()));
@@ -6071,6 +6498,7 @@ IOMobileFramebufferUserClient::method(uint32_t selector, IOExternalMethodArgumen
 	case kFBMethodSwapSignal:
 	case kFBMethodSwapCancel:
 	case kFBMethodSwapCancelAll:
+		hakios_fb_frame_event('c', selector, args->scalarInputCount > 0 ? (uint32_t) in[0] : 0);
 		return kIOReturnSuccess;
 	case kFBMethodChangeFrameInfo:
 		return kIOReturnSuccess;
@@ -6487,6 +6915,56 @@ hakios_fb_quiesce(void)
 	}
 }
 
+/* kern.hakios.fb_frame_events: gFrameEvents, the oldest first ("kind surface/value@0.1 ms ago") */
+static int
+sysctl_fb_frame_events SYSCTL_HANDLER_ARGS
+{
+	const vm_size_t size = 3200;
+	const uint64_t now = mach_absolute_time();
+	const uint32_t first = gFrameEventNext;
+	char * text = (char *) IOMallocData(size);
+	size_t n = 0;
+	int error;
+
+	(void) oidp; (void) arg1; (void) arg2;
+	if (text == NULL) {
+		return ENOMEM;
+	}
+	text[0] = 0;
+	for (uint32_t i = 0; i < FRAME_EVENTS && n + 48 < size; i++) {
+		const auto & e = gFrameEvents[(first + i) % FRAME_EVENTS];
+
+		if (e.at != 0 && e.at <= now) {
+			n += (size_t) snprintf(text + n, size - n, "%c%u/%u@%llu ", e.kind, e.sid, e.value, micros(now - e.at) / 100);
+		}
+	}
+	error = SYSCTL_OUT(req, text, n + 1);
+	IOFreeData(text, size);
+	return error;
+}
+SYSCTL_PROC(_kern_hakios, OID_AUTO, fb_frame_events, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, sysctl_fb_frame_events, "A",
+    "what became of the window server's last frames: b begun, d drawn (D: one the panel shows), p handed over, f shown, c cancelled, w waited for, a put aside");
+
+extern uint32_t hakios_gpu_packed_waits[2];             /* BoardGPU.cpp */
+
+static int
+sysctl_fb_ubwc_state SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	char line[480];
+
+	snprintf(line, sizeof(line), "%s; %u compressed frames shown, %u with an error (the last %#x); drawing waited for one on the "
+	    "panel over 30 ms %u times, in vain %u, %u put aside for it; unpacked %u times, not %u; "
+	    "compared with plain rows %u, %u differ, %u not known (the last %08x %08x, plain %08x %08x, again %08x %08x; frames not yet so %#x %#x %#x)",
+	    gPackedShown ? "on" : "off", gPackedFrames, gPackedErrors, gPackedErrorAt,
+	    hakios_gpu_packed_waits[0], hakios_gpu_packed_waits[1], gFlipAsides, gUnpacked, gUnpackFailed, gPackedChecked,
+	    gPackedDiffer, gPackedUnsure, gPackedSums[0][0], gPackedSums[0][1], gPackedSums[1][0], gPackedSums[1][1],
+	    gPackedSums[2][0], gPackedSums[2][1], gPackedWrong[0], gPackedWrong[1], gPackedWrong[2]);
+	return sysctl_io_string(req, line, sizeof(line), 0, NULL);
+}
+SYSCTL_PROC(_kern_hakios, OID_AUTO, fb_ubwc_state, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, sysctl_fb_ubwc_state, "A",
+    "fb_ubwc: compressed frames shown, the display's errors on them, and how often one was unpacked for the processors");
+
 /* The panel's size in pixels, as MiniIOMobileFramebufferShow() cuts to it (0 x 0: there is no framebuffer to show on). */
 extern "C" void
 MiniIOMobileFramebufferPanel(uint32_t * width, uint32_t * height)
@@ -6533,6 +7011,18 @@ screenSysctl(struct sysctl_oid * oidp __unused, void * arg1 __unused, int arg2 _
 	lck_spin_lock(&gScreenLock);
 	ScreenPlanes p = gScreen;
 	lck_spin_unlock(&gScreenLock);
+	MiniIOSurface * packed = NULL;
+	if (p.packed != 0) {
+		packed = MiniIOSurfaceCopy(p.packed);
+		p.frame = packed != NULL && packed->ubwcPitch != 0 && packed->info.width == p.width && packed->info.height == p.height ?
+		    unpackBegin(packed, &p.pitch) : NULL;
+		if (p.frame == NULL) {
+			if (packed != NULL) {
+				MiniIOSurfaceDrop(packed);
+			}
+			return EIO;
+		}
+	}
 	if (p.frame == NULL) {
 		p.frame = (const uint8_t *) vinfo.v_baseaddr;
 		p.pitch = vinfo.v_rowbytes;
@@ -6544,6 +7034,10 @@ screenSysctl(struct sysctl_oid * oidp __unused, void * arg1 __unused, int arg2 _
 	if (scale || p.under != NULL) {
 		row = (uint32_t *) IOMalloc(h.rowBytes);
 		if (row == NULL) {
+			if (packed != NULL) {
+				unpackEnd();
+				MiniIOSurfaceDrop(packed);
+			}
 			return ENOMEM;
 		}
 	}
@@ -6574,6 +7068,10 @@ screenSysctl(struct sysctl_oid * oidp __unused, void * arg1 __unused, int arg2 _
 	}
 	if (row != NULL) {
 		IOFree(row, h.rowBytes);
+	}
+	if (packed != NULL) {
+		unpackEnd();
+		MiniIOSurfaceDrop(packed);
 	}
 	return error;
 }

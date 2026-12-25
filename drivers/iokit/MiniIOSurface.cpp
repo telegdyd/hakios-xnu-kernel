@@ -34,6 +34,8 @@
 #include <sys/sysctl.h>
 
 #include "MiniIOSurface.h"
+#include "scanout_ubwc.h"
+#include "scanout_ubwc.h"
 
 extern "C" void hakios_tl(const char * format, ...) __printflike(1, 2);
 /* hakios: once user space owns the console the kernel's IOLog reaches no log we can read: say it in the loader's */
@@ -939,6 +941,10 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 
 		proc_selfname(who, sizeof(who));
 		if (strcmp(who, "backboardd") == 0 && region != NULL && region->isEqualTo("PurpleGfxMem")) {
+			const struct scanout_ubwc packed = scanout_ubwc_layout(width, height);
+			const bool pack = format == FOURCC('B', 'G', 'R', 'A') && offset == 0 && MiniIOMobileFramebufferTakesUBWC();
+			const vm_size_t want = pack ? round_page(MAX(alloc, packed.bytes)) : alloc;
+
 			IOLockLock(gScanoutLock);
 			for (unsigned i = 0; i < SCANOUT_SLOTS; i++) {
 				/* (a piece whose last holder has let go since its surface did) */
@@ -949,7 +955,7 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 			}
 			for (unsigned i = 0; i < SCANOUT_SLOTS && s->memory == NULL; i++) {
 				if (gScanoutSlot[i].memory != NULL && !gScanoutSlot[i].busy &&
-				    gScanoutSlot[i].memory->getLength() >= (vm_size_t) PAGE_SIZE + alloc) {
+				    gScanoutSlot[i].memory->getLength() >= (vm_size_t) PAGE_SIZE + want) {
 					gScanoutSlot[i].busy = true;
 					s->memory = gScanoutSlot[i].memory;
 					s->memory->retain();
@@ -958,11 +964,19 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 				}
 			}
 			IOLockUnlock(gScanoutLock);
+			if (s->memory != NULL && pack) {
+				alloc = (uint32_t) want;
+				s->ubwcData = packed.data;
+				s->ubwcPitch = packed.pitch;
+				s->ubwcFlagPitch = packed.flag_pitch;
+			}
 			if (s->memory != NULL) {
+				/* (zeros: flag data no GPU has written yet must not be what the memory held before) */
 				bzero(s->kbase, (size_t) PAGE_SIZE + alloc);
 				surfaceMemoryWriteBack(s->kbase, (vm_size_t) PAGE_SIZE + alloc);
 			}
-			IOLog("MiniIOSurface: a %ux%u frame of the window server's (%u bytes): %s (%#llx)\n", width, height, alloc,
+			IOLog("MiniIOSurface: a %ux%u frame of the window server's (%u bytes%s): %s (%#llx)\n", width, height, alloc,
+			    s->ubwcPitch != 0 ? ", compressed" : "",
 			    s->scanoutPhys != 0 ? "in one piece, for the display controller" : "no piece put aside free, as any other",
 			    (unsigned long long) s->scanoutPhys);
 		}

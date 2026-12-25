@@ -164,6 +164,9 @@ public:
 	/* the physical address of `memory` when it is one piece below 4 GB, for the display controller to fetch the pixels
 	 * from itself (MiniIOSurfaceSetScanout); 0 otherwise */
 	uint64_t                        scanoutPhys;
+	/* fb_ubwc: such a frame kept compressed (scanout_ubwc.h): where its pixels start after the flag data, the rows of both.
+	 * All 0: plain rows, as in every other surface; else the processors cannot read it but by the GPU */
+	uint32_t                        ubwcData, ubwcPitch, ubwcFlagPitch;
 	uint32_t                        purgeable;
 	/*
 	 * Of `holders`, those of other parts of the kernel (MiniIOSurfaceCopy(): a swap the display has yet to show, a GPU
@@ -281,6 +284,7 @@ uint32_t        MiniIOSurfacePresent(const struct MiniIOSurfacePresentLayer * la
     bool black);
 /* Whether the GPU is done with that submission, waiting so long at most. */
 bool            MiniIOSurfacePresentDone(uint32_t fence, uint64_t milliseconds);
+uint64_t        MiniIOSurfacePresentMemory(IOMemoryDescriptor * memory);        /* (a target of ours, in pieces) */
 /* What the presents cost since this was last asked: how many, us each to hand over, us of the GPU's each (timed of them), surfaces entered. */
 void            MiniIOSurfacePresentCost(uint32_t * presents, uint64_t * submitting, uint64_t * gpu, uint32_t * timed, uint32_t * mapped);
 MiniIOSurface * MiniIOSurfaceCreateSimple(uint32_t width, uint32_t height, uint32_t pixelFormat);
@@ -291,6 +295,8 @@ void            MiniIOSurfaceDrop(MiniIOSurface * surface);
  * scanout) -- no copy of the frame by the processor. 0 x 0: none such.
  */
 unsigned        MiniIOSurfaceSetScanout(uint32_t width, uint32_t height);
+/* whether the next such frame is made compressed (MiniIOMobileFramebuffer.cpp, fb_ubwc) */
+bool            MiniIOMobileFramebufferTakesUBWC(void);
 /* where the display controller fetches SURFACE's first pixel from, or 0 when it cannot (not such a surface) */
 uint64_t        MiniIOSurfaceScanoutAddress(MiniIOSurface * surface);
 /* A Mach send right for the surface in the task (what IOSurfaceCreateMachPort gives); 0 on failure. */

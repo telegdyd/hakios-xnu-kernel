@@ -249,6 +249,8 @@ public:
     // (the surface owns the memory). CLIENT: a surface around a program's own memory, which the kernel refuses.
     void addSurface(uint32_t id, uint32_t width, uint32_t height, uint32_t rowBytes, uint32_t pixelFormat, uint32_t offset = 0, uint32_t planes = 1,
                     bool client = false);
+    // surface ID made one the display reads compressed: BYTES of memory, zeroed, its row bytes the tiled data's pitch
+    void compressSurface(uint32_t id, uint64_t bytes);
     std::vector<uint8_t> surfaceBytes(uint32_t id);   // the surface's whole memory as it is now
     std::vector<uint8_t> memory(uint64_t iova, uint64_t length);   // LENGTH bytes at a GPU address as they are now; empty outside every buffer
     void writeSurface(uint32_t id, uint64_t at, const void* bytes, uint64_t length);   // what another program drew there
@@ -384,6 +386,7 @@ private:
         bool client;
         std::vector<uint8_t> bytes;   // while no buffer is open over it
         uint32_t handle = 0;          // the open buffer's, 0 when none
+        bool compressed = false;      // compressSurface()
     };
     std::map<uint32_t, Surface> surfaces_;
     std::map<uint32_t, uint64_t> host_;   // a buffer of the caller's own memory -> where that is (copied in and out about a run)

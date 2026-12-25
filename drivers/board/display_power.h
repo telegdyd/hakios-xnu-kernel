@@ -810,6 +810,15 @@ dp_compare(const char *what, vm_offset_t b, const uint32_t *offsets, const uint1
 }
 
 static void dp_up(void);
+/* (MiniIOMobileFramebuffer.cpp: the display's registers are back and nothing is fetched yet: what it is to show now) */
+extern void hakios_fb_panel_wakes(void) __attribute__((weak));
+
+/*
+ * VIG0's word on the compressed frames it read (SSPP_UBWC_ERROR_STATUS; fb_ubwc, MiniIOMobileFramebuffer.cpp): as the
+ * display went off, as its clocks were about to stop, and with its registers back before anything is fetched.
+ */
+#define DP_PACKED_ERROR         0x05138
+static uint32_t dp_packed_error[3];
 
 static bool
 dp_down(void)
@@ -844,6 +853,7 @@ dp_down(void)
 		return false;
 	}
 	dp_save();
+	dp_packed_error[0] = rd(dp_mdss + DP_PACKED_ERROR);
 	dp_autorefresh = rd(intf + INTF_TEAR_AUTOREFRESH_CONFIG);
 	if (dp_autorefresh & (1u << 31)) {
 		wr(intf + INTF_TEAR_AUTOREFRESH_CONFIG, dp_autorefresh & ~(1u << 31));
@@ -861,6 +871,7 @@ dp_down(void)
 		}
 	}
 	dp_phy_off();
+	dp_packed_error[1] = rd(dp_mdss + DP_PACKED_ERROR);
 	for (i = 0; i < DP_N(kDPCore); i++) {
 		if (!dp_branch_off(kDPCore[i].offset, &dp_core_was[i])) {
 			say("display power: dispcc %s (%#x) not stopped: %#x\n", kDPCore[i].name, kDPCore[i].offset,
@@ -968,6 +979,9 @@ dp_up(void)
 	}
 	dp_replayed = 0;
 	dp_windows(false, DPW_MDSS, DPW_CTL);
+	/* (what was left of a frame as the display went off is not the next one's: bit 31 clears it) */
+	dp_packed_error[2] = rd(dp_mdss + DP_PACKED_ERROR);
+	wr(dp_mdss + DP_PACKED_ERROR, 1u << 31);
 	if (dp_saved) {
 		if (!dp_phy_on()) {
 			ok = false;
@@ -1016,6 +1030,9 @@ dp_up(void)
 		dp_stat.mdss_diff += dp_compare("the MDSS", dp_mdss, kDPMdssCheck, NULL, DP_N(kDPMdssCheck), dp_mdss_was);
 		dp_stat.dsi_diff += dp_compare("the DSI controller", dp_dsi, NULL, kDPDsiCheck, DP_N(kDPDsiCheck), dp_dsi_was);
 	}
+	if (hakios_fb_panel_wakes != NULL) {
+		hakios_fb_panel_wakes();
+	}
 	if (dp_autorefresh & (1u << 31)) {
 		wr(intf + INTF_TEAR_AUTOREFRESH_CONFIG, dp_autorefresh);
 	}
@@ -1041,16 +1058,17 @@ static int
 dp_stats_sysctl SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
-	char text[720];
+	char text[800];
 	int n = snprintf(text, sizeof(text), "display_power_down %u%s%s: off now %u; downs %u ups %u refused %u failed ups %u; "
 	    "max down %u us, up %u us, PLL lock %u us (last %u); registers not as before: MDSS %u DSI %u PHY/PLL %u; "
-	    "last reason: %s\ncycles %u (frames %u, failed %u): %s\npanel power: offs %u ons %u supply failures %u\n",
+	    "last reason: %s\ncycles %u (frames %u, failed %u): %s\npanel power: offs %u ons %u supply failures %u\n"
+	    "compressed frames, pipe 0: %#x going off, %#x with the clocks, %#x back\n",
 	    dp_enabled() ? 1u : 0u, dp_broken ? " BROKEN" : "",
 	    dp_ready ? "" : " (not mapped yet)", dp_off, dp_stat.downs, dp_stat.ups, dp_stat.refused, dp_stat.up_failed,
 	    dp_stat.down_us_max, dp_stat.up_us_max, dp_stat.lock_us_max, dp_stat.last_lock_us, dp_stat.mdss_diff,
 	    dp_stat.dsi_diff, dp_stat.phy_diff, dp_stat.why[0] ? dp_stat.why : "-", dp_stat.cycles, dp_stat.cycle_frames,
 	    dp_stat.cycle_failed, dp_stat.cycle[0] ? dp_stat.cycle : "-", dp_stat.panel_offs, dp_stat.panel_ons,
-	    dp_stat.panel_failed);
+	    dp_stat.panel_failed, dp_packed_error[0], dp_packed_error[1], dp_packed_error[2]);
 
 	return SYSCTL_OUT(req, text, (size_t)MIN(n, (int)sizeof(text) - 1) + 1);
 }

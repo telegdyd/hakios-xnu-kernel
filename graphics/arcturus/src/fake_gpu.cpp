@@ -243,6 +243,13 @@ void FakeGpu::addSurface(uint32_t id, uint32_t width, uint32_t height, uint32_t 
     surfaces_[id] = std::move(s);
 }
 
+void FakeGpu::compressSurface(uint32_t id, uint64_t bytes) {
+    std::lock_guard<std::mutex> g(lock_);
+    Surface& s = surfaces_.at(id);
+    s.compressed = true;
+    s.bytes.assign((bytes + 0xfff) & ~0xfffull, 0);
+}
+
 std::vector<uint8_t> FakeGpu::surfaceBytes(uint32_t id) {
     std::lock_guard<std::mutex> g(lock_);
     auto it = surfaces_.find(id);
@@ -3791,12 +3798,13 @@ int FakeGpu::call(uint32_t request, void* data, size_t size) {
         if (s.client) return ENOTSUP;                      // kIOReturnUnsupported: memory of a program's own
         r->size = (uint64_t(s.offset) + uint64_t(s.rowBytes) * s.height + (s.planes == 2 ? uint64_t(s.rowBytes) * ((s.height + 1) / 2) : 0) + 0xfff) &
                   ~0xfffull;
+        if (s.compressed) r->size = s.handle != 0 ? buffers_.at(s.handle).bytes.size() : s.bytes.size();
         r->offset = s.offset;
         r->rowBytes = s.rowBytes;
         r->width = s.width;
         r->height = s.height;
         r->pixelFormat = s.pixelFormat;
-        r->planes = s.planes;
+        r->planes = s.planes | (s.compressed ? kHakiosSurfaceCompressed : 0);
         if (r->handle == kHakiosDescribe) {
             r->handle = 0;
             return 0;

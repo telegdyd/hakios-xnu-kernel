@@ -63,9 +63,11 @@ struct HakiosUserMemory { uint64_t address, size; uint32_t handle, flags; };
 // struct hakios_surface (hakios.gpu.cpp): SURFACE the IOSurface's ID in; HANDLE kHakiosDescribe for a description alone,
 // else back the buffer (the same handle again while this client holds the surface's buffer); SIZE the buffer's bytes
 // (whole pages), OFFSET where the pixels start in it, ROW_BYTES, and the surface's WIDTH, HEIGHT, PIXEL_FORMAT (a
-// FourCC, 'BGRA' and so on) and PLANES
+// FourCC, 'BGRA' and so on) and PLANES, with kHakiosSurfaceCompressed for a frame of the window server's the display
+// reads compressed: OFFSET is then where its flag buffer starts and ROW_BYTES the pitch of the tiled data after it
 struct HakiosSurface { uint32_t surface, handle; uint64_t size; uint32_t offset, rowBytes, width, height, pixelFormat, planes; };
 constexpr uint32_t kHakiosDescribe = 0xffffffffu;
+constexpr uint32_t kHakiosSurfaceCompressed = 0x80000000u;
 
 static_assert(sizeof(MsmParam) == 24 && sizeof(MsmGemNew) == 16 && sizeof(MsmGemInfo) == 24, "msm_drm.h layout");
 static_assert(sizeof(MsmSubmitCmd) == 32 && sizeof(MsmSubmitBo) == 16 && sizeof(MsmGemSubmit) == 72, "msm_drm.h layout");
@@ -77,6 +79,7 @@ static_assert(sizeof(HakiosUserMemory) == 24, "BoardGPU.cpp layout");
 struct SurfaceInfo {
     uint64_t size = 0;
     uint32_t offset = 0, rowBytes = 0, width = 0, height = 0, pixelFormat = 0, planes = 0;
+    bool compressed = false;   // UBWC, as Mesa lays it out: texture.cpp's wrapSurface
 };
 
 // GET_PARAM's numbers (msm_drm.h's MSM_PARAM_*), the ones the kernel answers. GPU_ID is 0 there: the chip id says

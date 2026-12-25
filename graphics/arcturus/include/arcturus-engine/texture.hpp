@@ -430,6 +430,22 @@ private:
     bool ubwcStores_ = false;     // ...and the chip stores into it through an IBO
     uint64_t ubwcOffset_ = 0;
     uint32_t ubwcPitch_ = 0, ubwcLayerSize_ = 0, ubwcLogW_ = 0, ubwcLogH_ = 0;
+    // a compressed layout for WIDTH x HEIGHT pixels of four bytes on this chip, everything from the flag buffer's start
+    struct UbwcShape {
+        uint64_t size = 0, data = 0, flags = 0;
+        uint32_t pitch = 0, pitchAlign = 0, flagPitch = 0, flagLayerSize = 0, logW = 0, logH = 0;
+        bool stores = false;
+    };
+    static bool ubwcShape(Gpu& gpu, uint32_t width, uint32_t height, UbwcShape* shape, std::string* why);
+    void setUbwc(const UbwcShape& s, uint64_t at) {   // AT: where the flag buffer starts in the texture's buffer
+        ubwc_ = true;
+        ubwcStores_ = s.stores;
+        ubwcOffset_ = at + s.flags;
+        ubwcPitch_ = s.flagPitch;
+        ubwcLayerSize_ = s.flagLayerSize;
+        ubwcLogW_ = s.logW;
+        ubwcLogH_ = s.logH;
+    }
     void takeUbwc(const Texture& p) {   // a view's or a swizzled view's: the parent's compressed layout, flag buffer and all
         ubwc_ = p.ubwc_;
         ubwcStores_ = p.ubwcStores_;

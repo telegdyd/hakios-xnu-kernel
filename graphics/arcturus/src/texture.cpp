@@ -490,15 +490,11 @@ std::shared_ptr<Texture> Texture::make(Gpu& gpu, const TextureDesc& desc, std::s
             refuse(why, std::string("a compressed ") + info->name + " texture: one level of 2D, single-sampled RGBA8Unorm or BGRA8Unorm is what is served");
             return nullptr;
         }
-        fd_dev_id id{};
-        const ChipInfo* chip = chipInfo(gpu.chipId());
-        if (chip == nullptr) {
-            refuse(why, "no texture layout for the GPU's chip ID");
-            return nullptr;
-        }
+        UbwcShape l;
+        if (!ubwcShape(gpu, desc.width, desc.height, &l, why)) return nullptr;
         // Before A7XX a storage image is left uncompressed (no UBWC through the IBO path -- turnip's ubwc_possible,
         // tu_image.cc:376-387); A730 sets supports_ibo_ubwc = true in Mesa 25.0.7 freedreno_devices.py.
-        if ((desc.usage & kTextureUsageWrite) != 0 && chip->generation < 7) {
+        if ((desc.usage & kTextureUsageWrite) != 0 && !l.stores) {
             refuse(why, std::string("a compressed ") + info->name + " texture with shader-write usage: a kernel stores through linear rows alone on this GPU");
             return nullptr;
         }
@@ -511,15 +507,6 @@ std::shared_ptr<Texture> Texture::make(Gpu& gpu, const TextureDesc& desc, std::s
             staging = make(gpu, linear, why);
             if (staging == nullptr) return nullptr;
         }
-        id.chip_id = chip->id;
-        const struct ::fd_dev_info* dev = ::fd_dev_info_raw(&id);
-        fdl_layout l{};
-        l.ubwc = true;
-        l.tile_mode = a6xx::TILE6_3;
-        if (dev == nullptr || !fdl6_layout(&l, dev, PIPE_FORMAT_R8G8B8A8_UNORM, 1, desc.width, desc.height, 1, 1, 1, false, false, true, nullptr) || !l.ubwc) {
-            refuse(why, "no UBWC layout for a " + n(desc.width) + " x " + n(desc.height) + " texture on this chip");
-            return nullptr;
-        }
         std::shared_ptr<Buffer> buffer = newBuffer(gpu, l.size, why);
         if (buffer == nullptr) return nullptr;
         // The flag buffer zeroed before the GPU first reads or writes the texture. Gallium's freedreno clears the flags
@@ -528,23 +515,13 @@ std::shared_ptr<Texture> Texture::make(Gpu& gpu, const TextureDesc& desc, std::s
         // UBWC ... due to the HW having a hard time interpreting arbitrary values populating the flags buffer when the BO
         // was recycled". A Load of a target nothing has drawn yet reads these flags too. The processor writes the zeros
         // through the mapping, as nothing of the GPU's has touched the buffer
-        const uint64_t data = fdl_surface_offset(&l, 0, 0);
-        if (buffer->contents() == nullptr || data > buffer->length()) {
+        if (buffer->contents() == nullptr || l.data > buffer->length()) {
             refuse(why, "a compressed texture's buffer is not mapped: its flag buffer cannot be cleared");
             return nullptr;
         }
-        memset(buffer->contents(), 0, data);
-        uint32_t bw = 0, bh = 0;
-        fdl6_get_ubwc_blockwidth(&l, &bw, &bh);
-        auto log2ceil = [](uint32_t v) { uint32_t r = 0; while ((1u << r) < v) r++; return r; };
-        Texture* t = new Texture(std::move(buffer), desc, info, fdl_pitch(&l, 0), fdl_surface_offset(&l, 0, 0), l.pitchalign - 6);
-        t->ubwc_ = true;
-        t->ubwcStores_ = chip->generation >= 7;
-        t->ubwcOffset_ = fdl_ubwc_offset(&l, 0, 0);
-        t->ubwcPitch_ = fdl_ubwc_pitch(&l, 0);
-        t->ubwcLayerSize_ = l.ubwc_layer_size;
-        t->ubwcLogW_ = log2ceil((desc.width + bw - 1) / bw);
-        t->ubwcLogH_ = log2ceil((desc.height + bh - 1) / bh);
+        memset(buffer->contents(), 0, l.data);
+        Texture* t = new Texture(std::move(buffer), desc, info, l.pitch, l.data, l.pitchAlign);
+        t->setUbwc(l, 0);
         t->stale_ = staging != nullptr;
         t->staging_ = std::move(staging);   // (its first draw copies the rows in, zeros or not: the flag buffer's zeros are not known to read as them)
         return adopt(t);
@@ -1227,6 +1204,39 @@ bool Texture::isShaped(const KernelTexture& t) const {
     return false;
 }
 
+bool Texture::ubwcShape(Gpu& gpu, uint32_t width, uint32_t height, UbwcShape* shape, std::string* why) {
+#ifdef ARCTURUS_ENGINE_MESA
+    const ChipInfo* chip = chipInfo(gpu.chipId());
+    if (chip == nullptr) return refuse(why, "no texture layout for the GPU's chip ID"), false;
+    fd_dev_id id{};
+    id.chip_id = chip->id;
+    const struct ::fd_dev_info* dev = ::fd_dev_info_raw(&id);
+    fdl_layout l{};
+    l.ubwc = true;
+    l.tile_mode = a6xx::TILE6_3;
+    if (dev == nullptr || !fdl6_layout(&l, dev, PIPE_FORMAT_R8G8B8A8_UNORM, 1, width, height, 1, 1, 1, false, false, true, nullptr) || !l.ubwc) {
+        return refuse(why, "no UBWC layout for a " + n(width) + " x " + n(height) + " texture on this chip"), false;
+    }
+    uint32_t bw = 0, bh = 0;
+    fdl6_get_ubwc_blockwidth(&l, &bw, &bh);
+    auto log2ceil = [](uint32_t v) { uint32_t r = 0; while ((1u << r) < v) r++; return r; };
+    shape->size = l.size;
+    shape->data = fdl_surface_offset(&l, 0, 0);
+    shape->flags = fdl_ubwc_offset(&l, 0, 0);
+    shape->pitch = fdl_pitch(&l, 0);
+    shape->pitchAlign = l.pitchalign - 6;
+    shape->flagPitch = fdl_ubwc_pitch(&l, 0);
+    shape->flagLayerSize = l.ubwc_layer_size;
+    shape->logW = log2ceil((width + bw - 1) / bw);
+    shape->logH = log2ceil((height + bh - 1) / bh);
+    shape->stores = chip->generation >= 7;
+    return true;
+#else
+    (void)gpu, (void)width, (void)height, (void)shape;
+    return refuse(why, "a compressed texture: the UBWC layout is Mesa's, and this build has none"), false;
+#endif
+}
+
 std::shared_ptr<Texture> Texture::wrapSurface(Gpu& gpu, uint32_t surfaceId, const TextureDesc& desc, std::string* why, const SurfacePlane* chroma) {
     const FormatInfo* info = formatInfo(desc.format);
     if (info == nullptr || desc.type != TextureType::k2D) {
@@ -1287,6 +1297,26 @@ std::shared_ptr<Texture> Texture::wrapSurface(Gpu& gpu, uint32_t surfaceId, cons
     if (desc.width == 0 || desc.height == 0 || desc.width > s.width || desc.height > s.height) {
         refuse(why, "a " + n(desc.width) + " x " + n(desc.height) + " texture over the " + n(s.width) + " x " + n(s.height) + " " + name);
         return nullptr;
+    }
+    // A frame of the window server's the display reads compressed (the kernel made its memory so, zeroed): the layout is
+    // the kernel's, which must be the one this chip's GPU draws, and the texture is a compressed one from here on
+    if (s.compressed) {
+        UbwcShape l;
+        if (info->fmt6 != a6xx::FMT6_8_8_8_8_UNORM || desc.width != s.width || desc.height != s.height) {
+            refuse(why, "a " + n(desc.width) + " x " + n(desc.height) + " " + info->name + " texture over the compressed " + n(s.width) + " x " + n(s.height) +
+                            " " + name + ": the whole of it, eight bits a colour, is what is served");
+            return nullptr;
+        }
+        if (!ubwcShape(gpu, s.width, s.height, &l, why)) return nullptr;
+        if (l.pitch != s.rowBytes || s.offset % 4096 != 0 || uint64_t(s.offset) + l.size > s.size) {
+            refuse(why, "the compressed " + name + ", rows of " + n(s.rowBytes) + " bytes from " + n(s.offset) + " in " + n(s.size) + ": this GPU's layout has rows of " +
+                            n(l.pitch) + " and takes " + n(l.size));
+            return nullptr;
+        }
+        Texture* t = new Texture(std::move(buffer), desc, info, l.pitch, s.offset + l.data, l.pitchAlign, surfaceId);
+        t->setUbwc(l, s.offset);
+        kept.wrapped = true;
+        return adopt(t);
     }
     // the FourCC of the surface against the format, by the bytes a pixel each names: a texture of any colour format of
     // that size reads over it, its bytes as they are, as an Apple GPU reads them -- a 'BGRA' surface as RGBA8Unorm has
@@ -1546,15 +1576,20 @@ std::shared_ptr<Texture> Texture::view(const std::shared_ptr<Texture>& parent, P
         if (format == p.format() && type == p.type() && levels == p.levels() && slices == parentSlices) {
             std::shared_ptr<Texture> t = adopt(new Texture(p.buffer_, p.desc_, p.info_, p.pitch_, p.offset_, p.pitchAlign_, p.surface_));
             t->chroma_ = p.chroma_;
+            t->takeUbwc(p);
             return t;
         }
         // ...or the whole of a single-plane surface's texture in another colour format of as many bytes a pixel, its
         // rows as they are (mediaserverd's MPS reads an RGBA8 surface's texture as R32Uint so)
+        // (a compressed one in its sRGB pair alone: another format would not read the tiles' bytes as they are)
         if (p.surface() != 0 && !p.info().twoPlane && p.samples() == 1 && type == p.type() && levels == p.levels() && slices == parentSlices &&
-            info->bytesPerPixel == p.info().bytesPerPixel && !info->depth && !info->twoPlane && info->blockW == 1) {
+            info->bytesPerPixel == p.info().bytesPerPixel && !info->depth && !info->twoPlane && info->blockW == 1 &&
+            (!p.ubwc_ || (info->fmt6 == p.info().fmt6 && info->swap == p.info().swap))) {
             TextureDesc d = p.desc_;
             d.format = format;
-            return adopt(new Texture(p.buffer_, d, info, p.pitch_, p.offset_, p.pitchAlign_, p.surface_));
+            std::shared_ptr<Texture> t = adopt(new Texture(p.buffer_, d, info, p.pitch_, p.offset_, p.pitchAlign_, p.surface_));
+            t->takeUbwc(p);
+            return t;
         }
         refuse(why, asked + ": a view of an IOSurface's, a two-plane or a multisample texture is served only as the whole of it");
         return nullptr;

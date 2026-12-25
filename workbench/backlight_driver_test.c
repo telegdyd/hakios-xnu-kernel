@@ -1162,6 +1162,24 @@ phone_display_power(void)
 	dp_dsi_regs[0x928 >> 2] = 0xc0u;                /* PLL_SYSTEM_MUXES */
 }
 
+/* (the framebuffer's: what the display is to show as it comes back, asked once, before it fetches anything) */
+static struct {
+	unsigned asked;
+	uint32_t autorefresh;
+	bool held;
+} woken;
+
+void
+hakios_fb_panel_wakes(void)
+{
+	woken.asked++;
+	woken.autorefresh = rd(intf + INTF_TEAR_AUTOREFRESH_CONFIG);
+	woken.held = hakios_display_hold();
+	if (woken.held) {
+		hakios_display_release();
+	}
+}
+
 static void
 display_power_sleep_wake(void)
 {
@@ -1188,6 +1206,8 @@ display_power_sleep_wake(void)
 	    "downs %u ups %u up_failed %u (%s)", dp_stat.downs, dp_stat.ups, dp_stat.up_failed, dp_stat.why);
 	CHECK(dp_stat.mdss_diff == 0 && dp_stat.dsi_diff == 0 && dp_stat.phy_diff == 0,
 	    "0 diffs: mdss %u dsi %u phy %u", dp_stat.mdss_diff, dp_stat.dsi_diff, dp_stat.phy_diff);
+	CHECK(woken.asked == 1 && !(woken.autorefresh & (1u << 31)) && !woken.held,
+	    "the framebuffer asked %u times, the refresh %#x, a frame's hold %u", woken.asked, woken.autorefresh, woken.held);
 	CHECK(m.lp_packets == PANEL_ON_PACKETS, "sent all %u wake packets (got %u)", PANEL_ON_PACKETS, m.lp_packets);
 	CHECK(m.mem_dma_count == 1 && m.mem_dma_len == 0x81 && m.mem_dma_cmd == 0x9e,
 	    "129-byte 9E memory DMA packet sent (count %u len %u cmd %#x)", m.mem_dma_count, m.mem_dma_len, m.mem_dma_cmd);

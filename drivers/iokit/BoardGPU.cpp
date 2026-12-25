@@ -214,6 +214,8 @@ struct hakios_surface {
 	uint32_t offset, rowBytes;              /* where the pixels start in it and how long a row of them is, */
 	uint32_t width, height, pixelFormat, planes;    /* and what they are */
 };
+/* `planes`: a compressed frame of the window server's (scanout_ubwc.h): `offset` is its flag data's, rowBytes its pixels' */
+#define kHakiosSurfaceCompressed 0x80000000u
 /* kHakiosSurfaceWritten: a program that keeps a copy of a surface's pixels makes it again when this has moved: the GPU's
  * writes move no seed (minisurf_shared), which only a lock does */
 struct hakios_surface_written {
@@ -286,6 +288,10 @@ gpuRefusalSaid(void)
 }
 #define GPU_SUBMIT_BOS          8192
 #define GPU_SHOWN_WAIT_MS       30              /* a submission waits for the display's copy of its surface this long at most */
+#define GPU_PACKED_WAIT_MS      100             /* ... or for a compressed frame on the panel: half drawn it is no tear, it cannot be read */
+extern "C" void hakios_fb_frame_event(char kind, uint32_t sid, uint32_t value);
+extern "C" void hakios_fb_drawn_into(const MiniIOSurface * s);       /* MiniIOMobileFramebuffer.cpp */
+uint32_t hakios_gpu_packed_waits[2];            /* (such waits past GPU_SHOWN_WAIT_MS, and past this: fb_ubwc_state) */
 #define GPU_SUBMIT_BO_TRACK     0x8000u         /* a submission's buffer flag (Turnip's darwin transport): named for the surface's
                                                  * "drawn" mark only, not to be pushed out of the cache here (the plugin does) */
 #define GPU_PATIENCE_MS         5000            /* for a buffer or a submission that somebody waits for without a limit */
@@ -562,7 +568,7 @@ static TUNABLE(uint32_t, gGPUPresentMode, "fb_gpu", 1);
 #define PRESENT_SLOTS           16             /* submissions of ours the GPU may be at, at most */
 #define PRESENT_SLOT_WORDS      512             /* commands of one; its last 4 words: the GPU's clock at its start and end */
 #define PRESENT_MAPS            12              /* surfaces kept in the GPU's address space (fb_video: a decoder's pool of frames too) */
-#define PRESENT_TARGETS         4               /* memories frames are put into: the panel's, fb_flip's (up to three) */
+#define PRESENT_TARGETS         5               /* memories frames are put into: the panel's, fb_flip's (up to three), plain rows for the processors */
 #define PRESENT_IDLE_MS         1000            /* ... one not shown for so long is let go */
 #define PRESENT_WAIT_MS         200             /* for a slot or a mapping the GPU is still at */
 
@@ -583,6 +589,7 @@ static TUNABLE(uint32_t, gGPUPresentMode, "fb_gpu", 1);
 #define R2D_IFMT_UNORM8         0x10
 #define R2D_BLIT_CNTL           (R2D_FMT_8888 << 8 | 0xfu << 20 | R2D_IFMT_UNORM8 << 24)
 #define R2D_SRC_FILTER          (1u << 16)
+#define R2D_SRC_UBWC            (3u << 8 | 1u << 12)    /* SP_PS_2D_SRC_INFO: TILE6_3 and FLAGS */
 #define R2D_SRC_UNK20_UNK22     (1u << 20 | 1u << 22)
 #define R2D_TEX_2D              (1u << 29)      /* TPL1_2D_SRC_CNTL.TYPE = A6XX_TEX_2D */
 #define R2D_SOLID_COLOR         (1u << 7)       /* a6xx_2d_blit_cntl.SOLID_COLOR: the colour of RB_2D_SRC_SOLID_C0.. */
@@ -1078,14 +1085,48 @@ presentTarget(uint64_t panelPhys, uint32_t panelRowBytes, uint32_t panelWidth, u
 }
 
 /*
+ * MEMORY of the kernel's own, its pages wherever they are, as a target of MiniIOSurfacePresent(), which names it by its first
+ * page's address (returned; 0: it cannot be one). Once each.
+ */
+uint64_t
+MiniIOSurfacePresentMemory(IOMemoryDescriptor * memory)
+{
+	const uint64_t first = memory->getPhysicalSegment(0, NULL, kIOMemoryMapperNone), size = round_page_64(memory->getLength());
+	unsigned at = PRESENT_TARGETS;
+
+	if (gGPULock == NULL || first == 0) {
+		return 0;
+	}
+	IOLockLock(gGPULock);
+	for (unsigned i = 0; i < PRESENT_TARGETS; i++) {
+		if (gPresent.targets[i].phys == first && gPresent.targets[i].size == size) {
+			IOLockUnlock(gGPULock);
+			return first;
+		}
+		at = gPresent.targets[i].phys == 0 && at == PRESENT_TARGETS ? i : at;
+	}
+	uint64_t address = at != PRESENT_TARGETS && hakios_gpu_ready() && presentSetUp() ? presentMapMemory(memory, 0, 0, size, false) : 0;
+
+	if (address != 0) {
+		gPresent.targets[at].phys = first;
+		gPresent.targets[at].size = size;
+		gPresent.targets[at].address = address;
+	}
+	IOLockUnlock(gGPULock);
+	return address != 0 ? first : 0;
+}
+
+/*
  * One blit of the 2D engine, 32-bit pixels as they are (bilinear when the two rectangles differ in size): from a
  * rectangle of SW x SH pixels at SX, SY of memory at SRC (rows SPITCH bytes apart, W x H of them there) to one of DW x DH
  * at DX, DY of memory at DST (DPITCH). HALF: the source's are four half floats, red first, 0 to 1 of them made BGRA's
- * bytes. arcturus-engine's encodeCopy(), the registers in its order.
+ * bytes. FLAGPITCH: the source is compressed (scanout_ubwc.h), its flag data at FLAGS, its pixels red first whatever the
+ * surface says. arcturus-engine's encodeCopy(), the registers in its order.
  */
 static void
 pm4Blit(struct present_stream * st, uint64_t src, uint32_t spitch, uint32_t w, uint32_t h, uint32_t sx, uint32_t sy, uint32_t sw,
-    uint32_t sh, uint64_t dst, uint32_t dpitch, uint32_t dx, uint32_t dy, uint32_t dw, uint32_t dh, bool half = false)
+    uint32_t sh, uint64_t dst, uint32_t dpitch, uint32_t dx, uint32_t dy, uint32_t dw, uint32_t dh, bool half = false,
+    uint64_t flags = 0, uint32_t flagPitch = 0)
 {
 	bool scaled = sw != dw || sh != dh;
 	const uint32_t rect[6] = {
@@ -1093,15 +1134,18 @@ pm4Blit(struct present_stream * st, uint64_t src, uint32_t spitch, uint32_t w, u
 		dx | dy << 16, (dx + dw - 1) | (dy + dh - 1) << 16,
 	};
 	const uint32_t source[5] = {
-		(half ? R2D_FMT_HALF4 : R2D_FMT_8888) | R2D_SRC_UNK20_UNK22 | (scaled ? R2D_SRC_FILTER : 0), w | h << 15, (uint32_t) src, (uint32_t) (src >> 32),
+		(half ? R2D_FMT_HALF4 : R2D_FMT_8888) | R2D_SRC_UNK20_UNK22 | (scaled ? R2D_SRC_FILTER : 0) |
+		    (flagPitch != 0 ? R2D_SRC_UBWC : 0), w | h << 15, (uint32_t) src, (uint32_t) (src >> 32),
 		(spitch >> 6) << 9,
 	};
-	const uint32_t destination[4] = { R2D_FMT_8888 | (half ? R2D_SWAP_BGRA : 0), (uint32_t) dst, (uint32_t) (dst >> 32), dpitch >> 6 };
+	const uint32_t destination[4] = { R2D_FMT_8888 | (half || flagPitch != 0 ? R2D_SWAP_BGRA : 0), (uint32_t) dst,
+		                          (uint32_t) (dst >> 32), dpitch >> 6 };
 	const uint32_t none[3] = { 0, 0, 0 };
+	const uint32_t packed[3] = { (uint32_t) flags, (uint32_t) (flags >> 32), flagPitch >> 6 };
 
 	pm4Regs(st, R2D_GRAS_SRC_TL_X, rect, 6);
 	pm4Regs(st, R2D_SP_SRC_INFO_A7XX, source, 5);
-	pm4Regs(st, R2D_SP_SRC_FLAGS_A7XX, none, 3);
+	pm4Regs(st, R2D_SP_SRC_FLAGS_A7XX, packed, 3);
 	pm4Regs(st, R2D_RB_DST_INFO, destination, 4);
 	pm4Regs(st, R2D_RB_DST_FLAGS, none, 3);
 	pm4Packet1(st, PM4_BLIT, PM4_BLIT_OP_SCALE);
@@ -1408,8 +1452,9 @@ MiniIOSurfacePresent(const struct MiniIOSurfacePresentLayer * layers, unsigned c
 		const struct MiniIOSurfacePresentLayer * l = &layers[i];
 		const MiniIOSurface * s = l->surface;
 
-		pm4Blit(&st, sources[i], s->info.bytesPerRow, s->info.width, s->info.height, l->sx, l->sy, l->sw, l->sh, target,
-		    targetPitch, l->dx, l->dy, l->dw, l->dh);
+		pm4Blit(&st, sources[i] + s->ubwcData, s->ubwcPitch != 0 ? s->ubwcPitch : s->info.bytesPerRow, s->info.width,
+		    s->info.height, l->sx, l->sy, l->sw, l->sh, target, targetPitch, l->dx, l->dy, l->dw, l->dh, false, sources[i],
+		    s->ubwcFlagPitch);
 	}
 	/* fb_video: the test's hole over the video, and the video's planes for the display controller */
 	if (video != NULL) {
@@ -2648,6 +2693,10 @@ HakiosGPUUserClient::surfaceBuffer(struct hakios_surface * request)
 	request->height = s->info.height;
 	request->pixelFormat = s->info.pixelFormat;
 	request->planes = s->info.planeCount;
+	if (s->ubwcPitch != 0) {
+		request->rowBytes = s->ubwcPitch;
+		request->planes |= kHakiosSurfaceCompressed;
+	}
 	if (request->handle == kHakiosDescribe) {
 		request->handle = 0;
 		memory->release();
@@ -3077,10 +3126,12 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 	/*
 	 * A surface this submission draws into that the display's driver is copying to the panel right now: waited for, the
 	 * lock let go meanwhile (MiniIOSurface shownReading). A copy takes some 10 ms at most; past GPU_SHOWN_WAIT_MS the
-	 * submission goes on all the same, as before.
+	 * submission goes on all the same, as before -- a compressed frame, which the display reads itself, is waited for
+	 * longer (GPU_PACKED_WAIT_MS).
 	 */
-	for (uint32_t waited = 0; waited < GPU_SHOWN_WAIT_MS * 10; waited++) {
+	for (uint32_t waited = 0, packed = 0; waited < (packed != 0 ? GPU_PACKED_WAIT_MS : GPU_SHOWN_WAIT_MS) * 10; waited++) {
 		bool reading = false;
+		const MiniIOSurface * shown = NULL;     /* (compared only, once the lock is let go) */
 
 		for (uint32_t i = 0; i < request->nr_bos && !reading; i++) {
 			uint32_t flags = bos[i].flags;
@@ -3090,6 +3141,17 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 			}
 			struct gpu_buffer * b = buffer(bos[i].handle);
 			reading = b != NULL && b->surface != NULL && b->surface->shownReading != 0;
+			packed = reading && b->surface->ubwcPitch != 0;
+			shown = reading ? b->surface : NULL;
+		}
+		if (waited == 0) {
+			for (uint32_t i = 0; i < request->nr_bos; i++) {
+				struct gpu_buffer * b = (bos[i].flags & MSM_SUBMIT_BO_WRITE) != 0 ? buffer(bos[i].handle) : NULL;
+
+				if (b != NULL && b->surface != NULL && b->surface->ubwcPitch != 0) {
+					hakios_fb_frame_event(reading ? 'D' : 'd', b->surface->sid, bos[i].flags);
+				}
+			}
 		}
 		if (!reading) {
 			break;
@@ -3097,11 +3159,16 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 		if (waited == 1) {
 			gGPUStat.shownWaits++;
 		}
+		hakios_gpu_packed_waits[0] += packed && waited == GPU_SHOWN_WAIT_MS * 10;
+		hakios_gpu_packed_waits[1] += packed && waited == GPU_PACKED_WAIT_MS * 10 - 1;
 		IOLockUnlock(gGPULock);
 		if (waited != 0) {
 			delay_for_interval(100, NSEC_PER_USEC);
 		}
 		hakios_display_poll_settle();
+		if (waited % 20 == 19) {
+			hakios_fb_drawn_into(shown);    /* (some 2 ms and nothing took its place: is anything going to?) */
+		}
 		IOLockLock(gGPULock);
 	}
 	if (gGPUFairMs != 0 && fYields && fLastFence != 0 && !hakios_gpu_done(fLastFence)) {

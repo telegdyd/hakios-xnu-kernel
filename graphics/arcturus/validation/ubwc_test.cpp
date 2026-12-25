@@ -496,3 +496,64 @@ TEST(a_compressed_target_refuses_what_its_layout_cannot_serve) {
     }
     CHECK_EQ(r.fake->stats().faults, 0u);
 }
+
+// The window server's frame the display reads compressed (fb_ubwc: the kernel says so with the surface's description): the
+// layout the kernel made room for (drivers/iokit/scanout_ubwc.h: 828 x 1792, rows of 3328, the pixels 28672 in) is the
+// one this chip is given, the texture is a compressed one -- drawn, copied from and into, turned rows laid into it --, and
+// what would read it otherwise is refused
+TEST(a_compressed_surface_is_wrapped_as_the_kernel_laid_it_out) {
+    constexpr uint32_t kBGRA = 0x42475241u, W = 828, H = 1792;
+    Rig r;
+    std::string why;
+    if (compressed(r, 64, 64, PixelFormat::kBGRA8Unorm, &why) == nullptr && noMesa(why)) {
+        std::printf("       (no Mesa in this build: %s; not run)\n", why.c_str());
+        return;
+    }
+    r.fake->addSurface(7, W, H, 3328, kBGRA, 0, 0);
+    r.fake->compressSurface(7, 28672 + 3328 * 1792);
+    TextureDesc d;
+    d.format = PixelFormat::kBGRA8Unorm;
+    d.width = W;
+    d.height = H;
+    d.usage = kTextureUsageRenderTarget | kTextureUsageRead;
+    auto c = Texture::wrapSurface(*r.gpu, 7, d, &why);
+    CHECK(c != nullptr);
+    if (c == nullptr) {
+        std::printf("       %s\n", why.c_str());
+        return;
+    }
+    CHECK(c->compressed() && c->surface() == 7 && c->contents() == nullptr);
+    CHECK_EQ(c->gpuAddress() - c->flagAddress(), 28672u);
+    CHECK_EQ(c->flagPitch(), 64u);
+    CHECK_EQ(c->level(0).pitch, 3328u);
+    // rows in and out again
+    auto a = linear(r, W, H, PixelFormat::kBGRA8Unorm), b = linear(r, W, H, PixelFormat::kBGRA8Unorm);
+    fillCoords(*a);
+    auto cb = r.queue->commandBuffer();
+    CHECK(cb->blit(*a, 0, whole(*a), *c, 0, whole(*c), false));
+    CHECK(cb->blit(*c, 0, whole(*c), *b, 0, whole(*b), false));
+    CHECK(run(*cb));
+    lastFault(r);
+    CHECK_EQ(r.fake->stats().faults, 0u);
+    CHECK_EQ(coordsWrong(*b), 0u);
+    // the same frame as ten bits a colour is its eight (as over plain rows), its sRGB pair the same tiles; another format none
+    d.format = PixelFormat::kBGR10A2Unorm;
+    auto ten = Texture::wrapSurface(*r.gpu, 7, d, &why);
+    CHECK(ten != nullptr && ten->compressed() && ten->gpuAddress() == c->gpuAddress());
+    auto srgb = Texture::view(c, PixelFormat::kBGRA8UnormSrgb, TextureType::k2D, 0, 1, 0, 1, &why);
+    CHECK(srgb != nullptr && srgb->compressed() && srgb->flagAddress() == c->flagAddress());
+    CHECK(Texture::view(c, PixelFormat::kR32Uint, TextureType::k2D, 0, 1, 0, 1, &why) == nullptr);
+    d.format = PixelFormat::kR32Uint;
+    CHECK(Texture::wrapSurface(*r.gpu, 7, d, &why) == nullptr && why.find("compressed") != std::string::npos);
+    d.format = PixelFormat::kBGRA8Unorm;
+    d.width = W / 2;
+    CHECK(Texture::wrapSurface(*r.gpu, 7, d, &why) == nullptr && why.find("the whole of it") != std::string::npos);
+    // rows that are not this chip's layout, and memory too small for it
+    r.fake->addSurface(8, W, H, 3392, kBGRA, 0, 0);
+    r.fake->compressSurface(8, 28672 + 3392 * 1792);
+    r.fake->addSurface(9, W, H, 3328, kBGRA, 0, 0);
+    r.fake->compressSurface(9, 3328 * 1792);
+    d.width = W;
+    CHECK(Texture::wrapSurface(*r.gpu, 8, d, &why) == nullptr && why.find("this GPU's layout") != std::string::npos);
+    CHECK(Texture::wrapSurface(*r.gpu, 9, d, &why) == nullptr && why.find("this GPU's layout") != std::string::npos);
+}

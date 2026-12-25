@@ -277,6 +277,7 @@ int hakios_mmio_try_read32(const volatile void *addr, unsigned *out)
 }
 
 vm_offset_t ml_io_map(vm_offset_t phys, vm_size_t size __unused) { return phys; }
+vm_offset_t ml_io_map_unmappable(vm_offset_t phys __unused, vm_size_t size __unused, unsigned wimg __unused) { return 0; }
 vm_offset_t ml_io_map_wcomb(vm_offset_t phys, vm_size_t size __unused)
 {
 	return phys == MOCK_CMD_DB_PA ? (vm_offset_t)mock_cmd_db : phys;

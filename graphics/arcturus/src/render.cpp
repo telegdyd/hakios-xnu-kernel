@@ -5138,10 +5138,13 @@ bool encodeBlit(pm4::Stream& stream, const Texture& src, uint32_t srcLevel, Blit
     }
     // A compressed texture on either side (UBWC, read and written by the 2D engine through its flag buffer as turnip's
     // r2d_src and r2d_dst do over a UBWC view): a copy of its own format, pixel for pixel, of its one level -- or a
-    // multisample attachment's resolve into one, which turnip's resolve_sysmem sends through the same r2d_dst. A scale, a
-    // filter or a turn into or out of one is nothing anything here asks for, and is refused rather than sent unmeasured
+    // multisample attachment's resolve into one, which turnip's resolve_sysmem sends through the same r2d_dst; or a turn of
+    // plain rows into one (a turned screen laid into the window server's compressed frame). A scale, a filter or a turn
+    // out of one is nothing anything here asks for, and is refused rather than sent unmeasured
+    const bool turnedInto = o.rotate2d != 0 && !src.compressed() && (o.rotate2d == 1 || o.rotate2d == 3 ? s.w == d.h && s.h == d.w : s.w == d.w && s.h == d.h);
     if ((src.compressed() || dst.compressed()) &&
-        (sf.fmt6 != df.fmt6 || sf.swap != df.swap || srcLevel != 0 || dstLevel != 0 || linear || o.rotate2d != 0 || s.w != d.w || s.h != d.h)) {
+        (sf.fmt6 != df.fmt6 || sf.swap != df.swap || srcLevel != 0 || dstLevel != 0 || linear ||
+         (!turnedInto && (o.rotate2d != 0 || s.w != d.w || s.h != d.h)))) {
         return refuse(why, std::string("a copy ") + (src.compressed() ? "from" : "into") + " a compressed texture: of its own format, pixel for pixel, unturned, " +
                                "from and into level 0 is what is served");
     }
