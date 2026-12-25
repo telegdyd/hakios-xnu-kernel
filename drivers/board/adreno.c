@@ -5761,6 +5761,22 @@ gpu_dcvs_submitted(void)
 	dcvs_last_submit = now;
 }
 
+/* The five-second report's line on the frame-deadline policy; empty when it is not the one at work. */
+void
+hakios_gpu_deadline_line(char *line, size_t size)
+{
+	struct adreno_dcvs_deadline *st = &dcvs_deadline;
+
+	line[0] = 0;
+	if (hakios_gpu_dcvs_policy != 0 && dcvs_running && st->frames != 0) {
+		snprintf(line, size, "%u frames, %u late; a recent high of %llu us at %u MHz; speed %u, needed %u, the load's %u, app %d",
+		    st->frames, st->frames_late, dcvs_top ? st->peak_cycles / dcvs_khz[dcvs_top - 1] : 0,
+		    dcvs_top ? dcvs_khz[dcvs_top - 1] / 1000 : 0, core_speed, st->last_needed, st->load_level,
+		    adreno_dcvs_app(st, dcvs_ns()));
+	}
+	st->frames = st->frames_late = 0;
+}
+
 static bool
 dcvs_by_deadline(void)
 {

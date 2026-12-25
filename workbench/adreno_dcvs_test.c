@@ -193,6 +193,15 @@ main(void)
 		level = adreno_dcvs_look(&st, level, 5, khz5, true, 10, false, true, NS(t + 40000));
 		assert(level == 3);
 
+		/* Camera's: two light ones 6 ms apart are one frame, done 8.5 ms after it began, and nothing waited: no speed up */
+		adreno_dcvs_deadline_init(&st, 2);
+		for (level = 2, t = 1000000; t < 2000000; t += 16666) {
+			DONE(true, t, 10, 380000000ull, khz5, 5, 0);
+			DONE(true, t + 6000, 10, 380000000ull * 2, khz5, 5, 0);
+			assert(level <= 2);
+		}
+		assert(st.frames > 50 && st.frames_late == 0);
+
 		/* after a pause: what the frames last needed, not the fastest; one more, the middle at least, after a touch */
 		adreno_dcvs_deadline_init(&st, 1);
 		assert(adreno_dcvs_wake(&st, true, true, false, 1, 5, NS(1000000)) == 1);

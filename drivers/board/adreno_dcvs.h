@@ -110,7 +110,7 @@ adreno_busy_pct(uint64_t ticks, uint64_t previous, uint64_t elapsed_ns)
  *     cost is what the core itself wrote down (board/adreno_usage.h), all submissions of a frame together, with the
  *     presenter's copy: never the time until a processor noticed, which for a wallpaper drawn ten times a second is
  *     a hundred milliseconds. Up at once, down one speed after some frames with room.
- *   - a frame done later than a refresh after it was given, whatever it waited for: one speed up.
+ *   - a submission of theirs done later than a refresh after it was given, whatever it waited for: one speed up.
  *   - everybody's load: the slowest speed that stays under ADRENO_DCVS_LOAD_PCT busy. At most the middle speed, but for
  *     a program whose own full-screen pictures are on the screen steadily (a game, Maps): then any.
  * After a pause the window server gets the speed its frames last needed, one more after a touch; not the fastest.
@@ -132,7 +132,7 @@ struct adreno_dcvs_deadline {
 	bool            open;
 	uint64_t        given;                  /* its first submission's */
 	uint64_t        given_before;           /* ... and the frame's before it (0: none) */
-	uint64_t        end;                    /* ... and the end of the window server's last (the copy comes when it comes) */
+	uint64_t        took;                   /* the longest from one of the window server's given to its end (not the copy's) */
 	uint64_t        cycles;                 /* microseconds times kHz */
 	uint64_t        seen_ns;                /* when its last one was added */
 	/* the window server */
@@ -148,6 +148,8 @@ struct adreno_dcvs_deadline {
 	/* a program's own frames on the screen */
 	uint64_t        app_last_ns;
 	unsigned        app_frames;
+	/* for the five-second report, which starts them again */
+	unsigned        frames, frames_late;
 };
 
 static inline void
@@ -217,12 +219,14 @@ adreno_dcvs_budget(const struct adreno_dcvs_deadline *st)
 static inline unsigned
 adreno_dcvs_frame(struct adreno_dcvs_deadline *st, unsigned level, unsigned top, const uint32_t *khz, uint64_t now)
 {
-	bool late = st->end > st->given && st->end - st->given > ADRENO_DCVS_PERIOD;
+	bool late = st->took > ADRENO_DCVS_PERIOD;
 	uint32_t budget_us = adreno_dcvs_budget(st), roomy_us = budget_us * ADRENO_DCVS_MARGIN_PCT / 100;
 	unsigned want;
 
 	st->open = false;
 	st->given_before = st->given;
+	st->frames++;
+	st->frames_late += late;
 	st->peak_cycles = st->cycles >= st->peak_cycles ? st->cycles : (st->peak_cycles * 7 + st->cycles) / 8;
 	want = adreno_dcvs_speed_for(st->peak_cycles, budget_us, khz, top);
 	if (late && want <= level) {
@@ -281,13 +285,13 @@ adreno_dcvs_done(struct adreno_dcvs_deadline *st, bool window_server, uint64_t g
 		}
 		st->open = true;
 		st->given = given;
-		st->end = 0;
+		st->took = 0;
 		st->cycles = 0;
 	} else if (!window_server && (given < st->given || given - st->given >= ADRENO_DCVS_PERIOD)) {
 		return level;
 	}
 	st->cycles += (end - begin) * 10 / 192 * ran_khz;
-	st->end = window_server && end > st->end ? end : st->end;
+	st->took = window_server && end - given > st->took ? end - given : st->took;
 	st->seen_ns = st->last_frame_ns = now;
 	want = adreno_dcvs_speed_for(st->cycles, adreno_dcvs_budget(st), khz, top);
 	if (want > level) {

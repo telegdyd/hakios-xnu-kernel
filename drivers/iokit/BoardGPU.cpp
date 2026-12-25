@@ -84,6 +84,7 @@ void hakios_gpu_worked(uint64_t * microseconds, uint32_t * submissions, uint32_t
 #define GPU_SENT_PROGRAM        2u
 void hakios_gpu_sent_by(uint32_t fence, uint32_t who);
 void hakios_gpu_window_server(char * line, size_t size);
+void hakios_gpu_deadline_line(char * line, size_t size);
 void hakios_gpu_report(const char * why);
 void hakios_gpu_ib(uint64_t ib[2]);
 static void gpuSayWhose(void);
@@ -3301,6 +3302,10 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 			hakios_gpu_window_server(line, sizeof(line));
 			if (line[0] != 0) {
 				IOLog("HakiosGPU: window server: %s\n", line);
+			}
+			hakios_gpu_deadline_line(line, sizeof(line));
+			if (line[0] != 0) {
+				IOLog("HakiosGPU: speed by deadline: %s\n", line);
 			}
 		}
 		if (gpu_va != 0) {
