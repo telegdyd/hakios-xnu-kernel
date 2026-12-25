@@ -259,12 +259,7 @@ bool encodeAny(pm4::Stream& stream, const Kernel& k, const uint32_t groups[3], u
     };
     for (uint32_t slot = 0; slot < nibo; slot++) {
         TexConst d{};
-        if (k.numUboIbos != 0 && slot >= k.numIbos - k.numUboIbos) {
-            // a constant buffer the kernel looks things up in, read as a texture is (Kernel::uboIbos)
-            uint64_t address = 0, bytes = 0;
-            if (!bound(k.uboIbos[slot - (k.numIbos - k.numUboIbos)] - 1u, &address, &bytes)) return false;
-            d = bufferIbo(address, uint32_t(std::min<uint64_t>((bytes + 3) / 4, (1u << 30) - 1)));
-        } else if (k.numBufs == 0 && slot < k.numSsbos && slot < 32 && ((k.ssboUndeclared | k.ssboReadOnly) >> slot & 1) &&
+        if (k.numBufs == 0 && slot < k.numSsbos && slot < 32 && ((k.ssboUndeclared | k.ssboReadOnly) >> slot & 1) &&
             (slot >= buffers.size() || buffers[slot].buffer == nullptr)) {
             // a device-buffer slot nothing is bound at, under which the kernel declares no device buffer: ir3 counts
             // SSBOs up to the highest index, so an index below it may be none of them -- compute_average_luma has its constants at

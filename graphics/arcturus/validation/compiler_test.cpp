@@ -2237,28 +2237,5 @@ TEST(a_kernel_that_writes_no_buffer_reads_its_own_through_the_texture_cache) {
         CHECK_EQ(k->kernel.bindlessTex, reads);
         CHECK_EQ(k->listing.find("isam.v.base0") != std::string::npos, reads);
         if (reads) CHECK(k->listing.find("ldib") == std::string::npos);
-        CHECK_EQ(k->kernel.numUboIbos, 0u);
     }
-}
-
-// a constant buffer read at an offset the kernel computes is read as a texture is, by a descriptor behind the images'; what
-// it reads at a known one is pushed into its constants still
-TEST(a_table_in_a_constant_buffer_is_read_through_the_texture_cache) {
-    if (!hasCompiler()) return;
-    std::vector<uint8_t> bc = bitcodeOf("table_to_tex");
-    CHECK(!bc.empty());
-    if (bc.empty()) return;
-    std::string why;
-    auto k = compileAir(bc.data(), bc.size(), &why, {}, 0x07030001);
-    CHECK(k != nullptr);
-    if (k == nullptr) {
-        std::printf("       %s\n", why.c_str());
-        return;
-    }
-    CHECK(k->kernel.bindlessTex);
-    CHECK_EQ(k->kernel.numUboIbos, 1u);
-    CHECK_EQ(uint32_t(k->kernel.uboIbos[0]), 1u);   // Metal's [[buffer(0)]]
-    CHECK_EQ(k->kernel.numIbos, 2u);                // the image, and it
-    CHECK(k->listing.find("isam.v.") != std::string::npos);
-    CHECK(k->listing.find("ldc.offset") == std::string::npos);
 }

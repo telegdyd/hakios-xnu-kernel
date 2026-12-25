@@ -184,10 +184,6 @@ struct Kernel {
     // numbered without gaps (compiler.cpp: packUbos).
     uint8_t uboBuffer[32] = {};
     bool bindlessTex = false;    // it reads device buffers as textures, by the descriptors of its IBO table (compiler.cpp: readOnlyBuffers)
-    // the constant buffers it reads so too (compiler.cpp: tablesAsTextures): their Metal indices, one up, at the last
-    // numUboIbos of its numIbos slots
-    uint8_t uboIbos[32] = {};
-    uint32_t numUboIbos = 0;
     uint32_t bufferOfUbo(uint32_t n) const { return n < 32 && uboBuffer[n] != 0 ? uboBuffer[n] - 1u : n; }
 };
 
