@@ -539,6 +539,7 @@ void CommandBuffer::stamp(uint32_t slot) {
         keep(profileStamps_);
     }
     const uint64_t at = profileStamps_->gpuAddress() + 8ull * slot;
+    if (namePasses_) stream_.waitForIdle();   // (each by itself: without it what one takes is told of a later one)
     const uint32_t w[3] = {a6xx::CP_REG_TO_MEM_0_REG(0x0980) | a6xx::CP_REG_TO_MEM_0_CNT(2) | a6xx::CP_REG_TO_MEM_0_64B, uint32_t(at),
                            uint32_t(at >> 32)};
     stream_.packet(a6xx::CP_REG_TO_MEM, w, 3);

@@ -828,6 +828,7 @@ focus_metres(const struct hakios_camera_frame *f)
 	if (f->focus == HAKIOS_CAMERA_NO_FOCUS || f->sensor != f->darwin_back || near_code <= far_code) {
 		return 0;
 	}
+	if (access("/private/var/tmp/scene.nv12", F_OK) == 0) return 1;
 	return 1 / fmax(0.1, 0.2 + ((double)f->focus - far_code) * (10 - 0.2) / (near_code - far_code));
 }
 
@@ -2522,7 +2523,7 @@ frame_metadata(const struct isp *isp, const struct hakios_camera_frame *f, const
 	md_put(m, MD_SNR, number_f(40 - 10 * log10(total < 1 ? 1 : total)));
 	/* 2 while it looks for the focus, 4 once the lens has settled: until then iOS has no portrait ("Unsupported"), nor takes the
 	 * focus for stable (-[BWFigVideoCaptureDevice _focusIsStable:]). */
-	md_put(m, MD_AF_STATUS, number_i(f->focus == HAKIOS_CAMERA_NO_FOCUS ? 0 : focusing ? 2 : 4));
+	md_put(m, MD_AF_STATUS, number_i(f->focus == HAKIOS_CAMERA_NO_FOCUS ? 0 : focusing ? 2 : access("/private/var/tmp/af1", F_OK) == 0 ? 1 : 4));
 	md_put(m, MD_FOCUSING, number_i(0));
 	/* (in centimetres, 150 the most: Portrait says "Move farther away" by it, under 21) */
 	const double metres = focus_metres(f);
@@ -2825,6 +2826,12 @@ depth_attachment(void)
 static void
 depth_attach(struct stream *s, CVPixelBufferRef pb, bool moving)
 {
+	{ static uint8_t *scene; static int is = -1;
+	if (is < 0) { is = 0; int fd = open("/private/var/tmp/scene.nv12", O_RDONLY); if (fd >= 0) { scene = malloc(1504 * 1128 * 3 / 2); is = read(fd, scene, 1504 * 1128 * 3 / 2) == 1504 * 1128 * 3 / 2; close(fd); } say("TRY scene %d", is); }
+	if (is == 1 && moving && CVPixelBufferGetWidth(pb) == 1504 && CVPixelBufferGetHeight(pb) == 1128 && CVPixelBufferLockBaseAddress(pb, 0) == 0) {
+		for (int pl = 0; pl < 2; pl++) { uint8_t *to = CVPixelBufferGetBaseAddressOfPlane(pb, pl); size_t row = CVPixelBufferGetBytesPerRowOfPlane(pb, pl); for (int y = 0; y < (pl ? 564 : 1128); y++) memcpy(to + y * row, scene + (pl ? 1504 * 1128 : 0) + y * 1504, 1504); }
+		CVPixelBufferUnlockBaseAddress(pb, 0);
+	} }
 	if (moving) {
 		hakios_depth_see(pb, hakios_motion_turn(s->camera->front));
 	}
@@ -2911,7 +2918,7 @@ hand_over(struct stream *s, struct output *out, CVPixelBufferRef pb, const struc
 		depth_attach(s, pb, !still);
 	}
 	float focus[4];
-	focus_window(s, focus);
+	focus_window(s, focus); { static int k; static float rg[4]; static int have; if (k % 10 == 0) { FILE *rf = fopen("/private/var/tmp/reg", "r"); have = rf != NULL && fscanf(rf, "%f %f %f %f", &rg[0], &rg[1], &rg[2], &rg[3]) == 4; if (rf) fclose(rf); } if (have) memcpy(focus, rg, sizeof(rg)); if (++k % 30 == 0) { say("TRY focus %.3f %.3f %.3f %.3f af %.3f %.3f %.3f %.3f distance %.2f lens %d asked %d done %d cut %.2f %.2f", focus[0], focus[1], focus[2], focus[3], s->af_window[0], s->af_window[1], s->af_window[2], s->af_window[3], s->person_distance, (int)f->focus, s->focus_command, focus_done.focus, s->out[0].cut, metadata ? dict_number(metadata, "ZoomFactor", -1) : -2); } }
 	if (metadata != NULL) {
 		CFMutableDictionaryRef m = CFDictionaryCreateMutableCopy(NULL, 0, metadata);
 
@@ -5338,7 +5345,7 @@ worker(void *context)
 		pthread_mutex_lock(&active->lock);
 		bool video = active->out[0].video_range;
 		pthread_mutex_unlock(&active->lock);
-		isp.max_frame_lines = (video || crop_16_9 || recording_now || want_fps >= 50u) ? f->frame_lines_min : 0;
+		isp.max_frame_lines = (access("/private/var/tmp/lit", F_OK) == 0 || video || crop_16_9 || recording_now || want_fps >= 50u) ? f->frame_lines_min : 0;
 		/* (24 frames a second: the sensor's 30, each frame longer) */
 		isp.min_frame_lines = max_fps_now >= 20 && max_fps_now < 29.5 && f->line_ns ? (uint32_t)(1e9 / (max_fps_now * f->line_ns)) : 0;
 		if (run_3a && !ae_locked && still_job.dark_lines == 0 && isp_ae(&isp, f, &st, &c) && write(device, &c, sizeof(c)) != (ssize_t)sizeof(c)) {
@@ -5945,6 +5952,7 @@ stream_add_attachments(CMBaseObjectRef o, CMSampleBufferRef sbuf, CFDictionaryRe
 	}
 	/* (how near things are, too: the graph makes a buffer of its own of it, and takes it off this one) */
 	CFTypeRef depth = image != NULL ? CVBufferGetAttachment(image, depth_attachment(), NULL) : NULL;
+	{ static unsigned n, w; n++; w += depth != NULL; if (n % 60 == 0) { say("TRY collected depth %u of 60, picture %zux%zu", w, image ? CVPixelBufferGetWidth(image) : 0, image ? CVPixelBufferGetHeight(image) : 0); w = 0; } }
 	if (depth != NULL) {
 		CMSetAttachment(sbuf, depth_attachment(), depth, kCMAttachmentMode_ShouldPropagate);
 	}

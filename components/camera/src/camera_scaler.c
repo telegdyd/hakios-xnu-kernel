@@ -17,6 +17,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
+#include <time.h>
 
 #include "camera_scaler.h"
 
@@ -136,7 +137,9 @@ scaler_transform(__unused CFTypeRef scaler, IOSurfaceRef from, IOSurfaceRef to, 
 	if (from == NULL || to == NULL || !for_the_blur(__builtin_return_address(0))) {
 		return NOT_FOUND;
 	}
+	extern void try_add(int, uint64_t, uint64_t); const uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW), c0 = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
 	const int32_t error = scale(from, to, at);
+	try_add(3, t0, c0);
 
 	if (error != 0) {
 		static unsigned said;
