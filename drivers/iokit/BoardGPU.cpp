@@ -320,24 +320,37 @@ static bool gGPUCached;                         /* boot-arg gpu_cached=1 */
  * submissions is ahead of the window server's next. (0: off; 30 by default -- board/adreno.c has the numbers.)
  */
 extern "C" uint32_t hakios_gpu_fair_ms;       /* (board/adreno.c, where sysctl kern.hakios.gpu_fair_ms changes it) */
-extern "C" void hakios_gpu_dcvs_frame(uint32_t gpu_us, uint32_t period_us, bool late);
 #define gGPUFairMs hakios_gpu_fair_ms
 extern "C" void hakios_cputop_start(void);
 extern "C" void hakios_display_poll_settle(void);
 static uint64_t gGPUFairWaits, gGPUFairWaited;  /* submissions that waited so, and for how long together (absolute time) */
-static uint32_t gWSDcvsFence;
-static uint64_t gWSDcvsSubmitTime;
 
-static inline void
-gpuDcvsCheckWS(void)
+/*
+ * gpu_dcvs_policy=1: a program's full-screen frames, told to the GPU's speed (board/adreno.c). A surface counts from a
+ * quarter of the display's pixels on: a game draws at less than the screen's size.
+ */
+extern "C" uint32_t hakios_gpu_dcvs_policy;
+extern "C" void hakios_gpu_app_frame(uint32_t fence);
+static uint32_t gGPUAppPixels = 370944;         /* (828 x 1792 / 4 until the display's driver says) */
+
+static bool
+gpuAppSized(const MiniIOSurface * surface)
 {
-	if (gWSDcvsFence != 0 && hakios_gpu_done(gWSDcvsFence)) {
-		uint64_t ns = 0;
+	return (uint64_t) surface->info.width * surface->info.height >= gGPUAppPixels;
+}
 
-		absolutetime_to_nanoseconds(mach_absolute_time() - gWSDcvsSubmitTime, &ns);
-		gWSDcvsFence = 0;
-		uint32_t gpuUs = (uint32_t)(ns / 1000);
-		hakios_gpu_dcvs_frame(gpuUs, 8333, gpuUs > 5500);
+/* The display's driver (MiniIOMobileFramebuffer.cpp) is about to show SURFACE, on a display of so many pixels. */
+void
+hakiosGPUShowing(const MiniIOSurface * surface, uint32_t pixels)
+{
+	if (hakios_gpu_dcvs_policy == 0 || gGPULock == NULL || surface->drawn == 0) {
+		return;
+	}
+	gGPUAppPixels = pixels / 4;
+	if (gpuAppSized(surface)) {
+		IOLockLock(gGPULock);
+		hakios_gpu_app_frame(surface->drawn);
+		IOLockUnlock(gGPULock);
 	}
 }
 static TUNABLE(uint32_t, gGPUClientSnapshot, "gpu_client_snapshot", 1);
@@ -391,7 +404,6 @@ gpuWait(uint32_t fence, uint64_t milliseconds)
 
 	nanoseconds_to_absolutetime(milliseconds * NSEC_PER_MSEC, &patience);
 	for (uint32_t iter = 0;; iter++) {
-		gpuDcvsCheckWS();
 		if (hakios_gpu_done(fence)) {
 			if (fallback) {
 				gGPUIRQFallbacks++;
@@ -3171,11 +3183,6 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 	}
 	/* (after the submission given again, too: clientClose() and gpu_fair_ms wait for this one) */
 	fLastFence = request->fence != 0 ? request->fence : fLastFence;
-	gpuDcvsCheckWS();
-	if (!fYields && request->fence != 0) {
-		gWSDcvsFence = request->fence;
-		gWSDcvsSubmitTime = mach_absolute_time();
-	}
 	hakios_gpu_sent_by(request->fence, fYields ? GPU_SENT_PROGRAM : GPU_SENT_WINDOW_SERVER);
 	if (gpu_log && request->fence != 0) {
 		/* "tl: Q FENCE at US: N buffers, B of 4 MB or more, W words of commands": what was given (tl: q: what it took) */
@@ -3216,6 +3223,8 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 			if (b->surface != NULL && ((flags & (MSM_SUBMIT_BO_WRITE | GPU_SUBMIT_BO_TRACK)) != 0 ||
 			    (flags & (MSM_SUBMIT_BO_READ | MSM_SUBMIT_BO_WRITE)) == 0)) {
 				b->surface->drawn = request->fence;
+			} else if (b->surface != NULL && !fYields && hakios_gpu_dcvs_policy != 0 && gpuAppSized(b->surface)) {
+				hakios_gpu_app_frame(b->surface->drawn);        /* (a program's picture, put into this frame) */
 			}
 		}
 	}

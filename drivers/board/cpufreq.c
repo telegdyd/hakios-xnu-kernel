@@ -788,6 +788,13 @@ hakios_cpufreq_hint(void)
 	os_atomic_store(&gov_hint_at, mach_absolute_time(), relaxed);
 }
 
+/* When the last touch sample was, in mach_absolute_time() (0: none): the GPU's speed asks (board/adreno.c). */
+uint64_t
+hakios_cpufreq_touch_at(void)
+{
+	return os_atomic_load(&gov_touch_at, relaxed);
+}
+
 /* Touch sample: raise big and fastest groups immediately (no wait for the 8 ms governor tick). */
 void
 hakios_cpufreq_touch_hint(void)

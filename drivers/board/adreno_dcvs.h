@@ -104,232 +104,243 @@ adreno_busy_pct(uint64_t ticks, uint64_t previous, uint64_t elapsed_ns)
 }
 
 /*
- * Frame-deadline DCVS policy (IOS27-GPU-OPTIMIZATION-PLAN-261223.md, C1):
- * Keeps the old adreno_dcvs_target() above intact for A/B comparison.
- *
- * Speeds are 1..top, with khz[0..top-1] holding each level's frequency in kHz (ascending).
- * Window-server frames report actual GPU execution time (`gpu_us`, from GPU-side busy ticks or timestamps — not
- * presenter `gpuWaitUs`), and the policy picks the slowest speed whose budget fits a recent high estimate of GPU
- * cycles per frame. Late frames and touches after rest raise speed at once; lowering steps down one level at a time
- * after ADRENO_DCVS_DOWN_FRAMES consecutive frames with headroom. After a pause, non-touch work returns to the last
- * speed that was needed rather than `top`. Background clients without active window-server frames are capped at a
- * middle speed unless a steady full-screen producer (game, Maps) is active.
+ * The frame-deadline policy (kern.hakios.gpu_dcvs_policy=1; adreno_dcvs_target() above is the other, 0). Three things
+ * ask for a speed:
+ *   - the window server's frames: the slowest speed at which a recent high of their GPU cycles fits the budget. Their
+ *     cost is what the core itself wrote down (board/adreno_usage.h), all submissions of a frame together, with the
+ *     presenter's copy: never the time until a processor noticed, which for a wallpaper drawn ten times a second is
+ *     a hundred milliseconds. Up at once, down one speed after some frames with room.
+ *   - a frame done later than a refresh after it was given, whatever it waited for: one speed up.
+ *   - everybody's load: the slowest speed that stays under ADRENO_DCVS_LOAD_PCT busy. At most the middle speed, but for
+ *     a program whose own full-screen pictures are on the screen steadily (a game, Maps): then any.
+ * After a pause the window server gets the speed its frames last needed, one more after a touch; not the fastest.
+ * Speeds are 1 to `top`, khz[0] to khz[top - 1]; `given`, `begin` and `end` are of the 19.2 MHz counter, `now` in ns.
  */
-#define ADRENO_DCVS_DOWN_FRAMES 6u              /* consecutive frames with headroom before stepping down one level */
-#define ADRENO_DCVS_MARGIN_PCT  85u             /* step down only when peak cycles fit inside this % of next-lower budget */
-#define ADRENO_DCVS_WS_ACTIVE_NS 200000000ull   /* window server considered active for this long after a frame */
+#define ADRENO_DCVS_PERIOD      160000u         /* a refresh at 120 Hz, in the counter's ticks */
+#define ADRENO_DCVS_PERIOD_NS   8333333ull
+#define ADRENO_DCVS_BUDGET_US   5500u           /* of a frame's 8333: the processors' work on it comes first */
+#define ADRENO_DCVS_MARGIN_PCT  85u             /* down only when it fits this much of the budget there */
+#define ADRENO_DCVS_DOWN_FRAMES 6u              /* ... for this many frames, or for ADRENO_DCVS_IDLE_NS */
+#define ADRENO_DCVS_LOAD_PCT    75u
+#define ADRENO_DCVS_APP_FRAMES  8u              /* an app's pictures shown one after another, each within APP_GAP_NS */
+#define ADRENO_DCVS_APP_GAP_NS  100000000ull
 
 struct adreno_dcvs_deadline {
-	uint64_t        peak_cycles;            /* recent high estimate of GPU cycles per frame (gpu_us * khz) */
-	uint64_t        last_frame_ns;          /* timestamp of last window-server frame */
-	uint64_t        last_load_ns;           /* timestamp of last load/step-down for idle decay */
-	unsigned        last_needed;            /* last speed needed during active frames (1..top; 0 = unset) */
-	unsigned        headroom_frames;        /* consecutive frames that would fit at a lower speed */
+	/* the frame whose submissions are being added up */
+	bool            open;
+	uint64_t        given;                  /* its first submission's */
+	uint64_t        end;                    /* ... and the end of the window server's last (the copy comes when it comes) */
+	uint64_t        cycles;                 /* microseconds times kHz */
+	uint64_t        seen_ns;                /* when its last one was added */
+	/* the window server */
+	uint64_t        peak_cycles;            /* a recent high of its frames' */
+	uint64_t        last_frame_ns;          /* its last frame's work seen (0: none yet) */
+	uint64_t        room_ns;                /* frames have had room since then */
+	unsigned        room_frames;
+	unsigned        last_needed;            /* the speed its frames last asked for */
+	/* everybody */
+	uint64_t        last_load_ns;
+	unsigned        load_level;             /* the speed the load asks for, within its limit (1: none) */
+	unsigned        load_needed;            /* ... when there last was a load to speak of */
+	/* a program's own frames on the screen */
+	uint64_t        app_last_ns;
+	unsigned        app_frames;
 };
 
 static inline void
-adreno_dcvs_deadline_init(struct adreno_dcvs_deadline *st, unsigned initial_level)
+adreno_dcvs_deadline_init(struct adreno_dcvs_deadline *st, unsigned level)
 {
-	st->peak_cycles = 0;
-	st->last_frame_ns = 0;
-	st->last_load_ns = 0;
-	st->last_needed = initial_level >= 1 ? initial_level : 1;
-	st->headroom_frames = 0;
+	*st = (struct adreno_dcvs_deadline){ .last_needed = level >= 1 ? level : 1, .load_level = 1, .load_needed = 1 };
 }
 
-/* Slowest level in 1..top whose frequency completes `cycles` within `budget_us`. */
 static inline unsigned
-adreno_dcvs_speed_for_cycles(uint64_t cycles, uint32_t budget_us, const uint32_t *khz, unsigned top)
+adreno_dcvs_within(unsigned level, unsigned top)
 {
-	if (top <= 1 || khz == 0 || budget_us == 0) {
-		return top < 1 ? 1 : top;
-	}
-	for (unsigned s = 1; s <= top; s++) {
-		if (khz[s - 1] != 0 && cycles <= (uint64_t)budget_us * khz[s - 1]) {
+	return level < 1 || top < 1 ? 1 : level > top ? top : level;
+}
+
+/* The slowest speed that does `cycles` in `budget_us`; the fastest if none does. */
+static inline unsigned
+adreno_dcvs_speed_for(uint64_t cycles, uint32_t budget_us, const uint32_t *khz, unsigned top)
+{
+	for (unsigned s = 1; s < top; s++) {
+		if (cycles <= (uint64_t)budget_us * khz[s - 1]) {
 			return s;
 		}
 	}
-	return top;
+	return top < 1 ? 1 : top;
 }
 
-/* Middle speed cap for non-window-server background work (e.g. level 3 of 5 = 492 MHz; level 6 of 12 = 545 MHz). */
 static inline unsigned
-adreno_dcvs_bg_cap(unsigned top)
+adreno_dcvs_middle(unsigned top)
 {
 	return top <= 1 ? 1 : (top + 1) / 2;
 }
 
-/*
- * Window-server frame completed: `gpu_us` is actual GPU execution time at `level` (1..top), `period_us` is the frame
- * period (e.g. 8333 for 120 Hz), `budget_us` is the GPU budget (0 -> 2/3 of `period_us`, ~5.55 ms at 120 Hz), `late`
- * indicates the frame missed or ran close to its deadline. Returns the new target speed clamped to 1..cap.
- */
-static inline unsigned
-adreno_dcvs_frame(struct adreno_dcvs_deadline *st, unsigned level, unsigned top, unsigned cap,
-    const uint32_t *khz, uint32_t gpu_us, uint32_t period_us, uint32_t budget_us, bool late, uint64_t now)
+static inline bool
+adreno_dcvs_app(const struct adreno_dcvs_deadline *st, uint64_t now)
 {
-	unsigned want, cur = level < 1 ? 1 : level > top ? top : level;
-	uint32_t eff_budget = budget_us != 0 ? budget_us : (period_us != 0 ? period_us * 2 / 3 : 5500);
-	uint64_t cycles;
+	return st->app_frames >= ADRENO_DCVS_APP_FRAMES && now - st->app_last_ns < ADRENO_DCVS_IDLE_NS;
+}
 
-	if (top < 1) {
-		return 1;
-	}
-	if (cap < 1) {
-		cap = 1;
-	}
-	if (cap > top) {
-		cap = top;
-	}
-	cycles = (khz != 0 && khz[cur - 1] != 0) ? (uint64_t)gpu_us * khz[cur - 1] : 0;
-	/* Fast attack on heavier frames; gentle decay so a single light frame does not drop speed prematurely. */
-	if (cycles >= st->peak_cycles) {
-		st->peak_cycles = cycles;
-	} else {
-		st->peak_cycles = (st->peak_cycles * 7 + cycles) / 8;
-	}
-	want = adreno_dcvs_speed_for_cycles(st->peak_cycles, eff_budget, khz, top);
-	if (late || (eff_budget != 0 && gpu_us > eff_budget)) {
-		unsigned bump = cur < top ? cur + 1 : top;
+static inline bool
+adreno_dcvs_drawing(const struct adreno_dcvs_deadline *st, uint64_t now)
+{
+	return st->last_frame_ns != 0 && now - st->last_frame_ns < ADRENO_DCVS_IDLE_NS;
+}
 
-		if (want < bump) {
-			want = bump;
+/* A new picture of a program's own, about the size of the screen, is shown or composed. */
+static inline void
+adreno_dcvs_app_frame(struct adreno_dcvs_deadline *st, uint64_t now)
+{
+	if (st->app_frames == 0 || now - st->app_last_ns > ADRENO_DCVS_APP_GAP_NS) {
+		st->app_frames = 0;
+	}
+	if (st->app_frames < ADRENO_DCVS_APP_FRAMES) {
+		st->app_frames++;
+	}
+	st->app_last_ns = now;
+}
+
+/* The window server's frame is complete: the speed from `level` on. */
+static inline unsigned
+adreno_dcvs_frame(struct adreno_dcvs_deadline *st, unsigned level, unsigned top, const uint32_t *khz, uint64_t now)
+{
+	bool late = st->end > st->given && st->end - st->given > ADRENO_DCVS_PERIOD;
+	unsigned want;
+
+	st->open = false;
+	st->peak_cycles = st->cycles >= st->peak_cycles ? st->cycles : (st->peak_cycles * 7 + st->cycles) / 8;
+	want = adreno_dcvs_speed_for(st->peak_cycles, ADRENO_DCVS_BUDGET_US, khz, top);
+	if (late && want <= level) {
+		want = adreno_dcvs_within(level + 1, top);
+	}
+	if (want >= level) {
+		if (late || want > level ||
+		    adreno_dcvs_speed_for(st->peak_cycles, ADRENO_DCVS_BUDGET_US * ADRENO_DCVS_MARGIN_PCT / 100, khz, top) >= level) {
+			st->room_frames = 0;
 		}
-		st->headroom_frames = 0;
-	} else if (want > cur) {
-		st->headroom_frames = 0;
-	} else if (want < cur) {
-		/* Require headroom with margin at (cur - 1) for several consecutive frames before stepping down. */
-		uint32_t down_budget = eff_budget * ADRENO_DCVS_MARGIN_PCT / 100;
-		unsigned down_need = adreno_dcvs_speed_for_cycles(st->peak_cycles, down_budget != 0 ? down_budget : 1, khz, top);
-
-		if (down_need < cur) {
-			st->headroom_frames++;
-			if (st->headroom_frames >= ADRENO_DCVS_DOWN_FRAMES) {
-				want = cur - 1;
-				st->headroom_frames = 0;
-			} else {
-				want = cur;
-			}
-		} else {
-			st->headroom_frames = 0;
-			want = cur;
-		}
-	} else {
-		st->headroom_frames = 0;
+		st->last_needed = want;
+		return want;
 	}
-
-	st->last_frame_ns = now;
-	st->last_load_ns = now;
-	st->last_needed = want;
-	return want > cap ? cap : want;
+	if (adreno_dcvs_speed_for(st->peak_cycles, ADRENO_DCVS_BUDGET_US * ADRENO_DCVS_MARGIN_PCT / 100, khz, top) >= level) {
+		st->room_frames = 0;
+		st->last_needed = level;
+		return level;
+	}
+	if (st->room_frames++ == 0) {
+		st->room_ns = now;
+	}
+	if (st->room_frames < ADRENO_DCVS_DOWN_FRAMES && now - st->room_ns < ADRENO_DCVS_IDLE_NS) {
+		return level;
+	}
+	st->room_frames = 0;
+	st->last_needed = level - 1;
+	/* (what the others need holds it, but is not what the window server's next frame after a pause asks for) */
+	return level - 1 < st->load_level ? level : level - 1;
 }
 
 /*
- * Activity after a quiet gap (`now - last_submit >= ADRENO_DCVS_IDLE_NS`) or on user touch:
- * - Touch wakes at `last_needed` bumped by one step (at least middle speed if unset) so the first frame lands on time.
- * - Non-touch submission returns to `last_needed` (not `top`), clamped to `cap`.
+ * A submission of the window server's (`window_server`) or the presenter's copy is done, `begin` to `end`, having run
+ * at `ran_khz`: the speed from `level` on. One given within three quarters of a refresh of a frame's first belongs to
+ * that frame; a later one of the window server's begins the next. A frame too heavy for `level` raises it before it is
+ * complete.
  */
 static inline unsigned
-adreno_dcvs_wake(struct adreno_dcvs_deadline *st, unsigned level, unsigned top, unsigned cap, bool touch, uint64_t now)
+adreno_dcvs_done(struct adreno_dcvs_deadline *st, bool window_server, uint64_t given, uint64_t begin, uint64_t end,
+    uint32_t ran_khz, unsigned level, unsigned top, const uint32_t *khz, uint64_t now)
 {
-	unsigned want = st->last_needed >= 1 ? st->last_needed : 1;
+	unsigned want;
 
-	if (top < 1) {
-		return 1;
+	level = adreno_dcvs_within(level, top);
+	if (begin == 0 || end <= begin) {
+		return level;                   /* (given up in a recovery: it says nothing) */
 	}
-	if (cap < 1) {
-		cap = 1;
+	if (given == 0 || given > begin) {
+		given = begin;                  /* (the two counters do not agree: its wait is not known) */
 	}
-	if (cap > top) {
-		cap = top;
+	if (window_server && st->open && (given < st->given || given - st->given >= ADRENO_DCVS_PERIOD * 3 / 4)) {
+		level = adreno_dcvs_frame(st, level, top, khz, now);
 	}
-	if (want > top) {
-		want = top;
-	}
-	if (touch) {
-		unsigned floor = adreno_dcvs_bg_cap(top);
-
-		if (want < top) {
-			want++;
+	if (!st->open) {
+		if (!window_server) {
+			return level;
 		}
-		if (want < floor) {
-			want = floor;
-		}
+		st->open = true;
+		st->given = given;
+		st->end = 0;
+		st->cycles = 0;
+	} else if (!window_server && (given < st->given || given - st->given >= ADRENO_DCVS_PERIOD)) {
+		return level;
 	}
-	if (want < level && level <= top) {
-		want = level;
+	st->cycles += (end - begin) * 10 / 192 * ran_khz;
+	st->end = window_server && end > st->end ? end : st->end;
+	st->seen_ns = st->last_frame_ns = now;
+	want = adreno_dcvs_speed_for(st->cycles, ADRENO_DCVS_BUDGET_US, khz, top);
+	if (want > level) {
+		st->peak_cycles = st->cycles > st->peak_cycles ? st->cycles : st->peak_cycles;
+		st->last_needed = want;
+		st->room_frames = 0;
+		return want;
 	}
-	st->headroom_frames = 0;
-	st->last_load_ns = now;
-	return want > cap ? cap : want;
+	return level;
 }
 
 /*
- * Periodic 50 ms tick for the deadline policy:
- * - While the window server is actively presenting frames (`now - last_frame_ns < ADRENO_DCVS_WS_ACTIVE_NS`),
- *   frame events drive the clock; the tick only enforces `cap` (and bumps up if the GPU is near-saturated).
- * - Otherwise (idle screen, 10 fps wallpaper between frames, or background work), background load is capped at
- *   `adreno_dcvs_bg_cap(top)` unless `app_fullscreen` is true, and idle periods step down one speed every 200 ms.
+ * A submission after a pause: the window server's own pause for its frames, everybody's (`rested`) for a program's.
+ * `touched`: a finger was on the screen a moment ago.
  */
 static inline unsigned
-adreno_dcvs_deadline_tick(struct adreno_dcvs_deadline *st, unsigned level, unsigned top, unsigned cap,
-    bool busy_valid, unsigned busy_pct, bool pending, bool recent, bool app_fullscreen, uint64_t now)
+adreno_dcvs_wake(const struct adreno_dcvs_deadline *st, bool window_server, bool rested, bool touched, unsigned level,
+    unsigned top, uint64_t now)
 {
-	unsigned cur = level < 1 ? 1 : level > top ? top : level;
-	unsigned want = cur;
-	bool ws_active = st->last_frame_ns != 0 && now >= st->last_frame_ns &&
-	    (now - st->last_frame_ns) < ADRENO_DCVS_WS_ACTIVE_NS;
+	unsigned want = level;
 
-	if (top < 1) {
-		return 1;
-	}
-	if (cap < 1) {
-		cap = 1;
-	}
-	if (cap > top) {
-		cap = top;
-	}
-	if (ws_active) {
-		if (busy_valid && busy_pct >= 85 && cur < top) {
-			want = cur + 1;
-			st->last_load_ns = now;
+	if (window_server && !adreno_dcvs_drawing(st, now)) {
+		want = st->last_needed;
+		if (touched) {
+			want = want + 1 > adreno_dcvs_middle(top) ? want + 1 : adreno_dcvs_middle(top);
 		}
-		return want > cap ? cap : want;
+	} else if (!window_server && rested) {
+		want = st->load_needed < adreno_dcvs_middle(top) ? st->load_needed : adreno_dcvs_middle(top);
 	}
+	return adreno_dcvs_within(want > level ? want : level, top);
+}
 
-	/* Window server is quiet: handle background / full-screen app load or idle decay. */
-	unsigned eff_cap = app_fullscreen ? cap : (adreno_dcvs_bg_cap(top) < cap ? adreno_dcvs_bg_cap(top) : cap);
+/* The look every 50 ms, once what is done has been added up: the load of everybody, and the speeds down of a rest. */
+static inline unsigned
+adreno_dcvs_look(struct adreno_dcvs_deadline *st, unsigned level, unsigned top, const uint32_t *khz, bool busy_valid,
+    unsigned busy_pct, bool pending, bool recent, uint64_t now)
+{
+	unsigned limit = adreno_dcvs_app(st, now) ? adreno_dcvs_within(top, top) : adreno_dcvs_middle(top), need;
 
+	level = adreno_dcvs_within(level, top);
+	if (st->open && now - st->seen_ns >= ADRENO_DCVS_PERIOD_NS) {
+		level = adreno_dcvs_frame(st, level, top, khz, now);    /* (nothing more came: that was all of it) */
+	}
 	if (busy_valid) {
-		if (busy_pct >= 70) {
-			want = cur < eff_cap ? cur + 1 : eff_cap;
-			st->last_load_ns = now;
-		} else if (busy_pct >= 30) {
-			want = cur > eff_cap ? eff_cap : cur;
-			st->last_load_ns = now;
-		} else if (now >= st->last_load_ns && now - st->last_load_ns >= ADRENO_DCVS_IDLE_NS) {
-			want = cur > 1 ? cur - 1 : 1;
-			st->last_load_ns = now;
-			st->peak_cycles /= 2;
-		}
+		need = adreno_dcvs_speed_for((uint64_t)busy_pct * khz[level - 1], ADRENO_DCVS_LOAD_PCT, khz, top);
 	} else {
-		if (pending) {
-			want = eff_cap;
-			st->last_load_ns = now;
-		} else if (recent) {
-			want = cur > eff_cap ? eff_cap : cur;
-			st->last_load_ns = now;
-		} else if (now >= st->last_load_ns && now - st->last_load_ns >= ADRENO_DCVS_IDLE_NS) {
-			want = cur > 1 ? cur - 1 : 1;
-			st->last_load_ns = now;
-			st->peak_cycles /= 2;
-		}
+		need = pending ? top : recent ? level : 1;
 	}
-	if (want < 1) {
-		want = 1;
+	need = need > limit ? limit : need;
+	st->load_level = need;
+	if (busy_valid ? busy_pct >= 20 : pending) {
+		st->load_needed = need;
 	}
-	return want > cap ? cap : want;
+	if (need >= level) {
+		st->last_load_ns = now;
+		return need;
+	}
+	if (adreno_dcvs_drawing(st, now)) {
+		st->last_load_ns = now;
+		return level;                   /* (down is for its frames to say) */
+	}
+	if (now - st->last_load_ns >= ADRENO_DCVS_IDLE_NS) {
+		st->last_load_ns = now;
+		return level - 1;
+	}
+	return level;
 }
 
 #endif

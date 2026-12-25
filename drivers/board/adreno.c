@@ -4147,6 +4147,8 @@ hakios_adreno_quiesce(void)
 static bool gpu_kept;
 static bool dcvs_running;               /* gpu-dcvs: the speed follows the load (hakios_gpu_dcvs_start() below) */
 static void gpu_dcvs_submitted(void);
+static void gpu_dcvs_done(const struct adreno_sent *sent, uint64_t begin, uint64_t end);
+static void gpu_dcvs_sent(uint32_t who);
 static void gpu_dcvs_stop(void);
 static uint32_t gpu_fence;              /* the number of the last submission */
 static uint32_t gpu_timed;              /* ... of the last whose times have been added up */
@@ -4807,6 +4809,7 @@ hakios_gpu_sent_by(uint32_t fence, uint32_t who)
 {
 	if (fence != 0 && gpu_sent[fence % GPU_TIMES].fence == fence) {
 		gpu_sent[fence % GPU_TIMES].who = who;
+		gpu_dcvs_sent(who);
 	}
 }
 
@@ -4826,6 +4829,9 @@ gpu_times(void)
 		uint32_t slot = ++gpu_timed % GPU_TIMES;
 
 		adreno_usage_done(&gpu_ws, gpu_sent, times, GPU_TIMES, gpu_timed);
+		if (gpu_sent[slot].fence == gpu_timed) {
+			gpu_dcvs_done(&gpu_sent[slot], times[2 * slot], times[2 * slot + 1]);
+		}
 		if (gpu_timed != 0 && times[2 * slot + 1] > times[2 * slot]) {
 			static const uint32_t under[6] = { 1920, 4800, 9600, 19200, 38400, 76800 };     /* (19.2 ticks a microsecond) */
 			uint64_t ticks = times[2 * slot + 1] - times[2 * slot];
@@ -5488,8 +5494,12 @@ static uint8_t dcvs_bus[5];
 static bool dcvs_has_bus;
 static uint64_t dcvs_last_load, dcvs_last_submit, dcvs_last_tick;
 static uint64_t dcvs_ms_at[6];          /* time spent at each speed, in ns (by the worker's ticks) */
-static struct adreno_dcvs_deadline dcvs_deadline;
+static struct adreno_dcvs_deadline dcvs_deadline;       /* kern.hakios.gpu_dcvs_policy=1's */
 static uint32_t dcvs_khz[15];
+static unsigned dcvs_want;              /* the speed the frames done since ask for, not asked of the GMU yet (0: none) */
+static bool dcvs_rested;                /* the submission being given is the first in 200 ms */
+static uint32_t dcvs_app_fence;         /* the newest program's picture counted (hakios_gpu_app_frame()) */
+extern uint64_t hakios_cpufreq_touch_at(void) __attribute__((weak));    /* board/cpufreq.c */
 static uint32_t dcvs_votes, dcvs_rejected;
 static uint64_t busy_previous, busy_sample_ns;
 static bool busy_valid;
@@ -5633,6 +5643,7 @@ gpu_dcvs_counters_start(void)
 {
 	busy_valid = false;
 	busy_sample_ns = 0;
+	dcvs_want = 0;
 	if (!dcvs_running) {
 		return;
 	}
@@ -5710,9 +5721,11 @@ gpu_dcvs_tick(void)
 	}
 	if (dcvs_auto) {
 		if (hakios_gpu_dcvs_policy != 0) {
-			target = adreno_dcvs_deadline_tick(&dcvs_deadline, core_speed, dcvs_top, dcvs_ceiling(),
-			    busy_valid, busy_pct, !hakios_gpu_done(gpu_fence),
-			    now - dcvs_last_submit < ADRENO_DCVS_IDLE_NS, false, now);
+			gpu_times();
+			target = adreno_dcvs_look(&dcvs_deadline, dcvs_want != 0 ? dcvs_want : core_speed, dcvs_top, dcvs_khz,
+			    busy_valid, busy_pct, !hakios_gpu_done(gpu_fence), now - dcvs_last_submit < ADRENO_DCVS_IDLE_NS, now);
+			dcvs_want = 0;
+			target = MIN(target, dcvs_ceiling());
 		} else {
 			target = adreno_dcvs_target(core_speed, dcvs_top, dcvs_ceiling(), busy_valid, busy_pct,
 			    !hakios_gpu_done(gpu_fence), now - dcvs_last_submit < ADRENO_DCVS_IDLE_NS, now, &dcvs_last_load);
@@ -5727,7 +5740,8 @@ gpu_dcvs_tick(void)
 	return core_speed == 1 && now - dcvs_last_submit >= 1000000000ull ? 250 : 50;
 }
 
-/* A submission is about to be put in the ring (the lock held): after 200 ms without one, wake at target speed. */
+/* A submission is about to be put in the ring (the lock held): after 200 ms without one, the fastest allowed now. (The
+ * frame-deadline policy asks once it is given, by whose it is: gpu_dcvs_sent().) */
 static void
 gpu_dcvs_submitted(void)
 {
@@ -5737,10 +5751,9 @@ gpu_dcvs_submitted(void)
 		return;
 	}
 	now = dcvs_ns();
-	if (now - dcvs_last_submit >= ADRENO_DCVS_IDLE_NS) {
-		if (hakios_gpu_dcvs_policy != 0) {
-			gpu_vote(adreno_dcvs_wake(&dcvs_deadline, core_speed, dcvs_top, dcvs_ceiling(), false, now));
-		} else {
+	dcvs_rested = now - dcvs_last_submit >= ADRENO_DCVS_IDLE_NS;
+	if (dcvs_rested) {
+		if (hakios_gpu_dcvs_policy == 0) {
 			gpu_vote(dcvs_ceiling());
 		}
 		dcvs_last_load = now;
@@ -5748,18 +5761,56 @@ gpu_dcvs_submitted(void)
 	dcvs_last_submit = now;
 }
 
-/* Called from BoardGPU.cpp (with gGPULock held) when a window-server GPU submission finishes. */
-void
-hakios_gpu_dcvs_frame(uint32_t gpu_us, uint32_t period_us, bool late)
+static bool
+dcvs_by_deadline(void)
 {
-	unsigned target;
+	return hakios_gpu_dcvs_policy != 0 && dcvs_running && !dcvs_failed && dcvs_auto;
+}
 
-	if (!dcvs_running || dcvs_failed || !dcvs_auto || hakios_gpu_dcvs_policy == 0) {
+/* A submission's times are in (gpu_times()): what it asks for is kept until a place where the GMU may be asked. */
+static void
+gpu_dcvs_done(const struct adreno_sent *sent, uint64_t begin, uint64_t end)
+{
+	if (dcvs_by_deadline() && sent->who != ADRENO_SENT_PROGRAM) {
+		dcvs_want = adreno_dcvs_done(&dcvs_deadline, sent->who == ADRENO_SENT_WINDOW_SERVER, sent->given, begin, end,
+		    sent->khz, dcvs_want != 0 ? dcvs_want : core_speed, dcvs_top, dcvs_khz, dcvs_ns());
+	}
+}
+
+/* A submission of `who`'s is in the ring: the speed for what is done by now, and for this one if it ends a pause. */
+static void
+gpu_dcvs_sent(uint32_t who)
+{
+	unsigned level = dcvs_want != 0 ? dcvs_want : core_speed;
+	uint64_t now, touch = 0;
+
+	dcvs_want = 0;
+	if (!dcvs_by_deadline()) {
 		return;
 	}
-	target = adreno_dcvs_frame(&dcvs_deadline, core_speed, dcvs_top, dcvs_ceiling(),
-	    dcvs_khz, gpu_us, period_us, 0, late, dcvs_ns());
-	gpu_vote(target);
+	now = dcvs_ns();
+	if (hakios_cpufreq_touch_at != NULL) {
+		absolutetime_to_nanoseconds(hakios_cpufreq_touch_at(), &touch);
+	}
+	level = adreno_dcvs_wake(&dcvs_deadline, who == ADRENO_SENT_WINDOW_SERVER, dcvs_rested,
+	    touch != 0 && now - touch < 500000000ull, level, dcvs_top, now);
+	gpu_vote(MIN(level, dcvs_ceiling()));
+}
+
+/*
+ * A surface about the size of the screen is shown, or read by the window server, that submission `fence` drew last: a
+ * program's frame, if that was a program's and has not been counted yet. With the GPU's lock held.
+ */
+void
+hakios_gpu_app_frame(uint32_t fence)
+{
+	const struct adreno_sent *sent = &gpu_sent[fence % GPU_TIMES];
+
+	if (dcvs_by_deadline() && fence != 0 && (int32_t)(fence - dcvs_app_fence) > 0 && sent->fence == fence &&
+	    sent->who == ADRENO_SENT_PROGRAM) {
+		dcvs_app_fence = fence;
+		adreno_dcvs_app_frame(&dcvs_deadline, dcvs_ns());
+	}
 }
 
 /* The run ends (hakios_gpu_stop(), the worker already stopped): the counter off; the GMU's slumber follows. */
@@ -5849,8 +5900,9 @@ hakios_gpu_dcvs_line(char *line, size_t size)
 		if (at > 0 && line[at - 1] == '\n') {
 			at--;
 		}
-		snprintf(line + at, size - at, " soc %u step %u of %u test %d\n", dcvs_soc, dcvs_soc_step, dcvs_soc_most,
-		    gpu_temp_test);
+		snprintf(line + at, size - at, " soc %u step %u of %u test %d policy %u needed %u load %u app %d\n", dcvs_soc,
+		    dcvs_soc_step, dcvs_soc_most, gpu_temp_test, hakios_gpu_dcvs_policy, dcvs_deadline.last_needed,
+		    dcvs_deadline.load_level, adreno_dcvs_app(&dcvs_deadline, dcvs_ns()));
 	}
 }
 
@@ -6139,7 +6191,8 @@ gpu_runtime_resume(void)
 		dcvs_cap = adreno_thermal_cap(dcvs_cap, dcvs_top, dcvs_temps_valid, mc[0], mc[1]);
 		dcvs_soc_look();
 		cap = dcvs_ceiling();
-		target = dcvs_auto ? cap : (dcvs_manual < cap ? dcvs_manual : cap);
+		target = !dcvs_auto ? dcvs_manual : hakios_gpu_dcvs_policy != 0 ? dcvs_deadline.last_needed : cap;
+		target = target < cap ? target : cap;
 		gpu_vote(target);
 		if (dcvs_failed) {
 			goto failed;

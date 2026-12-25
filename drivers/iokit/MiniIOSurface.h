@@ -236,6 +236,8 @@ void            MiniIOSurfaceLockReport(uint64_t * syncs, uint64_t * waits, uint
 void            MiniIOSurfaceClearKept(void);
 /* Wait, for so many milliseconds at most, until the GPU is done with a surface's pixels (BoardGPU.cpp). */
 bool            MiniIOSurfaceDrawn(MiniIOSurface * surface, uint64_t milliseconds);
+/* The display's driver is about to show SURFACE, on a display of so many pixels: for the GPU's speed (BoardGPU.cpp). */
+void            hakiosGPUShowing(const MiniIOSurface * surface, uint32_t pixels);
 /*
  * Before the kernel reads a surface's pixels on the processors (the display's processor path, its recording): what this
  * processor's cache holds of them, out, if the GPU has drawn into them since the kernel last did so. BoardGPU.cpp pushes a

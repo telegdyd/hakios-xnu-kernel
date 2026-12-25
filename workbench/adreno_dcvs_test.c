@@ -102,112 +102,176 @@ main(void)
 	assert(adreno_busy_pct(1000, 0, 1000000001) == -1);
 	assert(adreno_busy_pct(0, 0, 50000000) == 0);
 
-	/* --- C1 frame-deadline policy (5-speed and 12-speed tables) --- */
+	/* --- the frame-deadline policy: a phone of `top` speeds, its GPU taking cycles / kHz for each submission --- */
 	{
 		static const uint32_t khz5[5] = { 220000, 317000, 492000, 640000, 818000 };
 		static const uint32_t khz12[12] = {
-			220000, 285000, 317000, 350000, 421000, 492000,
-			545000, 599000, 640000, 734000, 791000, 818000
+			220000, 285000, 317000, 350000, 421000, 492000, 545000, 599000, 640000, 734000, 791000, 818000
 		};
+		const uint64_t light = 1856000000ull;           /* 2.9 ms at 640 MHz */
 		struct adreno_dcvs_deadline st;
-		uint64_t t = 1000000000ull;
-		unsigned lvl;
+		uint64_t t;                                     /* microseconds; the counter's ticks and ns come from it */
+		unsigned level, lowest, highest;
 
-		/* 1. Steady 120 Hz light UI (2.9 ms at 640 MHz = 1.856e9 cycles -> fits 5.55 ms at 350 MHz on 12-speed) */
+#define TICKS(us)       ((us) * 192ull / 10)
+#define NS(us)          ((us) * 1000ull)
+/* one submission given at `at`, begun `wait` later, seen done `seen` after its end */
+#define DONE(ws, at, wait, work, khz, top, seen) \
+		(level = adreno_dcvs_done(&st, ws, TICKS(at), TICKS((at) + (wait)), \
+		    TICKS((at) + (wait) + (work) / (khz)[level - 1]), (khz)[level - 1], level, top, khz, \
+		    NS((at) + (wait) + (work) / (khz)[level - 1] + (seen))))
+
+		/* 120 Hz, light: 492 of five speeds (3.8 ms; 317 MHz's 5.9 are too many), 421 of twelve (4.4 ms) */
 		adreno_dcvs_deadline_init(&st, 4);
-		lvl = 4; /* 640 MHz on 5-speed */
-		for (unsigned f = 0; f < 30; f++) {
-			/* simulate constant GPU work (~1.856e9 cycles) scaled by current speed */
-			uint32_t gpu_us = (uint32_t)(1856000000ull / khz5[lvl - 1]);
-			t += 8333333ull;
-			lvl = adreno_dcvs_frame(&st, lvl, 5, 5, khz5, gpu_us, 8333, 5500, false, t);
+		for (level = 4, t = 1000000; t < 2000000; t += 8333) {
+			DONE(true, t, 10, light, khz5, 5, 0);
 		}
-		/* 1.856e9 / 492000 = 3772 us <= 5500*0.85=4675 us; 1.856e9 / 317000 = 5854 us > 5500 -> settles at level 3 (492 MHz) */
-		assert(lvl == 3);
-
-		/* Same workload on 12-speed table: 1.856e9 / 421000 = 4408 us <= 4675 us -> settles at level 5 (421 MHz) or 4 (350 MHz) */
-		adreno_dcvs_deadline_init(&st, 9);
-		lvl = 9; /* 640 MHz on 12-speed */
-		for (unsigned f = 0; f < 60; f++) {
-			uint32_t gpu_us = (uint32_t)(1856000000ull / khz12[lvl - 1]);
-			t += 8333333ull;
-			lvl = adreno_dcvs_frame(&st, lvl, 12, 12, khz12, gpu_us, 8333, 5500, false, t);
+		assert(level == 3 && st.last_needed == 3);
+		adreno_dcvs_deadline_init(&st, 12);
+		for (level = 12, t = 1000000; t < 3000000; t += 8333) {
+			DONE(true, t, 10, light, khz12, 12, 0);
 		}
-		assert(lvl == 5); /* 421 MHz: 4.4 ms < 4.675 ms margin; 350 MHz would be 5.3 ms > 4.675 ms margin */
+		assert(level == 5 && st.last_needed == 5);
 
-		/* 2. Sudden burst / heavy Control Center frame (10 ms at 492 MHz) raises speed at once */
+		/* the same frame in two submissions and the presenter's copy: one frame, one sum; the copy's end is not lateness */
+		adreno_dcvs_deadline_init(&st, 4);
+		for (level = 4, t = 1000000; t < 2000000; t += 8333) {
+			DONE(true, t, 10, light / 2, khz5, 5, 0);
+			DONE(true, t + 2500, 10, light / 4, khz5, 5, 0);
+			DONE(false, t + 8000, 10, light / 4, khz5, 5, 0);
+		}
+		assert(level == 3 && st.peak_cycles > light * 98 / 100 && st.peak_cycles <= light);
+
+		/* a wallpaper, ten light frames a second, seen done only when the next is given: the slowest speed throughout, and
+		 * from the fastest down to it in two seconds */
+		adreno_dcvs_deadline_init(&st, 1);
+		for (level = 1, t = 1000000; t < 5000000; t += 100000) {
+			DONE(true, t, 10, 330000000ull, khz5, 5, 98000);
+			assert(level == 1);
+			level = adreno_dcvs_look(&st, level, 5, khz5, true, 2, false, true, NS(t + 99900));
+			assert(level == 1);
+		}
+		adreno_dcvs_deadline_init(&st, 5);
+		for (level = 5, t = 1000000; t < 3000000; t += 100000) {
+			DONE(true, t, 10, 330000000ull, khz5, 5, 98000);
+			level = adreno_dcvs_look(&st, level, 5, khz5, true, 2, false, true, NS(t + 99900));
+		}
+		assert(level == 1);
+
+		/* Control Center: 10 ms at 492 MHz, the speed up as soon as that work is seen, not when the next frame is complete */
 		adreno_dcvs_deadline_init(&st, 3);
-		t += 8333333ull;
-		lvl = adreno_dcvs_frame(&st, 3, 5, 5, khz5, 10000, 8333, 5500, true, t);
-		assert(lvl == 5); /* 4.92e9 cycles > 5500 * 640000 = 3.52e9 -> jumps to top */
+		level = 3, t = 1000000;
+		DONE(true, t, 10, 4920000000ull, khz5, 5, 0);
+		assert(level == 5);
 
-		/* 3. Late frame bumps at least one level even if gpu_us was small */
+		/* a light frame done 12 ms after it was given, behind another program's: one speed up; not for a wait in time */
 		adreno_dcvs_deadline_init(&st, 2);
-		t += 8333333ull;
-		lvl = adreno_dcvs_frame(&st, 2, 5, 5, khz5, 1000, 8333, 5500, true, t);
-		assert(lvl == 3);
+		level = 2, t = 1000000;
+		DONE(true, t, 11000, 317000000ull, khz5, 5, 0);
+		assert(level == 2);
+		DONE(true, t + 16666, 5000, 317000000ull, khz5, 5, 0);
+		assert(level == 3);
+		level = adreno_dcvs_look(&st, level, 5, khz5, true, 10, false, true, NS(t + 40000));
+		assert(level == 3);
 
-		/* 4. 10 fps idle wallpaper (light 1.5 ms frames every 100 ms): stays at speed 1, does not boost to top */
+		/* after a pause: what the frames last needed, not the fastest; one more, the middle at least, after a touch */
 		adreno_dcvs_deadline_init(&st, 1);
-		lvl = 1;
-		for (unsigned f = 0; f < 20; f++) {
-			t += 100000000ull;
-			lvl = adreno_dcvs_frame(&st, lvl, 5, 5, khz5, 1500, 8333, 5500, false, t);
-			assert(lvl == 1);
-			t += 50000000ull;
-			lvl = adreno_dcvs_deadline_tick(&st, lvl, 5, 5, true, 5, false, true, false, t);
-			assert(lvl == 1);
+		assert(adreno_dcvs_wake(&st, true, true, false, 1, 5, NS(1000000)) == 1);
+		assert(adreno_dcvs_wake(&st, true, true, true, 1, 5, NS(1000000)) == 3);
+		st.last_needed = 4, st.last_frame_ns = NS(1000000);
+		assert(adreno_dcvs_wake(&st, true, true, false, 1, 5, NS(1500000)) == 4);
+		assert(adreno_dcvs_wake(&st, true, true, true, 1, 5, NS(1500000)) == 5);
+		assert(adreno_dcvs_wake(&st, true, true, true, 1, 5, NS(1100000)) == 1);        /* (no pause) */
+		/* a program's: what load there last was, the middle at most */
+		assert(adreno_dcvs_wake(&st, false, true, true, 1, 5, NS(1500000)) == 1);
+		st.load_needed = 5;
+		assert(adreno_dcvs_wake(&st, false, true, false, 1, 5, NS(1500000)) == 3);
+		assert(adreno_dcvs_wake(&st, false, false, false, 1, 5, NS(1500000)) == 1);
+
+		/* work of programs nobody sees, the GPU full of it: the middle speed at most */
+		adreno_dcvs_deadline_init(&st, 1);
+		for (level = 1, t = 1000000; t < 2000000; t += 50000) {
+			level = adreno_dcvs_look(&st, level, 5, khz5, true, 100, true, true, NS(t));
+		}
+		assert(level == 3);
+		/* a game drawing the whole screen itself, no work of the window server's: up to the fastest */
+		for (; t < 3000000; t += 50000) {
+			for (unsigned f = 0; f < 3; f++) {
+				adreno_dcvs_app_frame(&st, NS(t + f * 16666));
+			}
+			level = adreno_dcvs_look(&st, level, 5, khz5, true, 100, true, true, NS(t + 49999));
+		}
+		assert(level == 5);
+		/* ... a light one, 4 ms at 492 MHz sixty times a second: no higher than its load asks */
+		for (; t < 6000000; t += 50000) {
+			unsigned busy = (unsigned)(4000ull * 492000 / khz5[level - 1] * 100 / 16666);
+
+			for (unsigned f = 0; f < 3; f++) {
+				adreno_dcvs_app_frame(&st, NS(t + f * 16666));
+			}
+			level = adreno_dcvs_look(&st, level, 5, khz5, true, busy, true, true, NS(t + 49999));
+		}
+		assert(level == 1);     /* (54 % busy at 220 MHz) */
+		/* ... it stops, and something behind goes on: down to the middle again */
+		for (; t < 8000000; t += 50000) {
+			level = adreno_dcvs_look(&st, level, 5, khz5, true, 100, true, true, NS(t));
+		}
+		assert(level == 3);
+		/* a picture now and then is no game */
+		for (unsigned f = 0; f < 20; f++, t += 150000) {
+			adreno_dcvs_app_frame(&st, NS(t));
+			assert(!adreno_dcvs_app(&st, NS(t)));
 		}
 
-		/* 5. Wake after pause: non-touch returns to last_needed (not top); touch bumps by 1 */
+		/* a game composed by the window server, whose own part is light: held where the load is served, no up and down */
+		adreno_dcvs_deadline_init(&st, 3);
+		lowest = 5, highest = 1;
+		for (level = 3, t = 1000000; t < 5000000; t += 50000) {
+			unsigned busy;
+
+			for (unsigned f = 0; f < 6; f++) {
+				DONE(true, t + f * 8333, 10, 317000000ull, khz5, 5, 0);
+				adreno_dcvs_app_frame(&st, NS(t + f * 8333));
+				if (t > 2000000) {
+					lowest = level < lowest ? level : lowest;
+					highest = level > highest ? level : highest;
+				}
+			}
+			busy = (unsigned)(5000ull * 640000 / khz5[level - 1] * 100 / 8333);    /* 5 ms of 8.3 at 640 MHz */
+			level = adreno_dcvs_look(&st, level, 5, khz5, true, busy > 100 ? 100 : busy, true, true, NS(t + 49999));
+		}
+		assert(lowest == 4 && highest == 4);
+
+		/* without the counter: queued work up to the limit, then down one each 200 ms */
+		adreno_dcvs_deadline_init(&st, 1);
+		assert(adreno_dcvs_look(&st, 1, 5, khz5, false, 0, true, true, NS(1000000)) == 3);
+		assert(adreno_dcvs_look(&st, 3, 5, khz5, false, 0, false, false, NS(1100000)) == 3);
+		assert(adreno_dcvs_look(&st, 3, 5, khz5, false, 0, false, false, NS(1200000)) == 2);
+		assert(adreno_dcvs_look(&st, 2, 5, khz5, false, 0, false, false, NS(1400000)) == 1);
+
+		/* a submission without times says nothing, nor do counters that do not agree say it was late */
 		adreno_dcvs_deadline_init(&st, 2);
-		st.last_needed = 2;
-		t += 500000000ull;
-		assert(adreno_dcvs_wake(&st, 1, 5, 5, false, t) == 2);
-		assert(adreno_dcvs_wake(&st, 1, 5, 5, true, t) == 3);
+		assert(adreno_dcvs_done(&st, true, 100, 0, 0, 317000, 2, 5, khz5, 1) == 2 && !st.open);
+		assert(adreno_dcvs_done(&st, true, TICKS(99000000), TICKS(1000), TICKS(2000), 317000, 2, 5, khz5, 1) == 2);
+		assert(adreno_dcvs_frame(&st, 2, 5, khz5, 2) == 2);
 
-		/* 6. Background work without WS frames is capped at middle speed; full-screen app can reach cap */
-		adreno_dcvs_deadline_init(&st, 1);
-		t += 500000000ull; /* WS quiet */
-		lvl = 1;
-		for (unsigned i = 0; i < 10; i++) {
-			t += 50000000ull;
-			lvl = adreno_dcvs_deadline_tick(&st, lvl, 5, 5, true, 90, true, true, false, t);
-		}
-		assert(lvl == 3); /* capped at bg_cap(5) = 3 (492 MHz) */
-		for (unsigned i = 0; i < 10; i++) {
-			t += 50000000ull;
-			lvl = adreno_dcvs_deadline_tick(&st, lvl, 5, 5, true, 90, true, true, true, t);
-		}
-		assert(lvl == 5); /* full-screen app allowed up to cap */
-
-		/* 7. Heat cap always respected across frame, wake, and tick */
-		assert(adreno_dcvs_frame(&st, 3, 5, 2, khz5, 10000, 8333, 5500, true, t) == 2);
-		assert(adreno_dcvs_wake(&st, 1, 5, 2, true, t) == 2);
-		assert(adreno_dcvs_deadline_tick(&st, 5, 5, 2, true, 95, true, true, true, t) == 2);
-
-		/* 8. No busy reading (busy_valid = false): pending -> bg_cap, idle -> steps down */
-		adreno_dcvs_deadline_init(&st, 1);
-		t += 500000000ull;
-		lvl = adreno_dcvs_deadline_tick(&st, 1, 5, 5, false, 0, true, true, false, t);
-		assert(lvl == 3);
-		t += 200000000ull;
-		lvl = adreno_dcvs_deadline_tick(&st, lvl, 5, 5, false, 0, false, false, false, t);
-		assert(lvl == 2);
-		t += 200000000ull;
-		lvl = adreno_dcvs_deadline_tick(&st, lvl, 5, 5, false, 0, false, false, false, t);
-		assert(lvl == 1);
-
-		/* 9. Exhaustive bounds check for 1..12 speeds */
+		/* whatever comes: 1 to top */
 		for (unsigned top = 1; top <= 12; top++) {
-			for (unsigned cap = 1; cap <= top; cap++) {
-				adreno_dcvs_deadline_init(&st, 1);
-				unsigned g1 = adreno_dcvs_frame(&st, 1, top, cap, khz12, 4000, 8333, 5500, false, t);
-				unsigned g2 = adreno_dcvs_wake(&st, 1, top, cap, true, t);
-				unsigned g3 = adreno_dcvs_deadline_tick(&st, top, top, cap, true, 80, true, true, false, t + 500000000ull);
-				assert(g1 >= 1 && g1 <= cap);
-				assert(g2 >= 1 && g2 <= cap);
-				assert(g3 >= 1 && g3 <= cap);
+			uint32_t random = top;
+
+			adreno_dcvs_deadline_init(&st, top);
+			for (level = 1, t = 1000000; t < 60000000; t += random % 40000) {
+				random = random * 1103515245u + 12345u;
+				if (random >> 30 == 0) {
+					adreno_dcvs_app_frame(&st, NS(t));
+				} else if (random >> 30 == 1) {
+					level = adreno_dcvs_look(&st, level, top, khz12, random >> 28 & 1, random % 101, random >> 27 & 1,
+					    random >> 26 & 1, NS(t));
+				} else {
+					DONE(random >> 29 & 1, t, random % 9000, random % 4000 * 1000000ull, khz12, top, random % 5000);
+					level = adreno_dcvs_wake(&st, random >> 28 & 1, random >> 27 & 1, random >> 26 & 1, level, top, NS(t + 20000));
+				}
+				assert(level >= 1 && level <= top && st.last_needed >= 1 && st.last_needed <= top);
 			}
 		}
 	}

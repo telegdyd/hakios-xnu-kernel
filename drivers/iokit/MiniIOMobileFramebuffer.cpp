@@ -4621,6 +4621,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 			fShown[slot].sid = s->sid;
 		}
 		fShown[slot].drawn = s->drawn;
+		hakiosGPUShowing(s, fWidth * fHeight);
 	}
 	if (fScanCount != 0 && fGraphics) {
 		pollFlipSettle();
