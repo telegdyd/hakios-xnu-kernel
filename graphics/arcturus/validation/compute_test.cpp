@@ -668,9 +668,21 @@ TEST(a_texture_dispatch_that_does_not_fit_is_refused_before_anything_reaches_the
         CHECK(cb->dispatch(k, groups, local, bind({}, {writeOnly.get()})));
         if (!cb->error().empty()) std::printf("       %s\n", cb->error().c_str());
     }
-    // a sampled texture with nothing at its index, or the wrong class or usage; the image at 0 is fine
-    CHECK(has(refused(r, texCopyLike(), bind({}, {u32.get()})), "tex_copy: no texture bound at index 1"));
-    CHECK(has(refused(r, texCopyLike(), bind({}, {u32.get(), nullptr})), "tex_copy: no texture bound at index 1"));
+    // a sampled texture with nothing at its index: the descriptor of none, all zeros (AppleCVAPhoto's kernels are given no
+    // person's mask where there is none)
+    for (const Bindings& b : {bind({}, {u32.get()}), bind({}, {u32.get(), nullptr})}) {
+        const uint32_t groups[3] = {8, 4, 1}, local[3] = {8, 8, 1};
+        auto cb = r.queue->commandBuffer();
+        CHECK(cb->dispatch(texCopyLike(), groups, local, b));
+        CHECK(cb->error().empty());
+        cb->commit();
+        cb->waitUntilCompleted();
+        const auto s = r.fake->stats();
+        bool none = s.lastDispatch.tex.size() == 2;
+        for (uint32_t i = 0; none && i < 16; i++) none = s.lastDispatch.tex[1].dword[i] == 0;
+        CHECK(none);
+    }
+    // ... or the wrong class or usage; the image at 0 is fine
     CHECK(has(refused(r, texCopyLike(), bind({}, {u32.get(), f32.get()})), "texture 1 is R32Float (float); tex_copy reads it as texture2d<uint>"));
     {
         // (a read of a texture made without shader-read usage: served, as above)
@@ -696,7 +708,7 @@ TEST(a_texture_dispatch_that_does_not_fit_is_refused_before_anything_reaches_the
         k.numTextureSlots = 33;
         CHECK(has(refused(r, k, bind({}, {u32.get(), u32.get()})), "tex_copy names texture or sampler indices past 31: the tables hold 32"));
     }
-    CHECK_EQ(r.fake->stats().submits, 0u);
+    CHECK_EQ(r.fake->stats().submits, 2u);   // (the two with nothing at a sampled index)
 }
 
 // --- positive dispatches: the descriptors the fake reads back are the textures' ----------------------------------------------
@@ -1097,7 +1109,11 @@ TEST(the_three_texture_kernels_compiled_in_process_dispatch_on_the_fake) {
     if (!s.lastDispatch.samp.empty()) CHECK_EQ(s.lastDispatch.samp[0].dword[0], 0x920u);
     CHECK_EQ(s.dispatches, 3u);
     // the refusals hold for the real kernels too
-    CHECK(has(refused(r, copy->kernel, bind({}, {out.get()})), "tex_copy: no texture bound at index 1"));
+    {
+        const uint32_t groups[3] = {8, 4, 1}, local[3] = {8, 8, 1};
+        auto cb = r.queue->commandBuffer();
+        CHECK(cb->dispatch(copy->kernel, groups, local, bind({}, {out.get()})));   // (nothing at 1)
+    }
     CHECK(has(refused(r, sample->kernel, bind({Binding{result.get(), 0}}, {rgba.get()})), "tex_sample_gid: no sampler bound at index 0"));
     {
         const uint32_t g[3] = {8, 4, 1}, l[3] = {8, 8, 1};   // no shader-write usage asked for (above)
@@ -1409,4 +1425,76 @@ TEST(a_dispatch_samples_a_compressed_render_target_and_stores_into_none) {
     copy.textures[0].element = kElemFloat;
     copy.textures[1].element = kElemFloat;
     CHECK(has(refused(r, copy, bind({}, {c.get(), rows.get()})), "tex_copy addresses texture 0 as an image, and it is compressed"));
+}
+
+// a grid cut anew: the same threads, waves full and compact; one that is so already, and one too small to matter, as they were
+TEST(a_grid_is_cut_into_compact_threadgroups) {
+    struct { uint32_t g[3], t[3]; bool changed; } cases[] = {
+        {{6, 1, 84}, {1, 32, 4}, true},      // Espresso's depthwise_convolution_3x3_no_multiplier: columns
+        {{6, 8, 42}, {4, 4, 2}, true},       // its 1x1 convolution: waves half empty
+        {{10, 8, 1}, {16, 16, 1}, false},    // AppleCVAPhoto's
+        {{1024, 1, 1}, {256, 1, 1}, false},  // a buffer's elements
+        {{7, 13, 1}, {1, 1, 1}, true},       // a thread a group
+        {{2, 1, 1}, {8, 4, 1}, false},
+        {{504, 378, 1}, {1, 1, 1}, true},    // a grid of threads no 32x32 divides (dispatchThreads:), CoreImage's
+        {{1511, 2017, 1}, {1, 1, 1}, false}, // ...and one nothing does: a thread a group
+    };
+    for (auto& c : cases) {
+        uint32_t g[3] = {c.g[0], c.g[1], c.g[2]}, t[3] = {c.t[0], c.t[1], c.t[2]};
+        CHECK_EQ(uint32_t(compute::regroup(g, t)), uint32_t(c.changed));
+        for (int i = 0; i < 3; i++) CHECK_EQ(g[i] * t[i], c.g[i] * c.t[i]);
+        CHECK(t[0] * t[1] * t[2] <= compute::kMaxLocalThreads);
+        if (!c.changed) CHECK(memcmp(t, c.t, sizeof(t)) == 0 && memcmp(g, c.g, sizeof(g)) == 0);
+        const uint32_t was = c.g[0] * c.g[1] * c.g[2] * ((c.t[0] * c.t[1] * c.t[2] + 63) / 64), now = g[0] * g[1] * g[2] * ((t[0] * t[1] * t[2] + 63) / 64);
+        CHECK(now <= was * 5 / 4);
+        std::printf("       %ux%ux%u of %ux%ux%u: %ux%ux%u of %ux%ux%u, %u waves for %u\n", c.g[0], c.g[1], c.g[2], c.t[0], c.t[1], c.t[2], g[0], g[1], g[2], t[0], t[1], t[2], now, was);
+    }
+    // z the kernel's own affair: its two slices a group stay, and x or y is what fills the wave
+    uint32_t g[3] = {6, 8, 42}, z[3] = {4, 4, 2};
+    CHECK(compute::regroup(g, z, 3));
+    CHECK_EQ(z[2], 2u);
+    CHECK_EQ(g[2], 42u);
+    CHECK_EQ(z[0] * z[1] * z[2] % 64, 0u);
+    CHECK_EQ(g[0] * z[0], 24u);
+    CHECK_EQ(g[1] * z[1], 32u);
+    std::printf("       6x8x42 of 4x4x2, z fixed: %ux%ux%u of %ux%ux%u\n", g[0], g[1], g[2], z[0], z[1], z[2]);
+    uint32_t all[3] = {6, 8, 42}, own[3] = {4, 4, 2};
+    CHECK(!compute::regroup(all, own, 0));
+}
+
+// kernels for long: handed over in pieces, each one the state of its own, in order, before what is committed behind them
+TEST(a_long_row_of_dispatches_is_handed_over_in_pieces) {
+    Rig r;
+    auto out = buffer(r, 4096, 0xcccccccc);
+    uint32_t c[4] = {0x5678, 0, 0, 0};
+    std::vector<int> order;
+    std::mutex m;
+    auto run = [&](int dispatches, int number) {
+        auto cb = r.queue->commandBuffer();
+        for (int i = 0; i < dispatches; i++) CHECK(cb->dispatch(kernels::fill_id, kGroups16, nullptr, {Binding{out.get(), 0}}, c));
+        cb->addCompletedHandler([&, number](CommandBuffer&) {
+            std::lock_guard<std::mutex> g(m);
+            order.push_back(number);
+        });
+        cb->commit();
+        return cb;
+    };
+    run(10, 0)->waitUntilCompleted();
+    const FakeGpu::Stats before = r.fake->stats();
+    CHECK_EQ(before.dispatches, 10u);
+    CHECK_EQ(before.submits, 1u);
+    r.queue->setCutEvery(3);
+    std::vector<std::shared_ptr<CommandBuffer>> all = {run(10, 1), run(1, 2), run(7, 3), run(3, 4)};
+    for (auto& cb : all) {
+        cb->waitUntilCompleted();
+        CHECK(cb->status() == CommandBuffer::kCompleted);
+        CHECK(cb->error().empty());
+    }
+    const FakeGpu::Stats after = r.fake->stats();
+    CHECK_EQ(after.faults, 0u);
+    CHECK_EQ(after.dispatches, 31u);
+    CHECK_EQ(after.submits - before.submits, 4u + 1u + 3u + 1u);
+    CHECK_EQ(order.size(), size_t(5));
+    for (int i = 0; i < int(order.size()); i++) CHECK_EQ(order[i], i);
+    CHECK(allWords(*out, 0xcccccccc));
 }

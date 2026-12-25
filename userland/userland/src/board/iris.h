@@ -19,7 +19,8 @@
  * input is the luma plane. input_uv is the interleaved chroma plane, or 0 when it follows
  * packed luma. A stride of 0 means the image width. color_info is HFI_PROP_SIGNAL_COLOR_INFO
  * (matrix | transfer << 8 | primaries << 16 | description present << 24 | full range << 25 |
- * video format << 26 | signal type present << 29), or 0 for no colour signalling.
+ * video format << 26 | signal type present << 29), or 0 for no colour signalling. size is width | height << 16, both even
+ * and of as many tiles as HAKIOS_IRIS_WIDTH by HAKIOS_IRIS_HEIGHT (0: that): a grid of a larger picture's tiles is all full.
  */
 struct hakios_iris_still {
 	uint64_t input;
@@ -32,7 +33,7 @@ struct hakios_iris_still {
 	uint32_t stride;
 	uint32_t stride_uv;
 	uint32_t color_info;
-	uint32_t reserved;
+	uint32_t size;
 };
 
 #define HAKIOS_IRIS_ENCODE_STILL _IOWR('I', 2, struct hakios_iris_still)

@@ -334,7 +334,12 @@ bool encodeAny(pm4::Stream& stream, const Kernel& k, const uint32_t groups[3], u
         for (uint32_t t = 0; t < numTex; t++) {
             if (k.textures[t].kind != kTexSampled) continue;
             const Texture* tex = nullptr;
-            if (k.textures[t].isNull && t < bindings.textures.size() && bindings.textures[t] != nullptr) {
+            const bool empty = t >= bindings.textures.size() || bindings.textures[t] == nullptr;
+            // Nothing bound at a slot the kernel samples: the zero descriptor stays, which reads as zeros and has no size, as
+            // turnip has it for Vulkan's nullDescriptor and as Apple's GPUs answer. Portrait's blur (AppleCVAPhoto) gives its
+            // kernels no person's mask where there is none, and they ask (is_null_texture); refused, nothing was blurred.
+            if (empty && !k.textures[t].isNull) continue;
+            if (k.textures[t].isNull && !empty) {
                 // the null texture's slot, bound by the dispatch (CommandBuffer::dispatchAny), read in whatever shape the
                 // kernel asks, as a draw reads it (render.cpp)
                 tex = bindings.textures[t];
@@ -527,7 +532,7 @@ bool encodeAny(pm4::Stream& stream, const Kernel& k, const uint32_t groups[3], u
                 if (k.samplerMask >> i & 1) nsamp = i + 1;
             nsamp = std::min(nsamp, 31u);
         }
-        uint32_t v[2] = {spCsConfig(nibo, k.numSamp, nsamp) | (stream.gen7() ? A6XX_SP_CS_CONFIG_BINDLESS_IBO : 0u), k.instrlen};   // SP_CS_CONFIG, SP_CS_INSTRLEN
+        uint32_t v[2] = {spCsConfig(nibo, k.numSamp, nsamp) | (stream.gen7() ? A6XX_SP_CS_CONFIG_BINDLESS_IBO | (k.bindlessTex ? A6XX_SP_CS_CONFIG_BINDLESS_TEX : 0u) : 0u), k.instrlen};   // SP_CS_CONFIG, SP_CS_INSTRLEN
         gen7::registers(stream, REG_A6XX_SP_CS_CONFIG, v, 2);
     }
     reg(stream, REG_A6XX_SP_CS_CTRL_REG0,
@@ -723,6 +728,57 @@ bool encodeIndirect(pm4::Stream& stream, const Kernel& k, uint64_t indirect, con
     return encodeAny(stream, k, none, indirect, local, bindings, immediates, program, table, tableCpu, why, o);
 }
 
+namespace {
+// What a grid costs cut into threadgroups of LOCAL: its waves, each by the cache lines its 64 threads touch in a texture
+// whose rows are far apart (8 pixels of 8 bytes to a line) -- 8 of them, the least there can be, counting half
+double groupingCost(const uint64_t grid[3], const uint32_t local[3]) {
+    const uint32_t size = local[0] * local[1] * local[2];
+    const uint32_t wide = std::min(local[0], 64u), high = std::min(local[1], std::max(1u, 64 / wide)), deep = std::min(local[2], std::max(1u, 64 / (wide * high)));
+    const uint32_t lines = (wide + 7) / 8 * high * deep, fibers = wide * high * deep;
+    const double groups = double(grid[0] / local[0]) * double(grid[1] / local[1]) * double(grid[2] / local[2]);
+    return groups * ((size + 63) / 64) * (0.5 + 0.5 * std::max(1.0, lines * 64.0 / fibers / 8) * fibers / 64);
+}
+}  // namespace
+
+bool regroup(uint32_t groups[3], uint32_t threads[3], uint32_t axes) {
+    uint64_t grid[3];
+    for (int i = 0; i < 3; i++) {
+        if (groups[i] == 0 || threads[i] == 0 || threads[i] > kMaxLocalThreads) return false;
+        grid[i] = uint64_t(groups[i]) * threads[i];
+    }
+    if (uint64_t(threads[0]) * threads[1] * threads[2] > kMaxLocalThreads || grid[0] * grid[1] * grid[2] <= 64) return false;
+    uint32_t best[3] = {threads[0], threads[1], threads[2]};
+    const double was = groupingCost(grid, threads);
+    double least = was * 0.8;   // (not for a little)
+    bool changed = false;
+    const bool freeX = (axes & 1) != 0, freeY = (axes & 2) != 0, freeZ = (axes & 4) != 0;
+    const uint32_t mostX = freeX ? 64 : threads[0], mostY = freeY ? 64 : threads[1];
+    for (uint32_t x = freeX ? 1 : threads[0]; x <= mostX && x <= grid[0]; x++) {
+        if (grid[0] % x != 0) continue;
+        for (uint32_t y = freeY ? 1 : threads[1]; y <= mostY && y <= grid[1]; y++) {
+            if (grid[1] % y != 0 || x * y > 256) continue;
+            // (as many slices as fill a wave, where one's block does not)
+            uint32_t z = freeZ ? 1 : threads[2];
+            if (x * y * z > kMaxLocalThreads) continue;
+            for (uint32_t d = 2; freeZ && d * x * y <= 64 && d <= grid[2]; d++) {
+                if (grid[2] % d == 0) z = d;
+            }
+            const uint32_t local[3] = {x, y, z};
+            const double cost = groupingCost(grid, local);
+            if (cost < least) {
+                least = cost, changed = true;
+                best[0] = x, best[1] = y, best[2] = z;
+            }
+        }
+    }
+    if (!changed) return false;
+    for (int i = 0; i < 3; i++) {
+        threads[i] = best[i];
+        groups[i] = uint32_t(grid[i] / best[i]);
+    }
+    return true;
+}
+
 }  // namespace compute
 
 bool CommandBuffer::dispatch(const Kernel& k, const uint32_t groups[3], const uint32_t* local, const std::vector<Binding>& buffers,
@@ -758,7 +814,7 @@ bool CommandBuffer::dispatchAny(const Kernel& k, const uint32_t* groups, const B
     std::string why;
     const bool cheap = cheapBreaks() && options.prelude && options.tpState && options.invalidateCmd && options.invalidate &&
                        options.tail && options.tailRbDone && options.tailCacheFlush && !options.tailTimestampBit && options.postWfi;
-    if (cheap && !ensureHwInit(&why)) {
+    if (cheap && (!cutIfDue(&why) || !ensureHwInit(&why))) {
         return fail(why);
     }
     const uint64_t program = programAddress(k, &why);

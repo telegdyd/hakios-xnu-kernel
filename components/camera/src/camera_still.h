@@ -36,5 +36,16 @@ struct nv12_part {
 };
 bool nv12_scale(const struct nv12_part *from, uint8_t *luma, uint8_t *chroma, size_t stride, uint32_t width, uint32_t height,
     merge_each each);
+/*
+ * A part of a picture laid into it as it is, its first pixel at x, y (even), what lies outside of the width by height left
+ * out. Before right (below) of `left' (`top'), pixels of the picture, nothing of it is taken, and from there on it comes in
+ * over `soft' pixels, over what earlier parts have laid there; 0: it begins there.
+ */
+struct nv12_seam {
+	int32_t         x, y;
+	uint32_t        left, top, soft;
+};
+void nv12_lay(const struct nv12_part *part, const struct nv12_seam *at, uint8_t *luma, uint8_t *chroma, size_t stride,
+    uint32_t width, uint32_t height, merge_each each);
 
 #endif

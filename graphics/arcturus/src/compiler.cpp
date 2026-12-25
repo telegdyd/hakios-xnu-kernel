@@ -387,6 +387,7 @@ struct Translation {
     uint8_t fbTargets[kMaxTextureSlots] = {};   // lowerFbRead's slots: n + 1 where colour attachment n is read
     uint32_t fbSamples = 1;               // the samples of the targets those slots read (compileStage's FB_SAMPLES)
     uint8_t uboBuffer[32] = {};           // packUbos: Kernel::uboBuffer
+    bool buffersAsTextures = false;       // readOnlyBuffers: Kernel::bindlessTex
     Translation() = default;
     Translation(const Translation&) = delete;
     Translation& operator=(const Translation&) = delete;
@@ -571,14 +572,16 @@ bool scratchToRegisters(nir_shader* nir) {
 // offsets and weights into scratch and reads three of them back each turn of its loop, the texture coordinates waiting
 // on them: 3.1-5.3 ms for 77x184 to 184x125 pixels on the phone, iconservicesagent's icons blocking the window server's
 // frames behind them on the GPU. Every access must be one dwords can serve: 32-bit components at a 4-byte alignment,
-// 64-bit ones as two dwords, an 8- or 16-bit scalar inside one dword (a store read, merged and written back); else the
-// scratch is left as it is. ARCTURUS_ENGINE_KEEP_SCRATCH=1: never (a bisect).
+// 64-bit ones as two dwords, 8- or 16-bit ones each inside one dword (a store read, merged and written back); else the
+// scratch is left as it is. With nothing but halves in it, it is an array of halves: MetalPerformanceShaders' Lanczos
+// upscaler sums four pixels in a half4[4], 6 of the 11 ms a frame of Portrait's blur took while that was private memory.
+// ARCTURUS_ENGINE_KEEP_SCRATCH=1: never (a bisect).
 bool scratchToLocal(nir_shader* nir) {
     if (nir->scratch_size == 0 || nir->scratch_size > 256 || getenv("ARCTURUS_ENGINE_KEEP_SCRATCH") != nullptr) return false;
     nir_function_impl* entry = nir_shader_get_entrypoint(nir);
     if (entry == nullptr) return false;
     std::vector<nir_intrinsic_instr*> uses;
-    bool ok = true;
+    bool ok = true, halves = true;
     nir_foreach_function_impl(impl, nir) {
         nir_foreach_block(block, impl) {
             nir_foreach_instr(instr, block) {
@@ -591,38 +594,40 @@ bool scratchToLocal(nir_shader* nir) {
                 const unsigned comps = load ? in->def.num_components : in->src[0].ssa->num_components;
                 const unsigned align = nir_intrinsic_align(in);
                 if (bits == 32 || bits == 64) ok = ok && align >= 4;
-                else if (bits == 16) ok = ok && comps == 1 && align >= 2;
+                else if (bits == 16) ok = ok && align >= 2;
                 else if (bits == 8) ok = ok && comps == 1;
                 else ok = false;
+                halves = halves && bits == 16;
                 uses.push_back(in);
             }
         }
     }
     if (!ok || uses.empty()) return false;
-    const unsigned words = (nir->scratch_size + 3) / 4;
-    nir_variable* var = nir_local_variable_create(entry, glsl_array_type(glsl_uint_type(), words, 0), "hakios_scratch");
+    const unsigned words = halves ? (nir->scratch_size + 1) / 2 : (nir->scratch_size + 3) / 4;
+    nir_variable* var = nir_local_variable_create(entry, glsl_array_type(halves ? glsl_uint16_t_type() : glsl_uint_type(), words, 0), "hakios_scratch");
     nir_builder b = nir_builder_create(entry);
     for (nir_intrinsic_instr* in : uses) {
         b.cursor = nir_before_instr(&in->instr);
         const bool load = in->intrinsic == nir_intrinsic_load_scratch;
         nir_def* off = in->src[load ? 0 : 1].ssa;
         if (off->bit_size != 32) off = nir_u2u32(&b, off);
-        nir_def* word = nir_ushr_imm(&b, off, 2);
+        nir_def* word = nir_ushr_imm(&b, off, halves ? 1 : 2);
         auto at = [&](nir_def* index) { return nir_build_deref_array(&b, nir_build_deref_var(&b, var), index); };
         const unsigned bits = load ? in->def.bit_size : in->src[0].ssa->bit_size;
         const unsigned comps = load ? in->def.num_components : in->src[0].ssa->num_components;
         if (load) {
             nir_def* got[NIR_MAX_VEC_COMPONENTS];
             for (unsigned c = 0; c < comps; c++) {
-                if (bits == 32) {
+                if (bits == 32 || halves) {
                     got[c] = nir_load_deref(&b, at(nir_iadd_imm(&b, word, c)));
                 } else if (bits == 64) {
                     nir_def* lo = nir_load_deref(&b, at(nir_iadd_imm(&b, word, 2 * c)));
                     nir_def* hi = nir_load_deref(&b, at(nir_iadd_imm(&b, word, 2 * c + 1)));
                     got[c] = nir_pack_64_2x32_split(&b, lo, hi);
                 } else {
-                    nir_def* w = nir_load_deref(&b, at(word));
-                    nir_def* shift = nir_imul_imm(&b, nir_iand_imm(&b, off, 3), 8);
+                    nir_def* own = nir_iadd_imm(&b, off, c * bits / 8);
+                    nir_def* w = nir_load_deref(&b, at(nir_ushr_imm(&b, own, 2)));
+                    nir_def* shift = nir_imul_imm(&b, nir_iand_imm(&b, own, 3), 8);
                     got[c] = nir_u2uN(&b, nir_ushr(&b, w, shift), bits);
                 }
             }
@@ -633,14 +638,15 @@ bool scratchToLocal(nir_shader* nir) {
             for (unsigned c = 0; c < comps; c++) {
                 if (!((mask >> c) & 1)) continue;
                 nir_def* v = nir_channel(&b, value, c);
-                if (bits == 32) {
+                if (bits == 32 || halves) {
                     nir_store_deref(&b, at(nir_iadd_imm(&b, word, c)), v, 1);
                 } else if (bits == 64) {
                     nir_store_deref(&b, at(nir_iadd_imm(&b, word, 2 * c)), nir_unpack_64_2x32_split_x(&b, v), 1);
                     nir_store_deref(&b, at(nir_iadd_imm(&b, word, 2 * c + 1)), nir_unpack_64_2x32_split_y(&b, v), 1);
                 } else {
-                    nir_deref_instr* d = at(word);
-                    nir_def* shift = nir_imul_imm(&b, nir_iand_imm(&b, off, 3), 8);
+                    nir_def* own = nir_iadd_imm(&b, off, c * bits / 8);
+                    nir_deref_instr* d = at(nir_ushr_imm(&b, own, 2));
+                    nir_def* shift = nir_imul_imm(&b, nir_iand_imm(&b, own, 3), 8);
                     nir_def* keep = nir_inot(&b, nir_ishl(&b, nir_imm_int(&b, int((1u << bits) - 1)), shift));
                     nir_def* w = nir_iand(&b, nir_load_deref(&b, d), keep);
                     nir_store_deref(&b, d, nir_ior(&b, w, nir_ishl(&b, nir_u2u32(&b, v), shift)), 1);
@@ -1277,6 +1283,145 @@ bool usesSubgroup(nir_shader* nir) {
     return false;
 }
 
+// CompiledKernel::freeAxes. Many kernels are given their threadgroup's number, its size and their place in it, and make their
+// place in the grid of those (MetalPerformanceShaders' convolutions do): that sum is the same however the grid is cut, as
+// long as nothing else is done with its parts. Looked for on a copy, each component by itself. vote_ieq and vote_feq (Metal's
+// simd_is_uniform) are no matter: whoever asks whether those that run together hold the same is right with either answer.
+uint32_t freeAxesOf(nir_shader* original) {
+    enum Part : uint8_t { kNone, kLocal, kGroup, kSize, kCount, kCorner };   // (kCorner: the group's first thread, number times size)
+    struct What { uint8_t part = kNone, axis = 0; };
+    nir_shader* nir = nir_shader_clone(nullptr, original);
+    nir_lower_alu_to_scalar(nir, nullptr, nullptr);
+    nir_copy_prop(nir);
+    nir_opt_constant_folding(nir);
+    nir_opt_dce(nir);
+    uint32_t free = 7;
+    std::unordered_map<const nir_def*, std::array<What, 4>> parts;
+    auto of = [&](const nir_def* d, unsigned component) {
+        const auto it = parts.find(d);
+        return it != parts.end() && component < 4 ? it->second[component] : What{};
+    };
+    // (a use as anything but a part of the sum, of every component it takes)
+    auto spent = [&](nir_src* src) {
+        for (unsigned k = 0; k < src->ssa->num_components && k < 4; k++) {
+            const What w = of(src->ssa, k);
+            if (w.part != kNone) free &= ~(1u << w.axis);
+        }
+        return true;
+    };
+    auto all = [](Part part) {
+        std::array<What, 4> a{};
+        for (uint8_t k = 0; k < 3; k++) a[k] = What{part, k};
+        return a;
+    };
+    nir_foreach_function_impl(impl, nir) {
+        nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+                if (instr->type == nir_instr_type_intrinsic) {
+                    nir_intrinsic_instr* intr = nir_instr_as_intrinsic(instr);
+                    switch (intr->intrinsic) {
+                    case nir_intrinsic_load_local_invocation_id: parts[&intr->def] = all(kLocal); continue;
+                    case nir_intrinsic_load_workgroup_id: parts[&intr->def] = all(kGroup); continue;
+                    case nir_intrinsic_load_workgroup_size: parts[&intr->def] = all(kSize); continue;
+                    case nir_intrinsic_load_num_workgroups: parts[&intr->def] = all(kCount); continue;
+                    case nir_intrinsic_vote_ieq: case nir_intrinsic_vote_feq: continue;
+                    case nir_intrinsic_barrier:
+                        // (of threadgroup memory, which it has none of, and holding nobody up)
+                        if ((nir_intrinsic_memory_modes(intr) & ~nir_var_mem_shared) == 0 && nir_intrinsic_execution_scope(intr) <= SCOPE_SUBGROUP) continue;
+                        free = 0;
+                        continue;
+                    default: break;
+                    }
+                    const char* name = nir_intrinsic_infos[intr->intrinsic].name;
+                    for (const char* word : {"local_invocation", "workgroup", "shared", "barrier", "quad", "subgroup", "ballot", "vote", "shuffle",
+                                             "reduce", "scan", "read_invocation", "read_first_invocation", "elect", "rotate", "ddx", "ddy"}) {
+                        if (strstr(name, word) != nullptr) free = 0;
+                    }
+                } else if (instr->type == nir_instr_type_tex) {
+                    // (a sample with no level is of level 0 in a kernel; a derivative is of the quad a thread is in)
+                    if (nir_instr_as_tex(instr)->op == nir_texop_lod) free = 0;
+                } else if (instr->type == nir_instr_type_alu) {
+                    nir_alu_instr* alu = nir_instr_as_alu(instr);
+                    auto src = [&](unsigned k, unsigned channel = 0) { return of(alu->src[k].src.ssa, alu->src[k].swizzle[channel]); };
+                    const What a = src(0), b = nir_op_infos[alu->op].num_inputs > 1 ? src(1) : What{};
+                    switch (alu->op) {
+                    case nir_op_mov: case nir_op_u2u16: case nir_op_u2u32: case nir_op_i2i16: case nir_op_i2i32:
+                        parts[&alu->def] = {a, a, a, a};
+                        for (unsigned k = 0; k < alu->def.num_components && k < 4; k++) parts[&alu->def][k] = src(0, k);
+                        continue;
+                    case nir_op_vec2: case nir_op_vec3: case nir_op_vec4: {
+                        std::array<What, 4> made{};
+                        for (unsigned k = 0; k < alu->def.num_components; k++) made[k] = src(k);
+                        parts[&alu->def] = made;
+                        continue;
+                    }
+                    case nir_op_bcsel:
+                        // (a component taken by its number: the front end's extractelement)
+                        if (nir_src_is_const(alu->src[0].src)) {
+                            parts[&alu->def][0] = src(nir_src_comp_as_bool(alu->src[0].src, alu->src[0].swizzle[0]) ? 1 : 2);
+                            continue;
+                        }
+                        break;
+                    case nir_op_imul:
+                        if (a.axis == b.axis && ((a.part == kGroup && b.part == kSize) || (a.part == kSize && b.part == kGroup))) {
+                            parts[&alu->def][0] = What{kCorner, a.axis};
+                            continue;
+                        }
+                        if (a.axis == b.axis && ((a.part == kCount && b.part == kSize) || (a.part == kSize && b.part == kCount))) continue;   // the grid
+                        break;
+                    case nir_op_iadd:
+                        if (a.axis == b.axis && ((a.part == kCorner && b.part == kLocal) || (a.part == kLocal && b.part == kCorner))) continue;   // the place
+                        break;
+                    default:
+                        if (strncmp(nir_op_infos[alu->op].name, "fdd", 3) == 0) free = 0;
+                        break;
+                    }
+                    for (unsigned k = 0; k < nir_op_infos[alu->op].num_inputs; k++) {
+                        for (unsigned channel = 0; channel < nir_ssa_alu_instr_src_components(alu, k); channel++) {
+                            const What w = src(k, channel);
+                            if (w.part != kNone) free &= ~(1u << w.axis);
+                        }
+                    }
+                    continue;
+                }
+                nir_foreach_src(instr, [](nir_src* s, void* data) { return (*static_cast<decltype(spent)*>(data))(s); }, &spent);
+            }
+            if (nir_if* after = nir_block_get_following_if(block)) spent(&after->condition);
+        }
+    }
+    ralloc_free(nir);
+    return free;
+}
+
+// The device buffers of a kernel that writes none, by any way: nothing changes under it, so ir3 may read them as a texture
+// (isam), through the texture unit's own cache, where an ldib goes to the GPU's one second-level cache each time. A neural
+// network's convolution, whose threads all read the same weights, spent most of its time on those. (A texture made over the
+// memory of a buffer bound beside it is not looked for: Metal leaves what is read then open without a fence.)
+bool readOnlyBuffers(nir_shader* nir) {
+    std::vector<nir_intrinsic_instr*> loads;
+    nir_foreach_function_impl(impl, nir) {
+        nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+                if (instr->type != nir_instr_type_intrinsic) continue;
+                nir_intrinsic_instr* intr = nir_instr_as_intrinsic(instr);
+                if (intr->intrinsic == nir_intrinsic_load_ssbo) {
+                    loads.push_back(intr);
+                    continue;
+                }
+                const char* name = nir_intrinsic_infos[intr->intrinsic].name;
+                if (strstr(name, "store_ssbo") != nullptr || strstr(name, "ssbo_atomic") != nullptr || strstr(name, "store_global") != nullptr ||
+                    strstr(name, "global_atomic") != nullptr || strstr(name, "barrier") != nullptr) {
+                    return false;
+                }
+            }
+        }
+    }
+    for (nir_intrinsic_instr* intr : loads) {
+        nir_intrinsic_set_access(intr, gl_access_qualifier(nir_intrinsic_access(intr) | ACCESS_CAN_REORDER | ACCESS_NON_WRITEABLE));
+    }
+    return !loads.empty();
+}
+
 bool compileVariant(Translation& t, PassOrder order, std::string* why) {
     ir3_compiler* compiler = theCompiler();
     nir_shader* nir = t.nir;
@@ -1302,6 +1447,7 @@ bool compileVariant(Translation& t, PassOrder order, std::string* why) {
     // (every stage: a compute kernel's table is its dispatch's, the vertex and fragment stages' the draw's one 3D table,
     // SP_BINDLESS_BASE[0] -- render.cpp)
     if (compiler->gen >= 7) {
+        if (nir->info.stage == MESA_SHADER_COMPUTE && getenv("ARCTURUS_ENGINE_LDIB") == nullptr) t.buffersAsTextures = readOnlyBuffers(nir);
         unsigned numSsbos = nir->info.num_ssbos;
         nir_shader_intrinsics_pass(nir, lowerIboToBindless, nir_metadata_control_flow, &numSsbos);
     }
@@ -1471,6 +1617,7 @@ bool fillKernel(Translation& t, const KernelHome& out, uint32_t highestSampler, 
     k.maxReg = v->info.max_reg;
     k.maxHalfReg = v->info.max_half_reg;
     k.doubleThreadsize = v->info.double_threadsize;
+    k.bindlessTex = t.buffersAsTextures;   // (the variant's own bindless_tex is set by any bindless store as well)
     k.mergedRegs = v->mergedregs;
     k.earlyPreamble = v->early_preamble;
     k.branchstackHw = ir3_shader_branchstack_hw(v);
@@ -1730,6 +1877,8 @@ std::unique_ptr<CompiledKernel> compileAirOnce(const void* bitcode, size_t size,
     if (!walkTextures(t.nir, out->kernel, &highestSampler, why, &t.info)) return nullptr;
     if (!nullTextures(t, out->kernel, true, why)) return nullptr;
     if (!inlineSamplersOf(t, &out->inlineSamplers, why)) return nullptr;
+    out->usesSimdGroup = usesSubgroup(t.nir);
+    out->freeAxes = freeAxesOf(t.nir);   // (by what is left of the kernel, its constants known: not by what it declares)
     if (!compileVariant(t, PassOrder::kCompute, why)) return nullptr;
     KernelHome home{out->kernel, out->words, out->immediates, out->resources, out->name, out->listing};
     if (!fillKernel(t, home, highestSampler, why)) return nullptr;
@@ -2220,7 +2369,8 @@ void kernelCacheSave(const std::string& path, const CompiledKernel& k) {
     cacheResources(w, k.resources);
     cacheSamplers(w, k.inlineSamplers);
     for (uint32_t v : {k.threadgroupBytes, uint32_t(k.hasThreadgroupArg), k.threadgroupArgBase, k.imageblockDataSize, k.imageblockBase,
-                       k.numThreadgroupArgs, k.threadgroupBasesUbo})
+                       k.numThreadgroupArgs, k.threadgroupBasesUbo, uint32_t(k.usesSimdGroup),
+                       k.freeAxes})
         w.u32(v);
     w.u32(uint32_t(k.runtimeAddressBindings.size()));
     w.raw(k.runtimeAddressBindings.data(), k.runtimeAddressBindings.size() * 4);
@@ -2249,6 +2399,8 @@ std::unique_ptr<CompiledKernel> kernelCacheLoad(const std::string& path, bool tr
     k->imageblockBase = r.u32();
     k->numThreadgroupArgs = r.u32();
     k->threadgroupBasesUbo = r.u32();
+    k->usesSimdGroup = r.u32() != 0;
+    k->freeAxes = r.u32();
     k->runtimeAddressBindings.resize(r.count(4));
     r.raw(k->runtimeAddressBindings.data(), k->runtimeAddressBindings.size() * 4);
     k->name = r.str();

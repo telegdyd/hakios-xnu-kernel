@@ -1173,6 +1173,23 @@ TEST(a_kernel_packing_halves_into_bytes_compiles) {
     if (k == nullptr) std::printf("       %s\n", why.c_str());
 }
 
+// Whether a texture is there is the GPU's to say, by its size: tex_none asks it of a slot the program may leave empty
+// (Portrait's disparityMasks of the person's mask, which was taken for there)
+TEST(whether_a_texture_is_bound_is_asked_of_its_size) {
+    if (!hasCompiler()) {
+        std::printf("       (no compiler in this build: the null texture query did not run)\n");
+        return;
+    }
+    std::vector<uint8_t> bc = bitcodeOf("tex_none");
+    std::string why;
+    auto k = compileAir(bc.data(), bc.size(), &why, {}, 0x07030001);
+    CHECK(k != nullptr);
+    if (!k) { std::printf("       %s\n", why.c_str()); return; }
+    CHECK(k->listing.find("getsize") != std::string::npos);
+    CHECK_EQ(k->kernel.textures[1].kind, uint8_t(kTexSampled));
+    CHECK_EQ(k->kernel.textures[1].isNull, uint8_t(0));
+}
+
 // constant buffers at the top of Metal's table are numbered from 0 for the hardware, and the kernel says which each is
 TEST(a_kernels_constant_buffers_are_numbered_without_gaps) {
     if (!hasCompiler()) return;
@@ -2200,4 +2217,62 @@ TEST(compiler_a730_graphics_fixtures_and_cross_chip_cache_are_separate) {
     if (hadPrior) setenv("ARCTURUS_ENGINE_CACHE", saved.c_str(), 1);
     else unsetenv("ARCTURUS_ENGINE_CACHE");
     rmdir(base);
+}
+
+// the A730's kernel that writes no device buffer reads its own as textures, and says so to the dispatch; one that writes
+// any, or another chip's, does not
+TEST(a_kernel_that_writes_no_buffer_reads_its_own_through_the_texture_cache) {
+    if (!hasCompiler()) return;
+    std::string why;
+    for (auto& [name, reads] : {std::pair<const char*, bool>{"buf_to_tex", true}, {"fill_id", false}}) {
+        std::vector<uint8_t> bc = bitcodeOf(name);
+        CHECK(!bc.empty());
+        if (bc.empty()) continue;
+        auto k = compileAir(bc.data(), bc.size(), &why, {}, 0x07030001);
+        CHECK(k != nullptr);
+        if (k == nullptr) {
+            std::printf("       %s\n", why.c_str());
+            continue;
+        }
+        CHECK_EQ(k->kernel.bindlessTex, reads);
+        CHECK_EQ(k->listing.find("isam.v.base0") != std::string::npos, reads);
+        if (reads) CHECK(k->listing.find("ldib") == std::string::npos);
+    }
+}
+
+// what a kernel does with its threadgroup's number, size and its place in it, axis by axis: the place in the grid made of
+// them leaves an axis free, anything else does not (place_by_hand: x and y so, z by its place alone)
+TEST(a_kernel_that_makes_its_place_in_the_grid_by_hand_has_free_axes) {
+    if (!hasCompiler()) return;
+    for (auto& [name, axes] : {std::pair<const char*, uint32_t>{"place_by_hand", 3}, {"fill_id", 7}, {"width_id", 0}, {"tg_arg", 0}}) {
+        std::vector<uint8_t> bc = bitcodeOf(name);
+        CHECK(!bc.empty());
+        if (bc.empty()) continue;
+        std::string why;
+        auto k = compileAir(bc.data(), bc.size(), &why, {}, 0x07030001);
+        CHECK(k != nullptr);
+        if (k == nullptr) {
+            std::printf("       %s: %s\n", name, why.c_str());
+            continue;
+        }
+        CHECK_EQ(k->freeAxes, axes);
+    }
+}
+
+// a small local array of half vectors, summed into and written from by a loop's index, is kept in registers: no private memory
+TEST(a_local_array_of_half_vectors_is_kept_in_registers) {
+    if (!hasCompiler()) return;
+    std::vector<uint8_t> bc = bitcodeOf("half_array");
+    CHECK(!bc.empty());
+    if (bc.empty()) return;
+    std::string why;
+    auto k = compileAir(bc.data(), bc.size(), &why, {}, 0x07030001);
+    CHECK(k != nullptr);
+    if (k == nullptr) {
+        std::printf("       %s\n", why.c_str());
+        return;
+    }
+    CHECK_EQ(k->kernel.pvtmemSize, 0u);
+    CHECK(k->listing.find("stp.") == std::string::npos);
+    CHECK(k->listing.find("ldp.") == std::string::npos);
 }

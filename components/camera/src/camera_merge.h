@@ -7,7 +7,7 @@
 
 #include "../../../userland/userland/src/board/camera.h"
 
-#define MERGE_MAX 8
+#define MERGE_MAX 12
 
 /* run(context, i) for each i below n, in any order and at once if it can (dispatch_apply_f) */
 typedef void (*merge_each)(size_t n, void *context, void (*run)(void *, size_t));
@@ -18,6 +18,15 @@ typedef void (*merge_each)(size_t n, void *context, void (*run)(void *, size_t))
  * picture has on average, 1 to n; 0: nothing was done, and raw[0] is as it was.
  */
 float merge_raw(const struct hakios_camera_frame *f, uint8_t *const raw[], int n, float lift, merge_each each);
+
+/*
+ * The same frames made into a picture finer than any of them: the hand moves them against each other by parts of a pixel, so
+ * that together they have seen the scene at more places than one has pixels. to: the larger frame's shape (its width, height
+ * and stride; the colours lie as in f), 1 to 2 times f's each way; out: its RAW10. The frames stay as they are. Returns as
+ * merge_raw() does; *spread: how far the frames lie apart, in pixels (under some 0.3 they have seen the same).
+ */
+float merge_large(const struct hakios_camera_frame *f, uint8_t *const raw[], int n, float lift,
+    const struct hakios_camera_frame *to, uint8_t *out, float *spread, merge_each each);
 
 /*
  * Light that raw has cut off at white, from a frame of ratio times less exposure (the same shape; laid over raw first), and

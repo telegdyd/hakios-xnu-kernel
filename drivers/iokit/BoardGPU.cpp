@@ -79,6 +79,11 @@ bool hakios_gpu_irq_active(void);
 extern uint32_t hakios_gpu_fence_event;
 uint32_t hakios_gpu_last(void);
 void hakios_gpu_worked(uint64_t * microseconds, uint32_t * submissions, uint32_t by[7]);
+/* whose a submission is, and the window server's part of the GPU's time (board/adreno_usage.h, whose ADRENO_SENT_* these are) */
+#define GPU_SENT_WINDOW_SERVER  1u
+#define GPU_SENT_PROGRAM        2u
+void hakios_gpu_sent_by(uint32_t fence, uint32_t who);
+void hakios_gpu_window_server(char * line, size_t size);
 void hakios_gpu_report(const char * why);
 void hakios_gpu_ib(uint64_t ib[2]);
 static void gpuSayWhose(void);
@@ -3171,6 +3176,7 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 		gWSDcvsFence = request->fence;
 		gWSDcvsSubmitTime = mach_absolute_time();
 	}
+	hakios_gpu_sent_by(request->fence, fYields ? GPU_SENT_PROGRAM : GPU_SENT_WINDOW_SERVER);
 	if (gpu_log && request->fence != 0) {
 		/* "tl: Q FENCE at US: N buffers, B of 4 MB or more, W words of commands": what was given (tl: q: what it took) */
 		uint32_t big = 0, all_words = 0;
@@ -3279,6 +3285,14 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 			IOLog("HakiosGPU: %llu submissions waited for their program's last first (gpu_fair_ms=%u), %llu us each\n",
 			    gGPUFairWaits, gGPUFairMs, gGPUFairWaits ? waited / 1000 / gGPUFairWaits : 0);
 			gGPUFairWaits = gGPUFairWaited = 0;
+		}
+		{
+			char line[256];
+
+			hakios_gpu_window_server(line, sizeof(line));
+			if (line[0] != 0) {
+				IOLog("HakiosGPU: window server: %s\n", line);
+			}
 		}
 		if (gpu_va != 0) {
 			/*

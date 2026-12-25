@@ -37,6 +37,7 @@
  * userland/userland/src/inject_media.c.)
  */
 #include <CoreFoundation/CoreFoundation.h>
+#include <CoreGraphics/CoreGraphics.h>
 #include <CoreMedia/CoreMedia.h>
 #include <CoreVideo/CoreVideo.h>
 #include <dlfcn.h>
@@ -54,6 +55,10 @@
 #include <string.h>
 #include <sys/sysctl.h>
 #include <unistd.h>
+
+#include "camera_depth.h"
+#include "camera_scaler.h"
+#include "camera_large.h"
 
 static int torch = -1;                  /* /dev/hakios-torch */
 static Class device_class, stream_class;
@@ -516,6 +521,47 @@ quality_prioritization(id self, SEL selector)
 }
 
 /*
+ * How many frames a photograph is made of: 5 in good light, for processors that make them one. The device gives 3 pictures of
+ * each (camera_device.c, STILL_PICTURES), so with more to come a photograph never ended, and one asked for before it had was
+ * never taken.
+ */
+static int_getter original_frame_count;
+
+static int
+frame_count(id self, SEL selector)
+{
+	const int asked = original_frame_count(self, selector);
+
+	return asked > 3 ? 3 : asked;
+}
+
+/*
+ * A photograph of 24 megapixels in tiles of 512x512, as one of 12 is: of its own CMPhoto cuts what is over 16 into tiles of an
+ * eighth of it, 640x896, which the phone's video encoder has no grid of (iris_tiles.c) and the processors take 5 s for.
+ */
+typedef int (*add_main_fn)(id, SEL, CVPixelBufferRef, CFTypeRef, CFDictionaryRef, void *);
+static add_main_fn original_add_main;
+
+static int
+add_main(id self, SEL selector, CVPixelBufferRef picture, CFTypeRef metadata, CFDictionaryRef options, void *handle)
+{
+	CFMutableDictionaryRef with = NULL;
+
+	if (picture != NULL && options != NULL && CVPixelBufferGetWidth(picture) == HAKIOS_STILL_LARGE_WIDTH &&
+	    (with = CFDictionaryCreateMutableCopy(NULL, 0, options)) != NULL) {
+		CFDictionaryRef tile = CGSizeCreateDictionaryRepresentation(CGSizeMake(512, 512));
+
+		CFDictionarySetValue(with, CFSTR("Tiling"), tile);
+		CFRelease(tile);
+	}
+	const int error = original_add_main(self, selector, picture, metadata, with != NULL ? with : options, handle);
+	if (with != NULL) {
+		CFRelease(with);
+	}
+	return error;
+}
+
+/*
  * A photograph's noise reduction and fusion scheme, 2 at the most: N104's plist says 4 (unified bracketing), and
  * the graph had FigCaptureStillImageUnifiedBracketingSinkPipeline make its BWUBNode, whose processor coordinator
  * is NRF's: NRF's DenoiseFusePipeline needs kernels with imageblock inputs (adjustEvmPyramidColor), which a GPU
@@ -581,6 +627,120 @@ extra_picture(void *sample_buffer)
 	    CFNumberGetValue(number, kCFNumberIntType, &n) && n != 0;
 }
 
+/* a photograph asked for: its settings say how large, before the camera is asked for its frames */
+struct size_of_two { int32_t width, height; };  /* (CMVideoDimensions) */
+typedef long (*capture_fn)(id, SEL, id);
+/* the ways one begins: Camera's shutter as it is touched and as it is let go, and what other applications ask for */
+static const char *const captures[] = { "beginStillImageMomentCaptureWithSettings:", "commitStillImageMomentCaptureWithSettings:",
+	"initiateStillImageCaptureNowWithSettings:", "captureStillImageNowWithSettings:" };
+static capture_fn original_capture[sizeof(captures) / sizeof(captures[0])];
+
+static long
+capture(id self, SEL selector, id settings)
+{
+	struct size_of_two size = { 0, 0 };
+
+	if (settings != nil && class_respondsToSelector(object_getClass(settings), sel_registerName("outputDimensions"))) {
+		size = ((struct size_of_two (*)(id, SEL))objc_msgSend)(settings, sel_registerName("outputDimensions"));
+		hakios_camera_want_large(size.width > 4032 || size.height > 4032);
+	}
+	/* (all but the shutter let go, which is of the photograph that its touch began) */
+	if (selector != sel_registerName(captures[1])) {
+		hakios_camera_hurry_large();
+	}
+	say("hakios: cameracaptured: a photograph of %dx%d asked for\n", size.width, size.height);
+	for (unsigned i = 0; i < sizeof(captures) / sizeof(captures[0]); i++) {
+		if (selector == sel_registerName(captures[i])) {
+			return original_capture[i](self, selector, settings);
+		}
+	}
+	return 0;
+}
+
+static void
+resize(id settings, int width, int height)
+{
+	((void (*)(id, SEL, int))objc_msgSend)(settings, sel_registerName("setOutputWidth:"), width);
+	((void (*)(id, SEL, int))objc_msgSend)(settings, sel_registerName("setOutputHeight:"), height);
+}
+
+/*
+ * What a photograph will be, once what it was asked to be is known: 24 megapixels become 12 there unless the frames are to be
+ * made one by Apple's own processors (the capture's flags say so). Here they are made one before the graph has them, so what
+ * was asked for stays.
+ */
+typedef int (*settle_fn)(id, SEL);
+static settle_fn original_settle;
+
+static int
+settle_size(id self, SEL selector)
+{
+	const Ivar from = class_getInstanceVariable(object_getClass(self), "_currentRequestedStillImageCaptureSettings");
+	const SEL read = sel_registerName("outputDimensions");
+	const id asked = from != NULL ? object_getIvar(self, from) : nil;
+	const struct size_of_two was = asked != nil ? ((struct size_of_two (*)(id, SEL))objc_msgSend)(asked, read) : (struct size_of_two){ 0, 0 };
+	const int result = original_settle(self, selector);
+
+	if (was.width == HAKIOS_STILL_LARGE_WIDTH && was.height == HAKIOS_STILL_LARGE_HEIGHT) {
+		resize(asked, was.width, was.height);
+	}
+	return result;
+}
+
+/* a photograph asked for with 24 megapixels that has 12 (too dark, zoomed, or an earlier frame's): it is saved as what it is */
+static void
+as_it_is(CMSampleBufferRef sample_buffer)
+{
+	const CVImageBufferRef image = CMSampleBufferGetImageBuffer(sample_buffer);
+	const id both = (id)CMGetAttachment(sample_buffer, CFSTR("StillSettings"), NULL);
+	const SEL asked = sel_registerName("requestedSettings");
+	const id settings = both != nil && class_respondsToSelector(object_getClass(both), asked) ? ((id (*)(id, SEL))objc_msgSend)(both, asked) : nil;
+
+	if (image == NULL || settings == nil) {
+		return;
+	}
+	const struct size_of_two size = ((struct size_of_two (*)(id, SEL))objc_msgSend)(settings, sel_registerName("outputDimensions"));
+	if (size.width == HAKIOS_STILL_LARGE_WIDTH && size.height == HAKIOS_STILL_LARGE_HEIGHT &&
+	    CVPixelBufferGetWidth(image) < HAKIOS_STILL_LARGE_WIDTH) {
+		resize(settings, 4032, 3024);
+		say("hakios: cameracaptured: the photograph goes on with 12 megapixels\n");
+	}
+}
+
+/* the photograph with its picture of 24 megapixels in place of that of 12, all else it says the same; NULL: it has none */
+static CMSampleBufferRef
+of_large(CMSampleBufferRef sample_buffer)
+{
+	CVImageBufferRef image = CMSampleBufferGetImageBuffer(sample_buffer);
+	CVPixelBufferRef large = image == NULL ? NULL : (CVPixelBufferRef)CVBufferCopyAttachment(image, HAKIOS_STILL_LARGE, NULL);
+	CMVideoFormatDescriptionRef format = NULL;
+	CMSampleTimingInfo timing = kCMTimingInfoInvalid;
+	CMSampleBufferRef made = NULL;
+
+	if (large == NULL) {
+		return NULL;
+	}
+	/* (it is the photograph's alone: the graph's buffer comes again for the next) */
+	CVBufferRemoveAttachment(image, HAKIOS_STILL_LARGE);
+	CVBufferPropagateAttachments(image, large);
+	(void)CMSampleBufferGetSampleTimingInfo(sample_buffer, 0, &timing);
+	if (CMVideoFormatDescriptionCreateForImageBuffer(NULL, large, &format) == 0 &&
+	    CMSampleBufferCreateReadyWithImageBuffer(NULL, large, format, &timing, &made) == 0) {
+		CMPropagateAttachments(sample_buffer, made);
+		CFDictionaryRef own = CMCopyDictionaryOfAttachments(NULL, sample_buffer, kCMAttachmentMode_ShouldNotPropagate);
+
+		if (own != NULL) {
+			CMSetAttachments(made, own, kCMAttachmentMode_ShouldNotPropagate);
+			CFRelease(own);
+		}
+	}
+	if (format != NULL) {
+		CFRelease(format);
+	}
+	CFRelease(large);
+	return made;
+}
+
 static void
 frame_coord_render(id self, __unused SEL sel, void *sample_buffer, id input)
 {
@@ -590,6 +750,15 @@ frame_coord_render(id self, __unused SEL sel, void *sample_buffer, id input)
 	id ub_output = ub_output_of(self);
 
 	if (ub_output != nil) {
+		CMSampleBufferRef large = of_large(sample_buffer);
+
+		if (large != NULL) {
+			say("hakios: cameracaptured: the photograph goes on with its 24 megapixels\n");
+			((void (*)(id, SEL, void *))objc_msgSend)(ub_output, sel_registerName("emitSampleBuffer:"), large);
+			CFRelease(large);
+			return;
+		}
+		as_it_is(sample_buffer);
 		say("hakios: cameracaptured: FrameCoord -> ub_output=%p (direct to StillImageScaler/PhotoEncoder)\n", (void *)ub_output);
 		((void (*)(id, SEL, void *))objc_msgSend)(ub_output, sel_registerName("emitSampleBuffer:"), sample_buffer);
 		return;
@@ -603,6 +772,8 @@ frame_coord_render(id self, __unused SEL sel, void *sample_buffer, id input)
 		((void (*)(id, SEL, void *))objc_msgSend)(output, sel_registerName("emitSampleBuffer:"), sample_buffer);
 	}
 }
+
+static bool lone_depth(void *sample_buffer);
 
 static void
 ub_render(id self, __unused SEL sel, void *sample_buffer, __unused id input)
@@ -618,21 +789,362 @@ ub_render(id self, __unused SEL sel, void *sample_buffer, __unused id input)
 		}
 	}
 	say("hakios: cameracaptured: BWUBNode emitting still -> output=%p\n", (void *)output);
+	const bool lone = lone_depth(sample_buffer);
+	/*
+	 * A Portrait photograph is what became of all the frames, and says so, as the node's own does: by that
+	 * BWStillImageDisparitySplitterNode, further on, knows it from the frames it was made of, of which it gives none on.
+	 */
+	if (CMGetAttachment(sample_buffer, CFSTR("DepthData"), NULL) != NULL || lone) {
+		CFNumberRef had = (CFNumberRef)CMGetAttachment(sample_buffer, CFSTR("StillImageProcessingFlags"), NULL);
+		int32_t flags = 0;
+
+		if (had != NULL && CFGetTypeID(had) == CFNumberGetTypeID()) {
+			CFNumberGetValue(had, kCFNumberSInt32Type, &flags);
+		}
+		flags |= 0x400;
+		CFNumberRef now = CFNumberCreate(NULL, kCFNumberSInt32Type, &flags);
+		CMSetAttachment(sample_buffer, CFSTR("StillImageProcessingFlags"), now, kCMAttachmentMode_ShouldPropagate);
+		CFRelease(now);
+	}
 	if (output != nil) {
 		((void (*)(id, SEL, void *))objc_msgSend)(output, sel_registerName("emitSampleBuffer:"), sample_buffer);
 	}
+}
+
+/*
+ * A Portrait photograph's depth, as BWStillImageBravoDisparityNode hangs it on the photograph: on an iPhone 11 that node finds
+ * it from what both rear lenses saw. Here it has come with the picture (camera_device.c, depth_attach()), and is only put into
+ * the form that the matting, the blur and the encoder take it in: a picture of 1 over the distance in metres, from the node's
+ * own pool, as "Depth" of the photograph's attached media, and what lens it was seen through.
+ */
+static double
+number_of(CFDictionaryRef d, CFStringRef key)
+{
+	CFTypeRef n = CFDictionaryGetValue(d, key);
+	double is = 0;
+
+	return n != NULL && CFGetTypeID(n) == CFNumberGetTypeID() && CFNumberGetValue(n, kCFNumberDoubleType, &is) ? is : 0;
+}
+
+static bool
+depth_into(CFDictionaryRef from, CVPixelBufferRef to)
+{
+	CVPixelBufferRef raw = (CVPixelBufferRef)CFDictionaryGetValue(from, CFSTR("NormalizedDX"));
+	const float unit = (float)number_of(from, CFSTR("DisparityNormalizationMultiplier"));
+	const float offset = (float)number_of(from, CFSTR("DisparityNormalizationOffset"));
+	const OSType format = CVPixelBufferGetPixelFormatType(to);
+
+	if (raw == NULL || (format != kCVPixelFormatType_DisparityFloat16 && format != kCVPixelFormatType_DisparityFloat32) ||
+	    CVPixelBufferLockBaseAddress(raw, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) {
+		return false;
+	}
+	if (CVPixelBufferLockBaseAddress(to, 0) != kCVReturnSuccess) {
+		CVPixelBufferUnlockBaseAddress(raw, kCVPixelBufferLock_ReadOnly);
+		return false;
+	}
+	const size_t w = CVPixelBufferGetWidth(raw), h = CVPixelBufferGetHeight(raw), row = CVPixelBufferGetBytesPerRow(raw);
+	const size_t wide = CVPixelBufferGetWidth(to), high = CVPixelBufferGetHeight(to), into = CVPixelBufferGetBytesPerRow(to);
+	const uint8_t *at = CVPixelBufferGetBaseAddress(raw);
+	uint8_t *out = CVPixelBufferGetBaseAddress(to);
+
+	for (size_t y = 0; y < high; y++) {
+		const float v = fmaxf(0, fminf(h - 1.001f, (y + 0.5f) * h / high - 0.5f)), fy = v - (size_t)v;
+		const uint16_t *a = (const uint16_t *)(const void *)(at + (size_t)v * row), *b = (const uint16_t *)(const void *)((const uint8_t *)a + row);
+
+		for (size_t x = 0; x < wide; x++) {
+			const float u = fmaxf(0, fminf(w - 1.001f, (x + 0.5f) * w / wide - 0.5f)), fx = u - (size_t)u;
+			const size_t i = (size_t)u;
+			const float is = ((a[i] * (1 - fx) + a[i + 1] * fx) * (1 - fy) + (b[i] * (1 - fx) + b[i + 1] * fx) * fy) * unit + offset;
+
+			if (format == kCVPixelFormatType_DisparityFloat16) {
+				((__fp16 *)(void *)(out + y * into))[x] = (__fp16)is;
+			} else {
+				((float *)(void *)(out + y * into))[x] = is;
+			}
+		}
+	}
+	CVPixelBufferUnlockBaseAddress(to, 0);
+	CVPixelBufferUnlockBaseAddress(raw, kCVPixelBufferLock_ReadOnly);
+	return true;
+}
+
+static void
+put_number(CFMutableDictionaryRef d, CFStringRef key, CFNumberType type, const void *is)
+{
+	CFNumberRef n = CFNumberCreate(NULL, type, is);
+
+	CFDictionarySetValue(d, key, n);
+	CFRelease(n);
+}
+
+static void
+put_data(CFMutableDictionaryRef d, CFStringRef key, const void *is, CFIndex size)
+{
+	CFDataRef data = CFDataCreate(NULL, is, size);
+
+	CFDictionarySetValue(d, key, data);
+	CFRelease(data);
+}
+
+/* what the depth was seen through: Apple's names (_sidn_depthMetadataAttachmentDictionaryFromBravoDisparityMetadata) */
+static CFDictionaryRef
+depth_metadata(CFDictionaryRef from, CVImageBufferRef photograph)
+{
+	CFMutableDictionaryRef d = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+	const float w = CVPixelBufferGetWidth(photograph), h = CVPixelBufferGetHeight(photograph);
+	const float focal = (float)number_of(from, CFSTR("hakios.focal-length")) * w, pixel = (float)number_of(from, CFSTR("hakios.pixel-size"));
+	const int32_t one = 1;
+	/* (a matrix by columns, each of three numbers and a gap) */
+	const float intrinsic[12] = { focal, 0, 0, 0, 0, focal, 0, 0, w / 2, h / 2, 1, 0 };
+	const float extrinsic[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0 };
+	CFDictionaryRef of = CGSizeCreateDictionaryRepresentation(CGSizeMake(w, h));
+
+	put_number(d, CFSTR("Quality"), kCFNumberSInt32Type, &one);
+	put_number(d, CFSTR("Accuracy"), kCFNumberSInt32Type, &one);            /* (metres, not only nearer and farther) */
+	CFDictionarySetValue(d, CFSTR("Filtered"), kCFBooleanTrue);             /* (no holes in it) */
+	put_data(d, CFSTR("IntrinsicMatrix"), intrinsic, sizeof(intrinsic));
+	CFDictionarySetValue(d, CFSTR("IntrinsicMatrixReferenceDimensions"), of);
+	put_data(d, CFSTR("ExtrinsicMatrix"), extrinsic, sizeof(extrinsic));
+	put_number(d, CFSTR("PixelSize"), kCFNumberFloat32Type, &pixel);
+	CFRelease(of);
+	return d;
+}
+
+/*
+ * Before it BWStillImageMultiCameraDoserNode keeps each lens's photograph back until the other's is there as well, for the two
+ * to be looked at together. There is the one lens's here, and it goes on at once.
+ */
+static void
+doser_render(id self, __unused SEL sel, void *sample_buffer, id input)
+{
+	id outputs = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("outputs"));
+	const unsigned long index = ((unsigned long (*)(id, SEL))objc_msgSend)(input, sel_registerName("index"));
+
+	if (index < ((unsigned long (*)(id, SEL))objc_msgSend)(outputs, sel_registerName("count"))) {
+		id output = ((id (*)(id, SEL, unsigned long))objc_msgSend)(outputs, sel_registerName("objectAtIndex:"), index);
+
+		((void (*)(id, SEL, void *))objc_msgSend)(output, sel_registerName("emitSampleBuffer:"), sample_buffer);
+	}
+}
+
+/* FROM (depth_attach()'s) into MAP, which is hung on the photograph as its depth; false when it cannot be */
+static bool
+hang_depth(void *sample_buffer, CFDictionaryRef from, CVPixelBufferRef map)
+{
+	CVImageBufferRef photograph = CMSampleBufferGetImageBuffer(sample_buffer);
+	CMVideoFormatDescriptionRef format = NULL;
+	CMSampleTimingInfo when = kCMTimingInfoInvalid;
+	CMSampleBufferRef depth = NULL;
+	bool hung = false;
+
+	if (map != NULL && photograph != NULL && depth_into(from, map) && CMVideoFormatDescriptionCreateForImageBuffer(NULL, map, &format) == 0 &&
+	    CMSampleBufferGetSampleTimingInfo(sample_buffer, 0, &when) == 0 &&
+	    CMSampleBufferCreateReadyWithImageBuffer(NULL, map, format, &when, &depth) == 0) {
+		CFTypeRef had = CMGetAttachment(sample_buffer, CFSTR("AttachedMedia"), NULL);
+		CFMutableDictionaryRef all = had != NULL && CFGetTypeID(had) == CFDictionaryGetTypeID() ?
+		    CFDictionaryCreateMutableCopy(NULL, 0, had) :
+		    CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+		CFDictionaryRef about = depth_metadata(from, photograph);
+
+		CFDictionarySetValue(all, CFSTR("Depth"), depth);
+		CMSetAttachment(sample_buffer, CFSTR("AttachedMedia"), all, kCMAttachmentMode_ShouldPropagate);
+		CMSetAttachment(sample_buffer, CFSTR("DepthMetadata"), about, kCMAttachmentMode_ShouldPropagate);
+		CFRelease(about);
+		CFRelease(all);
+		hung = true;
+	}
+	if (depth != NULL) {
+		CFRelease(depth);
+	}
+	if (format != NULL) {
+		CFRelease(format);
+	}
+	if (hung) {
+		say("hakios: cameracaptured: a photograph's depth, %zux%zu\n", CVPixelBufferGetWidth(map), CVPixelBufferGetHeight(map));
+	} else {
+		say("hakios: cameracaptured: a photograph's depth is not given on (map %d, format %#x)\n", map != NULL,
+		    map != NULL ? (unsigned)CVPixelBufferGetPixelFormatType(map) : 0);
+	}
+	return hung;
+}
+
+/*
+ * The depth of a photograph by a camera alone (the front one). CMCapture has hung it on the photograph already, but as it comes
+ * from the camera: small, in fixed point, and with no word of the lens it was seen through. The matting, the blur and the encoder
+ * then leave it alone, and the photograph is an ordinary one. It is put in their form here, as large as the rear pair's is.
+ */
+static bool
+lone_depth(void *sample_buffer)
+{
+	CFTypeRef media = CMGetAttachment(sample_buffer, CFSTR("AttachedMedia"), NULL);
+	CVImageBufferRef photograph = CMSampleBufferGetImageBuffer(sample_buffer);
+	CFTypeRef from = CMGetAttachment(sample_buffer, CFSTR("hakios.DepthData"), NULL);
+
+	if (from == NULL && photograph != NULL) {
+		from = CVBufferGetAttachment(photograph, CFSTR("hakios.DepthData"), NULL);
+	}
+	if (from == NULL || CFGetTypeID(from) != CFDictionaryGetTypeID() || media == NULL || CFGetTypeID(media) != CFDictionaryGetTypeID() ||
+	    !CFDictionaryContainsKey(media, CFSTR("Depth"))) {
+		return false;
+	}
+	CFMutableDictionaryRef buffer = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+	CFDictionaryRef none = CFDictionaryCreate(NULL, NULL, NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+	CVPixelBufferRef map = NULL;
+
+	CFDictionarySetValue(buffer, kCVPixelBufferIOSurfacePropertiesKey, none);
+	CVPixelBufferCreate(NULL, 768, 576, kCVPixelFormatType_DisparityFloat16, buffer, &map);
+	const bool hung = hang_depth(sample_buffer, from, map);
+	CVPixelBufferRelease(map);
+	CFRelease(none);
+	CFRelease(buffer);
+	return hung;
+}
+
+static void
+bravo_disparity_render(id self, __unused SEL sel, void *sample_buffer, __unused id input)
+{
+	id output = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("output"));
+	CFTypeRef from = CMGetAttachment(sample_buffer, CFSTR("DepthData"), NULL);
+
+	if (from != NULL && CFGetTypeID(from) == CFDictionaryGetTypeID()) {
+		id media = ((id (*)(id, SEL, CFStringRef))objc_msgSend)(output, sel_registerName("mediaPropertiesForAttachedMediaKey:"), CFSTR("Depth"));
+		id pool = media != nil ? ((id (*)(id, SEL))objc_msgSend)(media, sel_registerName("livePixelBufferPool")) : nil;
+		CVPixelBufferRef map = pool != nil ? ((CVPixelBufferRef (*)(id, SEL))objc_msgSend)(pool, sel_registerName("newPixelBuffer")) : NULL;
+
+		hang_depth(sample_buffer, from, map);
+		CVPixelBufferRelease(map);
+	}
+	((void (*)(id, SEL, void *))objc_msgSend)(output, sel_registerName("emitSampleBuffer:"), sample_buffer);
+}
+
+/*
+ * Live depth from the front camera. A pipeline whose depth comes with the picture (1) has it from one of a pair's cameras: its
+ * "bravo" one is told that it brings depth, and a camera alone that it does not, so that the blur has nothing to go by and the
+ * pipeline is not made ("Failed to set up camera session"), again and again. The front camera is told that it does. What its
+ * pipeline is after is written and read inside CMCapture, by no message: so the pipeline's configuration is kept as it is made, and
+ * looked at as the pipeline begins, whose parent's part comes first.
+ */
+enum { DEPTH_WITH_PICTURE = 1 };
+static bool front_brings_depth;
+static CFTypeRef pipeline_configuration;
+
+static id
+pipeline_configuration_init(id self, __unused SEL sel)
+{
+	/* (it has no -init of its own: its parent is NSObject, whose does nothing) */
+	static pthread_mutex_t one = PTHREAD_MUTEX_INITIALIZER;
+
+	pthread_mutex_lock(&one);
+	CFTypeRef was = pipeline_configuration;
+
+	pipeline_configuration = CFRetain((CFTypeRef)self);
+	pthread_mutex_unlock(&one);
+	if (was != NULL) {
+		CFRelease(was);
+	}
+	return self;
+}
+
+static id (*original_source_pipeline)(id, SEL, id, id, id);
+static id
+source_pipeline_init(id self, SEL sel, id graph, id name, id source)
+{
+	id configuration = (id)pipeline_configuration;
+	Ivar at = configuration != nil ? class_getInstanceVariable(object_getClass(configuration), "_depthType") : NULL;
+	int *depth = at != NULL ? (int *)(void *)((char *)(void *)configuration + ivar_getOffset(at)) : NULL;
+
+	if (name != nil && CFStringHasPrefix((CFStringRef)name, CFSTR("Front Camera"))) {
+		front_brings_depth = depth != NULL && *depth == DEPTH_WITH_PICTURE;
+	} else if (name != nil && CFStringHasPrefix((CFStringRef)name, CFSTR("Back"))) {
+		front_brings_depth = false;
+	}
+	return original_source_pipeline(self, sel, graph, name, source);
+}
+
+static void (*original_node_depth_type)(id, SEL, int);
+static void
+node_depth_type(id self, SEL sel, int type)
+{
+	original_node_depth_type(self, sel, front_brings_depth ? DEPTH_WITH_PICTURE : type);
+}
+
+/*
+ * Whether Portrait may blur with a camera alone. BWSingleCameraPortraitSceneMonitor goes by the faces an iPhone's ISP marks in the
+ * picture and how far their size says they are; this one marks none, and so it always said "Place subject within 1 metre". Who
+ * is in the picture is what the depth is made of here, and that says it: 1 is "go ahead" (2 for the stage lights), 3 that one.
+ */
+static BOOL (*original_single_status)(id, SEL, void *, id, uint64_t, BOOL, BOOL, int, int, int *, int *);
+static BOOL
+single_status(id self, SEL sel, void *sample_buffer, id statistics, uint64_t scene, BOOL flash, BOOL digital, int thermal, int power,
+    int *effect, int *stage)
+{
+	float who[4];
+	const bool there = hakios_depth_subject(who);
+
+	(void)original_single_status(self, sel, sample_buffer, statistics, scene, flash, digital, thermal, power, effect, stage);
+	if (effect != NULL) {
+		*effect = there ? 1 : 3;
+	}
+	if (stage != NULL) {
+		*stage = there ? 2 : 1;
+	}
+	return YES;
+}
+
+/*
+ * An iPhone's dot projector camera lies a quarter turned beside the front camera, and the blur (AppleCVA) turns the front's depth to
+ * its picture for it: 320 by 240 so turned does not fit, and the blur is not made (-22903). Here the depth is of the picture and
+ * lies as it does. The class comes with a framework that the blur's renderer loads: it is looked for as that is about to be used.
+ */
+static void (*original_depth_turn)(id, SEL, unsigned long);
+static void
+depth_turn(id self, SEL sel, unsigned long quarters)
+{
+	original_depth_turn(self, sel, front_brings_depth ? 0 : quarters);
+}
+
+static int (*original_blur_prepare)(id, SEL, id, id, id);
+static int
+blur_prepare(id self, SEL sel, id parameters, id format, id media)
+{
+	static dispatch_once_t once;
+
+	dispatch_once(&once, ^{
+		(void)dlopen("/System/Library/PrivateFrameworks/AppleCVA.framework/AppleCVA", RTLD_LAZY);
+		replace("CVAVideoPipelineProperties_Impl", "setInputToOutputDisparityPixelBufferRotation:", "v@:Q", (IMP)depth_turn,
+		    (IMP *)&original_depth_turn);
+	});
+	return original_blur_prepare(self, sel, parameters, format, media);
+}
+
+/*
+ * The zooms at which depth comes with the picture: CMCapture lists a pair's, from its lenses, and of a camera alone none, so that at
+ * no zoom would a photograph have it ("Not delivering depth data because the requested zoom factor isn't supported"). The front
+ * camera's comes with all of its picture.
+ */
+static id (*original_depth_zooms)(id, SEL);
+static id
+depth_zooms(id self, SEL sel)
+{
+	id zooms = original_depth_zooms(self, sel);
+	SEL kind = sel_registerName("stillImageDepthDataType");
+
+	if ((zooms != nil && CFArrayGetCount((CFArrayRef)zooms) != 0) || !class_respondsToSelector(object_getClass(self), kind) ||
+	    ((int (*)(id, SEL))objc_msgSend)(self, kind) != DEPTH_WITH_PICTURE) {
+		return zooms;
+	}
+	const float whole = 1;
+	CFNumberRef n = CFNumberCreate(NULL, kCFNumberFloat32Type, &whole);
+	CFArrayRef all = CFArrayCreate(NULL, (const void **)&n, 1, &kCFTypeArrayCallBacks);
+
+	CFRelease(n);
+	return (id)CFAutorelease(all);
 }
 
 static BOOL
 no_bool(__unused id self, __unused SEL selector)
 {
 	return NO;
-}
-
-static id
-no_obj(__unused id self, __unused SEL selector)
-{
-	return nil;
 }
 
 /*
@@ -848,6 +1360,75 @@ typedef id (*format_init_override_fn)(id, SEL, CFDictionaryRef, uint32_t);
 static format_init_fn original_format_init;
 static format_init_override_fn original_format_init_override;
 
+/*
+ * How far Portrait's blur goes and where it begins, for a format that has depth and does not say: of a pair of cameras CMCapture
+ * takes it from the tuning, of a camera alone it does not, and at an aperture of 0 there is no blur. These are what the tuning
+ * says for the front (CameraSetup.plist: SDOFRenderingParameters, PortraitLightingParameters).
+ */
+static CFDictionaryRef
+with_aperture(CFDictionaryRef dictionary)
+{
+	static const struct {
+		const char *name;
+		float is;
+	} range[] = {
+		{ "DefaultSimulatedAperture", 4.5f }, { "MinSimulatedAperture", 1.4f }, { "MaxSimulatedAperture", 16 },
+		{ "DefaultPortraitLightingEffectStrength", 0.5f }, { "MinPortraitLightingEffectStrength", 0 },
+		{ "MaxPortraitLightingEffectStrength", 1 },
+	};
+	CFTypeRef depth = dictionary != NULL ? CFDictionaryGetValue(dictionary, CFSTR("SupportedDepthDataFormats")) : NULL;
+
+	if (depth == NULL || CFGetTypeID(depth) != CFArrayGetTypeID() || CFArrayGetCount(depth) == 0 ||
+	    CFDictionaryContainsKey(dictionary, CFSTR("DefaultSimulatedAperture"))) {
+		return dictionary;
+	}
+	CFMutableDictionaryRef copy = CFDictionaryCreateMutableCopy(NULL, 0, dictionary);
+
+	for (unsigned i = 0; i < sizeof(range) / sizeof(range[0]); i++) {
+		CFStringRef key = CFStringCreateWithCString(NULL, range[i].name, kCFStringEncodingUTF8);
+
+		put_number(copy, key, kCFNumberFloat32Type, &range[i].is);
+		CFRelease(key);
+	}
+	CFRelease(dictionary);
+	return copy;
+}
+
+/*
+ * The back camera's format for photographs has them of 24 megapixels too (camera_large.h), said as an iPhone that has them
+ * says it (Flavor 1; 2 are those of the sensor's every pixel, 48).
+ */
+static CFDictionaryRef
+with_large(CFDictionaryRef dictionary)
+{
+	/* (the first is the one a photograph has when nothing asks for another) */
+	const int is[][3] = { { 4032, 3024, 0 }, { HAKIOS_STILL_LARGE_WIDTH, HAKIOS_STILL_LARGE_HEIGHT, 1 } };
+	const CFStringRef names[] = { CFSTR("Width"), CFSTR("Height"), CFSTR("Flavor") };
+
+	if (dictionary == NULL || !hakios_camera_has_large() || (int)number_of(dictionary, CFSTR("SensorWidth")) != 4224 ||
+	    (int)number_of(dictionary, CFSTR("SensorHeight")) != 3168 ||
+	    (int)number_of(dictionary, CFSTR("HighQualitySensorWidth")) != 4032 ||
+	    CFDictionaryContainsKey(dictionary, CFSTR("HighResStillImageDimensions"))) {
+		return dictionary;
+	}
+	CFMutableDictionaryRef copy = CFDictionaryCreateMutableCopy(NULL, 0, dictionary);
+	CFMutableArrayRef sizes = CFArrayCreateMutable(NULL, 0, &kCFTypeArrayCallBacks);
+
+	for (unsigned k = 0; k < sizeof(is) / sizeof(is[0]); k++) {
+		CFMutableDictionaryRef size = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+
+		for (unsigned i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+			put_number(size, names[i], kCFNumberIntType, &is[k][i]);
+		}
+		CFArrayAppendValue(sizes, size);
+		CFRelease(size);
+	}
+	CFDictionarySetValue(copy, CFSTR("HighResStillImageDimensions"), sizes);
+	CFRelease(sizes);
+	CFRelease(dictionary);
+	return copy;
+}
+
 static CFDictionaryRef
 without_unsupported(CFDictionaryRef dictionary)
 {
@@ -859,10 +1440,10 @@ without_unsupported(CFDictionaryRef dictionary)
 	bool has_iris_vis = CFDictionaryGetValue(dictionary, CFSTR("IrisVideoStabilizationSupported")) == kCFBooleanTrue;
 	bool has_overcap = CFDictionaryGetValue(dictionary, CFSTR("ConfigureForSpatialOverCaptureSupport")) == kCFBooleanTrue ||
 	    CFDictionaryGetValue(dictionary, CFSTR("SpatialOverCaptureSupported")) == kCFBooleanTrue;
-	bool has_depth = CFDictionaryGetValue(dictionary, CFSTR("SupportedDepthDataFormats")) != NULL ||
-	    CFDictionaryGetValue(dictionary, CFSTR("StagePreviewRenderingSupported")) == kCFBooleanTrue ||
+	/* (Portrait's lights: they want a face's shape from a network that is not there) */
+	bool has_lights = CFDictionaryGetValue(dictionary, CFSTR("StagePreviewRenderingSupported")) == kCFBooleanTrue ||
 	    CFDictionaryGetValue(dictionary, CFSTR("StudioAndContourPreviewRenderingSupported")) == kCFBooleanTrue;
-	if (!has_iris_vis && !has_overcap && !has_depth) {
+	if (!has_iris_vis && !has_overcap && !has_lights) {
 		return CFRetain(dictionary);
 	}
 	CFMutableDictionaryRef copy = CFDictionaryCreateMutableCopy(NULL, 0, dictionary);
@@ -873,8 +1454,7 @@ without_unsupported(CFDictionaryRef dictionary)
 		CFDictionarySetValue(copy, CFSTR("ConfigureForSpatialOverCaptureSupport"), kCFBooleanFalse);
 		CFDictionarySetValue(copy, CFSTR("SpatialOverCaptureSupported"), kCFBooleanFalse);
 	}
-	if (has_depth) {
-		CFDictionaryRemoveValue(copy, CFSTR("SupportedDepthDataFormats"));
+	if (has_lights) {
 		CFDictionarySetValue(copy, CFSTR("StagePreviewRenderingSupported"), kCFBooleanFalse);
 		CFDictionarySetValue(copy, CFSTR("StudioAndContourPreviewRenderingSupported"), kCFBooleanFalse);
 	}
@@ -888,7 +1468,7 @@ without_unsupported(CFDictionaryRef dictionary)
 static id
 format_init(id self, SEL selector, CFDictionaryRef dictionary)
 {
-	CFDictionaryRef changed = without_unsupported(dictionary);
+	CFDictionaryRef changed = with_large(with_aperture(without_unsupported(dictionary)));
 	id format = original_format_init(self, selector, changed);
 
 	if (changed != NULL) {
@@ -900,7 +1480,7 @@ format_init(id self, SEL selector, CFDictionaryRef dictionary)
 static id
 format_init_override(id self, SEL selector, CFDictionaryRef dictionary, uint32_t pixel_format)
 {
-	CFDictionaryRef changed = without_unsupported(dictionary);
+	CFDictionaryRef changed = with_large(with_aperture(without_unsupported(dictionary)));
 	id format = original_format_init_override(self, selector, changed, pixel_format);
 
 	if (changed != NULL) {
@@ -1213,12 +1793,74 @@ replace_class_method(const char *class_name, const char *selector, const char *t
  */
 static const char *const hdr_formats[] = { "1080p30", "UHD30", "1080p60" };
 
+static CFMutableDictionaryRef
+device_called(CFArrayRef devices, CFStringRef name)
+{
+	for (CFIndex i = 0; devices != NULL && i < CFArrayGetCount(devices); i++) {
+		CFMutableDictionaryRef device = (CFMutableDictionaryRef)CFArrayGetValueAtIndex(devices, i);
+		CFTypeRef is = CFDictionaryGetValue(device, CFSTR("uniqueName"));
+
+		if (is != NULL && CFEqual(is, name)) {
+			return device;
+		}
+	}
+	return NULL;
+}
+
+/*
+ * Portrait with the front camera. An iPhone 11 has it by a device of its own, the front camera with the dot projector beside it.
+ * The iPhones without that one (the SE) have it by the front camera itself, whose formats then say that depth comes with them.
+ * So say this one's: as the rear pair's do, which is how camera_device.c's depth_attach() gives it for either side.
+ */
+static void
+front_depth(CFArrayRef devices, CFNumberRef from_camera)
+{
+	CFMutableDictionaryRef front = device_called(devices, CFSTR("Front Camera"));
+	CFDictionaryRef pair = device_called(devices, CFSTR("Back Dual Wide Camera"));
+	CFMutableDictionaryRef to = front != NULL ? (CFMutableDictionaryRef)CFDictionaryGetValue(front, CFSTR("MultiStream")) : NULL;
+	CFDictionaryRef from = pair != NULL ? CFDictionaryGetValue(pair, CFSTR("MultiStream")) : NULL;
+	CFDictionaryRef depth = from != NULL ? CFDictionaryGetValue(from, CFSTR("DepthDataFormats")) : NULL;
+	CFDictionaryRef theirs = from != NULL ? CFDictionaryGetValue(from, CFSTR("AVCaptureDeviceFormats")) : NULL;
+	CFDictionaryRef ours = to != NULL ? CFDictionaryGetValue(to, CFSTR("AVCaptureDeviceFormats")) : NULL;
+	CFTypeRef matte = pair != NULL ? CFDictionaryGetValue(pair, CFSTR("PortraitEffectsMatteMainImageDownscalingFactor")) : NULL;
+	CFIndex count = ours != NULL ? CFDictionaryGetCount(ours) : 0;
+	int made = 0;
+
+	if (depth == NULL || theirs == NULL || count == 0) {
+		say("hakios: cameracaptured: the front camera's formats are not as known: no Portrait with it\n");
+		return;
+	}
+	const void *names[count], *formats[count];
+
+	CFDictionaryGetKeysAndValues(ours, names, formats);
+	for (CFIndex i = 0; i < count; i++) {
+		/* (the front's 7 MP is the middle of its 12, and as high for its width) */
+		CFDictionaryRef like = CFDictionaryGetValue(theirs, CFEqual(names[i], CFSTR("7MP")) ? CFSTR("12MP") : names[i]);
+
+		CFTypeRef value = like != NULL ? CFDictionaryGetValue(like, CFSTR("SupportedDepthDataFormats")) : NULL;
+
+		if (value != NULL) {
+			CFDictionarySetValue((CFMutableDictionaryRef)formats[i], CFSTR("SupportedDepthDataFormats"), value);
+			made++;
+		}
+	}
+	CFDictionarySetValue(to, CFSTR("DepthDataFormats"), depth);
+	CFDictionarySetValue(front, CFSTR("stillImageDepthDataType"), from_camera);
+	CFDictionarySetValue(front, CFSTR("previewQualityAdjustedPhotoFilterRenderingSupported"), kCFBooleanTrue);
+	if (matte != NULL) {
+		CFDictionarySetValue(front, CFSTR("PortraitEffectsMatteMainImageDownscalingFactor"), matte);
+	}
+	say("hakios: cameracaptured: %d of the front camera's formats come with depth\n", made);
+}
+
 static CFTypeRef
 with_hdr_formats(CFDictionaryRef plist)
 {
 	CFMutableDictionaryRef all = (CFMutableDictionaryRef)CFPropertyListCreateDeepCopy(NULL, plist, kCFPropertyListMutableContainers);
 	CFArrayRef devices = all != NULL ? CFDictionaryGetValue(all, CFSTR("AVCaptureDevices")) : NULL;
 	const double ahead = 0.5;
+	const int one = 1;
+	CFNumberRef from_camera = CFNumberCreate(NULL, kCFNumberIntType, &one);
 	CFNumberRef ahead_number = CFNumberCreate(NULL, kCFNumberDoubleType, &ahead);
 	const void *keys[] = { CFSTR("PixelFormatType"), CFSTR("CinematicVideoStabilizationExtendedLookAheadDuration") };
 	const void *values[] = { CFSTR("x420"), ahead_number };
@@ -1227,7 +1869,16 @@ with_hdr_formats(CFDictionaryRef plist)
 	int named = 0;
 
 	for (CFIndex i = 0; devices != NULL && i < CFArrayGetCount(devices); i++) {
-		CFDictionaryRef streams = CFDictionaryGetValue(CFArrayGetValueAtIndex(devices, i), CFSTR("MultiStream"));
+		CFMutableDictionaryRef device = (CFMutableDictionaryRef)CFArrayGetValueAtIndex(devices, i);
+		CFDictionaryRef streams = CFDictionaryGetValue(device, CFSTR("MultiStream"));
+
+		if (CFDictionaryContainsKey(device, CFSTR("stillImageDepthDataType"))) {
+			/*
+			 * Where a photograph's depth comes from. An iPhone 11 finds it itself, out of both rear lenses' raw pictures (2), or
+			 * has the front's dot projector (3). 1 is the iPhones' before it: the camera gives it (camera_device.c, depth_attach()).
+			 */
+			CFDictionarySetValue(device, CFSTR("stillImageDepthDataType"), from_camera);
+		}
 		CFDictionaryRef formats = streams != NULL && CFGetTypeID(streams) == CFDictionaryGetTypeID() ?
 		    CFDictionaryGetValue(streams, CFSTR("AVCaptureDeviceFormats")) : NULL;
 
@@ -1249,10 +1900,48 @@ with_hdr_formats(CFDictionaryRef plist)
 			CFRelease(name);
 		}
 	}
+	front_depth(devices, from_camera);
 	CFRelease(plain);
 	CFRelease(large);
 	CFRelease(ahead_number);
+	CFRelease(from_camera);
 	say("hakios: cameracaptured: %d formats for HDR video\n", named);
+	return all;
+}
+
+/*
+ * How Portrait is drawn is tuned by the camera that the depth comes from (CameraSetup.plist): on an iPhone 11's front that is
+ * the infrared one. Without it for the front camera itself CMCapture has no version of the blur for it, and shows the picture as
+ * it is ("renderingVersion != 0").
+ */
+static CFTypeRef
+with_front_tuning(CFDictionaryRef plist)
+{
+	static const char *const of_depth[] = { "SDOFRenderingParameters", "PortraitLightingParameters" };
+	CFMutableDictionaryRef all = (CFMutableDictionaryRef)CFPropertyListCreateDeepCopy(NULL, plist, kCFPropertyListMutableContainers);
+	CFDictionaryRef ports = all != NULL ? CFDictionaryGetValue(all, CFSTR("TuningParameters")) : NULL;
+	CFDictionaryRef sides[2] = { ports != NULL ? CFDictionaryGetValue(ports, CFSTR("PortTypeFrontInfrared")) : NULL,
+	    ports != NULL ? CFDictionaryGetValue(ports, CFSTR("PortTypeFront")) : NULL };
+	int made = 0;
+
+	/* (each has its sensors by their numbers: one each) */
+	if (sides[0] != NULL && sides[1] != NULL && CFDictionaryGetCount(sides[0]) == 1 && CFDictionaryGetCount(sides[1]) == 1) {
+		const void *from = NULL, *to = NULL;
+
+		CFDictionaryGetKeysAndValues(sides[0], NULL, &from);
+		CFDictionaryGetKeysAndValues(sides[1], NULL, &to);
+		for (unsigned i = 0; i < sizeof(of_depth) / sizeof(of_depth[0]); i++) {
+			CFStringRef key = CFStringCreateWithCString(NULL, of_depth[i], kCFStringEncodingUTF8);
+			CFTypeRef value = CFDictionaryGetValue(from, key);
+
+			if (value != NULL && !CFDictionaryContainsKey(to, key)) {
+				CFDictionarySetValue((CFMutableDictionaryRef)to, key, value);
+				made++;
+			}
+			CFRelease(key);
+		}
+	}
+	say("hakios: cameracaptured: %d of Portrait's tunings for the front camera\n", made);
 	return all;
 }
 
@@ -1265,6 +1954,26 @@ plist_of_url(id self, SEL sel, id url)
 
 	if (name != NULL && CFEqual(name, CFSTR("AVCaptureSession.plist")) && CFDictionaryContainsKey((CFDictionaryRef)made, CFSTR("AVCaptureDevices"))) {
 		made = (id)CFAutorelease(with_hdr_formats((CFDictionaryRef)made));
+	}
+	if (name != NULL) {
+		CFRelease(name);
+	}
+	return made;
+}
+
+/* (the cameras' tuning is read by CMCapture's own reader, piece by piece as it is asked for) */
+static id (*original_flat_plist)(id, SEL, id);
+static id
+flat_plist_of_url(id self, SEL sel, id url)
+{
+	id made = original_flat_plist(self, sel, url);
+	CFStringRef name = made != NULL && url != NULL ? CFURLCopyLastPathComponent((CFURLRef)url) : NULL;
+
+	if (name != NULL && CFEqual(name, CFSTR("CameraSetup.plist")) &&
+	    ((id (*)(id, SEL, CFStringRef))objc_msgSend)(made, sel_registerName("objectForKeyedSubscript:"), CFSTR("TuningParameters")) != nil) {
+		CFTypeRef ours = with_front_tuning((CFDictionaryRef)made);
+
+		made = ours != NULL ? (id)CFAutorelease(ours) : made;
 	}
 	if (name != NULL) {
 		CFRelease(name);
@@ -1447,6 +2156,9 @@ camera_init(void)
 		if (replace_class_method("NSDictionary", "dictionaryWithContentsOfURL:", "@@:@", (IMP)plist_of_url, &was)) {
 			original_plist = (id (*)(id, SEL, id))was;
 		}
+		if (replace_class_method("FigCaptureFlatPlist", "flatPlistWithContentsOfURL:", "@@:@", (IMP)flat_plist_of_url, &was)) {
+			original_flat_plist = (id (*)(id, SEL, id))was;
+		}
 		if (replace_class_method("BWVideoFormat",
 		    "colorSpacePropertiesWithSourceColorSpace:sourcePixelFormat:sourceDimensions:requestedPixelFormat:supportedColorSpaces:",
 		    "i@:iI{}I@", (IMP)hdr_colour, &was)) {
@@ -1518,8 +2230,53 @@ camera_init(void)
 	if (replace("FigCaptureStillImageSettings", "qualityPrioritization", "i@:", (IMP)quality_prioritization, &was)) {
 		original_quality = (int_getter)was;
 	}
+	if (replace("BWStillImageCaptureStreamSettings", "expectedFrameCaptureCount", "i@:", (IMP)frame_count, &was)) {
+		original_frame_count = (int_getter)was;
+	}
 	replace("FigCaptureSourceAttributes", "previewQualityAdjustedPhotoFilterRenderingSupported", "B@:", (IMP)no_bool, NULL);
 	replace("BWStillImageFrameCoordinatorNode", "renderSampleBuffer:forInput:", "v@:^{}@", (IMP)frame_coord_render, NULL);
+	if (hakios_camera_has_large()) {
+		Method resolves = class_getInstanceMethod(objc_getClass("BWStillImageCoordinatorNode"),
+		    sel_registerName("_configureCurrentCaptureRequestStateForFigCaptureStillImageSettings"));
+
+		if (resolves != NULL) {
+			original_settle = (settle_fn)method_getImplementation(resolves);
+			method_setImplementation(resolves, (IMP)settle_size);
+		}
+		Method adds = class_getInstanceMethod(objc_getClass("BWCMPhotoEncoderManager"),
+		    sel_registerName("addMainImage:metadata:options:imageHandleOut:"));
+
+		if (adds != NULL) {
+			original_add_main = (add_main_fn)method_getImplementation(adds);
+			method_setImplementation(adds, (IMP)add_main);
+		}
+		for (unsigned i = 0; i < sizeof(captures) / sizeof(captures[0]); i++) {
+			Method begins = class_getInstanceMethod(objc_getClass("BWStillImageCoordinatorNode"), sel_registerName(captures[i]));
+
+			if (begins != NULL) {
+				original_capture[i] = (capture_fn)method_getImplementation(begins);
+				method_setImplementation(begins, (IMP)capture);
+			}
+		}
+	}
+	replace("FigCaptureSourcePipeline", "initWithGraph:name:sourceID:", "@@:@@@", (IMP)source_pipeline_init,
+	    (IMP *)&original_source_pipeline);
+	replace("BWSingleCameraPortraitSceneMonitor", "resolveSDOFStatusWithSampleBuffer:frameStatisticsByPortType:sceneFlags:"
+	    "flashOrTorchWillBeActive:digitalFlashWillFire:thermalPressureLevel:peakPowerPressureLevel:effectStatus:stagePreviewStatus:",
+	    "B@:^{}@QBBii^i^i", (IMP)single_status, (IMP *)&original_single_status);
+	replace("BWStreamingCVAFilterRenderer", "prepareForRenderingWithParameters:inputVideoFormat:inputMediaPropertiesByAttachedMediaKey:",
+	    "i@:@@@", (IMP)blur_prepare, (IMP *)&original_blur_prepare);
+	replace("FigCaptureSourceAttributes", "videoZoomFactorsForDepthDataDelivery", "@@:", (IMP)depth_zooms, (IMP *)&original_depth_zooms);
+	replace("BWMultiStreamCameraSourceNodeConfiguration", "setDepthType:", "v@:i", (IMP)node_depth_type,
+	    (IMP *)&original_node_depth_type);
+	if (objc_getClass("FigCaptureCameraSourcePipelineConfiguration") == Nil ||
+	    class_getSuperclass(objc_getClass("FigCaptureCameraSourcePipelineConfiguration")) != objc_getClass("NSObject") ||
+	    !class_addMethod(objc_getClass("FigCaptureCameraSourcePipelineConfiguration"), sel_registerName("init"),
+	    (IMP)pipeline_configuration_init, "@@:")) {
+		say("hakios: cameracaptured: a pipeline's configuration is not as known: no Portrait with the front camera\n");
+	}
+	replace("BWStillImageMultiCameraDoserNode", "renderSampleBuffer:forInput:", "v@:^{}@", (IMP)doser_render, NULL);
+	replace("BWStillImageBravoDisparityNode", "renderSampleBuffer:forInput:", "v@:^{}@", (IMP)bravo_disparity_render, NULL);
 	replace("BWUBNode", "prepareForCurrentConfigurationToBecomeLive", "v@:", (IMP)ub_prepare, NULL);
 	replace("BWUBNode", "renderSampleBuffer:forInput:", "v@:^{}@", (IMP)ub_render, NULL);
 	replace("BWUBNode", "handleStillImagePrewarmWithSettings:resourceConfig:forInput:", "v@:@@@", (IMP)ub_prewarm, NULL);
@@ -1536,9 +2293,6 @@ camera_init(void)
 	replace("FigCaptureSourceVideoFormat", "configureForSpatialOverCaptureSupport", "B@:", (IMP)no_bool, NULL);
 	replace("FigCaptureSourceVideoFormat", "isStagePreviewRenderingSupported", "B@:", (IMP)no_bool, NULL);
 	replace("FigCaptureSourceVideoFormat", "isStudioAndContourPreviewRenderingSupported", "B@:", (IMP)no_bool, NULL);
-	replace("FigCaptureSourceVideoFormat", "isStillImageDepthSupported", "B@:", (IMP)no_bool, NULL);
-	replace("FigCaptureSourceVideoFormat", "isStreamingDepthSupported", "B@:", (IMP)no_bool, NULL);
-	replace("FigCaptureSourceVideoFormat", "supportedDepthDataFormats", "@@:", (IMP)no_obj, NULL);
 	/* (the dictionary an object or a CFDictionaryRef in the method's types) */
 	if (replace("FigCaptureSourceVideoFormat", "initWithFigCaptureStreamFormatDictionary:", "@@:@", (IMP)format_init, &was) ||
 	    replace("FigCaptureSourceVideoFormat", "initWithFigCaptureStreamFormatDictionary:", "@@:^{}", (IMP)format_init, &was)) {
@@ -1819,9 +2573,10 @@ clips_init(void)
 
 /* CMCapture may come after this library: the methods are replaced once its classes are there */
 static void
-image_added(__unused const struct mach_header *header, __unused intptr_t slide)
+image_added(const struct mach_header *header, __unused intptr_t slide)
 {
 	static bool done;
+	Dl_info image;
 
 	if (clips) {
 		if (!done && objc_getClass("FigM2MController") != NULL) {
@@ -1829,6 +2584,9 @@ image_added(__unused const struct mach_header *header, __unused intptr_t slide)
 			clips_init();
 		}
 		return;
+	}
+	if (camera && dladdr(header, &image) != 0 && image.dli_fname != NULL && strstr(image.dli_fname, "/AppleCVAPhoto") != NULL) {
+		hakios_camera_scaler();
 	}
 	if (done || objc_getClass("FigFlashlightLocal") == NULL || objc_getClass("BWFigCaptureDeviceVendor") == NULL) {
 		return;
