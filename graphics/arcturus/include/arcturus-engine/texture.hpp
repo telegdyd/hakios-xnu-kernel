@@ -338,6 +338,9 @@ public:
     // TextureDesc::compressed: its flag buffer (the compression's metadata) in the GPU's memory, that buffer's pitch and
     // layer size in bytes, and its blocks across and down as log2 (fdl_layout's)
     bool compressed() const { return ubwc_; }
+    // whether a kernel or a draw may store into it: linear rows always, a compressed layout from A7XX on (turnip's
+    // ubwc_possible, supports_ibo_ubwc: before, nothing stores or loads UBWC through the IBO path)
+    bool storable() const { return !ubwc_ || ubwcStores_; }
     bool overBufferRows() const { return overBuffer_; }
     uint64_t flagAddress() const { return buffer_->gpuAddress() + ubwcOffset_; }
     uint32_t flagPitch() const { return ubwcPitch_; }
@@ -424,10 +427,12 @@ public:
     bool takeStale() const { return stale_.exchange(false); }   // true once a draw is to copy the rows in
     void markStale() const { stale_ = true; }
 private:
+    bool ubwcStores_ = false;     // ...and the chip stores into it through an IBO
     uint64_t ubwcOffset_ = 0;
     uint32_t ubwcPitch_ = 0, ubwcLayerSize_ = 0, ubwcLogW_ = 0, ubwcLogH_ = 0;
     void takeUbwc(const Texture& p) {   // a view's or a swizzled view's: the parent's compressed layout, flag buffer and all
         ubwc_ = p.ubwc_;
+        ubwcStores_ = p.ubwcStores_;
         ubwcOffset_ = p.ubwcOffset_;
         ubwcPitch_ = p.ubwcPitch_;
         ubwcLayerSize_ = p.ubwcLayerSize_;

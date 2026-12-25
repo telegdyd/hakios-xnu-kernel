@@ -539,6 +539,7 @@ std::shared_ptr<Texture> Texture::make(Gpu& gpu, const TextureDesc& desc, std::s
         auto log2ceil = [](uint32_t v) { uint32_t r = 0; while ((1u << r) < v) r++; return r; };
         Texture* t = new Texture(std::move(buffer), desc, info, fdl_pitch(&l, 0), fdl_surface_offset(&l, 0, 0), l.pitchalign - 6);
         t->ubwc_ = true;
+        t->ubwcStores_ = chip->generation >= 7;
         t->ubwcOffset_ = fdl_ubwc_offset(&l, 0, 0);
         t->ubwcPitch_ = fdl_ubwc_pitch(&l, 0);
         t->ubwcLayerSize_ = l.ubwc_layer_size;

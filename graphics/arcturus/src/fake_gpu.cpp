@@ -720,13 +720,13 @@ bool FakeGpu::check2d(const uint32_t* d, const char* what, uint32_t i, bool samp
     // linear, or a depth layout's tiles (TILE6_3 on every level, so TILE_ALL; 32 bits a texel, its rows counted to 16 as
     // fdl6_tile_alignment counts them) -- sampled only, nothing stores into tiles here
     if (tile == TILE6_3 && (d[3] & A6XX_TEX_CONST_3_FLAG) != 0) {
-        // a UBWC texture (fdl6_view_init's view of one, fd6_view.c:294-306): sampled, never an image (no UBWC through the
-        // IBO path before A7XX), the tiled layout's WZYX, and the flag buffer its writers named; read only once
+        // a UBWC texture (fdl6_view_init's view of one, fd6_view.c:294-306): sampled, and an image on the A730 alone (no UBWC
+        // through the IBO path before A7XX), the tiled layout's WZYX, and the flag buffer its writers named; read only once
         // something wrote it -- what this model knows of its contents
         const uint64_t ubase = uint64_t(d[4]) | uint64_t(d[5] & 0x1ffff) << 32;
         const uint64_t flags = uint64_t(d[7]) | uint64_t(d[8] & 0x1ffff) << 32;
         const uint32_t flagPitch = (d[10] & 0x7fu) << 6, flagLayer = (d[9] & 0x1ffffu) << 6;
-        if (!sampled) {
+        if (!sampled && chipId_ != kChipA730.id) {
             fault(who + ": a UBWC image through an IBO: this GPU stores and loads images as linear rows alone");
             return false;
         }
@@ -737,6 +737,10 @@ bool FakeGpu::check2d(const uint32_t* d, const char* what, uint32_t i, bool samp
         }
         Ubwc* u = ubwcImage(ubase, flags, flagPitch, flagLayer, pitch, who);
         if (u == nullptr) return false;
+        if (!sampled) {
+            u->written = true;      // (what a kernel does with an image is not known here: taken for a store)
+            return true;
+        }
         if (!u->written) {
             fault(who + ": a UBWC texture read before anything wrote it in compressed form");
             return false;

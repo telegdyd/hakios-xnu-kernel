@@ -242,15 +242,15 @@ bool encodeAny(pm4::Stream& stream, const Kernel& k, const uint32_t groups[3], u
                                    (t.kind == kTexImage ? " stores through it as texture2d<" : " reads it as texture2d<") + elementName(t.element) + ">");
         }
         if (t.kind == kTexImage) {
-            // (a compressed texture has no rows an IBO view could name: before A7XX nothing stores or loads UBWC through
-            // the IBO path, turnip's ubwc_possible, tu_image.cc:376-387)
-            if (tex->compressed()) {
+            // (a compressed texture has no rows an IBO view could name, and before A7XX nothing stores or loads UBWC
+            // through the IBO path: turnip's ubwc_possible, tu_image.cc:376-387)
+            if (!tex->storable()) {
                 return refuse(why, std::string(k.name) + " addresses texture " + n(i) + " as an image, and it is compressed: " +
                                        "an image is loaded and stored through linear rows alone on this GPU");
             }
             // (shader-write usage is not asked for: Metal does not hold a kernel to it, and QuartzCore's compute blurs
-            // store their imageblocks into textures made for render targets and reads alone. What a store needs is
-            // linear rows, which the compressed refusal above keeps.)
+            // store their imageblocks into textures made for render targets and reads alone: a compressed target is one
+            // they store into as well.)
             // (nor shader-read usage for a load: a read through a texture made without it is served, as by Apple's
             // driver -- render.cpp, where a draw samples one)
         }
@@ -304,7 +304,7 @@ bool encodeAny(pm4::Stream& stream, const Kernel& k, const uint32_t groups[3], u
                 }
                 // (no usage asked for, as for a level-0 image above: QuartzCore's variable blurs store their imageblock
                 // into the levels of a texture made for render targets)
-                if (tex->type() != TextureType::k2D || !tex->isShaped(t) || t.element != tex->info().element || tex->compressed()) {
+                if (tex->type() != TextureType::k2D || !tex->isShaped(t) || t.element != tex->info().element || !tex->storable()) {
                     return refuse(why, std::string(k.name) + " stores into or loads from texture " + n(of) +
                                            " at a run-time mip level: a linear 2D texture of the kernel's element class is what that takes");
                 }

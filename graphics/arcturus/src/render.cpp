@@ -900,7 +900,7 @@ bool drawImage(const Stage& s, const Bindings& b, uint32_t i, const Texture** ou
         return refuse(why, "texture " + n(i) + " is " + tex->info().name + " (" + elementOf(tex->info().element) + "); " + name() + " stores through it as texture2d<" +
                                elementOf(t.element) + ">");
     }
-    if (tex->compressed()) {
+    if (!tex->storable()) {
         // (before A7XX nothing stores or loads UBWC through the IBO path, turnip's ubwc_possible, tu_image.cc:376-387)
         return refuse(why, name() + " addresses texture " + n(i) + " as an image, and it is compressed: an image is loaded and stored through linear rows alone on this GPU");
     }
@@ -5450,8 +5450,8 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
     // Keep every draw's state until the gen7 shadow has its own hardware validation.
     if (a730) {
         options.dedupRegs = false;
-        if (gmemOff_ & (1u << 26)) options.gen7FastClear = true;
-        if (gmemOff_ & (1u << 27)) options.gen7ConcurrentResolve = true;
+        if (gmemOff_ & kGmemFastClear) options.gen7FastClear = true;
+        if (gmemOff_ & kGmemConcurrentResolve) options.gen7ConcurrentResolve = true;
     }
     const bool cheap = cheapBreaks() && options.batchStart && options.ccuCntl && !options.ccuConcurrentResolve &&
                        !options.tailTimestampBit && options.tailCcuFlush && options.tailDepthFlush &&

@@ -69,6 +69,65 @@ TEST(a730_queue_dispatches_and_reopens_without_losing_chip_state) {
     CHECK_EQ(r.fake->stats().faults, 0u);
 }
 
+// CoreAnimation's compute blurs and compute_clear store into textures made for render targets and reads alone. Refused for
+// a compressed one, their dispatches were left out and the Control Center's glass had holes (RAM run of 2026-12-25)
+TEST(a730_kernels_store_into_a_compressed_render_target_and_sample_it) {
+    Rig r;
+    TextureDesc d;
+    d.format = PixelFormat::kBGRA8Unorm;
+    d.width = 64;
+    d.height = 32;
+    d.usage = kTextureUsageRenderTarget | kTextureUsageRead;
+    d.compressed = true;
+    std::string why;
+    auto c = Texture::make(r.gpu, d, &why);
+    if (c == nullptr && why.find("this build has none") != std::string::npos) {
+        std::printf("       (no Mesa in this build: %s; not run)\n", why.c_str());
+        return;
+    }
+    CHECK(c != nullptr);
+    if (c == nullptr) return;
+    CHECK(c->compressed() && c->storable());
+    const a6xx::TexConst image = c->storageDescriptor(), view = c->sampledDescriptor();
+    CHECK_EQ((image.dword[0] & a6xx::A6XX_TEX_CONST_0_TILE_MODE__MASK) >> a6xx::A6XX_TEX_CONST_0_TILE_MODE__SHIFT, uint32_t(a6xx::TILE6_3));
+    CHECK_EQ((image.dword[0] & a6xx::A6XX_TEX_CONST_0_SWAP__MASK) >> a6xx::A6XX_TEX_CONST_0_SWAP__SHIFT, uint32_t(a6xx::WZYX));
+    CHECK((image.dword[3] & a6xx::A6XX_TEX_CONST_3_FLAG) != 0 && (uint64_t(image.dword[7]) | uint64_t(image.dword[8]) << 32) == c->flagAddress());
+    CHECK(image.dword[4] == view.dword[4] && image.dword[9] == view.dword[9] && image.dword[10] == view.dword[10]);
+
+    Kernel fill = kernels::a730_fill_id_air;
+    fill.name = "compute_clear_like";
+    fill.numUboRanges = 0;
+    fill.numSsbos = 0;
+    fill.numIbos = 1;
+    fill.numSamp = 1;
+    fill.numTextureSlots = 0;
+    fill.samplerMask = 0;
+    for (uint32_t i = 0; i < kMaxTextureSlots; i++) fill.textures[i] = KernelTexture{};
+    fill.textures[0] = KernelTexture{kTexImage, kTexDim2D, 0, kElemFloat, 32, 0, 1, 0, 0};
+    Kernel read = fill;
+    read.name = "tex_sample_like";
+    read.numSsbos = 1;
+    read.numTextureSlots = 1;
+    read.samplerMask = 1;
+    read.textures[0] = KernelTexture{kTexSampled, kTexDim2D, 0, kElemFloat, 0, 1, 0, 0, 0};
+    Sampler s;
+    CHECK(makeSampler(SamplerDesc{}, &s, &why));
+    auto out = r.buffer(8192);
+    const uint32_t groups[3] = {1, 1, 1}, local[3] = {8, 8, 1};
+    auto cb = r.queue->commandBuffer();
+    Bindings into, from;
+    into.textures = {c.get()};
+    from.buffers = {Binding{out.get(), 0}};
+    from.textures = {c.get()};
+    from.samplers = {&s};
+    CHECK(cb->dispatch(fill, groups, local, into));
+    CHECK(cb->dispatch(read, groups, local, from));
+    if (!cb->error().empty()) std::printf("       %s\n", cb->error().c_str());
+    finish(cb);
+    CHECK_EQ(r.fake->stats().faults, 0u);
+    CHECK_EQ(r.fake->stats().ubwcSamples, 1u);
+}
+
 TEST(a730_batch_start_matches_mesa_packet_order_and_key_registers) {
     pm4::Stream stream(kChipA730.id);
     gen7::batchStart(stream);

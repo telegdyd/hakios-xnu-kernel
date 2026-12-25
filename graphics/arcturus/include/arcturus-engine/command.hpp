@@ -259,6 +259,8 @@ public:
                       // (the merge's GMEM features, each off for a bisect on the phone: a pass with a depth or stencil
                       // attachment in sysmem, a multisample pass in sysmem, every GMEM pass without its binning pass)
                       kGmemNoDepth = 1u << 20, kGmemNoMsaa = 1u << 21, kGmemNoBinning = 1u << 22,
+                      // (these two turn something on, the A730's alone: render::Options::gen7FastClear, gen7ConcurrentResolve)
+                      kGmemFastClear = 1u << 29, kGmemConcurrentResolve = 1u << 30,
                       // (an attachment the pass neither stores nor reads, written all the same, keeps its bin and its writes, as
                       // before: GmemPlan::dead)
                       kGmemKeepDead = 1u << 31 };
