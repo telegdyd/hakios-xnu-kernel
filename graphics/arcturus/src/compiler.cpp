@@ -387,6 +387,7 @@ struct Translation {
     uint8_t fbTargets[kMaxTextureSlots] = {};   // lowerFbRead's slots: n + 1 where colour attachment n is read
     uint32_t fbSamples = 1;               // the samples of the targets those slots read (compileStage's FB_SAMPLES)
     uint8_t uboBuffer[32] = {};           // packUbos: Kernel::uboBuffer
+    bool buffersAsTextures = false;       // readOnlyBuffers: Kernel::bindlessTex
     Translation() = default;
     Translation(const Translation&) = delete;
     Translation& operator=(const Translation&) = delete;
@@ -1300,6 +1301,35 @@ bool knowsOnlyItsPlace(nir_shader* nir) {
     return true;
 }
 
+// The device buffers of a kernel that writes none, by any way: nothing changes under it, so ir3 may read them as a texture
+// (isam), through the texture unit's own cache, where an ldib goes to the GPU's one second-level cache each time. A neural
+// network's convolution, whose threads all read the same weights, spent most of its time on those. (A texture made over the
+// memory of a buffer bound beside it is not looked for: Metal leaves what is read then open without a fence.)
+bool readOnlyBuffers(nir_shader* nir) {
+    std::vector<nir_intrinsic_instr*> loads;
+    nir_foreach_function_impl(impl, nir) {
+        nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+                if (instr->type != nir_instr_type_intrinsic) continue;
+                nir_intrinsic_instr* intr = nir_instr_as_intrinsic(instr);
+                if (intr->intrinsic == nir_intrinsic_load_ssbo) {
+                    loads.push_back(intr);
+                    continue;
+                }
+                const char* name = nir_intrinsic_infos[intr->intrinsic].name;
+                if (strstr(name, "store_ssbo") != nullptr || strstr(name, "ssbo_atomic") != nullptr || strstr(name, "store_global") != nullptr ||
+                    strstr(name, "global_atomic") != nullptr || strstr(name, "barrier") != nullptr) {
+                    return false;
+                }
+            }
+        }
+    }
+    for (nir_intrinsic_instr* intr : loads) {
+        nir_intrinsic_set_access(intr, gl_access_qualifier(nir_intrinsic_access(intr) | ACCESS_CAN_REORDER | ACCESS_NON_WRITEABLE));
+    }
+    return !loads.empty();
+}
+
 bool compileVariant(Translation& t, PassOrder order, std::string* why) {
     ir3_compiler* compiler = theCompiler();
     nir_shader* nir = t.nir;
@@ -1325,6 +1355,7 @@ bool compileVariant(Translation& t, PassOrder order, std::string* why) {
     // (every stage: a compute kernel's table is its dispatch's, the vertex and fragment stages' the draw's one 3D table,
     // SP_BINDLESS_BASE[0] -- render.cpp)
     if (compiler->gen >= 7) {
+        if (nir->info.stage == MESA_SHADER_COMPUTE && getenv("ARCTURUS_ENGINE_LDIB") == nullptr) t.buffersAsTextures = readOnlyBuffers(nir);
         unsigned numSsbos = nir->info.num_ssbos;
         nir_shader_intrinsics_pass(nir, lowerIboToBindless, nir_metadata_control_flow, &numSsbos);
     }
@@ -1494,6 +1525,7 @@ bool fillKernel(Translation& t, const KernelHome& out, uint32_t highestSampler, 
     k.maxReg = v->info.max_reg;
     k.maxHalfReg = v->info.max_half_reg;
     k.doubleThreadsize = v->info.double_threadsize;
+    k.bindlessTex = t.buffersAsTextures;   // (the variant's own bindless_tex is set by any bindless store as well)
     k.mergedRegs = v->mergedregs;
     k.earlyPreamble = v->early_preamble;
     k.branchstackHw = ir3_shader_branchstack_hw(v);

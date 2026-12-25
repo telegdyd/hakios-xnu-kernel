@@ -2218,3 +2218,24 @@ TEST(compiler_a730_graphics_fixtures_and_cross_chip_cache_are_separate) {
     else unsetenv("ARCTURUS_ENGINE_CACHE");
     rmdir(base);
 }
+
+// the A730's kernel that writes no device buffer reads its own as textures, and says so to the dispatch; one that writes
+// any, or another chip's, does not
+TEST(a_kernel_that_writes_no_buffer_reads_its_own_through_the_texture_cache) {
+    if (!hasCompiler()) return;
+    std::string why;
+    for (auto& [name, reads] : {std::pair<const char*, bool>{"buf_to_tex", true}, {"fill_id", false}}) {
+        std::vector<uint8_t> bc = bitcodeOf(name);
+        CHECK(!bc.empty());
+        if (bc.empty()) continue;
+        auto k = compileAir(bc.data(), bc.size(), &why, {}, 0x07030001);
+        CHECK(k != nullptr);
+        if (k == nullptr) {
+            std::printf("       %s\n", why.c_str());
+            continue;
+        }
+        CHECK_EQ(k->kernel.bindlessTex, reads);
+        CHECK_EQ(k->listing.find("isam.v.base0") != std::string::npos, reads);
+        if (reads) CHECK(k->listing.find("ldib") == std::string::npos);
+    }
+}

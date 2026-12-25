@@ -532,7 +532,7 @@ bool encodeAny(pm4::Stream& stream, const Kernel& k, const uint32_t groups[3], u
                 if (k.samplerMask >> i & 1) nsamp = i + 1;
             nsamp = std::min(nsamp, 31u);
         }
-        uint32_t v[2] = {spCsConfig(nibo, k.numSamp, nsamp) | (stream.gen7() ? A6XX_SP_CS_CONFIG_BINDLESS_IBO : 0u), k.instrlen};   // SP_CS_CONFIG, SP_CS_INSTRLEN
+        uint32_t v[2] = {spCsConfig(nibo, k.numSamp, nsamp) | (stream.gen7() ? A6XX_SP_CS_CONFIG_BINDLESS_IBO | (k.bindlessTex ? A6XX_SP_CS_CONFIG_BINDLESS_TEX : 0u) : 0u), k.instrlen};   // SP_CS_CONFIG, SP_CS_INSTRLEN
         gen7::registers(stream, REG_A6XX_SP_CS_CONFIG, v, 2);
     }
     reg(stream, REG_A6XX_SP_CS_CTRL_REG0,
