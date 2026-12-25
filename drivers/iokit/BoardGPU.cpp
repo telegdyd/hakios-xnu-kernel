@@ -327,7 +327,7 @@ extern "C" void hakios_display_poll_settle(void);
 static uint64_t gGPUFairWaits, gGPUFairWaited;  /* submissions that waited so, and for how long together (absolute time) */
 
 /*
- * gpu_dcvs_policy=1: a program's full-screen frames, told to the GPU's speed (board/adreno.c). A surface counts from a
+ * gpu_dcvs_policy: a program's full-screen frames, told to the GPU's speed (board/adreno.c). A surface counts from a
  * quarter of the display's pixels on: a game draws at less than the screen's size.
  */
 extern "C" uint32_t hakios_gpu_dcvs_policy;

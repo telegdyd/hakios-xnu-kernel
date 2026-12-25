@@ -4730,9 +4730,9 @@ SYSCTL_UINT(_kern_hakios, OID_AUTO, gpu_fair_ms, CTLFLAG_RW | CTLFLAG_LOCKED, &h
     "every program but the window server waits for its last GPU submission, at most this many ms (0: off)");
 
 /* Runtime switch for DCVS policy (0: legacy load policy; 1: frame-deadline policy). */
-uint32_t hakios_gpu_dcvs_policy = 0;
+uint32_t hakios_gpu_dcvs_policy = 1;
 SYSCTL_UINT(_kern_hakios, OID_AUTO, gpu_dcvs_policy, CTLFLAG_RW | CTLFLAG_LOCKED, &hakios_gpu_dcvs_policy, 0,
-    "GPU DCVS policy (0: load-based, 1: frame-deadline)");
+    "GPU DCVS policy (1: frame-deadline, 0: load-based)");
 
 /*
  * The GPU's programs' buffers given back and kept for the next of the same size (iokit/Kernel/BoardGPU.cpp, struct
@@ -5494,7 +5494,7 @@ static uint8_t dcvs_bus[5];
 static bool dcvs_has_bus;
 static uint64_t dcvs_last_load, dcvs_last_submit, dcvs_last_tick;
 static uint64_t dcvs_ms_at[6];          /* time spent at each speed, in ns (by the worker's ticks) */
-static struct adreno_dcvs_deadline dcvs_deadline;       /* kern.hakios.gpu_dcvs_policy=1's */
+static struct adreno_dcvs_deadline dcvs_deadline;       /* the frame-deadline policy's */
 static uint32_t dcvs_khz[15];
 static unsigned dcvs_want;              /* the speed the frames done since ask for, not asked of the GMU yet (0: none) */
 static bool dcvs_rested;                /* the submission being given is the first in 200 ms */

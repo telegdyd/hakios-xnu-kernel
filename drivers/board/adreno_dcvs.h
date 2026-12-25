@@ -104,7 +104,7 @@ adreno_busy_pct(uint64_t ticks, uint64_t previous, uint64_t elapsed_ns)
 }
 
 /*
- * The frame-deadline policy (kern.hakios.gpu_dcvs_policy=1; adreno_dcvs_target() above is the other, 0). Three things
+ * The frame-deadline policy (kern.hakios.gpu_dcvs_policy=0 is adreno_dcvs_target() above). Three things
  * ask for a speed:
  *   - the window server's frames: the slowest speed at which a recent high of their GPU cycles fits the budget. Their
  *     cost is what the core itself wrote down (board/adreno_usage.h), all submissions of a frame together, with the
