@@ -409,6 +409,47 @@ hook_mode_loupe(Class layer)
 }
 
 /*
+ * The glass behind the strip of modes (UIKit's UISDFBackdropView, a CABackdropLayer) takes what is under it anew every
+ * 1/30 s by a clock of its own (updateRate). In the video modes that is the preview, 30 pictures a second by the camera's
+ * clock: out of step, the window server drew the whole screen for each of the two, up to 60 times a second. At 0, as
+ * Camera's other blurs have it, the glass follows what is under it, in the same frame.
+ */
+static void (*original_set_update_rate)(id, SEL, double);
+
+static void
+set_update_rate(id self, SEL sel, double seconds)
+{
+	static bool told;
+
+	if (seconds > 0) {
+		if (!told) {
+			told = true;
+			say("hakios: Camera: the glass follows the picture under it, not a clock of its own (every %.1f ms)\n", seconds * 1000);
+		}
+		seconds = 0;
+	}
+	original_set_update_rate(self, sel, seconds);
+}
+
+static void
+hook_glass_rate(void)
+{
+	Class backdrop = objc_getClass("CABackdropLayer");
+	Method rate = backdrop != Nil ? class_getInstanceMethod(backdrop, sel_registerName("setUpdateRate:")) : NULL;
+	char type[8] = "";
+
+	if (rate != NULL) {
+		method_getArgumentType(rate, 2, type, sizeof(type));
+	}
+	if (strcmp(type, "d") != 0) {
+		say("hakios: Camera: no -[CABackdropLayer setUpdateRate:] of a double here: the glass keeps its clock\n");
+		return;
+	}
+	original_set_update_rate = (void (*)(id, SEL, double))method_getImplementation(rate);
+	method_setImplementation(rate, (IMP)set_update_rate);
+}
+
+/*
  * When the board also has a 3x telephoto sensor (e.g. negroni's OV08A10), insert a 3.0x CAMZoomPoint
  * into BackWideDual's continuous zoom platter (0.5x, 1.0x, 5.0x max -> 0.5x, 1.0x, 3.0x, 5.0x max)
  * so Camera.app renders a native ".5 | 1x | 3" pill bar that taps straight into optical 3x handoff.
@@ -665,6 +706,7 @@ camera_app_init(void)
 		}
 	}
 	hook_mode_loupe(layer);
+	hook_glass_rate();
 	preview_class = objc_getClass("AVCaptureVideoPreviewLayer");
 	bounds = class_getInstanceMethod(layer, sel_registerName("setBounds:"));
 	frame = class_getInstanceMethod(layer, sel_registerName("setFrame:"));
