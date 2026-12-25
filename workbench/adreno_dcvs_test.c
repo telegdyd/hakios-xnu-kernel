@@ -158,6 +158,25 @@ main(void)
 		}
 		assert(level == 1);
 
+		/* the phone's own wallpaper, 5.15 ms at 220 MHz: inside the budget though not the margin, so the slowest speed too
+		 * when they come ten a second; at 120 Hz the same frame keeps the speed above */
+		adreno_dcvs_deadline_init(&st, 5);
+		for (level = 5, t = 1000000; t < 3000000; t += 100000) {
+			DONE(true, t, 10, 1133000000ull, khz5, 5, 0);
+			level = adreno_dcvs_look(&st, level, 5, khz5, true, 6, false, true, NS(t + 99900));
+		}
+		assert(level == 1);
+		for (; t < 5000000; t += 100000) {
+			DONE(true, t, 10, 1133000000ull, khz5, 5, 0);
+			level = adreno_dcvs_look(&st, level, 5, khz5, true, 6, false, true, NS(t + 99900));
+			assert(level == 1);
+		}
+		adreno_dcvs_deadline_init(&st, 5);
+		for (level = 5, t = 1000000; t < 3000000; t += 8333) {
+			DONE(true, t, 10, 1133000000ull, khz5, 5, 0);
+		}
+		assert(level == 2);
+
 		/* Control Center: 10 ms at 492 MHz, the speed up as soon as that work is seen, not when the next frame is complete */
 		adreno_dcvs_deadline_init(&st, 3);
 		level = 3, t = 1000000;

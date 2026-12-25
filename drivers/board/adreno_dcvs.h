@@ -120,6 +120,7 @@ adreno_busy_pct(uint64_t ticks, uint64_t previous, uint64_t elapsed_ns)
 #define ADRENO_DCVS_PERIOD_NS   8333333ull
 #define ADRENO_DCVS_BUDGET_US   5500u           /* of a frame's 8333: the processors' work on it comes first */
 #define ADRENO_DCVS_MARGIN_PCT  85u             /* down only when it fits this much of the budget there */
+#define ADRENO_DCVS_SPARSE      4u              /* frames so many refreshes apart need no margin: a wallpaper's ten a second */
 #define ADRENO_DCVS_DOWN_FRAMES 6u              /* ... for this many frames, or for ADRENO_DCVS_IDLE_NS */
 #define ADRENO_DCVS_LOAD_PCT    75u
 #define ADRENO_DCVS_APP_FRAMES  8u              /* an app's pictures shown one after another, each within APP_GAP_NS */
@@ -129,6 +130,7 @@ struct adreno_dcvs_deadline {
 	/* the frame whose submissions are being added up */
 	bool            open;
 	uint64_t        given;                  /* its first submission's */
+	uint64_t        given_before;           /* ... and the frame's before it (0: none) */
 	uint64_t        end;                    /* ... and the end of the window server's last (the copy comes when it comes) */
 	uint64_t        cycles;                 /* microseconds times kHz */
 	uint64_t        seen_ns;                /* when its last one was added */
@@ -207,9 +209,12 @@ static inline unsigned
 adreno_dcvs_frame(struct adreno_dcvs_deadline *st, unsigned level, unsigned top, const uint32_t *khz, uint64_t now)
 {
 	bool late = st->end > st->given && st->end - st->given > ADRENO_DCVS_PERIOD;
+	bool sparse = st->given_before != 0 && st->given - st->given_before >= ADRENO_DCVS_SPARSE * ADRENO_DCVS_PERIOD;
+	uint32_t roomy_us = sparse ? ADRENO_DCVS_BUDGET_US : ADRENO_DCVS_BUDGET_US * ADRENO_DCVS_MARGIN_PCT / 100;
 	unsigned want;
 
 	st->open = false;
+	st->given_before = st->given;
 	st->peak_cycles = st->cycles >= st->peak_cycles ? st->cycles : (st->peak_cycles * 7 + st->cycles) / 8;
 	want = adreno_dcvs_speed_for(st->peak_cycles, ADRENO_DCVS_BUDGET_US, khz, top);
 	if (late && want <= level) {
@@ -217,13 +222,13 @@ adreno_dcvs_frame(struct adreno_dcvs_deadline *st, unsigned level, unsigned top,
 	}
 	if (want >= level) {
 		if (late || want > level ||
-		    adreno_dcvs_speed_for(st->peak_cycles, ADRENO_DCVS_BUDGET_US * ADRENO_DCVS_MARGIN_PCT / 100, khz, top) >= level) {
+		    adreno_dcvs_speed_for(st->peak_cycles, roomy_us, khz, top) >= level) {
 			st->room_frames = 0;
 		}
 		st->last_needed = want;
 		return want;
 	}
-	if (adreno_dcvs_speed_for(st->peak_cycles, ADRENO_DCVS_BUDGET_US * ADRENO_DCVS_MARGIN_PCT / 100, khz, top) >= level) {
+	if (adreno_dcvs_speed_for(st->peak_cycles, roomy_us, khz, top) >= level) {
 		st->room_frames = 0;
 		st->last_needed = level;
 		return level;
