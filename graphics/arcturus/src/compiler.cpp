@@ -572,14 +572,16 @@ bool scratchToRegisters(nir_shader* nir) {
 // offsets and weights into scratch and reads three of them back each turn of its loop, the texture coordinates waiting
 // on them: 3.1-5.3 ms for 77x184 to 184x125 pixels on the phone, iconservicesagent's icons blocking the window server's
 // frames behind them on the GPU. Every access must be one dwords can serve: 32-bit components at a 4-byte alignment,
-// 64-bit ones as two dwords, an 8- or 16-bit scalar inside one dword (a store read, merged and written back); else the
-// scratch is left as it is. ARCTURUS_ENGINE_KEEP_SCRATCH=1: never (a bisect).
+// 64-bit ones as two dwords, 8- or 16-bit ones each inside one dword (a store read, merged and written back); else the
+// scratch is left as it is. With nothing but halves in it, it is an array of halves: MetalPerformanceShaders' Lanczos
+// upscaler sums four pixels in a half4[4], 6 of the 11 ms a frame of Portrait's blur took while that was private memory.
+// ARCTURUS_ENGINE_KEEP_SCRATCH=1: never (a bisect).
 bool scratchToLocal(nir_shader* nir) {
     if (nir->scratch_size == 0 || nir->scratch_size > 256 || getenv("ARCTURUS_ENGINE_KEEP_SCRATCH") != nullptr) return false;
     nir_function_impl* entry = nir_shader_get_entrypoint(nir);
     if (entry == nullptr) return false;
     std::vector<nir_intrinsic_instr*> uses;
-    bool ok = true;
+    bool ok = true, halves = true;
     nir_foreach_function_impl(impl, nir) {
         nir_foreach_block(block, impl) {
             nir_foreach_instr(instr, block) {
@@ -592,38 +594,40 @@ bool scratchToLocal(nir_shader* nir) {
                 const unsigned comps = load ? in->def.num_components : in->src[0].ssa->num_components;
                 const unsigned align = nir_intrinsic_align(in);
                 if (bits == 32 || bits == 64) ok = ok && align >= 4;
-                else if (bits == 16) ok = ok && comps == 1 && align >= 2;
+                else if (bits == 16) ok = ok && align >= 2;
                 else if (bits == 8) ok = ok && comps == 1;
                 else ok = false;
+                halves = halves && bits == 16;
                 uses.push_back(in);
             }
         }
     }
     if (!ok || uses.empty()) return false;
-    const unsigned words = (nir->scratch_size + 3) / 4;
-    nir_variable* var = nir_local_variable_create(entry, glsl_array_type(glsl_uint_type(), words, 0), "hakios_scratch");
+    const unsigned words = halves ? (nir->scratch_size + 1) / 2 : (nir->scratch_size + 3) / 4;
+    nir_variable* var = nir_local_variable_create(entry, glsl_array_type(halves ? glsl_uint16_t_type() : glsl_uint_type(), words, 0), "hakios_scratch");
     nir_builder b = nir_builder_create(entry);
     for (nir_intrinsic_instr* in : uses) {
         b.cursor = nir_before_instr(&in->instr);
         const bool load = in->intrinsic == nir_intrinsic_load_scratch;
         nir_def* off = in->src[load ? 0 : 1].ssa;
         if (off->bit_size != 32) off = nir_u2u32(&b, off);
-        nir_def* word = nir_ushr_imm(&b, off, 2);
+        nir_def* word = nir_ushr_imm(&b, off, halves ? 1 : 2);
         auto at = [&](nir_def* index) { return nir_build_deref_array(&b, nir_build_deref_var(&b, var), index); };
         const unsigned bits = load ? in->def.bit_size : in->src[0].ssa->bit_size;
         const unsigned comps = load ? in->def.num_components : in->src[0].ssa->num_components;
         if (load) {
             nir_def* got[NIR_MAX_VEC_COMPONENTS];
             for (unsigned c = 0; c < comps; c++) {
-                if (bits == 32) {
+                if (bits == 32 || halves) {
                     got[c] = nir_load_deref(&b, at(nir_iadd_imm(&b, word, c)));
                 } else if (bits == 64) {
                     nir_def* lo = nir_load_deref(&b, at(nir_iadd_imm(&b, word, 2 * c)));
                     nir_def* hi = nir_load_deref(&b, at(nir_iadd_imm(&b, word, 2 * c + 1)));
                     got[c] = nir_pack_64_2x32_split(&b, lo, hi);
                 } else {
-                    nir_def* w = nir_load_deref(&b, at(word));
-                    nir_def* shift = nir_imul_imm(&b, nir_iand_imm(&b, off, 3), 8);
+                    nir_def* own = nir_iadd_imm(&b, off, c * bits / 8);
+                    nir_def* w = nir_load_deref(&b, at(nir_ushr_imm(&b, own, 2)));
+                    nir_def* shift = nir_imul_imm(&b, nir_iand_imm(&b, own, 3), 8);
                     got[c] = nir_u2uN(&b, nir_ushr(&b, w, shift), bits);
                 }
             }
@@ -634,14 +638,15 @@ bool scratchToLocal(nir_shader* nir) {
             for (unsigned c = 0; c < comps; c++) {
                 if (!((mask >> c) & 1)) continue;
                 nir_def* v = nir_channel(&b, value, c);
-                if (bits == 32) {
+                if (bits == 32 || halves) {
                     nir_store_deref(&b, at(nir_iadd_imm(&b, word, c)), v, 1);
                 } else if (bits == 64) {
                     nir_store_deref(&b, at(nir_iadd_imm(&b, word, 2 * c)), nir_unpack_64_2x32_split_x(&b, v), 1);
                     nir_store_deref(&b, at(nir_iadd_imm(&b, word, 2 * c + 1)), nir_unpack_64_2x32_split_y(&b, v), 1);
                 } else {
-                    nir_deref_instr* d = at(word);
-                    nir_def* shift = nir_imul_imm(&b, nir_iand_imm(&b, off, 3), 8);
+                    nir_def* own = nir_iadd_imm(&b, off, c * bits / 8);
+                    nir_deref_instr* d = at(nir_ushr_imm(&b, own, 2));
+                    nir_def* shift = nir_imul_imm(&b, nir_iand_imm(&b, own, 3), 8);
                     nir_def* keep = nir_inot(&b, nir_ishl(&b, nir_imm_int(&b, int((1u << bits) - 1)), shift));
                     nir_def* w = nir_iand(&b, nir_load_deref(&b, d), keep);
                     nir_store_deref(&b, d, nir_ior(&b, w, nir_ishl(&b, nir_u2u32(&b, v), shift)), 1);

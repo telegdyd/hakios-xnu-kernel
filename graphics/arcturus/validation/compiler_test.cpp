@@ -2258,3 +2258,21 @@ TEST(a_kernel_that_makes_its_place_in_the_grid_by_hand_has_free_axes) {
         CHECK_EQ(k->freeAxes, axes);
     }
 }
+
+// a small local array of half vectors, summed into and written from by a loop's index, is kept in registers: no private memory
+TEST(a_local_array_of_half_vectors_is_kept_in_registers) {
+    if (!hasCompiler()) return;
+    std::vector<uint8_t> bc = bitcodeOf("half_array");
+    CHECK(!bc.empty());
+    if (bc.empty()) return;
+    std::string why;
+    auto k = compileAir(bc.data(), bc.size(), &why, {}, 0x07030001);
+    CHECK(k != nullptr);
+    if (k == nullptr) {
+        std::printf("       %s\n", why.c_str());
+        return;
+    }
+    CHECK_EQ(k->kernel.pvtmemSize, 0u);
+    CHECK(k->listing.find("stp.") == std::string::npos);
+    CHECK(k->listing.find("ldp.") == std::string::npos);
+}
