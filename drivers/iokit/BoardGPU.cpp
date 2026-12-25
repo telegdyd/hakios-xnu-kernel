@@ -79,6 +79,11 @@ bool hakios_gpu_irq_active(void);
 extern uint32_t hakios_gpu_fence_event;
 uint32_t hakios_gpu_last(void);
 void hakios_gpu_worked(uint64_t * microseconds, uint32_t * submissions, uint32_t by[7]);
+/* whose a submission is, and the window server's part of the GPU's time (board/adreno_usage.h, whose ADRENO_SENT_* these are) */
+#define GPU_SENT_WINDOW_SERVER  1u
+#define GPU_SENT_PROGRAM        2u
+void hakios_gpu_sent_by(uint32_t fence, uint32_t who);
+void hakios_gpu_window_server(char * line, size_t size);
 void hakios_gpu_report(const char * why);
 void hakios_gpu_ib(uint64_t ib[2]);
 static void gpuSayWhose(void);
@@ -315,16 +320,10 @@ static bool gGPUCached;                         /* boot-arg gpu_cached=1 */
  * submissions is ahead of the window server's next. (0: off; 30 by default -- board/adreno.c has the numbers.)
  */
 extern "C" uint32_t hakios_gpu_fair_ms;       /* (board/adreno.c, where sysctl kern.hakios.gpu_fair_ms changes it) */
-extern "C" uint32_t hakios_gpu_current_khz(void);
 #define gGPUFairMs hakios_gpu_fair_ms
 extern "C" void hakios_cputop_start(void);
 extern "C" void hakios_display_poll_settle(void);
 static uint64_t gGPUFairWaits, gGPUFairWaited;  /* submissions that waited so, and for how long together (absolute time) */
-/* Step 0 telemetry: window-server GPU time with its clock speed, and time spent queued behind another program's fence */
-static uint32_t gOtherLastFence, gWSLastFence, gWSBehindFence, gWSLastKhz;
-static uint64_t gWSLastSubmitTime, gWSBehindStart;
-static uint32_t gWSStatFrames, gWSStatBehind;
-static uint64_t gWSStatGpuTime, gWSStatBehindTime, gWSStatKhzSum;
 static TUNABLE(uint32_t, gGPUClientSnapshot, "gpu_client_snapshot", 1);
 static bool gGPUSaidSetIova;                    /* MSM_INFO_SET_IOVA has been refused out loud once */
 
@@ -376,16 +375,6 @@ gpuWait(uint32_t fence, uint64_t milliseconds)
 
 	nanoseconds_to_absolutetime(milliseconds * NSEC_PER_MSEC, &patience);
 	for (uint32_t iter = 0;; iter++) {
-		if (gWSBehindFence != 0 && hakios_gpu_done(gWSBehindFence)) {
-			gWSStatBehindTime += mach_absolute_time() - gWSBehindStart;
-			gWSBehindFence = 0;
-		}
-		if (gWSLastFence != 0 && hakios_gpu_done(gWSLastFence)) {
-			gWSStatFrames++;
-			gWSStatGpuTime += mach_absolute_time() - gWSLastSubmitTime;
-			gWSStatKhzSum += gWSLastKhz;
-			gWSLastFence = 0;
-		}
 		if (hakios_gpu_done(fence)) {
 			if (fallback) {
 				gGPUIRQFallbacks++;
@@ -3165,34 +3154,7 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 	}
 	/* (after the submission given again, too: clientClose() and gpu_fair_ms wait for this one) */
 	fLastFence = request->fence != 0 ? request->fence : fLastFence;
-	if (request->fence != 0) {
-		uint64_t now = mach_absolute_time();
-
-		if (gWSBehindFence != 0 && hakios_gpu_done(gWSBehindFence)) {
-			gWSStatBehindTime += now - gWSBehindStart;
-			gWSBehindFence = 0;
-		}
-		if (gWSLastFence != 0 && hakios_gpu_done(gWSLastFence)) {
-			gWSStatFrames++;
-			gWSStatGpuTime += now - gWSLastSubmitTime;
-			gWSStatKhzSum += gWSLastKhz;
-			gWSLastFence = 0;
-		}
-		if (fYields) {
-			gOtherLastFence = request->fence;
-		} else {
-			if (gOtherLastFence != 0 && !hakios_gpu_done(gOtherLastFence)) {
-				gWSStatBehind++;
-				if (gWSBehindFence == 0) {
-					gWSBehindFence = gOtherLastFence;
-					gWSBehindStart = now;
-				}
-			}
-			gWSLastFence = request->fence;
-			gWSLastSubmitTime = now;
-			gWSLastKhz = hakios_gpu_current_khz();
-		}
-	}
+	hakios_gpu_sent_by(request->fence, fYields ? GPU_SENT_PROGRAM : GPU_SENT_WINDOW_SERVER);
 	if (gpu_log && request->fence != 0) {
 		/* "tl: Q FENCE at US: N buffers, B of 4 MB or more, W words of commands": what was given (tl: q: what it took) */
 		uint32_t big = 0, all_words = 0;
@@ -3302,17 +3264,13 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 			    gGPUFairWaits, gGPUFairMs, gGPUFairWaits ? waited / 1000 / gGPUFairWaits : 0);
 			gGPUFairWaits = gGPUFairWaited = 0;
 		}
-		if (gWSStatFrames != 0 || gWSStatBehind != 0) {
-			uint64_t wsNs, behindNs;
+		{
+			char line[256];
 
-			absolutetime_to_nanoseconds(gWSStatGpuTime, &wsNs);
-			absolutetime_to_nanoseconds(gWSStatBehindTime, &behindNs);
-			IOLog("HakiosGPU: ws: %u submissions, %llu us avg at %llu MHz avg; %u behind another client (%llu us avg)\n",
-			    gWSStatFrames, gWSStatFrames ? wsNs / 1000 / gWSStatFrames : 0,
-			    gWSStatFrames ? (gWSStatKhzSum / gWSStatFrames) / 1000 : 0,
-			    gWSStatBehind, gWSStatBehind ? behindNs / 1000 / gWSStatBehind : 0);
-			gWSStatFrames = gWSStatBehind = 0;
-			gWSStatGpuTime = gWSStatBehindTime = gWSStatKhzSum = 0;
+			hakios_gpu_window_server(line, sizeof(line));
+			if (line[0] != 0) {
+				IOLog("HakiosGPU: window server: %s\n", line);
+			}
 		}
 		if (gpu_va != 0) {
 			/*

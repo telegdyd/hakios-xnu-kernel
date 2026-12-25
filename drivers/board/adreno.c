@@ -115,6 +115,7 @@
 #include "smmu.h"
 #include "cache.h"
 #include "adreno_profile.h"
+#include "adreno_usage.h"
 #include "mdt.h"
 
 #include "board.h"
@@ -1200,7 +1201,7 @@ smmu_layout(void)
 	printf("adreno: %u: SMMU: %u stream match registers, %u contexts, %u pages of %#x before the contexts' own; "
 	    "idr2 %#x (granules:%s%s%s, ias %u oas %u)\n", step,
 	    smmu_matches, smmu_contexts, smmu_pages, smmu_page, idr2,
-	    (idr2 & (1u << 12)) ? " 4K" : "", (idr2 & (1u << 14)) ? " 16K" : "", (idr2 & (1u << 13)) ? " 64K" : "",
+	    (idr2 & (1u << 12)) ? " 4K" : "", (idr2 & (1u << 13)) ? " 16K" : "", (idr2 & (1u << 14)) ? " 64K" : "",
 	    idr2 & 0xf, (idr2 >> 4) & 0xf);
 	if (2 * smmu_pages * smmu_page != smmu.size) {
 		printf("adreno: %u: that makes %#x of registers, the device tree says %#x: not reading further\n", step,
@@ -4152,6 +4153,8 @@ static uint32_t gpu_timed;              /* ... of the last whose times have been
 static uint64_t gpu_ticks;              /* how long the core has worked on the submissions added up */
 static uint32_t gpu_timed_count;
 static uint32_t gpu_timed_by[7];        /* ... how many of them under 0.1, 0.25, 0.5, 1, 2, 4 ms, and longer */
+static struct adreno_sent gpu_sent[GPU_TIMES];  /* those submissions as they were given: whose, when, at what speed */
+static struct adreno_usage gpu_ws;      /* the window server's, since last asked (hakios_gpu_window_server()) */
 static uint32_t gpu_exact = 1;          /* boot-arg gpu_exact=0: the core does not wait to be idle before it notes the time */
 static uint32_t gpu_recover;            /* boot-arg gpu_recover=1: a core that has stopped answering is reset and given work again */
 static uint32_t gpu_recoveries;         /* ... and how many times that has been done in this run */
@@ -4724,18 +4727,6 @@ SYSCTL_DECL(_kern_hakios);
 SYSCTL_UINT(_kern_hakios, OID_AUTO, gpu_fair_ms, CTLFLAG_RW | CTLFLAG_LOCKED, &hakios_gpu_fair_ms, 0,
     "every program but the window server waits for its last GPU submission, at most this many ms (0: off)");
 
-/* Current requested 3D core clock in kHz, for telemetry (BoardGPU.cpp) and deadline DCVS. */
-uint32_t
-hakios_gpu_current_khz(void)
-{
-	return core_khz;
-}
-
-/* Runtime switch for DCVS policy (0: legacy load policy; 1: frame-deadline policy when wired). */
-uint32_t hakios_gpu_dcvs_policy = 0;
-SYSCTL_UINT(_kern_hakios, OID_AUTO, gpu_dcvs_policy, CTLFLAG_RW | CTLFLAG_LOCKED, &hakios_gpu_dcvs_policy, 0,
-    "GPU DCVS policy (0: load-based, 1: frame-deadline)");
-
 /*
  * The GPU's programs' buffers given back and kept for the next of the same size (iokit/Kernel/BoardGPU.cpp, struct
  * gpu_kept) are let go once given back longer than this many seconds ago (0: only when their program asks again, as
@@ -4792,6 +4783,28 @@ ring_time(uint32_t fence, uint32_t end)
 	ring(0);
 }
 
+/* What the core's always-on counter says now, by the GMU's copy of it (the same count as the ring's CP_REG_TO_MEM). */
+static uint64_t
+gpu_clock(void)
+{
+	uint32_t high = rd(gmu.base + GMU_ALWAYS_ON_COUNTER_H), low = rd(gmu.base + GMU_ALWAYS_ON_COUNTER_L);
+	uint32_t again = rd(gmu.base + GMU_ALWAYS_ON_COUNTER_H);
+
+	if (again != high) {
+		low = rd(gmu.base + GMU_ALWAYS_ON_COUNTER_L);
+	}
+	return (uint64_t)again << 32 | low;
+}
+
+/* Whose the submission just given is (ADRENO_SENT_*; the kernel's own unless said), under the lock it was given with. */
+void
+hakios_gpu_sent_by(uint32_t fence, uint32_t who)
+{
+	if (fence != 0 && gpu_sent[fence % GPU_TIMES].fence == fence) {
+		gpu_sent[fence % GPU_TIMES].who = who;
+	}
+}
+
 /* Add up the times of the submissions the core has finished since this was last done. */
 static void
 gpu_times(void)
@@ -4807,6 +4820,7 @@ gpu_times(void)
 	while (gpu_timed != done) {
 		uint32_t slot = ++gpu_timed % GPU_TIMES;
 
+		adreno_usage_done(&gpu_ws, gpu_sent, times, GPU_TIMES, gpu_timed);
 		if (gpu_timed != 0 && times[2 * slot + 1] > times[2 * slot]) {
 			static const uint32_t under[6] = { 1920, 4800, 9600, 19200, 38400, 76800 };     /* (19.2 ticks a microsecond) */
 			uint64_t ticks = times[2 * slot + 1] - times[2 * slot];
@@ -4844,6 +4858,27 @@ hakios_gpu_worked(uint64_t *microseconds, uint32_t *submissions, uint32_t by[7])
 	bzero(gpu_timed_by, sizeof(gpu_timed_by));
 	gpu_ticks = 0;
 	gpu_timed_count = 0;
+}
+
+/*
+ * The window server's own part of it since last asked, for BoardGPU.cpp's report (which asks hakios_gpu_worked() first,
+ * so the times are added up): a line, empty when it gave nothing.
+ */
+void
+hakios_gpu_window_server(char *line, size_t size)
+{
+	struct adreno_usage use = gpu_ws;
+
+	bzero(&gpu_ws, sizeof(gpu_ws));
+	line[0] = 0;
+	if (use.count == 0 && use.untimed == 0) {
+		return;
+	}
+	snprintf(line, size, "%u submissions, %llu us of the GPU each at %llu MHz, longest %llu us, %llu ms in all; %u behind another "
+	    "program's work, %llu us each, longest %llu us; %u without times, %u without a wait", use.count,
+	    use.count ? use.ticks * 10 / 192 / use.count : 0, use.ticks ? use.khz_ticks / use.ticks / 1000 : 0,
+	    use.longest * 10 / 192, use.ticks / 19200, use.behind, use.behind ? use.behind_ticks * 10 / 192 / use.behind : 0,
+	    use.behind_longest * 10 / 192, use.untimed, use.clockless);
 }
 
 #define CP_WAIT_TIMESTAMP       0x14
@@ -5008,6 +5043,9 @@ hakios_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t cou
 	if (++gpu_fence == 0) {
 		gpu_fence = 1;
 	}
+	gpu_sent[gpu_fence % GPU_TIMES] = (struct adreno_sent){
+		.given = gpu_clock(), .fence = gpu_fence, .khz = core_khz, .who = ADRENO_SENT_KERNEL
+	};
 	if (adreno_gen7()) {
 		gpu_submit_a730(addresses, words, count);
 		return ring_send() ? gpu_fence : 0;       /* (gpu-ifpc: a core that does not wake is given up) */

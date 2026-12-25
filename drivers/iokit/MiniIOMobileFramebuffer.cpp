@@ -294,10 +294,13 @@ static TUNABLE(uint32_t, gFps, "fb_fps", 1);
  * kept the kernel at a second of processor time in two; the phone ran at 85 C, its cores held at 1.2-1.5 GHz.
  */
 static TUNABLE_WRITEABLE(uint32_t, gScanout, "fb_scanout", 1);
-/* Step 0 runtime switch (1..10, default 1): divide DPU auto-refresh while locking gPanel.period so vsync stays steady. */
+/*
+ * Boot-arg fb_refresh_div=N, or sysctl kern.hakios.fb_refresh_div=N at any time (refreshDivApply() below): the controller
+ * sends the picture at every Nth refresh of the panel only, 1 to 10 (a flip then waits up to 83 ms, under FLIP_TAKEN_MS).
+ * For measuring what a still screen's readouts cost; motion is divided too.
+ */
 static TUNABLE_WRITEABLE(uint32_t, gRefreshDiv, "fb_refresh_div", 1);
-SYSCTL_UINT(_kern_hakios, OID_AUTO, fb_refresh_div, CTLFLAG_RW | CTLFLAG_LOCKED, &gRefreshDiv, 0,
-    "fb_refresh_div: DPU auto-refresh frame divider (1..10; 1 = every refresh)");
+#define REFRESH_DIV_MOST        10u
 #define INTF_INTR_CLEAR         0x1c8
 extern "C" void loader_screen_shown(uint64_t phys);
 extern "C" void loader_screen_shown_frame(uint64_t phys, uint32_t width, uint32_t height, uint32_t stride);
@@ -1003,7 +1006,9 @@ static TUNABLE(uint32_t, gScanLeadUs, "fb_scan_lead", 2000);
 
 struct panel_scan {
 	bool            ok;
-	bool            periodLocked;   /* frozen when fb_refresh_div > 1 so divided INTF_FRAME_COUNT does not inflate period */
+	bool            periodLocked;   /* fb_refresh_div: the frames counted are not the panel's refreshes: the period stays */
+	bool            periodResuming; /* ... every refresh sent again: measured anew from resume_frame on */
+	uint32_t        resume_frame;
 	uint32_t        lines;          /* lines a readout */
 	uint64_t        line_ticks;     /* absolute time a line */
 	uint64_t        period;         /* absolute time from one readout to the next */
@@ -1024,6 +1029,52 @@ usToAbs(uint64_t us)
 	return t;
 }
 
+static uint32_t gRefreshDivNow = 1;     /* fb_refresh_div as the controller has it */
+
+/*
+ * fb_refresh_div given to the controller, if it has another; the caller holds the display (mdssHold()). The display's
+ * power-down keeps the register and gives it back, so what was written stays true over a sleep; with the panel asleep it
+ * is left alone (its way down has auto-refresh off). Also once fb_flip is off (6): a divider must not outlive its use.
+ */
+static void
+refreshDivApply(void)
+{
+	uint32_t wanted = MIN(MAX(gRefreshDiv, 1u), REFRESH_DIV_MOST);
+
+	if ((gFlipState != 1 && gFlipState != 6) || gPanelAsleep || wanted == gRefreshDivNow) {
+		return;
+	}
+	if (wanted != 1) {
+		gPanel.periodLocked = true;
+	}
+	__atomic_store_n(&gRefreshDivNow, wanted, __ATOMIC_SEQ_CST);
+	intfWrite(INTF_TEAR_AUTOREFRESH_CONFIG, 0x80000000u | wanted);
+}
+
+/* (at once, and not with the next frame: a still screen has none; with the display off, or before the first flip, then) */
+static int
+sysctl_fb_refresh_div SYSCTL_HANDLER_ARGS
+{
+#pragma unused(arg1, arg2)
+	uint32_t value = gRefreshDiv;
+	int error = sysctl_handle_int(oidp, &value, 0, req);
+
+	if (error != 0 || req->newptr == USER_ADDR_NULL) {
+		return error;
+	}
+	if (value < 1 || value > REFRESH_DIV_MOST) {
+		return EINVAL;
+	}
+	gRefreshDiv = value;
+	if (mdssMapped() && mdssHold()) {
+		refreshDivApply();
+		mdssRelease();
+	}
+	return 0;
+}
+SYSCTL_PROC(_kern_hakios, OID_AUTO, fb_refresh_div, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, sysctl_fb_refresh_div,
+    "IU", "the picture sent at every Nth refresh of the panel only (1 to 10; 1: at each)");
+
 /* Read the counters once; while a readout is going on, it says exactly when it began. */
 static void
 scanObserve(void)
@@ -1041,7 +1092,20 @@ scanObserve(void)
 	}
 	gPanel.start = now - (uint64_t) line * gPanel.line_ticks;
 	gPanel.frame = frame;
-	if (!gPanel.periodLocked && frame - gPanel.ref_frame >= 240) {   /* four seconds and more: the period, to a part in 10^5 */
+	if (gPanel.periodLocked) {
+		if (gRefreshDivNow != 1) {
+			gPanel.periodResuming = false;
+		} else if (!gPanel.periodResuming) {
+			gPanel.periodResuming = true;
+			gPanel.resume_frame = frame + 2;        /* (the count begun under the divider runs out first) */
+		} else if ((int32_t) (frame - gPanel.resume_frame) >= 0) {
+			gPanel.ref_start = gPanel.start;
+			gPanel.ref_frame = frame;
+			gPanel.periodResuming = gPanel.periodLocked = false;
+		}
+		return;
+	}
+	if (frame - gPanel.ref_frame >= 240) {   /* four seconds and more: the period, to a part in 10^5 */
 		gPanel.period = (gPanel.start - gPanel.ref_start) / (frame - gPanel.ref_frame);
 	}
 }
@@ -1227,7 +1291,7 @@ public:
 	uint32_t        fVideoPipesOn;          /* 1: VIG2, 2: VIG3 */
 	uint32_t        fStatVideoFrames, fStatVideoRefused, fStatVideoUnderruns;
 	/* Step 0 presenter waste counters */
-	uint32_t        fStatSameSwap, fStatSameCopy, fStatLastIntfFrame, fRefreshDivApplied;
+	uint32_t        fStatSameSwap, fStatSameCopy, fStatLastIntfFrame;
 	bool            fStatHasIntfFrame, fPrevSwapValid, fPrevUnderValid;
 	uint32_t        fPrevSwapSid[SWAP_LAYERS], fPrevSwapSeed[SWAP_LAYERS], fPrevSwapDrawn[SWAP_LAYERS];
 	int32_t         fPrevSwapRect[SWAP_LAYERS][8];
@@ -4616,16 +4680,8 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 	 * once it has left it. A frame the GPU does not take is drawn by the processors below, into the panel's own memory.
 	 */
 	bool mdss = !gPanelAsleep && mdssHold();
-	/* Step 0: apply fb_refresh_div (clamped 1..10 so FLIP_TAKEN_MS=100 ms never trips flipOff) */
-	if (mdss && gFlipState == 1) {
-		uint32_t wantDiv = gRefreshDiv < 1 ? 1 : (gRefreshDiv > 10 ? 10 : gRefreshDiv);
-		if (wantDiv != (fRefreshDivApplied ? fRefreshDivApplied : 1)) {
-			if (wantDiv > 1) {
-				gPanel.periodLocked = true;
-			}
-			intfWrite(INTF_TEAR_AUTOREFRESH_CONFIG, 0x80000000u | wantDiv);
-			fRefreshDivApplied = wantDiv;
-		}
+	if (mdss) {
+		refreshDivApply();              /* (set by a boot-arg, or while the display was off) */
 	}
 	/* Step 0: count swaps whose layers (surface ID, seed, GPU-drawn mark, and src/dst rects) are identical to the last */
 	{
@@ -5125,7 +5181,8 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 				uint32_t cur = intfRead(INTF_FRAME_COUNT);
 
 				if (fStatHasIntfFrame) {
-					intfFrames = cur - fStatLastIntfFrame;
+					/* (a counter that began again with the display's power: what it says since) */
+					intfFrames = cur >= fStatLastIntfFrame ? cur - fStatLastIntfFrame : cur;
 					noNew = intfFrames > fStatFrames ? intfFrames - fStatFrames : 0;
 				}
 				fStatLastIntfFrame = cur;
@@ -5133,7 +5190,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 			}
 			IOLog("MiniIOMobileFramebuffer: waste: %u identical swaps, %u unchanged underlay copies, "
 			    "%u panel refreshes without a new frame (of %u; div %u)\n",
-			    fStatSameSwap, fStatSameCopy, noNew, intfFrames, fRefreshDivApplied ? fRefreshDivApplied : 1);
+			    fStatSameSwap, fStatSameCopy, noNew, intfFrames, gRefreshDivNow);
 			fStatSameSwap = fStatSameCopy = 0;
 		}
 		if (surfaces[0] != NULL) {
