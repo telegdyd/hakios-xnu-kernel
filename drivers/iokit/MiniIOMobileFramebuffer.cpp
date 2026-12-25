@@ -5231,14 +5231,15 @@ hakios_fb_frame_event(char kind, uint32_t sid, uint32_t value)
  * From a GPU submission that is to draw into S, which the display reads: S is the frame on the panel, and no newer one is on
  * its way to take its place (a window server started again does so after each pause: it begins the next frame in the very
  * surface it showed last; fb_frame_events). No wait would end, and drawn over, it was read half drawn. So the last swap is
- * shown once more, copied into a buffer of this driver's, and S let go with the flip to that (flipSurfacePoll).
+ * shown once more, copied into a buffer of this driver's, and S let go with the flip to that (flipSurfacePoll). While the
+ * panel sleeps too, a wake's first frame: copied into the panel's own memory, and S let go at once (flipAsleepCopied).
  */
 void
 IOMobileFramebuffer::flipAside(const MiniIOSurface * s)
 {
 	uint32_t sid = 0;
 
-	if (s == NULL || fSwapLock == NULL || fFlipSurfaceLock == NULL || gPanelAsleep) {
+	if (s == NULL || fSwapLock == NULL || fFlipSurfaceLock == NULL) {
 		return;
 	}
 	IOLockLock(fFlipSurfaceLock);
@@ -5297,7 +5298,12 @@ IOMobileFramebuffer::flipAsleepCopied(void)
 	lck_mtx_lock(&gWakeLock);
 	fWakeHome = true;
 	if (mdssHold()) {
-		flipWakes();                    /* (its hardware is on: not off yet, or back already) */
+		/*
+		 * (Its hardware is on: not off yet, or back already, the panel itself some 316 ms later.) The surface left is
+		 * not waited for: the flush is taken by the next picture sent, and there is none before the panel asks for one.
+		 */
+		flipWakes();
+		flipSurfaceTaken();
 		mdssRelease();
 	} else if (fFlipSurfaceLock != NULL) {
 		IOLockLock(fFlipSurfaceLock);
@@ -5330,6 +5336,7 @@ hakios_fb_panel_wakes(void)
 	if (gFlipFramebuffer != NULL && preemption_enabled()) {
 		lck_mtx_lock(&gWakeLock);
 		gFlipFramebuffer->flipWakes();
+		gFlipFramebuffer->flipSurfaceTaken();           /* (nothing is fetched before the flush is taken) */
 		lck_mtx_unlock(&gWakeLock);
 	}
 }
