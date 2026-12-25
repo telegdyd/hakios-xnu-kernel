@@ -2552,7 +2552,7 @@ step_core_power(void)
 		return false;
 	}
 	if (!quiet) {
-		char gpu_votes[96];
+		char gpu_votes[192];
 		int at = 0;
 
 		gpu_votes[0] = 0;
@@ -5490,10 +5490,10 @@ hakios_adreno_minute(void)
 static bool dcvs_auto = true;           /* boot-arg gpu_dcvs=0, kern.hakios.gpu_dcvs */
 static bool dcvs_failed;
 static unsigned dcvs_top, dcvs_cap, dcvs_limit, dcvs_manual;
-static uint8_t dcvs_bus[5];
+static uint8_t dcvs_bus[15];
 static bool dcvs_has_bus;
 static uint64_t dcvs_last_load, dcvs_last_submit, dcvs_last_tick;
-static uint64_t dcvs_ms_at[6];          /* time spent at each speed, in ns (by the worker's ticks) */
+static uint64_t dcvs_ms_at[16];         /* time spent at each speed, in ns (by the worker's ticks) */
 static struct adreno_dcvs_deadline dcvs_deadline;       /* the frame-deadline policy's */
 static uint32_t dcvs_khz[15];
 static unsigned dcvs_want;              /* the speed the frames done since ask for, not asked of the GMU yet (0: none) */
@@ -5834,15 +5834,20 @@ static void
 gpu_dcvs_stop(void)
 {
 	if (dcvs_running) {
+		char mhz_buf[96], ms_buf[160];
+		int ma = 0, ta = 0;
+
 		dcvs_running = false;
 		if (!slumber_asleep && !cx_off) {
 			wr(gmu.base + GMU_POWER_ENABLE, 0);
 		}
-		printf("adreno: gpu-dcvs: %u votes; ms at %u/%u/%u/%u/%u MHz: %llu/%llu/%llu/%llu/%llu; %u busy readings refused\n",
-		    dcvs_votes, gpu_profile->speeds[1].khz / 1000, dcvs_top >= 2 ? gpu_profile->speeds[2].khz / 1000 : 0,
-		    dcvs_top >= 3 ? gpu_profile->speeds[3].khz / 1000 : 0, dcvs_top >= 4 ? gpu_profile->speeds[4].khz / 1000 : 0,
-		    dcvs_top >= 5 ? gpu_profile->speeds[5].khz / 1000 : 0, dcvs_ms_at[1] / 1000000, dcvs_ms_at[2] / 1000000,
-		    dcvs_ms_at[3] / 1000000, dcvs_ms_at[4] / 1000000, dcvs_ms_at[5] / 1000000, dcvs_rejected);
+		mhz_buf[0] = ms_buf[0] = 0;
+		for (unsigned i = 1; i <= dcvs_top && i < 16; i++) {
+			ma += snprintf(mhz_buf + ma, sizeof(mhz_buf) - (size_t)ma, "%s%u", i > 1 ? "/" : "", gpu_profile->speeds[i].khz / 1000);
+			ta += snprintf(ms_buf + ta, sizeof(ms_buf) - (size_t)ta, "%s%llu", i > 1 ? "/" : "", dcvs_ms_at[i] / 1000000);
+		}
+		printf("adreno: gpu-dcvs: %u votes; ms at %s MHz: %s; %u busy readings refused\n",
+		    dcvs_votes, mhz_buf, ms_buf, dcvs_rejected);
 	}
 }
 
@@ -5905,16 +5910,14 @@ hakios_gpu_dcvs_line(char *line, size_t size)
 		return;
 	}
 	snprintf(line, size, "speed %u (%u MHz) auto %d cap %u limit %u busy %d temps %d %d valid %u votes %u refused %d "
-	    "rejected %u ms %llu %llu %llu %llu %llu\n", core_speed, core_khz / 1000, dcvs_auto, dcvs_cap, dcvs_limit,
+	    "rejected %u ms", core_speed, core_khz / 1000, dcvs_auto, dcvs_cap, dcvs_limit,
 	    busy_valid ? (int)busy_pct : -1, dcvs_mc[0], dcvs_mc[1], dcvs_temps_valid, dcvs_votes, dcvs_failed,
-	    dcvs_rejected, dcvs_ms_at[1] / 1000000, dcvs_ms_at[2] / 1000000, dcvs_ms_at[3] / 1000000,
-	    dcvs_ms_at[4] / 1000000, dcvs_ms_at[5] / 1000000);
+	    dcvs_rejected);
 	{
 		size_t at = strlen(line);
 
-		/* (the line's newline replaced: the SoC limiter's cap and the sensors' test reading after it) */
-		if (at > 0 && line[at - 1] == '\n') {
-			at--;
+		for (unsigned i = 1; i <= dcvs_top && i < 16 && at < size - 16; i++) {
+			at += (size_t)snprintf(line + at, size - at, " %llu", dcvs_ms_at[i] / 1000000);
 		}
 		snprintf(line + at, size - at, " soc %u step %u of %u test %d policy %u needed %u load %u app %d\n", dcvs_soc,
 		    dcvs_soc_step, dcvs_soc_most, gpu_temp_test, hakios_gpu_dcvs_policy, dcvs_deadline.last_needed,

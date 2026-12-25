@@ -728,7 +728,7 @@ SYSCTL_PROC(_kern_hakios, OID_AUTO, gpu_max_speed, CTLTYPE_INT | CTLFLAG_RW | CT
 static int
 dcvsStateSysctl(__unused struct sysctl_oid * oidp, __unused void * arg1, __unused int arg2, struct sysctl_req * req)
 {
-	char line[256] = "off (no GPU)\n";
+	char line[512] = "off (no GPU)\n";     /* (twelve speeds, each with its ms) */
 
 	if (gGPULock != NULL) {
 		IOLockLock(gGPULock);

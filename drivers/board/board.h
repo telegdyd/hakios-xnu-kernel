@@ -235,9 +235,9 @@ struct hakios_board {
 		uint32_t gcc_debug_gpucc;       /* the GPU clock controller's place in GCC's debug multiplexer */
 		uint8_t zap_must_authenticate;  /* stop when TrustZone does not confirm the zap shader */
 		uint8_t speed_count, default_speed;     /* how many of speeds_khz; the one to run at, counted from 1 */
-		uint32_t speeds_khz[5], speed_levels[5];        /* the core clock's steps and their supply levels */
+		uint32_t speeds_khz[15], speed_levels[15];      /* the core clock's steps and their supply levels (GMU has 16 slots incl. off) */
 		uint8_t speed_bus_count;        /* gpu-dcvs: how many of speed_bus (0, or one for each speed) */
-		uint8_t speed_bus[5];           /* ... the GMU's bus vote that goes with each speed (its index in the table) */
+		uint8_t speed_bus[15];          /* ... the GMU's bus vote that goes with each speed (its index in the table) */
 	} gpu;
 
 	/* the PMICs' bus (soc: spmi { }): the blocks of the SPMI arbiter this system reads and writes through */
