@@ -6215,6 +6215,8 @@ TEST(a_surface_reads_in_the_formats_of_its_fourccs_size) {
     r.fake->addSurface(8, 64, 64, 128, 0x4c303068u);   // 'L00h'
     r.fake->addSurface(9, 64, 64, 256, 0x41424344u);   // 'ABCD', not a format
     r.fake->addSurface(10, 64, 64, 128, 0x68646973u);  // 'hdis': how near, a half
+    r.fake->addSurface(11, 64, 64, 128, 0x31433068u);  // '1C0h': CoreImage's one half
+    r.fake->addSurface(12, 64, 64, 512, 0x4c413066u);  // 'LA0f': two floats
     TextureDesc d;
     d.format = PixelFormat::kR16Float;
     d.width = d.height = 64;
@@ -6222,6 +6224,11 @@ TEST(a_surface_reads_in_the_formats_of_its_fourccs_size) {
     std::string why;
     CHECK(Texture::wrapSurface(*r.gpu, 8, d, &why) != nullptr);
     CHECK(Texture::wrapSurface(*r.gpu, 10, d, &why) != nullptr);
+    CHECK(Texture::wrapSurface(*r.gpu, 11, d, &why) != nullptr);
+    TextureDesc two = d;
+    two.format = PixelFormat::kRG32Float;
+    CHECK(Texture::wrapSurface(*r.gpu, 12, two, &why) != nullptr);
+    CHECK(Texture::wrapSurface(*r.gpu, 11, two, &why) == nullptr);
     TextureDesc four = d;
     four.format = PixelFormat::kRGBA8Unorm;
     CHECK(Texture::wrapSurface(*r.gpu, 8, four, &why) == nullptr);
