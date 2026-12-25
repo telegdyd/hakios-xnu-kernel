@@ -174,6 +174,7 @@ count_fingers(uint32_t type, uint32_t finger)
 }
 
 extern void hakios_cpufreq_touch_hint(void);   /* board/cpufreq.c */
+extern void hakios_fb_touched(void) __attribute__((weak));     /* iokit/MiniIOMobileFramebuffer.cpp */
 
 /* With touch_lock held. `when`: the sample's time (mach_absolute_time), 0 for now. */
 static void
@@ -182,6 +183,9 @@ touch_post_locked(uint32_t type, uint32_t finger, uint32_t x, uint32_t y, bool f
 	struct hakios_touch *t;
 
 	hakios_cpufreq_touch_hint();    /* (touch: raise big/prime at once -- board/cpufreq.c) */
+	if (hakios_fb_touched != NULL) {
+		hakios_fb_touched();    /* (a still screen's refresh back at its full rate: fb_still) */
+	}
 	if (touch_tail - touch_head == TOUCH_QUEUE) {
 		touch_head++;                   /* nobody reads: drop the oldest */
 	}
