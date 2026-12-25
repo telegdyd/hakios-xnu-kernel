@@ -1278,27 +1278,114 @@ bool usesSubgroup(nir_shader* nir) {
     return false;
 }
 
-// CompiledKernel::anyGrouping. vote_ieq and vote_feq (Metal's simd_is_uniform) are no matter: they ask whether whichever
-// threads run together hold the same, and whoever asks is right with either answer
-bool knowsOnlyItsPlace(nir_shader* nir) {
+// CompiledKernel::freeAxes. Many kernels are given their threadgroup's number, its size and their place in it, and make their
+// place in the grid of those (MetalPerformanceShaders' convolutions do): that sum is the same however the grid is cut, as
+// long as nothing else is done with its parts. Looked for on a copy, each component by itself. vote_ieq and vote_feq (Metal's
+// simd_is_uniform) are no matter: whoever asks whether those that run together hold the same is right with either answer.
+uint32_t freeAxesOf(nir_shader* original) {
+    enum Part : uint8_t { kNone, kLocal, kGroup, kSize, kCount, kCorner };   // (kCorner: the group's first thread, number times size)
+    struct What { uint8_t part = kNone, axis = 0; };
+    nir_shader* nir = nir_shader_clone(nullptr, original);
+    nir_lower_alu_to_scalar(nir, nullptr, nullptr);
+    nir_copy_prop(nir);
+    nir_opt_constant_folding(nir);
+    nir_opt_dce(nir);
+    uint32_t free = 7;
+    std::unordered_map<const nir_def*, std::array<What, 4>> parts;
+    auto of = [&](const nir_def* d, unsigned component) {
+        const auto it = parts.find(d);
+        return it != parts.end() && component < 4 ? it->second[component] : What{};
+    };
+    // (a use as anything but a part of the sum, of every component it takes)
+    auto spent = [&](nir_src* src) {
+        for (unsigned k = 0; k < src->ssa->num_components && k < 4; k++) {
+            const What w = of(src->ssa, k);
+            if (w.part != kNone) free &= ~(1u << w.axis);
+        }
+        return true;
+    };
+    auto all = [](Part part) {
+        std::array<What, 4> a{};
+        for (uint8_t k = 0; k < 3; k++) a[k] = What{part, k};
+        return a;
+    };
     nir_foreach_function_impl(impl, nir) {
         nir_foreach_block(block, impl) {
             nir_foreach_instr(instr, block) {
-                // (a sample with no level is of level 0 in a kernel; a derivative is of the quad a thread is in)
-                if (instr->type == nir_instr_type_tex && nir_instr_as_tex(instr)->op == nir_texop_lod) return false;
-                if (instr->type == nir_instr_type_alu && strncmp(nir_op_infos[nir_instr_as_alu(instr)->op].name, "fdd", 3) == 0) return false;
-                if (instr->type != nir_instr_type_intrinsic) continue;
-                const nir_intrinsic_op op = nir_instr_as_intrinsic(instr)->intrinsic;
-                if (op == nir_intrinsic_vote_ieq || op == nir_intrinsic_vote_feq) continue;
-                const char* name = nir_intrinsic_infos[op].name;
-                for (const char* word : {"local_invocation", "workgroup", "shared", "barrier", "quad", "subgroup", "ballot", "vote", "shuffle",
-                                         "reduce", "scan", "read_invocation", "read_first_invocation", "elect", "rotate", "ddx", "ddy"}) {
-                    if (strstr(name, word) != nullptr) return false;
+                if (instr->type == nir_instr_type_intrinsic) {
+                    nir_intrinsic_instr* intr = nir_instr_as_intrinsic(instr);
+                    switch (intr->intrinsic) {
+                    case nir_intrinsic_load_local_invocation_id: parts[&intr->def] = all(kLocal); continue;
+                    case nir_intrinsic_load_workgroup_id: parts[&intr->def] = all(kGroup); continue;
+                    case nir_intrinsic_load_workgroup_size: parts[&intr->def] = all(kSize); continue;
+                    case nir_intrinsic_load_num_workgroups: parts[&intr->def] = all(kCount); continue;
+                    case nir_intrinsic_vote_ieq: case nir_intrinsic_vote_feq: continue;
+                    case nir_intrinsic_barrier:
+                        // (of threadgroup memory, which it has none of, and holding nobody up)
+                        if ((nir_intrinsic_memory_modes(intr) & ~nir_var_mem_shared) == 0 && nir_intrinsic_execution_scope(intr) <= SCOPE_SUBGROUP) continue;
+                        free = 0;
+                        continue;
+                    default: break;
+                    }
+                    const char* name = nir_intrinsic_infos[intr->intrinsic].name;
+                    for (const char* word : {"local_invocation", "workgroup", "shared", "barrier", "quad", "subgroup", "ballot", "vote", "shuffle",
+                                             "reduce", "scan", "read_invocation", "read_first_invocation", "elect", "rotate", "ddx", "ddy"}) {
+                        if (strstr(name, word) != nullptr) free = 0;
+                    }
+                } else if (instr->type == nir_instr_type_tex) {
+                    // (a sample with no level is of level 0 in a kernel; a derivative is of the quad a thread is in)
+                    if (nir_instr_as_tex(instr)->op == nir_texop_lod) free = 0;
+                } else if (instr->type == nir_instr_type_alu) {
+                    nir_alu_instr* alu = nir_instr_as_alu(instr);
+                    auto src = [&](unsigned k, unsigned channel = 0) { return of(alu->src[k].src.ssa, alu->src[k].swizzle[channel]); };
+                    const What a = src(0), b = nir_op_infos[alu->op].num_inputs > 1 ? src(1) : What{};
+                    switch (alu->op) {
+                    case nir_op_mov: case nir_op_u2u16: case nir_op_u2u32: case nir_op_i2i16: case nir_op_i2i32:
+                        parts[&alu->def] = {a, a, a, a};
+                        for (unsigned k = 0; k < alu->def.num_components && k < 4; k++) parts[&alu->def][k] = src(0, k);
+                        continue;
+                    case nir_op_vec2: case nir_op_vec3: case nir_op_vec4: {
+                        std::array<What, 4> made{};
+                        for (unsigned k = 0; k < alu->def.num_components; k++) made[k] = src(k);
+                        parts[&alu->def] = made;
+                        continue;
+                    }
+                    case nir_op_bcsel:
+                        // (a component taken by its number: the front end's extractelement)
+                        if (nir_src_is_const(alu->src[0].src)) {
+                            parts[&alu->def][0] = src(nir_src_comp_as_bool(alu->src[0].src, alu->src[0].swizzle[0]) ? 1 : 2);
+                            continue;
+                        }
+                        break;
+                    case nir_op_imul:
+                        if (a.axis == b.axis && ((a.part == kGroup && b.part == kSize) || (a.part == kSize && b.part == kGroup))) {
+                            parts[&alu->def][0] = What{kCorner, a.axis};
+                            continue;
+                        }
+                        if (a.axis == b.axis && ((a.part == kCount && b.part == kSize) || (a.part == kSize && b.part == kCount))) continue;   // the grid
+                        break;
+                    case nir_op_iadd:
+                        if (a.axis == b.axis && ((a.part == kCorner && b.part == kLocal) || (a.part == kLocal && b.part == kCorner))) continue;   // the place
+                        break;
+                    default:
+                        if (strncmp(nir_op_infos[alu->op].name, "fdd", 3) == 0) free = 0;
+                        break;
+                    }
+                    for (unsigned k = 0; k < nir_op_infos[alu->op].num_inputs; k++) {
+                        for (unsigned channel = 0; channel < nir_ssa_alu_instr_src_components(alu, k); channel++) {
+                            const What w = src(k, channel);
+                            if (w.part != kNone) free &= ~(1u << w.axis);
+                        }
+                    }
+                    continue;
                 }
+                nir_foreach_src(instr, [](nir_src* s, void* data) { return (*static_cast<decltype(spent)*>(data))(s); }, &spent);
             }
+            if (nir_if* after = nir_block_get_following_if(block)) spent(&after->condition);
         }
     }
-    return true;
+    ralloc_free(nir);
+    return free;
 }
 
 // The device buffers of a kernel that writes none, by any way: nothing changes under it, so ir3 may read them as a texture
@@ -1786,7 +1873,7 @@ std::unique_ptr<CompiledKernel> compileAirOnce(const void* bitcode, size_t size,
     if (!nullTextures(t, out->kernel, true, why)) return nullptr;
     if (!inlineSamplersOf(t, &out->inlineSamplers, why)) return nullptr;
     out->usesSimdGroup = usesSubgroup(t.nir);
-    out->anyGrouping = knowsOnlyItsPlace(t.nir) && !t.info.has_threadgroup_arg && t.info.threadgroup_bytes == 0 && t.info.imageblock_data_size == 0;
+    out->freeAxes = freeAxesOf(t.nir);   // (by what is left of the kernel, its constants known: not by what it declares)
     if (!compileVariant(t, PassOrder::kCompute, why)) return nullptr;
     KernelHome home{out->kernel, out->words, out->immediates, out->resources, out->name, out->listing};
     if (!fillKernel(t, home, highestSampler, why)) return nullptr;
@@ -2278,7 +2365,7 @@ void kernelCacheSave(const std::string& path, const CompiledKernel& k) {
     cacheSamplers(w, k.inlineSamplers);
     for (uint32_t v : {k.threadgroupBytes, uint32_t(k.hasThreadgroupArg), k.threadgroupArgBase, k.imageblockDataSize, k.imageblockBase,
                        k.numThreadgroupArgs, k.threadgroupBasesUbo, uint32_t(k.usesSimdGroup),
-                       uint32_t(k.anyGrouping)})
+                       k.freeAxes})
         w.u32(v);
     w.u32(uint32_t(k.runtimeAddressBindings.size()));
     w.raw(k.runtimeAddressBindings.data(), k.runtimeAddressBindings.size() * 4);
@@ -2308,7 +2395,7 @@ std::unique_ptr<CompiledKernel> kernelCacheLoad(const std::string& path, bool tr
     k->numThreadgroupArgs = r.u32();
     k->threadgroupBasesUbo = r.u32();
     k->usesSimdGroup = r.u32() != 0;
-    k->anyGrouping = r.u32() != 0;
+    k->freeAxes = r.u32();
     k->runtimeAddressBindings.resize(r.count(4));
     r.raw(k->runtimeAddressBindings.data(), k->runtimeAddressBindings.size() * 4);
     k->name = r.str();

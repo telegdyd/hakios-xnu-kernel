@@ -98,9 +98,10 @@ struct CompiledKernel {
     std::vector<uint32_t> runtimeAddressBindings;
     // whether it asks for its SIMD group's width or a lane, or works across the group: only then can it tell the width
     bool usesSimdGroup = false;
-    // whether a thread knows no more than its place in the grid: nothing of its threadgroup, no memory, barrier, SIMD group or
-    // quad shared with others. Then into which threadgroups the grid is cut is the dispatch's to choose (compute::regroup)
-    bool anyGrouping = false;
+    // the axes (1 x, 2 y, 4 z) along which a thread knows no more than its place in the grid: nothing of its place in its
+    // threadgroup, that one's number or size, nor memory, a SIMD group or quad shared with others. Along those, into which
+    // threadgroups the grid is cut is the dispatch's to choose (compute::regroup)
+    uint32_t freeAxes = 0;
 };
 
 // a vertex or fragment function compiled here (render.hpp's Stage), owning what its Stage points into

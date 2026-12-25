@@ -154,6 +154,8 @@ void arcturus_engine_kernel_threadgroup_size(arcturus_engine_kernel *kernel, uns
 /* MTLComputePipelineState's numbers: the most threads a threadgroup may have, and a SIMD group's width */
 unsigned arcturus_engine_kernel_max_threads(arcturus_engine_kernel *kernel);
 unsigned arcturus_engine_kernel_execution_width(arcturus_engine_kernel *kernel);
+/* the axes (1 x, 2 y, 4 z) along which its dispatches are cut into threadgroups as suits the GPU: it cannot tell */
+unsigned arcturus_engine_kernel_free_axes(arcturus_engine_kernel *kernel);
 unsigned arcturus_engine_kernel_threadgroup_memory(arcturus_engine_kernel *kernel);   /* bytes it declares statically */
 unsigned arcturus_engine_kernel_imageblock_data_size(arcturus_engine_kernel *kernel);   /* bytes an element of its explicit imageblock; 0 none */
 

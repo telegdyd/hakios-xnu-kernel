@@ -1447,6 +1447,17 @@ TEST(a_grid_is_cut_into_compact_threadgroups) {
         CHECK(now <= was * 5 / 4);
         std::printf("       %ux%ux%u of %ux%ux%u: %ux%ux%u of %ux%ux%u, %u waves for %u\n", c.g[0], c.g[1], c.g[2], c.t[0], c.t[1], c.t[2], g[0], g[1], g[2], t[0], t[1], t[2], now, was);
     }
+    // z the kernel's own affair: its two slices a group stay, and x or y is what fills the wave
+    uint32_t g[3] = {6, 8, 42}, z[3] = {4, 4, 2};
+    CHECK(compute::regroup(g, z, 3));
+    CHECK_EQ(z[2], 2u);
+    CHECK_EQ(g[2], 42u);
+    CHECK_EQ(z[0] * z[1] * z[2] % 64, 0u);
+    CHECK_EQ(g[0] * z[0], 24u);
+    CHECK_EQ(g[1] * z[1], 32u);
+    std::printf("       6x8x42 of 4x4x2, z fixed: %ux%ux%u of %ux%ux%u\n", g[0], g[1], g[2], z[0], z[1], z[2]);
+    uint32_t all[3] = {6, 8, 42}, own[3] = {4, 4, 2};
+    CHECK(!compute::regroup(all, own, 0));
 }
 
 // kernels for long: handed over in pieces, each one the state of its own, in order, before what is committed behind them

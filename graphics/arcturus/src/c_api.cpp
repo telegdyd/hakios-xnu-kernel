@@ -444,6 +444,7 @@ unsigned arcturus_engine_kernel_execution_width(arcturus_engine_kernel* k) {
     if (!k->kernel->usesSimdGroup) return 32;
     return k->kernel->kernel.doubleThreadsize ? 128 : 64;
 }
+unsigned arcturus_engine_kernel_free_axes(arcturus_engine_kernel* k) { return k->kernel->freeAxes; }
 unsigned arcturus_engine_kernel_threadgroup_memory(arcturus_engine_kernel* k) { return k->kernel->threadgroupBytes; }
 unsigned arcturus_engine_kernel_imageblock_data_size(arcturus_engine_kernel* k) { return k->kernel->imageblockDataSize; }
 
@@ -1312,7 +1313,7 @@ int arcturus_engine_cb_dispatch2(arcturus_engine_cb* cb, arcturus_engine_kernel*
                               arcturus_engine_sampler* const* samplers, unsigned samplerCount) {
     syncAll(cb);
     uint32_t g[3] = {groups[0], groups[1], groups[2]}, t[3] = {threads[0], threads[1], threads[2]};
-    if (k->kernel->anyGrouping && k->kernel->kernel.localSizeVariable) compute::regroup(g, t);
+    if (k->kernel->freeAxes != 0 && k->kernel->kernel.localSizeVariable) compute::regroup(g, t, k->kernel->freeAxes);
     return dispatchWith(cb, k, t, buffers, offsets, count, textures, textureCount, samplers, samplerCount,
                         [&](const Bindings& b) { return cb->cb->dispatch(k->kernel->kernel, g, t, b); });
 }

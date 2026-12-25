@@ -164,10 +164,10 @@ bool encodeIndirect(pm4::Stream& stream, const Kernel& kernel, uint64_t indirect
                     const uint32_t* immediates, uint64_t program, uint64_t table, uint8_t* tableCpu, std::string* why,
                     const Options& options = Options{});
 
-// GROUPS threadgroups of THREADS cut anew, the grid as it is, for a kernel that cannot tell (CompiledKernel::anyGrouping):
+// GROUPS threadgroups of THREADS cut anew, the grid as it is, along the AXES a kernel cannot tell (CompiledKernel::freeAxes):
 // each wave of 64 full, and a block of the grid about as high as wide rather than a column or a row of it, whose pixels lie
 // next to each other in a texture. As they were when nothing is much better. True when they were changed
-bool regroup(uint32_t groups[3], uint32_t threads[3]);
+bool regroup(uint32_t groups[3], uint32_t threads[3], uint32_t axes = 7);
 
 }  // namespace compute
 

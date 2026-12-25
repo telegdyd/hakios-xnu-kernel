@@ -740,7 +740,7 @@ double groupingCost(const uint64_t grid[3], const uint32_t local[3]) {
 }
 }  // namespace
 
-bool regroup(uint32_t groups[3], uint32_t threads[3]) {
+bool regroup(uint32_t groups[3], uint32_t threads[3], uint32_t axes) {
     uint64_t grid[3];
     for (int i = 0; i < 3; i++) {
         if (groups[i] == 0 || threads[i] == 0 || threads[i] > kMaxLocalThreads) return false;
@@ -751,13 +751,16 @@ bool regroup(uint32_t groups[3], uint32_t threads[3]) {
     const double was = groupingCost(grid, threads);
     double least = was * 0.8;   // (not for a little)
     bool changed = false;
-    for (uint32_t x = 1; x <= 64 && x <= grid[0]; x++) {
+    const bool freeX = (axes & 1) != 0, freeY = (axes & 2) != 0, freeZ = (axes & 4) != 0;
+    const uint32_t mostX = freeX ? 64 : threads[0], mostY = freeY ? 64 : threads[1];
+    for (uint32_t x = freeX ? 1 : threads[0]; x <= mostX && x <= grid[0]; x++) {
         if (grid[0] % x != 0) continue;
-        for (uint32_t y = 1; y <= 64 && x * y <= 256 && y <= grid[1]; y++) {
-            if (grid[1] % y != 0) continue;
+        for (uint32_t y = freeY ? 1 : threads[1]; y <= mostY && y <= grid[1]; y++) {
+            if (grid[1] % y != 0 || x * y > 256) continue;
             // (as many slices as fill a wave, where one's block does not)
-            uint32_t z = 1;
-            for (uint32_t d = 2; d * x * y <= 64 && d <= grid[2]; d++) {
+            uint32_t z = freeZ ? 1 : threads[2];
+            if (x * y * z > kMaxLocalThreads) continue;
+            for (uint32_t d = 2; freeZ && d * x * y <= 64 && d <= grid[2]; d++) {
                 if (grid[2] % d == 0) z = d;
             }
             const uint32_t local[3] = {x, y, z};

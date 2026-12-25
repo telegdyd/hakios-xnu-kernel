@@ -4573,9 +4573,10 @@ hm_making_took(const hm_making *m, double functions, char *text, size_t size)
 		char took[320];
 
 		hm_making_took(&making, functions, took, sizeof(took));
-		hm_print("compiled %s: %u resources, %u threads a threadgroup at most, execution width %u, %u bytes of threadgroup memory; %s\n",
+		hm_print("compiled %s: %u resources, %u threads a threadgroup at most, execution width %u, free axes %u, %u bytes of threadgroup memory; %s\n",
 			 arcturus_engine_kernel_name(kernel), arcturus_engine_kernel_resource_count(kernel), arcturus_engine_kernel_max_threads(kernel),
-			 arcturus_engine_kernel_execution_width(kernel), arcturus_engine_kernel_threadgroup_memory(kernel), took);
+			 arcturus_engine_kernel_execution_width(kernel), arcturus_engine_kernel_free_axes(kernel),
+			 arcturus_engine_kernel_threadgroup_memory(kernel), took);
 	}
 	return [[ArcturusComputePipelineState alloc] initWithHakiosDevice:self kernel:kernel descriptor:descriptor];
 }

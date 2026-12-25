@@ -2239,3 +2239,22 @@ TEST(a_kernel_that_writes_no_buffer_reads_its_own_through_the_texture_cache) {
         if (reads) CHECK(k->listing.find("ldib") == std::string::npos);
     }
 }
+
+// what a kernel does with its threadgroup's number, size and its place in it, axis by axis: the place in the grid made of
+// them leaves an axis free, anything else does not (place_by_hand: x and y so, z by its place alone)
+TEST(a_kernel_that_makes_its_place_in_the_grid_by_hand_has_free_axes) {
+    if (!hasCompiler()) return;
+    for (auto& [name, axes] : {std::pair<const char*, uint32_t>{"place_by_hand", 3}, {"fill_id", 7}, {"width_id", 0}, {"tg_arg", 0}}) {
+        std::vector<uint8_t> bc = bitcodeOf(name);
+        CHECK(!bc.empty());
+        if (bc.empty()) continue;
+        std::string why;
+        auto k = compileAir(bc.data(), bc.size(), &why, {}, 0x07030001);
+        CHECK(k != nullptr);
+        if (k == nullptr) {
+            std::printf("       %s: %s\n", name, why.c_str());
+            continue;
+        }
+        CHECK_EQ(k->freeAxes, axes);
+    }
+}
