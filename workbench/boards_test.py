@@ -592,7 +592,7 @@ class Check(Sandbox):
             ('', '', None),
             ('speed-levels = <64 144>;', 'speed-levels = <64>;', 'one supply level for each of speeds-khz'),
             ('speeds-khz = <285000 490000>;', 'speeds-khz = <490000 285000>;', 'from the slowest up'),
-            ('speeds-khz = <285000 490000>;', 'speeds-khz = <>;', 'one to 5 speeds'),
+            ('speeds-khz = <285000 490000>;', 'speeds-khz = <>;', 'one to 15 speeds'),
             ('default-speed = <2>;', 'default-speed = <3>;', 'which of speeds-khz, 1 to 2'),
             ('default-speed = <2>;', 'default-speed = <0>;', 'which of speeds-khz, 1 to 2'),
             ('chip-id = <0x06060010>;', 'chip-id = <0>;', 'chip-id must not be 0'),
