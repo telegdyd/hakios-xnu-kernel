@@ -569,7 +569,7 @@ static void let_go(struct output *out);
 
 #define OUTPUTS 3
 /* those out at once in Portrait: OFFERS and HELD, the delay the graph has of its own, and three for the blur */
-#define DEPTH_PICTURES  16
+#define DEPTH_PICTURES  10
 static const char *const output_names[OUTPUTS] = { "PrimaryScaler", "SecondaryScaler", "StillImage" };
 
 #define MAX_ZOOM        30              /* (15x: the factors are the ultra-wide's) */

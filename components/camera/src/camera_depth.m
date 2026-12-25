@@ -111,7 +111,7 @@ seen(CVPixelBufferRef made, int turn, unsigned asked)
 }
 
 /* Dots of the picture along and down each of the small one's, whose mean it is */
-#define DOTS    4
+#define DOTS    2
 
 /* PICTURE ('420f') turned to stand upright, as large as the network's: 192 along and 256 down, or the other way */
 static CVPixelBufferRef
