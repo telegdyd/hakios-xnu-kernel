@@ -58,6 +58,7 @@
 
 #include "camera_depth.h"
 #include "camera_scaler.h"
+#include "camera_large.h"
 
 static int torch = -1;                  /* /dev/hakios-torch */
 static Class device_class, stream_class;
@@ -520,6 +521,47 @@ quality_prioritization(id self, SEL selector)
 }
 
 /*
+ * How many frames a photograph is made of: 5 in good light, for processors that make them one. The device gives 3 pictures of
+ * each (camera_device.c, STILL_PICTURES), so with more to come a photograph never ended, and one asked for before it had was
+ * never taken.
+ */
+static int_getter original_frame_count;
+
+static int
+frame_count(id self, SEL selector)
+{
+	const int asked = original_frame_count(self, selector);
+
+	return asked > 3 ? 3 : asked;
+}
+
+/*
+ * A photograph of 24 megapixels in tiles of 512x512, as one of 12 is: of its own CMPhoto cuts what is over 16 into tiles of an
+ * eighth of it, 640x896, which the phone's video encoder has no grid of (iris_tiles.c) and the processors take 5 s for.
+ */
+typedef int (*add_main_fn)(id, SEL, CVPixelBufferRef, CFTypeRef, CFDictionaryRef, void *);
+static add_main_fn original_add_main;
+
+static int
+add_main(id self, SEL selector, CVPixelBufferRef picture, CFTypeRef metadata, CFDictionaryRef options, void *handle)
+{
+	CFMutableDictionaryRef with = NULL;
+
+	if (picture != NULL && options != NULL && CVPixelBufferGetWidth(picture) == HAKIOS_STILL_LARGE_WIDTH &&
+	    (with = CFDictionaryCreateMutableCopy(NULL, 0, options)) != NULL) {
+		CFDictionaryRef tile = CGSizeCreateDictionaryRepresentation(CGSizeMake(512, 512));
+
+		CFDictionarySetValue(with, CFSTR("Tiling"), tile);
+		CFRelease(tile);
+	}
+	const int error = original_add_main(self, selector, picture, metadata, with != NULL ? with : options, handle);
+	if (with != NULL) {
+		CFRelease(with);
+	}
+	return error;
+}
+
+/*
  * A photograph's noise reduction and fusion scheme, 2 at the most: N104's plist says 4 (unified bracketing), and
  * the graph had FigCaptureStillImageUnifiedBracketingSinkPipeline make its BWUBNode, whose processor coordinator
  * is NRF's: NRF's DenoiseFusePipeline needs kernels with imageblock inputs (adjustEvmPyramidColor), which a GPU
@@ -585,6 +627,120 @@ extra_picture(void *sample_buffer)
 	    CFNumberGetValue(number, kCFNumberIntType, &n) && n != 0;
 }
 
+/* a photograph asked for: its settings say how large, before the camera is asked for its frames */
+struct size_of_two { int32_t width, height; };  /* (CMVideoDimensions) */
+typedef long (*capture_fn)(id, SEL, id);
+/* the ways one begins: Camera's shutter as it is touched and as it is let go, and what other applications ask for */
+static const char *const captures[] = { "beginStillImageMomentCaptureWithSettings:", "commitStillImageMomentCaptureWithSettings:",
+	"initiateStillImageCaptureNowWithSettings:", "captureStillImageNowWithSettings:" };
+static capture_fn original_capture[sizeof(captures) / sizeof(captures[0])];
+
+static long
+capture(id self, SEL selector, id settings)
+{
+	struct size_of_two size = { 0, 0 };
+
+	if (settings != nil && class_respondsToSelector(object_getClass(settings), sel_registerName("outputDimensions"))) {
+		size = ((struct size_of_two (*)(id, SEL))objc_msgSend)(settings, sel_registerName("outputDimensions"));
+		hakios_camera_want_large(size.width > 4032 || size.height > 4032);
+	}
+	/* (all but the shutter let go, which is of the photograph that its touch began) */
+	if (selector != sel_registerName(captures[1])) {
+		hakios_camera_hurry_large();
+	}
+	say("hakios: cameracaptured: a photograph of %dx%d asked for\n", size.width, size.height);
+	for (unsigned i = 0; i < sizeof(captures) / sizeof(captures[0]); i++) {
+		if (selector == sel_registerName(captures[i])) {
+			return original_capture[i](self, selector, settings);
+		}
+	}
+	return 0;
+}
+
+static void
+resize(id settings, int width, int height)
+{
+	((void (*)(id, SEL, int))objc_msgSend)(settings, sel_registerName("setOutputWidth:"), width);
+	((void (*)(id, SEL, int))objc_msgSend)(settings, sel_registerName("setOutputHeight:"), height);
+}
+
+/*
+ * What a photograph will be, once what it was asked to be is known: 24 megapixels become 12 there unless the frames are to be
+ * made one by Apple's own processors (the capture's flags say so). Here they are made one before the graph has them, so what
+ * was asked for stays.
+ */
+typedef int (*settle_fn)(id, SEL);
+static settle_fn original_settle;
+
+static int
+settle_size(id self, SEL selector)
+{
+	const Ivar from = class_getInstanceVariable(object_getClass(self), "_currentRequestedStillImageCaptureSettings");
+	const SEL read = sel_registerName("outputDimensions");
+	const id asked = from != NULL ? object_getIvar(self, from) : nil;
+	const struct size_of_two was = asked != nil ? ((struct size_of_two (*)(id, SEL))objc_msgSend)(asked, read) : (struct size_of_two){ 0, 0 };
+	const int result = original_settle(self, selector);
+
+	if (was.width == HAKIOS_STILL_LARGE_WIDTH && was.height == HAKIOS_STILL_LARGE_HEIGHT) {
+		resize(asked, was.width, was.height);
+	}
+	return result;
+}
+
+/* a photograph asked for with 24 megapixels that has 12 (too dark, zoomed, or an earlier frame's): it is saved as what it is */
+static void
+as_it_is(CMSampleBufferRef sample_buffer)
+{
+	const CVImageBufferRef image = CMSampleBufferGetImageBuffer(sample_buffer);
+	const id both = (id)CMGetAttachment(sample_buffer, CFSTR("StillSettings"), NULL);
+	const SEL asked = sel_registerName("requestedSettings");
+	const id settings = both != nil && class_respondsToSelector(object_getClass(both), asked) ? ((id (*)(id, SEL))objc_msgSend)(both, asked) : nil;
+
+	if (image == NULL || settings == nil) {
+		return;
+	}
+	const struct size_of_two size = ((struct size_of_two (*)(id, SEL))objc_msgSend)(settings, sel_registerName("outputDimensions"));
+	if (size.width == HAKIOS_STILL_LARGE_WIDTH && size.height == HAKIOS_STILL_LARGE_HEIGHT &&
+	    CVPixelBufferGetWidth(image) < HAKIOS_STILL_LARGE_WIDTH) {
+		resize(settings, 4032, 3024);
+		say("hakios: cameracaptured: the photograph goes on with 12 megapixels\n");
+	}
+}
+
+/* the photograph with its picture of 24 megapixels in place of that of 12, all else it says the same; NULL: it has none */
+static CMSampleBufferRef
+of_large(CMSampleBufferRef sample_buffer)
+{
+	CVImageBufferRef image = CMSampleBufferGetImageBuffer(sample_buffer);
+	CVPixelBufferRef large = image == NULL ? NULL : (CVPixelBufferRef)CVBufferCopyAttachment(image, HAKIOS_STILL_LARGE, NULL);
+	CMVideoFormatDescriptionRef format = NULL;
+	CMSampleTimingInfo timing = kCMTimingInfoInvalid;
+	CMSampleBufferRef made = NULL;
+
+	if (large == NULL) {
+		return NULL;
+	}
+	/* (it is the photograph's alone: the graph's buffer comes again for the next) */
+	CVBufferRemoveAttachment(image, HAKIOS_STILL_LARGE);
+	CVBufferPropagateAttachments(image, large);
+	(void)CMSampleBufferGetSampleTimingInfo(sample_buffer, 0, &timing);
+	if (CMVideoFormatDescriptionCreateForImageBuffer(NULL, large, &format) == 0 &&
+	    CMSampleBufferCreateReadyWithImageBuffer(NULL, large, format, &timing, &made) == 0) {
+		CMPropagateAttachments(sample_buffer, made);
+		CFDictionaryRef own = CMCopyDictionaryOfAttachments(NULL, sample_buffer, kCMAttachmentMode_ShouldNotPropagate);
+
+		if (own != NULL) {
+			CMSetAttachments(made, own, kCMAttachmentMode_ShouldNotPropagate);
+			CFRelease(own);
+		}
+	}
+	if (format != NULL) {
+		CFRelease(format);
+	}
+	CFRelease(large);
+	return made;
+}
+
 static void
 frame_coord_render(id self, __unused SEL sel, void *sample_buffer, id input)
 {
@@ -594,6 +750,15 @@ frame_coord_render(id self, __unused SEL sel, void *sample_buffer, id input)
 	id ub_output = ub_output_of(self);
 
 	if (ub_output != nil) {
+		CMSampleBufferRef large = of_large(sample_buffer);
+
+		if (large != NULL) {
+			say("hakios: cameracaptured: the photograph goes on with its 24 megapixels\n");
+			((void (*)(id, SEL, void *))objc_msgSend)(ub_output, sel_registerName("emitSampleBuffer:"), large);
+			CFRelease(large);
+			return;
+		}
+		as_it_is(sample_buffer);
 		say("hakios: cameracaptured: FrameCoord -> ub_output=%p (direct to StillImageScaler/PhotoEncoder)\n", (void *)ub_output);
 		((void (*)(id, SEL, void *))objc_msgSend)(ub_output, sel_registerName("emitSampleBuffer:"), sample_buffer);
 		return;
@@ -1229,6 +1394,41 @@ with_aperture(CFDictionaryRef dictionary)
 	return copy;
 }
 
+/*
+ * The back camera's format for photographs has them of 24 megapixels too (camera_large.h), said as an iPhone that has them
+ * says it (Flavor 1; 2 are those of the sensor's every pixel, 48).
+ */
+static CFDictionaryRef
+with_large(CFDictionaryRef dictionary)
+{
+	/* (the first is the one a photograph has when nothing asks for another) */
+	const int is[][3] = { { 4032, 3024, 0 }, { HAKIOS_STILL_LARGE_WIDTH, HAKIOS_STILL_LARGE_HEIGHT, 1 } };
+	const CFStringRef names[] = { CFSTR("Width"), CFSTR("Height"), CFSTR("Flavor") };
+
+	if (dictionary == NULL || !hakios_camera_has_large() || (int)number_of(dictionary, CFSTR("SensorWidth")) != 4224 ||
+	    (int)number_of(dictionary, CFSTR("SensorHeight")) != 3168 ||
+	    (int)number_of(dictionary, CFSTR("HighQualitySensorWidth")) != 4032 ||
+	    CFDictionaryContainsKey(dictionary, CFSTR("HighResStillImageDimensions"))) {
+		return dictionary;
+	}
+	CFMutableDictionaryRef copy = CFDictionaryCreateMutableCopy(NULL, 0, dictionary);
+	CFMutableArrayRef sizes = CFArrayCreateMutable(NULL, 0, &kCFTypeArrayCallBacks);
+
+	for (unsigned k = 0; k < sizeof(is) / sizeof(is[0]); k++) {
+		CFMutableDictionaryRef size = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+
+		for (unsigned i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+			put_number(size, names[i], kCFNumberIntType, &is[k][i]);
+		}
+		CFArrayAppendValue(sizes, size);
+		CFRelease(size);
+	}
+	CFDictionarySetValue(copy, CFSTR("HighResStillImageDimensions"), sizes);
+	CFRelease(sizes);
+	CFRelease(dictionary);
+	return copy;
+}
+
 static CFDictionaryRef
 without_unsupported(CFDictionaryRef dictionary)
 {
@@ -1268,7 +1468,7 @@ without_unsupported(CFDictionaryRef dictionary)
 static id
 format_init(id self, SEL selector, CFDictionaryRef dictionary)
 {
-	CFDictionaryRef changed = with_aperture(without_unsupported(dictionary));
+	CFDictionaryRef changed = with_large(with_aperture(without_unsupported(dictionary)));
 	id format = original_format_init(self, selector, changed);
 
 	if (changed != NULL) {
@@ -1280,7 +1480,7 @@ format_init(id self, SEL selector, CFDictionaryRef dictionary)
 static id
 format_init_override(id self, SEL selector, CFDictionaryRef dictionary, uint32_t pixel_format)
 {
-	CFDictionaryRef changed = with_aperture(without_unsupported(dictionary));
+	CFDictionaryRef changed = with_large(with_aperture(without_unsupported(dictionary)));
 	id format = original_format_init_override(self, selector, changed, pixel_format);
 
 	if (changed != NULL) {
@@ -2030,8 +2230,35 @@ camera_init(void)
 	if (replace("FigCaptureStillImageSettings", "qualityPrioritization", "i@:", (IMP)quality_prioritization, &was)) {
 		original_quality = (int_getter)was;
 	}
+	if (replace("BWStillImageCaptureStreamSettings", "expectedFrameCaptureCount", "i@:", (IMP)frame_count, &was)) {
+		original_frame_count = (int_getter)was;
+	}
 	replace("FigCaptureSourceAttributes", "previewQualityAdjustedPhotoFilterRenderingSupported", "B@:", (IMP)no_bool, NULL);
 	replace("BWStillImageFrameCoordinatorNode", "renderSampleBuffer:forInput:", "v@:^{}@", (IMP)frame_coord_render, NULL);
+	if (hakios_camera_has_large()) {
+		Method resolves = class_getInstanceMethod(objc_getClass("BWStillImageCoordinatorNode"),
+		    sel_registerName("_configureCurrentCaptureRequestStateForFigCaptureStillImageSettings"));
+
+		if (resolves != NULL) {
+			original_settle = (settle_fn)method_getImplementation(resolves);
+			method_setImplementation(resolves, (IMP)settle_size);
+		}
+		Method adds = class_getInstanceMethod(objc_getClass("BWCMPhotoEncoderManager"),
+		    sel_registerName("addMainImage:metadata:options:imageHandleOut:"));
+
+		if (adds != NULL) {
+			original_add_main = (add_main_fn)method_getImplementation(adds);
+			method_setImplementation(adds, (IMP)add_main);
+		}
+		for (unsigned i = 0; i < sizeof(captures) / sizeof(captures[0]); i++) {
+			Method begins = class_getInstanceMethod(objc_getClass("BWStillImageCoordinatorNode"), sel_registerName(captures[i]));
+
+			if (begins != NULL) {
+				original_capture[i] = (capture_fn)method_getImplementation(begins);
+				method_setImplementation(begins, (IMP)capture);
+			}
+		}
+	}
 	replace("FigCaptureSourcePipeline", "initWithGraph:name:sourceID:", "@@:@@@", (IMP)source_pipeline_init,
 	    (IMP *)&original_source_pipeline);
 	replace("BWSingleCameraPortraitSceneMonitor", "resolveSDOFStatusWithSampleBuffer:frameStatisticsByPortType:sceneFlags:"

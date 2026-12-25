@@ -25,7 +25,7 @@
 #define BLOCK   8               /* a weight's square, in cells */
 #define TILE    32              /* a displacement's */
 #define BINS    16
-#define WIDEST  2048            /* cells in a line */
+#define WIDEST  2880            /* cells in a line */
 #define FULL    16              /* the weight of a frame that is the same but for its noise */
 
 struct plane { int w, h; uint16_t *p; };
@@ -574,6 +574,741 @@ merge_raw(const struct hakios_camera_frame *f, uint8_t *const raw[], int n, floa
 		}
 		used = 1 + (float)sum / (FULL * (float)blocks);
 	}
+	free(room);
+	return used;
+}
+
+/* ---- a finer picture -------------------------------------------------------------------------------- */
+
+/*
+ * Each frame's displacement is found to a small part of a pixel, tile by tile (Lucas and Kanade's way, over what the search
+ * by whole cells has found), and drawn towards one plain motion of the whole frame where a tile has little to go by. Then each
+ * pixel of the finer picture is the mean of all the frames' pixels of its colour around its place, the near ones counting
+ * most; a frame counts, four cells by four, where it shows what the first does. Where none does, the first frame's own are
+ * drawn out more widely, which is as fine as one frame can be.
+ */
+#define SPOT    4               /* a weight's square here, in cells */
+#define STEP    16              /* pixels of a finer line that share a displacement */
+#define LINES   10              /* unpacked lines kept of each frame */
+#define ALONE   0.4f            /* the weight of the first frame's wider mean */
+
+struct large {
+	struct merge m;
+	const struct hakios_camera_frame *to;
+	uint8_t *out;
+	uint16_t *soft[MERGE_MAX];      /* grey under 1 2 1 by 1 2 1: 16 times its values */
+	float *dx[MERGE_MAX], *dy[MERGE_MAX]; /* the tiles' displacements, in cells */
+	float *sure[MERGE_MAX];         /* what a tile has to go by: gradients' squares xx, xy, yy */
+	float plain[MERGE_MAX][2][3];   /* the whole frame's: 1, x, y (from its middle, in cells) */
+	uint8_t *spot[MERGE_MAX];
+	int sw, sh;
+	bool failed;
+};
+
+static void
+soften_rows(void *context, size_t i)
+{
+	struct large *l = context;
+	const int w = l->m.w, h = l->m.h, k = (int)(i / (size_t)l->m.th), from = (int)(i % (size_t)l->m.th) * TILE;
+
+	for (int y = from; y < from + TILE && y < h; y++) {
+		const uint16_t *b = l->m.grey[k].p + (size_t)y * w, *a = y > 0 ? b - w : b, *c = y + 1 < h ? b + w : b;
+		uint16_t *to = l->soft[k] + (size_t)y * w;
+
+		for (int x = 1; x + 1 < w; x++) {
+			to[x] = (uint16_t)(a[x - 1] + c[x - 1] + a[x + 1] + c[x + 1] + 2 * (b[x - 1] + b[x + 1] + a[x] + c[x]) + 4 * b[x]);
+		}
+		to[0] = to[1];
+		to[w - 1] = to[w - 2];
+	}
+}
+
+/* a tile's displacement to a part of a cell; the tile and half another around it */
+static void
+exact_tile(struct large *l, int k, int tx, int ty)
+{
+	const struct merge *m = &l->m;
+	const int w = m->w, h = m->h, at = ty * m->tw + tx;
+	const struct shift s = m->tile[k][at];
+	const uint16_t *a = l->soft[0], *b = l->soft[k];
+	float dx = s.x, dy = s.y, *sure = l->sure[k] + 3 * at;
+
+	for (int pass = 0; pass < 4; pass++) {
+		const int ix = (int)floorf(dx), iy = (int)floorf(dy);
+		const float fx = dx - ix, fy = dy - iy;
+		const float w00 = (1 - fx) * (1 - fy), w10 = fx * (1 - fy), w01 = (1 - fx) * fy, w11 = fx * fy;
+		int x0 = tx * TILE - TILE / 2, y0 = ty * TILE - TILE / 2, x1 = x0 + 2 * TILE, y1 = y0 + 2 * TILE;
+		float xx = 0, xy = 0, yy = 0, ex = 0, ey = 0;
+
+		x0 = x0 < 1 ? 1 : x0;
+		x0 = x0 + ix < 0 ? -ix : x0;
+		y0 = y0 < 1 ? 1 : y0;
+		y0 = y0 + iy < 0 ? -iy : y0;
+		x1 = low(low(x1, w - 1), w - 1 - ix);
+		y1 = low(low(y1, h - 1), h - 1 - iy);
+		if (x1 - x0 < TILE / 2 || y1 - y0 < TILE / 2) {
+			break;
+		}
+		for (int y = y0; y < y1; y += 2) {
+			const uint16_t *p = a + (size_t)y * w, *q = b + (ptrdiff_t)(y + iy) * w + ix, *r = q + w;
+
+			int x = x0;
+#if VECTORS
+			float32x4_t sxx = vdupq_n_f32(0), sxy = sxx, syy = sxx, sex = sxx, sey = sxx;
+
+			for (; x + 8 <= x1; x += 8) {
+				const uint16x8_t here = vld1q_u16(p + x), q0 = vld1q_u16(q + x), q1 = vld1q_u16(q + x + 1), r0 = vld1q_u16(r + x),
+				    r1 = vld1q_u16(r + x + 1);
+				const int32x4_t across[2] = { vreinterpretq_s32_u32(vsubl_u16(vld1_u16(p + x + 1), vld1_u16(p + x - 1))),
+					vreinterpretq_s32_u32(vsubl_u16(vld1_u16(p + x + 5), vld1_u16(p + x + 3))) };
+				const int32x4_t along[2] = { vreinterpretq_s32_u32(vsubl_u16(vld1_u16(p + x + w), vld1_u16(p + x - w))),
+					vreinterpretq_s32_u32(vsubl_u16(vld1_u16(p + x + w + 4), vld1_u16(p + x - w + 4))) };
+
+				for (int half = 0; half < 2; half++) {
+#define FLOATS(v) vcvtq_f32_u32(vmovl_u16(half == 0 ? vget_low_u16(v) : vget_high_u16(v)))
+					const float32x4_t gx = vmulq_n_f32(vcvtq_f32_s32(across[half]), 1 / 32.0f);
+					const float32x4_t gy = vmulq_n_f32(vcvtq_f32_s32(along[half]), 1 / 32.0f);
+					float32x4_t e = vfmsq_n_f32(FLOATS(here), FLOATS(q0), w00);
+
+					e = vfmsq_n_f32(e, FLOATS(q1), w10);
+					e = vfmsq_n_f32(e, FLOATS(r0), w01);
+					e = vmulq_n_f32(vfmsq_n_f32(e, FLOATS(r1), w11), 1 / 16.0f);
+#undef FLOATS
+					sxx = vfmaq_f32(sxx, gx, gx);
+					sxy = vfmaq_f32(sxy, gx, gy);
+					syy = vfmaq_f32(syy, gy, gy);
+					sex = vfmaq_f32(sex, gx, e);
+					sey = vfmaq_f32(sey, gy, e);
+				}
+			}
+			xx += vaddvq_f32(sxx);
+			xy += vaddvq_f32(sxy);
+			yy += vaddvq_f32(syy);
+			ex += vaddvq_f32(sex);
+			ey += vaddvq_f32(sey);
+#endif
+			for (; x < x1; x++) {
+				const float gx = ((float)p[x + 1] - p[x - 1]) * (1 / 32.0f), gy = ((float)p[x + w] - p[x - w]) * (1 / 32.0f);
+				const float e = (p[x] - (w00 * q[x] + w10 * q[x + 1] + w01 * r[x] + w11 * r[x + 1])) * (1 / 16.0f);
+
+				xx += gx * gx;
+				xy += gx * gy;
+				yy += gy * gy;
+				ex += gx * e;
+				ey += gy * e;
+			}
+		}
+		sure[0] = xx;
+		sure[1] = xy;
+		sure[2] = yy;
+		/* (a little held back: a tile of one edge's direction goes nowhere along it) */
+		const float hold = 1e-3f * (xx + yy) + 1, d = (xx + hold) * (yy + hold) - xy * xy;
+		const float mx = ((yy + hold) * ex - xy * ey) / d, my = ((xx + hold) * ey - xy * ex) / d;
+
+		dx += mx;
+		dy += my;
+		if (fabsf(dx - s.x) > 1.5f || fabsf(dy - s.y) > 1.5f || !(d > 0)) {
+			dx = s.x;
+			dy = s.y;
+			sure[0] = sure[1] = sure[2] = 0;
+			break;
+		}
+		if (fabsf(mx) + fabsf(my) < 0.004f) {
+			break;
+		}
+	}
+	l->dx[k][at] = dx;
+	l->dy[k][at] = dy;
+}
+
+static void
+exact_row(void *context, size_t i)
+{
+	struct large *l = context;
+	const int th = l->m.th, k = (int)(i / (size_t)th) + 1, ty = (int)(i % (size_t)th);
+
+	for (int tx = 0; tx < l->m.tw; tx++) {
+		exact_tile(l, k, tx, ty);
+	}
+}
+
+/* three unknowns of a symmetric system; false: there is no one answer */
+static bool
+solve3(double a[3][4], float out[3])
+{
+	for (int i = 0; i < 3; i++) {
+		int p = i;
+
+		for (int r = i + 1; r < 3; r++) {
+			p = fabs(a[r][i]) > fabs(a[p][i]) ? r : p;
+		}
+		if (fabs(a[p][i]) < 1e-9) {
+			return false;
+		}
+		for (int c = 0; c < 4; c++) {
+			const double t = a[i][c];
+			a[i][c] = a[p][c];
+			a[p][c] = t;
+		}
+		for (int r = 0; r < 3; r++) {
+			const double f = a[r][i] / a[i][i];
+
+			for (int c = i; c < 4 && r != i; c++) {
+				a[r][c] -= f * a[i][c];
+			}
+		}
+	}
+	for (int i = 0; i < 3; i++) {
+		out[i] = (float)(a[i][3] / a[i][i]);
+	}
+	return true;
+}
+
+/* the frame's plain motion from its tiles', those that go another way left out; and the tiles held to it by what they lack */
+static void
+settle(void *context, size_t i)
+{
+	struct large *l = context;
+	const struct merge *m = &l->m;
+	const int k = (int)i + 1;
+	float *dx = l->dx[k], *dy = l->dy[k], *sure = l->sure[k];
+	const float mx = m->w / 2.0f, my = m->h / 2.0f;
+
+	memset(l->plain[k], 0, sizeof(l->plain[k]));
+	l->plain[k][0][0] = m->exact[k].x;
+	l->plain[k][1][0] = m->exact[k].y;
+	for (int pass = 0; pass < 6; pass++) {
+		const float within = pass == 0 ? 2.0f : pass == 1 ? 1.0f : 0.4f;
+		double a[2][3][4] = { 0 };
+
+		for (int ty = 0; ty < m->th; ty++) {
+			for (int tx = 0; tx < m->tw; tx++) {
+				const int at = ty * m->tw + tx;
+				const double c[3] = { 1, (tx + 0.5) * TILE - mx, (ty + 0.5) * TILE - my };
+				const float ox = dx[at] - (float)(l->plain[k][0][0] + l->plain[k][0][1] * c[1] + l->plain[k][0][2] * c[2]);
+				const float oy = dy[at] - (float)(l->plain[k][1][0] + l->plain[k][1][1] * c[1] + l->plain[k][1][2] * c[2]);
+				/* (strong edges count no more than good ones) */
+				const float weak = 0.5f * (sure[3 * at] + sure[3 * at + 2]) - sqrtf(0.25f * (sure[3 * at] - sure[3 * at + 2]) *
+				    (sure[3 * at] - sure[3 * at + 2]) + sure[3 * at + 1] * sure[3 * at + 1]);
+				const float full = 40 * m->noise0 + 2000, by = weak < 0 ? 0 : weak > full ? 1 : weak / full;
+				const float t = 1 - (ox * ox + oy * oy) / (within * within);
+
+				if (t <= 0 || by <= 0) {
+					continue;
+				}
+				for (int r = 0; r < 3; r++) {
+					for (int q = 0; q < 3; q++) {
+						a[0][r][q] += by * t * c[r] * c[q];
+						a[1][r][q] += by * t * c[r] * c[q];
+					}
+					a[0][r][3] += by * t * c[r] * dx[at];
+					a[1][r][3] += by * t * c[r] * dy[at];
+				}
+			}
+		}
+		float to[2][3];
+		if (a[0][0][0] < 6 || !solve3(a[0], to[0]) || !solve3(a[1], to[1])) {
+			continue;
+		}
+		memcpy(l->plain[k], to, sizeof(to));
+	}
+	for (int ty = 0; ty < m->th; ty++) {
+		for (int tx = 0; tx < m->tw; tx++) {
+			const int at = ty * m->tw + tx;
+			const float cx = (tx + 0.5f) * TILE - mx, cy = (ty + 0.5f) * TILE - my;
+			const float px = l->plain[k][0][0] + l->plain[k][0][1] * cx + l->plain[k][0][2] * cy;
+			const float py = l->plain[k][1][0] + l->plain[k][1][1] * cx + l->plain[k][1][2] * cy;
+			/* (as sure of the plain motion as of a tile that is a tenth of a cell off: soft's noise is a seventh of grey's) */
+			const float level = m->mean[(size_t)low(ty * TILE / BLOCK + 1, m->bh - 1) * m->bw + low(tx * TILE / BLOCK + 1, m->bw - 1)] -
+			    4.0f * m->f->black;
+			const float hold = (m->noise0 + m->noise1 * (level > 0 ? level : 0)) * 0.15f / (0.1f * 0.1f);
+			const float xx = sure[3 * at], xy = sure[3 * at + 1], yy = sure[3 * at + 2];
+			const float ox = dx[at] - px, oy = dy[at] - py, gx = xx * ox + xy * oy, gy = xy * ox + yy * oy;
+			const float d = (xx + hold) * (yy + hold) - xy * xy;
+
+			dx[at] = px + ((yy + hold) * gx - xy * gy) / d;
+			dy[at] = py + ((xx + hold) * gy - xy * gx) / d;
+		}
+	}
+}
+
+/* a frame's displacement at a cell, between the middles of the tiles */
+static void
+displaced(const struct large *l, int k, float x, float y, float *dx, float *dy)
+{
+	const struct merge *m = &l->m;
+	float u = x / TILE - 0.5f, v = y / TILE - 0.5f;
+
+	u = u < 0 ? 0 : u > m->tw - 1 ? m->tw - 1 : u;
+	v = v < 0 ? 0 : v > m->th - 1 ? m->th - 1 : v;
+	const int i = low((int)u, m->tw - 2), j = low((int)v, m->th - 2), at = j * m->tw + i;
+	const float a = u - i, b = v - j, c00 = (1 - a) * (1 - b), c10 = a * (1 - b), c01 = (1 - a) * b, c11 = a * b;
+
+	*dx = l->dx[k][at] * c00 + l->dx[k][at + 1] * c10 + l->dx[k][at + m->tw] * c01 + l->dx[k][at + m->tw + 1] * c11;
+	*dy = l->dy[k][at] * c00 + l->dy[k][at + 1] * c10 + l->dy[k][at + m->tw] * c01 + l->dy[k][at + m->tw + 1] * c11;
+}
+
+/* one row of a frame's weights: the worst cell of each, against what noise, an edge a little off and fine detail explain */
+static void
+trust_row(void *context, size_t i)
+{
+	struct large *l = context;
+	const struct merge *m = &l->m;
+	const int w = m->w, h = m->h, k = (int)(i / (size_t)l->sh) + 1, sy = (int)(i % (size_t)l->sh);
+	const float black = 4.0f * m->f->black, n0 = 0.15f * m->noise0, n1 = 0.15f * m->noise1;
+	const uint16_t *a = l->soft[0], *b = l->soft[k], *g = m->grey[0].p;
+	uint8_t *to = l->spot[k] + (size_t)sy * l->sw;
+
+	for (int sx = 0; sx < l->sw; sx++) {
+		const int x0 = sx * SPOT, y0 = sy * SPOT, x1 = low(x0 + SPOT, w), y1 = low(y0 + SPOT, h);
+		float dx, dy, worst = 0;
+
+		displaced(l, k, x0 + SPOT / 2.0f, y0 + SPOT / 2.0f, &dx, &dy);
+		const int ix = (int)floorf(dx), iy = (int)floorf(dy);
+		const float fx = dx - ix, fy = dy - iy;
+
+		if (x0 + ix < 1 || y0 + iy < 1 || x1 + ix + 1 >= w || y1 + iy + 1 >= h) {
+			to[sx] = 0;
+			continue;
+		}
+		for (int y = y0; y < y1; y++) {
+			const uint16_t *p = a + (size_t)y * w, *q = b + (size_t)(y + iy) * w + ix, *r = q + w;
+			const uint16_t *up = y > 0 ? p - w : p, *down = y + 1 < h ? p + w : p;
+
+			for (int x = x0; x < x1; x++) {
+				const int before = x > 0 ? x - 1 : x, after = x + 1 < w ? x + 1 : x;
+				const float here = p[x] * (1 / 16.0f), there = ((q[x] * (1 - fx) + q[x + 1] * fx) * (1 - fy) + (r[x] * (1 - fx) + r[x + 1] * fx) * fy) *
+				    (1 / 16.0f);
+				const float gx = (float)(p[after] - p[before]) * (1 / 32.0f), gy = (float)(down[x] - up[x]) * (1 / 32.0f);
+				const float level = here > black ? here - black : 0, noise = n0 + n1 * level, fine = g[(size_t)y * w + x] - here;
+				/* (grey's own noise is in fine: some seven times soft's, half of it a frame's) */
+				const float detail = fine * fine - 2 * noise > 0 ? fine * fine - 2 * noise : 0;
+				/* (2 % of the level is let be: lamps on the mains flicker) */
+				const float off = fabsf(there - here) - 0.01f * level, d = off > 0 ? off * off : 0;
+				const float t = d / (noise + 0.04f * (gx * gx + gy * gy) + 0.15f * detail);
+
+				worst = t > worst ? t : worst;
+			}
+		}
+		const float t = (10 - worst) / (10 - 4);
+		to[sx] = t <= 0 ? 0 : t >= 1 ? 255 : (uint8_t)(t * 255 + 0.5f);
+	}
+}
+
+/* what moved reaches into its neighbours */
+static void
+trust_around(void *context, size_t i)
+{
+	struct large *l = context;
+	const int k = (int)i + 1, w = l->sw, h = l->sh;
+	uint8_t *p = l->spot[k], *was = malloc((size_t)w * h);
+
+	if (was == NULL) {
+		memset(p, 0, (size_t)w * h);
+		return;
+	}
+	memcpy(was, p, (size_t)w * h);
+	for (int y = 0; y < h; y++) {
+		for (int x = 0; x < w; x++) {
+			uint8_t least = 255;
+
+			for (int v = y > 0 ? y - 1 : 0; v <= y + 1 && v < h; v++) {
+				for (int u = x > 0 ? x - 1 : 0; u <= x + 1 && u < w; u++) {
+					least = was[(size_t)v * w + u] < least ? was[(size_t)v * w + u] : least;
+				}
+			}
+			p[(size_t)y * w + x] = least;
+		}
+	}
+	free(was);
+}
+
+static float
+trusted(const struct large *l, int k, float x, float y)
+{
+	float u = x / SPOT - 0.5f, v = y / SPOT - 0.5f;
+
+	u = u < 0 ? 0 : u > l->sw - 1 ? l->sw - 1 : u;
+	v = v < 0 ? 0 : v > l->sh - 1 ? l->sh - 1 : v;
+	const int i = low((int)u, l->sw - 2), j = low((int)v, l->sh - 2);
+	const uint8_t *p = l->spot[k] + (size_t)j * l->sw + i, *q = p + l->sw;
+	const float a = u - i, b = v - j;
+
+	return ((p[0] * (1 - a) + p[1] * a) * (1 - b) + (q[0] * (1 - a) + q[1] * a) * b) * (1 / 255.0f);
+}
+
+/* how much a pixel d away counts, d up to 2: a bell of 0.35 (wide: 0.7) of a pixel's spread, (1 - d d / 4) by powers */
+static inline float
+bell(float d, bool wide)
+{
+	float t = 1 - d * d * 0.25f;
+
+	t = t > 0 ? t : 0;
+	t *= t;
+	t *= t;
+	if (!wide) {
+		t *= t;
+		t *= t;
+	}
+	return t;
+}
+
+/* some lines of a frame, unpacked, from column `from' on */
+struct lines {
+	int from, count, at[LINES];
+	uint16_t *line[LINES];
+};
+
+static const uint16_t *
+line_of(const struct large *l, struct lines *c, int k, int y)
+{
+	const int slot = y % LINES;
+
+	if (c->at[slot] != y) {
+		c->at[slot] = y;
+		unpack(l->m.raw[k] + (size_t)y * l->m.f->stride + c->from / 4 * 5, c->count, c->line[slot]);
+	}
+	return c->line[slot] - c->from;
+}
+
+/* where a frame's pixels for STEP places of a finer line are, and how far it is trusted at both ends of them */
+struct step { float dx, dy, from, to; };
+
+#define KEPT 4                  /* finer lines that share these */
+
+#if VECTORS
+/*
+ * What eight places (every second one of STEP) take of eight columns of one colour, the same on KEPT lines: which column is on
+ * their left and which on their right, and how much each counts. By half floats: a weight's error is under a hundredth, and it
+ * is in the light and in the weights alike; the sums are whole floats.
+ */
+struct eight { uint8x16_t left, right; float16x8_t by_left, by_right, both; int from; };
+#define HALVES __attribute__((target("fullfp16"), always_inline)) static inline
+
+/* the first of them at column g, `by' columns apart; from < 0: not all of it is in the frame */
+HALVES void
+prepare(struct eight *e, float g, float by, bool wide, int columns, float trust, float more)
+{
+	static const float16_t count[8] = { 0, 1, 2, 3, 4, 5, 6, 7 };
+	const int j = (int)(g + 4) - 4;
+
+	/* (the eight reach over fewer than seven columns: what they and their neighbours need is in eight) */
+	e->from = j < 0 || j + 8 > columns || by > 0.85f ? -1 : j;
+	if (e->from < 0) {
+		return;
+	}
+	const float16x8_t n = vld1q_f16(count), one = vdupq_n_f16(1);
+	const float16x8_t at = vfmaq_n_f16(vdupq_n_f16((float16_t)(g - j)), n, (float16_t)by);
+	const uint16x8_t whole = vcvtq_u16_f16(at);
+	const float16x8_t f = vsubq_f16(at, vcvtq_f16_u16(whole)), back = vsubq_f16(one, f);
+	const float16x8_t t = vfmaq_n_f16(vdupq_n_f16((float16_t)trust), n, (float16_t)more);
+	float16x8_t wl = vfmsq_f16(one, f, f), wr = vfmsq_f16(one, back, back);
+
+	for (int i = wide ? 2 : 4; i > 0; i--) {
+		wl = vmulq_f16(wl, wl);
+		wr = vmulq_f16(wr, wr);
+	}
+	e->by_left = vmulq_f16(wl, t);
+	e->by_right = vmulq_f16(wr, t);
+	e->both = vaddq_f16(e->by_left, e->by_right);
+	e->left = vreinterpretq_u8_u16(vmlaq_n_u16(vdupq_n_u16(0x0100), whole, 0x0202));
+	e->right = vaddq_u8(e->left, vdupq_n_u8(2));
+}
+
+/* two lines of a colour's plane, wa of the one and wb of the other */
+HALVES void
+add_eight(const struct eight *e, const uint16_t *a, const uint16_t *b, float16_t wa, float16_t wb, float *sum, float *of)
+{
+	const uint16x8_t above = vuzp1q_u16(vld1q_u16(a + 2 * e->from), vld1q_u16(a + 2 * e->from + 8));
+	const uint16x8_t below = vuzp1q_u16(vld1q_u16(b + 2 * e->from), vld1q_u16(b + 2 * e->from + 8));
+	const uint8x16_t line = vreinterpretq_u8_f16(vfmaq_n_f16(vmulq_n_f16(vcvtq_f16_u16(above), wa), vcvtq_f16_u16(below), wb));
+	const float16x8_t light = vfmaq_f16(vmulq_f16(e->by_left, vreinterpretq_f16_u8(vqtbl1q_u8(line, e->left))), e->by_right,
+	    vreinterpretq_f16_u8(vqtbl1q_u8(line, e->right)));
+	const float16x8_t weight = vmulq_n_f16(e->both, wa + wb);
+
+	vst1q_f32(sum, vaddq_f32(vld1q_f32(sum), vcvt_f32_f16(vget_low_f16(light))));
+	vst1q_f32(sum + 4, vaddq_f32(vld1q_f32(sum + 4), vcvt_high_f32_f16(light)));
+	vst1q_f32(of, vaddq_f32(vld1q_f32(of), vcvt_f32_f16(vget_low_f16(weight))));
+	vst1q_f32(of + 4, vaddq_f32(vld1q_f32(of + 4), vcvt_high_f32_f16(weight)));
+}
+#endif
+
+/* the same one by one: the first at pixel u, `by' pixels apart, of the plane that starts at qx */
+static void
+add_each(const uint16_t *a, const uint16_t *b, float wa, float wb, bool wide, int qx, int columns, float u, float by, float trust,
+    float more, float *sum, float *of)
+{
+	for (int i = 0; i < STEP / 2; i++, u += by, trust += more) {
+		const float g = (u - qx) * 0.5f;
+		int j = (int)(g + 4) - 4;
+		const float f = g - j;
+
+		j = j < 0 ? 0 : j > columns - 2 ? columns - 2 : j;
+		const int x = 2 * j + qx;
+		const float wl = bell(2 * f, wide) * trust, wr = bell(2 - 2 * f, wide) * trust;
+
+		sum[i] += wl * (wa * a[x] + wb * b[x]) + wr * (wa * a[x + 2] + wb * b[x + 2]);
+		of[i] += (wl + wr) * (wa + wb);
+	}
+}
+
+/* (a piece of the finer picture: so small that all that twelve frames have of it stays in a core's own cache) */
+#define PIECE_WIDTH  256
+#define PIECE_HEIGHT 64
+#define PIECE_STEPS  (PIECE_WIDTH / STEP)
+
+/* what a piece's lines have been given so far: of each line the even places, then the odd ones */
+#define HALF ((PIECE_WIDTH + STEP) / 2)
+struct sums { float light[KEPT][2 * HALF], weight[KEPT][2 * HALF]; };
+
+/* a frame's pixels laid into `lines' lines of a piece from y on */
+#if VECTORS
+__attribute__((target("fullfp16")))
+#endif
+static void
+lay_frame(const struct large *l, struct lines *c, int k, bool wide, const struct step *all, int steps, int left, int y, int lines,
+    struct sums *to)
+{
+	const struct merge *m = &l->m;
+	const float across = m->w * 2.0f / l->to->width, down = m->h * 2.0f / l->to->height;
+	/* (which pixels are green, 0 RGGB, 1 a column on, 2 a row on, 3 both) */
+	const int green = (m->f->bayer == 0 || m->f->bayer == 3) ? 1 : 0;
+	/* (the lines last taken of the planes of even lines and of odd ones) */
+	const uint16_t *a[2] = { NULL, NULL }, *b[2] = { NULL, NULL };
+	int has[2] = { -1, -1 };
+
+	for (int t = 0; t < steps; t++) {
+		const struct step one = all[t];
+		const float u = (left + t * STEP + 0.5f) * across - 0.5f + 2 * one.dx, more = (one.to - one.from) * (2.0f / STEP);
+
+		if (one.from + one.to <= 0) {
+			continue;
+		}
+#if VECTORS
+		struct eight eights[2][2];
+		for (int i = 0; i < 4; i++) {
+			prepare(&eights[i >> 1][i & 1], (u + (i >> 1) * across - (i & 1)) * 0.5f, across, wide, m->w, one.from, more);
+		}
+#endif
+		for (int row = 0; row < lines; row++) {
+			const float at = (y + row + 0.5f) * down - 0.5f + 2 * one.dy;
+			float wa[2], wb[2];
+			bool in[2];
+
+			for (int qy = 0; qy < 2; qy++) {
+				const float g = (at - qy) * 0.5f;
+				int j = (int)(g + 4) - 4;
+				const float part = g - j;
+
+				in[qy] = k == 0 || (g >= 0 && j + 1 < m->h);
+				if (!in[qy]) {
+					continue;
+				}
+				j = j < 0 ? 0 : j > m->h - 2 ? m->h - 2 : j;
+				if (has[qy] != j) {
+					has[qy] = j;
+					a[qy] = line_of(l, c, k, 2 * j + qy);
+					b[qy] = line_of(l, c, k, 2 * j + 2 + qy);
+				}
+				wa[qy] = bell(2 * part, wide);
+				wb[qy] = bell(2 - 2 * part, wide);
+			}
+			for (int side = 0; side < 2; side++) {
+				const int odd = (y + row) & 1, planes = ((side + odd) & 1) == green ? 2 : 1, x = side * HALF + t * (STEP / 2);
+
+				/* (green has two planes, both of which count for both) */
+				for (int plane = 0; plane < planes; plane++) {
+					const int qy = odd ^ plane, qx = side ^ plane;
+
+					if (!in[qy]) {
+						continue;
+					}
+#if VECTORS
+					const struct eight *e = &eights[side][qx];
+					if (e->from >= 0) {
+						add_eight(e, a[qy] + qx, b[qy] + qx, (float16_t)wa[qy], (float16_t)wb[qy], to->light[row] + x,
+						    to->weight[row] + x);
+						continue;
+					}
+#endif
+					add_each(a[qy], b[qy], wa[qy], wb[qy], wide, qx, m->w, u + side * across, 2 * across, one.from, more,
+					    to->light[row] + x, to->weight[row] + x);
+				}
+			}
+		}
+	}
+}
+
+static void
+large_piece(void *context, size_t i)
+{
+	struct large *l = context;
+	const struct merge *m = &l->m;
+	const int across_all = ((int)l->to->width + PIECE_WIDTH - 1) / PIECE_WIDTH, w = m->w * 2, h = m->h * 2;
+	const int left = (int)(i % (size_t)across_all) * PIECE_WIDTH, top = (int)(i / (size_t)across_all) * PIECE_HEIGHT;
+	const int width = low(PIECE_WIDTH, (int)l->to->width - left), height = low(PIECE_HEIGHT, (int)l->to->height - top);
+	const int steps = (width + STEP - 1) / STEP;
+	const float across = (float)w / l->to->width, down = (float)h / l->to->height, black = (float)m->f->black;
+	struct step (*all)[PIECE_HEIGHT / KEPT][PIECE_STEPS] = calloc((size_t)m->n, sizeof(*all));
+	struct lines cache[MERGE_MAX];
+	uint16_t *room = NULL;
+	size_t line = 0;
+
+	for (int k = 0; all != NULL && k < m->n; k++) {
+		float least = left * across, most = (left + width) * across;
+
+		for (int t = 0; t < steps && k == 0; t++) {
+			all[0][0][t].from = all[0][0][t].to = 1;
+		}
+		for (int y = 0; y < (height + KEPT - 1) / KEPT && k > 0; y++) {
+			const float middle = ((top + y * KEPT + KEPT / 2) * down) * 0.5f;
+			float next = trusted(l, k, left * across * 0.5f, middle);
+
+			for (int t = 0; t < steps; t++) {
+				struct step *one = &all[k][y][t];
+				const float u = (left + t * STEP) * across;
+
+				one->from = next;
+				one->to = next = trusted(l, k, (u + STEP * across) * 0.5f, middle);
+				if (one->from + next > 0) {
+					displaced(l, k, (u + STEP / 2 * across) * 0.5f, middle, &one->dx, &one->dy);
+					least = u + 2 * one->dx < least ? u + 2 * one->dx : least;
+					most = u + STEP * across + 2 * one->dx > most ? u + STEP * across + 2 * one->dx : most;
+				}
+			}
+		}
+		/* (what lies outside the frame is its edge) */
+		least = least < 0 ? 0 : least > w - 8 ? w - 8 : least;
+		most = most < 8 ? 8 : most > w ? w : most;
+		cache[k].from = ((int)least - 4 > 0 ? (int)least - 4 : 0) & ~3;
+		cache[k].count = low(((int)most + 24) & ~3, w) - cache[k].from;
+		line = line > (size_t)cache[k].count ? line : (size_t)cache[k].count;
+	}
+	line += 16;
+	if (all != NULL) {
+		room = malloc(line * LINES * m->n * sizeof(*room));
+	}
+	if (room == NULL) {
+		l->failed = true;
+		free(all);
+		return;
+	}
+	for (int k = 0; k < m->n; k++) {
+		for (int j = 0; j < LINES; j++) {
+			cache[k].at[j] = -1;
+			cache[k].line[j] = room + line * (size_t)(k * LINES + j);
+		}
+	}
+	for (int y = 0; y < height; y += KEPT) {
+		const int lines = low(KEPT, height - y);
+		struct sums near, alone;
+		uint16_t result[PIECE_WIDTH];
+
+		memset(&near, 0, sizeof(near));
+		memset(&alone, 0, sizeof(alone));
+		lay_frame(l, &cache[0], 0, true, all[0][0], steps, left, top + y, lines, &alone);
+		for (int k = 0; k < m->n; k++) {
+			lay_frame(l, &cache[k], k, false, all[k][k > 0 ? y / KEPT : 0], steps, left, top + y, lines, &near);
+		}
+		for (int row = 0; row < lines; row++) {
+			for (int side = 0; side < 2; side++) {
+				const float *s = near.light[row] + side * HALF, *o = near.weight[row] + side * HALF;
+				const float *as = alone.light[row] + side * HALF, *ao = alone.weight[row] + side * HALF;
+
+				for (int x = 0; x < width / 2; x++) {
+					const float mean = (s[x] + ALONE * as[x] / (ao[x] + 1e-6f)) / (o[x] + ALONE);
+					const float p = (mean - black) * m->lift + black + 0.5f;
+
+					result[2 * x + side] = (uint16_t)(p < 0 ? 0 : p > 1023 ? 1023 : p);
+				}
+			}
+			pack(result, width, l->out + (size_t)(top + y + row) * l->to->stride + left / 4 * 5);
+		}
+	}
+	free(room);
+	free(all);
+}
+
+float
+merge_large(const struct hakios_camera_frame *f, uint8_t *const raw[], int n, float lift, const struct hakios_camera_frame *to,
+    uint8_t *out, float *spread, merge_each each)
+{
+	struct large l = { .to = to, .out = out };
+	struct merge *m = &l.m;
+	float used = 0;
+
+	*m = (struct merge){ .f = f, .raw = raw, .n = n, .lift = lift, .w = (int)f->width / 2, .h = (int)f->height / 2 };
+	*spread = 0;
+	if (n < 2 || n > MERGE_MAX || lift < 1 || f->format != 1 || f->bayer > 3 || f->width % 8 != 0 || f->height % 2 != 0 || m->w < 128 ||
+	    m->w > WIDEST || m->h < 128 || f->stride < f->width / 4 * 5 || to->width % 8 != 0 || to->height % 2 != 0 || to->width < f->width ||
+	    to->width > 2 * f->width || to->height < f->height || to->height > 2 * f->height || to->stride < to->width / 4 * 5) {
+		return 0;
+	}
+	m->bw = (m->w + BLOCK - 1) / BLOCK;
+	m->bh = (m->h + BLOCK - 1) / BLOCK;
+	m->tw = (m->w + TILE - 1) / TILE;
+	m->th = (m->h + TILE - 1) / TILE;
+	l.sw = (m->w + SPOT - 1) / SPOT;
+	l.sh = (m->h + SPOT - 1) / SPOT;
+
+	const size_t blocks = (size_t)m->bw * m->bh, tiles = (size_t)m->tw * m->th, grey = (size_t)m->w * m->h, spots = (size_t)l.sw * l.sh;
+	const size_t small = (size_t)(m->w / 4) * (m->h / 4), tiny = (size_t)(m->w / 16) * (m->h / 16);
+	const size_t one = (blocks * 2 + tiles * 5) * sizeof(float) + tiles * sizeof(struct shift) + (2 * grey + small + tiny) * 2;
+	/* (all nothing at first: `each' may leave out what is no longer wanted) */
+	uint8_t *room = calloc((size_t)n, one), *trust = calloc((size_t)n, spots), *at = room;
+
+	if (room == NULL || trust == NULL) {
+		free(room);
+		free(trust);
+		return 0;
+	}
+	for (int k = 0; k < n; k++, at += (blocks * 2 + tiles * 5) * sizeof(float)) {
+		m->off[k] = (float *)(void *)at;
+		m->var[k] = m->off[k] + blocks;
+		l.dx[k] = m->var[k] + blocks;
+		l.dy[k] = l.dx[k] + tiles;
+		l.sure[k] = l.dy[k] + tiles;
+		l.spot[k] = trust + spots * k;
+	}
+	m->mean = m->off[0];
+	m->fine = m->var[0];
+	for (int k = 0; k < n; k++, at += tiles * sizeof(struct shift)) {
+		m->tile[k] = (struct shift *)(void *)at;
+	}
+	for (int k = 0; k < n; k++, at += (2 * grey + small + tiny) * 2) {
+		m->grey[k] = (struct plane){ m->w, m->h, (uint16_t *)(void *)at };
+		m->small[k] = (struct plane){ m->w / 4, m->h / 4, m->grey[k].p + grey };
+		m->tiny[k] = (struct plane){ m->w / 16, m->h / 16, m->small[k].p + small };
+		l.soft[k] = m->tiny[k].p + tiny;
+	}
+	each((size_t)n, m, make_grey);
+	each((size_t)n * m->th, &l, soften_rows);
+	each((size_t)n - 1, m, align_whole);
+	each((size_t)(n - 1) * m->th, m, align_row);
+	each((size_t)m->bh, m, measure_row);
+	if (measure_noise(m)) {
+		each((size_t)(n - 1) * m->th, &l, exact_row);
+		each((size_t)n - 1, &l, settle);
+		each((size_t)(n - 1) * l.sh, &l, trust_row);
+		each((size_t)n - 1, &l, trust_around);
+		each((size_t)((l.to->width + PIECE_WIDTH - 1) / PIECE_WIDTH) * ((l.to->height + PIECE_HEIGHT - 1) / PIECE_HEIGHT), &l, large_piece);
+		uint64_t sum = 0;
+		float mean[2] = { 0, 0 }, square = 0;
+		for (int k = 1; k < n; k++) {
+			for (size_t i = 0; i < spots; i++) {
+				sum += l.spot[k][i];
+			}
+			mean[0] += 2 * l.plain[k][0][0] / n;
+			mean[1] += 2 * l.plain[k][1][0] / n;
+		}
+		for (int k = 0; k < n; k++) {
+			const float x = 2 * l.plain[k][0][0] - mean[0], y = 2 * l.plain[k][1][0] - mean[1];
+			square += (x * x + y * y) / n;
+		}
+		*spread = sqrtf(square);
+		used = l.failed ? 0 : 1 + (float)sum / (255 * (float)spots);
+	}
+	free(trust);
 	free(room);
 	return used;
 }

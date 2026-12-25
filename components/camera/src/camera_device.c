@@ -63,6 +63,7 @@
 #include "camera_depth.h"
 #include "camera_motion.h"
 #include "camera_still.h"
+#include "camera_large.h"
 #include "camera_tap.h"
 
 void hakios_camera_say(const char *format, ...) __attribute__((format(printf, 1, 2)));
@@ -681,6 +682,7 @@ struct exposure_bias {
 
 /* the pictures the capture graph is given for each photograph it asks for (see struct still_job) */
 #define STILL_PICTURES  3
+static void still_turn(void);           /* one that was asked for has its turn */
 
 struct stream {
 	CFArrayRef      formats;
@@ -1257,6 +1259,7 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 		return 0;
 	}
 	if (key_is(key, "StillImageCaptureNow")) {
+		still_turn();
 		/*
 		 * The shutter: the capture graph's still image coordinator asks for a photograph by writing
 		 * this, with what it wants of it (how many pictures, the flash, the settings' number by which
@@ -1557,14 +1560,12 @@ icp_warm(struct icp *icp)
 	}
 }
 
-/* the frame as a picture, STILL_WIDTH by STILL_HEIGHT NV12, in out */
+/* the frame's part at `place' through it: the picture of that, 4000 x 3008, in icp->image (*made) */
 static bool
-icp_still(struct icp *icp, const struct isp *isp, const struct hakios_camera_frame *f, const uint8_t *raw, uint8_t *out,
-    uint32_t width, uint32_t height)
+icp_run(struct icp *icp, const struct isp *isp, const struct hakios_camera_frame *f, const struct icp_place *place, const uint8_t *raw,
+    struct nv12_part *made)
 {
-	struct icp_place place;
-
-	if (!icp_place(f, &place) || !icp_open(icp)) {
+	if (!icp_open(icp)) {
 		return false;
 	}
 	struct isp_params params = {
@@ -1601,8 +1602,8 @@ icp_still(struct icp *icp, const struct isp *isp, const struct hakios_camera_fra
 	};
 	const uint64_t began = mach_absolute_time();
 
-	icp_shading(isp, f, &place, h.shading);
-	icp_lay(f, &place, raw, icp->laid, still_each);
+	icp_shading(isp, f, place, h.shading);
+	icp_lay(f, place, raw, icp->laid, still_each);
 	const double laid = still_ms(began);
 	struct iovec iov[2] = { { &h, sizeof(h) }, { icp->laid, (size_t)ICP_STRIDE * ICP_HEIGHT } };
 
@@ -1621,7 +1622,25 @@ icp_still(struct icp *icp, const struct isp *isp, const struct hakios_camera_fra
 		say("the photograph: ICP image unreadable (%zd bytes)", got);
 		return false;
 	}
-	const double read = still_ms(began);
+	const uint8_t *planes = icp->image + sizeof(*n);
+
+	*made = (struct nv12_part){ planes, planes + n->luma, n->stride, n->width, n->height };
+	say("the photograph: ICP BPS and IPE in %.0f ms (laid in %.1f, processed in %.1f, read in %.1f)", still_ms(began), laid,
+	    processed - laid, still_ms(began) - processed);
+	return true;
+}
+
+/* the frame as a picture, STILL_WIDTH by STILL_HEIGHT NV12, in out */
+static bool
+icp_still(struct icp *icp, const struct isp *isp, const struct hakios_camera_frame *f, const uint8_t *raw, uint8_t *out,
+    uint32_t width, uint32_t height)
+{
+	struct icp_place place;
+	struct nv12_part all;
+
+	if (!icp_place(f, &place) || !icp_run(icp, isp, f, &place, raw, &all)) {
+		return false;
+	}
 	/* the sensor's part of it, and of that the middle of the picture's shape */
 	uint32_t w = place.width, high = place.height;
 
@@ -1631,15 +1650,37 @@ icp_still(struct icp *icp, const struct isp *isp, const struct hakios_camera_fra
 		high = (uint32_t)((uint64_t)w * height / width) & ~3u;
 	}
 	const uint32_t x = place.x + ((place.width - w) / 2 & ~1u), y = place.y + ((place.height - high) / 2 & ~1u);
-	const uint8_t *planes = icp->image + sizeof(*n);
-	const struct nv12_part part = { planes + (size_t)y * n->stride + x, planes + n->luma + (size_t)(y / 2) * n->stride + x,
-		n->stride, w, high };
+	const struct nv12_part part = { all.luma + (size_t)y * all.stride + x, all.chroma + (size_t)(y / 2) * all.stride + x, all.stride, w, high };
 
-	if (!nv12_scale(&part, out, out + (size_t)width * height, width, width, height, still_each)) {
-		return false;
+	return nv12_scale(&part, out, out + (size_t)width * height, width, width, height, still_each);
+}
+
+/*
+ * A frame larger than it takes, in four parts that lie over each other in the middle (blue is first in f, as it wants it), as a
+ * picture of f's middle, into planes `stride' apart.
+ */
+#define ICP_SOFT 128            /* how gently one part goes over into the next, in pixels */
+static bool
+icp_still_large(struct icp *icp, const struct isp *isp, const struct hakios_camera_frame *f, const uint8_t *raw, uint8_t *luma,
+    uint8_t *chroma, size_t stride, uint32_t width, uint32_t height)
+{
+	const uint64_t began = mach_absolute_time();
+	const uint32_t right = (f->width - ICP_WIDTH) & ~3u, low = (f->height - ICP_HEIGHT) & ~1u;
+	const int32_t x0 = (int32_t)((f->width - width) / 2 & ~1u), y0 = (int32_t)((f->height - height) / 2 & ~1u);
+
+	for (unsigned i = 0; i < 4; i++) {
+		const struct icp_place place = { i & 1 ? right : 0, i & 2 ? low : 0, 0, 0, ICP_WIDTH, ICP_HEIGHT };
+		const struct nv12_seam at = { (int32_t)place.from_x - x0, (int32_t)place.from_y - y0,
+			i & 1 ? ((right + ICP_WIDTH) / 2 - x0 - ICP_SOFT / 2) & ~1u : 0,
+			i & 2 ? ((low + ICP_HEIGHT) / 2 - y0 - ICP_SOFT / 2) & ~1u : 0, ICP_SOFT };
+		struct nv12_part part;
+
+		if (!icp_run(icp, isp, f, &place, raw, &part)) {
+			return false;
+		}
+		nv12_lay(&part, &at, luma, chroma, stride, width, height, still_each);
 	}
-	say("the photograph: ICP BPS and IPE in %.0f ms, of %ux%u (laid in %.1f, processed in %.1f, read in %.1f, scaled in %.1f)",
-	    still_ms(began), w, high, laid, processed - laid, read - processed, still_ms(began) - read);
+	say("the photograph: %ux%u through the ICP in four parts in %.0f ms", width, height, still_ms(began));
 	return true;
 }
 
@@ -2969,6 +3010,8 @@ hand_over(struct stream *s, struct output *out, CVPixelBufferRef pb, const struc
  * stream's lock held; `beside' (the photographs' thread) lets it go while the picture is drawn, for the worker's frames
  * to go on, and gives nothing if the graph stopped meanwhile.
  */
+static __thread CVPixelBufferRef large_with;    /* the 24 megapixels of the photograph being given */
+
 static bool
 deliver(struct stream *s, struct output *out, const struct isp *isp, const struct hakios_camera_frame *f, const uint8_t *raw,
     const uint8_t *preview, bool from_icp, bool beside, CFDictionaryRef metadata)
@@ -3185,6 +3228,12 @@ deliver(struct stream *s, struct output *out, const struct isp *isp, const struc
 
 		CVBufferSetAttachment(pb, still_number_attachment, which, kCVAttachmentMode_ShouldPropagate);
 		CFRelease(which);
+		/* (the buffers come again: the last one's is taken off) */
+		if (large_with != NULL && beside && number == 0) {
+			CVBufferSetAttachment(pb, HAKIOS_STILL_LARGE, large_with, kCVAttachmentMode_ShouldNotPropagate);
+		} else {
+			CVBufferRemoveAttachment(pb, HAKIOS_STILL_LARGE);
+		}
 	}
 	hand_over(s, out, pb, f, metadata, still, still_zoom);
 	return true;
@@ -3914,6 +3963,8 @@ struct still_job {
 	const uint8_t   *made;          /* the last picture's NV12, none: NULL ... */
 	struct hakios_camera_frame made_f; /* ... its shape and its frame ... */
 	struct isp      made_isp;       /* ... and how it is to be cropped and turned still */
+	bool            large;          /* a photograph of 24 megapixels is wanted, and its frames are for one ... */
+	CVPixelBufferRef made_large;    /* ... and this is it */
 	struct stream   *to[2];         /* the streams that want it, and the frame's metadata for each */
 	CFDictionaryRef metadata[2];
 };
@@ -3945,6 +3996,74 @@ still_ms(uint64_t since)
 	return (double)(mach_absolute_time() - since) * tb.numer / tb.denom / 1e6;
 }
 
+static bool large_wanted;               /* hakios_camera_want_large() */
+#define LARGE_GAIN      16              /* from here on a frame's noise hides what twelve would add */
+
+void
+hakios_camera_want_large(bool wanted)
+{
+	__atomic_store_n(&large_wanted, wanted, __ATOMIC_RELEASE);
+}
+
+/*
+ * hakios_camera_hurry_large(): the photographs asked for whose turn has not come. One given up (a press that became a movie)
+ * never gets its turn: after some seconds without another they are none.
+ */
+#define WAITING_MS      6000
+static pthread_mutex_t waiting_lock = PTHREAD_MUTEX_INITIALIZER;
+static int waiting;
+static uint64_t waiting_since;
+
+void
+hakios_camera_hurry_large(void)
+{
+	pthread_mutex_lock(&waiting_lock);
+	waiting = still_ms(waiting_since) < WAITING_MS ? waiting + 1 : 1;
+	waiting_since = mach_absolute_time();
+	pthread_mutex_unlock(&waiting_lock);
+}
+
+static void
+still_turn(void)
+{
+	pthread_mutex_lock(&waiting_lock);
+	waiting -= waiting > 0;
+	pthread_mutex_unlock(&waiting_lock);
+}
+
+static bool
+large_hurry(void)
+{
+	pthread_mutex_lock(&waiting_lock);
+	const bool hurry = waiting > 0 && still_ms(waiting_since) < WAITING_MS;
+	pthread_mutex_unlock(&waiting_lock);
+	return hurry;
+}
+
+/* still_each(), but what is left is let be once there is a hurry */
+struct unhurried {
+	void *context;
+	void (*run)(void *, size_t);
+};
+
+static void
+unhurried_run(void *context, size_t i)
+{
+	const struct unhurried *u = context;
+
+	if (!large_hurry()) {
+		u->run(u->context, i);
+	}
+}
+
+static void
+large_each(size_t n, void *context, void (*run)(void *, size_t))
+{
+	struct unhurried u = { context, run };
+
+	still_each(n, &u, unhurried_run);
+}
+
 /* how many frames a photograph is to be of: by the gain, which is what its noise grows with */
 static int
 still_burst(const struct isp *isp, const struct hakios_camera_frame *f)
@@ -3962,15 +4081,17 @@ still_merge(struct still_job *j)
 	/* (gain the picture is to get anyway, given before the merged values are cut to 10 bits again) */
 	const float lift = fminf(4, fmaxf(1, j->isp.digital));
 	const uint64_t began = mach_absolute_time();
+	/* (those of a larger picture that the next one's hurry kept from being made are more than it needs) */
+	const int n = j->large && large_hurry() && j->have > 6 ? 6 : j->have;
 
-	for (int i = 1; i < j->have; i++) {
+	for (int i = 1; i < n; i++) {
 		raw[i] = j->more[i - 1];
 	}
-	const float light = merge_raw(&j->frame, raw, j->have, lift, still_each);
+	const float light = merge_raw(&j->frame, raw, n, lift, still_each);
 	if (light > 0) {
 		j->isp.digital /= lift;
 	}
-	say("the photograph: %d frames made one in %.0f ms, the light of %.1f (gain %.1fx, digital %.2fx)", j->have, still_ms(began),
+	say("the photograph: %d frames made one in %.0f ms, the light of %.1f (gain %.1fx, digital %.2fx)", n, still_ms(began),
 	    light, (double)j->frame.gain / j->frame.gain_unity, light > 0 ? j->isp.digital * lift : j->isp.digital);
 }
 
@@ -4001,14 +4122,117 @@ still_drop_more(struct still_job *j)
 	j->have = j->darks = 0;
 }
 
+/* a buffer for the larger picture, as the graph's own are: an IOSurface of 420f */
+static CVPixelBufferRef
+large_buffer(void)
+{
+	const void *names[] = { kCVPixelBufferIOSurfacePropertiesKey };
+	CFDictionaryRef none = CFDictionaryCreate(NULL, NULL, NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+	const void *values[] = { none };
+	CFDictionaryRef with = CFDictionaryCreate(NULL, names, values, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+	CVPixelBufferRef pb = NULL;
+
+	if (CVPixelBufferCreate(NULL, HAKIOS_STILL_LARGE_WIDTH, HAKIOS_STILL_LARGE_HEIGHT, PF_420F, with, &pb) != kCVReturnSuccess) {
+		pb = NULL;
+	}
+	CFRelease(with);
+	CFRelease(none);
+	return pb;
+}
+
+/*
+ * The frames in hand made a photograph of 24 megapixels, and that one of 12 in drawn. False: nothing is changed, the
+ * photograph is of 12 alone.
+ */
+#define LARGE_FRAMES    12      /* what one is to be of ... */
+#define LARGE_LEAST     8       /* ... and what it can be of: with fewer the colours' own pattern is not told from detail */
+static bool
+still_make_large(struct still_job *j)
+{
+	const uint64_t began = mach_absolute_time();
+	const float lift = fminf(4, fmaxf(1, j->isp.digital));
+	struct hakios_camera_frame f = j->frame;
+	uint8_t *raw[MERGE_MAX] = { j->raw }, *finer, *dark = NULL;
+	struct isp isp = j->isp;
+	CVPixelBufferRef pb = NULL;
+	float spread = 0, unused;
+	bool made = false;
+
+	f.width = HAKIOS_STILL_LARGE_WIDTH;
+	f.height = (uint32_t)((uint64_t)f.width * j->frame.height / j->frame.width + 7) & ~7u;
+	f.stride = f.width / 4 * 5;
+	if (!j->icp || j->have < LARGE_LEAST || j->frame.bayer != 3 || f.height < HAKIOS_STILL_LARGE_HEIGHT ||
+	    (finer = malloc((size_t)f.stride * f.height)) == NULL) {
+		say("the photograph: of 12 megapixels only (%d frames)", j->have);
+		return false;
+	}
+	for (int i = 1; i < j->have; i++) {
+		raw[i] = j->more[i - 1];
+	}
+	const float light = merge_large(&j->frame, raw, j->have, lift, &f, finer, &spread, large_each);
+	if (large_hurry()) {
+		say("the photograph: of 12 megapixels, the next is asked for after %.0f ms", still_ms(began));
+		free(finer);
+		return false;
+	}
+	say("the photograph: %d frames made one of %ux%u in %.0f ms, the light of %.1f, %.2f pixels apart", j->have, f.width, f.height,
+	    still_ms(began), light, spread);
+	if (light > 0) {
+		isp.digital /= lift;
+		if (j->darks > 0 && (dark = malloc((size_t)f.stride * f.height)) != NULL) {
+			uint8_t *const darks[MERGE_MAX] = { j->dark[0], j->darks > 1 ? j->dark[1] : j->dark[0], j->dark[j->darks - 1] };
+			const float ratio = (float)j->frame.exposure_lines / j->dark_lines * j->frame.gain / j->dark_gain;
+
+			if (merge_large(&j->frame, darks, 3, 1, &f, dark, &unused, still_each) > 0) {
+				(void)merge_highlights(&f, finer, dark, ratio, isp.wb, still_each);
+			}
+		}
+		free(dark);
+		isp.zoom = 1;
+		pb = large_buffer();
+	}
+	if (pb != NULL && (j->drawn != NULL || (j->drawn = malloc((size_t)STILL_WIDTH * STILL_HEIGHT * 3 / 2)) != NULL) &&
+	    CVPixelBufferLockBaseAddress(pb, 0) == kCVReturnSuccess) {
+		uint8_t *luma = CVPixelBufferGetBaseAddressOfPlane(pb, 0), *chroma = CVPixelBufferGetBaseAddressOfPlane(pb, 1);
+		const size_t stride = CVPixelBufferGetBytesPerRowOfPlane(pb, 0);
+
+		if (luma != NULL && chroma != NULL && stride == CVPixelBufferGetBytesPerRowOfPlane(pb, 1) &&
+		    icp_still_large(&j->up, &isp, &f, finer, luma, chroma, stride, HAKIOS_STILL_LARGE_WIDTH, HAKIOS_STILL_LARGE_HEIGHT)) {
+			const struct nv12_part all = { luma, chroma, stride, HAKIOS_STILL_LARGE_WIDTH, HAKIOS_STILL_LARGE_HEIGHT };
+
+			made = nv12_scale(&all, j->drawn, j->drawn + (size_t)STILL_WIDTH * STILL_HEIGHT, STILL_WIDTH, STILL_WIDTH, STILL_HEIGHT,
+			    still_each);
+		}
+		CVPixelBufferUnlockBaseAddress(pb, 0);
+	}
+	free(finer);
+	if (made) {
+		j->made_large = pb;
+		j->isp.digital = isp.digital;
+		say("the photograph: of 24 megapixels in %.0f ms", still_ms(began));
+	} else if (pb != NULL) {
+		CVPixelBufferRelease(pb);
+	}
+	return made;
+}
+
 /* the frame in hand made a picture (made, made_f, made_isp): false without one */
 static bool
 still_make(struct still_job *j)
 {
-	if (j->have > 1) {
+	bool drawn = false;
+
+	if (j->made_large != NULL) {
+		CVPixelBufferRelease(j->made_large);
+		j->made_large = NULL;
+	}
+	if (j->large && !large_hurry()) {
+		drawn = still_make_large(j);
+	}
+	if (!drawn && j->have > 1) {
 		still_merge(j);
 	}
-	if (j->darks > 0) {
+	if (!drawn && j->darks > 0) {
 		still_highlights(j);
 	}
 	still_drop_more(j);
@@ -4021,7 +4245,7 @@ still_make(struct still_job *j)
 	}
 	uint64_t began = mach_absolute_time();
 
-	if (!j->icp || !icp_still(&j->up, &j->isp, &j->frame, j->raw, j->drawn, STILL_WIDTH, STILL_HEIGHT)) {
+	if (!drawn && (!j->icp || !icp_still(&j->up, &j->isp, &j->frame, j->raw, j->drawn, STILL_WIDTH, STILL_HEIGHT))) {
 		dispatch_apply_f(24, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), j, still_piece);
 		say("the photograph: drawn by the processors in %.0f ms", still_ms(began));
 		j->made_isp.turned = false;
@@ -4047,12 +4271,14 @@ still_give(struct still_job *j, int i)
 		if (strcmp(out->name, "StillImage") != 0 || out->handler == NULL || out->config == NULL) {
 			continue;
 		}
+		large_with = j->large && !j->made_isp.turned ? j->made_large : NULL;
 		/* (one dropped -- no buffer free -- is wanted still) */
 		if (deliver(s, out, &j->made_isp, &j->made_f, j->raw, j->made, j->icp, true, j->metadata[i])) {
 			s->stills_wanted--;
 			say("the photograph is given (%llu so far, %s), %.0f ms after the shutter", (unsigned long long)++s->stills_given,
 			    s->camera->name, still_ms(j->shutter));
 		}
+		large_with = NULL;
 	}
 	pthread_mutex_unlock(&s->lock);
 }
@@ -4465,6 +4691,10 @@ still_end(struct still_job *j)
 		pthread_join(j->thread, NULL);
 	}
 	still_drop_more(j);
+	if (j->made_large != NULL) {
+		CVPixelBufferRelease(j->made_large);
+		j->made_large = NULL;
+	}
 	free(j->raw);
 	free(j->drawn);
 }
@@ -5474,12 +5704,24 @@ worker(void *context)
 			}
 			/* (two come anyway before a darker one can) */
 			burst = dark && burst < 3 ? 3 : burst;
+			/*
+			 * One of 24 megapixels is of the main camera's whole picture, as it is with an iPhone, and wants light: a frame
+			 * must show the detail its neighbours are to add to.
+			 */
+			const bool large = __atomic_load_n(&large_wanted, __ATOMIC_ACQUIRE) && !video && icp_stills && f->bayer == 3 &&
+			    f->width == ICP_WIDTH && f->height == ICP_HEIGHT && flash.lit_at == 0 && !isp.turned && sisp.zoom < 1.01f && !large_hurry() &&
+			    (float)f->gain / f->gain_unity * sisp.digital < LARGE_GAIN && strcmp(f->chip, "IMX789") == 0;
+
+			burst = large ? LARGE_FRAMES : burst;
 			const bool first = still_first(wanted) || still_first(other_wanted);
 			struct stream *asker = wanted > 0 ? active : other;
 			pthread_mutex_lock(&asker->lock);
 			const uint64_t shutter = asker->shutter;
 			pthread_mutex_unlock(&asker->lock);
 			/* (with the flash the frames of before are not of its light) */
+			if (first && still_job.have == 0) {
+				still_job.large = large;
+			}
 			if (first && still_job.have == 0 && !still_job.missed && flash.lit_at == 0 &&
 			    still_past(&still_job, device, &sisp, f, shutter, icp_stills, burst, dark, to, md)) {
 				if (dark) {
@@ -6463,6 +6705,15 @@ double
 hakios_camera_widest(void)
 {
 	return __atomic_load_n(&only_super_wide, __ATOMIC_ACQUIRE) ? 3840 : 4000;
+}
+
+bool
+hakios_camera_has_large(void)
+{
+	char cams[128] = "";
+	size_t length = sizeof(cams);
+
+	return sysctlbyname("kern.hakios.cameras", cams, &length, NULL, 0) == 0 && strstr(cams, "imx789") != NULL;
 }
 
 static OSStatus

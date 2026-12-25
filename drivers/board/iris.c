@@ -1303,6 +1303,18 @@ setup_arp(struct iris_probe *p)
 	return video_memory_ownership(p->arp_pa, size, false, true);
 }
 
+static unsigned
+still_width(const struct hakios_iris_still *still)
+{
+	return still && still->size ? still->size & 0xffff : IRIS_GRID_WIDTH;
+}
+
+static unsigned
+still_height(const struct hakios_iris_still *still)
+{
+	return still && still->size ? still->size >> 16 : IRIS_GRID_HEIGHT;
+}
+
 static bool
 setup_media(struct iris_probe *p)
 {
@@ -1322,14 +1334,15 @@ setup_media(struct iris_probe *p)
 		const struct hakios_iris_still *still = p->still;
 		const user_addr_t planes[2] = { still->input, still->input_uv };
 		const unsigned strides[2] = { still->stride, still->stride_uv };
+		const unsigned width = still_width(still);
 		for (unsigned plane = 0; plane < 2; ++plane) {
 			unsigned rows = IRIS_GRID_LINES >> plane;
-			unsigned height = IRIS_GRID_HEIGHT >> plane;
+			unsigned height = still_height(still) >> plane;
 			user_addr_t input = planes[plane];
 			memset(nv12, plane ? 128 : 16, rows * IRIS_GRID_STRIDE);
 			for (unsigned y = 0; y < height; ++y) {
 				/* Padding rows repeat the last image row, which keeps the edge tiles' padding cheap. */
-				int error = copyin(input + (user_addr_t)y * strides[plane], nv12 + y * IRIS_GRID_STRIDE, IRIS_GRID_WIDTH);
+				int error = copyin(input + (user_addr_t)y * strides[plane], nv12 + y * IRIS_GRID_STRIDE, width);
 				if (error != 0) {
 					iris_log("iris_probe: copyin of NV12 plane %u row %u failed (%d)\n", plane, y, error);
 					return false;
@@ -1341,11 +1354,11 @@ setup_media(struct iris_probe *p)
 			for (unsigned y = 0; y < rows; ++y) {
 				uint8_t *row = nv12 + y * IRIS_GRID_STRIDE;
 				if (plane == 0) {
-					memset(row + IRIS_GRID_WIDTH, row[IRIS_GRID_WIDTH - 1], IRIS_GRID_STRIDE - IRIS_GRID_WIDTH);
+					memset(row + width, row[width - 1], IRIS_GRID_STRIDE - width);
 				} else {
-					for (unsigned x = IRIS_GRID_WIDTH; x < IRIS_GRID_STRIDE; x += 2) {
-						row[x] = row[IRIS_GRID_WIDTH - 2];
-						row[x + 1] = row[IRIS_GRID_WIDTH - 1];
+					for (unsigned x = width; x < IRIS_GRID_STRIDE; x += 2) {
+						row[x] = row[width - 2];
+						row[x + 1] = row[width - 1];
 					}
 				}
 			}
@@ -1736,8 +1749,8 @@ probe_encoder_session(struct iris_probe *p, bool encode, const char **step)
 {
 	/* 256x128 meets the linear NV12 stride and scanline requirements
 	 * without padding the visible frame. This level exercises no pixel DMA. */
-	const unsigned width = p->grid ? IRIS_GRID_WIDTH : IRIS_TEST_WIDTH;
-	const unsigned height = p->grid ? IRIS_GRID_HEIGHT : IRIS_TEST_HEIGHT;
+	const unsigned width = p->grid ? still_width(p->still) : IRIS_TEST_WIDTH;
+	const unsigned height = p->grid ? still_height(p->still) : IRIS_TEST_HEIGHT;
 	const unsigned stride = p->grid ? IRIS_GRID_STRIDE : width;
 	const unsigned scanlines = p->grid ? IRIS_GRID_LINES : height;
 	const uint32_t size = (width << 16) | height;
@@ -4062,22 +4075,27 @@ iris_ioctl(__unused dev_t device, u_long cmd, caddr_t data, __unused int flags, 
 		return ENOTTY;
 	}
 	struct hakios_iris_still *still = (void *)data;
+	const uint32_t width = still_width(still), height = still_height(still);
+	if ((width & 1) || (height & 1) || width > IRIS_GRID_STRIDE || height > IRIS_GRID_LINES ||
+	    width <= IRIS_GRID_STRIDE - IRIS_GRID_TILE || height <= IRIS_GRID_LINES - IRIS_GRID_TILE) {
+		return EINVAL;
+	}
 	if (!still->stride) {
-		still->stride = HAKIOS_IRIS_WIDTH;
+		still->stride = width;
 	}
 	if (!still->stride_uv) {
-		still->stride_uv = HAKIOS_IRIS_WIDTH;
+		still->stride_uv = width;
 	}
-	if (!still->input_uv && still->input <= UINT64_MAX - (uint64_t)still->stride * HAKIOS_IRIS_HEIGHT) {
-		still->input_uv = still->input + (uint64_t)still->stride * HAKIOS_IRIS_HEIGHT;
+	if (!still->input_uv && still->input <= UINT64_MAX - (uint64_t)still->stride * height) {
+		still->input_uv = still->input + (uint64_t)still->stride * height;
 	}
-	const uint64_t luma = (uint64_t)still->stride * (HAKIOS_IRIS_HEIGHT - 1) + HAKIOS_IRIS_WIDTH;
-	const uint64_t chroma = (uint64_t)still->stride_uv * (HAKIOS_IRIS_HEIGHT / 2 - 1) + HAKIOS_IRIS_WIDTH;
+	const uint64_t luma = (uint64_t)still->stride * (height - 1) + width;
+	const uint64_t chroma = (uint64_t)still->stride_uv * (height / 2 - 1) + width;
 	if (!still->input || still->input > UINT64_MAX - luma ||
 	    !still->input_uv || still->input_uv > UINT64_MAX - chroma ||
-	    still->stride < HAKIOS_IRIS_WIDTH || still->stride > HAKIOS_IRIS_MAX_STRIDE ||
-	    still->stride_uv < HAKIOS_IRIS_WIDTH || still->stride_uv > HAKIOS_IRIS_MAX_STRIDE ||
-	    (still->color_info >> 30) || still->reserved ||
+	    still->stride < width || still->stride > HAKIOS_IRIS_MAX_STRIDE ||
+	    still->stride_uv < width || still->stride_uv > HAKIOS_IRIS_MAX_STRIDE ||
+	    (still->color_info >> 30) ||
 	    !still->capacity || still->capacity > HAKIOS_IRIS_OUTPUT_MAX ||
 	    !still->output || still->output > UINT64_MAX - still->capacity) {
 		return EINVAL;
