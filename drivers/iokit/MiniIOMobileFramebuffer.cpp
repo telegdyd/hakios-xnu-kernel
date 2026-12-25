@@ -47,6 +47,7 @@ void loader_log_line(const char *line); /* osfmk/arm64/loader_return.c: the log 
 #include "MiniIOSurface.h"
 #include "MiniDrivers.h"
 #include "still_refresh.h"
+#include "../../bsd/dev/board/frame_times.h"
 #include "scanout_ubwc.h"
 
 extern "C" void hakios_tl(const char * format, ...) __printflike(1, 2);
@@ -410,6 +411,111 @@ SYSCTL_UINT(_kern_hakios, OID_AUTO, fb_frames, CTLFLAG_RD | CTLFLAG_LOCKED, &gFr
     "frames put on the panel so far");
 SYSCTL_QUAD(_kern_hakios, OID_AUTO, fb_frame_last, CTLFLAG_RD | CTLFLAG_LOCKED, &gFrameLast,
     "when the last frame was put on the panel (mach_absolute_time)");
+
+/*
+ * kern.hakios.fb_times (board/frame_times.h). Its two rings are made the first time it is turned on and kept. An entry
+ * read while it is written can be torn: the reader leaves out what does not add up.
+ */
+#define FRAME_BEGUN             64u
+uint32_t hakios_frame_times;
+static uint64_t gVSyncDue, gVSyncTold;
+static struct { uint32_t id; uint64_t begun, due, told, came; } gFrameBegun[FRAME_BEGUN];
+static struct frame_times_frame * gFrameTimesFrames;
+static struct frame_times_work * gFrameTimesWork;
+static uint32_t gFrameTimesNext;                        /* frames written */
+
+static void
+frameTimesBegun(uint32_t id)
+{
+	auto & b = gFrameBegun[id % FRAME_BEGUN];
+
+	b.id = id;
+	b.begun = mach_absolute_time();
+	b.due = gVSyncDue;
+	b.told = gVSyncTold;
+	b.came = 0;
+}
+
+static void
+frameTimesShown(struct frame_times_frame * t)
+{
+	const auto & b = gFrameBegun[t->id % FRAME_BEGUN];
+
+	if (b.id == t->id) {
+		t->due = b.due;
+		t->told = b.told;
+		t->begun = b.begun;
+		t->came = b.came;
+	}
+	gFrameTimesFrames[gFrameTimesNext % FRAME_TIMES_FRAMES] = *t;
+	__atomic_store_n(&gFrameTimesNext, gFrameTimesNext + 1, __ATOMIC_RELEASE);
+}
+
+/* (both with the GPU's lock held) */
+extern "C" void
+hakios_frame_times_given(uint32_t fence, uint64_t entered, const char * name)
+{
+	struct frame_times_work w = { .fence = fence, .entered = entered, .given = mach_absolute_time() };
+
+	strlcpy(w.name, name, sizeof(w.name));
+	gFrameTimesWork[fence % FRAME_TIMES_WORK] = w;
+}
+
+extern "C" void
+hakios_frame_times_done(uint32_t fence, uint32_t khz, uint64_t given, uint64_t begin, uint64_t end)
+{
+	auto & w = gFrameTimesWork[fence % FRAME_TIMES_WORK];
+
+	if (w.fence != fence) {
+		bzero(&w, sizeof(w));   /* (the kernel's own) */
+		w.fence = fence;
+		strlcpy(w.name, "kernel", sizeof(w.name));
+	}
+	w.khz = khz;
+	w.gpu_given = given;
+	w.gpu_begin = begin;
+	w.gpu_end = end;
+}
+
+static int
+sysctl_fb_times SYSCTL_HANDLER_ARGS
+{
+#pragma unused(arg1, arg2)
+	uint32_t on = hakios_frame_times;
+	int error = sysctl_handle_int(oidp, &on, 0, req);
+
+	if (error != 0 || req->newptr == USER_ADDR_NULL) {
+		return error;
+	}
+	if (on != 0 && gFrameTimesFrames == NULL) {
+		gFrameTimesFrames = (struct frame_times_frame *) IOMallocZeroData(FRAME_TIMES_FRAMES * sizeof(*gFrameTimesFrames));
+	}
+	if (on != 0 && gFrameTimesWork == NULL) {
+		gFrameTimesWork = (struct frame_times_work *) IOMallocZeroData(FRAME_TIMES_WORK * sizeof(*gFrameTimesWork));
+	}
+	if (on != 0 && (gFrameTimesFrames == NULL || gFrameTimesWork == NULL)) {
+		return ENOMEM;
+	}
+	__atomic_store_n(&hakios_frame_times, on != 0, __ATOMIC_RELEASE);
+	return 0;
+}
+SYSCTL_PROC(_kern_hakios, OID_AUTO, fb_times, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, sysctl_fb_times, "IU",
+    "1: keep where each frame's time went (fb_times_frames, fb_times_work; darwin/tools/late_frames.py)");
+
+/* ARG2 0: the frames; 1: the submissions. As they are, in no order; the ring itself, not a copy of it. */
+static int
+sysctl_fb_times_ring SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1)
+	const void * ring = arg2 != 0 ? (const void *) gFrameTimesWork : gFrameTimesFrames;
+
+	return ring == NULL ? ENOENT : SYSCTL_OUT(req, ring, arg2 != 0 ? FRAME_TIMES_WORK * sizeof(*gFrameTimesWork) :
+	           FRAME_TIMES_FRAMES * sizeof(*gFrameTimesFrames));
+}
+SYSCTL_PROC(_kern_hakios, OID_AUTO, fb_times_frames, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
+    sysctl_fb_times_ring, "S", "struct frame_times_frame (board/frame_times.h), the last 1024");
+SYSCTL_PROC(_kern_hakios, OID_AUTO, fb_times_work, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 1,
+    sysctl_fb_times_ring, "S", "struct frame_times_work (board/frame_times.h), the last 4096");
 
 static int
 sysctl_fb_frame_history SYSCTL_HANDLER_ARGS
@@ -3702,6 +3808,9 @@ IOMobileFramebuffer::present(const uint8_t * swap)
 	uint64_t now = mach_absolute_time(), period, pause;
 
 	hakios_fb_frame_event('p', swapWord(swap, SWAP_SURFACE(0)), swapWord(swap, SWAP_ID));
+	if (hakios_frame_times) {
+		gFrameBegun[swapWord(swap, SWAP_ID) % FRAME_BEGUN].came = now;
+	}
 	stillMoved(kMovedSwap);
 	/* (a frame that is late on the panel was late here already, or it was not: for telling whose it is) */
 	nanoseconds_to_absolutetime(NSEC_PER_SEC / refreshHz() * 5 / 4, &period);
@@ -5467,6 +5576,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 {
 	uint32_t set = swapWord(swap, SWAP_LAYERS_SET);
 	uint64_t began = mach_absolute_time(), gpuWaitUs = 0, nanos, ready, shown, composed, drawn;
+	const uint64_t taken = began;
 	uint32_t layers = 0;
 	MiniIOSurface * recorded = NULL;
 	bool report;
@@ -5956,6 +6066,16 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 	}
 	drawn = mach_absolute_time();
 	hakios_fb_frame_event('f', swapWord(swap, SWAP_SURFACE(0)), swapWord(swap, SWAP_ID));
+	if (hakios_frame_times) {
+		struct frame_times_frame t = { .id = swapWord(swap, SWAP_ID), .refresh = gStillFrames, .line = fFlipWrittenLine,
+			.layers = layers | (scannedOut ? 1u << 31 : 0), .taken = taken, .ready = ready,
+			.flipped = fFlipWritten >= taken ? fFlipWritten : 0 };
+
+		for (unsigned layer = 0; layer < SWAP_LAYERS && layer < 4; layer++) {
+			t.drawn[layer] = surfaces[layer] != NULL ? surfaces[layer]->drawn : 0;
+		}
+		frameTimesShown(&t);
+	}
 	if (recorded != NULL) {
 		record(recorded);
 	}
@@ -6351,6 +6471,8 @@ IOMobileFramebufferUserClient::vsync(void)
 		 * not hold the lock for long.)
 		 */
 		sendAsyncResult64WithOptions(ref, kIOReturnSuccess, args, 6, kIOUserNotifyOptionCanDrop);
+		gVSyncDue = now;
+		gVSyncTold = mach_absolute_time();
 	}
 	IOLockUnlock(fLock);
 	if (send) {
@@ -6463,6 +6585,9 @@ IOMobileFramebufferUserClient::method(uint32_t selector, IOExternalMethodArgumen
 		}
 		out[0] = OSIncrementAtomic(&fOwner->fSwapID) + 1;
 		hakios_fb_frame_event('b', 0, (uint32_t) out[0]);
+		if (hakios_frame_times) {
+			frameTimesBegun((uint32_t) out[0]);
+		}
 		args->scalarOutputCount = 1;
 		return kIOReturnSuccess;
 

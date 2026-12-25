@@ -54,6 +54,7 @@ extern "C" unsigned int pmap_get_refmod(ppnum_t pn);
 #include <sys/sysctl.h>
 
 #include "MiniIOSurface.h"
+#include "../../bsd/dev/board/frame_times.h"
 #include <vm/vm_kern_xnu.h>             /* kmem_alloc for the allocation diagnostic (gemNew) */
 extern "C" unsigned int vm_page_free_count, vm_page_wire_count;
 
@@ -3103,6 +3104,7 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 	uint64_t addresses[GPU_SUBMIT_CMDS];
 	uint32_t words[GPU_SUBMIT_CMDS], count = 0;
 	uint64_t began, nanos, again;
+	const uint64_t entered = mach_absolute_time();
 	IOReturn ret = kIOReturnBadArgument;
 
 	if (request->nr_cmds == 0 || request->nr_cmds > GPU_SUBMIT_CMDS || request->nr_bos == 0 || request->nr_bos > GPU_SUBMIT_BOS) {
@@ -3313,6 +3315,9 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 	/* (after the submission given again, too: clientClose() and gpu_fair_ms wait for this one) */
 	fLastFence = request->fence != 0 ? request->fence : fLastFence;
 	hakios_gpu_sent_by(request->fence, fYields ? GPU_SENT_PROGRAM : GPU_SENT_WINDOW_SERVER);
+	if (hakios_frame_times && request->fence != 0) {
+		hakios_frame_times_given(request->fence, entered, fName);
+	}
 	if (!fYields && request->fence != 0) {
 		uint64_t refresh;
 

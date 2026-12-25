@@ -116,6 +116,7 @@
 #include "cache.h"
 #include "adreno_profile.h"
 #include "adreno_usage.h"
+#include "frame_times.h"
 #include "mdt.h"
 
 #include "board.h"
@@ -4857,6 +4858,9 @@ gpu_times(void)
 		uint32_t slot = ++gpu_timed % GPU_TIMES;
 
 		adreno_usage_done(&gpu_ws, gpu_sent, times, GPU_TIMES, gpu_timed);
+		if (hakios_frame_times && gpu_sent[slot].fence == gpu_timed) {
+			hakios_frame_times_done(gpu_timed, gpu_sent[slot].khz, gpu_sent[slot].given, times[2 * slot], times[2 * slot + 1]);
+		}
 		if (gpu_sent[slot].fence == gpu_timed) {
 			gpu_dcvs_done(&gpu_sent[slot], times[2 * slot], times[2 * slot + 1]);
 		}
