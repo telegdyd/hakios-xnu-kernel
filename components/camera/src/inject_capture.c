@@ -55,8 +55,8 @@
 #include <string.h>
 #include <sys/sysctl.h>
 #include <unistd.h>
-#include <dispatch/dispatch.h>
 
+#include "camera_depth.h"
 #include "camera_scaler.h"
 
 static int torch = -1;                  /* /dev/hakios-torch */
@@ -608,6 +608,8 @@ frame_coord_render(id self, __unused SEL sel, void *sample_buffer, id input)
 	}
 }
 
+static bool lone_depth(void *sample_buffer);
+
 static void
 ub_render(id self, __unused SEL sel, void *sample_buffer, __unused id input)
 {
@@ -622,11 +624,12 @@ ub_render(id self, __unused SEL sel, void *sample_buffer, __unused id input)
 		}
 	}
 	say("hakios: cameracaptured: BWUBNode emitting still -> output=%p\n", (void *)output);
+	const bool lone = lone_depth(sample_buffer);
 	/*
 	 * A Portrait photograph is what became of all the frames, and says so, as the node's own does: by that
 	 * BWStillImageDisparitySplitterNode, further on, knows it from the frames it was made of, of which it gives none on.
 	 */
-	if (CMGetAttachment(sample_buffer, CFSTR("DepthData"), NULL) != NULL) {
+	if (CMGetAttachment(sample_buffer, CFSTR("DepthData"), NULL) != NULL || lone) {
 		CFNumberRef had = (CFNumberRef)CMGetAttachment(sample_buffer, CFSTR("StillImageProcessingFlags"), NULL);
 		int32_t flags = 0;
 
@@ -759,49 +762,218 @@ doser_render(id self, __unused SEL sel, void *sample_buffer, id input)
 	}
 }
 
+/* FROM (depth_attach()'s) into MAP, which is hung on the photograph as its depth; false when it cannot be */
+static bool
+hang_depth(void *sample_buffer, CFDictionaryRef from, CVPixelBufferRef map)
+{
+	CVImageBufferRef photograph = CMSampleBufferGetImageBuffer(sample_buffer);
+	CMVideoFormatDescriptionRef format = NULL;
+	CMSampleTimingInfo when = kCMTimingInfoInvalid;
+	CMSampleBufferRef depth = NULL;
+	bool hung = false;
+
+	if (map != NULL && photograph != NULL && depth_into(from, map) && CMVideoFormatDescriptionCreateForImageBuffer(NULL, map, &format) == 0 &&
+	    CMSampleBufferGetSampleTimingInfo(sample_buffer, 0, &when) == 0 &&
+	    CMSampleBufferCreateReadyWithImageBuffer(NULL, map, format, &when, &depth) == 0) {
+		CFTypeRef had = CMGetAttachment(sample_buffer, CFSTR("AttachedMedia"), NULL);
+		CFMutableDictionaryRef all = had != NULL && CFGetTypeID(had) == CFDictionaryGetTypeID() ?
+		    CFDictionaryCreateMutableCopy(NULL, 0, had) :
+		    CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+		CFDictionaryRef about = depth_metadata(from, photograph);
+
+		CFDictionarySetValue(all, CFSTR("Depth"), depth);
+		CMSetAttachment(sample_buffer, CFSTR("AttachedMedia"), all, kCMAttachmentMode_ShouldPropagate);
+		CMSetAttachment(sample_buffer, CFSTR("DepthMetadata"), about, kCMAttachmentMode_ShouldPropagate);
+		CFRelease(about);
+		CFRelease(all);
+		hung = true;
+	}
+	if (depth != NULL) {
+		CFRelease(depth);
+	}
+	if (format != NULL) {
+		CFRelease(format);
+	}
+	if (hung) {
+		say("hakios: cameracaptured: a photograph's depth, %zux%zu\n", CVPixelBufferGetWidth(map), CVPixelBufferGetHeight(map));
+	} else {
+		say("hakios: cameracaptured: a photograph's depth is not given on (map %d, format %#x)\n", map != NULL,
+		    map != NULL ? (unsigned)CVPixelBufferGetPixelFormatType(map) : 0);
+	}
+	return hung;
+}
+
+/*
+ * The depth of a photograph by a camera alone (the front one). CMCapture has hung it on the photograph already, but as it comes
+ * from the camera: small, in fixed point, and with no word of the lens it was seen through. The matting, the blur and the encoder
+ * then leave it alone, and the photograph is an ordinary one. It is put in their form here, as large as the rear pair's is.
+ */
+static bool
+lone_depth(void *sample_buffer)
+{
+	CFTypeRef media = CMGetAttachment(sample_buffer, CFSTR("AttachedMedia"), NULL);
+	CVImageBufferRef photograph = CMSampleBufferGetImageBuffer(sample_buffer);
+	CFTypeRef from = CMGetAttachment(sample_buffer, CFSTR("hakios.DepthData"), NULL);
+
+	if (from == NULL && photograph != NULL) {
+		from = CVBufferGetAttachment(photograph, CFSTR("hakios.DepthData"), NULL);
+	}
+	if (from == NULL || CFGetTypeID(from) != CFDictionaryGetTypeID() || media == NULL || CFGetTypeID(media) != CFDictionaryGetTypeID() ||
+	    !CFDictionaryContainsKey(media, CFSTR("Depth"))) {
+		return false;
+	}
+	CFMutableDictionaryRef buffer = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+	CFDictionaryRef none = CFDictionaryCreate(NULL, NULL, NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+	CVPixelBufferRef map = NULL;
+
+	CFDictionarySetValue(buffer, kCVPixelBufferIOSurfacePropertiesKey, none);
+	CVPixelBufferCreate(NULL, 768, 576, kCVPixelFormatType_DisparityFloat16, buffer, &map);
+	const bool hung = hang_depth(sample_buffer, from, map);
+	CVPixelBufferRelease(map);
+	CFRelease(none);
+	CFRelease(buffer);
+	return hung;
+}
+
 static void
 bravo_disparity_render(id self, __unused SEL sel, void *sample_buffer, __unused id input)
 {
 	id output = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("output"));
 	CFTypeRef from = CMGetAttachment(sample_buffer, CFSTR("DepthData"), NULL);
-	CVImageBufferRef photograph = CMSampleBufferGetImageBuffer(sample_buffer);
 
-	if (from != NULL && CFGetTypeID(from) == CFDictionaryGetTypeID() && photograph != NULL) {
+	if (from != NULL && CFGetTypeID(from) == CFDictionaryGetTypeID()) {
 		id media = ((id (*)(id, SEL, CFStringRef))objc_msgSend)(output, sel_registerName("mediaPropertiesForAttachedMediaKey:"), CFSTR("Depth"));
 		id pool = media != nil ? ((id (*)(id, SEL))objc_msgSend)(media, sel_registerName("livePixelBufferPool")) : nil;
 		CVPixelBufferRef map = pool != nil ? ((CVPixelBufferRef (*)(id, SEL))objc_msgSend)(pool, sel_registerName("newPixelBuffer")) : NULL;
-		CMVideoFormatDescriptionRef format = NULL;
-		CMSampleTimingInfo when = kCMTimingInfoInvalid;
-		CMSampleBufferRef depth = NULL;
 
-		if (map != NULL && depth_into(from, map) && CMVideoFormatDescriptionCreateForImageBuffer(NULL, map, &format) == 0 &&
-		    CMSampleBufferGetSampleTimingInfo(sample_buffer, 0, &when) == 0 &&
-		    CMSampleBufferCreateReadyWithImageBuffer(NULL, map, format, &when, &depth) == 0) {
-			CFTypeRef had = CMGetAttachment(sample_buffer, CFSTR("AttachedMedia"), NULL);
-			CFMutableDictionaryRef all = had != NULL && CFGetTypeID(had) == CFDictionaryGetTypeID() ?
-			    CFDictionaryCreateMutableCopy(NULL, 0, had) :
-			    CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
-			CFDictionaryRef about = depth_metadata(from, photograph);
-
-			CFDictionarySetValue(all, CFSTR("Depth"), depth);
-			CMSetAttachment(sample_buffer, CFSTR("AttachedMedia"), all, kCMAttachmentMode_ShouldPropagate);
-			CMSetAttachment(sample_buffer, CFSTR("DepthMetadata"), about, kCMAttachmentMode_ShouldPropagate);
-			CFRelease(about);
-			CFRelease(all);
-			say("hakios: cameracaptured: a photograph's depth, %zux%zu\n", CVPixelBufferGetWidth(map), CVPixelBufferGetHeight(map));
-		} else {
-			say("hakios: cameracaptured: a photograph's depth is not given on (pool %d, map %d, format %#x)\n", pool != nil, map != NULL,
-			    map != NULL ? (unsigned)CVPixelBufferGetPixelFormatType(map) : 0);
-		}
-		if (depth != NULL) {
-			CFRelease(depth);
-		}
-		if (format != NULL) {
-			CFRelease(format);
-		}
+		hang_depth(sample_buffer, from, map);
 		CVPixelBufferRelease(map);
 	}
 	((void (*)(id, SEL, void *))objc_msgSend)(output, sel_registerName("emitSampleBuffer:"), sample_buffer);
+}
+
+/*
+ * Live depth from the front camera. A pipeline whose depth comes with the picture (1) has it from one of a pair's cameras: its
+ * "bravo" one is told that it brings depth, and a camera alone that it does not, so that the blur has nothing to go by and the
+ * pipeline is not made ("Failed to set up camera session"), again and again. The front camera is told that it does. What its
+ * pipeline is after is written and read inside CMCapture, by no message: so the pipeline's configuration is kept as it is made, and
+ * looked at as the pipeline begins, whose parent's part comes first.
+ */
+enum { DEPTH_WITH_PICTURE = 1 };
+static bool front_brings_depth;
+static CFTypeRef pipeline_configuration;
+
+static id
+pipeline_configuration_init(id self, __unused SEL sel)
+{
+	/* (it has no -init of its own: its parent is NSObject, whose does nothing) */
+	static pthread_mutex_t one = PTHREAD_MUTEX_INITIALIZER;
+
+	pthread_mutex_lock(&one);
+	CFTypeRef was = pipeline_configuration;
+
+	pipeline_configuration = CFRetain((CFTypeRef)self);
+	pthread_mutex_unlock(&one);
+	if (was != NULL) {
+		CFRelease(was);
+	}
+	return self;
+}
+
+static id (*original_source_pipeline)(id, SEL, id, id, id);
+static id
+source_pipeline_init(id self, SEL sel, id graph, id name, id source)
+{
+	id configuration = (id)pipeline_configuration;
+	Ivar at = configuration != nil ? class_getInstanceVariable(object_getClass(configuration), "_depthType") : NULL;
+	int *depth = at != NULL ? (int *)(void *)((char *)(void *)configuration + ivar_getOffset(at)) : NULL;
+
+	if (name != nil && CFStringHasPrefix((CFStringRef)name, CFSTR("Front Camera"))) {
+		front_brings_depth = depth != NULL && *depth == DEPTH_WITH_PICTURE;
+	} else if (name != nil && CFStringHasPrefix((CFStringRef)name, CFSTR("Back"))) {
+		front_brings_depth = false;
+	}
+	return original_source_pipeline(self, sel, graph, name, source);
+}
+
+static void (*original_node_depth_type)(id, SEL, int);
+static void
+node_depth_type(id self, SEL sel, int type)
+{
+	original_node_depth_type(self, sel, front_brings_depth ? DEPTH_WITH_PICTURE : type);
+}
+
+/*
+ * Whether Portrait may blur with a camera alone. BWSingleCameraPortraitSceneMonitor goes by the faces an iPhone's ISP marks in the
+ * picture and how far their size says they are; this one marks none, and so it always said "Place subject within 1 metre". Who
+ * is in the picture is what the depth is made of here, and that says it: 1 is "go ahead" (2 for the stage lights), 3 that one.
+ */
+static BOOL (*original_single_status)(id, SEL, void *, id, uint64_t, BOOL, BOOL, int, int, int *, int *);
+static BOOL
+single_status(id self, SEL sel, void *sample_buffer, id statistics, uint64_t scene, BOOL flash, BOOL digital, int thermal, int power,
+    int *effect, int *stage)
+{
+	float who[4];
+	const bool there = hakios_depth_subject(who);
+
+	(void)original_single_status(self, sel, sample_buffer, statistics, scene, flash, digital, thermal, power, effect, stage);
+	if (effect != NULL) {
+		*effect = there ? 1 : 3;
+	}
+	if (stage != NULL) {
+		*stage = there ? 2 : 1;
+	}
+	return YES;
+}
+
+/*
+ * An iPhone's dot projector camera lies a quarter turned beside the front camera, and the blur (AppleCVA) turns the front's depth to
+ * its picture for it: 320 by 240 so turned does not fit, and the blur is not made (-22903). Here the depth is of the picture and
+ * lies as it does. The class comes with a framework that the blur's renderer loads: it is looked for as that is about to be used.
+ */
+static void (*original_depth_turn)(id, SEL, unsigned long);
+static void
+depth_turn(id self, SEL sel, unsigned long quarters)
+{
+	original_depth_turn(self, sel, front_brings_depth ? 0 : quarters);
+}
+
+static int (*original_blur_prepare)(id, SEL, id, id, id);
+static int
+blur_prepare(id self, SEL sel, id parameters, id format, id media)
+{
+	static dispatch_once_t once;
+
+	dispatch_once(&once, ^{
+		(void)dlopen("/System/Library/PrivateFrameworks/AppleCVA.framework/AppleCVA", RTLD_LAZY);
+		replace("CVAVideoPipelineProperties_Impl", "setInputToOutputDisparityPixelBufferRotation:", "v@:Q", (IMP)depth_turn,
+		    (IMP *)&original_depth_turn);
+	});
+	return original_blur_prepare(self, sel, parameters, format, media);
+}
+
+/*
+ * The zooms at which depth comes with the picture: CMCapture lists a pair's, from its lenses, and of a camera alone none, so that at
+ * no zoom would a photograph have it ("Not delivering depth data because the requested zoom factor isn't supported"). The front
+ * camera's comes with all of its picture.
+ */
+static id (*original_depth_zooms)(id, SEL);
+static id
+depth_zooms(id self, SEL sel)
+{
+	id zooms = original_depth_zooms(self, sel);
+	SEL kind = sel_registerName("stillImageDepthDataType");
+
+	if ((zooms != nil && CFArrayGetCount((CFArrayRef)zooms) != 0) || !class_respondsToSelector(object_getClass(self), kind) ||
+	    ((int (*)(id, SEL))objc_msgSend)(self, kind) != DEPTH_WITH_PICTURE) {
+		return zooms;
+	}
+	const float whole = 1;
+	CFNumberRef n = CFNumberCreate(NULL, kCFNumberFloat32Type, &whole);
+	CFArrayRef all = CFArrayCreate(NULL, (const void **)&n, 1, &kCFTypeArrayCallBacks);
+
+	CFRelease(n);
+	return (id)CFAutorelease(all);
 }
 
 static BOOL
@@ -1023,6 +1195,40 @@ typedef id (*format_init_override_fn)(id, SEL, CFDictionaryRef, uint32_t);
 static format_init_fn original_format_init;
 static format_init_override_fn original_format_init_override;
 
+/*
+ * How far Portrait's blur goes and where it begins, for a format that has depth and does not say: of a pair of cameras CMCapture
+ * takes it from the tuning, of a camera alone it does not, and at an aperture of 0 there is no blur. These are what the tuning
+ * says for the front (CameraSetup.plist: SDOFRenderingParameters, PortraitLightingParameters).
+ */
+static CFDictionaryRef
+with_aperture(CFDictionaryRef dictionary)
+{
+	static const struct {
+		const char *name;
+		float is;
+	} range[] = {
+		{ "DefaultSimulatedAperture", 4.5f }, { "MinSimulatedAperture", 1.4f }, { "MaxSimulatedAperture", 16 },
+		{ "DefaultPortraitLightingEffectStrength", 0.5f }, { "MinPortraitLightingEffectStrength", 0 },
+		{ "MaxPortraitLightingEffectStrength", 1 },
+	};
+	CFTypeRef depth = dictionary != NULL ? CFDictionaryGetValue(dictionary, CFSTR("SupportedDepthDataFormats")) : NULL;
+
+	if (depth == NULL || CFGetTypeID(depth) != CFArrayGetTypeID() || CFArrayGetCount(depth) == 0 ||
+	    CFDictionaryContainsKey(dictionary, CFSTR("DefaultSimulatedAperture"))) {
+		return dictionary;
+	}
+	CFMutableDictionaryRef copy = CFDictionaryCreateMutableCopy(NULL, 0, dictionary);
+
+	for (unsigned i = 0; i < sizeof(range) / sizeof(range[0]); i++) {
+		CFStringRef key = CFStringCreateWithCString(NULL, range[i].name, kCFStringEncodingUTF8);
+
+		put_number(copy, key, kCFNumberFloat32Type, &range[i].is);
+		CFRelease(key);
+	}
+	CFRelease(dictionary);
+	return copy;
+}
+
 static CFDictionaryRef
 without_unsupported(CFDictionaryRef dictionary)
 {
@@ -1059,76 +1265,10 @@ without_unsupported(CFDictionaryRef dictionary)
 	return copy;
 }
 
-static void try_ivars(id o);
-static void try_floats(const char *what, id o);
-static void try_list(const char *cls, const char *has);
-static volatile int try_list_on; static char try_buf[9000];
-static IMP try_was_shift, try_was_sdof, try_was_rup, try_was_wait, try_was_rwr, try_was_ipd, try_was_iem;
-#include <mach/thread_act.h>
-static uint64_t try_t[8], try_n[8], try_cpu[8]; static const char *const try_nm[8] = { "render call", "gpu waits", "cva render", "scaler", "disparity", "matte" };
-static uint64_t try_now(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
-void try_add(int k, uint64_t from, uint64_t cfrom); void try_add(int k, uint64_t from, uint64_t cfrom) { __atomic_add_fetch(&try_t[k], try_now() - from, __ATOMIC_RELAXED); __atomic_add_fetch(&try_cpu[k], clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - cfrom, __ATOMIC_RELAXED); if (__atomic_add_fetch(&try_n[k], 1, __ATOMIC_RELAXED) % 60 == 0 && k == 0) { static uint64_t last; char b[400] = ""; for (int i = 0; i < 6; i++) { char c[80]; snprintf(c, sizeof(c), "%s %llu x %.1f ms (cpu %.1f); ", try_nm[i], try_n[i], try_n[i] ? try_t[i] / 1e6 / try_n[i] : 0, try_n[i] ? try_cpu[i] / 1e6 / try_n[i] : 0); strlcat(b, c, sizeof(b)); try_n[i] = try_t[i] = try_cpu[i] = 0; } say("hakios: camera: TRY times in %.1f s: %s\n", (try_now() - last) / 1e9, b); last = try_now(); } }
-#define TRY_T uint64_t t0 = try_now(), c0 = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
-#include <mach/mach.h>
-static mach_port_t try_who; static uintptr_t try_lo, try_hi; static volatile bool try_on;
-struct try_hit { uintptr_t at; int n; }; static struct try_hit try_leaf[600], try_up[1200]; static int try_nleaf, try_nup, try_samples, try_idle;
-static void try_tally(struct try_hit *t, int *n, int most, uintptr_t at) { for (int i = 0; i < *n; i++) if (t[i].at == at) { t[i].n++; return; } if (*n < most) { t[*n].at = at; t[(*n)++].n = 1; } }
-static int try_cmp(const void *a, const void *b) { return ((const struct try_hit *)b)->n - ((const struct try_hit *)a)->n; }
-static uintptr_t try_sym(uintptr_t pc) { Dl_info d; return dladdr((void *)pc, &d) && d.dli_saddr ? (uintptr_t)d.dli_saddr : pc & ~0xfffUL; }
-static void *try_sampler(void *z) { (void)z; for (;;) { usleep(2000); if (!try_on) continue; arm_thread_state64_t st; mach_msg_type_number_t c = ARM_THREAD_STATE64_COUNT; thread_basic_info_data_t bi; mach_msg_type_number_t bc = THREAD_BASIC_INFO_COUNT; uintptr_t pcs[14]; int n = 0;
-	if (thread_suspend(try_who)) continue; if (try_on && !thread_get_state(try_who, ARM_THREAD_STATE64, (thread_state_t)&st, &c)) { thread_info(try_who, THREAD_BASIC_INFO, (thread_info_t)&bi, &bc); pcs[n++] = ((uintptr_t *)&st)[32] & 0x7fffffffffUL; pcs[n++] = ((uintptr_t *)&st)[30] & 0x7fffffffffUL; uintptr_t fp = ((uintptr_t *)&st)[29] & 0x7fffffffffUL; while (n < 14 && fp > try_lo && fp < try_hi && !(fp & 7)) { uintptr_t nx = ((uintptr_t *)fp)[0] & 0x7fffffffffUL, lr = ((uintptr_t *)fp)[1] & 0x7fffffffffUL; pcs[n++] = lr; if (nx <= fp) break; fp = nx; } }
-	thread_resume(try_who); if (!n) continue; try_samples++; uintptr_t seen[14]; int m = 0; for (int i = 0; i < n; i++) { uintptr_t y = try_sym(pcs[i]); if (i == 0) try_tally(try_leaf, &try_nleaf, 600, y); int k = 0; for (; k < m && seen[k] != y; k++); if (k == m) { seen[m++] = y; if (i != 1) try_tally(try_up, &try_nup, 1200, y); } }
-	if (try_samples == 4000) { for (int w = 0; w < 2; w++) { struct try_hit *t = w ? try_up : try_leaf; int nn = w ? try_nup : try_nleaf; qsort(t, (size_t)nn, sizeof(*t), try_cmp); for (int i = 0; i < nn && i < (w ? 45 : 25); i++) { Dl_info d; memset(&d, 0, sizeof(d)); dladdr((void *)t[i].at, &d); const char *f = d.dli_fname ? strrchr(d.dli_fname, '/') : NULL; say("hakios: camera: TRY %s %5.1f%% %s %s +%lx\n", w ? "in " : "at ", t[i].n * 100.0 / try_samples, f ? f + 1 : "?", d.dli_sname ? d.dli_sname : "?", (unsigned long)(t[i].at - (uintptr_t)d.dli_fbase)); } } return NULL; } } }
-static void try_begin(void) { pthread_t me = pthread_self(); static bool made; try_who = pthread_mach_thread_np(me); try_hi = (uintptr_t)pthread_get_stackaddr_np(me); try_lo = try_hi - pthread_get_stacksize_np(me); if (!made) { made = true; pthread_t t; pthread_create(&t, NULL, try_sampler, NULL); } try_on = true; }
-static void try_says(void);
-static void try_rup(id o, SEL c, id q, void *px, void *sb, void *out, id h) { (void)try_says; { static CMSampleBufferRef (*media)(CMSampleBufferRef, CFStringRef); static unsigned n, w, dis, has; if (!media) media = (CMSampleBufferRef (*)(CMSampleBufferRef, CFStringRef))(((uintptr_t)try_was_rup & 0x7fffffffffUL) - 0x1b0e00fbcUL + 0x1b0b17a18UL); n++; w += media((CMSampleBufferRef)sb, CFSTR("Depth")) != NULL; CFTypeRef x = CMGetAttachment((CMSampleBufferRef)sb, CFSTR("DepthDisabled"), NULL); dis += x == kCFBooleanTrue; has += CMGetAttachment((CMSampleBufferRef)sb, CFSTR("HasCorrespondingDepthData"), NULL) != NULL; if (n % 30 == 0) { say("hakios: camera: TRY renderer has depth %u of 30, disabled %u, marked %u\n", w, dis, has); w = dis = has = 0; } } TRY_T; ((void (*)(id, SEL, id, void *, void *, void *, id))try_was_rup)(o, c, q, px, sb, out, h); try_on = false; try_add(0, t0, c0); }
-static void try_wait(id o, SEL c) { TRY_T; ((void (*)(id, SEL))try_was_wait)(o, c); try_add(1, t0, c0); }
-static id try_o(id o, const char *n) { return o && class_respondsToSelector(object_getClass(o), sel_registerName(n)) ? ((id (*)(id, SEL))objc_msgSend)(o, sel_registerName(n)) : NULL; }
-static void try_dump(const char *name, CVPixelBufferRef p) { if (!p) { say("hakios: camera: TRY dump %s nil\n", name); return; } char f[120]; snprintf(f, sizeof(f), "/private/var/tmp/dump-%s.raw", name); FILE *o = fopen(f, "w"); CVPixelBufferLockBaseAddress(p, 1); unsigned fmt = CVPixelBufferGetPixelFormatType(p); size_t pl = CVPixelBufferGetPlaneCount(p), n = pl ? pl : 1; for (size_t i = 0; o && i < n; i++) { const uint8_t *b = (const uint8_t *)(pl ? CVPixelBufferGetBaseAddressOfPlane(p, i) : CVPixelBufferGetBaseAddress(p)); size_t row = pl ? CVPixelBufferGetBytesPerRowOfPlane(p, i) : CVPixelBufferGetBytesPerRow(p), h = pl ? CVPixelBufferGetHeightOfPlane(p, i) : CVPixelBufferGetHeight(p); fwrite(b, row, h, o); say("hakios: camera: TRY dump %s plane %zu %zux%zu row %zu %c%c%c%c\n", name, i, CVPixelBufferGetWidth(p), h, row, fmt >> 24, fmt >> 16 & 255, fmt >> 8 & 255, fmt & 255); } CVPixelBufferUnlockBaseAddress(p, 1); if (o) fclose(o); }
-static int try_rwr(id o, SEL c, id a, id b, id d, id e) { { static unsigned n; static bool did; if (++n >= 170 && !did && access("/private/var/tmp/dumpnow", F_OK) == 0) { did = true; try_floats("request", a); try_floats("background", try_o(a, "background")); try_floats("matting", try_o(a, "mattingRequest")); try_floats("disparity", try_o(try_o(a, "mattingRequest"), "disparityPostprocessingRequest")); try_floats("pipeline", o); { id pr = try_o(a, "mattingRequest"); pr = pr ? try_o(try_o(pr, "disparityPostprocessingRequest"), "properties") : NULL; try_floats("properties", pr); } { unsigned n2 = 0; (void)n2; id vm = NULL; for (Class k = object_getClass(o); k && !vm; k = class_getSuperclass(k)) { unsigned m2 = 0; Ivar *l = class_copyIvarList(k, &m2); for (unsigned i = 0; i < m2; i++) { const char *ty = ivar_getTypeEncoding(l[i]); if (ty && strstr(ty, "VideoMattingMetal")) vm = *(id *)((char *)o + ivar_getOffset(l[i])); } free(l); } say("hakios: camera: TRY matting object %p\n", (void *)vm); if (vm) dispatch_after(dispatch_time(0, 400000000), dispatch_get_global_queue(0, 0), ^{ try_ivars(vm); }); } id m = try_o(a, "mattingRequest"), q = try_o(m, "disparityPostprocessingRequest"); say("hakios: camera: TRY request %s matte %s disparity %s\n", object_getClassName(a), m ? object_getClassName(m) : "nil", q ? object_getClassName(q) : "nil"); CVPixelBufferRef col = (CVPixelBufferRef)try_o(a, "destinationColorPixelBuffer"), al = (CVPixelBufferRef)try_o(m, "destinationAlphaMattePixelBuffer"), di = (CVPixelBufferRef)try_o(q, "destinationDisparityPixelBuffer"), in = (CVPixelBufferRef)try_o(q, "fixedPointDisparityPixelBuffer"); CVPixelBufferRetain(col); CVPixelBufferRetain(al); CVPixelBufferRetain(di); CVPixelBufferRetain(in); unlink("/private/var/tmp/dumpnow"); dispatch_after(dispatch_time(0, 700000000), dispatch_get_global_queue(0, 0), ^{ try_dump("colour", col); try_dump("matte", al); try_dump("disparity", di); try_dump("input", in); say("hakios: camera: TRY dumped\n"); CVPixelBufferRelease(col); CVPixelBufferRelease(al); CVPixelBufferRelease(di); CVPixelBufferRelease(in); }); } }
-	static unsigned nf; nf++; if (nf == 41 || nf == 121) { try_list_on = 0; usleep(2000); for (size_t i = 0; i < strlen(try_buf); i += 380) say("hakios: camera: TRY list %u %.380s\n", nf, try_buf + i); } if (nf == 40 || nf == 120) { try_buf[0] = 0; try_list_on = 1; }
-	TRY_T; int r = ((int (*)(id, SEL, id, id, id, id))try_was_rwr)(o, c, a, b, d, e); try_add(2, t0, c0); return r; }
-static id try_ipd(id o, SEL c, id a, id b, bool f, int *st, void *z) { TRY_T; id r = ((id (*)(id, SEL, id, id, bool, int *, void *))try_was_ipd)(o, c, a, b, f, st, z); try_add(4, t0, c0); return r; }
-static void try_hook(const char *cls, const char *sel, IMP to, IMP *was) { Method m = class_getInstanceMethod(objc_getClass(cls), sel_registerName(sel)); say("hakios: camera: TRY hook %s %d\n", sel, m != NULL); if (m) *was = method_setImplementation(m, to); }
-static IMP try_was_rs, try_was_ens; static long try_rs(id o, SEL c) { long v = ((long (*)(id, SEL))try_was_rs)(o, c); static unsigned n; static long last = -99; if (n++ % 200 == 5 || v != last) { last = v; id f = try_o(o, "colorFilter"); say("hakios: camera: TRY strategy %ld filter %s\n", v, f ? object_getClassName(f) : "nil"); } return v; }
-typedef int (*sdg_fn)(id, SEL); static IMP try_was_sg; static int try_sg(id o, SEL c) { int v = ((int (*)(id, SEL))try_was_sg)(o, c); static int last = -99; if (v != last) { last = v; say("hakios: camera: TRY sdof %d\n", v); } return v; }
-typedef struct { unsigned long w, h, d; } try_sz; static IMP try_was_ps, try_was_tg, try_was_th, try_was_im; static id try_cur;
-static void try_name(try_sz g, char k) { if (try_list_on != 1) return; char b[90] = "?"; { static const char *(*nm)(void *); if (!nm) nm = (const char *(*)(void *))dlsym(RTLD_DEFAULT, "arcturus_engine_kernel_name"); void *kn = try_cur ? (void *)try_o(try_cur, "hakiosKernel") : NULL; if (nm && kn) strlcpy(b, nm(kn), sizeof(b)); } char c[140]; snprintf(c, sizeof(c), "%s%c%lux%lu ", b, k, g.w, g.h); strlcat(try_buf, c, sizeof(try_buf)); }
-static void try_ps(id o, SEL c, id p) { try_cur = p; ((void (*)(id, SEL, id))try_was_ps)(o, c, p); }
-static void try_tg(id o, SEL c, try_sz a, try_sz b) { try_name(a, ':'); ((void (*)(id, SEL, try_sz, try_sz))try_was_tg)(o, c, a, b); }
-static void try_th(id o, SEL c, try_sz a, try_sz b) { try_name(a, '='); ((void (*)(id, SEL, try_sz, try_sz))try_was_th)(o, c, a, b); }
-static id try_mm(id o, SEL c, id a, id b, bool d, bool e, float x, float y, float z, id t, bool need, id h, bool f, int *st) { (void)o; (void)c; (void)a; (void)b; (void)d; (void)e; (void)x; (void)y; (void)z; (void)t; (void)need; (void)h; (void)f; (void)st; return NULL; }
-static const char *const try_dn[8] = { "CVAPortraitRequest", "CVAMattingRequest", "CVADisparityPostprocessingRequest", "CVAPortraitResult_Impl", "CVAMattingResult_Impl", "CVADisparityPostprocessingResult_Impl", "ArcturusCommandBuffer", "ArcturusTexture" };
-static volatile int try_made[8], try_gone[8]; static id try_live[6000]; static int try_at[6000]; static pthread_mutex_t try_tl = PTHREAD_RECURSIVE_MUTEX_INITIALIZER;
-static void try_count(void) { for (int i = 0; i < 8; i++) { Class k = objc_getClass(try_dn[i]); if (!k) { say("hakios: camera: TRY no %s\n", try_dn[i]); continue; } SEL d = sel_registerName("dealloc"); Method m = class_getInstanceMethod(k, d); IMP was = method_getImplementation(m); int ii = i; IMP now = imp_implementationWithBlock((id)^(id o) { __atomic_add_fetch(&try_gone[ii], 1, __ATOMIC_RELAXED); if (ii == 7) { pthread_mutex_lock(&try_tl); for (int q = 0; q < 6000; q++) if (try_live[q] == o) { try_live[q] = NULL; break; } pthread_mutex_unlock(&try_tl); } ((void (*)(id, SEL))was)(o, d); }); if (!class_addMethod(k, d, now, "v@:")) method_setImplementation(m, now);
-	Class mk = object_getClass((id)k); SEL a = sel_registerName("allocWithZone:"); Method am = class_getInstanceMethod(mk, a); IMP aw = method_getImplementation(am); IMP an = imp_implementationWithBlock((id)^(id o, void *z) { __atomic_add_fetch(&try_made[ii], 1, __ATOMIC_RELAXED); id made = ((id (*)(id, SEL, void *))aw)(o, a, z); if (ii == 7) { pthread_mutex_lock(&try_tl); for (int q = 0; q < 6000; q++) if (!try_live[q]) { try_live[q] = made; try_at[q] = try_made[7]; break; } pthread_mutex_unlock(&try_tl); } return made; }); if (!class_addMethod(mk, a, an, method_getTypeEncoding(am))) method_setImplementation(am, an); } }
-static void try_says(void) { static unsigned n; if (n++ % 60 != 55) return; struct { unsigned long w, h, f, rc; int surf, n; } g[80]; int m = 0, all = 0; pthread_mutex_lock(&try_tl); for (int q = 0; q < 6000; q++) { id t = try_live[q]; if (!t) continue; all++; if (try_at[q] > try_made[7] - 80) continue; unsigned long w = ((unsigned long (*)(id, SEL))objc_msgSend)(t, sel_registerName("width")), h = ((unsigned long (*)(id, SEL))objc_msgSend)(t, sel_registerName("height")), f = ((unsigned long (*)(id, SEL))objc_msgSend)(t, sel_registerName("pixelFormat")), rc = ((unsigned long (*)(id, SEL))objc_msgSend)(t, sel_registerName("retainCount")); int sf = ((void *(*)(id, SEL))objc_msgSend)(t, sel_registerName("iosurface")) != NULL; int k = 0; for (; k < m; k++) if (g[k].w == w && g[k].h == h && g[k].f == f && g[k].rc == rc && g[k].surf == sf) { g[k].n++; break; } if (k == m && m < 80) { g[m].w = w; g[m].h = h; g[m].f = f; g[m].rc = rc; g[m].surf = sf; g[m++].n = 1; } } pthread_mutex_unlock(&try_tl); say("hakios: camera: TRY tex live %d made %d gone %d\n", all, try_made[7], try_gone[7]); for (int k = 0; k < m; k++) if (g[k].n > 3) say("hakios: camera: TRY tex %u: %d of %lux%lu fmt %lu surface %d rc %lu\n", n, g[k].n, g[k].w, g[k].h, g[k].f, g[k].surf, g[k].rc); }
-#include <IOSurface/IOSurfaceRef.h>
-struct try_pb { CVPixelBufferRef pb; IOSurfaceRef sf; int seen; bool freed; }; static struct try_pb try_pbs[64]; static int try_npb; static IMP try_was_npb; static IMP try_was_tx; static struct { IOSurfaceRef f; id t; double at; } try_tx[4096]; static int try_ntx; static void try_dead(id t);
-static id try_newtx(id o, SEL c, id d, IOSurfaceRef f, unsigned long pl) { id t = ((id (*)(id, SEL, id, IOSurfaceRef, unsigned long))try_was_tx)(o, c, d, f, pl); if (t && IOSurfaceGetWidth(f) == 320) { pthread_mutex_lock(&try_tl); int i = 0; for (; i < try_ntx && try_tx[i].t; i++); if (i < 4096) { try_tx[i].f = f; try_tx[i].t = t; try_tx[i].at = try_now() / 1e9; if (i == try_ntx) try_ntx++; } pthread_mutex_unlock(&try_tl); } return t; }
-static void try_dead(id t) { pthread_mutex_lock(&try_tl); for (int i = 0; i < try_ntx; i++) if (try_tx[i].t == t) try_tx[i].t = NULL; pthread_mutex_unlock(&try_tl); }
-static void try_hook(const char *cls, const char *sel, IMP to, IMP *was);
-static void try_arc(void) { static bool d; if (d || !objc_getClass("ArcturusDevice")) return; d = true;  try_hook("ArcturusDevice", "newTextureWithDescriptor:iosurface:plane:", (IMP)try_newtx, &try_was_tx); { Class k = objc_getClass("ArcturusTexture"); SEL d = sel_registerName("dealloc"); Method m = class_getInstanceMethod(k, d); IMP was = method_getImplementation(m); IMP now = imp_implementationWithBlock((id)^(id o) { try_dead(o); ((void (*)(id, SEL))was)(o, d); }); if (!class_addMethod(k, d, now, "v@:")) method_setImplementation(m, now); } }
-static CVPixelBufferRef try_npb_fn(id o, SEL c) { try_arc(); CVPixelBufferRef p = ((CVPixelBufferRef (*)(id, SEL))try_was_npb)(o, c); static unsigned fails; if (p && CVPixelBufferGetWidth(p) == 320) { IOSurfaceRef f = CVPixelBufferGetIOSurface(p); int i = 0; for (; i < try_npb && try_pbs[i].sf != f; i++); if (i == try_npb && i < 64) { try_npb++; CFRetain(f); try_pbs[i].sf = f; try_pbs[i].seen = 0; } if (i < 64) { try_pbs[i].pb = p; try_pbs[i].seen++; } }
-	static id small; if (p && CVPixelBufferGetWidth(p) == 320) { small = o; fails = 0; } if (!p && o == small && ++fails % 60 == 20) { say("hakios: camera: TRY pool %s empty, %d small ones seen\n", object_getClassName(o), try_npb); for (int i = 0; i < try_npb; i++) say("hakios: camera: TRY buffer %d surface %u given %d times, use %d in use %d, held by the pixel buffer? %ld\n", i, IOSurfaceGetID(try_pbs[i].sf), try_pbs[i].seen, IOSurfaceGetUseCount(try_pbs[i].sf), IOSurfaceIsInUse(try_pbs[i].sf), (long)CFGetRetainCount(try_pbs[i].sf)); for (int i = 0; i < try_npb; i++) { if (IOSurfaceGetUseCount(try_pbs[i].sf) == 0) continue; char b[400] = ""; pthread_mutex_lock(&try_tl); for (int q = 0; q < try_ntx; q++) if (try_tx[q].t && try_tx[q].f == try_pbs[i].sf) { char e[60]; snprintf(e, sizeof(e), "[rc %lu, %.1f s old] ", ((unsigned long (*)(id, SEL))objc_msgSend)(try_tx[q].t, sel_registerName("retainCount")), try_now() / 1e9 - try_tx[q].at); strlcat(b, e, sizeof(b)); } pthread_mutex_unlock(&try_tl); say("hakios: camera: TRY holder %d pixel buffer rc %ld textures %s\n", i, (long)CFGetRetainCount(try_pbs[i].pb), b); } } return p; }
-typedef struct { unsigned long x, y, z, w, h, d; } try_rg; static float try_half(uint16_t v) { __fp16 h; memcpy(&h, &v, 2); return h; }
-static void try_texture(const char *name, id t) { unsigned long w = ((unsigned long (*)(id, SEL))objc_msgSend)(t, sel_registerName("width")), h = ((unsigned long (*)(id, SEL))objc_msgSend)(t, sel_registerName("height")), f = ((unsigned long (*)(id, SEL))objc_msgSend)(t, sel_registerName("pixelFormat")); int comp = f == 10 || f == 25 || f == 55 ? 1 : f == 30 || f == 65 ? 2 : 4, bytes = f == 10 || f == 30 || f == 70 || f == 80 ? 1 : f == 55 || f == 125 ? 4 : 2; if (!(f == 10 || f == 25 || f == 55 || f == 30 || f == 65 || f == 70 || f == 80 || f == 115 || f == 125)) { say("hakios: camera: TRY tx %s %lux%lu fmt %lu\n", name, w, h, f); return; } size_t row = (w * comp * bytes + 255) & ~255UL; uint8_t *b = (uint8_t *)calloc(h, row); try_rg rg = { 0, 0, 0, w, h, 1 }; ((void (*)(id, SEL, void *, unsigned long, try_rg, unsigned long))objc_msgSend)(t, sel_registerName("getBytes:bytesPerRow:fromRegion:mipmapLevel:"), b, row, rg, 0UL); char o[300] = ""; for (int c = 0; c < comp; c++) { double mn = 1e30, mx = -1e30, sum = 0; long nan = 0; for (unsigned long y = 0; y < h; y++) for (unsigned long x = 0; x < w; x++) { const uint8_t *q = b + y * row + (x * comp + c) * bytes; double v = bytes == 1 ? *q / 255.0 : bytes == 2 ? try_half(*(const uint16_t *)(const void *)q) : *(const float *)(const void *)q; if (v != v) { nan++; continue; } mn = v < mn ? v : mn; mx = v > mx ? v : mx; sum += v; } char e[80]; snprintf(e, sizeof(e), "[%.3f..%.3f mean %.3f nan %ld] ", mn, mx, sum / (w * h), nan); strlcat(o, e, sizeof(o)); } say("hakios: camera: TRY tx %s %lux%lu fmt %lu %s\n", name, w, h, f, o); free(b); }
-static void try_ivars(id o) { for (Class k = object_getClass(o); k && k != objc_getClass("NSObject"); k = class_getSuperclass(k)) { unsigned n = 0; Ivar *l = class_copyIvarList(k, &n); for (unsigned i = 0; i < n; i++) { const char *ty = ivar_getTypeEncoding(l[i]); if (!ty) continue; const char *nm = ivar_getName(l[i]); ptrdiff_t at = ivar_getOffset(l[i]); if (strstr(ty, "MTLTexture")) { if (ty[0] == '@') { id t = *(id *)((char *)o + at); if (t && strcmp(nm, "_bg") == 0) { unsigned long lv = ((unsigned long (*)(id, SEL))objc_msgSend)(t, sel_registerName("mipmapLevelCount")); say("hakios: camera: TRY tx levels %lu\n", lv); FILE *f = fopen("/private/var/tmp/dump-levels.raw", "w"); for (unsigned long q = 0; q < lv && q < 7; q++) { unsigned long w = 1504 >> q, h = 1128 >> q; size_t row = (w * 4 + 255) & ~255UL; uint8_t *b = (uint8_t *)calloc(h, row); try_rg rg = { 0, 0, 0, w, h, 1 }; ((void (*)(id, SEL, void *, unsigned long, try_rg, unsigned long))objc_msgSend)(t, sel_registerName("getBytes:bytesPerRow:fromRegion:mipmapLevel:"), b, row, rg, q); for (unsigned long y = 0; f && y < h; y++) fwrite(b + y * row, 4, w, f); free(b); } if (f) fclose(f); } if (t) try_texture(nm, t); } else if (ty[0] == '[') { int c = atoi(ty + 1); for (int q = 0; q < c && q < 4; q++) { id t = ((id *)((char *)o + at))[q]; char e[90]; snprintf(e, sizeof(e), "%s[%d]", nm, q); if (t) try_texture(e, t); } } } else if (ty[0] == 'f') say("hakios: camera: TRY fl %s %.4f\n", nm, *(float *)((char *)o + at)); } free(l); } }
-static IMP try_was_sb; static void try_sb(id o, SEL c, const void *b, unsigned long len, unsigned long at) { ((void (*)(id, SEL, const void *, unsigned long, unsigned long))try_was_sb)(o, c, b, len, at); static const char *(*nm)(void *); if (!nm) nm = (const char *(*)(void *))dlsym(RTLD_DEFAULT, "arcturus_engine_kernel_name"); void *kn = try_cur ? (void *)try_o(try_cur, "hakiosKernel") : NULL; const char *k = nm && kn ? nm(kn) : "?"; static struct { const char *k; unsigned n; } seen[60]; int i = 0; for (; i < 60 && seen[i].k && strcmp(seen[i].k, k); i++); if (i == 60) return; if (!seen[i].k) seen[i].k = strdup(k); if (!strstr(k, "isparity") && !strstr(k, "lpha") && !strstr(k, "asked") && !strstr(k, "omposite") && !strstr(k, "split") && !strstr(k, "Fg") && !strstr(k, "guided") && !strstr(k, "rotate") && !strstr(k, "infimum")) return; if (seen[i].n++ % 40 != 12) return; char t[500] = ""; for (unsigned long q = 0; q + 4 <= len && q < 64; q += 4) { float f; uint32_t u; memcpy(&f, (const char *)b + q, 4); memcpy(&u, &f, 4); char e[30]; if (u != 0 && (u < 0x30000000 || u > 0xc8000000)) snprintf(e, sizeof(e), "#%x ", u); else snprintf(e, sizeof(e), "%.4f ", f); strlcat(t, e, sizeof(t)); } say("hakios: camera: TRY const %s[%lu] %s\n", k, at, t); }
-static void try_floats(const char *what, id o) { if (!o) { say("hakios: camera: TRY nums %s nil\n", what); return; } char b[900] = ""; for (Class k = object_getClass(o); k && k != objc_getClass("NSObject"); k = class_getSuperclass(k)) { unsigned n = 0; Ivar *l = class_copyIvarList(k, &n); for (unsigned i = 0; i < n; i++) { const char *ty = ivar_getTypeEncoding(l[i]); char *at = (char *)o + ivar_getOffset(l[i]); char e[90] = ""; if (!ty) continue; if (ty[0] == 'f') snprintf(e, sizeof(e), "%s=%.4f ", ivar_getName(l[i]), *(float *)(void *)at); else if (ty[0] == 'd') snprintf(e, sizeof(e), "%s=%.4f ", ivar_getName(l[i]), *(double *)(void *)at); else if (ty[0] == 'B') snprintf(e, sizeof(e), "%s=%d ", ivar_getName(l[i]), *(bool *)at); else if (ty[0] == 'i' || ty[0] == 'I') snprintf(e, sizeof(e), "%s=%d ", ivar_getName(l[i]), *(int *)(void *)at); strlcat(b, e, sizeof(b)); } free(l); } for (size_t i = 0; i < strlen(b); i += 260) say("hakios: camera: TRY nums %s %s: %.260s\n", what, object_getClassName(o), b + i); }
-static IMP try_was_an; static float *try_an(id o, SEL c, int st, float stab, float ap) { float *v = ((float *(*)(id, SEL, int, float, float))try_was_an)(o, c, st, stab, ap); static unsigned n; static int last = -1; if (st != last || n++ % 60 == 10) { last = st; say("hakios: camera: TRY anim status %d stability %.3f aperture %.3f -> %.3f\n", st, stab, ap, v ? *v : -1); } return v; }
-static IMP try_was_fm;
-static int try_fm(id o, SEL q, CGRect r, bool only, bool cont, bool smooth, bool track, float bias, CGPoint at, float nr, float fr, bool over) { say("hakios: camera: TRY mode auto rect %.3f %.3f %.3f %.3f only %d continuous %d smooth %d tracking %d seed %.3f %.3f over %d\n", r.origin.x, r.origin.y, r.size.width, r.size.height, only, cont, smooth, track, at.x, at.y, over); return ((int (*)(id, SEL, CGRect, bool, bool, bool, bool, float, CGPoint, float, float, bool))try_was_fm)(o, q, r, only, cont, smooth, track, bias, at, nr, fr, over); }
-typedef struct { float r, sd; } try_rpair; static IMP try_was_rs;
-static try_rpair try_radius(id o, SEL q, float f, float d, float n, float x, bool nw) { try_rpair r = ((try_rpair (*)(id, SEL, float, float, float, float, bool))try_was_rs)(o, q, f, d, n, x, nw); static int k; if (++k % 30 == 0) say("hakios: camera: TRY radius f %.1f focus %.4f N %.2f x %.0f new %d -> %.3f sd %.3f\n", f, d, n, x, nw, r.r, r.sd); return r; }
-static void try_late(void) { static bool d; if (d) return; d = true; if (access("/private/var/tmp/quiet", F_OK) == 0) return; { char nm[160] = ""; Class k = objc_getClass("VideoMattingMetal"); unsigned nn = 0; Method *l = class_copyMethodList(k, &nn); for (unsigned i = 0; i < nn; i++) { const char *z = sel_getName(method_getName(l[i])); if (strstr(z, "blurRadiusAndStdAtInfinity") && strlen(z) < sizeof(nm)) strcpy(nm, z); } free(l); if (nm[0]) try_hook("VideoMattingMetal", nm, (IMP)try_radius, &try_was_rs); } try_list("VideoMattingMetal", "lurRadius"); { static IMP was; (void)was; } try_list("CVAFilterMaskedVariableBlur", "enc"); try_list("CVAFilterRenderComposite", "enc"); (void)try_count;  (void)try_mm; (void)try_was_im; try_hook("BWStreamingCVAFilterRendererAnimator", "simulateNextFrameWithEffectStatus:portraitStability:clientSuppliedSimulatedAperture:", (IMP)try_an, &try_was_an); try_hook("ArcturusComputeCommandEncoder", "setBytes:length:atIndex:", (IMP)try_sb, &try_was_sb); try_hook("ArcturusComputeCommandEncoder", "setComputePipelineState:", (IMP)try_ps, &try_was_ps); try_hook("ArcturusComputeCommandEncoder", "dispatchThreadgroups:threadsPerThreadgroup:", (IMP)try_tg, &try_was_tg); try_hook("ArcturusComputeCommandEncoder", "dispatchThreads:threadsPerThreadgroup:", (IMP)try_th, &try_was_th); (void)try_rs; (void)try_sg; try_hook("ArcturusCommandBuffer", "waitUntilCompleted", (IMP)try_wait, &try_was_wait); try_hook("BWStreamingCVAFilterRenderer", "renderUsingParameters:inputPixelBuffer:inputSampleBuffer:processedPixelBuffer:completionHandler:", (IMP)try_rup, &try_was_rup); try_hook("CVAPortraitVideoPipeline_Impl", "renderWithRequest:disparityPostprocessingCompletionHandler:mattingCompletionHandler:portraitCompletionHandler:", (IMP)try_rwr, &try_was_rwr); try_hook("CVAPortraitVideoPipeline_Impl", "internal_postprocessDisparityWithRequest:disparityPostprocessingCompletionHandler:isFinalStage:status:", (IMP)try_ipd, &try_was_ipd); }
-static void try_shift(id o, SEL c, float a, float b, float d, id faces, float e, float f, bool occ, id fa, float ps) { try_late(); static int n; if (n++ % 20 == 10) say("hakios: camera: TRY stats shift %.4f invalid %.4f close %.4f eroded %.4f fg %.4f person %.4f\n", a, b, d, e, f, ps); ((void (*)(id, SEL, float, float, float, id, float, float, bool, id, float))try_was_shift)(o, c, a, b, d, faces, e, f, occ, fa, ps); }
-static id try_sdofbg(id o, SEL c, id m, float focal, float gain, CGRect r, float noise, id x, id *err) { static int n; if (n++ % 60 == 20) say("hakios: camera: TRY sdof focal ratio %.3f gain %.3f rect %.2f %.2f %.2f %.2f\n", focal, gain, r.origin.x, r.origin.y, r.size.width, r.size.height); return ((id (*)(id, SEL, id, float, float, CGRect, float, id, id *))try_was_sdof)(o, c, m, focal, gain, r, noise, x, err); }
-static void try_list(const char *cls, const char *has) { unsigned n = 0; Class k = objc_getClass(cls); Method *l = k ? class_copyMethodList(k, &n) : NULL; for (unsigned i = 0; i < n; i++) if (strstr(sel_getName(method_getName(l[i])), has)) { Dl_info d; uintptr_t f = (uintptr_t)method_getImplementation(l[i]) & 0x7fffffffffUL; memset(&d, 0, sizeof(d)); dladdr((void *)f, &d); say("hakios: camera: TRY has %s +%lx %.330s\n", cls, (unsigned long)(f - (uintptr_t)d.dli_fbase), sel_getName(method_getName(l[i]))); } free(l); }
 static id
 format_init(id self, SEL selector, CFDictionaryRef dictionary)
 {
-	CFDictionaryRef changed = without_unsupported(dictionary);
+	CFDictionaryRef changed = with_aperture(without_unsupported(dictionary));
 	id format = original_format_init(self, selector, changed);
 
 	if (changed != NULL) {
@@ -1140,7 +1280,7 @@ format_init(id self, SEL selector, CFDictionaryRef dictionary)
 static id
 format_init_override(id self, SEL selector, CFDictionaryRef dictionary, uint32_t pixel_format)
 {
-	CFDictionaryRef changed = without_unsupported(dictionary);
+	CFDictionaryRef changed = with_aperture(without_unsupported(dictionary));
 	id format = original_format_init_override(self, selector, changed, pixel_format);
 
 	if (changed != NULL) {
@@ -1453,6 +1593,66 @@ replace_class_method(const char *class_name, const char *selector, const char *t
  */
 static const char *const hdr_formats[] = { "1080p30", "UHD30", "1080p60" };
 
+static CFMutableDictionaryRef
+device_called(CFArrayRef devices, CFStringRef name)
+{
+	for (CFIndex i = 0; devices != NULL && i < CFArrayGetCount(devices); i++) {
+		CFMutableDictionaryRef device = (CFMutableDictionaryRef)CFArrayGetValueAtIndex(devices, i);
+		CFTypeRef is = CFDictionaryGetValue(device, CFSTR("uniqueName"));
+
+		if (is != NULL && CFEqual(is, name)) {
+			return device;
+		}
+	}
+	return NULL;
+}
+
+/*
+ * Portrait with the front camera. An iPhone 11 has it by a device of its own, the front camera with the dot projector beside it.
+ * The iPhones without that one (the SE) have it by the front camera itself, whose formats then say that depth comes with them.
+ * So say this one's: as the rear pair's do, which is how camera_device.c's depth_attach() gives it for either side.
+ */
+static void
+front_depth(CFArrayRef devices, CFNumberRef from_camera)
+{
+	CFMutableDictionaryRef front = device_called(devices, CFSTR("Front Camera"));
+	CFDictionaryRef pair = device_called(devices, CFSTR("Back Dual Wide Camera"));
+	CFMutableDictionaryRef to = front != NULL ? (CFMutableDictionaryRef)CFDictionaryGetValue(front, CFSTR("MultiStream")) : NULL;
+	CFDictionaryRef from = pair != NULL ? CFDictionaryGetValue(pair, CFSTR("MultiStream")) : NULL;
+	CFDictionaryRef depth = from != NULL ? CFDictionaryGetValue(from, CFSTR("DepthDataFormats")) : NULL;
+	CFDictionaryRef theirs = from != NULL ? CFDictionaryGetValue(from, CFSTR("AVCaptureDeviceFormats")) : NULL;
+	CFDictionaryRef ours = to != NULL ? CFDictionaryGetValue(to, CFSTR("AVCaptureDeviceFormats")) : NULL;
+	CFTypeRef matte = pair != NULL ? CFDictionaryGetValue(pair, CFSTR("PortraitEffectsMatteMainImageDownscalingFactor")) : NULL;
+	CFIndex count = ours != NULL ? CFDictionaryGetCount(ours) : 0;
+	int made = 0;
+
+	if (depth == NULL || theirs == NULL || count == 0) {
+		say("hakios: cameracaptured: the front camera's formats are not as known: no Portrait with it\n");
+		return;
+	}
+	const void *names[count], *formats[count];
+
+	CFDictionaryGetKeysAndValues(ours, names, formats);
+	for (CFIndex i = 0; i < count; i++) {
+		/* (the front's 7 MP is the middle of its 12, and as high for its width) */
+		CFDictionaryRef like = CFDictionaryGetValue(theirs, CFEqual(names[i], CFSTR("7MP")) ? CFSTR("12MP") : names[i]);
+
+		CFTypeRef value = like != NULL ? CFDictionaryGetValue(like, CFSTR("SupportedDepthDataFormats")) : NULL;
+
+		if (value != NULL) {
+			CFDictionarySetValue((CFMutableDictionaryRef)formats[i], CFSTR("SupportedDepthDataFormats"), value);
+			made++;
+		}
+	}
+	CFDictionarySetValue(to, CFSTR("DepthDataFormats"), depth);
+	CFDictionarySetValue(front, CFSTR("stillImageDepthDataType"), from_camera);
+	CFDictionarySetValue(front, CFSTR("previewQualityAdjustedPhotoFilterRenderingSupported"), kCFBooleanTrue);
+	if (matte != NULL) {
+		CFDictionarySetValue(front, CFSTR("PortraitEffectsMatteMainImageDownscalingFactor"), matte);
+	}
+	say("hakios: cameracaptured: %d of the front camera's formats come with depth\n", made);
+}
+
 static CFTypeRef
 with_hdr_formats(CFDictionaryRef plist)
 {
@@ -1500,11 +1700,48 @@ with_hdr_formats(CFDictionaryRef plist)
 			CFRelease(name);
 		}
 	}
+	front_depth(devices, from_camera);
 	CFRelease(plain);
 	CFRelease(large);
 	CFRelease(ahead_number);
 	CFRelease(from_camera);
 	say("hakios: cameracaptured: %d formats for HDR video\n", named);
+	return all;
+}
+
+/*
+ * How Portrait is drawn is tuned by the camera that the depth comes from (CameraSetup.plist): on an iPhone 11's front that is
+ * the infrared one. Without it for the front camera itself CMCapture has no version of the blur for it, and shows the picture as
+ * it is ("renderingVersion != 0").
+ */
+static CFTypeRef
+with_front_tuning(CFDictionaryRef plist)
+{
+	static const char *const of_depth[] = { "SDOFRenderingParameters", "PortraitLightingParameters" };
+	CFMutableDictionaryRef all = (CFMutableDictionaryRef)CFPropertyListCreateDeepCopy(NULL, plist, kCFPropertyListMutableContainers);
+	CFDictionaryRef ports = all != NULL ? CFDictionaryGetValue(all, CFSTR("TuningParameters")) : NULL;
+	CFDictionaryRef sides[2] = { ports != NULL ? CFDictionaryGetValue(ports, CFSTR("PortTypeFrontInfrared")) : NULL,
+	    ports != NULL ? CFDictionaryGetValue(ports, CFSTR("PortTypeFront")) : NULL };
+	int made = 0;
+
+	/* (each has its sensors by their numbers: one each) */
+	if (sides[0] != NULL && sides[1] != NULL && CFDictionaryGetCount(sides[0]) == 1 && CFDictionaryGetCount(sides[1]) == 1) {
+		const void *from = NULL, *to = NULL;
+
+		CFDictionaryGetKeysAndValues(sides[0], NULL, &from);
+		CFDictionaryGetKeysAndValues(sides[1], NULL, &to);
+		for (unsigned i = 0; i < sizeof(of_depth) / sizeof(of_depth[0]); i++) {
+			CFStringRef key = CFStringCreateWithCString(NULL, of_depth[i], kCFStringEncodingUTF8);
+			CFTypeRef value = CFDictionaryGetValue(from, key);
+
+			if (value != NULL && !CFDictionaryContainsKey(to, key)) {
+				CFDictionarySetValue((CFMutableDictionaryRef)to, key, value);
+				made++;
+			}
+			CFRelease(key);
+		}
+	}
+	say("hakios: cameracaptured: %d of Portrait's tunings for the front camera\n", made);
 	return all;
 }
 
@@ -1517,6 +1754,26 @@ plist_of_url(id self, SEL sel, id url)
 
 	if (name != NULL && CFEqual(name, CFSTR("AVCaptureSession.plist")) && CFDictionaryContainsKey((CFDictionaryRef)made, CFSTR("AVCaptureDevices"))) {
 		made = (id)CFAutorelease(with_hdr_formats((CFDictionaryRef)made));
+	}
+	if (name != NULL) {
+		CFRelease(name);
+	}
+	return made;
+}
+
+/* (the cameras' tuning is read by CMCapture's own reader, piece by piece as it is asked for) */
+static id (*original_flat_plist)(id, SEL, id);
+static id
+flat_plist_of_url(id self, SEL sel, id url)
+{
+	id made = original_flat_plist(self, sel, url);
+	CFStringRef name = made != NULL && url != NULL ? CFURLCopyLastPathComponent((CFURLRef)url) : NULL;
+
+	if (name != NULL && CFEqual(name, CFSTR("CameraSetup.plist")) &&
+	    ((id (*)(id, SEL, CFStringRef))objc_msgSend)(made, sel_registerName("objectForKeyedSubscript:"), CFSTR("TuningParameters")) != nil) {
+		CFTypeRef ours = with_front_tuning((CFDictionaryRef)made);
+
+		made = ours != NULL ? (id)CFAutorelease(ours) : made;
 	}
 	if (name != NULL) {
 		CFRelease(name);
@@ -1699,6 +1956,9 @@ camera_init(void)
 		if (replace_class_method("NSDictionary", "dictionaryWithContentsOfURL:", "@@:@", (IMP)plist_of_url, &was)) {
 			original_plist = (id (*)(id, SEL, id))was;
 		}
+		if (replace_class_method("FigCaptureFlatPlist", "flatPlistWithContentsOfURL:", "@@:@", (IMP)flat_plist_of_url, &was)) {
+			original_flat_plist = (id (*)(id, SEL, id))was;
+		}
 		if (replace_class_method("BWVideoFormat",
 		    "colorSpacePropertiesWithSourceColorSpace:sourcePixelFormat:sourceDimensions:requestedPixelFormat:supportedColorSpaces:",
 		    "i@:iI{}I@", (IMP)hdr_colour, &was)) {
@@ -1772,6 +2032,22 @@ camera_init(void)
 	}
 	replace("FigCaptureSourceAttributes", "previewQualityAdjustedPhotoFilterRenderingSupported", "B@:", (IMP)no_bool, NULL);
 	replace("BWStillImageFrameCoordinatorNode", "renderSampleBuffer:forInput:", "v@:^{}@", (IMP)frame_coord_render, NULL);
+	replace("FigCaptureSourcePipeline", "initWithGraph:name:sourceID:", "@@:@@@", (IMP)source_pipeline_init,
+	    (IMP *)&original_source_pipeline);
+	replace("BWSingleCameraPortraitSceneMonitor", "resolveSDOFStatusWithSampleBuffer:frameStatisticsByPortType:sceneFlags:"
+	    "flashOrTorchWillBeActive:digitalFlashWillFire:thermalPressureLevel:peakPowerPressureLevel:effectStatus:stagePreviewStatus:",
+	    "B@:^{}@QBBii^i^i", (IMP)single_status, (IMP *)&original_single_status);
+	replace("BWStreamingCVAFilterRenderer", "prepareForRenderingWithParameters:inputVideoFormat:inputMediaPropertiesByAttachedMediaKey:",
+	    "i@:@@@", (IMP)blur_prepare, (IMP *)&original_blur_prepare);
+	replace("FigCaptureSourceAttributes", "videoZoomFactorsForDepthDataDelivery", "@@:", (IMP)depth_zooms, (IMP *)&original_depth_zooms);
+	replace("BWMultiStreamCameraSourceNodeConfiguration", "setDepthType:", "v@:i", (IMP)node_depth_type,
+	    (IMP *)&original_node_depth_type);
+	if (objc_getClass("FigCaptureCameraSourcePipelineConfiguration") == Nil ||
+	    class_getSuperclass(objc_getClass("FigCaptureCameraSourcePipelineConfiguration")) != objc_getClass("NSObject") ||
+	    !class_addMethod(objc_getClass("FigCaptureCameraSourcePipelineConfiguration"), sel_registerName("init"),
+	    (IMP)pipeline_configuration_init, "@@:")) {
+		say("hakios: cameracaptured: a pipeline's configuration is not as known: no Portrait with the front camera\n");
+	}
 	replace("BWStillImageMultiCameraDoserNode", "renderSampleBuffer:forInput:", "v@:^{}@", (IMP)doser_render, NULL);
 	replace("BWStillImageBravoDisparityNode", "renderSampleBuffer:forInput:", "v@:^{}@", (IMP)bravo_disparity_render, NULL);
 	replace("BWUBNode", "prepareForCurrentConfigurationToBecomeLive", "v@:", (IMP)ub_prepare, NULL);
@@ -1788,9 +2064,6 @@ camera_init(void)
 	replace("BWVISProcessorControllerConfiguration", "p3ToBT2020ConversionEnabled", "B@:", (IMP)no_bool, NULL);
 	replace("FigCaptureSourceVideoFormat", "isSpatialOverCaptureSupported", "B@:", (IMP)no_bool, NULL);
 	replace("FigCaptureSourceVideoFormat", "configureForSpatialOverCaptureSupport", "B@:", (IMP)no_bool, NULL);
-	{ Method m = class_getInstanceMethod(objc_getClass("BWBravoPortraitSceneMonitorV2"), sel_registerName("setSDOFBackgroundShiftSum:invalidShiftRatio:closeCanonicalDisparityAverage:faceCanonicalDisparityAverages:erodedForegroundRatio:foregroundRatio:occluded:faces:personSegmentationRatio:")); if (m) { say("hakios: camera: TRY shift %s\n", method_getTypeEncoding(m)); try_was_shift = method_setImplementation(m, (IMP)try_shift); }
-	  try_hook("BWPixelBufferPool", "newPixelBuffer", (IMP)try_npb_fn, &try_was_npb);
-	  try_list("CVAPortraitVideoPipeline_Impl", "yntheticDepth"); try_list("CVAPortraitVideoPipeline_Impl", "simulatedFocal");  (void)try_sdofbg; (void)try_was_sdof; }
 	replace("FigCaptureSourceVideoFormat", "isStagePreviewRenderingSupported", "B@:", (IMP)no_bool, NULL);
 	replace("FigCaptureSourceVideoFormat", "isStudioAndContourPreviewRenderingSupported", "B@:", (IMP)no_bool, NULL);
 	/* (the dictionary an object or a CFDictionaryRef in the method's types) */
@@ -2121,5 +2394,3 @@ capture_init(void)
 	}
 	_dyld_register_func_for_add_image(image_added);
 }
-
-__attribute__((constructor)) static void try_soon(void) { dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3000000000), dispatch_get_global_queue(0, 0), ^{ try_hook("BWFigVideoCaptureDevice", "setFocusModeAutoWithRect:restrictToRect:continuous:smooth:tracking:trackingLensPositionBias:trackingSeedingPoint:rangeRestrictionNear:rangeRestrictionFar:isFocusRectInOverscanSpace:", (IMP)try_fm, &try_was_fm); });}

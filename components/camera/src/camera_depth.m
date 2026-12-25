@@ -16,7 +16,6 @@
 #include <dispatch/dispatch.h>
 #include <dlfcn.h>
 #include <math.h>
-#include <unistd.h>
 #include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
@@ -25,9 +24,12 @@
 
 #define WIDE    256
 #define HIGH    256
-/* how near a person is, and the rest, in HAKIOS_DEPTH_UNIT */
+/*
+ * How near things are is 1 over their distance in metres. AppleCVAPhoto takes no number from 8192 on for a depth (4 in
+ * HAKIOS_DEPTH_UNIT: 25 cm), and all that is within 0.2 of what is focused on for sharp. The background is as if it were
+ * ten times as far off as the person, whatever it is.
+ */
 #define NEAREST 8000
-static int NEAR = 0, FAR = 0;
 
 @interface NSObject (hakios_vision)
 - (id)initWithCVPixelBuffer:(CVPixelBufferRef)picture orientation:(uint32_t)orientation options:(NSDictionary *)options;
@@ -35,7 +37,6 @@ static int NEAR = 0, FAR = 0;
 - (void)setQualityLevel:(NSUInteger)level;
 - (void)setOutputPixelFormat:(OSType)format;
 - (NSArray *)results;
-- (void)setUsesCPUOnly:(BOOL)on;
 - (CVPixelBufferRef)pixelBuffer;
 @end
 
@@ -190,7 +191,6 @@ look(CVPixelBufferRef picture, int turn, unsigned asked)
 			[request release];
 			request = [NSClassFromString(@"VNGeneratePersonSegmentationRequest") new];
 			[request setQualityLevel:2];
-			if (access("/private/var/tmp/cpu", F_OK) == 0) { [(id)request setUsesCPUOnly:YES]; hakios_camera_say("TRY the mask on the CPU"); }
 			[request setOutputPixelFormat:kCVPixelFormatType_OneComponent8];
 			request_session = asked;
 		}
@@ -211,8 +211,8 @@ look(CVPixelBufferRef picture, int turn, unsigned asked)
 		if (!done && failed == 1) {
 			hakios_camera_say("depth: Vision finds nobody: %s", error != nil ? error.description.UTF8String : "it is not there");
 		}
-		if (count == 30) {
-			hakios_camera_say("depth: 100 pictures looked at, %.1f ms each, %u failed; %s", took / 3e7, failed, somebody ? "somebody is there" :
+		if (count == 100) {
+			hakios_camera_say("depth: 100 pictures looked at, %.1f ms each, %u failed; %s", took / 1e8, failed, somebody ? "somebody is there" :
 			    "nobody is there");
 			count = failed = 0;
 			took = 0;
@@ -231,7 +231,6 @@ hakios_depth_see(CVPixelBufferRef picture, int turn)
 		queue = dispatch_queue_create("com.hakios.camera.depth", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL,
 		    QOS_CLASS_USER_INITIATED, 0));
 	});
-	{ static unsigned n; static bool off; if (n++ % 15 == 0) off = access("/private/var/tmp/nosee", F_OK) == 0; if (off) return; }
 	pthread_mutex_lock(&lock);
 	const bool busy = at_work;
 	const unsigned asked = session;
@@ -262,7 +261,6 @@ hakios_depth_fill(CVPixelBufferRef map, float distance)
 	uint8_t *to = CVPixelBufferGetBaseAddress(map);
 	const size_t stride = CVPixelBufferGetBytesPerRow(map);
 
-	{ static unsigned n; if (n++ % 15 == 0) { FILE *f = fopen("/private/var/tmp/nf", "r"); if (f) { fscanf(f, "%d %d", &NEAR, &FAR); fclose(f); } } }
 	pthread_mutex_lock(&lock);
 	const bool there = somebody && mask_wide > 1 && mask_high > 1;
 	/* where the map's first dot is in the mask, and what a dot to the right and one down add, in 1/256 of the mask's */
