@@ -1288,10 +1288,28 @@ std::shared_ptr<Texture> Texture::wrapSurface(Gpu& gpu, uint32_t surfaceId, cons
         {0x41303038u, 1},   // 'A008': alpha alone (Weather's sky masks, which backboardd reads as A8Unorm)
         {0x4c303068u, 2},   // 'L00h': one half
         {0x4c303066u, 4},   // 'L00f': one float
+        {0x68646973u, 2}, {0x68646570u, 2},   // 'hdis', 'hdep': how near or far, a half (Portrait's blur reads and writes them)
+        {0x66646973u, 4}, {0x66646570u, 4},   // 'fdis', 'fdep': ... a float
+        {0x31312e35u, 2}, {0x31332e33u, 2},   // '11.5', '13.3': ... in fixed point
         {0x32433068u, 4},   // '2C0h': two halves
         {0x32433066u, 8},   // '2C0f': two floats
         {0x52476841u, 8},   // 'RGhA': four halves
         {0x52476641u, 16},  // 'RGfA': four floats
+        // CoreImage's own surfaces between its passes ('1C0h' is Portrait's blur map in Photos): so many components, of
+        // 08 or 16 bits, or h, a half, or f, a float
+        {0x31433038u, 1},   // '1C08'
+        {0x31433136u, 2},   // '1C16'
+        {0x31433068u, 2},   // '1C0h'
+        {0x31433066u, 4},   // '1C0f'
+        {0x32433038u, 2},   // '2C08'
+        {0x32433136u, 4},   // '2C16'
+        {0x41303068u, 2},   // 'A00h'
+        {0x41303066u, 4},   // 'A00f'
+        {0x4c303136u, 2},   // 'L016'
+        {0x41303136u, 2},   // 'A016'
+        {0x4c413136u, 4},   // 'LA16'
+        {0x4c413068u, 4},   // 'LA0h'
+        {0x4c413066u, 8},   // 'LA0f'
     };
     uint32_t surfaceBytes = 0;
     for (const FourCC& f : kFourCCs) {

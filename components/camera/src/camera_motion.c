@@ -219,3 +219,19 @@ hakios_motion_copy(int output, uint64_t from, uint64_t until, uint64_t later, bo
 	pthread_mutex_unlock(&lock);
 	return CFDataCreate(NULL, (const UInt8 *)&d, 8 + 40 * d.count);
 }
+
+int
+hakios_motion_turn(bool front)
+{
+	/* (upright; and lying flat it is as it was before) */
+	static int last = 1;            /* 1: upright, 3: upside down, 0: its top to the left, 2: to the right */
+
+	pthread_mutex_lock(&lock);
+	const float x = m.gravity[0], y = m.gravity[1];
+	pthread_mutex_unlock(&lock);
+	if (fmaxf(fabsf(x), fabsf(y)) > 0.35f) {
+		last = fabsf(y) >= fabsf(x) ? (y < 0 ? 1 : 3) : (x < 0 ? 0 : 2);
+	}
+	/* (the front camera looks the other way: what is left for the one is right for the other) */
+	return front && last % 2 == 0 ? 2 - last : last;
+}

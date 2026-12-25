@@ -2353,11 +2353,12 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
       return true;
    }
    if (!strncmp(n->part[0], "is_null_texture", 15)) {
-      /* Exact, and a constant, because the question is one this frontend has
-       * already answered: a texture is resolved to an index while translating,
-       * so "is this the null one" is "is this the reserved slot". Folding it
-       * here is not an optimisation -- an argument that did not resolve to a
-       * texture never reaches this line, because tex_handle refuses it first.
+      /* Of the reserved slot it is a constant. Of an argument it is whether the
+       * program bound anything there, which only the GPU can say: an empty
+       * slot's descriptor is all zeros (compute.cpp), what turnip has for
+       * Vulkan's nullDescriptor, and its size is 0 -- no texture's is. Taken as
+       * a constant "no", Portrait's disparityMasks read the person's mask it
+       * had not been given, and all of the picture was the person.
        */
       struct air_val *t = air_get(c, in->operands[1]);
       if (!t)
@@ -2367,7 +2368,16 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
                              "resolve to a texture", n->part[0]);
       bool is_null = c->null_texture_index >= 0 &&
                      t->ptr.binding == (unsigned)c->null_texture_index;
-      air_set(c, &in->base, air_val_ssa(c, nir_imm_bool(&c->b, is_null)));
+      struct air_tex_name shape;
+      char width[64];
+      snprintf(width, sizeof(width), "get_width_%s", n->part[0] + 8);
+      if (is_null || t->ptr.is_image || !parse_tex_name(width, &shape)) {
+         air_set(c, &in->base, air_val_ssa(c, nir_imm_bool(&c->b, is_null)));
+         return true;
+      }
+      nir_def *size = query_texture(c, &t->ptr, &shape, nir_texop_txs,
+                                    shape.is_buffer || shape.dim == GLSL_SAMPLER_DIM_MS ? NULL : nir_imm_int(&c->b, 0), 0);
+      air_set(c, &in->base, air_val_ssa(c, nir_ieq_imm(&c->b, nir_channel(&c->b, size, 0), 0)));
       return true;
    }
    /* iOS 26 and later: a texel read takes a sampler too, the one this returns (below) */

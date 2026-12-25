@@ -98,6 +98,7 @@
 #include <IOKit/IOKitLib.h>
 #include <dlfcn.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <execinfo.h>
 #include <ptrauth.h>
 #include <mach-o/dyld.h>
@@ -539,6 +540,8 @@ _Static_assert(sizeof(struct MTLTargetDeviceArch) == 24 && __builtin_offsetof(st
 	char _targetName[96];                    /* the bytes _target.name points at, inside the object */
 	id _architecture;                        /* iOS 26 and later: -targetDeviceArchitecture's object, made once */
 	NSString *_name;
+	id _compiler;                            /* -compiler's, made at its first use */
+	dispatch_once_t _compilerOnce;
 }
 - (arcturus_engine_device *)hakiosDevice;
 @end
@@ -1933,9 +1936,14 @@ HM_REFUSES_OUT_LOUD
 	_used += size;
 	return resource;
 }
+/* (what is in it is not said by Metal: MPS has its scratch memory here, one buffer for each step, and having it zeroed was a
+ * sixth of what Portrait's blur took of the processor) */
 - (id)newBufferWithLength:(NSUInteger)length options:(MTLResourceOptions)options
 {
-	return [self hakiosCounted:[_device newBufferWithLength:length options:options]];
+	arcturus_engine_buffer *memory = arcturus_engine_buffer_new_as_is([(ArcturusDevice *)_device hakiosDevice], length);
+
+	(void)options;
+	return memory == NULL ? nil : [self hakiosCounted:[[ArcturusBuffer alloc] initWithHakiosDevice:(ArcturusDevice *)_device memory:memory]];
 }
 - (id)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor
 {
@@ -4567,9 +4575,10 @@ hm_making_took(const hm_making *m, double functions, char *text, size_t size)
 		char took[320];
 
 		hm_making_took(&making, functions, took, sizeof(took));
-		hm_print("compiled %s: %u resources, %u threads a threadgroup at most, execution width %u, %u bytes of threadgroup memory; %s\n",
+		hm_print("compiled %s: %u resources, %u threads a threadgroup at most, execution width %u, free axes %u, %u bytes of threadgroup memory; %s\n",
 			 arcturus_engine_kernel_name(kernel), arcturus_engine_kernel_resource_count(kernel), arcturus_engine_kernel_max_threads(kernel),
-			 arcturus_engine_kernel_execution_width(kernel), arcturus_engine_kernel_threadgroup_memory(kernel), took);
+			 arcturus_engine_kernel_execution_width(kernel), arcturus_engine_kernel_free_axes(kernel),
+			 arcturus_engine_kernel_threadgroup_memory(kernel), took);
 	}
 	return [[ArcturusComputePipelineState alloc] initWithHakiosDevice:self kernel:kernel descriptor:descriptor];
 }
@@ -5233,7 +5242,41 @@ hm_linked_of(MTLRenderPipelineDescriptor *d, NSString *label, arcturus_engine_li
 	}
 }
 
-/* Metal source needs Metal's own compiler service, which this device has not got; what it compiles is AIR out of a
+/*
+ * What Metal asks its compiler service through. _MTLDevice has none of its own (its -compiler is nil), and each GPU's
+ * driver makes one that names the driver's compiler plug-in, for the service to load. This device compiles in its own
+ * process and has no such plug-in; the service has a name for that, which is also what a simulator's device gives.
+ * What needs it is no compiling: it is the arguments of a stitchable function (-[_MTLFunctionInternal arguments], which
+ * the service reads out of the AIR). Without them CoreImage took every kernel for one of no arguments, and so for a
+ * colour kernel, which cannot look at its neighbours: Portrait's blur map came out nil, and Photos could neither render
+ * nor edit a Portrait photograph.
+ */
+- (id)compiler
+{
+	dispatch_once(&_compilerOnce, ^{
+		Class class = objc_getClass("MTLCompiler");
+		SEL make = sel_getUid("initWithTargetData:cacheUUID:pluginPath:device:compilerFlags:");
+		static const uint8_t none[8];
+		const char *name = [[self name] UTF8String];
+		uint8_t key[32] = "arcturus-engine";       /* (which device's compiled functions a cache holds: there are none) */
+		dispatch_data_t target;
+
+		if (class == Nil || ![class instancesRespondToSelector:make]) {
+			hm_print("refused: Metal's compiler object: this Metal has no %s\n", class == Nil ? "MTLCompiler" : sel_getName(make));
+			return;
+		}
+		if (name != NULL) {
+			strlcpy((char *)key + 16, name, sizeof(key) - 16);
+		}
+		target = dispatch_data_create(none, sizeof(none), NULL, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+		_compiler = ((id (*)(id, SEL, id, const void *, id, id, NSUInteger))objc_msgSend)([class alloc], make, (id)target, key,
+		    @"simulatorDummyPlugin", self, 0);
+		dispatch_release(target);
+	});
+	return _compiler;
+}
+
+/* What this device compiles is AIR out of a
  * .metallib, and that road (newLibraryWithData:, newLibraryWithFile:) is the base class's and works */
 /* Metal Shading Language source is Metal's own to compile into AIR: _MTLDevice sends it to MTLCompilerService, which
  * runs under launchd, and the library that comes back holds AIR like any .metallib, which this plug-in's compiler then
@@ -5751,6 +5794,22 @@ hm_publish_springboard_surface_format(IOSurfaceRef surface, MTLPixelFormat forma
  * surface's own pixels (arcturus-engine asks the kernel for the surface's memory as a GPU buffer), so drawing into it is
  * drawing into what the compositor reads. A refusal here is LOUD and named, never a quiet nil: the earlier plug-in's
  * nil became a drawable with a nil texture that CoreAnimation asserted on somewhere else. */
+/* A second and a half on, the surfaces kept open for this program let go of if it has stopped using them, and so on until all are */
+static void hm_surfaces_later(arcturus_engine_device *gpu)
+{
+	static atomic_bool waiting;
+
+	if (atomic_exchange(&waiting, true)) {
+		return;
+	}
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1500 * NSEC_PER_MSEC), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+		atomic_store(&waiting, false);
+		if (arcturus_engine_surfaces_trim(gpu)) {
+			hm_surfaces_later(gpu);
+		}
+	});
+}
+
 - (id)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor iosurface:(IOSurfaceRef)surface plane:(NSUInteger)plane
 {
 	if (hm_timeline_on() && descriptor != nil && [descriptor width] * [descriptor height] >= 500000) {
@@ -5762,6 +5821,7 @@ hm_publish_springboard_surface_format(IOSurfaceRef surface, MTLPixelFormat forma
 	arcturus_engine_texture *texture;
 	ArcturusTexture *t;
 
+	hm_surfaces_later(_gpu);
 	/* The kernel hands the surface's memory to the GPU by its ID (arcturus-engine: Texture::wrapSurface), so the texture's
 	 * rows are the surface's: what the display or another process reads is what is drawn. Only the descriptor's shape is
 	 * checked here; the rows, the FourCC against the format and the size are arcturus-engine's to judge, by name. */
@@ -5967,8 +6027,11 @@ hm_publish_springboard_surface_format(IOSurfaceRef surface, MTLPixelFormat forma
 		 * and only ever written through replace, and SpringBoard's heavy frames read a 1105x1160 one most after the
 		 * wallpaper) */
 		/* A surface the GPU writes (the camera's preview, out of cameracaptured's filters) is a video: converted anew
-		 * for every frame, by the GPU too, into plain rows (no kernel stores into a compressed texture here). */
-		if ([descriptor pixelFormat] == 500 && arcturus_engine_surface_written(_gpu, IOSurfaceGetID(surface)) != 0) {
+		 * for every frame, by the GPU too, into plain rows (no kernel stores into a compressed texture here). So is any of
+		 * another program's than the window server, which has photographs that stay (the camera's own pictures, read by
+		 * Portrait's blur: the processor took 15 ms for each, and one texture is made for each of a pool's surfaces). */
+		if ([descriptor pixelFormat] == 500 &&
+		    (!hm_window_server() || arcturus_engine_surface_written(_gpu, IOSurfaceGetID(surface)) != 0)) {
 			const unsigned both = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
 			arcturus_engine_texture *drawn = arcturus_engine_texture_new_levels(_gpu, 2, 70, (unsigned)[descriptor width],
 											      (unsigned)[descriptor height], 1, both);
@@ -8942,7 +9005,12 @@ hm_fps_note(BOOL present, double gpu, double latency, arcturus_engine_cb *cb)
 						hm_print("sources: buffer %u: %d passes (%u draws, %u dispatches, %u copies, %u clears), %.1f ms on the GPU\n", buffer, n,
 							 draws, dispatches, copies, clears, gpu * 1e3);
 					}
-					if (n >= 3 && (listed < 3 || (unsigned)n > most)) {
+					const char *opened = "", *closed = "";
+					unsigned long unused = 0;
+
+					/* (one begun before the file was there has no names) */
+					if (n >= 3) arcturus_engine_cb_pass_names(cb, 0, &opened, &closed, &unused);
+					if (n >= 3 && opened[0] != 0 && (listed < 3 || (unsigned)n > most)) {
 						unsigned long targets[64];
 						unsigned ntargets = 0;
 						listed++;
@@ -10930,22 +10998,34 @@ hm_rows_texture(ArcturusBlitCommandEncoder *self, arcturus_engine_cb *cb, arctur
 	}
 }
 
-/* Metal counts threads here and threadgroups above; a grid that does not divide evenly is refused rather than rounded,
- * because rounding would run threads the application did not ask for (arcturus-engine has no partial-group support) */
+/* Metal counts threads here and threadgroups above. Where a grid does not divide evenly, Metal has smaller threadgroups at its
+ * edges, which arcturus-engine has not; but along an axis on which the kernel knows its place in the grid and nothing of its
+ * threadgroup, the grid may be cut into any that do divide it (arcturus-engine then picks: compute::regroup). CoreImage's
+ * kernels are all so, Portrait's photograph among them: 504x378 threads in groups of 32x32. Any other is refused, not
+ * rounded up, which would run threads the application did not ask for. */
 - (void)dispatchThreads:(MTLSize)threads threadsPerThreadgroup:(MTLSize)size
 {
-	MTLSize groups;
+	const unsigned axes = _pipeline != nil ? arcturus_engine_kernel_free_axes([_pipeline hakiosKernel]) : 0;
+	NSUInteger grid[3] = { threads.width, threads.height, threads.depth }, local[3] = { size.width, size.height, size.depth };
 
-	if (size.width == 0 || size.height == 0 || size.depth == 0 || threads.width % size.width != 0 ||
-	    threads.height % size.height != 0 || threads.depth % size.depth != 0) {
-		hm_print("refused: %lux%lux%lu threads do not divide into groups of %lux%lux%lu; the command buffer is failed\n",
-			 (unsigned long)threads.width, (unsigned long)threads.height, (unsigned long)threads.depth,
-			 (unsigned long)size.width, (unsigned long)size.height, (unsigned long)size.depth);
-		arcturus_engine_cb_refuse([_commandBuffer hakiosCommandBuffer], "a thread grid that does not divide into its threadgroups");
-		return;
+	for (int i = 0; i < 3; i++) {
+		if (grid[i] == 0) {
+			return;         /* (nothing asked for) */
+		}
+		if (local[i] != 0 && grid[i] % local[i] != 0 && (axes >> i & 1)) {
+			local[i] = 1;
+		}
+		if (local[i] == 0 || grid[i] % local[i] != 0) {
+			hm_print("refused: %lux%lux%lu threads do not divide into groups of %lux%lux%lu, and the kernel's free axes are %u; the "
+				 "command buffer is failed\n",
+				 (unsigned long)threads.width, (unsigned long)threads.height, (unsigned long)threads.depth,
+				 (unsigned long)size.width, (unsigned long)size.height, (unsigned long)size.depth, axes);
+			arcturus_engine_cb_refuse([_commandBuffer hakiosCommandBuffer], "a thread grid that does not divide into its threadgroups");
+			return;
+		}
 	}
-	groups = MTLSizeMake(threads.width / size.width, threads.height / size.height, threads.depth / size.depth);
-	[self dispatchThreadgroups:groups threadsPerThreadgroup:size];
+	[self dispatchThreadgroups:MTLSizeMake(grid[0] / local[0], grid[1] / local[1], grid[2] / local[2])
+	     threadsPerThreadgroup:MTLSizeMake(local[0], local[1], local[2])];
 }
 
 /* An indirect dispatch reads its grid out of GPU memory as it runs (CP_EXEC_CS_INDIRECT): an earlier dispatch may

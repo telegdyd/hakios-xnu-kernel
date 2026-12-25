@@ -107,6 +107,9 @@ std::shared_ptr<Buffer> bufferAt(uint64_t address, uint64_t* offset);
 std::shared_ptr<Buffer> surfaceBuffer(Gpu& gpu, uint32_t surfaceId, SurfaceInfo* info, std::string* why);
 // B, which surfaceBuffer gave for a texture that was then refused, not kept for the next wrap
 void forgetSurfaceBuffer(const Gpu* gpu, const std::shared_ptr<Buffer>& b);
+// the buffers kept only because their surfaces were in use a moment ago (surfaceBuffer) let go of; true: some are left, to be
+// asked for again in a second
+bool trimSurfaceBuffers(Gpu& gpu);
 
 class CommandBuffer : public std::enable_shared_from_this<CommandBuffer> {
 public:
@@ -211,7 +214,7 @@ public:
     enum PassKind : uint32_t { kPassDraw = 0, kPassCopy = 1, kPassClear = 2, kPassDispatch = 3 };
     struct PassTime { PassKind kind; uint32_t width, height, draws; double us; uint32_t tiles = 0; uint64_t tuneKey = 0; uint8_t attached = 0, touched = 0; std::string sysmemWhy;
                      std::string first, last; const char* lastRaw = nullptr; uintptr_t target = 0; };   // FIRST / LAST: the program (or kernel) of its first and last draw, copied (setNamePasses); TARGET: its first attachment, to tell a pass opened again on the same one   // ATTACHED / TOUCHED: the colour attachments set, and those its draws wrote or read (a GMEM pass's)   // tiles 0: in sysmem; tuneKey: CommandQueue::preferGmem's
-    static constexpr uint32_t kMaxProfiled = 64;
+    static constexpr uint32_t kMaxProfiled = 256;   // (a neural network is some 200 dispatches)
     void setProfile(bool on) { profile_ = on; }
     // ...and each draw of a sysmem pass on its own, the first kMaxProfiledDraws: a wait for idle before it and after it,
     // the counter at both (so the draws no longer overlap: what each costs alone), with its program's name. Which
@@ -720,6 +723,15 @@ private:
     std::unique_ptr<Bo> commands_;
     int64_t committedAt_ = 0, completedAt_ = 0;
     bool hwInited_ = false;
+    // Kernels alone, for longer than kLongUs on the GPU, are handed over in pieces (CommandQueue::cutEvery_): the GPU has one
+    // ring and nothing on it makes way, so a neural network's 200 dispatches had the display and the camera's viewfinder
+    // wait 100 ms. Where the pieces start, in words of the stream, each as a command buffer of its own would.
+    bool cutIfDue(std::string* why);
+    void clockTo(uint64_t address);                     // the GPU's counter (19.2 MHz) written there as it comes by
+    std::vector<uint32_t> cuts_;
+    std::vector<std::pair<uint32_t, uint32_t>> runs_;   // what the submission runs of commands_: (offset in bytes, words)
+    uint32_t sinceCut_ = 0;
+    Piece workClock_;                                   // when the first dispatch began and the buffer ended
     bool ccuColorDirty_ = false;
     bool ccuDepthDirty_ = false;
     bool ucheDirty_ = false;
@@ -836,6 +848,9 @@ private:
     CommandQueue(Gpu& gpu, uint32_t id) : hold_(gpu), gpu_(gpu), id_(id) {}
     void submit(std::shared_ptr<CommandBuffer> cb);
     void waiter(const std::shared_ptr<bool>& orphaned);
+    void hand(std::shared_ptr<CommandBuffer> cb);        // to the GPU, piece by piece; each waits in the kernel for the last
+    void giveWay();                                     // until this program's other work has been quiet for a moment
+    void feeder();                                      // hands over what is in pieces, and what was committed behind it
     std::unique_ptr<Bo> takeCommandBo(size_t bytes, int* error);
 
     Gpu::QueueHold hold_;   // first: let go after every other member, the last of them to touch the Gpu
@@ -884,6 +899,21 @@ private:
     std::unordered_map<uint64_t, uint32_t> fetched_;   // (under lock_) noteFetched's, by kind
     std::condition_variable changed_;
     std::deque<std::shared_ptr<CommandBuffer>> inFlight_;
+    std::deque<std::shared_ptr<CommandBuffer>> feed_;    // (under lock_) what the feeder is to hand over, in order
+    bool feeding_ = false;                              // (under lock_) it is running
+    // how many dispatches make a piece of kPieceUs, by the last buffer that took long in one; 0: none has
+    std::atomic<uint32_t> cutEvery_{0};
+    static constexpr double kLongUs = 12000, kPieceUs = 5000;
+    // This program's command buffers on the GPU that are in one piece, and when the last of them was done (nanoseconds): a
+    // piece waits for them, and kQuietNs more for the next of a row that a processor makes one of the other's results, as
+    // the camera's viewfinder is; for kGiveWayNs at most, so that what is in pieces comes to its end whatever else goes on
+    static std::atomic<int32_t> whole_;
+    static std::atomic<int64_t> wholeDone_;
+    static constexpr int64_t kQuietNs = 3000000, kGiveWayNs = 40000000;
+public:
+    uint32_t cutEvery() const { return cutEvery_.load(std::memory_order_relaxed); }
+    void setCutEvery(uint32_t dispatches) { cutEvery_.store(dispatches, std::memory_order_relaxed); }   // (a test's)
+private:
     // (under lock_) command buffers whose wait timed out with the GPU neither finishing nor reset: it may still be
     // reading their memory, so they are held here for the queue's life -- never freed, never returned to a pool
     std::vector<std::shared_ptr<CommandBuffer>> quarantined_;

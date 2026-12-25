@@ -1,0 +1,362 @@
+/*
+ * How near each part of the camera's picture is, for Portrait. An iPhone's ISP finds it from two lenses that see the same
+ * thing, or from the dots its front camera throws. Here it is told from what is seen: a person is near, what is behind them is
+ * far. Vision's network for that (VNGeneratePersonSegmentationRequest, the fast one: the picture at 192x256) runs on the GPU
+ * for one picture after the other, each with the mask of the last to go by, which keeps it steady; a picture that comes
+ * while it is at work goes by. AppleCVAPhoto then finds the edge itself, hair by hair, by the picture's colours.
+ *
+ * So it is people that have a portrait, and pets or things do not, as on the iPhone SE and XR.
+ *
+ * The network is given a picture of our own, as small as it wants and upright: Vision and what it draws with hold on to each
+ * picture they are handed, and the camera's, of 2.5 MB with a copy of 7 for the GPU, filled the memory in a minute.
+ *
+ * Vision is loaded once Portrait is opened: the camera's daemon has no use for it before.
+ */
+#import <Foundation/Foundation.h>
+#include <dispatch/dispatch.h>
+#include <dlfcn.h>
+#include <math.h>
+#include <pthread.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "camera_depth.h"
+
+#define WIDE    256
+#define HIGH    256
+/*
+ * How near things are is 1 over their distance in metres. AppleCVAPhoto takes no number from 8192 on for a depth (4 in
+ * HAKIOS_DEPTH_UNIT: 25 cm), and all that is within 0.2 of what is focused on for sharp. The background is as if it were
+ * ten times as far off as the person, whatever it is.
+ */
+#define NEAREST 8000
+
+@interface NSObject (hakios_vision)
+- (id)initWithCVPixelBuffer:(CVPixelBufferRef)picture orientation:(uint32_t)orientation options:(NSDictionary *)options;
+- (BOOL)performRequests:(NSArray *)requests error:(NSError **)error;
+- (void)setQualityLevel:(NSUInteger)level;
+- (void)setOutputPixelFormat:(OSType)format;
+- (NSArray *)results;
+- (CVPixelBufferRef)pixelBuffer;
+@end
+
+static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+/* (under the lock) the newest mask, as it stands upright, and by how much the picture was turned for it */
+static uint8_t mask[HIGH][WIDE];
+static uint32_t mask_wide, mask_high;
+static int mask_turn;
+static bool somebody, at_work;
+static float subject[4];                /* the focus's window on them, in the mask */
+static unsigned session;                /* one more each time Portrait is over: what was asked for before counts no more */
+static unsigned number;                 /* the mask's: one more with each, and when it counts no more */
+
+/* Their head and shoulders: the upper third of the mask's weight, SUM / 3. Under the lock. */
+static void
+find_subject(uint64_t sum, bool afresh)
+{
+	uint64_t above = 0, along = 0, down = 0;
+
+	for (uint32_t y = 0; y < mask_high && above < sum / 3; y++) {
+		for (uint32_t x = 0; x < mask_wide; x++) {
+			above += mask[y][x];
+			along += (uint64_t)mask[y][x] * x;
+			down += (uint64_t)mask[y][x] * y;
+		}
+	}
+	const float x = (along / (float)above + 0.5f) / mask_wide, y = (down / (float)above + 0.5f) / mask_high;
+	/* (half as wide as that part would be if it were a square) */
+	const float half = fminf(0.12f, fmaxf(0.04f, sqrtf(above / 255.0f / (mask_wide * mask_high)) / 4));
+
+	if (afresh || fabsf(x - (subject[0] + subject[2]) / 2) > half / 2 || fabsf(y - (subject[1] + subject[3]) / 2) > half / 2) {
+		subject[0] = fmaxf(0, x - half);
+		subject[1] = fmaxf(0, y - half);
+		subject[2] = fminf(1, x + half);
+		subject[3] = fminf(1, y + half);
+	}
+}
+
+static void
+seen(CVPixelBufferRef made, int turn, unsigned asked)
+{
+	uint64_t sum = 0;
+
+	if (made == NULL || CVPixelBufferGetPixelFormatType(made) != kCVPixelFormatType_OneComponent8 ||
+	    CVPixelBufferLockBaseAddress(made, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) {
+		return;
+	}
+	const uint32_t wide = (uint32_t)MIN(CVPixelBufferGetWidth(made), WIDE), high = (uint32_t)MIN(CVPixelBufferGetHeight(made), HIGH);
+	const uint8_t *from = CVPixelBufferGetBaseAddress(made);
+	const size_t stride = CVPixelBufferGetBytesPerRow(made);
+
+	pthread_mutex_lock(&lock);
+	if (asked == session) {
+		for (uint32_t y = 0; y < high; y++) {
+			memcpy(mask[y], from + y * stride, wide);
+			for (uint32_t x = 0; x < wide; x++) {
+				sum += mask[y][x];
+			}
+		}
+		mask_wide = wide;
+		mask_high = high;
+		mask_turn = turn;
+		number++;
+		/* (a hundredth of the picture at least: less is a hand at the edge, or nothing) */
+		const bool before = somebody;
+		somebody = sum > (uint64_t)wide * high * 255 / 100;
+		if (somebody) {
+			find_subject(sum, !before);
+		}
+	}
+	pthread_mutex_unlock(&lock);
+	CVPixelBufferUnlockBaseAddress(made, kCVPixelBufferLock_ReadOnly);
+}
+
+/* Dots of the picture along and down each of the small one's, whose mean it is */
+#define DOTS    2
+
+/* PICTURE ('420f') turned to stand upright, as large as the network's: 192 along and 256 down, or the other way */
+static CVPixelBufferRef
+small_upright(CVPixelBufferRef picture, int turn)
+{
+	static CVPixelBufferRef made[2];                /* upright, lying */
+	const bool along = turn % 2 == 0;
+	const uint32_t wide = along ? 256 : 192, high = along ? 192 : 256;
+	const float w = CVPixelBufferGetWidth(picture), h = CVPixelBufferGetHeight(picture);
+
+	if (CVPixelBufferGetPixelFormatType(picture) != kCVPixelFormatType_420YpCbCr8BiPlanarFullRange) {
+		return NULL;
+	}
+	if (made[along] == NULL) {
+		(void)CVPixelBufferCreate(NULL, wide, high, kCVPixelFormatType_32BGRA,
+		    (CFDictionaryRef) @{ (id)kCVPixelBufferIOSurfacePropertiesKey : @{} }, &made[along]);
+	}
+	if (made[along] == NULL || CVPixelBufferLockBaseAddress(picture, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) {
+		return NULL;
+	}
+	CVPixelBufferLockBaseAddress(made[along], 0);
+	const uint8_t *luma = CVPixelBufferGetBaseAddressOfPlane(picture, 0), *chroma = CVPixelBufferGetBaseAddressOfPlane(picture, 1);
+	const size_t luma_row = CVPixelBufferGetBytesPerRowOfPlane(picture, 0), chroma_row = CVPixelBufferGetBytesPerRowOfPlane(picture, 1);
+	uint8_t *to = CVPixelBufferGetBaseAddress(made[along]);
+	const size_t row = CVPixelBufferGetBytesPerRow(made[along]);
+
+	for (uint32_t y = 0; y < high; y++) {
+		for (uint32_t x = 0; x < wide; x++) {
+			int32_t yy = 0, cb = 0, cr = 0;
+
+			for (int k = 0; k < DOTS * DOTS; k++) {
+				const float u = (x + (k % DOTS + 0.5f) / DOTS) / wide, v = (y + (k / DOTS + 0.5f) / DOTS) / high;
+				/* (as hakios_depth_subject() turns a place back) */
+				const float px = turn == 0 ? u : turn == 1 ? v : turn == 2 ? 1 - u : 1 - v;
+				const float py = turn == 0 ? v : turn == 1 ? 1 - u : turn == 2 ? 1 - v : u;
+				const uint32_t ix = (uint32_t)(px * (w - 1)), iy = (uint32_t)(py * (h - 1));
+				const uint8_t *c = chroma + iy / 2 * chroma_row + ix / 2 * 2;
+
+				yy += luma[iy * luma_row + ix];
+				cb += c[0];
+				cr += c[1];
+			}
+			/* (BT.601, full range; in 1/1024 of a DOTS * DOTS-th) */
+			cb -= 128 * DOTS * DOTS;
+			cr -= 128 * DOTS * DOTS;
+			const int32_t of = 1024 * DOTS * DOTS;
+			const int32_t blue = (1024 * yy + 1815 * cb) / of, green = (1024 * yy - 352 * cb - 731 * cr) / of,
+			    red = (1024 * yy + 1436 * cr) / of;
+			uint8_t *dot = to + y * row + 4 * x;
+
+			dot[0] = (uint8_t)(blue < 0 ? 0 : blue > 255 ? 255 : blue);
+			dot[1] = (uint8_t)(green < 0 ? 0 : green > 255 ? 255 : green);
+			dot[2] = (uint8_t)(red < 0 ? 0 : red > 255 ? 255 : red);
+			dot[3] = 255;
+		}
+	}
+	CVPixelBufferUnlockBaseAddress(made[along], 0);
+	CVPixelBufferUnlockBaseAddress(picture, kCVPixelBufferLock_ReadOnly);
+	return made[along];
+}
+
+static void
+look(CVPixelBufferRef picture, int turn, unsigned asked)
+{
+	static id request;
+	static Class handler;
+	static unsigned request_session;
+
+	@autoreleasepool {
+		if (handler == Nil) {
+			dlopen("/System/Library/Frameworks/Vision.framework/Vision", RTLD_LAZY);
+			handler = NSClassFromString(@"VNImageRequestHandler");
+		}
+		if (request == nil || request_session != asked) {
+			/* (a new one each time: it goes by the picture before) */
+			[request release];
+			request = [NSClassFromString(@"VNGeneratePersonSegmentationRequest") new];
+			[request setQualityLevel:2];
+			[request setOutputPixelFormat:kCVPixelFormatType_OneComponent8];
+			request_session = asked;
+		}
+		const uint64_t from = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+		CVPixelBufferRef upright = small_upright(picture, turn);
+		id one = upright != NULL ? [[handler alloc] initWithCVPixelBuffer:upright orientation:1 options:@{}] : nil;
+		NSError *error = nil;
+		const bool done = request != nil && one != nil && [one performRequests:@[ request ] error:&error];
+
+		if (done) {
+			seen([[[request results] firstObject] pixelBuffer], turn, asked);
+		}
+		static unsigned count, failed;
+		static uint64_t took;
+		count++;
+		failed += !done;
+		took += clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - from;
+		if (!done && failed == 1) {
+			hakios_camera_say("depth: Vision finds nobody: %s", error != nil ? error.description.UTF8String : "it is not there");
+		}
+		if (count == 100) {
+			hakios_camera_say("depth: 100 pictures looked at, %.1f ms each, %u failed; %s", took / 1e8, failed, somebody ? "somebody is there" :
+			    "nobody is there");
+			count = failed = 0;
+			took = 0;
+		}
+		[one release];
+	}
+}
+
+void
+hakios_depth_see(CVPixelBufferRef picture, int turn)
+{
+	static dispatch_queue_t queue;
+	static dispatch_once_t once;
+
+	dispatch_once(&once, ^{
+		queue = dispatch_queue_create("com.hakios.camera.depth", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL,
+		    QOS_CLASS_USER_INITIATED, 0));
+	});
+	pthread_mutex_lock(&lock);
+	const bool busy = at_work;
+	const unsigned asked = session;
+	at_work = true;
+	pthread_mutex_unlock(&lock);
+	if (busy) {
+		return;
+	}
+	CVPixelBufferRetain(picture);
+	dispatch_async(queue, ^{
+		look(picture, turn, asked);
+		CVPixelBufferRelease(picture);
+		pthread_mutex_lock(&lock);
+		at_work = false;
+		pthread_mutex_unlock(&lock);
+	});
+}
+
+bool
+hakios_depth_fill(CVPixelBufferRef map, float distance)
+{
+	const float near = fminf(NEAREST, 1 / fmaxf(0.1f, distance) / (float)HAKIOS_DEPTH_UNIT), far = near / 10;
+	const size_t width = CVPixelBufferGetWidth(map), height = CVPixelBufferGetHeight(map);
+
+	if (CVPixelBufferLockBaseAddress(map, 0) != kCVReturnSuccess) {
+		return false;
+	}
+	uint8_t *to = CVPixelBufferGetBaseAddress(map);
+	const size_t stride = CVPixelBufferGetBytesPerRow(map);
+
+	pthread_mutex_lock(&lock);
+	const bool there = somebody && mask_wide > 1 && mask_high > 1;
+	/* where the map's first dot is in the mask, and what a dot to the right and one down add, in 1/256 of the mask's */
+	const float w = there ? mask_wide - 1.001f : 0, h = there ? mask_high - 1.001f : 0;
+	const float x0 = mask_turn == 1 || mask_turn == 2 ? w : 0, y0 = mask_turn == 2 || mask_turn == 3 ? h : 0;
+	const float right_x = mask_turn == 0 ? w : mask_turn == 2 ? -w : 0, right_y = mask_turn == 1 ? h : mask_turn == 3 ? -h : 0;
+	const float down_x = mask_turn == 1 ? -w : mask_turn == 3 ? w : 0, down_y = mask_turn == 0 ? h : mask_turn == 2 ? -h : 0;
+
+	for (size_t y = 0; y < height; y++) {
+		uint16_t *line = (uint16_t *)(void *)(to + y * stride);
+		const float v = (y + 0.5f) / height;
+
+		for (size_t x = 0; x < width; x++) {
+			if (!there) {
+				line[x] = (uint16_t)far;
+				continue;
+			}
+			const float u = (x + 0.5f) / width, mx = x0 + right_x * u + down_x * v, my = y0 + right_y * u + down_y * v;
+			const uint32_t ix = (uint32_t)mx, iy = (uint32_t)my;
+			const float fx = mx - ix, fy = my - iy;
+			const float is = (mask[iy][ix] * (1 - fx) + mask[iy][ix + 1] * fx) * (1 - fy) +
+			    (mask[iy + 1][ix] * (1 - fx) + mask[iy + 1][ix + 1] * fx) * fy;
+
+			line[x] = (uint16_t)(far + (near - far) * is / 255);
+		}
+	}
+	pthread_mutex_unlock(&lock);
+	CVPixelBufferUnlockBaseAddress(map, 0);
+	return there;
+}
+
+unsigned
+hakios_depth_number(void)
+{
+	pthread_mutex_lock(&lock);
+	const unsigned now = number;
+	pthread_mutex_unlock(&lock);
+	return now;
+}
+
+bool
+hakios_depth_subject(float where[4])
+{
+	pthread_mutex_lock(&lock);
+	const bool there = somebody;
+	const float *s = subject;
+	/* (from the picture as it stands upright to the one it was turned from) */
+	const float turned[4][4] = { { s[0], s[1], s[2], s[3] }, { s[1], 1 - s[2], s[3], 1 - s[0] }, { 1 - s[2], 1 - s[3], 1 - s[0], 1 - s[1] },
+				     { 1 - s[3], s[0], 1 - s[1], s[2] } };
+	memcpy(where, turned[mask_turn & 3], sizeof(turned[0]));
+	pthread_mutex_unlock(&lock);
+	return there;
+}
+
+void
+hakios_depth_narrow(float window[4])
+{
+	/* (the picture's upper left to its lower right, in the mask as it stands upright) */
+	const float *w = window;
+
+	pthread_mutex_lock(&lock);
+	const float upright[4][4] = { { w[0], w[1], w[2], w[3] }, { 1 - w[3], w[0], 1 - w[1], w[2] }, { 1 - w[2], 1 - w[3], 1 - w[0], 1 - w[1] },
+				      { w[1], 1 - w[2], w[3], 1 - w[0] } };
+	const float *u = upright[mask_turn & 3];
+	const int x0 = MAX(0, (int)(u[0] * mask_wide)), x1 = MIN((int)mask_wide, (int)ceilf(u[2] * mask_wide));
+	const int y0 = MAX(0, (int)(u[1] * mask_high)), y1 = MIN((int)mask_high, (int)ceilf(u[3] * mask_high));
+	uint64_t all = 0, along = 0, down = 0;
+
+	for (int y = y0; somebody && y < y1; y++) {
+		for (int x = x0; x < x1; x++) {
+			all += mask[y][x];
+			along += (uint64_t)mask[y][x] * x;
+			down += (uint64_t)mask[y][x] * y;
+		}
+	}
+	const float part = x1 > x0 && y1 > y0 ? all / (255.0f * (x1 - x0) * (y1 - y0)) : 0;
+
+	if (part > 0.2f && part < 0.98f) {
+		/* a third of the window, about the middle of what of them is in it */
+		const float x = (along / (float)all + 0.5f) / mask_wide, y = (down / (float)all + 0.5f) / mask_high;
+		const float wide = (u[2] - u[0]) / 6, high = (u[3] - u[1]) / 6;
+		const float s[4] = { fmaxf(0, x - wide), fmaxf(0, y - high), fminf(1, x + wide), fminf(1, y + high) };
+		const float turned[4][4] = { { s[0], s[1], s[2], s[3] }, { s[1], 1 - s[2], s[3], 1 - s[0] },
+					     { 1 - s[2], 1 - s[3], 1 - s[0], 1 - s[1] }, { 1 - s[3], s[0], 1 - s[1], s[2] } };
+
+		memcpy(window, turned[mask_turn & 3], sizeof(turned[0]));
+	}
+	pthread_mutex_unlock(&lock);
+}
+
+void
+hakios_depth_over(void)
+{
+	pthread_mutex_lock(&lock);
+	session++;
+	number++;
+	somebody = false;
+	pthread_mutex_unlock(&lock);
+}

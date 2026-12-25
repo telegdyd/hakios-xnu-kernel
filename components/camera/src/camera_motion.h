@@ -16,4 +16,7 @@
  */
 CFDataRef hakios_motion_copy(int output, uint64_t from, uint64_t until, uint64_t later, bool whole);
 
+/* how a camera's picture is to be turned to stand upright, clockwise, in quarters, by how the phone is held as of the last copy */
+int hakios_motion_turn(bool front);
+
 #endif

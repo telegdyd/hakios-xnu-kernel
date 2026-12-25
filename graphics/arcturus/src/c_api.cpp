@@ -437,18 +437,25 @@ void arcturus_engine_kernel_threadgroup_size(arcturus_engine_kernel* k, unsigned
 }
 
 unsigned arcturus_engine_kernel_max_threads(arcturus_engine_kernel*) { return compute::kMaxLocalThreads; }
-unsigned arcturus_engine_kernel_execution_width(arcturus_engine_kernel* k) { return k->kernel->kernel.doubleThreadsize ? 128 : 64; }
+// 32, as on every Apple GPU, for a kernel that cannot tell: libraries size their threadgroups by it for kernels with 32
+// written into them (MetalPerformanceShaders' image pyramid left half of each level unwritten at 64). One that asks for
+// the width or works across its SIMD group is told what the hardware gives it.
+unsigned arcturus_engine_kernel_execution_width(arcturus_engine_kernel* k) {
+    if (!k->kernel->usesSimdGroup) return 32;
+    return k->kernel->kernel.doubleThreadsize ? 128 : 64;
+}
+unsigned arcturus_engine_kernel_free_axes(arcturus_engine_kernel* k) { return k->kernel->freeAxes; }
 unsigned arcturus_engine_kernel_threadgroup_memory(arcturus_engine_kernel* k) { return k->kernel->threadgroupBytes; }
 unsigned arcturus_engine_kernel_imageblock_data_size(arcturus_engine_kernel* k) { return k->kernel->imageblockDataSize; }
 
-arcturus_engine_buffer* arcturus_engine_buffer_new(arcturus_engine_device* d, uint64_t length) {
+static arcturus_engine_buffer* bufferOf(arcturus_engine_device* d, uint64_t length, bool zeroed) {
     std::string why;
     const uint64_t logical = length ? length : 1;
     if (logical > UINT64_MAX - 63) { failed("buffer length overflows its constant-load padding"); return nullptr; }
     // ir3 pushes constants in 64-byte ranges, even for a 16-byte float4 at the end of a larger buffer. Keep Metal's
     // logical length, but reserve a tail beyond it: rounding the logical length alone leaves an aligned buffer's
     // final binding with no padding. The backing is all 0 (newZeroedBuffer) and Gpu::newBo rounds it to whole pages.
-    auto b = newZeroedBuffer(*d->gpu, logical, &why, logical + 63);
+    auto b = zeroed ? newZeroedBuffer(*d->gpu, logical, &why, logical + 63) : newBuffer(*d->gpu, logical, &why, logical + 63);
     if (b == nullptr) {
         failed(why);
         return nullptr;
@@ -457,6 +464,10 @@ arcturus_engine_buffer* arcturus_engine_buffer_new(arcturus_engine_device* d, ui
     r->buffer = std::move(b);
     return r;
 }
+
+arcturus_engine_buffer* arcturus_engine_buffer_new(arcturus_engine_device* d, uint64_t length) { return bufferOf(d, length, true); }
+
+arcturus_engine_buffer* arcturus_engine_buffer_new_as_is(arcturus_engine_device* d, uint64_t length) { return bufferOf(d, length, false); }
 
 arcturus_engine_buffer* arcturus_engine_buffer_new_iosurface(arcturus_engine_device* d, unsigned surfaceId) {
     std::string why;
@@ -810,6 +821,8 @@ int arcturus_engine_texture_plan_bytes(unsigned type, unsigned pixelFormat, unsi
 uint64_t arcturus_engine_texture_allocated_bytes(arcturus_engine_texture* t) { return t->texture->buffer()->length(); }
 
 uint32_t arcturus_engine_surface_written(arcturus_engine_device* d, unsigned surfaceId) { return d->gpu->surfaceWritten(surfaceId); }
+
+int arcturus_engine_surfaces_trim(arcturus_engine_device* d) { return trimSurfaceBuffers(*d->gpu) ? 1 : 0; }
 
 arcturus_engine_kernel* arcturus_engine_kernel_ycbcr(arcturus_engine_device* d) {
     return arcturus_engine_kernel_compile_for_device(d, kernels::ycbcr_rgb_bc, kernels::ycbcr_rgb_bc_size, nullptr, 0);
@@ -1299,7 +1312,8 @@ int arcturus_engine_cb_dispatch2(arcturus_engine_cb* cb, arcturus_engine_kernel*
                               arcturus_engine_texture* const* textures, unsigned textureCount,
                               arcturus_engine_sampler* const* samplers, unsigned samplerCount) {
     syncAll(cb);
-    const uint32_t g[3] = {groups[0], groups[1], groups[2]}, t[3] = {threads[0], threads[1], threads[2]};
+    uint32_t g[3] = {groups[0], groups[1], groups[2]}, t[3] = {threads[0], threads[1], threads[2]};
+    if (k->kernel->freeAxes != 0 && k->kernel->kernel.localSizeVariable) compute::regroup(g, t, k->kernel->freeAxes);
     return dispatchWith(cb, k, t, buffers, offsets, count, textures, textureCount, samplers, samplerCount,
                         [&](const Bindings& b) { return cb->cb->dispatch(k->kernel->kernel, g, t, b); });
 }

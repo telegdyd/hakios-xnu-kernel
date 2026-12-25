@@ -61,21 +61,21 @@ $DYN -dynamiclib -install_name /hakios/lib/libhakios.dylib -framework CoreFounda
 "$RN/../tools/boards.py" gen --out "$O/boards" > /dev/null
 $DYN "${SB_DEFS[@]}" -DHAKIOS_POSTER_SWITCHER=1 -dynamiclib -install_name /hakios/lib/libhakios-sb.dylib -framework CoreFoundation -framework IOKit -lobjc -F"$SDK/System/Library/PrivateFrameworks" -weak_framework CMPhoto -o "$O/libhakios-sb.dylib" "$O/src/inject_sb.c" -I"$O/boards" "$RN/../components/statusbar/inject_statusbar.c" "$RN/userland/heic_vt.c"
 # Camera.app's preview given a size where AVFoundation leaves it none (components/camera/src/inject_camera_app.c)
-$DYN -dynamiclib -install_name /hakios/lib/libhakios-camapp.dylib -lobjc -o "$O/libhakios-camapp.dylib" "$RN/../components/camera/src/inject_camera_app.c"
+$DYN -dynamiclib -install_name /hakios/lib/libhakios-camapp.dylib -framework CoreFoundation -lobjc -o "$O/libhakios-camapp.dylib" "$RN/../components/camera/src/inject_camera_app.c"
 # (libhakios-statusbar.dylib, in every application, also names an uncaught exception on the console: darwin/userland/uncaught.c,
 # and has HEIC pictures decoded by VideoToolbox rather than its tile decoder, which fails here: darwin/userland/heic_vt.c --
 # in SpringBoard too, through libhakios-sb.dylib), and has CoreBluetooth's barrier wait 100 ms at most, not for ever for
 # a bluetoothd that does not answer (darwin/userland/cb_barrier.c: Settings stopped as it went to the background)
 # the App Store's SAP (Mescal) signature, made by sapd on the phone (tools/sapd), and the storefront it answers with
 # (components/apple-id/src/inject_mescal.m and inject_store.c; root26-darwin.sh injects them into the store daemons)
-$DYN -dynamiclib -install_name /hakios/lib/libhakios-mescal.dylib -framework Foundation -lobjc -fobjc-arc -o "$O/libhakios-mescal.dylib" "$RN/../components/apple-id/src/inject_mescal.m"
+$DYN -dynamiclib -install_name /hakios/lib/libhakios-mescal.dylib -framework Foundation -framework CoreGraphics -lobjc -fobjc-arc -o "$O/libhakios-mescal.dylib" "$RN/../components/apple-id/src/inject_mescal.m"
 # ... and the one keychain class Apple ID sign-in cannot store on a phone with no passcode
 # (components/apple-id/src/inject_kc.c, 16.5's: it needs the prefix's MSHookFunction)
 $DYN -O2 -fblocks -dynamiclib -install_name /hakios/lib/libhakios-kc.dylib -framework CoreFoundation \
 	-framework Security -lobjc -o "$O/libhakios-kc.dylib" "$RN/../components/apple-id/src/inject_kc.c"
 # StoreAMD + local Anisette + volumeStoreDownloadProduct shim for signed-in App Store downloads
 # (components/apple-id/src/inject_anisette.m; talks to on-device sapd at 127.0.0.1:8099)
-$DYN -dynamiclib -install_name /hakios/lib/libhakios-anisette.dylib -framework Foundation -lobjc -lz -fobjc-arc \
+$DYN -dynamiclib -install_name /hakios/lib/libhakios-anisette.dylib -framework Foundation -framework CoreGraphics -lobjc -lz -fobjc-arc \
 	-o "$O/libhakios-anisette.dylib" "$RN/../components/apple-id/src/inject_anisette.m"
 $DYN -fblocks -dynamiclib -install_name /hakios/lib/libhakios-store.dylib -framework CoreFoundation -lobjc -lc++abi -framework Foundation -o "$O/libhakios-store.dylib" "$RN/../components/apple-id/src/inject_store.c"
 # hactivation: inside mobileactivationd, make MobileGestalt read as a development-fused part so the daemon
@@ -137,8 +137,8 @@ $DYN -dynamiclib -install_name /hakios/lib/libhakios-backlight.dylib -framework 
 # components/camera/src/camera_device.c and camera_isp.c, with the iPhone 11's formats: HAKIOS_IOS27; iris_tiles.c puts
 # the photograph's HEIC tiles on the phone's video encoder where the kernel has /dev/hakios-iris)
 $DYN -O2 -DHAKIOS_IOS27 -dynamiclib -install_name /hakios/lib/libhakios-capture.dylib -framework CoreFoundation \
-	-framework CoreMedia -framework CoreVideo -framework IOSurface -lobjc -o "$O/libhakios-capture.dylib" \
-	"$RN/../components/camera/src/inject_capture.c" "$RN/../components/camera/src/camera_device.c" "$RN/../components/camera/src/camera_isp.c" "$RN/../components/camera/src/camera_merge.c" "$RN/../components/camera/src/camera_blend.c" "$RN/../components/camera/src/camera_motion.c" "$RN/../components/camera/src/camera_still.c" "$RN/../components/camera/src/iris_tiles.c" \
+	-framework CoreMedia -framework CoreVideo -framework IOSurface -framework Foundation -framework CoreGraphics -lobjc -o "$O/libhakios-capture.dylib" \
+	"$RN/../components/camera/src/inject_capture.c" "$RN/../components/camera/src/camera_device.c" "$RN/../components/camera/src/camera_isp.c" "$RN/../components/camera/src/camera_merge.c" "$RN/../components/camera/src/camera_blend.c" "$RN/../components/camera/src/camera_motion.c" "$RN/../components/camera/src/camera_still.c" "$RN/../components/camera/src/camera_scaler.c" "$RN/../components/camera/src/camera_depth.m" "$RN/../components/camera/src/iris_tiles.c" \
 	"$RN/../components/camera/src/hevc_encoder.c"
 # Iris2 hardware HEVC/H.264 decoder for VideoToolbox in videocodecd (/dev/hakios-iris)
 $DYN -O2 -DHAKIOS_IOS27 -dynamiclib -install_name /hakios/lib/libhakios-irisdec.dylib -framework CoreFoundation \

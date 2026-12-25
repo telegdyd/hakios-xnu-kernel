@@ -10,7 +10,7 @@
  * The software encoder stays the encoder. Its class (the CMBaseObject vtable's VTVideoEncoderClass) is
  * copied with separate movie and tile methods. prepareToEncodeTiles notes the session and its size, and encodeTile,
  * at the first tile of a 4032x3024 NV12 image, gives the whole image to Iris2 once, then answers each tile
- * from that stream with VTEncoderSessionEmitEncodedTile. Each tile's sample carries a format description
+ * from that stream with VTEncoderSessionEmitEncodedTile. One of 5712x4284 (108 tiles) goes to it in three such grids. Each tile's sample carries a format description
  * made from Iris2's own VPS/SPS/PPS. Anything else (other sizes, the 320x240 thumbnail, other formats,
  * an Iris2 failure at the image's first tile) goes to the software encoder, image by image.
  *
@@ -34,17 +34,22 @@
 #include <sys/ioctl.h>
 #include <unistd.h>
 #include "../../../userland/userland/src/board/iris.h"
+#include "camera_large.h"
 
 #define CLASS_BYTES     0xb0    /* VCPHEVC's VTVideoEncoderClass, version 3, through completeTiles */
 #define PREPARE_TILES   0x88
 #define ENCODE_TILE     0x98
-#define TILES_X         ((HAKIOS_IRIS_WIDTH + HAKIOS_IRIS_TILE - 1) / HAKIOS_IRIS_TILE)
-#define TILES_Y         ((HAKIOS_IRIS_HEIGHT + HAKIOS_IRIS_TILE - 1) / HAKIOS_IRIS_TILE)
-#define TILES           (TILES_X * TILES_Y)
+#define GRID_X          ((HAKIOS_IRIS_WIDTH + HAKIOS_IRIS_TILE - 1) / HAKIOS_IRIS_TILE)
+#define GRID_Y          ((HAKIOS_IRIS_HEIGHT + HAKIOS_IRIS_TILE - 1) / HAKIOS_IRIS_TILE)
+#define GRID            (GRID_X * GRID_Y)
+/* a photograph of 24 megapixels (camera_large.h): more tiles than Iris2's grid has, so it has them in several */
+#define LARGE_WIDTH     HAKIOS_STILL_LARGE_WIDTH
+#define LARGE_HEIGHT    HAKIOS_STILL_LARGE_HEIGHT
+#define TILES           (((LARGE_WIDTH + HAKIOS_IRIS_TILE - 1) / HAKIOS_IRIS_TILE) * ((LARGE_HEIGHT + HAKIOS_IRIS_TILE - 1) / HAKIOS_IRIS_TILE))
 #define SESSIONS        8
 #define ENCODER_MALFUNCTION (-12911) /* kVTVideoEncoderMalfunctionErr */
 
-_Static_assert(TILES + 1 == HAKIOS_IRIS_PACKETS, "Iris2 grid");
+_Static_assert(GRID + 1 == HAKIOS_IRIS_PACKETS, "Iris2 grid");
 
 typedef OSStatus (*prepare_fn)(void *, void *, uint64_t, uint64_t, CFTypeRef);
 typedef OSStatus (*encode_fn)(void *, void *, CVPixelBufferRef, uint64_t, uint64_t, CFDictionaryRef, uint32_t *);
@@ -61,8 +66,9 @@ struct vtable {
 struct session {
 	void *encoder, *session;
 	bool eligible;
-	CVPixelBufferRef image;         /* the 4032x3024 image whose tiles are being answered, retained */
+	CVPixelBufferRef image;         /* the image whose tiles are being answered, retained */
 	bool hardware;
+	unsigned width, height, tiles_x, tiles; /* of it */
 	unsigned emitted;
 	bool done[TILES];
 };
@@ -79,8 +85,8 @@ static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static struct session sessions[SESSIONS];
 static unsigned next_session;
 static uint8_t *stream;                 /* the last image's Annex B stream, HAKIOS_IRIS_OUTPUT_MAX */
-static struct hakios_iris_still still;
-static uint32_t offsets[HAKIOS_IRIS_PACKETS];
+static uint32_t header_bytes;           /* the parameter sets at its start */
+static struct { uint32_t at, bytes; } packets[TILES];  /* the image's tiles in it */
 static CMVideoFormatDescriptionRef format;
 static uint8_t format_header[256];
 static size_t format_header_bytes;
@@ -176,7 +182,7 @@ static bool
 make_format(CVPixelBufferRef pixels, uint32_t color)
 {
 	const uint8_t *header = stream;
-	size_t bytes = still.packet_bytes[0];
+	size_t bytes = header_bytes;
 
 	if (format != NULL && bytes == format_header_bytes && color == format_color &&
 	    memcmp(header, format_header, bytes) == 0) {
@@ -224,17 +230,50 @@ make_format(CVPixelBufferRef pixels, uint32_t color)
 	return true;
 }
 
+/*
+ * Tiles from `first' on of a larger image, a grid of them laid side by side: a tile knows nothing of its neighbours, so where
+ * it is in the grid does not matter. What the image has not is drawn on from its edge, as Iris2 has it of its own pictures.
+ */
+static void
+lay_grid(uint8_t *grid, unsigned first, const uint8_t *luma, size_t stride, const uint8_t *chroma, size_t stride_uv, unsigned width,
+    unsigned height)
+{
+	const unsigned across = GRID_X * HAKIOS_IRIS_TILE, tiles_x = (width + HAKIOS_IRIS_TILE - 1) / HAKIOS_IRIS_TILE;
+	uint8_t *grid_uv = grid + (size_t)across * GRID_Y * HAKIOS_IRIS_TILE;
+
+	for (unsigned i = 0; i < GRID; i++) {
+		const unsigned x = (first + i) % tiles_x * HAKIOS_IRIS_TILE, y = (first + i) / tiles_x * HAKIOS_IRIS_TILE;
+		const unsigned to_x = i % GRID_X * HAKIOS_IRIS_TILE, to_y = i / GRID_X * HAKIOS_IRIS_TILE;
+
+		if (y >= height) {
+			break;          /* (after the last: whatever was there) */
+		}
+		const unsigned have = width - x < HAKIOS_IRIS_TILE ? width - x : HAKIOS_IRIS_TILE;
+		for (unsigned plane = 0; plane < 2; plane++) {
+			for (unsigned row = 0; row < HAKIOS_IRIS_TILE >> plane; row++) {
+				const unsigned from = (y >> plane) + row < height >> plane ? (y >> plane) + row : (height >> plane) - 1;
+				const uint8_t *in = (plane ? chroma + from * stride_uv : luma + from * stride) + x;
+				uint8_t *out = (plane ? grid_uv : grid) + ((size_t)(to_y >> plane) + row) * across + to_x;
+
+				memcpy(out, in, have);
+				for (unsigned at = have; at < HAKIOS_IRIS_TILE; at++) {
+					out[at] = out[at - 1 - plane];
+				}
+			}
+		}
+	}
+}
+
 /* The whole image to Iris2. Called with the lock held. */
 static bool
-encode_image(CVPixelBufferRef pixels)
+encode_image(CVPixelBufferRef pixels, unsigned width, unsigned height)
 {
 	static int device = -1;
 	OSType type = CVPixelBufferGetPixelFormatType(pixels);
 	bool full = type == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange;
 
 	if ((!full && type != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange) ||
-	    CVPixelBufferGetPlaneCount(pixels) != 2 ||
-	    CVPixelBufferGetWidth(pixels) != HAKIOS_IRIS_WIDTH || CVPixelBufferGetHeight(pixels) != HAKIOS_IRIS_HEIGHT) {
+	    CVPixelBufferGetPlaneCount(pixels) != 2) {
 		say("hakios: iris2: software for a %zux%zu '%c%c%c%c' image\n", CVPixelBufferGetWidth(pixels),
 		    CVPixelBufferGetHeight(pixels), (char)(type >> 24), (char)(type >> 16), (char)(type >> 8), (char)type);
 		return false;
@@ -251,40 +290,72 @@ encode_image(CVPixelBufferRef pixels)
 	if (CVPixelBufferLockBaseAddress(pixels, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) {
 		return false;
 	}
-	memset(&still, 0, sizeof(still));
-	still.input = (uintptr_t)CVPixelBufferGetBaseAddressOfPlane(pixels, 0);
-	still.input_uv = (uintptr_t)CVPixelBufferGetBaseAddressOfPlane(pixels, 1);
-	still.stride = (uint32_t)CVPixelBufferGetBytesPerRowOfPlane(pixels, 0);
-	still.stride_uv = (uint32_t)CVPixelBufferGetBytesPerRowOfPlane(pixels, 1);
-	still.output = (uintptr_t)stream;
-	still.capacity = HAKIOS_IRIS_OUTPUT_MAX;
-	still.color_info = color;
-	uint64_t started = mach_absolute_time();
-	int result = ioctl(device, HAKIOS_IRIS_ENCODE_STILL, &still);
-	int error = errno;
-	uint64_t ended = mach_absolute_time();
+	const uint8_t *luma = CVPixelBufferGetBaseAddressOfPlane(pixels, 0), *chroma = CVPixelBufferGetBaseAddressOfPlane(pixels, 1);
+	const uint32_t stride = (uint32_t)CVPixelBufferGetBytesPerRowOfPlane(pixels, 0);
+	const uint32_t stride_uv = (uint32_t)CVPixelBufferGetBytesPerRowOfPlane(pixels, 1);
+	const uint64_t started = mach_absolute_time();
+	uint64_t on_iris = 0;
+	uint32_t total = 0;
+	bool made = true;
+
+	const bool large = width != HAKIOS_IRIS_WIDTH;
+	const unsigned tiles = ((width + HAKIOS_IRIS_TILE - 1) / HAKIOS_IRIS_TILE) * ((height + HAKIOS_IRIS_TILE - 1) / HAKIOS_IRIS_TILE);
+	const unsigned grid_w = GRID_X * HAKIOS_IRIS_TILE, grid_h = GRID_Y * HAKIOS_IRIS_TILE;
+	uint8_t *grid = large ? malloc((size_t)grid_w * grid_h * 3 / 2) : NULL;
+
+	made = !large || grid != NULL;
+	for (unsigned first = 0; made && first < tiles; first += GRID) {
+		struct hakios_iris_still still = {
+			.input = (uintptr_t)luma, .input_uv = (uintptr_t)chroma, .stride = stride, .stride_uv = stride_uv, .color_info = color,
+			.output = (uintptr_t)stream + total, .capacity = HAKIOS_IRIS_OUTPUT_MAX - total,
+		};
+
+		if (large) {
+			lay_grid(grid, first, luma, stride, chroma, stride_uv, width, height);
+			still.input = (uintptr_t)grid;
+			still.input_uv = (uintptr_t)grid + (size_t)grid_w * grid_h;
+			still.stride = still.stride_uv = grid_w;
+			still.size = grid_w | grid_h << 16;
+		}
+		if (ioctl(device, HAKIOS_IRIS_ENCODE_STILL, &still) != 0) {
+			say("hakios: iris2: software, the encode failed (%d)\n", errno);
+			made = false;
+			break;
+		}
+		on_iris += still.elapsed_us;
+		uint32_t at = 0;
+		for (unsigned i = 0; i < HAKIOS_IRIS_PACKETS; i++) {
+			if (still.packet_bytes[i] == 0 || still.packet_bytes[i] > still.bytes - at) {
+				say("hakios: iris2: software, packet %u is invalid\n", i);
+				made = false;
+				break;
+			}
+			if (i > 0 && first + i - 1 < tiles) {
+				packets[first + i - 1].at = total + at;
+				packets[first + i - 1].bytes = still.packet_bytes[i];
+			}
+			at += still.packet_bytes[i];
+		}
+		if (first == 0) {
+			header_bytes = still.packet_bytes[0];
+		} else if (made && (still.packet_bytes[0] != header_bytes || memcmp(stream, stream + total, header_bytes) != 0)) {
+			/* (one description is for all the picture's tiles) */
+			say("hakios: iris2: software, a grid of other parameter sets\n");
+			made = false;
+		}
+		made = made && at == still.bytes;
+		total += still.bytes;
+	}
+	free(grid);
 	CVPixelBufferUnlockBaseAddress(pixels, kCVPixelBufferLock_ReadOnly);
+	if (!made || !make_format(pixels, color)) {
+		return false;
+	}
 	mach_timebase_info_data_t base;
 	mach_timebase_info(&base);
-	unsigned ms = (unsigned)((ended - started) * base.numer / base.denom / 1000000);
-	if (result != 0) {
-		say("hakios: iris2: software, the encode failed (%d) after %u ms\n", error, ms);
-		return false;
-	}
-	uint32_t total = 0;
-	for (unsigned i = 0; i < HAKIOS_IRIS_PACKETS; i++) {
-		if (still.packet_bytes[i] == 0 || still.packet_bytes[i] > still.bytes - total) {
-			say("hakios: iris2: software, packet %u is invalid\n", i);
-			return false;
-		}
-		offsets[i] = total;
-		total += still.packet_bytes[i];
-	}
-	if (total != still.bytes || !make_format(pixels, color)) {
-		return false;
-	}
-	say("hakios: iris2: %u-byte stream in %u ms (%llu us on Iris2), colour %#x, strides %u/%u\n", total, ms,
-	    (unsigned long long)still.elapsed_us, color, still.stride, still.stride_uv);
+	say("hakios: iris2: %u-byte stream of %ux%u in %u ms (%llu us on Iris2), colour %#x, strides %u/%u\n", total, width, height,
+	    (unsigned)((mach_absolute_time() - started) * base.numer / base.denom / 1000000), (unsigned long long)on_iris, color,
+	    stride, stride_uv);
 	return true;
 }
 
@@ -796,8 +867,8 @@ wrapped_set_properties(void *encoder, CFDictionaryRef properties)
 static CMSampleBufferRef
 tile_sample(unsigned tile)
 {
-	const uint8_t *data = stream + offsets[tile + 1];
-	size_t bytes = still.packet_bytes[tile + 1];
+	const uint8_t *data = stream + packets[tile].at;
+	size_t bytes = packets[tile].bytes;
 	const uint8_t *units[16];
 	size_t lengths[16];
 	unsigned count = nal_units(data, bytes, units, lengths, 16);
@@ -827,12 +898,12 @@ tile_sample(unsigned tile)
 
 /* The valid part of tile t in the image: where it starts and how much of it the image covers. */
 static void
-tile_area(unsigned t, unsigned *x, unsigned *y, unsigned *width, unsigned *height)
+tile_area(const struct session *s, unsigned t, unsigned *x, unsigned *y, unsigned *width, unsigned *height)
 {
-	*x = t % TILES_X * HAKIOS_IRIS_TILE;
-	*y = t / TILES_X * HAKIOS_IRIS_TILE;
-	*width = HAKIOS_IRIS_WIDTH - *x < HAKIOS_IRIS_TILE ? HAKIOS_IRIS_WIDTH - *x : HAKIOS_IRIS_TILE;
-	*height = HAKIOS_IRIS_HEIGHT - *y < HAKIOS_IRIS_TILE ? HAKIOS_IRIS_HEIGHT - *y : HAKIOS_IRIS_TILE;
+	*x = t % s->tiles_x * HAKIOS_IRIS_TILE;
+	*y = t / s->tiles_x * HAKIOS_IRIS_TILE;
+	*width = s->width - *x < HAKIOS_IRIS_TILE ? s->width - *x : HAKIOS_IRIS_TILE;
+	*height = s->height - *y < HAKIOS_IRIS_TILE ? s->height - *y : HAKIOS_IRIS_TILE;
 }
 
 static bool
@@ -870,9 +941,9 @@ find_padded_tile(struct session *s, CVPixelBufferRef tile)
 			small[p] = CVPixelBufferGetBaseAddressOfPlane(tile, p);
 			small_stride[p] = CVPixelBufferGetBytesPerRowOfPlane(tile, p);
 		}
-		for (unsigned t = 0; t < TILES && found < 0; t++) {
+		for (unsigned t = 0; t < s->tiles && found < 0; t++) {
 			unsigned x, y, width, height;
-			tile_area(t, &x, &y, &width, &height);
+			tile_area(s, t, &x, &y, &width, &height);
 			if (s->done[t] || (width == HAKIOS_IRIS_TILE && height == HAKIOS_IRIS_TILE)) {
 				continue;
 			}
@@ -925,16 +996,21 @@ wrapped_encode(void *encoder, void *request, CVPixelBufferRef pixels, uint64_t o
 		    (unsigned long long)((mach_absolute_time() - started) * base.numer / base.denom / 1000), (int)status);
 		return status;
 	}
-	bool whole = CVPixelBufferGetWidth(pixels) == HAKIOS_IRIS_WIDTH && CVPixelBufferGetHeight(pixels) == HAKIOS_IRIS_HEIGHT;
+	const size_t across = CVPixelBufferGetWidth(pixels), down = CVPixelBufferGetHeight(pixels);
+	bool whole = (across == HAKIOS_IRIS_WIDTH && down == HAKIOS_IRIS_HEIGHT) || (across == LARGE_WIDTH && down == LARGE_HEIGHT);
 	if (whole && pixels != s->image) {
 		end_image(s);
 		s->image = (CVPixelBufferRef)CFRetain(pixels);
-		s->hardware = encode_image(pixels);
+		s->width = (unsigned)across;
+		s->height = (unsigned)down;
+		s->tiles_x = (s->width + HAKIOS_IRIS_TILE - 1) / HAKIOS_IRIS_TILE;
+		s->tiles = s->tiles_x * ((s->height + HAKIOS_IRIS_TILE - 1) / HAKIOS_IRIS_TILE);
+		s->hardware = encode_image(pixels, s->width, s->height);
 	}
 	if (s->hardware && pixels == s->image) {
 		/* A tile inside the image. */
-		unsigned t = y / HAKIOS_IRIS_TILE * TILES_X + x / HAKIOS_IRIS_TILE;
-		if (x % HAKIOS_IRIS_TILE == 0 && y % HAKIOS_IRIS_TILE == 0 && x < HAKIOS_IRIS_WIDTH && y < HAKIOS_IRIS_HEIGHT &&
+		unsigned t = y / HAKIOS_IRIS_TILE * s->tiles_x + x / HAKIOS_IRIS_TILE;
+		if (x % HAKIOS_IRIS_TILE == 0 && y % HAKIOS_IRIS_TILE == 0 && x < s->width && y < s->height &&
 		    width == HAKIOS_IRIS_TILE && height == HAKIOS_IRIS_TILE && !s->done[t]) {
 			tile = (int)t;
 		}
@@ -952,8 +1028,8 @@ wrapped_encode(void *encoder, void *request, CVPixelBufferRef pixels, uint64_t o
 	}
 	CMSampleBufferRef sample = tile_sample((unsigned)tile);
 	s->done[tile] = true;
-	if (++s->emitted == TILES) {
-		say("hakios: iris2: all %u tiles of image %p from Iris2\n", TILES, (void *)s->image);
+	if (++s->emitted == s->tiles) {
+		say("hakios: iris2: all %u tiles of image %p from Iris2\n", s->tiles, (void *)s->image);
 		end_image(s);
 	}
 	void *session = s->session;

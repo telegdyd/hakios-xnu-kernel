@@ -215,3 +215,71 @@ nv12_scale(const struct nv12_part *from, uint8_t *luma, uint8_t *chroma, size_t 
 	free(at);
 	return !s.failed;
 }
+
+struct laying {
+	const struct nv12_part *part;
+	const struct nv12_seam *at;
+	uint8_t         *luma, *chroma;
+	size_t          stride;
+	uint32_t        width, height;
+};
+
+/* how much of a part is there at `at', of 256, coming in from `from' on over `soft' */
+static uint32_t
+coming(uint32_t at, uint32_t from, uint32_t soft)
+{
+	return at < from ? 0 : from == 0 || at - from >= soft ? 256 : (at - from) * 256 / soft;
+}
+
+static void
+nv12_lay_piece(void *context, size_t piece)
+{
+	const struct laying *l = context;
+	const struct nv12_seam *at = l->at;
+	const uint32_t rows = l->height / 2;
+
+	/* (pairs of lines: two of luma and their one of chroma) */
+	for (uint32_t pair = (uint32_t)(rows * piece / PIECES); pair < rows * (piece + 1) / PIECES; pair++) {
+		for (unsigned line = 0; line < 3; line++) {
+			const uint32_t y = pair * 2 + (line == 1);
+			const int64_t row = (int64_t)y - at->y;
+			const uint32_t down = coming(y, at->top, at->soft);
+
+			if (row < 0 || row >= l->part->height || down == 0) {
+				continue;
+			}
+			const uint8_t *in = line == 2 ? l->part->chroma + (size_t)row / 2 * l->part->stride : l->part->luma + (size_t)row * l->part->stride;
+			uint8_t *out = line == 2 ? l->chroma + (size_t)pair * l->stride : l->luma + (size_t)y * l->stride;
+			const int64_t first = at->x > (int64_t)at->left ? at->x : at->left;
+			const int64_t end = (int64_t)at->x + l->part->width < l->width ? (int64_t)at->x + l->part->width : l->width;
+			int64_t x = first;
+
+			for (; x < end; x++) {
+				const uint32_t a = coming((uint32_t)(line == 2 ? x & ~1ll : x), at->left, at->soft) * down;
+
+				if (a == 256 * 256) {
+					break;
+				}
+				out[x] = (uint8_t)((out[x] * (65536 - a) + in[x - at->x] * a + 32768) >> 16);
+				if (down < 256 && x - (int64_t)at->left >= at->soft) {
+					/* (the rest of the line all alike) */
+					for (x++; x < end; x++) {
+						out[x] = (uint8_t)((out[x] * (256 - down) + in[x - at->x] * down + 128) >> 8);
+					}
+				}
+			}
+			if (x < end) {
+				memcpy(out + x, in + (x - at->x), (size_t)(end - x));
+			}
+		}
+	}
+}
+
+void
+nv12_lay(const struct nv12_part *part, const struct nv12_seam *at, uint8_t *luma, uint8_t *chroma, size_t stride, uint32_t width,
+    uint32_t height, merge_each each)
+{
+	struct laying l = { part, at, luma, chroma, stride, width, height };
+
+	each(PIECES, &l, nv12_lay_piece);
+}

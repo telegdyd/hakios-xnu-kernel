@@ -554,10 +554,78 @@ hdr_video(void)
 	say("hakios: %s: HDR video offered\n", getprogname());
 }
 
+/*
+ * Photographs of 24 megapixels ("HEIF 24", as Camera counts them 2, 12 megapixels being 1): the main camera's frames made one
+ * finer than any (camera_large.h), and an iPhone 11 has none. Camera and its page in Settings offer the sizes these tables say,
+ * by Camera's mode, and the choice at the top of the screen where "Resolution Control" is on: it is, until somebody turns it
+ * off. An iPhone that has them takes them unless it is told otherwise, and so does this.
+ */
+#define PHOTO_12MP 1
+#define PHOTO_24MP 2
+static CFDictionaryRef photo_sizes, photo_size;
+
+static CFDictionaryRef
+photo_sizes_of(__unused id self, __unused SEL selector)
+{
+	return photo_sizes;
+}
+
+static CFDictionaryRef
+photo_size_of(__unused id self, __unused SEL selector)
+{
+	return photo_size;
+}
+
+static void
+photo_24mp(void)
+{
+	static bool done;
+	char cams[128] = "";
+	size_t cams_len = sizeof(cams);
+	Class capabilities = done ? Nil : objc_getClass("CAMCaptureCapabilities");
+	Method sizes = class_getInstanceMethod(capabilities, sel_registerName("_backCameraSupportedCompressedResolutionsByMode"));
+	Method size = class_getInstanceMethod(capabilities, sel_registerName("_backCameraDefaultCompressedResolutionByMode"));
+
+	if (capabilities == Nil || sysctlbyname("kern.hakios.cameras", cams, &cams_len, NULL, 0) != 0 || strstr(cams, "imx789") == NULL) {
+		return;
+	}
+	done = true;
+	if (sizes == NULL || size == NULL) {
+		say("hakios: %s: the sizes of photographs are the identity's\n", getprogname());
+		return;
+	}
+	const long photo = 0, is[] = { PHOTO_12MP, PHOTO_24MP };
+	const void *mode = CFNumberCreate(NULL, kCFNumberLongType, &photo);
+	const void *each[] = { CFNumberCreate(NULL, kCFNumberLongType, &is[0]), CFNumberCreate(NULL, kCFNumberLongType, &is[1]) };
+	const void *both = CFArrayCreate(NULL, each, 2, &kCFTypeArrayCallBacks);
+
+	photo_sizes = CFDictionaryCreate(NULL, &mode, &both, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+	photo_size = CFDictionaryCreate(NULL, &mode, &each[1], 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+	method_setImplementation(sizes, (IMP)photo_sizes_of);
+	method_setImplementation(size, (IMP)photo_size_of);
+
+	/* (what nobody has chosen yet: the size, the one Settings has, and the choice on the screen) */
+	const CFStringRef domain = CFSTR("com.apple.camera"), choices[] = { CFSTR("CAMUserPreferencesDesiredPhotoResolution"),
+		CFSTR("CAMUserPreferenceMaximumHEICPhotoResolution"), CFSTR("CAMUserPreferenceEnablePhotoFormatControl") };
+	const CFTypeRef first[] = { each[1], each[1], kCFBooleanTrue };
+	for (unsigned i = 0; i < sizeof(choices) / sizeof(choices[0]); i++) {
+		CFTypeRef set = CFPreferencesCopyAppValue(choices[i], domain);
+
+		if (set == NULL) {
+			CFPreferencesSetAppValue(choices[i], first[i], domain);
+		} else {
+			CFRelease(set);
+		}
+	}
+	(void)CFPreferencesAppSynchronize(domain);
+	say("hakios: %s: 24-megapixel photographs offered\n", getprogname());
+}
+
 static void
 image_added(__unused const struct mach_header *header, __unused intptr_t slide)
 {
 	hdr_video();
+	photo_24mp();
 }
 
 __attribute__((constructor))
@@ -593,6 +661,7 @@ camera_app_init(void)
 				hook_zoom_most();
 			}
 			hdr_video();
+			photo_24mp();
 		}
 	}
 	hook_mode_loupe(layer);

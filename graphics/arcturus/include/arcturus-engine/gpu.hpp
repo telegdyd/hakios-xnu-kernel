@@ -276,7 +276,7 @@ private:
         void* cpu;
         int64_t freedNs;
     };
-    static constexpr uint64_t kCacheBytes = 48ull << 20;      // all of them together at most
+    static constexpr uint64_t kCacheBytes = 96ull << 20;      // all of them together at most (Portrait's blur: 70)
     static constexpr uint64_t kCacheLargest = 16ull << 20;    // one larger is freed at once
     static constexpr int64_t kCacheKeepNs = 1000000000;       // one not taken again within a second is freed
     std::mutex cacheLock_;

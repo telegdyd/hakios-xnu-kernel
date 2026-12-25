@@ -76,6 +76,8 @@ uint64_t arcturus_engine_gpu_id(arcturus_engine_device *device);
 int arcturus_engine_has_compiler(void);
 
 arcturus_engine_buffer *arcturus_engine_buffer_new(arcturus_engine_device *device, uint64_t length);
+/* ... with whatever this program had in that memory before: a heap's */
+arcturus_engine_buffer *arcturus_engine_buffer_new_as_is(arcturus_engine_device *device, uint64_t length);
 /* -newBufferWithIOSurface: -- a buffer that is IOSurface SURFACE_ID's memory, every plane of it (the kernel's surface buffer,
  * as arcturus_engine_texture_new_iosurface has it). NULL with the reason. */
 arcturus_engine_buffer *arcturus_engine_buffer_new_iosurface(arcturus_engine_device *device, unsigned surface_id);
@@ -152,6 +154,8 @@ void arcturus_engine_kernel_threadgroup_size(arcturus_engine_kernel *kernel, uns
 /* MTLComputePipelineState's numbers: the most threads a threadgroup may have, and a SIMD group's width */
 unsigned arcturus_engine_kernel_max_threads(arcturus_engine_kernel *kernel);
 unsigned arcturus_engine_kernel_execution_width(arcturus_engine_kernel *kernel);
+/* the axes (1 x, 2 y, 4 z) along which its dispatches are cut into threadgroups as suits the GPU: it cannot tell */
+unsigned arcturus_engine_kernel_free_axes(arcturus_engine_kernel *kernel);
 unsigned arcturus_engine_kernel_threadgroup_memory(arcturus_engine_kernel *kernel);   /* bytes it declares statically */
 unsigned arcturus_engine_kernel_imageblock_data_size(arcturus_engine_kernel *kernel);   /* bytes an element of its explicit imageblock; 0 none */
 
@@ -219,6 +223,8 @@ uint64_t arcturus_engine_texture_allocated_bytes(arcturus_engine_texture *textur
 /* the last GPU submission of any program that wrote IOSurface SURFACE_ID's pixels, 0 for none: what moves when the GPU
  * writes a surface, as its seed (which a lock moves) does not */
 uint32_t arcturus_engine_surface_written(arcturus_engine_device *device, unsigned surface_id);
+/* the surfaces kept open for a program that wraps many a moment, those it has not wrapped for a second let go; 1: some are left */
+int arcturus_engine_surfaces_trim(arcturus_engine_device *device);
 /* our own kernel (tools/kernels/ycbcr_rgb.ll) that writes texture 2 (RGBA) from the luma plane at texture 0 (R8) and the
  * chroma plane at half its size at texture 1 (RG8) by the three rows of four floats in buffer 0 (Y, Cb, Cr, one);
  * NULL with the reason. The caller's to free. */

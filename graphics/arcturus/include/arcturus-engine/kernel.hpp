@@ -183,6 +183,7 @@ struct Kernel {
     // The constant buffer UBO n is: [[buffer(uboBuffer[n] - 1)]], or n itself where it is 0. A compute kernel's are
     // numbered without gaps (compiler.cpp: packUbos).
     uint8_t uboBuffer[32] = {};
+    bool bindlessTex = false;    // it reads device buffers as textures, by the descriptors of its IBO table (compiler.cpp: readOnlyBuffers)
     uint32_t bufferOfUbo(uint32_t n) const { return n < 32 && uboBuffer[n] != 0 ? uboBuffer[n] - 1u : n; }
 };
 
