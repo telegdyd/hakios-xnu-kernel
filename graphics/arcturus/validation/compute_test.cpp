@@ -1448,3 +1448,40 @@ TEST(a_grid_is_cut_into_compact_threadgroups) {
         std::printf("       %ux%ux%u of %ux%ux%u: %ux%ux%u of %ux%ux%u, %u waves for %u\n", c.g[0], c.g[1], c.g[2], c.t[0], c.t[1], c.t[2], g[0], g[1], g[2], t[0], t[1], t[2], now, was);
     }
 }
+
+// kernels for long: handed over in pieces, each one the state of its own, in order, before what is committed behind them
+TEST(a_long_row_of_dispatches_is_handed_over_in_pieces) {
+    Rig r;
+    auto out = buffer(r, 4096, 0xcccccccc);
+    uint32_t c[4] = {0x5678, 0, 0, 0};
+    std::vector<int> order;
+    std::mutex m;
+    auto run = [&](int dispatches, int number) {
+        auto cb = r.queue->commandBuffer();
+        for (int i = 0; i < dispatches; i++) CHECK(cb->dispatch(kernels::fill_id, kGroups16, nullptr, {Binding{out.get(), 0}}, c));
+        cb->addCompletedHandler([&, number](CommandBuffer&) {
+            std::lock_guard<std::mutex> g(m);
+            order.push_back(number);
+        });
+        cb->commit();
+        return cb;
+    };
+    run(10, 0)->waitUntilCompleted();
+    const FakeGpu::Stats before = r.fake->stats();
+    CHECK_EQ(before.dispatches, 10u);
+    CHECK_EQ(before.submits, 1u);
+    r.queue->setCutEvery(3);
+    std::vector<std::shared_ptr<CommandBuffer>> all = {run(10, 1), run(1, 2), run(7, 3), run(3, 4)};
+    for (auto& cb : all) {
+        cb->waitUntilCompleted();
+        CHECK(cb->status() == CommandBuffer::kCompleted);
+        CHECK(cb->error().empty());
+    }
+    const FakeGpu::Stats after = r.fake->stats();
+    CHECK_EQ(after.faults, 0u);
+    CHECK_EQ(after.dispatches, 31u);
+    CHECK_EQ(after.submits - before.submits, 4u + 1u + 3u + 1u);
+    CHECK_EQ(order.size(), size_t(5));
+    for (int i = 0; i < int(order.size()); i++) CHECK_EQ(order[i], i);
+    CHECK(allWords(*out, 0xcccccccc));
+}

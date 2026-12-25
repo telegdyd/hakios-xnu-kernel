@@ -811,7 +811,7 @@ bool CommandBuffer::dispatchAny(const Kernel& k, const uint32_t* groups, const B
     std::string why;
     const bool cheap = cheapBreaks() && options.prelude && options.tpState && options.invalidateCmd && options.invalidate &&
                        options.tail && options.tailRbDone && options.tailCacheFlush && !options.tailTimestampBit && options.postWfi;
-    if (cheap && !ensureHwInit(&why)) {
+    if (cheap && (!cutIfDue(&why) || !ensureHwInit(&why))) {
         return fail(why);
     }
     const uint64_t program = programAddress(k, &why);

@@ -857,6 +857,33 @@ bool CommandBuffer::ensureHwInit(std::string* why) {
     return true;
 }
 
+void CommandBuffer::clockTo(uint64_t at) {
+    const uint32_t w[3] = {a6xx::CP_REG_TO_MEM_0_REG(0x0980) | a6xx::CP_REG_TO_MEM_0_CNT(2) | a6xx::CP_REG_TO_MEM_0_64B, uint32_t(at),
+                           uint32_t(at >> 32)};
+    stream_.packet(a6xx::CP_REG_TO_MEM, w, 3);
+}
+
+bool CommandBuffer::cutIfDue(std::string* why) {
+    if (counts_.dispatches == 0 && counts_.draws == 0 && counts_.passes == 0 && workClock_.buffer == nullptr) {
+        if (!piece(64, &workClock_, why)) return false;
+        memset(workClock_.contents(), 0, 16);
+        clockTo(workClock_.gpuAddress());
+    }
+    const uint32_t every = queue_.cutEvery();
+    if (every == 0 || counts_.draws != 0 || counts_.passes != 0 || ++sinceCut_ <= every || !hwInited_) return true;
+    // (as a submission ends, and the next dispatch writes what one begins with)
+    uint32_t flags = kFlushUche | kFlushWfi;
+    if (ccuColorDirty_ || drawsNeedEndCcu_) flags |= kFlushCcuColor;
+    if (ccuDepthDirty_ || drawsNeedEndDepth_) flags |= kFlushCcuDepth;
+    if (!emitFlush(flags, why)) return false;
+    stream_.waitMemWrites();
+    stream_.waitForIdle();
+    cuts_.push_back(uint32_t(stream_.words().size()));
+    sinceCut_ = 1;
+    hwInited_ = false;
+    return true;
+}
+
 uint64_t CommandBuffer::flushScratchAddress(std::string* why) {
     if (flushScratch_ == 0) {
         Piece p;
@@ -1364,6 +1391,10 @@ void CommandQueue::submit(std::shared_ptr<CommandBuffer> cb) {
     // every command buffer ends with the GPU idle: what Metal's completion promises, that the work is done
     cb->stream_.waitMemWrites();
     cb->stream_.waitForIdle();
+    if (cb->workClock_.buffer != nullptr) {
+        cb->clockTo(cb->workClock_.gpuAddress() + 8);
+        cb->use(*cb->workClock_.buffer, true);
+    }
     const std::vector<uint32_t>& w = cb->stream_.words();
     if (cb->namePasses_ && cb->stream_.gen7()) {
         auto& s = cb->sync_;
@@ -1388,14 +1419,33 @@ void CommandQueue::submit(std::shared_ptr<CommandBuffer> cb) {
     // the stream as runs the GPU's IB_SIZE can count, cut between packets: one IB1 a run, run in order (a stream of
     // more than 2^20 words -- some thousands of draws in one command buffer -- was handed over as one, and the command
     // processor ran its size modulo 2^20)
-    std::vector<std::pair<uint32_t, uint32_t>> runs = pm4::ibRuns(w);
-    if (runs.size() > Gpu::kMaxSubmitCmds) {
+    std::vector<std::pair<uint32_t, uint32_t>> runs;
+    if (cb->cuts_.empty()) {
+        runs = pm4::ibRuns(w);
+    } else {
+        // (one run a piece, unless a piece is longer than a run can be: then all of it in one submission, as ever)
+        uint32_t from = 0;
+        for (uint32_t at : cb->cuts_) {
+            runs.emplace_back(from, at - from);
+            from = at;
+        }
+        runs.emplace_back(from, uint32_t(w.size()) - from);
+        for (const auto& r : runs) {
+            if (r.second > pm4::kMaxIbWords) {
+                cb->cuts_.clear();
+                runs = pm4::ibRuns(w);
+                break;
+            }
+        }
+    }
+    if (cb->cuts_.empty() && runs.size() > Gpu::kMaxSubmitCmds) {
         cb->error_ = "a command stream of " + std::to_string(w.size()) + " words: more than the " + std::to_string(Gpu::kMaxSubmitCmds) +
                      " indirect buffers of " + std::to_string(pm4::kMaxIbWords) + " words one submission takes";
         cb->finish(CommandBuffer::kError);
         return;
     }
     for (auto& r : runs) r.first *= 4;   // (in bytes into the command buffer's memory)
+    cb->runs_ = std::move(runs);
     int error = 0;
     cb->commands_ = takeCommandBo(4 * w.size(), &error);
     if (cb->commands_ == nullptr) {
@@ -1409,8 +1459,49 @@ void CommandQueue::submit(std::shared_ptr<CommandBuffer> cb) {
     // (its words are in the GPU's buffer now: the memory goes to the next command buffer, a few kept at most)
     if (spareStreams_.size() < kSpareStreams) spareStreams_.push_back(cb->stream_.release());
     cb->status_ = CommandBuffer::kCommitted;
+    if (!cb->cuts_.empty() || feeding_) {
+        // in pieces, each handed over once the last is done: not on the thread that commits, which goes on at once
+        feed_.push_back(std::move(cb));
+        if (!feeding_) {
+            feeding_ = true;
+            g.unlock();
+            std::thread([q = shared_from_this()] { q->feeder(); }).detach();
+        }
+        return;
+    }
+    g.unlock();
+    hand(std::move(cb));
+}
+
+void CommandQueue::feeder() {
+#if defined(__APPLE__)
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
+#endif
+    std::unique_lock<std::mutex> g(lock_);
+    while (!feed_.empty()) {
+        std::shared_ptr<CommandBuffer> cb = std::move(feed_.front());
+        feed_.pop_front();
+        g.unlock();
+        hand(std::move(cb));
+        g.lock();
+    }
+    feeding_ = false;
+}
+
+void CommandQueue::hand(std::shared_ptr<CommandBuffer> cb) {
+    int e = 0;
+    const size_t last = cb->cuts_.size();
     cb->faultsAtCommit_ = gKernelTrim.load(std::memory_order_relaxed) ? gpu_.faultsSeen() : gpu_.faults();
-    int e = gpu_.submit(id_, *cb->commands_, runs, cb->uses_, &cb->fence_);
+    for (size_t i = 0; i < last && e == 0; i++) {
+        // (the lock let go between them: the queue is asked other things meanwhile, and whoever commits waits for none of it)
+        e = gpu_.submit(id_, *cb->commands_, {cb->runs_[i]}, cb->uses_, &cb->fence_);
+    }
+    if (e != 0 && cb->fence_ != 0) (void)gpu_.wait(id_, cb->fence_, kPatienceNs);   // (the pieces before the refused one run out of its memory)
+    std::unique_lock<std::mutex> g(lock_);  // the fences of one queue are handed out in commit order
+    if (e == 0) {
+        e = last != 0 ? gpu_.submit(id_, *cb->commands_, {cb->runs_[last]}, cb->uses_, &cb->fence_)
+                      : gpu_.submit(id_, *cb->commands_, cb->runs_, cb->uses_, &cb->fence_);
+    }
     if (e != 0) {
         cb->error_ = std::string("the driver refused the submission: ") + strerror(e);
         idle_.push_back(std::move(cb->commands_));
@@ -1460,6 +1551,11 @@ void CommandQueue::waiter(const std::shared_ptr<bool>& orphaned) {
                                    "kernel waits for nothing again in this run";
         } else if (e != 0) {
             cb->error_ = std::string("waiting for it failed: ") + strerror(e);
+        } else if (cb->workClock_.buffer != nullptr && cb->cuts_.empty() && cb->counts_.draws == 0 && cb->counts_.dispatches > 1) {
+            uint64_t t[2];
+            memcpy(t, cb->workClock_.contents(), sizeof(t));
+            const double us = t[1] > t[0] && t[0] != 0 ? double(t[1] - t[0]) / 19.2 : 0;
+            if (us > kLongUs) setCutEvery(std::max(1u, uint32_t(cb->counts_.dispatches * kPieceUs / us)));
         }
         // a timeout with no reset means the GPU is still able to be running this submission: its command BO, slabs and
         // stamp buffers must not be reused or freed under it
