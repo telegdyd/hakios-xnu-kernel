@@ -5457,6 +5457,34 @@ hm_compress_rt_ok(void)
 	return fromFile >= 0 ? (fromFile != 0) : on;
 }
 
+/* D2 opt-in (A730 supports_ibo_ubwc): private compute-written 8-bit textures (boot-arg metal_ubwc_ibo=1 or
+ * /private/var/tmp/hakios-ubwc-ibo). Off by default until verified with exact-pixel tests. */
+static BOOL
+hm_compress_ibo_ok(void)
+{
+	static int on = -1;
+	static double lastLook = -1;
+	static int fromFile = -1;
+
+	if (on < 0) {
+		on = hm_boot_arg_set("metal_ubwc_ibo=1");
+	}
+	if (hm_now() - lastLook >= 0.5) {
+		lastLook = hm_now();
+		FILE *f = fopen("/private/var/tmp/hakios-ubwc-ibo", "r");
+		int v = -1;
+		if (f != NULL) {
+			if (fscanf(f, "%d", &v) != 1) v = -1;
+			fclose(f);
+		}
+		if (v != fromFile) {
+			fromFile = v;
+			if (v >= 0) hm_print("metal_ubwc_ibo=%d from /private/var/tmp/hakios-ubwc-ibo\n", v);
+		}
+	}
+	return fromFile >= 0 ? (fromFile != 0) : on;
+}
+
 static BOOL
 hm_swizzle_identity(MTLTextureSwizzleChannels s)
 {
@@ -5476,8 +5504,17 @@ hm_compress(MTLTextureDescriptor *descriptor, MTLTextureUsage usage)
 		return YES;
 	}
 	/* (the descriptor's own usage for the view bit: the caller's USAGE has it dropped already) */
-	return hm_compress_rt_ok() && usage == (MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget) &&
-	       ([descriptor usage] & MTLTextureUsagePixelFormatView) == 0 && [descriptor storageMode] == MTLStorageModePrivate;
+	if (([descriptor usage] & MTLTextureUsagePixelFormatView) != 0 || [descriptor storageMode] != MTLStorageModePrivate) {
+		return NO;
+	}
+	if (hm_compress_rt_ok() && usage == (MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget)) {
+		return YES;
+	}
+	if (hm_compress_ibo_ok() && (usage & MTLTextureUsageShaderWrite) != 0 &&
+	    (usage & ~(MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget)) == 0) {
+		return YES;
+	}
+	return NO;
 }
 
 /*

@@ -490,26 +490,26 @@ std::shared_ptr<Texture> Texture::make(Gpu& gpu, const TextureDesc& desc, std::s
             refuse(why, std::string("a compressed ") + info->name + " texture: one level of 2D, single-sampled RGBA8Unorm or BGRA8Unorm is what is served");
             return nullptr;
         }
-        // (no kernel stores into one: before A7XX a storage image is left uncompressed, there being no UBWC through the
-        // IBO path -- turnip's ubwc_possible, tu_image.cc:376-387, supports_ibo_ubwc an a7xx field)
-        if ((desc.usage & kTextureUsageWrite) != 0) {
-            refuse(why, std::string("a compressed ") + info->name + " texture with shader-write usage: a kernel stores through linear rows alone on this GPU");
-            return nullptr;
-        }
-        // (rows for this processor only for one it does not draw into: a render target's truth is what the GPU drew,
-        // in the compressed layout alone, and replace and read refuse it)
-        std::shared_ptr<Texture> staging;
-        if ((desc.usage & kTextureUsageRenderTarget) == 0) {
-            TextureDesc linear = desc;
-            linear.compressed = false;
-            staging = make(gpu, linear, why);
-            if (staging == nullptr) return nullptr;
-        }
         fd_dev_id id{};
         const ChipInfo* chip = chipInfo(gpu.chipId());
         if (chip == nullptr) {
             refuse(why, "no texture layout for the GPU's chip ID");
             return nullptr;
+        }
+        // Before A7XX a storage image is left uncompressed (no UBWC through the IBO path -- turnip's ubwc_possible,
+        // tu_image.cc:376-387); A730 sets supports_ibo_ubwc = true in Mesa 25.0.7 freedreno_devices.py.
+        if ((desc.usage & kTextureUsageWrite) != 0 && chip->generation < 7) {
+            refuse(why, std::string("a compressed ") + info->name + " texture with shader-write usage: a kernel stores through linear rows alone on this GPU");
+            return nullptr;
+        }
+        // (rows for this processor only for one it does not draw or store into: a GPU-written texture's truth is what
+        // the GPU wrote, in the compressed layout alone, and replace and read refuse it)
+        std::shared_ptr<Texture> staging;
+        if ((desc.usage & (kTextureUsageRenderTarget | kTextureUsageWrite)) == 0) {
+            TextureDesc linear = desc;
+            linear.compressed = false;
+            staging = make(gpu, linear, why);
+            if (staging == nullptr) return nullptr;
         }
         id.chip_id = chip->id;
         const struct ::fd_dev_info* dev = ::fd_dev_info_raw(&id);
@@ -1175,6 +1175,19 @@ std::shared_ptr<Texture> Texture::swizzled(const std::shared_ptr<Texture>& textu
 
 a6xx::TexConst Texture::storageDescriptor() const {
     a6xx::TexConst d = image2d(gpuAddress(), desc_.width, desc_.height, uint32_t(pitch_), info_->fmt6, info_->swap, info_->hasAlpha, info_->srgb);
+    if (ubwc_) {
+        // A7XX supports_ibo_ubwc: emit the same UBWC tile/flag fields as sampledDescriptor() (fdl6_view_init).
+        using namespace a6xx;
+        d.dword[0] = (d.dword[0] & ~(A6XX_TEX_CONST_0_TILE_MODE__MASK | A6XX_TEX_CONST_0_SWAP__MASK)) | A6XX_TEX_CONST_0_TILE_MODE(TILE6_3) |
+                     A6XX_TEX_CONST_0_SWAP(WZYX);
+        d.dword[3] |= A6XX_TEX_CONST_3_TILE_ALL | A6XX_TEX_CONST_3_FLAG;
+        const uint64_t flags = flagAddress();
+        d.dword[7] = uint32_t(flags);
+        d.dword[8] = uint32_t(flags >> 32);
+        d.dword[9] |= A6XX_TEX_CONST_9_FLAG_BUFFER_ARRAY_PITCH(ubwcLayerSize_ >> 2);
+        d.dword[10] |= A6XX_TEX_CONST_10_FLAG_BUFFER_PITCH(ubwcPitch_) | A6XX_TEX_CONST_10_FLAG_BUFFER_LOGW(ubwcLogW_) |
+                       A6XX_TEX_CONST_10_FLAG_BUFFER_LOGH(ubwcLogH_);
+    }
     if (desc_.type == TextureType::k2DArray || desc_.type == TextureType::k3D || desc_.type == TextureType::kCube) {
         // fdl6_view_init's storage view (fd6_view.c:172-182, 390-395): ir3 addresses every layered image as 3D (stib.3d,
         // the layer as z), so what tells the TP where layer z lies is ARRAY_PITCH, and DEPTH bounds it. A cube is stored

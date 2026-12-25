@@ -97,14 +97,15 @@ constexpr MagicWrite kDrawStaticAfterDrawState[] = {
 };
 }  // namespace
 
-void drawStatic(pm4::Stream& stream, uint64_t borderColors, uint64_t trace) {
+void drawStatic(pm4::Stream& stream, uint64_t borderColors, uint64_t trace, uint32_t ccuCntl) {
     auto crumb = [&](uint32_t step) {
         if (trace != 0) stream.memWrite(trace + 4ull * step, &step, 1);
     };
-    // RB_CCU_CNTL's static half as fd6_emit_static_regs(A7XX) writes it: GMEM_FAST_CLEAR_DISABLE, concurrent
-    // resolve and unresolve disabled. It "requires a WFI to take effect" (fd6_emit.cc), so after one.
+    // RB_CCU_CNTL's static half as fd6_emit_static_regs(A7XX) writes it: default 0x1 (GMEM_FAST_CLEAR_DISABLE,
+    // concurrent resolve disabled). E3 opt-in clears bit 0 for fast clear and/or sets bit 2 for concurrent resolve.
+    // It "requires a WFI to take effect" (fd6_emit.cc), so after one.
     stream.waitForIdle();
-    raw(stream, a6xx::REG_A6XX_RB_CCU_CNTL, 0x00000001);
+    raw(stream, a6xx::REG_A6XX_RB_CCU_CNTL, ccuCntl);
     crumb(13);
     for (const auto& w : kDrawStatic) raw(stream, w.reg, w.value);
     crumb(14);
