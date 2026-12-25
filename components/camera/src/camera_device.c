@@ -404,6 +404,9 @@ static const struct prop stream_props[] = {
 	{ "FocusNow", "Collection", "WriteOnly" }, { "PeakTrackingFocusNow", "Collection", "WriteOnly" },
 	{ "LockAFNow", "Boolean", "WriteOnly" }, { "ManualFocusNow", "Collection", "WriteOnly" },
 	{ "AEWindowParams", "Collection", "ReadWrite" }, { "Apply3AWindowSettings", "Number", "WriteOnly" },
+	/* (with it iOS has the sensor's tuning for noise and sharpness from N104's CameraSetup.plist, which a Portrait photograph
+	 * is prepared by: without, cameracaptured ended at the shutter. The values themselves are for Apple's ISP: not used) */
+	{ "NoiseReductionAndSharpeningConfiguration", "Collection", "ReadWrite" },
 	{ "AFWindowParams", "Collection", "ReadWrite" }, { "AutoFocusMode", "Number", "ReadWrite" },
 	/* the phone's motion comes with every frame (camera_motion.c): Time-lapse asks for no stills without it */
 	{ "ISPMotionDataEnabled", "Boolean", "ReadWrite" },
@@ -2860,6 +2863,9 @@ depth_attach(struct stream *s, CVPixelBufferRef pb, bool moving)
 		put(d, "NormalizedDX", map);
 		put(d, "DisparityNormalizationMultiplier", number_f(HAKIOS_DEPTH_UNIT));
 		put(d, "DisparityNormalizationOffset", number_f(0));
+		/* (for a photograph's: bravo_disparity_render(); the focal length in the picture's widths, a dot in millimetres) */
+		put(d, "hakios.focal-length", number_f(0.5 / tan(s->camera->fov * M_PI / 360)));
+		put(d, "hakios.pixel-size", number_f(s->camera->pixel_size / 1000));
 		if (s->depth_data != NULL) {
 			CFRelease(s->depth_data);
 		}

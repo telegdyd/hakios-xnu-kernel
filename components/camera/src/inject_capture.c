@@ -37,6 +37,7 @@
  * userland/userland/src/inject_media.c.)
  */
 #include <CoreFoundation/CoreFoundation.h>
+#include <CoreGraphics/CoreGraphics.h>
 #include <CoreMedia/CoreMedia.h>
 #include <CoreVideo/CoreVideo.h>
 #include <dlfcn.h>
@@ -621,9 +622,186 @@ ub_render(id self, __unused SEL sel, void *sample_buffer, __unused id input)
 		}
 	}
 	say("hakios: cameracaptured: BWUBNode emitting still -> output=%p\n", (void *)output);
+	/*
+	 * A Portrait photograph is what became of all the frames, and says so, as the node's own does: by that
+	 * BWStillImageDisparitySplitterNode, further on, knows it from the frames it was made of, of which it gives none on.
+	 */
+	if (CMGetAttachment(sample_buffer, CFSTR("DepthData"), NULL) != NULL) {
+		CFNumberRef had = (CFNumberRef)CMGetAttachment(sample_buffer, CFSTR("StillImageProcessingFlags"), NULL);
+		int32_t flags = 0;
+
+		if (had != NULL && CFGetTypeID(had) == CFNumberGetTypeID()) {
+			CFNumberGetValue(had, kCFNumberSInt32Type, &flags);
+		}
+		flags |= 0x400;
+		CFNumberRef now = CFNumberCreate(NULL, kCFNumberSInt32Type, &flags);
+		CMSetAttachment(sample_buffer, CFSTR("StillImageProcessingFlags"), now, kCMAttachmentMode_ShouldPropagate);
+		CFRelease(now);
+	}
 	if (output != nil) {
 		((void (*)(id, SEL, void *))objc_msgSend)(output, sel_registerName("emitSampleBuffer:"), sample_buffer);
 	}
+}
+
+/*
+ * A Portrait photograph's depth, as BWStillImageBravoDisparityNode hangs it on the photograph: on an iPhone 11 that node finds
+ * it from what both rear lenses saw. Here it has come with the picture (camera_device.c, depth_attach()), and is only put into
+ * the form that the matting, the blur and the encoder take it in: a picture of 1 over the distance in metres, from the node's
+ * own pool, as "Depth" of the photograph's attached media, and what lens it was seen through.
+ */
+static double
+number_of(CFDictionaryRef d, CFStringRef key)
+{
+	CFTypeRef n = CFDictionaryGetValue(d, key);
+	double is = 0;
+
+	return n != NULL && CFGetTypeID(n) == CFNumberGetTypeID() && CFNumberGetValue(n, kCFNumberDoubleType, &is) ? is : 0;
+}
+
+static bool
+depth_into(CFDictionaryRef from, CVPixelBufferRef to)
+{
+	CVPixelBufferRef raw = (CVPixelBufferRef)CFDictionaryGetValue(from, CFSTR("NormalizedDX"));
+	const float unit = (float)number_of(from, CFSTR("DisparityNormalizationMultiplier"));
+	const float offset = (float)number_of(from, CFSTR("DisparityNormalizationOffset"));
+	const OSType format = CVPixelBufferGetPixelFormatType(to);
+
+	if (raw == NULL || (format != kCVPixelFormatType_DisparityFloat16 && format != kCVPixelFormatType_DisparityFloat32) ||
+	    CVPixelBufferLockBaseAddress(raw, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) {
+		return false;
+	}
+	if (CVPixelBufferLockBaseAddress(to, 0) != kCVReturnSuccess) {
+		CVPixelBufferUnlockBaseAddress(raw, kCVPixelBufferLock_ReadOnly);
+		return false;
+	}
+	const size_t w = CVPixelBufferGetWidth(raw), h = CVPixelBufferGetHeight(raw), row = CVPixelBufferGetBytesPerRow(raw);
+	const size_t wide = CVPixelBufferGetWidth(to), high = CVPixelBufferGetHeight(to), into = CVPixelBufferGetBytesPerRow(to);
+	const uint8_t *at = CVPixelBufferGetBaseAddress(raw);
+	uint8_t *out = CVPixelBufferGetBaseAddress(to);
+
+	for (size_t y = 0; y < high; y++) {
+		const float v = fmaxf(0, fminf(h - 1.001f, (y + 0.5f) * h / high - 0.5f)), fy = v - (size_t)v;
+		const uint16_t *a = (const uint16_t *)(const void *)(at + (size_t)v * row), *b = (const uint16_t *)(const void *)((const uint8_t *)a + row);
+
+		for (size_t x = 0; x < wide; x++) {
+			const float u = fmaxf(0, fminf(w - 1.001f, (x + 0.5f) * w / wide - 0.5f)), fx = u - (size_t)u;
+			const size_t i = (size_t)u;
+			const float is = ((a[i] * (1 - fx) + a[i + 1] * fx) * (1 - fy) + (b[i] * (1 - fx) + b[i + 1] * fx) * fy) * unit + offset;
+
+			if (format == kCVPixelFormatType_DisparityFloat16) {
+				((__fp16 *)(void *)(out + y * into))[x] = (__fp16)is;
+			} else {
+				((float *)(void *)(out + y * into))[x] = is;
+			}
+		}
+	}
+	CVPixelBufferUnlockBaseAddress(to, 0);
+	CVPixelBufferUnlockBaseAddress(raw, kCVPixelBufferLock_ReadOnly);
+	return true;
+}
+
+static void
+put_number(CFMutableDictionaryRef d, CFStringRef key, CFNumberType type, const void *is)
+{
+	CFNumberRef n = CFNumberCreate(NULL, type, is);
+
+	CFDictionarySetValue(d, key, n);
+	CFRelease(n);
+}
+
+static void
+put_data(CFMutableDictionaryRef d, CFStringRef key, const void *is, CFIndex size)
+{
+	CFDataRef data = CFDataCreate(NULL, is, size);
+
+	CFDictionarySetValue(d, key, data);
+	CFRelease(data);
+}
+
+/* what the depth was seen through: Apple's names (_sidn_depthMetadataAttachmentDictionaryFromBravoDisparityMetadata) */
+static CFDictionaryRef
+depth_metadata(CFDictionaryRef from, CVImageBufferRef photograph)
+{
+	CFMutableDictionaryRef d = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+	const float w = CVPixelBufferGetWidth(photograph), h = CVPixelBufferGetHeight(photograph);
+	const float focal = (float)number_of(from, CFSTR("hakios.focal-length")) * w, pixel = (float)number_of(from, CFSTR("hakios.pixel-size"));
+	const int32_t one = 1;
+	/* (a matrix by columns, each of three numbers and a gap) */
+	const float intrinsic[12] = { focal, 0, 0, 0, 0, focal, 0, 0, w / 2, h / 2, 1, 0 };
+	const float extrinsic[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0 };
+	CFDictionaryRef of = CGSizeCreateDictionaryRepresentation(CGSizeMake(w, h));
+
+	put_number(d, CFSTR("Quality"), kCFNumberSInt32Type, &one);
+	put_number(d, CFSTR("Accuracy"), kCFNumberSInt32Type, &one);            /* (metres, not only nearer and farther) */
+	CFDictionarySetValue(d, CFSTR("Filtered"), kCFBooleanTrue);             /* (no holes in it) */
+	put_data(d, CFSTR("IntrinsicMatrix"), intrinsic, sizeof(intrinsic));
+	CFDictionarySetValue(d, CFSTR("IntrinsicMatrixReferenceDimensions"), of);
+	put_data(d, CFSTR("ExtrinsicMatrix"), extrinsic, sizeof(extrinsic));
+	put_number(d, CFSTR("PixelSize"), kCFNumberFloat32Type, &pixel);
+	CFRelease(of);
+	return d;
+}
+
+/*
+ * Before it BWStillImageMultiCameraDoserNode keeps each lens's photograph back until the other's is there as well, for the two
+ * to be looked at together. There is the one lens's here, and it goes on at once.
+ */
+static void
+doser_render(id self, __unused SEL sel, void *sample_buffer, id input)
+{
+	id outputs = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("outputs"));
+	const unsigned long index = ((unsigned long (*)(id, SEL))objc_msgSend)(input, sel_registerName("index"));
+
+	if (index < ((unsigned long (*)(id, SEL))objc_msgSend)(outputs, sel_registerName("count"))) {
+		id output = ((id (*)(id, SEL, unsigned long))objc_msgSend)(outputs, sel_registerName("objectAtIndex:"), index);
+
+		((void (*)(id, SEL, void *))objc_msgSend)(output, sel_registerName("emitSampleBuffer:"), sample_buffer);
+	}
+}
+
+static void
+bravo_disparity_render(id self, __unused SEL sel, void *sample_buffer, __unused id input)
+{
+	id output = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("output"));
+	CFTypeRef from = CMGetAttachment(sample_buffer, CFSTR("DepthData"), NULL);
+	CVImageBufferRef photograph = CMSampleBufferGetImageBuffer(sample_buffer);
+
+	if (from != NULL && CFGetTypeID(from) == CFDictionaryGetTypeID() && photograph != NULL) {
+		id media = ((id (*)(id, SEL, CFStringRef))objc_msgSend)(output, sel_registerName("mediaPropertiesForAttachedMediaKey:"), CFSTR("Depth"));
+		id pool = media != nil ? ((id (*)(id, SEL))objc_msgSend)(media, sel_registerName("livePixelBufferPool")) : nil;
+		CVPixelBufferRef map = pool != nil ? ((CVPixelBufferRef (*)(id, SEL))objc_msgSend)(pool, sel_registerName("newPixelBuffer")) : NULL;
+		CMVideoFormatDescriptionRef format = NULL;
+		CMSampleTimingInfo when = kCMTimingInfoInvalid;
+		CMSampleBufferRef depth = NULL;
+
+		if (map != NULL && depth_into(from, map) && CMVideoFormatDescriptionCreateForImageBuffer(NULL, map, &format) == 0 &&
+		    CMSampleBufferGetSampleTimingInfo(sample_buffer, 0, &when) == 0 &&
+		    CMSampleBufferCreateReadyWithImageBuffer(NULL, map, format, &when, &depth) == 0) {
+			CFTypeRef had = CMGetAttachment(sample_buffer, CFSTR("AttachedMedia"), NULL);
+			CFMutableDictionaryRef all = had != NULL && CFGetTypeID(had) == CFDictionaryGetTypeID() ?
+			    CFDictionaryCreateMutableCopy(NULL, 0, had) :
+			    CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+			CFDictionaryRef about = depth_metadata(from, photograph);
+
+			CFDictionarySetValue(all, CFSTR("Depth"), depth);
+			CMSetAttachment(sample_buffer, CFSTR("AttachedMedia"), all, kCMAttachmentMode_ShouldPropagate);
+			CMSetAttachment(sample_buffer, CFSTR("DepthMetadata"), about, kCMAttachmentMode_ShouldPropagate);
+			CFRelease(about);
+			CFRelease(all);
+			say("hakios: cameracaptured: a photograph's depth, %zux%zu\n", CVPixelBufferGetWidth(map), CVPixelBufferGetHeight(map));
+		} else {
+			say("hakios: cameracaptured: a photograph's depth is not given on (pool %d, map %d, format %#x)\n", pool != nil, map != NULL,
+			    map != NULL ? (unsigned)CVPixelBufferGetPixelFormatType(map) : 0);
+		}
+		if (depth != NULL) {
+			CFRelease(depth);
+		}
+		if (format != NULL) {
+			CFRelease(format);
+		}
+		CVPixelBufferRelease(map);
+	}
+	((void (*)(id, SEL, void *))objc_msgSend)(output, sel_registerName("emitSampleBuffer:"), sample_buffer);
 }
 
 static BOOL
@@ -1594,6 +1772,8 @@ camera_init(void)
 	}
 	replace("FigCaptureSourceAttributes", "previewQualityAdjustedPhotoFilterRenderingSupported", "B@:", (IMP)no_bool, NULL);
 	replace("BWStillImageFrameCoordinatorNode", "renderSampleBuffer:forInput:", "v@:^{}@", (IMP)frame_coord_render, NULL);
+	replace("BWStillImageMultiCameraDoserNode", "renderSampleBuffer:forInput:", "v@:^{}@", (IMP)doser_render, NULL);
+	replace("BWStillImageBravoDisparityNode", "renderSampleBuffer:forInput:", "v@:^{}@", (IMP)bravo_disparity_render, NULL);
 	replace("BWUBNode", "prepareForCurrentConfigurationToBecomeLive", "v@:", (IMP)ub_prepare, NULL);
 	replace("BWUBNode", "renderSampleBuffer:forInput:", "v@:^{}@", (IMP)ub_render, NULL);
 	replace("BWUBNode", "handleStillImagePrewarmWithSettings:resourceConfig:forInput:", "v@:@@@", (IMP)ub_prewarm, NULL);
