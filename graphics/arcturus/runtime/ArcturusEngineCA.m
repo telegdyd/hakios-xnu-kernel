@@ -5435,6 +5435,12 @@ hm_compress_ok(void)
  * reads such a texture (Metal forbids -getBytes: and -replaceRegion: on one; the core refuses both on a compressed render
  * target by name). On the A730 at 640 MHz, the home pages, the Control Center and Settings: 3233 us a submission against
  * 3437, the same pictures (2026-12-25). Boot-arg metal_ubwc_rt=0 turns it off, metal_noubwc every compressed texture.
+ *
+ * And the RGBA16Float ones, eight bytes a pixel: the blurs' and the memoryless one its main pass has beside the screen.
+ * Panning in Maps the window server takes 2 % less of the GPU for it (3.99 to 4.01 million cycles a frame against 4.07 to
+ * 4.12), Control Center 1 %, the home pages nothing (2026-12-26). In the same boot the path mask, a memoryless R32Float of
+ * the screen's size, gained nothing compressed, nor cleared in the tiles instead of in memory; no 10-bit or sRGB target
+ * was asked for. So those stay linear.
  */
 static BOOL
 hm_compress_rt_ok(arcturus_engine_device *gpu)
@@ -5500,22 +5506,27 @@ hm_swizzle_identity(MTLTextureSwizzleChannels s)
 static BOOL
 hm_compress(arcturus_engine_device *gpu, MTLTextureDescriptor *descriptor, MTLTextureUsage usage)
 {
+	/* (550 to 555, the XR formats: stored as RGBA16Float) */
+	const NSUInteger format = [descriptor pixelFormat];
+	const BOOL half = format == MTLPixelFormatRGBA16Float || (format >= 550 && format <= 555);
+
 	if (!hm_compress_ok() || [descriptor textureType] != MTLTextureType2D || [descriptor mipmapLevelCount] != 1 || [descriptor sampleCount] != 1 ||
-	    ([descriptor pixelFormat] != MTLPixelFormatRGBA8Unorm && [descriptor pixelFormat] != MTLPixelFormatBGRA8Unorm) ||
+	    (!half && format != MTLPixelFormatRGBA8Unorm && format != MTLPixelFormatBGRA8Unorm) ||
 	    [descriptor width] * [descriptor height] < 65536 || !hm_swizzle_identity([descriptor swizzle])) {
 		return NO;
 	}
 	if (usage == MTLTextureUsageShaderRead && [descriptor storageMode] == MTLStorageModeShared) {
-		return YES;
+		return !half;
 	}
 	/* (the descriptor's own usage for the view bit: the caller's USAGE has it dropped already) */
-	if (([descriptor usage] & MTLTextureUsagePixelFormatView) != 0 || [descriptor storageMode] != MTLStorageModePrivate) {
+	if (([descriptor usage] & MTLTextureUsagePixelFormatView) != 0 ||
+	    ([descriptor storageMode] != MTLStorageModePrivate && !(half && [descriptor storageMode] == MTLStorageModeMemoryless))) {
 		return NO;
 	}
 	if (hm_compress_rt_ok(gpu) && usage == (MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget)) {
 		return YES;
 	}
-	if (hm_compress_ibo_ok() && (usage & MTLTextureUsageShaderWrite) != 0 &&
+	if (!half && hm_compress_ibo_ok() && (usage & MTLTextureUsageShaderWrite) != 0 &&
 	    (usage & ~(MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget)) == 0) {
 		return YES;
 	}
@@ -5539,6 +5550,7 @@ struct hm_memoryless {
 	arcturus_engine_texture *texture;  /* NULL: an empty slot */
 	unsigned type, format, width, height, levels;
 	MTLTextureUsage usage;
+	BOOL compressed;
 	uint64_t bytes, given;          /* its size, and when it was given up (a count): the oldest makes way */
 };
 static uint64_t hm_memoryless_gives;
@@ -5564,9 +5576,9 @@ hm_memoryless_size(unsigned format, unsigned width, unsigned height, unsigned le
 	return total;
 }
 
-/* a kept texture of this shape, the caller's now; NULL when there is none */
+/* a kept texture of this shape, laid out compressed or not as asked, the caller's now; NULL when there is none */
 static arcturus_engine_texture *
-hm_memoryless_take(unsigned type, unsigned format, unsigned width, unsigned height, unsigned levels, MTLTextureUsage usage)
+hm_memoryless_take(unsigned type, unsigned format, unsigned width, unsigned height, unsigned levels, MTLTextureUsage usage, BOOL compressed)
 {
 	arcturus_engine_texture *t = NULL;
 
@@ -5574,7 +5586,7 @@ hm_memoryless_take(unsigned type, unsigned format, unsigned width, unsigned heig
 	for (unsigned i = 0; i < HM_MEMORYLESS_SLOTS; i++) {
 		struct hm_memoryless *k = &hm_memoryless_kept[i];
 		if (k->texture != NULL && k->type == type && k->format == format && k->width == width && k->height == height &&
-		    k->levels == levels && k->usage == usage) {
+		    k->levels == levels && k->usage == usage && k->compressed == compressed) {
 			t = k->texture;
 			hm_memoryless_bytes -= k->bytes;
 			k->texture = NULL;
@@ -5609,7 +5621,7 @@ hm_memoryless_give(arcturus_engine_texture *t, unsigned type, unsigned format, u
 			}
 		}
 		if (free_slot != NULL && hm_memoryless_bytes + bytes <= HM_MEMORYLESS_KEEP) {
-			*free_slot = (struct hm_memoryless){ t, type, format, width, height, levels, usage, bytes, ++hm_memoryless_gives };
+			*free_slot = (struct hm_memoryless){ t, type, format, width, height, levels, usage, arcturus_engine_texture_origin(t) == 3, bytes, ++hm_memoryless_gives };
 			hm_memoryless_bytes += bytes;
 			t = NULL;
 			break;
@@ -5735,7 +5747,8 @@ hm_memoryless_give(arcturus_engine_texture *t, unsigned type, unsigned format, u
 	swizzle = [descriptor swizzle];
 	const BOOL swizzled = !hm_swizzle_identity(swizzle);
 	/* (a memoryless texture of one 1D or 2D slice: its memory from hm_memoryless_take, and back there at its dealloc) */
-	const BOOL memoryless = [descriptor storageMode] == MTLStorageModeMemoryless && !hm_compress(_gpu, descriptor, usage) && !swizzled &&
+	const BOOL compressed = hm_compress(_gpu, descriptor, usage);
+	const BOOL memoryless = [descriptor storageMode] == MTLStorageModeMemoryless && !swizzled &&
 				([descriptor textureType] == MTLTextureType2D || [descriptor textureType] == MTLTextureType1D);
 	const unsigned shape[5] = { (unsigned)[descriptor textureType], (unsigned)[descriptor pixelFormat], (unsigned)[descriptor width],
 				    (unsigned)[descriptor height], (unsigned)[descriptor mipmapLevelCount] };
@@ -5760,9 +5773,12 @@ hm_memoryless_give(arcturus_engine_texture *t, unsigned type, unsigned format, u
 	} else if ([descriptor textureType] == MTLTextureType3D) {
 		texture = arcturus_engine_texture_new_3d(_gpu, (unsigned)[descriptor pixelFormat], (unsigned)[descriptor width], (unsigned)[descriptor height],
 						      (unsigned)[descriptor depth], (unsigned)usage);
-	} else if (hm_compress(_gpu, descriptor, usage)) {
-		texture = arcturus_engine_texture_new_compressed(_gpu, (unsigned)[descriptor pixelFormat], (unsigned)[descriptor width],
-							      (unsigned)[descriptor height], (unsigned)usage);
+	} else if (compressed) {
+		texture = memoryless ? hm_memoryless_take(shape[0], shape[1], shape[2], shape[3], shape[4], usage, YES) : NULL;
+		if (texture == NULL) {
+			texture = arcturus_engine_texture_new_compressed(_gpu, (unsigned)[descriptor pixelFormat], (unsigned)[descriptor width],
+								      (unsigned)[descriptor height], (unsigned)usage);
+		}
 		if (hm_timeline_on()) {
 			hm_print("timeline: a compressed texture of %lux%lu, format %lu, usage %#lx: %s\n", (unsigned long)[descriptor width],
 				 (unsigned long)[descriptor height], (unsigned long)[descriptor pixelFormat], (unsigned long)usage,
@@ -5779,7 +5795,7 @@ hm_memoryless_give(arcturus_engine_texture *t, unsigned type, unsigned format, u
 	} else {
 		texture = NULL;
 		if (memoryless) {
-			texture = hm_memoryless_take(shape[0], shape[1], shape[2], shape[3], shape[4], usage);
+			texture = hm_memoryless_take(shape[0], shape[1], shape[2], shape[3], shape[4], usage, NO);
 		}
 		if (texture == NULL) {
 			texture = arcturus_engine_texture_new_levels(_gpu, (unsigned)[descriptor textureType], (unsigned)[descriptor pixelFormat],

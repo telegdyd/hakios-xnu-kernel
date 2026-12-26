@@ -249,12 +249,17 @@ struct TextureDesc {
     uint32_t depth = 1;                   // a 3D texture's slices (TextureType::k3D, one level); 1 for every other type
     uint32_t samples = 1;                 // MTLTextureDescriptor.sampleCount: 2 or 4 for TextureType::k2DMultisample, 1 for every other type
     // laid out for the GPU alone, tiled and compressed (UBWC, Mesa's fdl6_layout): no rows a CPU can address, its bytes
-    // what the GPU reads compressed. A 2D, one-level, single-sample RGBA8 or BGRA8 texture no kernel stores into, in a
+    // what the GPU reads compressed. A 2D, one-level, single-sample texture of a format compressible() names, in a
     // build with Mesa. Sampled alone, it keeps linear rows for this processor beside it (staging); a render target is
     // drawn, cleared, loaded and stored by the tiles, copied and resolved into and out of, sampled and fetched -- all
     // through its flag buffer -- and has no rows at all (replace and read refuse it)
     bool compressed = false;
 };
+
+// whether a texture of format F can be laid out compressed (TextureDesc::compressed): RGBA8Unorm, BGRA8Unorm, RGBA16Float
+// and what is stored as it (the XR formats). turnip compresses every colour format but the block-compressed ones and
+// RGB9E5 (ubwc_possible, tu_image.cc:334-426); these are the ones CoreAnimation draws into that gained from it here
+bool compressible(PixelFormat f);
 
 class Texture {
 public:
@@ -430,13 +435,13 @@ private:
     bool ubwcStores_ = false;     // ...and the chip stores into it through an IBO
     uint64_t ubwcOffset_ = 0;
     uint32_t ubwcPitch_ = 0, ubwcLayerSize_ = 0, ubwcLogW_ = 0, ubwcLogH_ = 0;
-    // a compressed layout for WIDTH x HEIGHT pixels of four bytes on this chip, everything from the flag buffer's start
+    // a compressed layout for WIDTH x HEIGHT pixels of BYTES bytes (4 or 8) on this chip, everything from the flag buffer's start
     struct UbwcShape {
         uint64_t size = 0, data = 0, flags = 0;
         uint32_t pitch = 0, pitchAlign = 0, flagPitch = 0, flagLayerSize = 0, logW = 0, logH = 0;
         bool stores = false;
     };
-    static bool ubwcShape(Gpu& gpu, uint32_t width, uint32_t height, UbwcShape* shape, std::string* why);
+    static bool ubwcShape(Gpu& gpu, uint32_t bytes, uint32_t width, uint32_t height, UbwcShape* shape, std::string* why);
     void setUbwc(const UbwcShape& s, uint64_t at) {   // AT: where the flag buffer starts in the texture's buffer
         ubwc_ = true;
         ubwcStores_ = s.stores;

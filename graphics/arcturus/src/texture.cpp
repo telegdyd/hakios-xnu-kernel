@@ -485,13 +485,13 @@ std::shared_ptr<Texture> Texture::make(Gpu& gpu, const TextureDesc& desc, std::s
         // UBWC as Mesa lays it out for this chip (fdl6_layout with the tile mode and UBWC asked for, as turnip asks when
         // an image is optimal): the flag buffer first, then the tiled data, at offsets fdl gives
 #ifdef ARCTURUS_ENGINE_MESA
-        if (desc.type != TextureType::k2D || desc.mipLevels != 1 || desc.samples != 1 ||
-            (desc.format != PixelFormat::kRGBA8Unorm && desc.format != PixelFormat::kBGRA8Unorm)) {
-            refuse(why, std::string("a compressed ") + info->name + " texture: one level of 2D, single-sampled RGBA8Unorm or BGRA8Unorm is what is served");
+        if (desc.type != TextureType::k2D || desc.mipLevels != 1 || desc.samples != 1 || !compressible(desc.format)) {
+            refuse(why, std::string("a compressed ") + info->name + " texture: one level of 2D, single-sampled, RGBA8Unorm, BGRA8Unorm, RGBA16Float " +
+                            "or an XR format, is what is served");
             return nullptr;
         }
         UbwcShape l;
-        if (!ubwcShape(gpu, desc.width, desc.height, &l, why)) return nullptr;
+        if (!ubwcShape(gpu, info->bytesPerPixel, desc.width, desc.height, &l, why)) return nullptr;
         // Before A7XX a storage image is left uncompressed (no UBWC through the IBO path -- turnip's ubwc_possible,
         // tu_image.cc:376-387); A730 sets supports_ibo_ubwc = true in Mesa 25.0.7 freedreno_devices.py.
         if ((desc.usage & kTextureUsageWrite) != 0 && !l.stores) {
@@ -1204,7 +1204,12 @@ bool Texture::isShaped(const KernelTexture& t) const {
     return false;
 }
 
-bool Texture::ubwcShape(Gpu& gpu, uint32_t width, uint32_t height, UbwcShape* shape, std::string* why) {
+bool compressible(PixelFormat f) {
+    const FormatInfo* i = formatInfo(f);
+    return f == PixelFormat::kRGBA8Unorm || f == PixelFormat::kBGRA8Unorm || (i != nullptr && i->fmt6 == a6xx::FMT6_16_16_16_16_FLOAT);
+}
+
+bool Texture::ubwcShape(Gpu& gpu, uint32_t bytes, uint32_t width, uint32_t height, UbwcShape* shape, std::string* why) {
 #ifdef ARCTURUS_ENGINE_MESA
     const ChipInfo* chip = chipInfo(gpu.chipId());
     if (chip == nullptr) return refuse(why, "no texture layout for the GPU's chip ID"), false;
@@ -1214,7 +1219,9 @@ bool Texture::ubwcShape(Gpu& gpu, uint32_t width, uint32_t height, UbwcShape* sh
     fdl_layout l{};
     l.ubwc = true;
     l.tile_mode = a6xx::TILE6_3;
-    if (dev == nullptr || !fdl6_layout(&l, dev, PIPE_FORMAT_R8G8B8A8_UNORM, 1, width, height, 1, 1, 1, false, false, true, nullptr) || !l.ubwc) {
+    // (the layout asks a format for its size alone: only one- and two-byte ones have blocks of their own, is_r8g8)
+    const enum pipe_format format = bytes == 8 ? PIPE_FORMAT_R16G16B16A16_FLOAT : PIPE_FORMAT_R8G8B8A8_UNORM;
+    if ((bytes != 4 && bytes != 8) || dev == nullptr || !fdl6_layout(&l, dev, format, 1, width, height, 1, 1, 1, false, false, true, nullptr) || !l.ubwc) {
         return refuse(why, "no UBWC layout for a " + n(width) + " x " + n(height) + " texture on this chip"), false;
     }
     uint32_t bw = 0, bh = 0;
@@ -1232,7 +1239,7 @@ bool Texture::ubwcShape(Gpu& gpu, uint32_t width, uint32_t height, UbwcShape* sh
     shape->stores = chip->generation >= 7;
     return true;
 #else
-    (void)gpu, (void)width, (void)height, (void)shape;
+    (void)gpu, (void)bytes, (void)width, (void)height, (void)shape;
     return refuse(why, "a compressed texture: the UBWC layout is Mesa's, and this build has none"), false;
 #endif
 }
@@ -1307,7 +1314,7 @@ std::shared_ptr<Texture> Texture::wrapSurface(Gpu& gpu, uint32_t surfaceId, cons
                             " " + name + ": the whole of it, eight bits a colour, is what is served");
             return nullptr;
         }
-        if (!ubwcShape(gpu, s.width, s.height, &l, why)) return nullptr;
+        if (!ubwcShape(gpu, 4, s.width, s.height, &l, why)) return nullptr;
         if (l.pitch != s.rowBytes || s.offset % 4096 != 0 || uint64_t(s.offset) + l.size > s.size) {
             refuse(why, "the compressed " + name + ", rows of " + n(s.rowBytes) + " bytes from " + n(s.offset) + " in " + n(s.size) + ": this GPU's layout has rows of " +
                             n(l.pitch) + " and takes " + n(l.size));
@@ -1517,10 +1524,11 @@ std::shared_ptr<Texture> Texture::view(const std::shared_ptr<Texture>& parent, P
     // or its sRGB pair's (the same components, which Metal lets a texture without PixelFormatView usage be viewed as).
     // A view in another format of the same size would not read the bytes reinterpreted, as Metal promises: the tiled
     // layout holds every 8-bit format WZYX (fd6_pipe2swap, fd6_format_table.c:370-375), so a BGRA8 view of RGBA8 tiles
-    // reads them as RGBA8
+    // reads them as RGBA8. Nor one between RGBA16Float and an XR format, which is stored as it but is not its bytes
     if (p.ubwc_) {
         const FormatInfo* pair = formatInfo(format);
-        if (pair == nullptr || pair->fmt6 != p.info().fmt6 || pair->swap != p.info().swap || pair->bytesPerPixel != p.info().bytesPerPixel ||
+        if (pair == nullptr || (format != p.format() && (pair->extendedRange || p.info().extendedRange)) ||
+            pair->fmt6 != p.info().fmt6 || pair->swap != p.info().swap || pair->bytesPerPixel != p.info().bytesPerPixel ||
             type != p.type() || baseLevel != 0 || levels != 1 || baseSlice != 0 || slices != 1) {
             refuse(why, "a view in pixel format " + n(uint32_t(format)) + ", type " + n(uint32_t(type)) + " of a compressed " + p.info().name +
                             " render target: its whole self, in its format or its sRGB pair's, is the one view served (its tiles are not rows another format could read)");
