@@ -1073,7 +1073,8 @@ void clearStream(pm4::Stream& stream, const Texture& target, const ClearWords& c
 }
 
 // A depth Clear: the same fill into the depth texture as Z32_FLOAT is cleared (r2d_clear_value's R2D_FLOAT32 branch:
-// the depth's float bits in SOLID_C0; the 2D engine sees FMT6_32_FLOAT, TILE6_3 as the image is laid out), then what
+// the depth's float bits in SOLID_C0; the 2D engine sees FMT6_32_FLOAT, or FMT6_16_UNORM for a 16-bit depth, which it
+// packs from the same float, TILE6_3 as the image is laid out), then what
 // tu_clear_sysmem_attachment does after a depth clear (tu_clear_blit.cc:4480-4483): the colour CCU cleaned -- the 2D
 // engine writes through it -- and the depth CCU cleaned and invalidated, so the draw's depth test reads the fill
 void depthClearStream(pm4::Stream& stream, const Texture& depth, double clearDepth, uint64_t table, uint32_t level = 0, uint32_t slice = 0) {
@@ -4486,8 +4487,8 @@ bool gmemPlan(const RenderPass& pass, GmemPlan* plan, std::string* why, uint32_t
         }
         if ((likely >> i) & 1) bytes += f.bytesPerPixel * S;
     }
-    // (the depth's 4 bytes a sample and the stencil's 1, after the colours, shared out by bytes as they are)
-    const uint32_t depthBpp = pass.depth != nullptr ? 4 * S : 0, stencilBpp = pass.stencil != nullptr ? S : 0;
+    // (the depth's 4 bytes a sample, or 2, and the stencil's 1, after the colours, shared out by bytes as they are)
+    const uint32_t depthBpp = pass.depth != nullptr ? pass.depth->info().bytesPerPixel * S : 0, stencilBpp = pass.stencil != nullptr ? S : 0;
     bytes += depthBpp + stencilBpp;
     // GMEM below the colour cache in shares by bytes a pixel, each 16 KiB aligned (bins of whole 32 x 16 granules fit
     // their share whatever the bins' shape), among the likely attachments; an unlikely one has none (its base 0, inside
@@ -5034,7 +5035,9 @@ void encodeGmem(pm4::Stream& stream, const RenderPass& pass, const GmemPlan& pla
                 event(stream, BLIT);
             }
             // ...and the depth's and the stencil's in their bins (tu_emit_clear_gmem_attachment's D32_SFLOAT_S8_UINT: the
-            // depth as Z32_FLOAT, its float's bits; the stencil plane as S8_UINT, its value; every sample of the bin).
+            // depth as Z32_FLOAT, its float's bits, or as Z16_UNORM, the 16-bit number -- pack_blit_event_clear_value; the
+            // stencil plane as S8_UINT, its value; every sample of the bin). (A 16-bit depth was once cleared as a 32-bit
+            // float: the wrong number unless 0, and the last tiles of an odd width left as GMEM held them.)
             // Each a depth clear to the chip: the A7XX told it apart only by RB_BLIT_INFO, and with neither DEPTH nor
             // turnip's buffer_id 0x8 / 0x9 took it for colour buffer 0's -- the home screen's icons, every one a pass
             // with its depth cleared in the tile, came out streaked. Our RB_CCU_CNTL is gallium's (no concurrent
@@ -5045,8 +5048,13 @@ void encodeGmem(pm4::Stream& stream, const RenderPass& pass, const GmemPlan& pla
                 if (!((clear >> (zs == 0 ? kGmemClearDepthBit : kGmemClearStencilBit)) & 1)) continue;
                 const float depth = float(pass.clearDepth);
                 uint32_t value = pass.clearStencil & 0xff;
-                if (zs == 0) memcpy(&value, &depth, 4);
-                reg(stream, REG_A6XX_RB_BLIT_DST_INFO, rbBlitDstInfo(zs == 0 ? FMT6_32_FLOAT : FMT6_8_UINT, TILE6_LINEAR, WZYX) | zsSamples);
+                const bool z16 = zs == 0 && pass.depth->format() == PixelFormat::kDepth16Unorm;
+                if (z16) {
+                    value = uint32_t(std::lrint(std::min(std::max(pass.clearDepth, 0.0), 1.0) * 65535.0));
+                } else if (zs == 0) {
+                    memcpy(&value, &depth, 4);
+                }
+                reg(stream, REG_A6XX_RB_BLIT_DST_INFO, rbBlitDstInfo(z16 ? FMT6_16_UNORM : zs == 0 ? FMT6_32_FLOAT : FMT6_8_UINT, TILE6_LINEAR, WZYX) | zsSamples);
                 reg(stream, REG_A6XX_RB_BLIT_INFO, rbBlitInfo(BLIT_EVENT_CLEAR, false, o.gmemZsClearDepthBit ? 0x1 : 0xf) |
                                                        (o.gmemZsClearDepthBit ? A6XX_RB_BLIT_INFO_DEPTH : 0u));
                 reg(stream, REG_A6XX_RB_BLIT_BASE_GMEM, zs == 0 ? plan.depthBase : plan.stencilBase);

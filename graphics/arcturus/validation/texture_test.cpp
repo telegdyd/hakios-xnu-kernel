@@ -58,6 +58,9 @@ TEST(texture_pitch_is_mesas_layout_rule) {
     CHECK_EQ(texturePitch(*formatInfo(PixelFormat::kRGBA16Float), 7), 512u);      // align(56, 512)
     CHECK_EQ(texturePitch(*formatInfo(PixelFormat::kRGBA32Float), 100), 2048u);   // align(1600, 1024)
     CHECK_EQ(texturePitch(*formatInfo(PixelFormat::kRG8Unorm), 64), 128u);        // exactly one unit
+    CHECK_EQ(texturePitch(*formatInfo(PixelFormat::kDepth16Unorm), 97), 256u);    // tiled at 2 bytes: 128 pixels, not 64
+    CHECK_EQ(texturePitch(*formatInfo(PixelFormat::kDepth16Unorm), 160), 512u);
+    CHECK_EQ(texturePitch(*formatInfo(PixelFormat::kR16Unorm), 97), 256u);        // (linear: two units of 128 bytes)
     CHECK_EQ(texturePitch(*formatInfo(PixelFormat::kR32Uint), 64), 256u);
     CHECK_EQ(texturePitch(*formatInfo(PixelFormat::kR32Uint), 65), 512u);
     // bytes = align(align(height, 4) * pitch, 4096) (fd6_layout.c:249-250, 284, 304-305)

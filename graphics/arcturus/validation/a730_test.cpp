@@ -2330,6 +2330,77 @@ TEST(a730_depth_pass_in_tiles_names_the_depths_own_bin) {
     }
 }
 
+// A 16-bit depth is its own format wherever it is cleared, and its rows are 128 pixels' multiples (fdl6_tile_alignment):
+// cleared in the tiles as a 32-bit float it held another number, and left what was there before in the last tiles of a
+// width of, say, 97 or 160 -- holes in every shape tested against it there. In memory and in tiles, one sample and two.
+TEST(a730_a_16_bit_depth_is_cleared_as_one) {
+    const uint32_t was = render::drawState();
+    struct Restore { uint32_t was; ~Restore() { render::setDrawState(was); } } restore{was};
+    render::setDrawState(1);
+    const Program flat{kernels::a730_tri_flat_vs_air, kernels::a730_tri_flat_fs_air, Linkage{}, "flat"};
+    for (const uint32_t width : {84u, 97u, 160u, 828u, 1440u}) for (const uint32_t samples : {1u, 2u, 4u}) for (const bool tiles : {false, true}) {
+        RecordingTransport* rec = nullptr;
+        Gpu gpu([&] {
+            auto t = std::make_unique<RecordingTransport>(std::make_unique<FakeGpu>(false, 0, true, kChipA730.id));
+            rec = t.get();
+            return t;
+        }());
+        std::string why;
+        auto queue = CommandQueue::make(gpu, &why);
+        if (!queue) { CHECK(false); return; }
+        TextureDesc c;
+        c.width = width;
+        c.height = 300;
+        c.format = PixelFormat::kBGRA8Unorm;
+        c.usage = kTextureUsageRenderTarget | kTextureUsageRead;
+        c.samples = samples;
+        if (samples > 1) c.type = TextureType::k2DMultisample;
+        auto t = Texture::make(gpu, c, &why);
+        c.format = PixelFormat::kDepth16Unorm;
+        c.usage = kTextureUsageRenderTarget;
+        auto ds = Texture::make(gpu, c, &why);
+        CHECK(t != nullptr && ds != nullptr);
+        if (!t || !ds) return;
+        CHECK_EQ(ds->level(0).pitch % (samples == 4 ? 512u : 256u), 0u);
+        CHECK(ds->level(0).pitch >= uint64_t(width) * 2 * samples && ds->level(0).pitch < uint64_t(width) * 2 * samples + 512);
+        RenderPass a;
+        a.color0 = t.get();
+        a.load = LoadAction::kClear;
+        a.depth = ds.get();
+        a.depthLoad = LoadAction::kClear;
+        a.clearDepth = 1.0;
+        Draw d = a730Whole(width, 300);
+        d.depth = DepthState{1, true};
+        auto cb = queue->commandBuffer();
+        cb->setGmem(tiles);
+        cb->setGmemBinning(true);
+        CHECK(cb->draw(flat, a, d, {}, {}));
+        cb->commit();
+        cb->waitUntilCompleted();
+        CHECK_EQ(cb->status(), CommandBuffer::kCompleted);
+        CHECK_EQ(rec->fake()->stats().faults, 0u);
+        if (rec->fake()->stats().faults) std::printf("       %u wide, %u samples, %s: %s\n", width, samples, tiles ? "tiles" : "memory", rec->fake()->stats().lastFault.c_str());
+        CHECK_EQ(cb->counts().gmemPasses, tiles ? 1u : 0u);
+        // (the clear's word: 1.0 as 16 bits, and nothing past them)
+        uint32_t fmt = 0, info = 0, word = 0, clears = 0;
+        const std::vector<uint32_t>& w = rec->last;
+        for (size_t i = 0; i < w.size();) {
+            const pm4::Header h = pm4::decode(w[i]);
+            for (uint32_t k = 0; h.kind == pm4::Header::kRegisters && k < h.count; k++) {
+                if (h.reg + k == a6xx::REG_A6XX_RB_BLIT_DST_INFO) fmt = (w[i + 1 + k] & a6xx::A6XX_RB_BLIT_DST_INFO_COLOR_FORMAT__MASK) >> a6xx::A6XX_RB_BLIT_DST_INFO_COLOR_FORMAT__SHIFT;
+                if (h.reg + k == a6xx::REG_A6XX_RB_BLIT_INFO) info = w[i + 1 + k];
+                if (h.reg + k == a6xx::REG_A6XX_RB_BLIT_CLEAR_COLOR_DW0 && (info & a6xx::A6XX_RB_BLIT_INFO_DEPTH)) {
+                    clears++, word = w[i + 1 + k];
+                    CHECK_EQ(fmt, uint32_t(a6xx::FMT6_16_UNORM));
+                    CHECK_EQ(word, 0xffffu);
+                }
+            }
+            i += 1 + h.count;
+        }
+        CHECK_EQ(clears != 0, tiles);
+    }
+}
+
 // The low-resolution depth's layout is freedreno's (fdl6_lrz_layout_init), the wallpaper's pass and two more
 TEST(a730_lrz_layout_is_freedrenos) {
     render::LrzLayout l;
