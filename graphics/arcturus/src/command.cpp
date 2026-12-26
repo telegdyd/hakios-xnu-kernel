@@ -554,6 +554,13 @@ std::shared_ptr<Buffer> CommandQueue::vscBuffer(std::string* why) {
     return vsc_;
 }
 
+std::shared_ptr<Buffer> CommandQueue::lrzBuffer(uint64_t bytes, std::string* why) {
+    std::lock_guard<std::mutex> g(lock_);
+    // (a larger one in its place: the command buffers that drew with the smaller keep that)
+    if (lrz_ == nullptr || lrz_->length() < bytes) lrz_ = newZeroedBuffer(gpu_, (bytes + 0xffff) & ~0xffffull, why);
+    return lrz_;
+}
+
 void CommandQueue::checkVsc() {
     std::lock_guard<std::mutex> g(lock_);
     if (vsc_ == nullptr || vsc_->contents() == nullptr) return;

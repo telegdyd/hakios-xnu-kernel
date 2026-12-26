@@ -224,7 +224,7 @@ void xrToHalf(PixelFormat format, const void* metal, uint16_t* half, uint32_t n)
 void xrFromHalf(PixelFormat format, const uint16_t* half, void* metal, uint32_t n);
 
 // the layout rule in one place, for the tests and for the plug-in's bufferBytesPerRow
-uint64_t texturePitch(const FormatInfo& format, uint32_t width);                    // align(width * cpp, 64 * cpp)
+uint64_t texturePitch(const FormatInfo& format, uint32_t width);                    // align(width * cpp, 64 * cpp); 256 for a 16-bit depth
 uint64_t textureBytes(const FormatInfo& format, uint32_t width, uint32_t height, uint32_t levels = 1);   // align(align(height, 4) * pitch, 4096) for one level
 
 // Level L of a linear 2D texture as fdl6_layout lays it out (fd6_layout.c:181-201, 233-283; freedreno_layout.h:143

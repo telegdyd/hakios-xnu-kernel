@@ -1213,9 +1213,10 @@ bool FakeGpu::execBlit(const uint32_t* p, uint32_t count) {
         return false;
     }
     const uint32_t bpp = bytesPerPixel(fmt);
-    // a linear image of a known format, or the one tiled image this driver makes: a depth texture (FMT6_32_FLOAT, TILE6_3)
+    // a linear image of a known format, or the one tiled image this driver makes: a depth texture (FMT6_32_FLOAT or
+    // FMT6_16_UNORM, TILE6_3)
     const uint32_t tile = fieldOf(info, A6XX_RB_2D_DST_INFO_TILE_MODE__MASK, A6XX_RB_2D_DST_INFO_TILE_MODE__SHIFT);
-    const bool tiled = tile == TILE6_3 && (fmt == FMT6_32_FLOAT || fmt == FMT6_8_UINT);
+    const bool tiled = tile == TILE6_3 && (fmt == FMT6_32_FLOAT || fmt == FMT6_16_UNORM || fmt == FMT6_8_UINT);
     // ...or a UBWC one (TILE6_3 with FLAGS, RGBA8-sized, WZYX): what a copy or a Clear writes a compressed texture through
     const bool ubwc = tile == TILE6_3 && (info & A6XX_RB_2D_DST_INFO_FLAGS) != 0 && ubwcFormat(fmt) &&
                       fieldOf(info, A6XX_RB_2D_DST_INFO_COLOR_SWAP__MASK, A6XX_RB_2D_DST_INFO_COLOR_SWAP__SHIFT) == WZYX;
@@ -1235,6 +1236,7 @@ bool FakeGpu::execBlit(const uint32_t* p, uint32_t count) {
     case FMT6_16_FLOAT: case FMT6_16_16_FLOAT: case FMT6_16_16_16_16_FLOAT: case FMT6_11_11_10_FLOAT: case FMT6_10_10_10_2_UNORM_DEST:
         want = R2D_FLOAT16;
         break;
+    case FMT6_16_UNORM:   // (a 16-bit depth: the red channel 16 bits and no float)
     case FMT6_32_FLOAT: case FMT6_32_32_FLOAT: case FMT6_32_32_32_32_FLOAT: want = R2D_FLOAT32; break;
     case FMT6_32_UINT: case FMT6_32_32_32_32_UINT: want = R2D_INT32; break;
     case FMT6_8_UINT: want = R2D_INT8; break;
@@ -1277,7 +1279,7 @@ bool FakeGpu::execBlit(const uint32_t* p, uint32_t count) {
     }
     if (tiled) {
         // a TILE6_3 image: 4096-aligned, the pitch a multiple of 256 bytes, its rows counted to 16 (fdl6_tile_alignment
-        // for cpp 4). Its bytes are in an order this model does not reproduce, so the fill is judged and not written.
+        // for cpp 2 and 4). Its bytes are in an order this model does not reproduce, so the fill is judged and not written.
         // (an S8 plane: cpp 1, so its pitch is a multiple of 128 bytes and its rows are counted to 32)
         const bool s8 = fmt == FMT6_8_UINT;
         const uint64_t rows = (uint64_t(y1) + 1 + (s8 ? 31 : 15)) / (s8 ? 32 : 16) * (s8 ? 32 : 16);
@@ -1545,7 +1547,7 @@ bool FakeGpu::eventBlit() {
         const uint32_t cbase = reg(REG_A6XX_RB_BLIT_BASE_GMEM), stl = reg(REG_A6XX_RB_BLIT_SCISSOR_TL), sbr = reg(REG_A6XX_RB_BLIT_SCISSOR_BR);
         // (a depth or stencil plane's clear says DEPTH, the mask 0x1, as gallium's emit_subpass_clears, whose RB_CCU_CNTL
         // ours is)
-        const bool zsPlane = cfmt == FMT6_32_FLOAT || cfmt == FMT6_8_UINT;
+        const bool zsPlane = cfmt == FMT6_32_FLOAT || cfmt == FMT6_16_UNORM || cfmt == FMT6_8_UINT;
         const bool depthBit = (info & A6XX_RB_BLIT_INFO_DEPTH) != 0;
         const uint32_t mask = fieldOf(info, A6XX_RB_BLIT_INFO_CLEAR_MASK__MASK, A6XX_RB_BLIT_INFO_CLEAR_MASK__SHIFT);
         if (zsPlane != depthBit || mask != (depthBit ? 0x1u : 0xfu)) {
@@ -1559,6 +1561,11 @@ bool FakeGpu::eventBlit() {
             const bool stencil = cfmt == FMT6_8_UINT;
             const uint32_t named = stencil ? reg(REG_A6XX_RB_STENCIL_INFO) & A6XX_RB_STENCIL_INFO_SEPARATE_STENCIL
                                            : fieldOf(reg(REG_A6XX_RB_DEPTH_BUFFER_INFO), A6XX_RB_DEPTH_BUFFER_INFO_DEPTH_FORMAT__MASK, A6XX_RB_DEPTH_BUFFER_INFO_DEPTH_FORMAT__SHIFT);
+            // (the depth's own format: a 16-bit depth cleared as a 32-bit float holds another number, and at the edge none)
+            if (!stencil && named != uint32_t(cfmt == FMT6_16_UNORM ? DEPTH6_16 : DEPTH6_32)) {
+                fault(text("a GMEM depth clear of format %llu into a depth buffer of format %llu (DEPTH6_16 1, DEPTH6_32 4)", cfmt, named));
+                return false;
+            }
             // (RB_STENCIL_INFO's sixth word, RB_STENCIL_BUFFER_BASE_GMEM, 0x8886)
             const uint32_t at = reg(stencil ? REG_A6XX_RB_STENCIL_INFO + 5 : REG_A6XX_RB_DEPTH_BUFFER_BASE_GMEM);
             if (named == 0 || at != cbase) {
@@ -1682,6 +1689,21 @@ bool FakeGpu::execDraw(const uint32_t* p, uint32_t count) {
     d.primType = fieldOf(p[0], CP_DRAW_INDX_OFFSET_0_PRIM_TYPE__MASK, CP_DRAW_INDX_OFFSET_0_PRIM_TYPE__SHIFT);
     d.sourceSelect = fieldOf(p[0], CP_DRAW_INDX_OFFSET_0_SOURCE_SELECT__MASK, CP_DRAW_INDX_OFFSET_0_SOURCE_SELECT__SHIFT);
     d.visCull = fieldOf(p[0], CP_DRAW_INDX_OFFSET_0_VIS_CULL__MASK, CP_DRAW_INDX_OFFSET_0_VIS_CULL__SHIFT);
+    d.lrzCntl = uint32_t(reg(REG_A6XX_GRAS_LRZ_CNTL));
+    if (d.lrzCntl & A6XX_GRAS_LRZ_CNTL_ENABLE) {
+        // (the A730's low-resolution depth, lrz.hpp: a draw that uses one this submission has not cleared drops what an
+        // older pass hid, and one with no memory behind it is the SMMU's fault)
+        const uint64_t base = reg64(REG_A6XX_GRAS_LRZ_BUFFER_BASE), fc = reg64(REG_A6XX_GRAS_LRZ_FAST_CLEAR_BUFFER_BASE);
+        if (chipId_ != kChipA730.id) {
+            fault("a draw with GRAS_LRZ_CNTL.ENABLE: this driver uses the low-resolution depth on the A730 alone");
+        } else if (base == 0 || fc <= base || at(base, fc - base + 0x1800) == nullptr) {
+            fault(text("a draw with LRZ and its buffer at %#llx, fast clear at %#llx: outside every buffer", base, fc));
+        } else if (lrzCleared_ != base) {
+            fault(text("a draw with LRZ into %#llx, not cleared in this submission (%#llx was)", base, lrzCleared_));
+        } else if (reg(0x810b) != 3 || (reg(REG_A6XX_RB_LRZ_CNTL) & A6XX_RB_LRZ_CNTL_ENABLE) == 0) {
+            fault(text("a draw with LRZ and GRAS_LRZ_CNTL2 %#llx (3), RB_LRZ_CNTL %#llx (1)", reg(0x810b), reg(REG_A6XX_RB_LRZ_CNTL)));
+        }
+    }
     d.numInstances = p[1];
     d.numIndices = p[2];
     if (d.primType != DI_PT_TRILIST && d.primType != DI_PT_TRISTRIP && d.primType != DI_PT_LINELIST && d.primType != DI_PT_LINESTRIP) {
@@ -2192,7 +2214,7 @@ bool FakeGpu::execDraw(const uint32_t* p, uint32_t count) {
     }
     d.vsUbos = uint32_t(vs_.ubos.size());
     d.fsUbos = uint32_t(fs_.ubos.size());
-    // the depth: none, or a DEPTH6_32 buffer laid out as texture.cpp lays a Depth32Float texture (TILE6_3: 4096-aligned,
+    // the depth: none, or a DEPTH6_32 or DEPTH6_16 buffer laid out as texture.cpp lays a Depth32Float or Depth16Unorm texture (TILE6_3: 4096-aligned,
     // the pitch a multiple of 256 bytes holding the window's width, the window's rows counted to 16 inside a buffer),
     // the format the same in GRAS_SU_DEPTH_BUFFER_INFO, the depth registers written in this submission (context state),
     // the test enable the same in RB_DEPTH_CNTL and GRAS_SU_DEPTH_CNTL, a write only with the test. A draw that writes
@@ -2242,8 +2264,8 @@ bool FakeGpu::execDraw(const uint32_t* p, uint32_t count) {
                 return false;
             }
         } else {
-            if (depthFormat != DEPTH6_32 || fieldOf(reg(REG_A6XX_GRAS_SU_DEPTH_BUFFER_INFO), A6XX_RB_DEPTH_BUFFER_INFO_DEPTH_FORMAT__MASK, 0) != depthFormat) {
-                fault(text("depth format %llu in RB_DEPTH_BUFFER_INFO and %llu in GRAS_SU_DEPTH_BUFFER_INFO: DEPTH6_32 in both is what this GPU model runs", depthFormat,
+            if ((depthFormat != DEPTH6_32 && depthFormat != DEPTH6_16) || fieldOf(reg(REG_A6XX_GRAS_SU_DEPTH_BUFFER_INFO), A6XX_RB_DEPTH_BUFFER_INFO_DEPTH_FORMAT__MASK, 0) != depthFormat) {
+                fault(text("depth format %llu in RB_DEPTH_BUFFER_INFO and %llu in GRAS_SU_DEPTH_BUFFER_INFO: DEPTH6_32 or DEPTH6_16 in both is what this GPU model runs", depthFormat,
                            fieldOf(reg(REG_A6XX_GRAS_SU_DEPTH_BUFFER_INFO), A6XX_RB_DEPTH_BUFFER_INFO_DEPTH_FORMAT__MASK, 0)));
                 return false;
             }
@@ -2258,11 +2280,13 @@ bool FakeGpu::execDraw(const uint32_t* p, uint32_t count) {
             const uint64_t base = reg64(REG_A6XX_RB_DEPTH_BUFFER_BASE);
             const uint32_t br = reg(REG_A6XX_GRAS_SC_WINDOW_SCISSOR_BR);
             const uint64_t width = (br & 0x3fff) + 1, rows = ((br >> 16 & 0x3fff) + 1 + 15) / 16 * 16;
-            // (a multisample one holds the draw's sample count of 4-byte depths a texel: fdl6's cpp 4 * samples, its pitch a
-            // multiple of 64 such texels)
-            if (base % 4096 != 0 || pitch % (256 * d.samples) != 0 || pitch < width * 4 * d.samples || at(base, rows * pitch) == nullptr) {
+            // (a multisample one holds the draw's sample count of 4-byte depths a texel, or 2-byte ones: fdl6's cpp that many
+            // times the samples, its pitch a multiple of 64 such texels, and of 256 bytes at cpp 2)
+            const uint64_t cpp = (depthFormat == DEPTH6_16 ? 2 : 4) * d.samples, unit = std::max<uint64_t>(256, 64 * cpp);
+            // (in tiles the depth lives in GMEM, and a tile may reach past the last row: the memory is named, not touched)
+            if (base % 4096 != 0 || pitch % unit != 0 || pitch < width * cpp || at(base, (inTile_ || binning_ ? 1 : rows) * pitch) == nullptr) {
                 fault(text("the depth buffer at %#llx with a pitch of %llu bytes, ", base, pitch) + text("%llu rows, ", rows) +
-                      text("%llu sample(s): not 4096-aligned, not a multiple of 256 a sample, narrower than the window, or outside every buffer", d.samples));
+                      text("%llu sample(s): not 4096-aligned, not a multiple of %llu, narrower than the window, or outside every buffer", d.samples, unit));
                 return false;
             }
             if (test != ((reg(REG_A6XX_GRAS_SU_DEPTH_CNTL) & A6XX_GRAS_SU_DEPTH_CNTL_Z_TEST_ENABLE) != 0) || (write && !test)) {
@@ -2464,11 +2488,12 @@ bool FakeGpu::execDraw(const uint32_t* p, uint32_t count) {
             // (the depth's and the separate stencil's bins likewise: below the colour cache, apart from the written targets')
             {
                 uint32_t bw = 0, bh = 0, w4[4] = {};
-                const bool depthOn = fieldOf(reg(REG_A6XX_RB_DEPTH_BUFFER_INFO), A6XX_RB_DEPTH_BUFFER_INFO_DEPTH_FORMAT__MASK, 0) != DEPTH6_NONE;
+                const uint32_t depthIn = fieldOf(reg(REG_A6XX_RB_DEPTH_BUFFER_INFO), A6XX_RB_DEPTH_BUFFER_INFO_DEPTH_FORMAT__MASK, 0);
+                const bool depthOn = depthIn != DEPTH6_NONE;
                 const bool stencilOn = (reg(REG_A6XX_RB_STENCIL_INFO) & A6XX_RB_STENCIL_INFO_SEPARATE_STENCIL) != 0;
                 if ((depthOn || stencilOn) && tileState(&bw, &bh, w4)) {
                     uint64_t zs[2][2] = {{reg(REG_A6XX_RB_DEPTH_BUFFER_INFO + 5), 0}, {reg(REG_A6XX_RB_STENCIL_INFO + 5), 0}};
-                    zs[0][1] = depthOn ? zs[0][0] + uint64_t(bw) * bh * 4 * d.samples : 0;
+                    zs[0][1] = depthOn ? zs[0][0] + uint64_t(bw) * bh * (depthIn == DEPTH6_16 ? 2 : 4) * d.samples : 0;
                     zs[1][1] = stencilOn ? zs[1][0] + uint64_t(bw) * bh * d.samples : 0;
                     for (uint32_t k = 0; k < 2; k++) {
                         if (zs[k][1] == 0) continue;
@@ -2964,6 +2989,7 @@ bool FakeGpu::executeWords(const uint32_t* w, uint32_t words, int depth) {
                         memcpy(d, p + 3, 4);
                     }
                     if (ev == 0x21) { gen7BlitDirty_ = false; drawsWithoutCcuFlush_ = 0; }
+                    if (ev == LRZ_CLEAR) lrzCleared_ = reg64(REG_A6XX_GRAS_LRZ_BUFFER_BASE);
                     if (ev == 0x20) drawsWithoutDepthFlush_ = 0;
                     if (ev == 0x31) { gen7ComputeDirty_ = false; drawsWithoutCacheFlush_ = 0; }
                     break;
@@ -3656,6 +3682,7 @@ void FakeGpu::run(const Job& job) {
     drawsInSubmission_ = drawsWithoutCcuFlush_ = drawsWithoutCacheFlush_ = drawsWithoutDepthFlush_ = 0;
     written_.clear();
     gen7Thread_ = gen7ComputeDirty_ = gen7BlitDirty_ = false;
+    lrzCleared_ = 0;
     // each of the submission's command buffers an IB1 of the kernel's ring, one after another; IB_SIZE holds 20 bits,
     // and a longer one would run cut short (pm4::kMaxIbWords)
     bool ok = true;

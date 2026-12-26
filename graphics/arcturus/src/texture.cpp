@@ -210,7 +210,9 @@ uint64_t texturePitch(const FormatInfo& format, uint32_t width) {
     // fd6_layout.c:181-201 for a layout the driver chooses: pitchalign = cpp_shift, then pitch0 = align(width * cpp,
     // 1 << (pitchalign + 6)) = align(width * cpp, 64 * cpp); so a row is a multiple of 64 pixels
     // (a block format counts blocks across, as fdl_set_pitchalign does: nblocksx * cpp, cpp the block's bytes)
-    uint64_t unit = 64ull * format.bytesPerPixel;
+    // (a tiled layout of 2 bytes a pixel, which a 16-bit depth has: pitchalign 2 for its cpp_shift of 1, so 128 pixels,
+    // fdl6_tile_alignment; at 64 the depth unit and the 2D engine disagreed about the last tiles of a row)
+    const uint64_t unit = format.depth && format.bytesPerPixel == 2 ? 256 : 64ull * format.bytesPerPixel;
     return (uint64_t(blocksAcross(format, width)) * format.bytesPerPixel + unit - 1) / unit * unit;
 }
 
@@ -231,6 +233,8 @@ TextureLevel textureLevel(const FormatInfo& format, uint32_t width, uint32_t hei
 }
 
 namespace {
+// (TEX_CONST_2's PITCHALIGN: log2 of texturePitch's unit, past 64 bytes)
+uint32_t pitchAlignOf(const FormatInfo& format) { return format.depth && format.bytesPerPixel == 2 ? 2 : log2u(format.bytesPerPixel); }
 uint64_t depthBytes(const FormatInfo& format, uint32_t width, uint32_t height) {
     uint64_t rows = (uint64_t(height) + 15) / 16 * 16;
     return (rows * texturePitch(format, width) + 4095) / 4096 * 4096;
@@ -290,8 +294,8 @@ uint64_t textureBytes(const FormatInfo& format, uint32_t width, uint32_t height,
     }
     if (format.depth) {
         // "Linear D/S is not supported by HW" (fd6_layout.c:157-164): a depth format is laid out TILE6_3 on every level, its
-        // rows counted to the tiled height alignment of 16 for cpp 4 (fdl6_tile_alignment, :81-95; the pitch is
-        // texturePitch's, the same 64 * cpp), the layer 4096-aligned, and so is the base (base_align, :102-104: the
+        // rows counted to the tiled height alignment of 16 for cpp 2 and 4 (fdl6_tile_alignment, :81-95; the pitch
+        // is texturePitch's), the layer 4096-aligned, and so is the base (base_align, :102-104: the
         // buffer is whole pages)
         uint64_t rows = (uint64_t(height) + 15) / 16 * 16;
         return (rows * texturePitch(format, width) + 4095) / 4096 * 4096;
@@ -1041,7 +1045,7 @@ bool Texture::readSlices(uint32_t level, uint32_t x, uint32_t y, uint32_t z, uin
 a6xx::TexConst Texture::makeSampledDescriptor() const {
     // PITCHALIGN = log2(pitch alignment / 64) = log2(cpp) for the pitch texturePitch chose (fd6_layout.c:194-201, fd6_view.c:244);
     // a surface's rows carry the alignment their pitch has, wrapSurface worked it out
-    a6xx::TexConst d = texture2d(gpuAddress(), desc_.width, desc_.height, uint32_t(pitch_), pitchAlign_ != ~0u ? pitchAlign_ : log2u(info_->bytesPerPixel),
+    a6xx::TexConst d = texture2d(gpuAddress(), desc_.width, desc_.height, uint32_t(pitch_), pitchAlign_ != ~0u ? pitchAlign_ : pitchAlignOf(*info_),
                                  info_->fmt6, info_->swap, info_->hasAlpha, info_->srgb, desc_.mipLevels, desc_.mipLevels > 1 ? buffer_->length() : 0);
     if (desc_.type == TextureType::k1D) {
         d.dword[2] = (d.dword[2] & ~A6XX_TEX_CONST_2_TYPE__MASK) | A6XX_TEX_CONST_2_TYPE(A6XX_TEX_1D);
@@ -1111,7 +1115,7 @@ a6xx::TexConst Texture::levelDescriptor(uint32_t level) const {
     // RB wrote there compressed, which linear rows over the same memory would read as noise)
     if (ubwc_) return sampledDescriptor();
     const TextureLevel L = this->level(level);
-    a6xx::TexConst d = texture2d(levelAddress(level), L.width, L.height, uint32_t(L.pitch), pitchAlign_ != ~0u ? pitchAlign_ : log2u(info_->bytesPerPixel),
+    a6xx::TexConst d = texture2d(levelAddress(level), L.width, L.height, uint32_t(L.pitch), pitchAlign_ != ~0u ? pitchAlign_ : pitchAlignOf(*info_),
                                  info_->fmt6, info_->swap, info_->hasAlpha, info_->srgb);
     d.dword[0] = swizzleWord(d.dword[0]);
     return d;
