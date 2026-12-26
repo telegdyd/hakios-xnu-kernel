@@ -422,6 +422,7 @@ static uint64_t gVSyncDue, gVSyncTold;
 static struct { uint32_t id; uint64_t begun, due, told, came; } gFrameBegun[FRAME_BEGUN];
 static struct frame_times_frame * gFrameTimesFrames;
 static struct frame_times_work * gFrameTimesWork;
+static uint32_t gFrameTimesFence;               /* the last submission given */
 static uint32_t gFrameTimesNext;                        /* frames written */
 
 static void
@@ -459,6 +460,7 @@ hakios_frame_times_given(uint32_t fence, uint64_t entered, const char * name)
 
 	strlcpy(w.name, name, sizeof(w.name));
 	gFrameTimesWork[fence % FRAME_TIMES_WORK] = w;
+	gFrameTimesFence = fence;
 }
 
 extern "C" void
@@ -653,6 +655,8 @@ mdssRelease(void)
 #define SSPP_SRC_UNPACK         0x34
 #define SSPP_SRC_OP_MODE        0x38
 #define SSPP_FETCH_CONFIG       0x48
+#define SSPP_CURRENT_SRC0_ADDR  0xa4                    /* what the pipe reads now, not what it is to read next */
+#define SSPP_CURRENT_SRC2_ADDR  0xac
 #define SSPP_UBWC_ERROR_STATUS  0x138
 #define SSPP_UBWC_STATIC_CTRL   0x144
 #define MDSS_UBWC_DEC_VERSION   0x058                   /* (of the block's first page, before MDSS_WINDOW_FIRST: msm_mdss.c) */
@@ -2063,6 +2067,7 @@ public:
 	void flipPipesScaled(const MiniIOSurface * s, uint32_t plain = 0);     /* PLAIN: S in plain rows so far apart instead */
 	bool packedSum(uint32_t sums[2], uint32_t * wrong);
 	void packedCheck(MiniIOSurface * s, uint64_t phys);
+	void packedLook(uint32_t from);
 	void flipPipesHome(void);
 	void flipSurfaceSet(MiniIOSurface * s);
 	void flipSurfaceTaken(void);
@@ -5103,16 +5108,7 @@ IOMobileFramebuffer::flipCommit(int shown, uint64_t phys, uint32_t videoFlush)
 {
 	uint32_t ctl = kDPUCTLs[FLIP_CTL];
 
-	/* (what the pipes made of the compressed frames until now: bit 31 clears it) */
-	for (unsigned i = 0; gPackedShown && i < fFlipPipeCount; i++) {
-		const uint32_t wrong = mdssRead(fFlipPipe[i] + SSPP_UBWC_ERROR_STATUS);
-
-		if (wrong != 0) {
-			gPackedErrors++;
-			gPackedErrorAt = wrong;
-			mdssWrite(fFlipPipe[i] + SSPP_UBWC_ERROR_STATUS, 1u << 31);
-		}
-	}
+	packedLook(1);
 	__atomic_store_n(&gStillFrames, intfRead(INTF_FRAME_COUNT), __ATOMIC_SEQ_CST);
 	__asm__ volatile ("dsb sy" ::: "memory");
 	mdssWrite(ctl + CTL_FLUSH, fFlipFlush | videoFlush);
@@ -5317,12 +5313,12 @@ IOMobileFramebuffer::flipSurfaceAsleep(void)
 
 /*
  * What became of the window server's last frames, each way it can be stuck told apart (kern.hakios.fb_frame_events): a swap
- * begun (b), GPU work that draws into a frame (d; D: one the display reads), the swap come (p), shown (f), waited for (w),
- * cancelled (c), and the frame on the panel put aside (a: flipAside).
+ * begun (b), GPU work that draws into a frame (d; D: one the display reads) and is given to the GPU (g, its number), the
+ * swap come (p), shown (f), waited for (w), cancelled (c), and the frame on the panel put aside (a: flipAside).
  */
-#define FRAME_EVENTS            128
+#define FRAME_EVENTS            512
 static uint32_t gFlipAsides;
-static struct { uint64_t at; uint32_t sid, value; char kind; } gFrameEvents[FRAME_EVENTS];
+static struct frame_event gFrameEvents[FRAME_EVENTS];
 static uint32_t gFrameEventNext;
 
 extern "C" void
@@ -5335,6 +5331,146 @@ hakios_fb_frame_event(char kind, uint32_t sid, uint32_t value)
 	e.value = value;
 	e.kind = kind;
 }
+
+static struct frame_watch * gWatches;           /* FRAME_WATCHES of them, once asked for */
+static uint32_t gWatchOn, gWatchNumber;
+static struct frame_watch * gWatchOpen;         /* its events still to come (the watcher's) */
+static uint64_t gWatchLooked;
+
+/* What the pipes made of the compressed frames until now (bit 31 clears it). The display's registers held by the caller. */
+void
+IOMobileFramebuffer::packedLook(uint32_t from)
+{
+	const uint64_t now = mach_absolute_time(), looked = __atomic_exchange_n(&gWatchLooked, now, __ATOMIC_RELAXED);
+	uint32_t wrong[2] = { 0, 0 };
+
+	for (unsigned i = 0; gPackedShown && i < fFlipPipeCount; i++) {
+		const uint32_t each = mdssRead(fFlipPipe[i] + SSPP_UBWC_ERROR_STATUS);
+
+		if (each != 0) {
+			gPackedErrors++;
+			gPackedErrorAt = each;
+			if (i < 2) {
+				wrong[i] = each;
+			}
+		}
+	}
+	if ((wrong[0] | wrong[1]) == 0) {
+		return;
+	}
+	if (gWatchOn != 0 && gWatches != NULL && gWatchOpen == NULL) {
+		struct frame_watch * w = &gWatches[gWatchNumber % FRAME_WATCHES];
+
+		w->number = 0;
+		w->from = from;
+		w->at = now;
+		w->looked = looked;
+		w->refresh = intfRead(INTF_FRAME_COUNT);
+		w->line = flipLine();
+		for (unsigned i = 0; i < 2 && i < fFlipPipeCount; i++) {
+			w->wrong[i] = wrong[i];
+			w->next[i][0] = mdssRead(fFlipPipe[i] + SSPP_SRC0_ADDR);
+			w->next[i][1] = mdssRead(fFlipPipe[i] + SSPP_SRC2_ADDR);
+			w->now[i][0] = mdssRead(fFlipPipe[i] + SSPP_CURRENT_SRC0_ADDR);
+			w->now[i][1] = mdssRead(fFlipPipe[i] + SSPP_CURRENT_SRC2_ADDR);
+		}
+		w->flush = mdssRead(kDPUCTLs[FLIP_CTL] + CTL_FLUSH) & fFlipFlush;
+		w->flipped = fFlipWritten;
+		w->flipped_line = fFlipWrittenLine;
+		w->shown = w->shown_at = w->shown_drawn = w->left = w->left_at = w->left_drawn = 0;
+		if (fFlipSurfaceLock != NULL) {
+			IOLockLock(fFlipSurfaceLock);
+			if (fFlipSurface != NULL) {
+				w->shown = fFlipSurface->sid;
+				w->shown_at = (uint32_t) MiniIOSurfaceScanoutAddress(fFlipSurface);
+				w->shown_drawn = fFlipSurface->drawn;
+			}
+			if (fFlipSurfaceLeft != NULL) {
+				w->left = fFlipSurfaceLeft->sid;
+				w->left_at = (uint32_t) MiniIOSurfaceScanoutAddress(fFlipSurfaceLeft);
+				w->left_drawn = fFlipSurfaceLeft->drawn;
+			}
+			IOLockUnlock(fFlipSurfaceLock);
+		}
+		__atomic_store_n(&gWatchOpen, w, __ATOMIC_RELEASE);
+	}
+	for (unsigned i = 0; i < fFlipPipeCount; i++) {
+		mdssWrite(fFlipPipe[i] + SSPP_UBWC_ERROR_STATUS, 1u << 31);
+	}
+}
+
+/* fb_ubwc_watch: a look every FRAME_WATCH_US while it is on, and what went on around an error kept a little after it. */
+static void
+packedWatch(__unused void * parameter, __unused wait_result_t result)
+{
+	uint64_t after;
+
+	nanoseconds_to_absolutetime((uint64_t) FRAME_WATCH_AFTER_MS * NSEC_PER_MSEC, &after);
+	while (__atomic_load_n(&gWatchOn, __ATOMIC_ACQUIRE) != 0) {
+		struct frame_watch * w = __atomic_load_n(&gWatchOpen, __ATOMIC_ACQUIRE);
+
+		if (gFlipFramebuffer != NULL && !gPanelAsleep && mdssHold()) {
+			gFlipFramebuffer->packedLook(0);
+			mdssRelease();
+		}
+		if (w != NULL && mach_absolute_time() - w->at >= after) {
+			const uint32_t next = gFrameEventNext, fence = gFrameTimesFence;
+
+			for (uint32_t i = 0; i < FRAME_WATCH_EVENTS; i++) {
+				w->events[i] = gFrameEvents[(next - FRAME_WATCH_EVENTS + i) % FRAME_EVENTS];
+			}
+			for (uint32_t i = 0; gFrameTimesWork != NULL && i < FRAME_WATCH_WORK; i++) {
+				w->work[i] = gFrameTimesWork[(fence - FRAME_WATCH_WORK + 1 + i) % FRAME_TIMES_WORK];
+			}
+			w->number = ++gWatchNumber;
+			__atomic_store_n(&gWatchOpen, (struct frame_watch *) NULL, __ATOMIC_RELEASE);
+		}
+		delay_for_interval(FRAME_WATCH_US, NSEC_PER_USEC);
+	}
+	__atomic_store_n(&gWatchOn, 0, __ATOMIC_RELEASE);
+}
+
+static int
+sysctl_fb_ubwc_watch SYSCTL_HANDLER_ARGS
+{
+#pragma unused(arg1, arg2)
+	uint32_t on = gWatchOn;
+	const uint32_t was = on;
+	int error = sysctl_handle_int(oidp, &on, 0, req);
+	thread_t thread;
+
+	if (error != 0 || req->newptr == USER_ADDR_NULL || (on != 0) == (was != 0)) {
+		return error;
+	}
+	if (on != 0 && gWatches == NULL) {
+		gWatches = (struct frame_watch *) IOMallocZeroData(FRAME_WATCHES * sizeof(*gWatches));
+		if (gWatches == NULL) {
+			return ENOMEM;
+		}
+	}
+	__atomic_store_n(&gWatchOn, on != 0, __ATOMIC_RELEASE);
+	if (on == 0) {
+		delay_for_interval(5, NSEC_PER_MSEC);   /* (the watcher sees it, before another is started) */
+	} else if (kernel_thread_start(&packedWatch, NULL, &thread) != KERN_SUCCESS) {
+		gWatchOn = 0;
+		return ENOMEM;
+	} else {
+		thread_set_thread_name(thread, "compressed frames watched");
+		thread_deallocate(thread);
+	}
+	return 0;
+}
+SYSCTL_PROC(_kern_hakios, OID_AUTO, fb_ubwc_watch, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, sysctl_fb_ubwc_watch, "IU",
+    "1: keep what went on around each compressed frame the display could not read (fb_ubwc_watched)");
+
+static int
+sysctl_fb_ubwc_watched SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	return gWatches == NULL ? ENOENT : SYSCTL_OUT(req, gWatches, FRAME_WATCHES * sizeof(*gWatches));
+}
+SYSCTL_PROC(_kern_hakios, OID_AUTO, fb_ubwc_watched, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, sysctl_fb_ubwc_watched,
+    "S", "struct frame_watch (board/frame_times.h), the last 16");
 
 /*
  * From a GPU submission that is to draw into S, which the display reads: S is the frame on the panel, and no newer one is on
@@ -7063,11 +7199,11 @@ sysctl_fb_frame_events SYSCTL_HANDLER_ARGS
 		return ENOMEM;
 	}
 	text[0] = 0;
-	for (uint32_t i = 0; i < FRAME_EVENTS && n + 48 < size; i++) {
+	for (uint32_t i = FRAME_EVENTS - 128; i < FRAME_EVENTS && n + 48 < size; i++) {
 		const auto & e = gFrameEvents[(first + i) % FRAME_EVENTS];
 
 		if (e.at != 0 && e.at <= now) {
-			n += (size_t) snprintf(text + n, size - n, "%c%u/%u@%llu ", e.kind, e.sid, e.value, micros(now - e.at) / 100);
+			n += (size_t) snprintf(text + n, size - n, "%c%u/%u@%llu ", (char) e.kind, e.sid, e.value, micros(now - e.at) / 100);
 		}
 	}
 	error = SYSCTL_OUT(req, text, n + 1);
@@ -7075,7 +7211,7 @@ sysctl_fb_frame_events SYSCTL_HANDLER_ARGS
 	return error;
 }
 SYSCTL_PROC(_kern_hakios, OID_AUTO, fb_frame_events, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, sysctl_fb_frame_events, "A",
-    "what became of the window server's last frames: b begun, d drawn (D: one the panel shows), p handed over, f shown, c cancelled, w waited for, a put aside");
+    "what became of the window server's last frames: b begun, d drawn (D: one the panel shows), g given to the GPU, p handed over, f shown, c cancelled, w waited for, a put aside");
 
 extern uint32_t hakios_gpu_packed_waits[2];             /* BoardGPU.cpp */
 

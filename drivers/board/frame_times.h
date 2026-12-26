@@ -36,6 +36,39 @@ struct frame_times_work {
 	char            name[16];       /* whose */
 };
 
+/*
+ * kern.hakios.fb_ubwc_watch=1: the pipes looked at every FRAME_WATCH_US for a compressed frame they could not read. What
+ * they were at then, and FRAME_WATCH_AFTER_MS later the last events and submissions, both sides of it (fb_ubwc_watched:
+ * the last FRAME_WATCHES of them, in no order). fb_times=1 gives the GPU's times.
+ */
+#define FRAME_WATCHES           16u
+#define FRAME_WATCH_US          200u
+#define FRAME_WATCH_AFTER_MS    16u
+#define FRAME_WATCH_EVENTS      256u
+#define FRAME_WATCH_WORK        192u
+
+struct frame_event {
+	uint64_t        at;
+	uint32_t        sid, value;
+	uint32_t        kind, unused;
+};
+
+struct frame_watch {
+	uint32_t        number;         /* which error, from 1 */
+	uint32_t        from;           /* 0: the look every FRAME_WATCH_US, 1: the next frame's flush */
+	uint64_t        at, looked;     /* seen; and not there yet at the look before */
+	uint32_t        refresh, line;  /* the pictures begun (INTF_FRAME_COUNT), and the line the panel was at */
+	uint32_t        wrong[2];       /* each pipe's word */
+	uint32_t        next[2][2];     /* each pipe's addresses as last written: pixels, flags */
+	uint32_t        now[2][2];      /* ... and those it reads */
+	uint32_t        flush, flipped_line;    /* the flushes not taken yet; the line at the last one */
+	uint64_t        flipped;
+	uint32_t        shown, shown_at, shown_drawn;   /* the surface last given to the display: number, address, GPU work */
+	uint32_t        left, left_at, left_drawn;      /* ... and the one it took the place of, until that is taken */
+	struct frame_event events[FRAME_WATCH_EVENTS];
+	struct frame_times_work work[FRAME_WATCH_WORK];
+};
+
 #ifdef __cplusplus
 extern "C" {
 #endif

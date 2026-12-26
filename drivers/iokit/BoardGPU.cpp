@@ -3364,6 +3364,9 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 			if (b->surface != NULL && ((flags & (MSM_SUBMIT_BO_WRITE | GPU_SUBMIT_BO_TRACK)) != 0 ||
 			    (flags & (MSM_SUBMIT_BO_READ | MSM_SUBMIT_BO_WRITE)) == 0)) {
 				b->surface->drawn = request->fence;
+				if (b->surface->ubwcPitch != 0) {
+					hakios_fb_frame_event('g', b->surface->sid, request->fence);
+				}
 			} else if (b->surface != NULL && !fYields && hakios_gpu_dcvs_policy != 0 && gpuAppSized(b->surface)) {
 				hakios_gpu_app_frame(b->surface->drawn);        /* (a program's picture, put into this frame) */
 			}
