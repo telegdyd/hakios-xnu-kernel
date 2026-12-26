@@ -165,11 +165,12 @@ unsigned arcturus_engine_kernel_imageblock_data_size(arcturus_engine_kernel *ker
  * buffer the command buffers keep alive while they use it) */
 arcturus_engine_texture *arcturus_engine_texture_new(arcturus_engine_device *device, unsigned type, unsigned pixel_format,
     unsigned width, unsigned height, unsigned usage);
-/* a 2D, one-level RGBA8Unorm (70) or BGRA8Unorm (80) texture the GPU reads compressed (UBWC). With ShaderRead usage
- * alone, what replace and read see are its rows, copied in by the GPU before a draw or a dispatch samples it after they
- * changed. With RenderTarget usage too, it is a render target the GPU alone draws, clears, copies, samples and fetches,
- * and it has no rows: replace and read refuse it, as Metal refuses them on a private texture. Never with ShaderWrite (no
- * kernel stores into UBWC on this GPU). NULL with the reason. */
+/* a 2D, one-level RGBA8Unorm (70), BGRA8Unorm (80), RGBA16Float (115) or XR (550 to 555, stored as RGBA16Float) texture
+ * the GPU reads compressed (UBWC). With ShaderRead usage alone, what replace and read see are its rows, copied in by the
+ * GPU before a draw or a dispatch samples it after they changed. With RenderTarget usage too, it is a render target the
+ * GPU alone draws, clears, copies, samples and fetches, and it has no rows: replace and read refuse it, as Metal refuses
+ * them on a private texture. With ShaderWrite only where kernels store into one (arcturus_engine_stores_compressed). NULL
+ * with the reason. */
 arcturus_engine_texture *arcturus_engine_texture_new_compressed(arcturus_engine_device *device, unsigned pixel_format, unsigned width, unsigned height,
     unsigned usage);
 /* where a texture's pixels live: 0 its own memory, 1 an IOSurface, 2 a buffer's rows, 3 compressed (with rows of its own) */

@@ -67,22 +67,34 @@ std::shared_ptr<Texture> linear(Rig& r, uint32_t w, uint32_t h, PixelFormat f, u
     return t;
 }
 
-// every pixel its own word: (y << 16 | x) ^ SALT, so that a pixel moved, swapped or masked shows
+// the formats a render target is compressed in (the XR ones are stored as RGBA16Float)
+const PixelFormat kFormats[] = {PixelFormat::kRGBA8Unorm, PixelFormat::kBGRA8Unorm, PixelFormat::kRGBA16Float};
+
+// every pixel its own word: (y << 16 | x) ^ SALT, so that a pixel moved, swapped or masked shows -- and in an eight-byte
+// one a second word, the first's complement
 void fillCoords(Texture& t, uint32_t salt = 0) {
-    std::vector<uint32_t> rows(uint64_t(t.width()) * t.height());
+    const uint32_t words = t.info().bytesPerPixel / 4;
+    std::vector<uint32_t> rows(uint64_t(t.width()) * t.height() * words);
     for (uint32_t y = 0; y < t.height(); y++) {
-        for (uint32_t x = 0; x < t.width(); x++) rows[uint64_t(y) * t.width() + x] = (y << 16 | x) ^ salt;
+        for (uint32_t x = 0; x < t.width(); x++) {
+            for (uint32_t k = 0; k < words; k++) rows[(uint64_t(y) * t.width() + x) * words + k] = (y << 16 | x) ^ salt ^ (k ? ~0u : 0u);
+        }
     }
     std::string why;
-    CHECK(t.replace(0, 0, t.width(), t.height(), rows.data(), uint64_t(t.width()) * 4, &why));
+    CHECK(t.replace(0, 0, t.width(), t.height(), rows.data(), uint64_t(t.width()) * words * 4, &why));
 }
 uint32_t coordsWrong(const Texture& t, uint32_t salt = 0) {
-    std::vector<uint32_t> rows(uint64_t(t.width()) * t.height());
+    const uint32_t words = t.info().bytesPerPixel / 4;
+    std::vector<uint32_t> rows(uint64_t(t.width()) * t.height() * words);
     std::string why;
-    if (!t.read(0, 0, t.width(), t.height(), rows.data(), uint64_t(t.width()) * 4, &why)) return ~0u;
+    if (!t.read(0, 0, t.width(), t.height(), rows.data(), uint64_t(t.width()) * words * 4, &why)) return ~0u;
     uint32_t wrong = 0;
     for (uint32_t y = 0; y < t.height(); y++) {
-        for (uint32_t x = 0; x < t.width(); x++) wrong += rows[uint64_t(y) * t.width() + x] != ((y << 16 | x) ^ salt);
+        for (uint32_t x = 0; x < t.width(); x++) {
+            bool same = true;
+            for (uint32_t k = 0; k < words; k++) same = same && rows[(uint64_t(y) * t.width() + x) * words + k] == ((y << 16 | x) ^ salt ^ (k ? ~0u : 0u));
+            wrong += !same;
+        }
     }
     return wrong;
 }
@@ -111,12 +123,12 @@ void lastFault(Rig& r) {
 }
 }  // namespace
 
-// The 2D engine's copy into a compressed target and back out of it gives the rows back, RGBA8 and BGRA8 (whose linear
-// rows are WXYZ and whose tiles are WZYX: the engine reorders both ways), at sizes that are and are not whole UBWC
+// The 2D engine's copy into a compressed target and back out of it gives the rows back, in every format (BGRA8's
+// linear rows are WXYZ and its tiles WZYX: the engine reorders both ways), at sizes that are and are not whole UBWC
 // blocks; and what the compressed texture's memory holds is not those rows (the model masks it, as compression would
 // change it) -- so the rows surviving is the two copies' doing
 TEST(a_compressed_target_gives_back_through_copies_what_was_copied_in) {
-    for (const PixelFormat f : {PixelFormat::kRGBA8Unorm, PixelFormat::kBGRA8Unorm}) {
+    for (const PixelFormat f : kFormats) {
         for (const auto& [w, h] : {std::pair<uint32_t, uint32_t>{64, 64}, {301, 70}}) {
             Rig r;
             std::string why;
@@ -139,11 +151,12 @@ TEST(a_compressed_target_gives_back_through_copies_what_was_copied_in) {
             CHECK_EQ(coordsWrong(*b), 0u);
             CHECK(r.fake->stats().ubwcCopies == 1 && r.fake->stats().ubwcReads == 1);
             // (the first row of the compressed texture's memory is not the first row of what went in)
-            const std::vector<uint8_t> raw = r.fake->memory(c->gpuAddress(), uint64_t(w) * 4);
-            std::vector<uint32_t> first(w);
+            const uint64_t row = uint64_t(w) * c->info().bytesPerPixel;
+            const std::vector<uint8_t> raw = r.fake->memory(c->gpuAddress(), row);
+            std::vector<uint8_t> first(row);
             std::string rwhy;
-            CHECK(a->read(0, 0, w, 1, first.data(), uint64_t(w) * 4, &rwhy));
-            CHECK(raw.size() == uint64_t(w) * 4 && std::memcmp(raw.data(), first.data(), raw.size()) != 0);
+            CHECK(a->read(0, 0, w, 1, first.data(), row, &rwhy));
+            CHECK(raw.size() == row && std::memcmp(raw.data(), first.data(), raw.size()) != 0);
         }
     }
 }
@@ -153,7 +166,7 @@ TEST(a_compressed_target_gives_back_through_copies_what_was_copied_in) {
 // too (the binning pass first, each tile given its streams), as the phone runs CoreAnimation's passes. Its twin, the
 // same pass without its loads (gmemLoad off), stores what GMEM held instead, and every pixel is wrong
 TEST(a_gmem_pass_loads_and_stores_a_compressed_attachment) {
-    for (const PixelFormat f : {PixelFormat::kRGBA8Unorm, PixelFormat::kBGRA8Unorm}) {
+    for (const PixelFormat f : kFormats) {
         for (const auto& [w, h, binned] : {std::tuple<uint32_t, uint32_t, bool>{301, 70, false}, {832, 1792, false}, {832, 1792, true}}) {
             for (int loads = 1; loads >= 0; loads--) {
                 Rig r;
@@ -198,9 +211,10 @@ TEST(a_gmem_pass_loads_and_stores_a_compressed_attachment) {
 // clear and the store; either way the pixels copied out are the linear twin's, byte for byte, the draw over a corner
 // notwithstanding
 TEST(a_clear_of_a_compressed_target_comes_out_as_a_linear_ones) {
-    for (const PixelFormat f : {PixelFormat::kRGBA8Unorm, PixelFormat::kBGRA8Unorm}) {
+    for (const PixelFormat f : kFormats) {
         for (int gm = 0; gm < 2; gm++) {
             std::vector<uint32_t> got[2];
+            const uint32_t words = formatInfo(f)->bytesPerPixel / 4;
             for (int comp = 0; comp < 2; comp++) {
                 Rig r;
                 std::string why;
@@ -232,8 +246,8 @@ TEST(a_clear_of_a_compressed_target_comes_out_as_a_linear_ones) {
                     CHECK_EQ(r.fake->stats().ubwcFills, gm ? 0u : 1u);
                     CHECK(gm ? r.fake->stats().tileClears != 0 && r.fake->stats().ubwcStores != 0 : r.fake->stats().tiles == 0);
                 }
-                got[comp].resize(100 * 37);
-                CHECK(b->read(0, 0, 100, 37, got[comp].data(), 400, &why));
+                got[comp].resize(100 * 37 * words);
+                CHECK(b->read(0, 0, 100, 37, got[comp].data(), 400 * words, &why));
             }
             CHECK(got[0] == got[1]);
             CHECK(got[0][0] != ((0u << 16 | 0u) ^ 0x5a5a5a5au));   // (cleared, not what the copy's destination held)
@@ -247,7 +261,7 @@ TEST(a_clear_of_a_compressed_target_comes_out_as_a_linear_ones) {
 // tiles (its bin in GMEM, as for any attachment)
 TEST(a_compressed_target_is_drawn_into_sampled_and_fetched) {
     using namespace a6xx;
-    for (const PixelFormat f : {PixelFormat::kRGBA8Unorm, PixelFormat::kBGRA8Unorm}) {
+    for (const PixelFormat f : kFormats) {
         for (int gm = 0; gm < 2; gm++) {
             Rig r;
             std::string why;
@@ -466,6 +480,19 @@ TEST(a_compressed_target_refuses_what_its_layout_cannot_serve) {
     if (srgb != nullptr) {
         const a6xx::TexConst d = srgb->sampledDescriptor(), e = c->sampledDescriptor();
         CHECK(d.dword[0] == (e.dword[0] | a6xx::A6XX_TEX_CONST_0_SRGB) && d.dword[3] == e.dword[3] && d.dword[7] == e.dword[7] && d.dword[10] == e.dword[10]);
+    }
+    {
+        // (an XR format is stored as RGBA16Float, but neither is a view of the other: the bytes Metal promises are not these)
+        auto half = compressed(r, 128, 64, PixelFormat::kRGBA16Float, &why), xr = compressed(r, 128, 64, PixelFormat::kBGRA10_XR, &why);
+        CHECK(half != nullptr && xr != nullptr);
+        if (half != nullptr && xr != nullptr) {
+            CHECK(Texture::view(half, PixelFormat::kBGRA10_XR, TextureType::k2D, 0, 1, 0, 1, &why) == nullptr);
+            CHECK(Texture::view(xr, PixelFormat::kRGBA16Float, TextureType::k2D, 0, 1, 0, 1, &why) == nullptr);
+            CHECK(Texture::view(xr, PixelFormat::kBGRA10_XR, TextureType::k2D, 0, 1, 0, 1, &why) != nullptr);
+        }
+        // (a format the layout is not worked out for is refused by name)
+        why.clear();
+        CHECK(compressed(r, 128, 64, PixelFormat::kR8Unorm, &why) == nullptr && why.find("is what is served") != std::string::npos);
     }
     const uint8_t swz[4] = {4, 3, 2, 5};
     auto swizzled = Texture::swizzled(c, swz, &why);

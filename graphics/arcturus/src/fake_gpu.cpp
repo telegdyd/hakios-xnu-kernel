@@ -300,6 +300,9 @@ void FakeGpu::fault(const std::string& why) {
     stats_.lastFault = why;
 }
 
+// the formats this model keeps UBWC images of: those the driver lays out so (texture.hpp's compressible)
+static bool ubwcFormat(uint32_t fmt) { return fmt == a6xx::FMT6_8_8_8_8_UNORM || fmt == a6xx::FMT6_16_16_16_16_FLOAT; }
+
 // UBWC images. The hardware's compressed form is not reproduced: each byte of an image lies where linear rows of the
 // same pitch would put it, XORed with a mask of its offset from the image's start -- so that a reader with the image's
 // base and pitch and the UBWC view gets the pixels back, and any other (linear rows, another pitch, another image's
@@ -737,8 +740,8 @@ bool FakeGpu::check2d(const uint32_t* d, const char* what, uint32_t i, bool samp
             fault(who + ": a UBWC image through an IBO: this GPU stores and loads images as linear rows alone");
             return false;
         }
-        if (fmt != FMT6_8_8_8_8_UNORM || fieldOf(d[0], A6XX_TEX_CONST_0_SWAP__MASK, A6XX_TEX_CONST_0_SWAP__SHIFT) != WZYX) {
-            fault(who + text(": a UBWC texture of format %llu, swap %llu: an 8-bit RGBA layout, WZYX as every tiled one is (fd6_pipe2swap)", fmt,
+        if (!ubwcFormat(fmt) || fieldOf(d[0], A6XX_TEX_CONST_0_SWAP__MASK, A6XX_TEX_CONST_0_SWAP__SHIFT) != WZYX) {
+            fault(who + text(": a UBWC texture of format %llu, swap %llu: RGBA8 or RGBA16Float, WZYX as every tiled one is (fd6_pipe2swap)", fmt,
                              fieldOf(d[0], A6XX_TEX_CONST_0_SWAP__MASK, A6XX_TEX_CONST_0_SWAP__SHIFT)));
             return false;
         }
@@ -1214,7 +1217,7 @@ bool FakeGpu::execBlit(const uint32_t* p, uint32_t count) {
     const uint32_t tile = fieldOf(info, A6XX_RB_2D_DST_INFO_TILE_MODE__MASK, A6XX_RB_2D_DST_INFO_TILE_MODE__SHIFT);
     const bool tiled = tile == TILE6_3 && (fmt == FMT6_32_FLOAT || fmt == FMT6_8_UINT);
     // ...or a UBWC one (TILE6_3 with FLAGS, RGBA8-sized, WZYX): what a copy or a Clear writes a compressed texture through
-    const bool ubwc = tile == TILE6_3 && (info & A6XX_RB_2D_DST_INFO_FLAGS) != 0 && fmt == FMT6_8_8_8_8_UNORM &&
+    const bool ubwc = tile == TILE6_3 && (info & A6XX_RB_2D_DST_INFO_FLAGS) != 0 && ubwcFormat(fmt) &&
                       fieldOf(info, A6XX_RB_2D_DST_INFO_COLOR_SWAP__MASK, A6XX_RB_2D_DST_INFO_COLOR_SWAP__SHIFT) == WZYX;
     if (bpp == 0 || (tile != TILE6_LINEAR && !tiled && !ubwc) || (tile == TILE6_LINEAR && (info & A6XX_RB_2D_DST_INFO_FLAGS) != 0)) {
         fault(text("a fill into format %llu, tile mode %llu", fmt, tile) + ((info & A6XX_RB_2D_DST_INFO_FLAGS) ? " with FLAGS" : "") +
@@ -1352,7 +1355,7 @@ bool FakeGpu::execCopy(uint32_t fmt, uint32_t bpp, uint32_t ifmt, uint32_t x0, u
     const uint32_t sswap = fieldOf(info, A6XX_SP_PS_2D_SRC_INFO_COLOR_SWAP__MASK, A6XX_SP_PS_2D_SRC_INFO_COLOR_SWAP__SHIFT);
     const uint32_t dswap = fieldOf(reg(REG_A6XX_RB_2D_DST_INFO), A6XX_RB_2D_DST_INFO_COLOR_SWAP__MASK, A6XX_RB_2D_DST_INFO_COLOR_SWAP__SHIFT);
     // a UBWC source (TILE6_3 with FLAGS, RGBA8, WZYX), read through its flag buffer (SP_PS_2D_SRC_FLAGS)
-    const bool subwc = stile == TILE6_3 && (info & A6XX_SP_PS_2D_SRC_INFO_FLAGS) != 0 && sfmt == FMT6_8_8_8_8_UNORM && sswap == WZYX;
+    const bool subwc = stile == TILE6_3 && (info & A6XX_SP_PS_2D_SRC_INFO_FLAGS) != 0 && ubwcFormat(sfmt) && sswap == WZYX;
     // (the TP's format at the source, the colour column's at the destination: they differ for RGB10A2 alone). Across
     // swaps only between the two 8-bit RGBA orders: the engine reads the source's into its own and writes the
     // destination's, which is how a linear BGRA8 texture's rows reach a tiled layout's WZYX and come back
@@ -1589,7 +1592,7 @@ bool FakeGpu::eventBlit() {
     // with its flag buffer in RB_BLIT_FLAG_DST (the address, then the pitch and the layer, MRT's fields)
     const uint32_t dtile = fieldOf(dstInfo, A6XX_RB_BLIT_DST_INFO_TILE_MODE__MASK, A6XX_RB_BLIT_DST_INFO_TILE_MODE__SHIFT);
     const bool ubwc = dtile == TILE6_3 && (dstInfo & A6XX_RB_BLIT_DST_INFO_FLAGS) != 0 &&
-                      fieldOf(dstInfo, A6XX_RB_BLIT_DST_INFO_COLOR_FORMAT__MASK, A6XX_RB_BLIT_DST_INFO_COLOR_FORMAT__SHIFT) == FMT6_8_8_8_8_UNORM &&
+                      ubwcFormat(fieldOf(dstInfo, A6XX_RB_BLIT_DST_INFO_COLOR_FORMAT__MASK, A6XX_RB_BLIT_DST_INFO_COLOR_FORMAT__SHIFT)) &&
                       fieldOf(dstInfo, A6XX_RB_BLIT_DST_INFO_COLOR_SWAP__MASK, A6XX_RB_BLIT_DST_INFO_COLOR_SWAP__SHIFT) == WZYX;
     // the destination's samples: as many as the bins' (a load or a store sample for sample), or one from more (a store
     // that resolves: each pixel's samples averaged, channel by channel -- 4-byte unorm formats, what is resolved here)
@@ -1847,7 +1850,7 @@ bool FakeGpu::execDraw(const uint32_t* p, uint32_t count) {
         // wherever its flag registers point
         const bool flagged = ((fieldOf(reg(REG_A6XX_RB_RENDER_CNTL), A6XX_RB_RENDER_CNTL_FLAG_MRTS__MASK, A6XX_RB_RENDER_CNTL_FLAG_MRTS__SHIFT) >> t) & 1) != 0;
         const uint32_t swap = fieldOf(bufInfo, A6XX_RB_MRT_BUF_INFO_COLOR_SWAP__MASK, A6XX_RB_MRT_BUF_INFO_COLOR_SWAP__SHIFT);
-        if ((tile != TILE6_LINEAR && (tile != TILE6_3 || format != FMT6_8_8_8_8_UNORM || swap != WZYX || !flagged)) || (tile == TILE6_LINEAR && flagged)) {
+        if ((tile != TILE6_LINEAR && (tile != TILE6_3 || !ubwcFormat(format) || swap != WZYX || !flagged)) || (tile == TILE6_LINEAR && flagged)) {
             fault("RB_MRT_BUF_INFO[" + which + "]: " + text("tile mode %llu, format %llu, swap %llu", tile, format, swap) + (flagged ? ", FLAG_MRTS set" : "") +
                   ": a linear target without FLAG_MRTS, or an RGBA8 UBWC one (TILE6_3, WZYX) with it, is what this GPU model runs");
             return false;
