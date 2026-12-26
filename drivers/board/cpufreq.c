@@ -312,13 +312,8 @@ l3_raise(void)
 #define LLCC_BANK0              0x09200000
 #define LLCC_BCAST              0x09600000
 #define LLCC_SIZE               0x58000
-#define LLCC_SM8450_BANK0       0x19200000      /* live.dts: cache-controller@19200000 (qcom,waipio-llcc, qcom,llcc-v21) */
-#define LLCC_SM8450_BCAST       0x19a00000
-#define LLCC_SM8450_SIZE        0x80000
 #define LLCC_HW_INFO            0x30000         /* (broadcast) the version: 0xMMmmpp00 */
 #define LLCC_STATUS0            0x3000c         /* (a bank) [31:28] the number of banks */
-#define LLCC_V21_HW_INFO        0x34000         /* ... both from version 2.1 on (Linux: llcc_v2_1_reg_offset; the SM8450's) */
-#define LLCC_V21_STATUS0        0x3400c
 #define LLCC_ACT_CTRL(n)        ((n) * 0x1000)  /* [0] trigger, [2:1] opcode: 1 activate, 2 deactivate */
 #define LLCC_ACT_STATUS(n)      (4 + (n) * 0x1000)      /* [0] active, [1] inactive */
 #define LLCC_ATTR0(n)           (0x21000 + 8 * (n))     /* [15:0] reserved ways, [31:16] bonus ways */
@@ -338,6 +333,8 @@ static const struct llcc_slice {
 	{ 12, 1, 0, 1, 0, 512 },        /* GPU */
 	{ 13, 1, 1, 0, 1, 256 },        /* MMUHWT: the system SMMU's table walks */
 };
+extern void hakios_llcc_start(void) __attribute__((weak));     /* board/llcc.c: the SM8450's */
+extern void hakios_llcc_quiesce(void) __attribute__((weak));
 static vm_offset_t llcc_bcast;
 static bool llcc_activated;
 
@@ -397,21 +394,20 @@ llcc_setup(void)
 	uint32_t mode = 0, version, banks;
 	vm_offset_t bank0, buffer = 0;
 	uint32_t *perm = NULL;
-	bool sm8450 = hakios_board()->soc != NULL && strcmp(hakios_board()->soc, "sm8450") == 0;
 
 	PE_parse_boot_argn("llcc", &mode, sizeof(mode));
 	if (mode == 0) {
 		return;
 	}
-	/* (an SM8250's OSM is where an SM7325's EPSS is, and its slices are not these; SM8450 is read-only here) */
-	if (!sm8450 && (hakios_board()->cpufreq.epss != L3_EPSS + 0x1000 || hakios_board()->cpufreq.block != HAKIOS_CPUFREQ_EPSS)) {
+	/* (an SM8250's OSM is where an SM7325's EPSS is, and its slices are not these) */
+	if (hakios_board()->cpufreq.epss != L3_EPSS + 0x1000 || hakios_board()->cpufreq.block != HAKIOS_CPUFREQ_EPSS) {
 		tell("llcc: not this SoC (the cores' %s at %#x): left alone\n", layout->name, hakios_board()->cpufreq.epss);
 		return;
 	}
-	llcc_bcast = ml_io_map(sm8450 ? LLCC_SM8450_BCAST : LLCC_BCAST, sm8450 ? LLCC_SM8450_SIZE : LLCC_SIZE);
-	bank0 = ml_io_map(sm8450 ? LLCC_SM8450_BANK0 : LLCC_BANK0, sm8450 ? LLCC_SM8450_SIZE : LLCC_SIZE);
-	version = *(volatile uint32_t *)(llcc_bcast + (sm8450 ? LLCC_V21_HW_INFO : LLCC_HW_INFO));
-	banks = *(volatile uint32_t *)(bank0 + (sm8450 ? LLCC_V21_STATUS0 : LLCC_STATUS0)) >> 28;
+	llcc_bcast = ml_io_map(LLCC_BCAST, LLCC_SIZE);
+	bank0 = ml_io_map(LLCC_BANK0, LLCC_SIZE);
+	version = *(volatile uint32_t *)(llcc_bcast + LLCC_HW_INFO);
+	banks = *(volatile uint32_t *)(bank0 + LLCC_STATUS0) >> 28;
 	tell("llcc: version %#x, %u banks; kept through power collapse %#x, writes' slices %#x/%#x, no capacity %#x\n",
 	    version, banks, *(volatile uint32_t *)(llcc_bcast + LLCC_PCB_ACT), *(volatile uint32_t *)(llcc_bcast + LLCC_WRSC_EN),
 	    *(volatile uint32_t *)(llcc_bcast + LLCC_WRSC_CACHEABLE_EN), *(volatile uint32_t *)(llcc_bcast + LLCC_DIS_CAP_ALLOC));
@@ -424,7 +420,7 @@ llcc_setup(void)
 			    a0 & 0xffff, a0 >> 16, (a1 >> 4) & 7, a1 & 8 ? " fixed" : "", (a1 >> 16) * 64 * (banks ? banks : 1) / 1024);
 		}
 	}
-	if (sm8450 || mode != 2) {
+	if (mode != 2) {
 		return;
 	}
 	if (version >= 0x04010000 || banks == 0 || banks > 4) {
@@ -1185,6 +1181,7 @@ park_start(void)
 }
 
 /* every group back at its top row and the cache slices as the boot loader left them, for the loader (hakios_ddr_quiesce) */
+
 void
 hakios_cpufreq_quiesce(void)
 {
@@ -1192,6 +1189,9 @@ hakios_cpufreq_quiesce(void)
 		gov_quiesce();
 	}
 	llcc_quiesce();
+	if (hakios_llcc_quiesce != NULL) {
+		hakios_llcc_quiesce();
+	}
 }
 
 void
@@ -1237,6 +1237,9 @@ hakios_cpufreq_init(void)
 	hakios_membench();                      /* (after the cores' clocks: bsd/dev/board/bench.c) */
 	l3_raise();
 	llcc_setup();
+	if (hakios_llcc_start != NULL) {
+		hakios_llcc_start();
+	}
 	/* the groups by their load from here on (cpu_gov), and the small cores parked (park_small): one thread looks */
 	gov_start();
 	if (hakios_soc_sleep_init != NULL) {
