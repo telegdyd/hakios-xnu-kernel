@@ -939,6 +939,68 @@ read_ahead(void)
 	CHECK(*reg(actlr) == 3, "as it was: %#x", *reg(actlr));
 }
 
+/*
+ * gpu-acd: the table is stock's (a bit for each speed that has a level, the levels one after another), sent only once the
+ * always-on processor was told, and told again when it changes; a board without levels sends nothing
+ */
+static char aop_heard[4][64];
+static unsigned aop_said;
+static bool aop_answers;
+
+bool
+hakios_aop_message(const char *text)
+{
+	if (aop_answers && aop_said < 4) {
+		snprintf(aop_heard[aop_said++], sizeof(aop_heard[0]), "%s", text);
+	}
+	return aop_answers;
+}
+
+static void
+acd(void)
+{
+	static const uint32_t levels[13] = { 0, 0, 0x882f5ffd, 0, 0x882f5ffd, 0xa82e5ffd, 0x882e5ffd, 0x882e5ffd, 0x882e5ffd, 0xa82d5ffd,
+	    0x882d5ffd, 0x882c5ffd, 0x882c5ffd };
+	static struct adreno_board_profile p;
+	struct hfi_acd_table table;
+
+	phone();
+	p = *gpu_profile;
+	p.generation = 7;
+	p.speed_count = 13;
+	gpu_profile = &p;
+	CHECK(gpu_acd_table(&p, &table) == 0 && table.by_level == 0, "a board without levels has no table");
+	slumber_resuming = true;
+	gpu_acd_tell();
+	CHECK(aop_said == 0 && gpu_acd_told == -1, "and says nothing");
+
+	memcpy(p.acd_levels, levels, sizeof(levels));
+	CHECK(gpu_acd_table(&p, &table) == 10 && table.count == 10 && table.version == 1 && table.stride == 1, "ten levels: %u", table.count);
+	CHECK(table.by_level == 0x1ff4, "speeds 2 and 4 to 12: %#x", table.by_level);
+	CHECK(table.data[0] == 0x882f5ffd && table.data[2] == 0xa82e5ffd && table.data[9] == 0x882c5ffd && table.data[10] == 0,
+	    "from the slowest up, without gaps");
+	CHECK(sizeof(table) / 4 == 37, "the message is the vendor's 37 words: %zu", sizeof(table) / 4);
+
+	/* the mailbox not up yet: asked again at the next start, and the GMU not given the table */
+	gpu_acd_tell();
+	gpu_acd_boot();
+	CHECK(gpu_acd_told == -1 && gpu_acd_on == 0, "not without the always-on processor's word");
+	aop_answers = true;
+	gpu_acd_tell();
+	gpu_acd_tell();
+	CHECK(aop_said == 1 && strcmp(aop_heard[0], "{class: gpu, res: acd, val: 1}") == 0, "told once: %u, %s", aop_said, aop_heard[0]);
+	gpu_acd = 0;
+	gpu_acd_tell();
+	gpu_acd_boot();
+	CHECK(aop_said == 2 && strcmp(aop_heard[1], "{class: gpu, res: acd, val: 0}") == 0 && gpu_acd_on == 0, "and that it is off");
+	/* one the GMU refused is not asked of it again, and the always-on processor hears so */
+	gpu_acd = 1;
+	gpu_acd_tell();
+	gpu_acd_refused = 1;
+	gpu_acd_tell();
+	CHECK(aop_said == 4 && strcmp(aop_heard[3], "{class: gpu, res: acd, val: 0}") == 0, "off after a refusal: %u", aop_said);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -953,6 +1015,7 @@ main(int argc, char **argv)
 		{ "a730_forced_suspend", a730_forced_suspend }, { "a730_irq_wakeup", a730_irq_wakeup },
 		{ "a730_slumber_after_fault", a730_slumber_after_fault }, { "a730_slumber_by_force", a730_slumber_by_force },
 		{ "a730_slumber_given_up", a730_slumber_given_up }, { "bigger_entries", bigger_entries }, { "read_ahead", read_ahead },
+		{ "acd", acd },
 	};
 
 	if (argc < 2) {

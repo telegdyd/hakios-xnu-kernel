@@ -233,7 +233,8 @@ BOARD_SCHEMA = {
             'speed_fuse': (int, True), 'gaming_fuse': (int, True), 'highest_bank_bit': (int, True),
             'gcc_debug_gpucc': (int, True), 'zap_must_authenticate': (bool, False),
             'speeds_khz': ([int], True), 'speed_levels': ([int], True), 'default_speed': (int, True),
-            'alt_model': (str, False), 'alt_bins': ([int], False), 'speed_bus': ([int], False)},
+            'alt_model': (str, False), 'alt_bins': ([int], False), 'speed_bus': ([int], False),
+            'acd_levels': ([int], False)},
     'mic': {'codec_reset': (int, True), 'dmics': ([int], False), 'dmic_bias': ([int], False), 'bias_mv': ([int], False),
             'supplies': ([str], False), 'supply_mv': ([int], False)},
     'camera': {'pmic_pins': ([int], False), 'pmic_reset': (int, False), 'sensors': ([CAMERA_SENSOR], True), 'test_sensor': (str, False),
@@ -1185,6 +1186,9 @@ def load(problems=None):
             if 'speed_bus' in gpu and (len(gpu['speed_bus']) != len(speeds) or
                                        not all(0 <= v <= 15 for v in gpu['speed_bus'])):
                 problems.add(f'{rel} [gpu]', "speed_bus: the GMU's bus vote for each of speeds_khz, 0 to 15")
+            if 'acd_levels' in gpu and (len(gpu['acd_levels']) != len(speeds) or
+                                        not all(0 <= v <= 0xffffffff for v in gpu['acd_levels'])):
+                problems.add(f'{rel} [gpu]', 'acd_levels: qcom,acd-level for each of speeds_khz, 0 for one without')
             if ('alt_model' in gpu) != ('alt_bins' in gpu) or not 1 <= len(gpu.get('alt_bins', [0])) <= 2:
                 problems.add(f'{rel} [gpu]', 'alt_model goes with alt_bins, one or two speed bins')
         if 'mic' in data and not 0 <= data['mic']['codec_reset'] <= 255:
@@ -1819,6 +1823,8 @@ def table_text(socs, boards):
             if 'speed_bus' in gpu:
                 out.append(f'\t\t\t.speed_bus_count = {len(gpu["speed_bus"])}, '
                            f'.speed_bus = {{ {", ".join(str(v) for v in gpu["speed_bus"])} }},')
+            if 'acd_levels' in gpu:
+                out.append(f'\t\t\t.acd_levels = {{ {", ".join(f"{v:#x}" for v in gpu["acd_levels"])} }},')
             out += [
                 '\t\t},',
             ]

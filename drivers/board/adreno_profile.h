@@ -23,6 +23,7 @@ struct adreno_board_profile {
 	bool zap_must_authenticate;             /* stop when TrustZone does not confirm the zap shader */
 	uint32_t speed_count, default_speed;    /* speeds[0] is "off": the board's speeds follow from 1 */
 	struct adreno_speed speeds[16];
+	uint32_t acd_levels[16];                /* as speeds: the one for each; 0: none */
 };
 
 /* A642's patch high nibble encodes target, not patch: GMU expects it in [31:28]. */
@@ -69,6 +70,7 @@ adreno_profile_for_board(void)
 	p->speeds[0] = (struct adreno_speed){ 0, 0 };
 	for (unsigned i = 0; i < board->gpu.speed_count; i++) {
 		p->speeds[i + 1] = (struct adreno_speed){ board->gpu.speeds_khz[i], board->gpu.speed_levels[i] };
+		p->acd_levels[i + 1] = board->gpu.acd_levels[i];
 	}
 	return p;
 }
