@@ -1577,6 +1577,46 @@ TEST(a730_a_resolved_attachment_is_loaded_in_every_tile) {
     }
 }
 
+// One CP_WAIT_FOR_IDLE a pass after its stores, the last tile's, as gallium's tiles on the A730 have none between them;
+// after every tile's with gmemTileWfi, with concurrent resolves (the stores then overlap what follows) and on the A6XX
+TEST(a730_tiles_wait_once_a_pass_after_their_stores) {
+    Rig r;
+    auto t = a730Target(r, 1440, 3216);
+    if (!t) return;
+    RenderPass a;
+    a.color0 = t.get();
+    struct { bool a730, every, resolve, fetch, waitsEach; } const cases[] = {
+        {true, false, false, false, false}, {true, false, false, true, false}, {true, true, false, false, true},
+        {true, false, true, false, true},   {false, false, false, false, true}};
+    for (const auto& c : cases) {
+        const uint32_t chip = c.a730 ? kChipA730.id : kChipA635.id;
+        render::GmemPlan p;
+        CHECK(render::gmemPlan(a, &p, nullptr, ~0u, chip));
+        CHECK(p.tiles() > 1);
+        pm4::Stream s(chip);
+        render::Options o;
+        o.gmemTileWfi = c.every;
+        o.gen7ConcurrentResolve = c.resolve;
+        render::encodeGmem(s, a, p, {{0x100000, 4}}, 0x200000, o, 1, 1, c.fetch);
+        // between a tile's RM6_BIN_RESOLVE and its RM6_BIN_RENDER_END: whether it waited
+        std::vector<bool> waited;
+        bool resolving = false;
+        const auto& w = s.words();
+        for (size_t i = 0; i < w.size();) {
+            const auto h = pm4::decode(w[i]);
+            if (h.kind == pm4::Header::kCommand && h.opcode == a6xx::CP_SET_MARKER) {
+                resolving = (w[i + 1] & 0xf) == a6xx::RM6_BIN_RESOLVE;
+                if (resolving) waited.push_back(false);
+            } else if (h.kind == pm4::Header::kCommand && h.opcode == pm4::kWaitForIdle && resolving) {
+                waited.back() = true;
+            }
+            i += h.count + 1;
+        }
+        CHECK_EQ(waited.size(), size_t(p.tiles()));
+        for (size_t k = 0; k < waited.size(); k++) CHECK_EQ(bool(waited[k]), c.waitsEach || k + 1 == waited.size());
+    }
+}
+
 // the stream's A7XX tile words as freedreno's FD730 writes them, and the sysmem state back after the tiles
 TEST(a730_gmem_pass_writes_the_a7xx_tile_registers) {
     Rig r;

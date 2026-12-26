@@ -8844,6 +8844,7 @@ hm_fps_draws(void)
  * as before -- RenderBox's icons then lose rows; 32768: a pass whose like cleared metal_gmem_draws last time recorded
  * both ways all the same, as before; 65536: GMEM shared among all of a pass's attachments, not those its like touched
  * lately, as before; 524288: every tile of a binned pass loaded and stored, primitives in it or not, as before;
+ * 8388608: a wait for idle after every tile, not after a pass's last alone, as before;
  * 16777216: such a tile's draws run there as well, as before; 33554432: bins about as tall as wide, not strips of the
  * screen's width), for a bisect.
  * metal_gmem_cycle=N,N,...@SECONDS instead: each of those values in turn, SECONDS (20 when not given) each, from the

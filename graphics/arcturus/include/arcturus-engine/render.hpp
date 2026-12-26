@@ -568,7 +568,10 @@ struct Options {
                                     // RM6_BIN_END_OF_DRAWS (which hangs at the third tile), 0 all of it)
     bool gmemBinningTrace = false;  // (the same bisect inside one run: the command processor writes where it has got to into the VSC
                                     // buffer's sizes page at kVscTraceAt, so that a hang still says which packet it stopped at)
-    bool gmemTileWfi = true;     // a CP_WAIT_FOR_IDLE after each tile's stores (turnip's tu6_render_tile): off only to measure it
+    bool gmemTileWfi = false;    // a CP_WAIT_FOR_IDLE after every tile's stores (turnip's tu6_render_tile), not after the last tile's
+                                 // alone. The A7XX's tiles do without, as gallium's do on the A730 (fd6_emit_tile_gmem2mem, fd6_emit_tile_prep):
+                                 // a tile's event blits stay in order behind its draws and before the next tile's while concurrent
+                                 // resolves are off; with them on, and on the A6XX, every tile waits whatever this says
     bool gmemLoad = true;        // each tile's load from memory (off: the fake's twin, whose stores then show GMEM's own contents)
     bool gmemFetchCcuFlush = true;   // (A7XX) a fetching tile waits for the colour CCU's flush after its loads: off only to
                                      // show what it fixes (probe gmem_fetch_map)

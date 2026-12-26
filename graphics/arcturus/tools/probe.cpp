@@ -5158,7 +5158,7 @@ static void drawSuite(Gpu& gpu, std::shared_ptr<CommandQueue>& queue, uint64_t c
                         std::string swhy;
                         auto s0 = Texture::make(gpu, sd, &swhy), s1 = Texture::make(gpu, sd, &swhy);
                         const Program mrtp{pick(kernels::tri_flat_vs_air, kernels::a730_tri_flat_vs_air), pick(kernels::tri_mrt_fs_air, kernels::a730_tri_mrt_fs_air), Linkage{}, "tri_mrt"};
-                        bool tileWfi = true;
+                        bool tileWfi = false;
                         auto costOf = [&](int draws, bool gm, bool binned = false) {
                             double best = 1e30;
                             for (int rep = 0; rep < 3; rep++) {
@@ -5192,13 +5192,11 @@ static void drawSuite(Gpu& gpu, std::shared_ptr<CommandQueue>& queue, uint64_t c
                             snprintf(text, sizeof text, "GMEM pass shape: 2 screens, Clear, 1 or 140 tiny draws: GMEM %.0f / %.0f us (%.2f us a draw a tile), sysmem %.0f / %.0f us",
                                      g1, g140, (g140 - g1) / (139.0 * 52), s1c, s140);
                             report(g1 > 0 && g140 > 0 && s1c > 0 && s140 > 0, text);
-                            // what the wait for idle after each tile's stores costs (measured only: without it the next
-                            // tile's clear may land in GMEM before the store has read it)
-                            tileWfi = false;
+                            // what a wait for idle after every tile's stores, not the last's alone, costs
                             const double n1 = costOf(1, true), nb = costOf(140, true, true);
                             tileWfi = true;
-                            const double b140 = costOf(140, true, true);
-                            std::printf("probe: (GMEM pass shape without the wait after each tile: %.0f us for 1 draw; 140 binned %.0f us, %.0f with it)\n", n1, nb, b140);
+                            const double w1 = costOf(1, true), b140 = costOf(140, true, true);
+                            std::printf("probe: (GMEM pass shape with one wait a pass: %.0f us for 1 draw, 140 binned %.0f us; with one after every tile %.0f and %.0f us)\n", n1, nb, w1, b140);
                         } else {
                             report(false, "GMEM pass shape: the targets: " + swhy);
                         }

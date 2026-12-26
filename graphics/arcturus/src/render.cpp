@@ -5074,7 +5074,9 @@ void encodeGmem(pm4::Stream& stream, const RenderPass& pass, const GmemPlan& pla
                 // a store whose destination has fewer samples than GMEM)
                 if ((resolve >> i) & 1) blit(i, BLIT_EVENT_STORE, true);
             }
-            if (o.gmemTileWfi) stream.waitForIdle();
+            // (the last tile's always: the stores are done before the CCU's lines are dropped below)
+            const bool lastTile = ry + 1 == plan.rows && rx + 1 == plan.cols;
+            if (lastTile || !g7 || o.gmemTileWfi || o.gen7ConcurrentResolve || o.ccuConcurrentResolve) stream.waitForIdle();
             command1(stream, CP_SET_MARKER, setMarker0(RM6_BIN_RENDER_END));
             crumb(0x400 + ty * plan.cols + tx);
         }
@@ -6489,6 +6491,7 @@ void CommandBuffer::closePass() {
         if (gmemOff_ & kGmemUncondDraws) tileOptions.gmemCondDraws = false;
         if (gmemOff_ & kGmemUncondLoads) tileOptions.gmemCondLoad = false;
         if (gmemOff_ & kGmemUncondStores) tileOptions.gmemCondStore = false;
+        if (gmemOff_ & kGmemTileWfi) tileOptions.gmemTileWfi = true;
         // (the draws as IB2s of whole packets that IB_SIZE's 20 bits can count: a pass of some thousands of draws is more
         // than 2^20 words, which one IB2 ran modulo 2^20)
         std::vector<std::pair<uint64_t, uint32_t>> bodies;
