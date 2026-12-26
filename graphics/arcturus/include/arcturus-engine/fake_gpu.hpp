@@ -123,6 +123,7 @@ public:
     // Draw it came from (nothing of it was rasterized)
     struct Draw {
         uint32_t primType = 0, sourceSelect = 0, visCull = 0;   // CP_DRAW_INDX_OFFSET_0's fields
+        uint32_t lrzCntl = 0;                                    // GRAS_LRZ_CNTL
         uint32_t numInstances = 0, numIndices = 0;
         bool indexed = false;                       // the 7-word DMA form
         uint32_t indexSize = 0, maxIndices = 0;     // its INDEX_SIZE and MAX_INDICES
@@ -444,6 +445,7 @@ private:
     // HLSQ_INVALIDATE_CMD where this chip has it (the A7XX moved it): a write of it empties the stages' constant files
     uint32_t hlsqInvalidate_ = 0;
     bool gen7Thread_ = false, gen7ComputeDirty_ = false, gen7BlitDirty_ = false;
+    uint64_t lrzCleared_ = 0;   // the LRZ buffer the submission's last LRZ_CLEAR was for
     bool gen7BatchReady(bool draw = false);
     bool gen7DrawReady();
     uint32_t skipInTiles_ = 0, tileDraws_ = 0;   // setSkipInTiles; the draws met in this tile so far

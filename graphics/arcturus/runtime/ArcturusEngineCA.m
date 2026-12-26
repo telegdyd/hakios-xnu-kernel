@@ -640,6 +640,7 @@ static NSUInteger hm_target_samples(NSUInteger asked);       /* metal_max_sample
 static BOOL hm_gmem_on(void);                         /* metal_gmem=1: tiled rendering where a pass allows it */
 static BOOL hm_binning_on(void);                      /* metal_gmem_binning=1: the hardware's binning in GMEM passes */
 static unsigned hm_gmem_off(void);                    /* metal_gmem_off=N: GMEM's refinements off, by bit */
+static BOOL hm_lrz_on(void);                          /* metal_lrz=0: no low-resolution depth in tiles */
 - (void)hakiosShadowYCbCr:(IOSurfaceRef)surface format:(MTLPixelFormat)format;
 - (BOOL)hakiosTakePlanes:(IOSurfaceRef)surface;
 - (void)hakiosShadowXR:(IOSurfaceRef)surface layout:(OSType)layout;
@@ -8230,6 +8231,7 @@ HM_REFUSES_OUT_LOUD
 		arcturus_engine_cb_set_gmem_binning(_cb, hm_binning_on());
 		arcturus_engine_cb_set_null_fs_textures(_cb, (hm_gmem_off() & 32) != 0);   /* 32: no texture reads, to time the shaders alone */
 		arcturus_engine_cb_set_gmem_off(_cb, hm_gmem_off());
+		arcturus_engine_cb_set_lrz(_cb, hm_lrz_on());
 		arcturus_engine_cb_set_gmem_tuned(_cb, (hm_gmem_off() & 8) == 0);   /* metal_gmem_off's 8: GMEM wherever a pass can have it */
 		arcturus_engine_cb_set_profile_draws(_cb, hm_fps_draws());
 		arcturus_engine_cb_set_name_passes(_cb, hm_sources_armed());
@@ -8888,6 +8890,8 @@ hm_fps_draws(void)
  * screen's width), for a bisect.
  * metal_gmem_cycle=N,N,...@SECONDS instead: each of those values in turn, SECONDS (20 when not given) each, from the
  * first command buffer on, and around again -- several settings timed in one boot, each change printed */
+static int hm_lrz_told = -1;   /* the second number of /private/var/tmp/hakios-gmem-off, 0 or 1; -1 without one */
+
 static unsigned
 hm_gmem_off(void)
 {
@@ -8926,10 +8930,14 @@ hm_gmem_off(void)
 		if (hm_now() - lastLook >= 0.5) {
 			lastLook = hm_now();
 			FILE *f = fopen("/private/var/tmp/hakios-gmem-off", "r");
-			int v = -1;
+			int v = -1, lrz = -1;
 			if (f != NULL) {
-				if (fscanf(f, "%d", &v) != 1) v = -1;
+				if (fscanf(f, "%d %d", &v, &lrz) < 1) v = -1;
 				fclose(f);
+			}
+			if (lrz != hm_lrz_told) {
+				hm_lrz_told = lrz;
+				if (lrz >= 0) hm_print("metal_lrz=%d from /private/var/tmp/hakios-gmem-off\n", lrz);
 			}
 			if (v != fromFile) {
 				fromFile = v;
@@ -8949,6 +8957,23 @@ hm_gmem_off(void)
 		hm_print("metal_gmem_cycle: turn %u: metal_gmem_off=%u from now, for %u s\n", ++turns, cycle[i], cycleSeconds);
 	}
 	return cycle[i];
+}
+
+/* boot-arg metal_lrz=0: a pass in tiles without the low-resolution depth that drops hidden fragments before their shader
+ * runs (arcturus_engine_cb_set_lrz, on by default); the second number of /private/var/tmp/hakios-gmem-off, 0 or 1, in
+ * its place while it is there */
+static BOOL
+hm_lrz_on(void)
+{
+	static int on = -1;
+
+	if (on < 0) {
+		char args[1024] = {0};
+		size_t size = sizeof(args) - 1;
+
+		on = !(sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && strstr(args, "metal_lrz=0") != NULL);
+	}
+	return hm_lrz_told >= 0 ? hm_lrz_told != 0 : on != 0;
 }
 
 /* boot-arg metal_gmem_draws=N: GMEM for a pass whose like had at least N draws in the frame before

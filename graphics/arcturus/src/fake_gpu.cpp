@@ -1682,6 +1682,21 @@ bool FakeGpu::execDraw(const uint32_t* p, uint32_t count) {
     d.primType = fieldOf(p[0], CP_DRAW_INDX_OFFSET_0_PRIM_TYPE__MASK, CP_DRAW_INDX_OFFSET_0_PRIM_TYPE__SHIFT);
     d.sourceSelect = fieldOf(p[0], CP_DRAW_INDX_OFFSET_0_SOURCE_SELECT__MASK, CP_DRAW_INDX_OFFSET_0_SOURCE_SELECT__SHIFT);
     d.visCull = fieldOf(p[0], CP_DRAW_INDX_OFFSET_0_VIS_CULL__MASK, CP_DRAW_INDX_OFFSET_0_VIS_CULL__SHIFT);
+    d.lrzCntl = uint32_t(reg(REG_A6XX_GRAS_LRZ_CNTL));
+    if (d.lrzCntl & A6XX_GRAS_LRZ_CNTL_ENABLE) {
+        // (the A730's low-resolution depth, lrz.hpp: a draw that uses one this submission has not cleared drops what an
+        // older pass hid, and one with no memory behind it is the SMMU's fault)
+        const uint64_t base = reg64(REG_A6XX_GRAS_LRZ_BUFFER_BASE), fc = reg64(REG_A6XX_GRAS_LRZ_FAST_CLEAR_BUFFER_BASE);
+        if (chipId_ != kChipA730.id) {
+            fault("a draw with GRAS_LRZ_CNTL.ENABLE: this driver uses the low-resolution depth on the A730 alone");
+        } else if (base == 0 || fc <= base || at(base, fc - base + 0x1800) == nullptr) {
+            fault(text("a draw with LRZ and its buffer at %#llx, fast clear at %#llx: outside every buffer", base, fc));
+        } else if (lrzCleared_ != base) {
+            fault(text("a draw with LRZ into %#llx, not cleared in this submission (%#llx was)", base, lrzCleared_));
+        } else if (reg(0x810b) != 3 || (reg(REG_A6XX_RB_LRZ_CNTL) & A6XX_RB_LRZ_CNTL_ENABLE) == 0) {
+            fault(text("a draw with LRZ and GRAS_LRZ_CNTL2 %#llx (3), RB_LRZ_CNTL %#llx (1)", reg(0x810b), reg(REG_A6XX_RB_LRZ_CNTL)));
+        }
+    }
     d.numInstances = p[1];
     d.numIndices = p[2];
     if (d.primType != DI_PT_TRILIST && d.primType != DI_PT_TRISTRIP && d.primType != DI_PT_LINELIST && d.primType != DI_PT_LINESTRIP) {
@@ -2964,6 +2979,7 @@ bool FakeGpu::executeWords(const uint32_t* w, uint32_t words, int depth) {
                         memcpy(d, p + 3, 4);
                     }
                     if (ev == 0x21) { gen7BlitDirty_ = false; drawsWithoutCcuFlush_ = 0; }
+                    if (ev == LRZ_CLEAR) lrzCleared_ = reg64(REG_A6XX_GRAS_LRZ_BUFFER_BASE);
                     if (ev == 0x20) drawsWithoutDepthFlush_ = 0;
                     if (ev == 0x31) { gen7ComputeDirty_ = false; drawsWithoutCacheFlush_ = 0; }
                     break;
@@ -3656,6 +3672,7 @@ void FakeGpu::run(const Job& job) {
     drawsInSubmission_ = drawsWithoutCcuFlush_ = drawsWithoutCacheFlush_ = drawsWithoutDepthFlush_ = 0;
     written_.clear();
     gen7Thread_ = gen7ComputeDirty_ = gen7BlitDirty_ = false;
+    lrzCleared_ = 0;
     // each of the submission's command buffers an IB1 of the kernel's ring, one after another; IB_SIZE holds 20 bits,
     // and a longer one would run cut short (pm4::kMaxIbWords)
     bool ok = true;

@@ -189,6 +189,13 @@ void event(pm4::Stream& stream, a6xx::vgt_event_type event, uint64_t address = 0
 inline constexpr uint32_t REG_A7XX_RB_CCU_CNTL2 = 0x88e5;          // a6xx.xml.h:6418
 inline constexpr uint32_t REG_A7XX_RB_BLIT_CLEAR_MODE = 0x88e4;    // a6xx.xml.h:6409  CLEAR_MODE_SYSMEM 0, CLEAR_MODE_GMEM 1
 inline constexpr uint32_t REG_A7XX_GRAS_SU_RENDER_CNTL = 0x8116;
+// LRZ (lrz.hpp): the view the buffer was made for, the A7XX's second control word, the depth a fast clear means, the format
+inline constexpr uint32_t REG_A7XX_GRAS_LRZ_DEPTH_VIEW = 0x810a;          // a6xx.xml:3436
+inline constexpr uint32_t REG_A7XX_GRAS_LRZ_CNTL2 = 0x810b;               // a6xx.xml:3442
+inline constexpr uint32_t A7XX_GRAS_LRZ_CNTL2_DISABLE_ON_WRONG_DIR = 1;   // a6xx.xml:3443
+inline constexpr uint32_t A7XX_GRAS_LRZ_CNTL2_FC_ENABLE = 2;              // a6xx.xml:3444
+inline constexpr uint32_t REG_A7XX_GRAS_LRZ_CLEAR_DEPTH_F32 = 0x8111;     // a6xx.xml:3452
+inline constexpr uint32_t REG_A7XX_GRAS_LRZ_DEPTH_BUFFER_INFO = 0x8113;   // a6xx.xml:3454
 inline constexpr uint32_t REG_A7XX_VSC_UNKNOWN_0D08 = 0x0d08;      // a6xx.xml.h:4244
 // CP_SET_PSEUDO_REG (adreno_pm4.xml.h:291) and the pseudo registers the A7XX's VSC streams are named by (:538-540):
 // three words each, the register, then its 64-bit address

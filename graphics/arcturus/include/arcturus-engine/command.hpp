@@ -28,6 +28,7 @@
 
 #include "arcturus-engine/compute.hpp"
 #include "arcturus-engine/render.hpp"
+#include "arcturus-engine/lrz.hpp"
 #include "arcturus-engine/gpu.hpp"
 #include "arcturus-engine/pm4.hpp"
 
@@ -199,7 +200,7 @@ public:
     // What the buffer holds, counted as it is recorded: passes opened (each a pass start, its flushes and the wait for
     // idle at its tail, which is a fixed cost whatever is drawn), the draws in them, and dispatches, copies and clears
     // (each a pass of its own). What a frame's GPU time goes to is read off these beside the time (metal_fps).
-    struct Counts { uint32_t passes = 0, draws = 0, dispatches = 0, copies = 0, clears = 0, gmemPasses = 0, tiles = 0, binnedPasses = 0; };   // (gmemPasses of the passes drawn in tiles, binnedPasses of those binned)
+    struct Counts { uint32_t passes = 0, draws = 0, dispatches = 0, copies = 0, clears = 0, gmemPasses = 0, tiles = 0, binnedPasses = 0, lrzPasses = 0; };   // (gmemPasses of the passes drawn in tiles, binnedPasses of those binned, lrzPasses of those with an LRZ buffer)
     const Counts& counts() const { return counts_; }
     // Top-level A730 packets, counted before the stream is recycled (metal_fps=sources).
     struct SyncCounts {
@@ -290,6 +291,8 @@ public:
     }
     // render::Options::gmemBinning for this buffer's draws besides each draw's own (either asks for it)
     void setGmemBinning(bool on) { gmemBinning_ = on; }
+    // the low-resolution depth of a pass in tiles whose depth is cleared (lrz.hpp; the A730's): on by default
+    void setLrz(bool on) { lrz_ = on; }
     // every fragment texture the null texture (1x1, always in the texture cache): wrong pictures, but a draw's time then
     // says what its shader costs without its texture reads -- a measurement switch, as setGmemOff is a bisect's
     void setNullFsTextures(bool on) { nullFsTextures_ = on; }
@@ -337,6 +340,7 @@ private:
     uint32_t gmemOff_ = 0;
     uint32_t gmemMinDraws_ = 0;
     bool gmemBinning_ = false;
+    bool lrz_ = true;
     bool nullFsTextures_ = false;
     uint32_t gmemClears_ = 0, gmemClearWords_[kMaxColorOutputs][4] = {};   // (draw's, for the pass it opens)
     std::string gmemWhy_;
@@ -508,6 +512,10 @@ private:
         uint32_t ordinal = 0, draws = 0;
         uint32_t timed = 0;         // its place in likeTimes_, one more (0: not timed)
         uint32_t fetches = 0;       // its draws that read their attachments (a framebuffer fetch): gmemWeight
+        // the low-resolution depth (lrz.hpp): its buffer (address 0: none), what the draws did to it, and whether any used it
+        render::Lrz lrz;
+        render::LrzState lrzState;
+        bool lrzUsed = false;
         uint32_t missed = 0;        // attachments a draw needed that the plan had no bin for (GmemPlan::unplanned): it ended here
         uint32_t undefined = 0;     // attachments whose memory was undefined as the pass opened (Buffer::discarded): not loaded
         bool lastFetched = false;   // the last draw read its attachments (render::encodeInPass's AFTER_FETCH for the next)
@@ -791,6 +799,8 @@ public:
     // the visibility streams' memory binned GMEM passes share (render::vscBytes): one is enough, the GPU running one
     // submission at a time and each pass's binning before its tiles; nullptr with *why
     std::shared_ptr<Buffer> vscBuffer(std::string* why);
+    // the low-resolution depth of the queue's passes in tiles (lrz.hpp), one after another in it: of at least BYTES
+    std::shared_ptr<Buffer> lrzBuffer(uint64_t bytes, std::string* why);
     // K's words in a buffer of their own, made the first time a command buffer of this queue draws with them and kept
     // for the next: copying them into each command buffer was most of a draw's first cost (CoreAnimation's uber shader is
     // 124 KB, into write-combined memory). Found by the words' pointer and taken only when every word is the same -- a
@@ -875,6 +885,7 @@ private:
     std::shared_ptr<Texture> null_;   // (under lock_) nullTexture's
     std::shared_ptr<Buffer> borderColors_;   // (under lock_) borderColorBuffer's
     std::shared_ptr<Buffer> vsc_;     // (under lock_) vscBuffer's
+    std::shared_ptr<Buffer> lrz_;     // (under lock_) lrzBuffer's
     // (under poolLock_, a lock of its own: a command buffer gives its stamps back as it is destroyed, which can be under
     // lock_ -- the queue letting go of the last one in flight -- and lock_ there was the window server hung at boot)
     std::mutex poolLock_;

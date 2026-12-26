@@ -5,6 +5,7 @@
 #include "arcturus-engine/command.hpp"
 #include "arcturus-engine/fake_gpu.hpp"
 #include "arcturus-engine/gen7.hpp"
+#include "arcturus-engine/lrz.hpp"
 #include "arcturus-engine/texture.hpp"
 #include "fixtures/a730/end_only.hpp"
 #include "fixtures/a730/fill_id.hpp"
@@ -2326,6 +2327,196 @@ TEST(a730_depth_pass_in_tiles_names_the_depths_own_bin) {
         if (zero) std::printf("       draw-state %u: %zu of %zu RB_DEPTH_BUFFER_BASE_GMEM writes in the direct stream are 0\n", mode, zero, written);
         CHECK_EQ(zero, size_t(0));
         CHECK(written >= 1u);   // (the tile setup's, before the clears)
+    }
+}
+
+// The low-resolution depth's layout is freedreno's (fdl6_lrz_layout_init), the wallpaper's pass and two more
+TEST(a730_lrz_layout_is_freedrenos) {
+    render::LrzLayout l;
+    CHECK(render::lrzLayout(828, 1792, 2, &l));   // 104 x 448 depths
+    CHECK(l.pitch == 128 && l.layer == 128 * 448 * 2 && l.total == l.layer + 0x1800);
+    CHECK(render::lrzLayout(84, 84, 1, &l));      // 11 x 11
+    CHECK(l.pitch == 32 && l.layer == 32 * 32 * 2);
+    CHECK(render::lrzLayout(828, 1792, 4, &l));   // 207 x 448
+    CHECK(l.pitch == 224 && l.layer == 224 * 448 * 2);
+    CHECK(!render::lrzLayout(8192, 8192, 4, &l));   // (its fast-clear bits do not fit in the GPU's 1024 bytes)
+}
+
+// What each kind of draw may do with the low-resolution depth (lrz.hpp): which test it, which write it, which end it
+TEST(a730_lrz_is_written_only_by_what_hides_all_behind_it) {
+    Rig r;
+    std::string why;
+    auto t = a730Target(r, 64, 64), t2 = a730Target(r, 64, 64);
+    TextureDesc dd;
+    dd.width = dd.height = 64;
+    dd.format = PixelFormat::kDepth32Float;
+    dd.usage = kTextureUsageRenderTarget;
+    auto ds = Texture::make(r.gpu, dd, &why);
+    CHECK(t != nullptr && t2 != nullptr && ds != nullptr);
+    if (!t || !t2 || !ds) return;
+    RenderPass a;
+    a.color0 = t.get();
+    a.depth = ds.get();
+    const Program flat{kernels::a730_tri_flat_vs_air, kernels::a730_tri_flat_fs_air, Linkage{}, "flat"};
+    const Program fetch{kernels::a730_tri_flat_vs_air, kernels::a730_tri_fb_fs_air, Linkage{}, "fb"};
+    Program blend = flat, mask = flat, kill = flat, depthOut = flat, smask = flat;
+    blend.blend.enabled = true;
+    mask.blend.writeMask = 7;
+    kill.fs.hasKill = 1;
+    depthOut.fs.depthRegid = 4;
+    smask.fs.writesSmask = 1;
+    constexpr uint32_t kOn = a6xx::A6XX_GRAS_LRZ_CNTL_ENABLE, kWrite = a6xx::A6XX_GRAS_LRZ_CNTL_LRZ_WRITE;
+    enum { kLess = 1, kEqual = 2, kLessEqual = 3, kGreater = 4, kNotEqual = 5, kGreaterEqual = 6, kAlways = 7 };
+    StencilState none, kept, written;
+    kept.enabled = written.enabled = true;
+    kept.front.compare = kept.back.compare = 7;
+    written.front.compare = written.back.compare = 7;
+    written.front.pass = written.back.pass = 2;   // (Replace)
+    StencilState tested = kept;
+    tested.front.compare = 3;
+    struct Case { const char* what; const Program* p; uint32_t compare; bool write; const StencilState* st; uint32_t want; bool valid; };
+    const Case cases[] = {
+        {"opaque", &flat, kGreater, true, &none, kOn | kWrite, true},
+        {"opaque, less", &flat, kLessEqual, true, &none, kOn | kWrite, true},
+        {"tests alone", &flat, kGreaterEqual, false, &none, kOn, true},
+        {"no test", &flat, kAlways, false, &none, 0, true},
+        {"blended", &blend, kGreater, false, &none, kOn, true},
+        {"blended, writes depth", &blend, kGreater, true, &none, 0, false},
+        {"fetches", &fetch, kGreater, true, &none, 0, false},
+        {"a channel left", &mask, kGreater, true, &none, 0, false},
+        {"kills", &kill, kGreater, true, &none, kOn, true},
+        {"writes its own depth", &depthOut, kGreater, true, &none, 0, false},
+        {"writes its samples", &smask, kGreater, false, &none, 0, true},
+        {"always, writes", &flat, kAlways, true, &none, 0, false},
+        {"not equal, writes", &flat, kNotEqual, true, &none, 0, false},
+        {"equal", &flat, kEqual, true, &none, 0, true},
+        {"stencil kept", &flat, kGreater, true, &kept, kOn | kWrite, true},
+        {"stencil tested", &flat, kGreater, true, &tested, kOn, true},
+        {"stencil written", &flat, kGreater, true, &written, 0, false},
+        {"stencil written, no depth", &flat, kGreater, false, &written, 0, true},
+    };
+    for (const Case& c : cases) {
+        render::LrzState s;
+        s.valid = true;
+        Draw d = a730Whole(64, 64);
+        d.depth = DepthState{c.compare, c.write};
+        d.stencil = *c.st;
+        const uint32_t got = render::lrzDraw(&s, *c.p, a, d);
+        if ((got & (kOn | kWrite)) != c.want || s.valid != c.valid) std::printf("       %s: %#x, valid %d\n", c.what, got, s.valid);
+        CHECK((got & (kOn | kWrite)) == c.want && s.valid == c.valid);
+    }
+    // the other direction: a test alone is left out, a write ends it; an attachment the program does not write
+    render::LrzState s;
+    s.valid = true;
+    Draw d = a730Whole(64, 64);
+    d.depth = DepthState{kGreater, true};
+    CHECK(render::lrzDraw(&s, flat, a, d) != 0 && s.direction == render::kLrzDirGe);
+    d.depth = DepthState{kLess, false};
+    CHECK(render::lrzDraw(&s, flat, a, d) == 0 && s.valid);
+    d.depth = DepthState{kLess, true};
+    CHECK(render::lrzDraw(&s, flat, a, d) == 0 && !s.valid);
+    d.depth = DepthState{kGreater, true};
+    CHECK(render::lrzDraw(&s, flat, a, d) == 0);
+    RenderPass two = a;
+    two.more[0].texture = t2.get();
+    s = render::LrzState{};
+    s.valid = true;
+    CHECK(render::lrzDraw(&s, flat, two, d) == 0 && !s.valid);
+}
+
+// A pass in tiles whose depth is cleared (the wallpaper's: opaque draws one over another) has the low-resolution depth
+// cleared before its draws, each tile told where it is, its draws' use of it said, and it flushed and off at the end;
+// an icon's (a draw that fetches) has none; setLrz(false) neither. HAKIOS_A730_SUBMIT_RD as above, PREFIX-lrz.rd.
+TEST(a730_opaque_pass_with_a_cleared_depth_uses_lrz) {
+    const uint32_t was = render::drawState();
+    struct Restore { uint32_t was; ~Restore() { render::setDrawState(was); } } restore{was};
+    render::setDrawState(1);
+    const Program flat{kernels::a730_tri_flat_vs_air, kernels::a730_tri_flat_fs_air, Linkage{}, "flat"};
+    const Program fetch{kernels::a730_tri_flat_vs_air, kernels::a730_tri_fb_fs_air, Linkage{}, "fb"};
+    for (const int shape : {0, 1, 2, 3}) {   // opaque; opaque with LRZ off; its first draw fetching; opaque, its depth loaded
+        RecordingTransport* rec = nullptr;
+        Gpu gpu([&] {
+            auto t = std::make_unique<RecordingTransport>(std::make_unique<FakeGpu>(false, 0, true, kChipA730.id));
+            rec = t.get();
+            return t;
+        }());
+        rec->fake()->setRegroup(false);
+        std::string why;
+        auto queue = CommandQueue::make(gpu, &why);
+        CHECK(queue != nullptr);
+        if (!queue) return;
+        auto t = a730Target(gpu, 828, 1792);
+        TextureDesc dd;
+        dd.width = 828;
+        dd.height = 1792;
+        dd.format = PixelFormat::kDepth32Float;
+        dd.usage = kTextureUsageRenderTarget;
+        auto ds = Texture::make(gpu, dd, &why);
+        CHECK(t != nullptr && ds != nullptr);
+        if (!t || !ds) return;
+        RenderPass a;
+        a.color0 = t.get();
+        a.load = LoadAction::kClear;
+        a.depth = ds.get();
+        a.depthLoad = shape == 3 ? LoadAction::kDontCare : LoadAction::kClear;
+        a.clearDepth = 0.0;
+        Draw d = a730Whole(828, 1792);
+        d.depth = DepthState{4, true};
+        auto cb = queue->commandBuffer();
+        cb->setGmem(true);
+        cb->setGmemBinning(true);
+        cb->setLrz(shape != 1);
+        for (int i = 0; i < 6; i++) {
+            CHECK(cb->draw(shape == 2 && i == 0 ? fetch : flat, a, d, {}, {}));
+            a.load = a.depthLoad = LoadAction::kLoad;   // (the encoder's: a Clear is the first draw's alone)
+        }
+        const char* env = std::getenv("HAKIOS_A730_SUBMIT_RD");
+        if (env && shape == 0) rec->path = std::string(env) + "-lrz.rd";
+        cb->commit();
+        cb->waitUntilCompleted();
+        CHECK_EQ(cb->status(), CommandBuffer::kCompleted);
+        CHECK_EQ(rec->fake()->stats().faults, 0u);
+        if (rec->fake()->stats().faults) std::printf("       shape %d: %s\n", shape, rec->fake()->stats().lastFault.c_str());
+        CHECK_EQ(cb->counts().gmemPasses, 1u);
+        CHECK_EQ(cb->counts().lrzPasses, shape == 0 ? 1u : 0u);
+        // the direct stream: the clear behind a wait for idle and before the binning pass, the flush after the last tile
+        size_t clear = 0, flush = 0, binning = 0, tiles = 0, idle = 0, last = 0, clears = 0, flushes = 0;
+        uint32_t cntl = ~0u, clearCntl2 = 0, base[2] = {}, clearDepth = ~0u;
+        const std::vector<uint32_t>& w = rec->last;
+        for (size_t i = 0; i < w.size();) {
+            const pm4::Header h = pm4::decode(w[i]);
+            if (h.kind == pm4::Header::kRegisters) {
+                for (uint32_t k = 0; k < h.count; k++) {
+                    const uint32_t reg = h.reg + k, v = w[i + 1 + k];
+                    if (reg == a6xx::REG_A6XX_GRAS_LRZ_CNTL) cntl = v;
+                    if (reg == gen7::REG_A7XX_GRAS_LRZ_CNTL2 && clears == 0) clearCntl2 = v;
+                    if (reg == a6xx::REG_A6XX_GRAS_LRZ_BUFFER_BASE) base[0] = v;
+                    if (reg == a6xx::REG_A6XX_GRAS_LRZ_FAST_CLEAR_BUFFER_BASE) base[1] = v;
+                    if (reg == gen7::REG_A7XX_GRAS_LRZ_CLEAR_DEPTH_F32) clearDepth = v;
+                }
+            } else if (h.opcode == gen7::CP_EVENT_WRITE7 && h.count == 1 && (w[i + 1] & 0xff) == a6xx::LRZ_CLEAR) {
+                clears++, clear = i;
+                idle = last;
+            } else if (h.opcode == gen7::CP_EVENT_WRITE7 && h.count == 1 && (w[i + 1] & 0xff) == a6xx::LRZ_FLUSH) {
+                flushes++, flush = i;
+            } else if (h.opcode == a6xx::CP_WAIT_FOR_IDLE) {
+                last = i;
+            } else if (h.opcode == a6xx::CP_SET_MARKER && (w[i + 1] & 0xf) == a6xx::RM6_BIN_VISIBILITY) {
+                binning = i;
+            } else if (h.opcode == a6xx::CP_SET_MARKER && (w[i + 1] & 0xf) == a6xx::RM6_BIN_RENDER_END) {
+                tiles = i;
+            }
+            i += 1 + h.count;
+        }
+        CHECK_EQ(clears, shape == 0 ? size_t(1) : size_t(0));
+        CHECK_EQ(cntl, 0u);   // (off for what follows)
+        if (shape != 0) continue;
+        CHECK(idle != 0 && idle < clear && clear < binning && binning < tiles && tiles < flush);
+        CHECK_EQ(clearCntl2, gen7::A7XX_GRAS_LRZ_CNTL2_DISABLE_ON_WRONG_DIR | gen7::A7XX_GRAS_LRZ_CNTL2_FC_ENABLE);
+        CHECK_EQ(clearDepth, 0u);
+        CHECK_EQ(base[1] - base[0], 128u * 224u * 2u);
+        // the draws, as the fake ran them: each tested and wrote it, in every tile
+        CHECK_EQ(rec->fake()->stats().lastDraw.lrzCntl & 3u, 3u);
     }
 }
 

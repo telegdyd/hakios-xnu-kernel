@@ -697,10 +697,12 @@ bool gmemDrawOk(const Program& program, const RenderPass& pass, const Draw& draw
 // (pm4::kMaxIbWords), called one after another in every tile.
 // CLEAR's bits 8 and 9: the depth and the stencil cleared in their bins (pass.clearDepth, pass.clearStencil).
 // RESOLVE: the multisample attachments whose samples the store averages into their resolveTexture (a mask)
+// LRZ: the buffer the draws were encoded with (lrz.hpp), cleared before them
+struct Lrz;
 inline constexpr uint32_t kGmemClearDepthBit = 8, kGmemClearStencilBit = 9;
 void encodeGmem(pm4::Stream& stream, const RenderPass& pass, const GmemPlan& plan, const std::vector<std::pair<uint64_t, uint32_t>>& bodies,
                 uint64_t table, const Options& o, uint32_t load, uint32_t store, bool fetch, uint32_t clear = 0, const uint32_t (*clearWords)[4] = nullptr, uint64_t vsc = 0,
-                bool cleanColor = true, bool cleanDepth = true, bool cheapBreak = false, uint32_t resolve = 0);
+                bool cleanColor = true, bool cleanDepth = true, bool cheapBreak = false, uint32_t resolve = 0, const Lrz* lrz = nullptr);
 // the visibility streams' memory a binned GMEM pass needs: each pipe's draw stream and its size word, each pipe's
 // primitive stream
 constexpr uint32_t kVscDrawPitch = 0x4000, kVscPrimPitch = 0x20000;
@@ -834,6 +836,7 @@ struct PassDrawState {
         uint32_t blendColor[4];
         uint32_t depthCompare;
         uint8_t depthWrite, hasDepth, g7, fsKillOrDepth;
+        uint32_t lrz;   // GRAS_LRZ_CNTL and, in bit 31, that the pass has an LRZ buffer
         StencilState stencil;
     };
     struct ZsaEntry { ZsaKey key{}; uint64_t addr = 0; uint32_t words = 0; bool valid = false; } zsa[2];
@@ -858,6 +861,7 @@ struct PassDrawState {
     }
 };
 
+struct Lrz;
 class StateGroups {
 public:
     virtual ~StateGroups() = default;
@@ -881,6 +885,9 @@ public:
     PassDrawState* passState = nullptr;
     // true when pass attachments already validated for this RenderPass
     bool passChecked = false;
+    // the pass's LRZ buffer, none without one, and GRAS_LRZ_CNTL for this draw (lrz.hpp)
+    const Lrz* lrz = nullptr;
+    uint32_t lrzCntl = 0;
 };
 
 // Once-per-command-buffer hardware init (batchStart + drawStatic + border colors + sysmem RB_CCU_CNTL).

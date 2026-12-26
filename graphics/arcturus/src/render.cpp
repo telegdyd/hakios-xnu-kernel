@@ -26,6 +26,7 @@
 #include "arcturus-engine/gen7.hpp"
 #include "arcturus-engine/command.hpp"
 #include "arcturus-engine/texture.hpp"
+#include "arcturus-engine/lrz.hpp"
 
 namespace arcturus::engine {
 
@@ -1604,8 +1605,18 @@ void emitZs(pm4::Stream& stream, const RenderPass& pass, bool g7, const GmemPlan
     }
 }
 
+// where the LRZ buffer is, its layout, the depth and the view it is for (tu6_emit_lrz_buffer, tu_lrz_before_tile)
+void emitLrzBuffer(pm4::Stream& stream, const Lrz& lrz) {
+    const uint64_t fc = lrz.address + lrz.layout.layer;
+    regs(stream, REG_A6XX_GRAS_LRZ_BUFFER_BASE,
+         {uint32_t(lrz.address), uint32_t(lrz.address >> 32),
+          A6XX_GRAS_LRZ_BUFFER_PITCH_PITCH(lrz.layout.pitch) | A6XX_GRAS_LRZ_BUFFER_PITCH_ARRAY_PITCH(lrz.layout.layer), uint32_t(fc), uint32_t(fc >> 32)});
+    gen7::raw(stream, gen7::REG_A7XX_GRAS_LRZ_DEPTH_BUFFER_INFO, lrz.depthFormat);
+    gen7::raw(stream, gen7::REG_A7XX_GRAS_LRZ_DEPTH_VIEW, lrz.depthView);
+}
+
 void emitPassStateSteps(pm4::Stream& stream, const RenderPass& pass, const MrtWords mrts[kMaxColorOutputs],
-                        uint32_t numRt, uint32_t samples, uint32_t srgbMask, bool g7, const GmemPlan* gmem, const Options& o) {
+                        uint32_t numRt, uint32_t samples, uint32_t srgbMask, bool g7, const GmemPlan* gmem, const Options& o, const Lrz* lrz) {
     if (o.zsNone && pass.depth == nullptr) {
         regs(stream, REG_A6XX_RB_DEPTH_BUFFER_INFO, {A6XX_RB_DEPTH_BUFFER_INFO_DEPTH_FORMAT(DEPTH6_NONE), 0, 0, 0, 0, 0});
         reg(stream, REG_A6XX_GRAS_SU_DEPTH_BUFFER_INFO, A6XX_GRAS_SU_DEPTH_BUFFER_INFO_DEPTH_FORMAT(DEPTH6_NONE));
@@ -1649,7 +1660,11 @@ void emitPassStateSteps(pm4::Stream& stream, const RenderPass& pass, const MrtWo
         for (uint32_t i = 0; i < numRt; i++) flagMrts |= mrts[i].flagPitch != 0 ? 1u << i : 0u;
         reg(stream, REG_A6XX_RB_RENDER_CNTL, o.renderCntlZero ? 0u : rbRenderCntlSysmem() | A6XX_RB_RENDER_CNTL_FLAG_MRTS(flagMrts));
     }
-    if (o.lrzOff) {
+    if (lrz != nullptr) {
+        // (each draw says in its depth state whether it uses the buffer; replayed, this gives it to every tile, as
+        // turnip's tu_lrz_before_tile)
+        emitLrzBuffer(stream, *lrz);
+    } else if (o.lrzOff) {
         reg(stream, REG_A6XX_GRAS_LRZ_CNTL, 0);
         reg(stream, REG_A6XX_RB_LRZ_CNTL, 0);
         regs(stream, REG_A6XX_GRAS_LRZ_BUFFER_BASE, {0, 0, 0, 0, 0});
@@ -1802,14 +1817,16 @@ void emitViewportGroupRegs(pm4::Stream& st, const Viewport& vp, const Scissor& s
     regs(st, regGrasScScreenScissor(REG_A6XX_GRAS_SC_SCREEN_SCISSOR_TL, 0), {scissorXY(sc.x, sc.y), scissorXY(sc.x + sc.width - 1, sc.y + sc.height - 1)});
 }
 
-void emitZsaGroupRegs(pm4::Stream& st, const Draw& draw, const RenderPass& pass, const Stage& fs, bool depthTest, bool g7) {
+void emitZsaGroupRegs(pm4::Stream& st, const Draw& draw, const RenderPass& pass, const Stage& fs, bool depthTest, bool g7, const Lrz* lrz, uint32_t lrzCntl) {
     const StencilState& dSt = draw.stencil;
     regs(st, REG_A6XX_RB_BLEND_RED_F32, {fui(draw.blendColor[0]), fui(draw.blendColor[1]), fui(draw.blendColor[2]), fui(draw.blendColor[3]), 0});
     const bool stencilWrites = dSt.enabled && (dSt.front.writeMask != 0 || dSt.back.writeMask != 0);
-    const a6xx_ztest_mode zmode = pass.depth == nullptr ? (g7 ? A6XX_LATE_Z : A6XX_EARLY_Z)
+    a6xx_ztest_mode zmode = pass.depth == nullptr ? (g7 ? A6XX_LATE_Z : A6XX_EARLY_Z)
                                   : (!depthTest && !dSt.enabled) || (fs.hasKill && (draw.depth.write || stencilWrites)) || fs.depthRegid != kRegidNone
                                       ? A6XX_LATE_Z
                                       : A6XX_EARLY_Z;
+    // (one whose depth waits for its shader's kill is still tested against the LRZ before it: tu6_build_depth_plane_z_mode)
+    if (lrzCntl != 0 && zmode == A6XX_LATE_Z) zmode = A6XX_EARLY_LRZ_LATE_Z;
     const uint32_t depthCntl = pass.depth == nullptr ? 0u
                                : (depthTest ? A6XX_RB_DEPTH_CNTL_Z_TEST_ENABLE | A6XX_RB_DEPTH_CNTL_Z_READ_ENABLE : 0u) |
                                      (depthTest && draw.depth.write ? A6XX_RB_DEPTH_CNTL_Z_WRITE_ENABLE : 0u) |
@@ -1836,6 +1853,11 @@ void emitZsaGroupRegs(pm4::Stream& st, const Draw& draw, const RenderPass& pass,
         regs(st, REG_A6XX_RB_STENCILREF, {0, 0, 0});
     }
     regs(st, REG_A6XX_RB_Z_BOUNDS_MIN, {fui(0.0f), fui(1.0f)});
+    if (lrz != nullptr) {
+        reg(st, REG_A6XX_GRAS_LRZ_CNTL, lrzCntl);
+        gen7::raw(st, gen7::REG_A7XX_GRAS_LRZ_CNTL2, lrzCntl2(lrzCntl));
+        reg(st, REG_A6XX_RB_LRZ_CNTL, lrzCntl != 0 ? A6XX_RB_LRZ_CNTL_ENABLE : 0u);
+    }
 }
 
 bool sameViewportKey(const PassDrawState::ViewportKey& a, const PassDrawState::ViewportKey& b) {
@@ -1854,7 +1876,7 @@ bool sameZsaKey(const PassDrawState::ZsaKey& a, const PassDrawState::ZsaKey& b) 
     if (a.blendColor[0] != b.blendColor[0] || a.blendColor[1] != b.blendColor[1] ||
         a.blendColor[2] != b.blendColor[2] || a.blendColor[3] != b.blendColor[3] ||
         a.depthCompare != b.depthCompare || a.depthWrite != b.depthWrite ||
-        a.hasDepth != b.hasDepth || a.g7 != b.g7 || a.fsKillOrDepth != b.fsKillOrDepth ||
+        a.hasDepth != b.hasDepth || a.g7 != b.g7 || a.fsKillOrDepth != b.fsKillOrDepth || a.lrz != b.lrz ||
         a.stencil.enabled != b.stencil.enabled) {
         return false;
     }
@@ -2805,7 +2827,8 @@ bool emitGroupedDraw(pm4::Stream& stream, const Program& program, const ProgramM
         const bool stencilWrites = st.enabled && (st.front.writeMask != 0 || st.back.writeMask != 0);
         const bool zModeLate = (hasD && (fs.hasKill && (draw.depth.write || stencilWrites))) || (hasD && fs.depthRegid != kRegidNone);
         const PassDrawState::ZsaKey zk{{fui(draw.blendColor[0]), fui(draw.blendColor[1]), fui(draw.blendColor[2]), fui(draw.blendColor[3])},
-                                       draw.depth.compare, uint8_t(draw.depth.write), uint8_t(hasD), uint8_t(g7), uint8_t(zModeLate), st};
+                                       draw.depth.compare, uint8_t(draw.depth.write), uint8_t(hasD), uint8_t(g7), uint8_t(zModeLate),
+                                       groups->lrzCntl | (groups->lrz != nullptr ? 1u << 31 : 0u), st};
         int hitSlot = -1;
         for (int s = 0; s < 2; s++) {
             if (ps.zsa[s].valid && sameZsaKey(ps.zsa[s].key, zk)) { hitSlot = s; break; }
@@ -2815,7 +2838,7 @@ bool emitGroupedDraw(pm4::Stream& stream, const Program& program, const ProgramM
             newCount[gZsa] = ps.zsa[hitSlot].words;
         } else {
             tDrawGroup.clear();
-            emitZsaGroupRegs(tDrawGroup, draw, pass, fs, depthTest, g7);
+            emitZsaGroupRegs(tDrawGroup, draw, pass, fs, depthTest, g7, groups->lrz, groups->lrzCntl);
             if (!allocGroupStream(groups, tDrawGroup, &newAddr[gZsa], &newCount[gZsa], why)) return false;
             auto& e = ps.zsa[ps.zsaNext++ & 1u];
             e.valid = true;
@@ -2888,7 +2911,7 @@ bool emitGroupedDraw(pm4::Stream& stream, const Program& program, const ProgramM
                                                       named == attachmentOf(pass, 0).texture ? attachmentOf(pass, 0).slice : 0);
             if (gmem != nullptr && a.texture != nullptr) mrts[i].baseGmem = gmem->base[i];
         }
-        emitPassStateSteps(stream, pass, mrts, numRt, samples, srgbMask, g7, gmem, o);
+        emitPassStateSteps(stream, pass, mrts, numRt, samples, srgbMask, g7, gmem, o, groups->lrz);
         ps.passStateEmitted = true;
         ps.passStateSig = passSig;
     }
@@ -4731,7 +4754,7 @@ static void condExec(pm4::Stream& stream, const pm4::Stream& body) {
 
 void encodeGmem(pm4::Stream& stream, const RenderPass& pass, const GmemPlan& plan, const std::vector<std::pair<uint64_t, uint32_t>>& bodies,
                 uint64_t table, const Options& o, uint32_t load, uint32_t store, bool fetch, uint32_t clear, const uint32_t (*clearWords)[4], uint64_t vsc,
-                bool cleanColor, bool cleanDepth, bool cheapBreak, uint32_t resolve) {
+                bool cleanColor, bool cleanDepth, bool cheapBreak, uint32_t resolve, const Lrz* lrz) {
     const auto [W, H] = windowOf(pass);
     const bool g7 = stream.gen7();
     if (g7) {
@@ -4749,6 +4772,17 @@ void encodeGmem(pm4::Stream& stream, const RenderPass& pass, const GmemPlan& pla
         event(stream, PC_CCU_INVALIDATE_DEPTH);
         gen7::raw(stream, gen7::REG_A7XX_RB_CCU_CNTL2, gen7::rbCcuCntl2(kChipA730, true));
         gen7::tileRegisters(stream, true);
+        if (lrz != nullptr) {
+            // The LRZ buffer cleared to the pass's depth (tu_lrz_tiling_begin): its fast-clear bits, and its direction
+            // unset. Behind a wait for idle: the tiles of the pass before may still be writing their depths back into it
+            // (LRZ feedback), and one buffer serves the queue.
+            stream.waitForIdle();
+            emitLrzBuffer(stream, *lrz);
+            reg(stream, REG_A6XX_GRAS_LRZ_CNTL, A6XX_GRAS_LRZ_CNTL_ENABLE);
+            gen7::raw(stream, gen7::REG_A7XX_GRAS_LRZ_CNTL2, lrzCntl2(A6XX_GRAS_LRZ_CNTL_ENABLE));
+            gen7::raw(stream, gen7::REG_A7XX_GRAS_LRZ_CLEAR_DEPTH_F32, fui(float(pass.clearDepth)));
+            event(stream, LRZ_CLEAR);
+        }
     } else {
         // the colour cache out of the tiles' way (it is not pipelined: after a WFI, as the sysmem value is written)
         stream.waitForIdle();
@@ -5085,6 +5119,16 @@ void encodeGmem(pm4::Stream& stream, const RenderPass& pass, const GmemPlan& pla
     if (o.gmemGrouped) {
         const uint32_t off[3] = {setDrawState0(0, CP_SET_DRAW_STATE__0_DISABLE_ALL_GROUPS, 0), 0, 0};
         stream.packet(CP_SET_DRAW_STATE, off, 3);
+    }
+    if (g7 && lrz != nullptr) {
+        // (its caches written out and dropped, enabled as they are for that -- tu_lrz_tiling_end -- then off for what follows)
+        emitLrzBuffer(stream, *lrz);
+        reg(stream, REG_A6XX_GRAS_LRZ_CNTL, A6XX_GRAS_LRZ_CNTL_ENABLE);
+        gen7::raw(stream, gen7::REG_A7XX_GRAS_LRZ_CNTL2, lrzCntl2(A6XX_GRAS_LRZ_CNTL_ENABLE));
+        event(stream, LRZ_FLUSH);
+        reg(stream, REG_A6XX_GRAS_LRZ_CNTL, 0);
+        gen7::raw(stream, gen7::REG_A7XX_GRAS_LRZ_CNTL2, 0);
+        reg(stream, REG_A6XX_RB_LRZ_CNTL, 0);
     }
     // the stores out of the blit cache (tu6_tile_render_end's FD_CCU_CLEAN_BLIT_CACHE: PC_CCU_RESOLVE_TS on A6XX), waited
     // for as the tail waits for its flushes; then the CCU back where every other pass here expects it
@@ -5868,6 +5912,35 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
         }
         groupSink.passState = joins ? open_->drawState.get() : draw0State_.get();
     }
+    // LRZ (lrz.hpp): the queue's buffer for a pass whose depth its tiles clear, and what this draw may do with it
+    render::Lrz lrz;
+    render::LrzState lrzState;
+    if (joins) {
+        lrz = open_->lrz;
+        lrzState = open_->lrzState;
+    } else if (lrz_ && a730 && gmem && useGroups && ((gmemClears_ >> render::kGmemClearDepthBit) & 1) && pass.depth != nullptr &&
+               render::lrzLayout(render::windowOf(pass).first, render::windowOf(pass).second, pass.depth->samples(), &lrz.layout)) {
+        // (asked what it would do before there is a buffer: most passes with a depth, the icons', have no use for one)
+        lrzState.valid = true;
+        render::LrzState asked = lrzState;
+        lrzState.valid = render::lrzDraw(&asked, program, pass, d) != 0 || asked.valid;
+        if (lrzState.valid) {
+            std::shared_ptr<Buffer> b = queue_.lrzBuffer(lrz.layout.total, &why);
+            if (b == nullptr) {
+                gmemClears_ = 0;
+                return fail(std::string("no memory for the low-resolution depth: ") + why);
+            }
+            use(*b, true);
+            keep(b);
+            lrz.address = b->gpuAddress();
+            lrz.depthFormat = pass.depth->format() == PixelFormat::kDepth16Unorm ? a6xx::DEPTH6_16 : a6xx::DEPTH6_32;
+            lrz.depthView = pass.depthSlice | 1u << 16 | pass.depthLevel << 28;
+        }
+    }
+    if (lrz.address != 0) {
+        groupSink.lrz = &lrz;
+        groupSink.lrzCntl = render::lrzDraw(&lrzState, program, pass, d);
+    }
     std::vector<uint8_t> staticKey;
     if (options.dedupRegs && !useGroups) {
         staticKey.reserve(2 * sizeof(void*) + 3 * sizeof(uint32_t) + sizeof program.blend + sizeof program.moreBlend + sizeof encodeOptions);
@@ -5901,6 +5974,8 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
     }
     if (clock.last != 0) clock.last = drawprof::now();
     const bool grouped = useGroups && groupSink.grouped;
+    const bool lrzUsed = grouped && groupSink.lrzCntl != 0;
+    if (!grouped) lrzState.valid = false;   // (its state written directly, LRZ off: a depth it wrote is not in the buffer)
     if (drawprof::on) {
         const drawprof::Way way = !grouped ? drawprof::kWayOff : dual ? drawprof::kWayDual : gmem ? drawprof::kWayGmem : drawprof::kWayGroups;
         drawprof::ways[way]++;
@@ -5920,6 +5995,8 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
         sysOptions.fbReadBarrierLight = options.fbReadBarrierLight;
         groupSink.tableFrom = (sysTable.buffer != nullptr && table.buffer != nullptr && sysTable.gpuAddress() == table.gpuAddress()) ? groupSink.tableEnd : 0;
         if (useGroups) groupSink.passState = joins ? open_->sysDrawState.get() : sysDraw0State_.get();
+        groupSink.lrz = nullptr;
+        groupSink.lrzCntl = 0;
         drawprof::inDual = true;
         const bool encoded = render::encodeInPass(bodySys, program, pass, d, *vsb, *fsb, vsProgram, fsProgram,
                                                   sysTable.buffer != nullptr ? sysTable.gpuAddress() : 0,
@@ -6083,6 +6160,9 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
     open_->fetched |= fetched;
     open_->lastFetched = program.fs.fbRead != 0;
     open_->grouped = grouped;
+    open_->lrz = lrz;
+    open_->lrzState = lrzState;
+    open_->lrzUsed |= lrzUsed;
     open_->fetches += program.fs.fbRead != 0 ? 1 : 0;
     open_->draws++;
     nameProfiled(program.name, uintptr_t(pass.color0 != nullptr ? pass.color0 : pass.depth));
@@ -6408,6 +6488,7 @@ bool CommandBuffer::append(CommandBuffer& other) {
     counts_.clears += other.counts_.clears;
     counts_.gmemPasses += other.counts_.gmemPasses;
     counts_.binnedPasses += other.counts_.binnedPasses;
+    counts_.lrzPasses += other.counts_.lrzPasses;
     counts_.tiles += other.counts_.tiles;
     other.counts_ = Counts{};
     return true;
@@ -6521,7 +6602,9 @@ void CommandBuffer::closePass() {
         const bool cleanColor = open_->cheap ? ccuColorDirty_ : true;
         const bool cleanDepth = open_->cheap ? ccuDepthDirty_ : true;
         render::encodeGmem(tiles, open_->pass, plan, bodies, open_->table, tileOptions, load, store, open_->read != 0,
-                           open_->clears, open_->clearWords, vsc, cleanColor, cleanDepth, open_->cheap, resolving);
+                           open_->clears, open_->clearWords, vsc, cleanColor, cleanDepth, open_->cheap, resolving,
+                           open_->lrzUsed ? &open_->lrz : nullptr);
+        counts_.lrzPasses += open_->lrzUsed;
         for (uint32_t i = 0; i < kMaxColorOutputs; i++) {
             const Texture* r = i == 0 ? open_->pass.resolve : open_->pass.more[i - 1].resolve;
             if ((resolving >> i) & 1) {
