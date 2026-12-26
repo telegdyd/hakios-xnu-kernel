@@ -8,7 +8,7 @@
  * On by default, boot-arg llcc=0 or sysctl kern.hakios.llcc=0 not: the table written and the slices Linux switches on at
  * the start switched on: the processors' memory and table walks, the system SMMU's table walks and the write cache.
  * Measured in one boot (2026-12-26), what goes between this cache and the memory (kern.hakios.mem_traffic): the home pages
- * 671 -> 463 MB/s, Control Center 1529 -> 1072, Settings 1067 -> 832, panning in Maps 1752 -> 1461. A load through 8 MB,
+ * 671 -> 463 MB/s, Control Center 1239 -> 936, Settings 1067 -> 832, panning in Maps 1752 -> 1461. A load through 8 MB,
  * past the cores' own caches, 25.4 -> 8.5 ns, through 10 MB 50.6 -> 26.4.
  *
  * Not the GPU's slices (11 its SMMU's table walks, 12 its own memory; Linux: a7xx_llc_activate()). Tried in the same boot
