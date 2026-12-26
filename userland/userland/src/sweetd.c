@@ -416,6 +416,12 @@ builtin(int cs, int argc, char **argv)
 			i = 2;
 		}
 		for (; i < argc; i++) {
+			/* (a word that is no number would be 0: this server's own group, itself with it) */
+			if (atoi(argv[i]) == 0) {
+				dprintf(cs, "kill: %s: no process\n", argv[i]);
+				status = 1;
+				continue;
+			}
 			if (kill(atoi(argv[i]), sig) != 0) {
 				dprintf(cs, "kill: %s: %s\n", argv[i], strerror(errno));
 				status = 1;
