@@ -4693,6 +4693,9 @@ hakios_gpu_parameter(uint32_t which, uint64_t *value)
 	case 0x13:                              /* MACROTILE_MODE */
 		*value = 1;
 		return true;
+	case 0x100:                             /* our own: the core's clock now, kHz (a program's passes compared in cycles) */
+		*value = core_khz;
+		return true;
 	case 0x0e:                              /* VA_START */
 	case 0x0f:                              /* VA_SIZE */
 		/*
