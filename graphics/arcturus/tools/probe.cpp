@@ -17,6 +17,8 @@
 #include <random>
 #include <vector>
 
+#include <sys/sysctl.h>
+
 #if defined(__APPLE__)
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOSurface/IOSurfaceRef.h>
@@ -156,8 +158,22 @@ using namespace arcturus::engine;
 
 static int failures = 0;
 
+// The addresses the kernel's GPU driver saw the SMMU refuse, anybody's, since the start (gpu_recover_state's "faults N");
+// -1: a kernel that does not say. The picture can be right all the same: a refused read is one whose answer nothing used.
+static long refused() {
+    char line[256] = {0};
+    size_t size = sizeof line - 1;
+    const char* at = sysctlbyname("kern.hakios.gpu_recover_state", line, &size, nullptr, 0) == 0 ? strstr(line, "faults ") : nullptr;
+    return at != nullptr ? strtol(at + 7, nullptr, 10) : -1;
+}
+
 static void report(bool ok, const std::string& what) {
+    static long before = refused();
     std::printf("probe: %s %s\n", ok ? "ok  " : "FAIL", what.c_str());
+    if (const long now = refused(); now != before) {
+        std::printf("probe: (REFUSED: the SMMU refused the GPU an address in the lines since the last report, %ld by now)\n", now);
+        before = now;
+    }
     std::fflush(stdout);
     failures += !ok;
 }
@@ -2979,9 +2995,9 @@ static void drawSuite(Gpu& gpu, std::shared_ptr<CommandQueue>& queue, uint64_t c
             // channel of white times (0.5, 0.25, 1, 0.75), bytes 80 40 ff bf; unblended it would be white.
             if (hasCompiler()) {
                 std::string cwhy;
-                std::shared_ptr<CompiledStage> pvs = compileStage(kernels::tri_pos_vs_bc, kernels::tri_pos_vs_bc_size, &cwhy);
-                std::shared_ptr<CompiledStage> dfs = compileStage(kernels::depth_fs_bc, kernels::depth_fs_bc_size, &cwhy);
-                std::shared_ptr<CompiledStage> xfs = compileStage(kernels::dual_fs_bc, kernels::dual_fs_bc_size, &cwhy);
+                std::shared_ptr<CompiledStage> pvs = compileStage(kernels::tri_pos_vs_bc, kernels::tri_pos_vs_bc_size, &cwhy, {}, 0, nullptr, chip);
+                std::shared_ptr<CompiledStage> dfs = compileStage(kernels::depth_fs_bc, kernels::depth_fs_bc_size, &cwhy, {}, 0, nullptr, chip);
+                std::shared_ptr<CompiledStage> xfs = compileStage(kernels::dual_fs_bc, kernels::dual_fs_bc_size, &cwhy, {}, 0, nullptr, chip);
                 auto dprog = pvs && dfs ? linkProgram(pvs, dfs, PixelFormat::kRGBA8Unorm, &cwhy) : nullptr;
                 auto xprog = pvs && xfs ? linkProgram(pvs, xfs, PixelFormat::kRGBA8Unorm, &cwhy) : nullptr;
                 auto deepBuf = newBuffer(gpu, 3 * 32, &cwhy), midBuf = newBuffer(gpu, 6 * 32, &cwhy), whiteBuf = newBuffer(gpu, 3 * 32, &cwhy);
@@ -3811,7 +3827,7 @@ static void drawSuite(Gpu& gpu, std::shared_ptr<CommandQueue>& queue, uint64_t c
     if (t && section("9q")) {
         const Program ctex{pick(kernels::tri_color_vs_air, kernels::a730_tri_color_vs_air), pick(kernels::tri_ctex_fs_air, kernels::a730_tri_ctex_fs_air), Linkage{}, "tri_ctex"};
         std::string cwhy;
-        auto compiled = compileStage(kernels::tri_ctex_fs_bc, sizeof kernels::tri_ctex_fs_bc, &cwhy);
+        auto compiled = compileStage(kernels::tri_ctex_fs_bc, sizeof kernels::tri_ctex_fs_bc, &cwhy, {}, 0, nullptr, chip);
         TextureDesc td;
         td.format = PixelFormat::kRGBA8Unorm;
         td.width = td.height = 4;
@@ -5205,7 +5221,7 @@ static void drawSuite(Gpu& gpu, std::shared_ptr<CommandQueue>& queue, uint64_t c
                     // a 1125 x 2436 grid, from a linear R32Float texture and from a tiled (TILE6_3) Depth32Float one
                     {
                         std::string kwhy;
-                        auto col = compileAir(kernels::tex_col16_bc, kernels::tex_col16_bc_size, &kwhy);
+                        auto col = compileAir(kernels::tex_col16_bc, kernels::tex_col16_bc_size, &kwhy, {}, chip);
                         TextureDesc ld;
                         ld.format = PixelFormat::kR32Float;
                         ld.width = 1125;
@@ -5222,28 +5238,39 @@ static void drawSuite(Gpu& gpu, std::shared_ptr<CommandQueue>& queue, uint64_t c
                         } else if (!col || !lin || !til || !sums) {
                             report(false, "layout cost: tex_col16 and its textures: " + kwhy);
                         } else {
+                            // (every texel of the linear one 1.0: each thread's sum is 16; the buffer's whole time, a pass's
+                            // own end being stamped before its threads are through where nothing waits for them)
+                            for (uint32_t y = 0; y < lin->height(); y++) {
+                                auto* row = reinterpret_cast<float*>(static_cast<uint8_t*>(lin->contents()) + size_t(y) * lin->bytesPerRow());
+                                std::fill(row, row + lin->width(), 1.0f);
+                            }
+                            uint32_t wrong = ~0u;
                             auto timeIt = [&](const Texture& t) {
                                 double best = 1e30;
                                 for (int rep = 0; rep < 3; rep++) {
+                                    memset(sums->contents(), 0, sums->length());
                                     Bindings b;
                                     b.buffers = {Binding{sums.get(), 0}};
                                     b.textures = {&t};
                                     const uint32_t groups[3] = {1125 / 9, 2436 / 4, 1}, local[3] = {9, 4, 1};
                                     auto c = queue->commandBuffer();
-                                    c->setProfile(true);
                                     if (!c->dispatch(col->kernel, groups, local, b)) return -1.0;
                                     c->commit();
                                     c->waitUntilCompleted();
                                     if (!completed(*c)) return -1.0;
-                                    best = std::min(best, gpuUs(*c));
+                                    best = std::min(best, double(c->gpuNanoseconds()) / 1000);
+                                    if (&t == lin.get()) {
+                                        const auto* sum = static_cast<const float*>(sums->contents());
+                                        wrong = uint32_t(1125 * 2436 - std::count(sum, sum + 1125 * 2436, 16.0f));
+                                    }
                                 }
                                 return best;
                             };
                             const double l = timeIt(*lin), t = timeIt(*til);
-                            char text[200];
-                            snprintf(text, sizeof text, "layout cost: 16 column reads a thread over 1125x2436: linear %.0f us, tiled %.0f us (%.2fx)", l, t,
-                                     t > 0 ? l / t : 0.0);
-                            report(l > 0 && t > 0, text);
+                            char text[220];
+                            snprintf(text, sizeof text, "layout cost: 16 column reads a thread over 1125x2436: linear %.0f us, tiled %.0f us (%.2fx); %u sums wrong", l, t,
+                                     t > 0 ? l / t : 0.0, wrong);
+                            report(l > 0 && t > 0 && wrong == 0, text);
                         }
                     }
                     // the cost: eight full-screen source-over draws, best of three
@@ -7565,7 +7592,7 @@ int main(int argc, char** argv) {
         };
         for (const Case& k : cases) {
             std::string kwhy;
-            auto compiled = compileAir(k.bc, k.size, &kwhy);
+            auto compiled = compileAir(k.bc, k.size, &kwhy, {}, gpu.chipId());
             auto out = compiled ? newBuffer(gpu, 4 * 1024 + 256, &kwhy) : nullptr;
             if (compiled == nullptr || out == nullptr) {
                 report(false, std::string(k.name) + " on the GPU: " + kwhy);
@@ -7687,7 +7714,7 @@ int main(int argc, char** argv) {
     // with the two texture words swapped, 1000 << 16 | 7 -- which a member bound at the wrong index, or not at all, is not
     if (hasCompiler()) {
         std::string awhy;
-        auto ck = compileAir(kernels::argbuf_res_bc, kernels::argbuf_res_bc_size, &awhy);
+        auto ck = compileAir(kernels::argbuf_res_bc, kernels::argbuf_res_bc_size, &awhy, {}, gpu.chipId());
         auto set = newBuffer(gpu, 64, &awhy);
         auto out = newBuffer(gpu, 4096, &awhy);
         TextureDesc td;
