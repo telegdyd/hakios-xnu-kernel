@@ -3166,6 +3166,8 @@ gpr_ask(uint32_t to_port, uint32_t opcode, const void *payload, uint32_t length,
  *   - it charges a hot battery as it does a cool one. Android's charger code lowers the voltage from 4.435 to 4.13 V a
  *     cell from 45 C (dt warm_bat_decidegc, temp_warm_vfloat_mv) and stops at 53 C (hot_bat_decidegc). Here charging is
  *     turned off above those, and on again when it is cooler or the cell lower; the phone runs from the port meanwhile
+ *   - it can take nothing from the port while a cable is in (USB_SUSPEND_PMIC): with that a battery test needs nobody to
+ *     pull the cable (kern.hakios.battery_unplug_test, battmgr_unplug_round())
  */
 #define BATTMGR_OWNER           32778
 #define BATTMGR_REQUEST         1
@@ -3272,6 +3274,58 @@ static struct {
 	volatile bool runs, kick;
 } battmgr;
 
+/*
+ * The cable taken for out while it is in, for battery tests with nobody at the phone:
+ * kern.hakios.battery_unplug_test=SECONDS suspends the charger's input, so that the phone runs from its battery, and has
+ * the rounds report no charger: iOS shows none, the USB controller parks and the computer sees the phone go, and the
+ * phone sleeps as with the cable out. When the seconds are over, or 0 is written (over Wi-Fi), the input is back and the
+ * charger comes as if plugged in. The seconds go on while the system sleeps, but no wake is made for their end, which
+ * would be in the measurement: the first round after it ends the test. It ends early with the battery nearly empty.
+ */
+#define BATTMGR_UNPLUG_MOST     7200            /* seconds */
+#define BATTMGR_UNPLUG_LEAST    500             /* hundredths of a percent: not begun, and ended, under it */
+static struct {
+	uint64_t until_ns;                      /* in continuous time; past, or 0: no test asked for */
+	volatile bool held;                     /* the input is suspended, by us */
+	char port[96];
+} battmgr_unplug;
+
+SYSCTL_STRING(_kern_hakios, OID_AUTO, battery_port, CTLFLAG_RD | CTLFLAG_LOCKED, battmgr_unplug.port, 0,
+    "the USB port as the last round read it, whatever battery_unplug_test has reported");
+
+static bool
+battmgr_unplug_wanted(uint64_t until_ns, uint64_t now_ns, uint64_t over_ns, uint32_t percent_hundredths)
+{
+	return until_ns > now_ns && until_ns != over_ns && percent_hundredths >= BATTMGR_UNPLUG_LEAST;
+}
+
+static int
+sysctl_battery_unplug_test(struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+{
+	uint64_t until = os_atomic_load(&battmgr_unplug.until_ns, relaxed), now;
+	int seconds, error;
+
+	absolutetime_to_nanoseconds(mach_continuous_time(), &now);
+	seconds = battmgr_unplug.held && until > now ? (int)((until - now + NSEC_PER_SEC - 1) / NSEC_PER_SEC) : 0;
+	error = sysctl_handle_int(oidp, &seconds, 0, req);
+	if (error != 0 || !req->newptr) {
+		return error;
+	}
+	if (seconds < 0 || seconds > BATTMGR_UNPLUG_MOST) {
+		return EINVAL;
+	}
+	if (!oplus_charger || !battmgr.runs) {
+		return ENXIO;
+	}
+	os_atomic_store(&battmgr_unplug.until_ns, seconds != 0 ? now + (uint64_t)seconds * NSEC_PER_SEC : 0, relaxed);
+	battmgr.kick = true;
+	thread_wakeup((event_t)&battmgr.wanted);
+	return 0;
+}
+SYSCTL_PROC(_kern_hakios, OID_AUTO, battery_unplug_test, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
+    sysctl_battery_unplug_test, "I", "SECONDS (at most 7200): run from the battery and report no charger that long with the "
+    "cable in; 0: end it. Reads the seconds left, 0 when the cable counts");
+
 static void
 battmgr_input(const uint8_t *data, uint32_t length)
 {
@@ -3343,6 +3397,68 @@ battmgr_get(uint32_t opcode, uint32_t property, uint32_t *value)
 			continue;
 		}
 		(void)thread_block(THREAD_CONTINUE_NULL);
+	}
+}
+
+/*
+ * One round's look at battery_unplug_test: the input suspended or given back when that is due. True while it is
+ * suspended, and the round is to report no charger. An input that does not say it is suspended after it was asked to be
+ * ends the test there: a phone that charges is not to be reported as unplugged.
+ */
+static bool
+battmgr_unplug_round(uint32_t percent_hundredths)
+{
+	static uint64_t over;                   /* the test that has ended, by its end */
+	uint64_t until = os_atomic_load(&battmgr_unplug.until_ns, relaxed), now;
+	uint32_t v, reads = 0;
+	bool want;
+
+	absolutetime_to_nanoseconds(mach_continuous_time(), &now);
+	want = oplus_charger && battmgr_unplug_wanted(until, now, over, percent_hundredths);
+	if (want == battmgr_unplug.held) {
+		return want;
+	}
+	if (!want) {
+		v = 0;
+		if (!battmgr_get(BATTMGR_USB_SET, USB_SUSPEND_PMIC, &v)) {
+			tell("adsp: battmgr: unplug test: the input given back: NO ANSWER, tried again\n");
+			return true;
+		}
+		tell("adsp: battmgr: unplug test: over, the input given back\n");
+		over = until;
+		battmgr_unplug.held = false;
+		battmgr.kick = true;            /* (the port read again in a second: this round read it suspended) */
+		return false;
+	}
+	v = 1;
+	if (battmgr_get(BATTMGR_USB_SET, USB_SUSPEND_PMIC, &v)) {
+		for (unsigned i = 0; i < 5 && reads != 1; i++) {
+			sleep_ms(50);
+			(void)battmgr_get(BATTMGR_USB_GET, USB_SUSPEND_PMIC, &reads);
+		}
+	}
+	if (reads != 1) {
+		tell("adsp: battmgr: unplug test: the input is NOT suspended (it reads %u): no test\n", reads);
+		v = 0;
+		(void)battmgr_get(BATTMGR_USB_SET, USB_SUSPEND_PMIC, &v);
+		over = until;
+		return false;
+	}
+	tell("adsp: battmgr: unplug test: the input suspended, no charger reported for %llu s\n", (until - now) / NSEC_PER_SEC);
+	battmgr_unplug.held = true;
+	return true;
+}
+
+/* An input left suspended (a kernel that ended within a test) is given back before the first round. */
+static void
+battmgr_unplug_leftover(void)
+{
+	uint32_t v = 0;
+
+	if (oplus_charger && battmgr_get(BATTMGR_USB_GET, USB_SUSPEND_PMIC, &v) && v != 0) {
+		v = 0;
+		tell("adsp: battmgr: the input was left suspended: given back: %s\n",
+		    battmgr_get(BATTMGR_USB_SET, USB_SUSPEND_PMIC, &v) ? "done" : "NO ANSWER");
 	}
 }
 
@@ -3542,6 +3658,7 @@ battmgr_thread(__unused void *parameter, __unused wait_result_t result)
 		thread_terminate(current_thread());
 	}
 	battmgr_sink();
+	battmgr_unplug_leftover();
 	{
 		/* boot-arg battmgr=2: every property once, for the log (which number is which on this phone's firmware) */
 		uint32_t mode = 1;
@@ -3585,13 +3702,23 @@ battmgr_thread(__unused void *parameter, __unused wait_result_t result)
 			}
 		}
 		if (good) {
+			uint32_t port = usb;
+
+			if (battmgr_unplug_round(capacity)) {
+				usb = 0;
+			}
 			/* (what may be missing without harm, and the capacities and the cycles only now and then: they hardly change) */
 			(void)battmgr_get(BATTMGR_BATTERY_GET, BATT_CHG_COUNTER, &charge);
 			charge = battmgr_charge_uah(charge);
-			if (usb) {
+			if (usb || battmgr_unplug.held) {
 				(void)battmgr_get(BATTMGR_USB_GET, USB_TYPE, &usb_type);
 				(void)battmgr_get(BATTMGR_USB_GET, USB_VOLT_NOW, &usb_volt);
 				(void)battmgr_get(BATTMGR_USB_GET, USB_CURR_NOW, &usb_curr);
+			}
+			snprintf(battmgr_unplug.port, sizeof(battmgr_unplug.port), "online %u type %u %u uV %d uA input %s", port,
+			    usb_type, usb_volt, (int)usb_curr, battmgr_unplug.held ? "suspended" : "in use");
+			if (!usb) {
+				usb_type = usb_volt = usb_curr = 0;     /* (as the port with nothing on it is reported) */
 			}
 			battmgr_charge(usb, usb_type, volt);
 			battmgr_charge_heat(usb, (int)temp, (int)volt);
@@ -3674,7 +3801,8 @@ battmgr_thread(__unused void *parameter, __unused wait_result_t result)
 						bool answered = battmgr_get(BATTMGR_USB_GET, USB_ONLINE, &online);
 
 						next_look += look_ms;
-						if (plug_watch_look(&watch, answered ? online != 0 : -1, now_us() / 1000)) {
+						if (plug_watch_look(&watch, answered ? online != 0 && !battmgr_unplug.held : -1,
+						    now_us() / 1000)) {
 							if (watch.changes <= 20) {
 								tell("adsp: battmgr: %s the USB port between two rounds: asked again at once\n",
 								    online ? "something plugged into" : "nothing on");
@@ -3710,6 +3838,12 @@ battmgr_thread(__unused void *parameter, __unused wait_result_t result)
 			}
 		}
 	}
+	if (battmgr_unplug.held && glink.up && glink.channel[CHANNEL_PMIC].open) {
+		uint32_t v = 0;                 /* (the DSP and this kernel end: the next one gets a phone that charges) */
+
+		(void)battmgr_get(BATTMGR_USB_SET, USB_SUSPEND_PMIC, &v);
+	}
+	battmgr_unplug.held = false;
 	battmgr.runs = false;
 	thread_terminate(current_thread());
 }

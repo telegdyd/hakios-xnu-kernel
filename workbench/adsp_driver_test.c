@@ -274,6 +274,7 @@ pump(void)
 
 /* our messages the DSP has not read yet, read now: how many of each command, and the last of each */
 static struct glink_message last_of[16];
+static uint32_t last_data[6];                   /* the first words of the last packet */
 
 static void
 dsp_reads(unsigned counts[16])
@@ -290,6 +291,7 @@ dsp_reads(unsigned counts[16])
 		glink_queue_peek(smem_bytes + ours_at, QUEUE_BYTES, ours_read, 0, &message, sizeof(message));
 		if (message.command == GLINK_DATA) {
 			glink_queue_peek(smem_bytes + ours_at, QUEUE_BYTES, ours_read, 8, words, sizeof(words));
+			glink_queue_peek(smem_bytes + ours_at, QUEUE_BYTES, ours_read, 16, last_data, sizeof(last_data));
 		}
 		counts[message.command & 15]++;
 		last_of[message.command & 15] = message;
@@ -563,6 +565,105 @@ battmgr_status_scenario(void)
 	CHECK(!battmgr_may_charge(false, 5200, 3700000) && battmgr_may_charge(false, 5099, 3700000), "from hot under 51 C");
 }
 
+/* the DSP's battery manager as far as the port's input goes: a thread that answers gets and sets of its properties */
+static struct {
+	volatile bool over, deaf, stuck;        /* deaf: no answer; stuck: it says yes and the input stays */
+	uint32_t suspended, sets;
+} charger;
+
+static void *
+charger_answers(void *unused)
+{
+	unsigned counts[16];
+
+	while (!charger.over) {
+		dsp_reads(counts);
+		if (counts[GLINK_DATA] != 0 && !charger.deaf) {
+			uint32_t answer[6] = { BATTMGR_OWNER, BATTMGR_REQUEST, last_data[2], last_data[4], last_data[5], 0 };
+
+			CHECK(last_data[4] == USB_SUSPEND_PMIC, "only the input is asked about: %u", last_data[4]);
+			if (last_data[2] == BATTMGR_USB_SET) {
+				charger.sets++;
+				if (!charger.stuck) {
+					charger.suspended = last_data[5];
+				}
+			} else {
+				answer[4] = charger.suspended;
+			}
+			battmgr_input((const uint8_t *)answer, sizeof(answer));
+		}
+		usleep(200);
+	}
+	return unused;
+}
+
+/* battery_unplug_test written: `seconds` as a program gives them; the error */
+static int
+unplug_for(int seconds)
+{
+	struct sysctl_req req = { .newptr = &seconds, .newlen = sizeof(seconds) };
+
+	return sysctl_battery_unplug_test(NULL, NULL, 0, &req);
+}
+
+static void
+battery_unplug_test(void)
+{
+	uint32_t intents[32];
+	pthread_t thread;
+
+	/* when it is on: until its end, not again once over, and not with the battery nearly empty */
+	CHECK(battmgr_unplug_wanted(100, 99, 0, 5000) && !battmgr_unplug_wanted(100, 100, 0, 5000), "until its end");
+	CHECK(!battmgr_unplug_wanted(0, 1, 0, 5000), "none asked for");
+	CHECK(!battmgr_unplug_wanted(100, 50, 100, 5000), "over is over");
+	CHECK(battmgr_unplug_wanted(100, 50, 0, 500) && !battmgr_unplug_wanted(100, 50, 0, 499), "not under 5 %%");
+
+	phone();
+	shared_memory();
+	glink_queues();
+	link_taken_up();
+	channel_opened(CHANNEL_PMIC, 4);
+	for (unsigned i = 0; i < 16; i++) {
+		intents[2 * i] = 0x100;
+		intents[2 * i + 1] = i + 1;
+	}
+	dsp_says(GLINK_INTENT, 4, 16, intents, sizeof(intents));
+	pump();
+	pthread_create(&thread, NULL, charger_answers, NULL);
+
+	CHECK(unplug_for(60) == ENXIO, "a board whose charger is not OPLUS's has no such test");
+	oplus_charger = true;
+	CHECK(unplug_for(60) == ENXIO, "nor one whose battery manager does not run");
+	battmgr.runs = true;
+	CHECK(unplug_for(-1) == EINVAL && unplug_for(BATTMGR_UNPLUG_MOST + 1) == EINVAL, "seconds out of bounds");
+	CHECK(!battmgr_unplug_round(5000) && charger.sets == 0, "nothing asked for: the charger is left alone");
+
+	CHECK(unplug_for(60) == 0 && battmgr.kick, "asked for, and the round called for at once");
+	CHECK(battmgr_unplug_round(5000) && charger.suspended == 1, "the input suspended, no charger reported");
+	CHECK(battmgr_unplug_round(5000) && charger.sets == 1, "and left so");
+	CHECK(unplug_for(0) == 0, "ended");
+	charger.deaf = true;
+	CHECK(battmgr_unplug_round(5000) && battmgr_unplug.held, "no answer: still suspended, still said so");
+	charger.deaf = false;
+	battmgr.kick = false;
+	CHECK(!battmgr_unplug_round(5000) && charger.suspended == 0 && battmgr.kick, "the input given back at the next round");
+
+	CHECK(unplug_for(60) == 0 && battmgr_unplug_round(600) && !battmgr_unplug_round(400) && charger.suspended == 0,
+	    "ended by a battery nearly empty");
+	CHECK(!battmgr_unplug_round(600), "and not begun again when it reads more");
+
+	charger.stuck = true;
+	CHECK(unplug_for(60) == 0 && !battmgr_unplug_round(5000), "an input that stays in use: not reported as unplugged");
+	charger.stuck = false;
+	CHECK(!battmgr_unplug_round(5000) && charger.suspended == 0, "nor tried again");
+
+	charger.suspended = 1;
+	battmgr_unplug_leftover();
+	CHECK(charger.suspended == 0, "an input left suspended by a kernel before is given back");
+	charger.over = true;
+	pthread_join(thread, NULL);
+}
+
 static void
 intent_told_again(void)
 {
@@ -663,6 +764,7 @@ static const struct {
 	void (*run)(void);
 } scenarios[] = {
 	{ "battmgr_status_of", battmgr_status_scenario },
+	{ "battery_unplug_test", battery_unplug_test },
 	{ "intent_answer_own_channel", intent_answer_own_channel },
 	{ "intent_told_again", intent_told_again },
 	{ "dsp_gives_up", dsp_gives_up },
