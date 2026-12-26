@@ -5667,8 +5667,9 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
         return fail(why);
     }
     render::GmemPlan plan;
-    bool gmem = false, dual = false, promoted = false, tunedChoice = false;
-    uint64_t tuneKey = 0, kind = 0;
+    bool gmem = false, dual = false, tunedChoice = false;
+    uint64_t tuneKey = 0, kind = 0, likeKey = 0;
+    CommandQueue::LikeChoice like;
     uint32_t ordinal = 0;
     uint32_t prefetchedLikely = ~0u;
     bool hasPrefetchedLikely = false;
@@ -5702,16 +5703,26 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
             // GPU time 2.98 s to 4.42). One that grows past the bar after all stays in sysmem this once.
             kind = render::tuneKeyOf(pass);
             ordinal = ordinals_[kind]++;
-            uint32_t peak = 0, last = 0;
-            queue_.passHistory(kind, ordinal, &peak, &last, &prefetchedLikely);
+            uint32_t peak = 0, last = 0, sinceFetch = 0;
+            queue_.passHistory(kind, ordinal, &peak, &last, &prefetchedLikely, &sinceFetch);
             hasPrefetchedLikely = true;
-            // (and by what the GPU took for its like, either way: CommandQueue::likeVerdict; the key apart from the
-            // tuned branch's below, whose keys have the draws' class in their low byte)
-            const uint64_t like = (kind * 0x100000001b3ull ^ (uint64_t(ordinal) << 8 | 0xa5)) | 1;
-            if (tuning_ && !(gmemOff_ & kGmemByDrawsAlone)) tuneKey = like;
-            promoted = tuneKey != 0 && plan.samples <= 1 && queue_.likeVerdict(like) > 0;
-            if (promoted) {
-                // tiles alone: its like's times say so whatever its draws (the bar's other side, as below)
+            // (and by what the GPU took for its like, either way: CommandQueue::likeChoice. Its like: the same place among
+            // passes into this kind of target, with about as many draws the last time -- to within a half: one place has
+            // a home page now and Maps then)
+            if (tuning_) {
+                uint32_t size = 0;
+                for (uint32_t n = last; n > 1; n >>= 1) size += 2;
+                if (size >= 2 && ((last >> (size / 2 - 1)) & 1) != 0) size++;
+                likeKey = (kind * 0x100000001b3ull ^ (uint64_t(ordinal) << 8 | size)) * 0x9e3779b97f4a7c15ull | 1;
+                // (in sysmem a draw that reads its attachments may wait long, unless the pass goes on where one just ended:
+                // gmemWeight's two weights)
+                like = queue_.likeChoice(likeKey, last >= gmemMinDraws_ ? 1 : -1, sinceFetch >= 16 || (cheapBreaks() && reopened && !reopenGmemFloor()));
+            }
+            if (like.way > 0) {
+                // tiles alone, whatever its draws (the bar's other side, as below)
+            } else if (like.way < 0) {
+                gmem = false;
+                gmemWhy_ = "its like took the GPU less in sysmem, or is tried there";
             } else if (peak != 0 && peak < gmemMinDraws_ / 2) {
                 gmem = false;
                 gmemWhy_ = "its like weighed " + std::to_string(peak) + " at most lately (draws, fetching ones weighted)";
@@ -5995,7 +6006,17 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
                 }
             }
         }
+        uint32_t timed = 0;
+        if (like.timed && likeTimes_.size() < kMaxLikeTimes) {
+            LikeTime t{likeKey, {}};
+            if (piece(16, &t.at, &why)) {
+                idleClockTo(t.at.gpuAddress());
+                likeTimes_.push_back(std::move(t));
+                timed = uint32_t(likeTimes_.size());
+            }
+        }
         open_ = takePass();
+        open_->timed = timed;
         for (pm4::Stream* s : {&open_->bodies, &open_->sysStream, &open_->headGmem}) {
             if (s->chipId() != chip) *s = pm4::Stream(chip);
         }
@@ -6038,7 +6059,6 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
         gmemClears_ = 0;
         open_->kind = kind;
         open_->ordinal = ordinal;
-        open_->promoted = promoted;
         useAttachments(pass);
         counts_.passes++;
     }
@@ -6373,6 +6393,8 @@ bool CommandBuffer::append(CommandBuffer& other) {
     uses_.insert(uses_.end(), other.uses_.begin(), other.uses_.end());
     kept_.insert(kept_.end(), other.kept_.begin(), other.kept_.end());
     keptAny_.insert(keptAny_.end(), other.keptAny_.begin(), other.keptAny_.end());
+    likeTimes_.insert(likeTimes_.end(), other.likeTimes_.begin(), other.likeTimes_.end());
+    other.likeTimes_.clear();
     other.uses_.clear();
     other.kept_.clear();
     other.groupsKept_ = nullptr;
@@ -6396,13 +6418,13 @@ void CommandBuffer::closePass() {
         return;
     }
     const uint32_t weight = gmemWeight(open_->draws, open_->fetches, open_->reopened);
-    if (open_->kind != 0) queue_.noteDraws(open_->kind, open_->ordinal, weight);
+    if (open_->kind != 0) queue_.noteDraws(open_->kind, open_->ordinal, weight, open_->fetches != 0);
     if (open_->kind != 0 && open_->fetched != 0) queue_.noteFetched(open_->kind, open_->fetched);
     // what it touched, for its like's GMEM next time (gmemPlan's LIKELY): known of a pass drawn for tiles, either way
     if (open_->kind != 0 && open_->gmem) queue_.noteTouched(open_->kind, open_->ordinal, open_->written | open_->read | open_->clears | open_->missed);
     if (open_->dual) {
         // recorded both ways: tiles for a pass of enough draws (gmemWeight), else the sysmem words, head and all
-        if (weight >= gmemMinDraws_ || open_->plan.samples > 1 || open_->promoted) {
+        if (weight >= gmemMinDraws_ || open_->plan.samples > 1) {
             appendStream(stream_, open_->headGmem);
         } else {
             appendStream(stream_, open_->sysStream);
@@ -6574,6 +6596,12 @@ void CommandBuffer::closePass() {
         appendStream(stream_, tail);
     }
     stampEnd();
+    if (open_->timed != 0) {
+        LikeTime& t = likeTimes_[open_->timed - 1];
+        idleClockTo(t.at.gpuAddress() + 8);
+        t.gmem = open_->gmem;
+        t.broke = open_->gmem && open_->goesOn;
+    }
     // A pass drawn in sysmem has its samples in memory: its resolves are the 2D engine's, after it (as the plug-in's
     // copy at -endEncoding was), each pixel's samples averaged into the resolveTexture
     const bool tiled = open_->gmem;

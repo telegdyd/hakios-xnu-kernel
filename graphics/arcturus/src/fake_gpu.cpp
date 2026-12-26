@@ -2517,6 +2517,7 @@ bool FakeGpu::execDraw(const uint32_t* p, uint32_t count) {
 }
 
 bool FakeGpu::tileDraw(int) {
+    if (!inTile_ && !binning_) alwaysOn_ += drawTicks_;
     if (!inTile_ || binning_) return true;
     const uint32_t n = tileDraws_++;
     if ((skipInTiles_ >> (n % 32)) & 1) {
@@ -2734,6 +2735,7 @@ bool FakeGpu::executeWords(const uint32_t* w, uint32_t words, int depth) {
                     inTile_ = true;
                     binning_ = false;
                     stats_.tiles++;
+                    alwaysOn_ += tileTicks_;
                     tileDraws_ = 0;
                     // (GMEM holds whatever the last tile left; a pattern no target here holds, so a store without its load shows)
                     std::fill(gmem_.begin(), gmem_.end(), uint8_t(0xcd));
@@ -3735,6 +3737,7 @@ int FakeGpu::call(uint32_t request, void* data, size_t size) {
         case kParamRaytracing: p->value = 0; return 0;
         case kParamUbwcSwizzle: p->value = 6; return 0;
         case kParamMacrotileMode: p->value = 1; return 0;
+        case kParamClock: p->value = 492000; return 0;
         default: return EINVAL;                                      // (kIOReturnBadArgument there: VA_START, VA_SIZE among them)
         }
     }

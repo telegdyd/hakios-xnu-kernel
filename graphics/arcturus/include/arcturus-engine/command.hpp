@@ -241,12 +241,9 @@ public:
     // (render::gmemPlan's LIKELY)
     // kGmemUncondLoadStore: every tile of a binned pass loads and stores, primitives in it or not, as before
     // (render::Options::gmemCondLoadStore off)
-    // kGmemByDrawsAlone: GMEM or sysmem by setGmemMinDraws' bar alone, not also by what the pass's like cost
-    // (CommandQueue::likeVerdict), as before
     enum : uint32_t { kGmemWholeArea = 1, kGmemEveryAttachment = 2, kGmemFetchBarrier = 4, kGmemFetchNoBarrier = 64, kGmemOrderAll = 128,
                       kGmemFetchWeight = 512, kGmemHeavyBarrier = 1024, kGmemNoShare = 8192, kGmemSysmemUnordered = 16384,
                       kGmemAlwaysDual = 32768, kGmemNoLikely = 65536, kGmemLoadUndefined = 262144, kGmemUncondLoadStore = 524288,
-                      kGmemByDrawsAlone = 131072,
                       // (render::Options::gmemCondDraws off: a tile no primitive reaches runs its draws' words, as before)
                       kGmemUncondDraws = 1u << 24,
                       // (bins about as tall as wide rather than strips of the screen's width: GmemPlan::square)
@@ -267,8 +264,9 @@ public:
                       // before: GmemPlan::dead)
                       kGmemKeepDead = 1u << 31 };
     void setGmemOff(uint32_t bits) { gmemOff_ = bits; }
-    // GMEM or sysmem for each pass by CommandQueue::preferGmem (each pass stamped for it) rather than GMEM whenever a
-    // pass can have it: what the plug-in asks; off by default, so that a test gets the mode it asks for
+    // GMEM or sysmem for each pass by CommandQueue::preferGmem (each pass stamped for it) -- or, where setGmemMinDraws
+    // sets a bar, by that bar and CommandQueue::likeChoice (a few passes timed) -- rather than GMEM whenever a pass can
+    // have it, or by the bar alone: what the plug-in asks; off by default, so that a test gets the mode it asks for
     void setGmemTuned(bool on) { tuning_ = on; }
     // GMEM for a pass of at least DRAWS draws, sysmem for one of fewer; 0: not by the draws. The draws are counted as
     // they come, so the pass is recorded both ways until it closes. SpringBoard's passes of 63 to 161 draws took 13 to
@@ -508,7 +506,7 @@ private:
         uint32_t clearWords[kMaxColorOutputs][4] = {};
         uint64_t kind = 0;          // render::tuneKeyOf the pass and its ordinal in the buffer among passes of that kind
         uint32_t ordinal = 0, draws = 0;
-        bool promoted = false;      // GMEM by what its like cost (CommandQueue::likeVerdict), its draws under the bar or not
+        uint32_t timed = 0;         // its place in likeTimes_, one more (0: not timed)
         uint32_t fetches = 0;       // its draws that read their attachments (a framebuffer fetch): gmemWeight
         uint32_t missed = 0;        // attachments a draw needed that the plan had no bin for (GmemPlan::unplanned): it ended here
         uint32_t undefined = 0;     // attachments whose memory was undefined as the pass opened (Buffer::discarded): not loaded
@@ -587,6 +585,12 @@ private:
         uint8_t* contents() const { return static_cast<uint8_t*>(buffer->contents()) + offset; }
     };
     bool piece(uint64_t bytes, Piece* out, std::string* why);
+    // The passes timed for CommandQueue::likeChoice: CP_ALWAYS_ON_COUNTER at the start and the end of each, a wait for idle
+    // before both
+    struct LikeTime { uint64_t key; Piece at; bool gmem = false, broke = false; };
+    static constexpr size_t kMaxLikeTimes = 16;
+    std::vector<LikeTime> likeTimes_;
+    void idleClockTo(uint64_t at);
     bool drawAlloc(uint32_t bytes, uint32_t align, uint64_t* gpuAddr, uint8_t** cpuPtr, std::string* why);
     std::shared_ptr<Buffer> slab_;
     uint64_t slabUsed_ = 0;
@@ -818,14 +822,22 @@ public:
     void checkVsc();
     bool preferGmem(uint64_t key);
     void tuned(uint64_t key, bool gmem, double us);
-    // What the GPU's times of a pass's like say beyond its draws (setGmemMinDraws' bar): +1 GMEM -- its like measured
-    // cheaper in tiles, or heavy in sysmem (kHeavySysmemUs on average) and never tried in tiles, which this time does;
-    // 0 nothing: the draws decide. The bar counts draws, not what they cover: backboardd's passes over Maps, a handful of
-    // full-screen layers each, took 7 to 9 ms in sysmem (every layer read and written through memory) and stayed there.
-    // The dearer mode is tried again every kLikeRetry-th time, what a pass costs drifting.
-    int likeVerdict(uint64_t key);
-    static constexpr double kHeavySysmemUs = 2000;
-    static constexpr uint32_t kLikeRetry = 128;
+    // GMEM or sysmem by what the GPU took for a pass's like, where setGmemMinDraws' bar errs: it counts draws, not what
+    // they cover. backboardd's passes over Maps, a handful of full-screen layers, take 4.1 million cycles a job all in
+    // tiles, 4.7 by the bar and 7.5 in sysmem; the home screen's, many small ones, 1.06 in sysmem and 1.16 by the bar.
+    // A few passes are timed (kLikeSoon apart until both ways are known, then kLikeEvery), the other way among them now
+    // and then; WAY is +1 GMEM, -1 sysmem, 0 as the bar says: nothing known yet, or no real difference. BY_DRAWS is what
+    // the bar would say, DIRECT whether sysmem may be tried: not where a draw read its attachments lately -- each such
+    // draw waits there, 293 ms in one pass (gmemWeight) -- but in a pass that goes on where one ended. A pass under
+    // kLikeHeavy cycles stays as the bar has it.
+    struct LikeChoice { int way = 0; bool timed = false; };
+    LikeChoice likeChoice(uint64_t key, int byDraws, bool direct);
+    // ...what a timed one took, in cycles of the GPU (time alone would take a slower clock for a dearer pass); BROKE: its
+    // tiles ended early for a draw they could not have, which is no way to draw it
+    void likeTook(uint64_t key, bool gmem, bool broke, double cycles);
+    static constexpr double kLikeHeavy = 300000, kLikeMargin = 0.95;
+    static constexpr uint32_t kLikeRuns = 3, kLikeSoon = 4, kLikeEvery = 64;
+    std::string likeLines();   // (what is known, a line for each like of some weight: for a log)
     // What tells passes into one kind of target apart: the draws the pass at that place in a command buffer (the Nth into
     // this kind of target) had the last time, which preferGmem's key takes in as a class (a frame of CoreAnimation is
     // the same passes in the same order as the one before it, light or heavy). 0 when not seen yet.
@@ -833,13 +845,14 @@ public:
     // ...and the most it had in the times since its peak, the peak let go after 16 times below it: a pass that is heavy
     // only now and then (CoreAnimation's: light frames between the heavy ones of an animation) counts as heavy
     uint32_t peakDraws(uint64_t kind, uint32_t ordinal);
-    void noteDraws(uint64_t kind, uint32_t ordinal, uint32_t draws);
+    void noteDraws(uint64_t kind, uint32_t ordinal, uint32_t draws, bool fetched = false);
     // ...and the attachments it touched (a mask) in any of its last kLikelyTimes times drawn for tiles: those its GMEM is
     // shared among as it opens (render::gmemPlan's LIKELY). ~0u when not seen yet: all of them. An attachment touched
     // now and then keeps its bin, and one touched for the first time ends its pass there once (GmemPlan::unplanned).
     static constexpr uint32_t kLikelyTimes = 16;
     uint32_t likelyTouched(uint64_t kind, uint32_t ordinal);
-    void passHistory(uint64_t kind, uint32_t ordinal, uint32_t* peak, uint32_t* last, uint32_t* likely);
+    // (SINCE_FETCH: how many times it has come since a draw of it last read its attachments)
+    void passHistory(uint64_t kind, uint32_t ordinal, uint32_t* peak, uint32_t* last, uint32_t* likely, uint32_t* sinceFetch = nullptr);
     void noteTouched(uint64_t kind, uint32_t ordinal, uint32_t touched);
     // ...and the attachments a draw of any pass of this kind, whatever its place, has ever read (a framebuffer fetch). One
     // never read and never stored is written for nothing (GmemPlan::dead); once read, it never is again.
@@ -894,7 +907,9 @@ private:
     struct Tune { double us[2] = {0, 0}; uint32_t runs[2] = {0, 0}; uint32_t passes = 0; };
     std::unordered_map<uint64_t, Tune> tune_;   // (under lock_) preferGmem's, by target
     std::unordered_map<uint64_t, uint32_t> lastDraws_;   // (under lock_) noteDraws', by kind and ordinal
-    struct Peak { uint32_t draws = 0, below = 0; };
+    struct Like { double cycles[2] = {0, 0}; uint32_t runs[2] = {0, 0}, passes = 0, timed = 0; };
+    std::unordered_map<uint64_t, Like> likes_;            // (under lock_) likeChoice's
+    struct Peak { uint32_t draws = 0, below = 0, sinceFetch = 0; };
     std::unordered_map<uint64_t, Peak> peakDraws_;        // (under lock_) noteDraws' too: peakDraws'
     // (under lock_) noteTouched's, by kind and ordinal: how many times noted, and for each attachment the count at the
     // last time it was touched (0: never)

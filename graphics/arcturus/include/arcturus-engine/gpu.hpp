@@ -102,6 +102,7 @@ enum : uint32_t {
     kParamRaytracing = 0x11,
     kParamUbwcSwizzle = 0x12,
     kParamMacrotileMode = 0x13,
+    kParamClock = 0x100,   // hakios's own: the GPU's clock now, kHz
     kInfoGetOffset = 0,
     kInfoGetIova = 1,
     kBoGpuReadOnly = 0x2,

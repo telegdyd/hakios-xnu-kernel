@@ -576,16 +576,50 @@ bool CommandQueue::preferGmem(uint64_t key) {
     return t.passes % (ratio > 1.5 ? 64 : 16) == 0 ? !better : better;
 }
 
-int CommandQueue::likeVerdict(uint64_t key) {
+CommandQueue::LikeChoice CommandQueue::likeChoice(uint64_t key, int byDraws, bool direct) {
     std::lock_guard<std::mutex> g(lock_);
-    Tune& t = tune_[key];
+    Like& t = likes_[key];
+    LikeChoice c;
     t.passes++;
-    // (a few sysmem times first: one heavy frame is not a heavy pass)
-    if (t.runs[0] < 4) return 0;
-    if (t.runs[1] == 0) return t.us[0] >= kHeavySysmemUs && t.passes % 16 == 4 ? 1 : 0;
-    const bool tiles = t.us[1] < 0.85 * t.us[0];
-    if (t.passes % kLikeRetry == 0) return tiles ? 0 : (t.us[0] >= kHeavySysmemUs ? 1 : 0);
-    return tiles ? 1 : 0;
+    const bool both = t.runs[0] >= kLikeRuns && t.runs[1] >= kLikeRuns;
+    if (both && t.cycles[1] < kLikeMargin * t.cycles[0]) c.way = 1;
+    if (both && t.cycles[0] < kLikeMargin * t.cycles[1] && direct) c.way = -1;
+    const int own = c.way != 0 ? c.way : byDraws;
+    const bool ownKnown = t.runs[own > 0] >= kLikeRuns;
+    const bool other = (own < 0 || direct) && t.cycles[own > 0] >= kLikeHeavy;   // (worth trying the other way at all)
+    if (t.passes % (both || (ownKnown && !other) ? kLikeEvery : kLikeSoon) != 0) return c;
+    c.timed = true;
+    t.timed++;
+    if (!ownKnown || !other) return c;
+    // (once both are known, the dearer way at every fourth time, or every sixteenth when it is dearer by half)
+    const double dear = std::max(t.cycles[0], t.cycles[1]), cheap = std::min(t.cycles[0], t.cycles[1]);
+    if (!both || t.timed % (dear > 1.5 * cheap ? 16 : 4) == 0) c.way = -own;
+    return c;
+}
+
+void CommandQueue::likeTook(uint64_t key, bool gmem, bool broke, double cycles) {
+    std::lock_guard<std::mutex> g(lock_);
+    Like& t = likes_[key];
+    if (broke) {
+        t.runs[1] = std::max(t.runs[1], kLikeRuns);
+        t.cycles[1] = std::max(t.cycles[1], 2 * t.cycles[0]);
+        return;
+    }
+    double& avg = t.cycles[gmem ? 1 : 0];
+    avg = t.runs[gmem ? 1 : 0]++ == 0 ? cycles : 0.75 * avg + 0.25 * cycles;
+}
+
+std::string CommandQueue::likeLines() {
+    std::lock_guard<std::mutex> g(lock_);
+    std::string out;
+    for (const auto& [key, t] : likes_) {
+        if (t.passes < 32 || std::max(t.cycles[0], t.cycles[1]) < kLikeHeavy) continue;
+        char line[160];
+        snprintf(line, sizeof line, "%08x: %u passes, %u timed; sysmem %.0fk cycles (%u), tiles %.0fk (%u)\n", unsigned(key >> 32), t.passes, t.timed,
+                 t.cycles[0] / 1000, t.runs[0], t.cycles[1] / 1000, t.runs[1]);
+        out += line;
+    }
+    return out;
 }
 
 namespace {
@@ -598,11 +632,12 @@ uint32_t CommandQueue::lastDraws(uint64_t kind, uint32_t ordinal) {
     return it == lastDraws_.end() ? 0 : it->second;
 }
 
-void CommandQueue::noteDraws(uint64_t kind, uint32_t ordinal, uint32_t draws) {
+void CommandQueue::noteDraws(uint64_t kind, uint32_t ordinal, uint32_t draws, bool fetched) {
     std::lock_guard<std::mutex> g(lock_);
     lastDraws_[kindKey(kind, ordinal)] = draws;
     Peak& p = peakDraws_[kindKey(kind, ordinal)];
     if (draws >= p.draws || ++p.below >= 16) p.draws = draws, p.below = 0;
+    p.sinceFetch = fetched ? 0 : p.sinceFetch + 1;
 }
 
 uint32_t CommandQueue::likelyTouched(uint64_t kind, uint32_t ordinal) {
@@ -642,12 +677,13 @@ uint32_t CommandQueue::peakDraws(uint64_t kind, uint32_t ordinal) {
     return it == peakDraws_.end() ? 0 : it->second.draws;
 }
 
-void CommandQueue::passHistory(uint64_t kind, uint32_t ordinal, uint32_t* peak, uint32_t* last, uint32_t* likely) {
+void CommandQueue::passHistory(uint64_t kind, uint32_t ordinal, uint32_t* peak, uint32_t* last, uint32_t* likely, uint32_t* sinceFetch) {
     const uint64_t k = kindKey(kind, ordinal);
     std::lock_guard<std::mutex> g(lock_);
-    if (peak != nullptr) {
+    if (peak != nullptr || sinceFetch != nullptr) {
         auto it = peakDraws_.find(k);
-        *peak = it == peakDraws_.end() ? 0 : it->second.draws;
+        if (peak != nullptr) *peak = it == peakDraws_.end() ? 0 : it->second.draws;
+        if (sinceFetch != nullptr) *sinceFetch = it == peakDraws_.end() ? 0 : it->second.sinceFetch;
     }
     if (last != nullptr) {
         auto it = lastDraws_.find(k);
@@ -684,6 +720,11 @@ void CommandBuffer::stampStart(PassKind kind, uint32_t width, uint32_t height) {
 void CommandBuffer::stampEnd() {
     if (!needStamps() || profiled_.empty()) return;
     stamp(uint32_t(2 * (profiled_.size() - 1) + 1));
+}
+
+void CommandBuffer::idleClockTo(uint64_t at) {
+    stream_.waitForIdle();
+    clockTo(at);
 }
 
 void CommandBuffer::drawStamp(uint32_t slot) {
@@ -808,6 +849,17 @@ void CommandBuffer::finish(Status s, bool recycle) {
             if (t.tuneKey != 0) queue_.tuned(t.tuneKey, t.tiles != 0, t.us);
         }
     }
+    if (s == kCompleted && !likeTimes_.empty()) {
+        // (the clock as it is now, which is nearly always what it was a moment ago; a kernel that does not say: some clock)
+        uint64_t khz = 0;
+        if (queue_.gpu().param(kParamClock, &khz) != 0 || khz == 0) khz = 800000;
+        for (const LikeTime& t : likeTimes_) {
+            uint64_t at[2];
+            memcpy(at, t.at.contents(), sizeof at);
+            if (t.broke || (at[0] != 0 && at[1] > at[0])) queue_.likeTook(t.key, t.gmem, t.broke, double(at[1] - at[0]) / 19200.0 * double(khz));
+        }
+    }
+    likeTimes_.clear();
     if (recycle) {
         // the GPU has finished with this buffer, or never had it: its slabs and the memory it kept go back, before the
         // handlers, which touch nothing of them (the stamps they may read are held apart) and may let go of the queue

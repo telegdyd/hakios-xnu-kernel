@@ -2154,6 +2154,11 @@ uint32_t arcturus_engine_cb_fence(arcturus_engine_cb* cb) {
     return cb->cb->fenceNumber();
 }
 
+void arcturus_engine_queue_like_lines(arcturus_engine_queue* queue, char* out, size_t size) {
+    if (queue == nullptr || out == nullptr || size == 0) return;
+    snprintf(out, size, "%s", queue->queue->likeLines().c_str());
+}
+
 int arcturus_engine_queue_fence_passed(arcturus_engine_queue* q, uint32_t fence) {
     return q != nullptr && q->queue != nullptr && q->queue->fencePassed(fence) ? 1 : 0;
 }

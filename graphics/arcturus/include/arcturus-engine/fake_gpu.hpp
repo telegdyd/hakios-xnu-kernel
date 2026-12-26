@@ -263,6 +263,8 @@ public:
     // what each binning pass leaves in every pipe's VSC_STATE (a bit for each bin a primitive reaches; nothing is
     // rasterized here, so the fake does not work it out): every bin by default, 0 for a pass that reaches none
     void setVscVisible(uint32_t bits) { vscVisible_ = bits; }
+    // what CP_ALWAYS_ON_COUNTER goes on by besides: each tile drawn, each draw outside of tiles
+    void setTicks(uint64_t tile, uint64_t draw) { tileTicks_ = tile, drawTicks_ = draw; }
     // the draws of a tile left out as the hardware leaves out those a tile's visibility stream does not have: the Nth
     // draw of each tile (N mod 32) is skipped when bit N of MASK is set -- neither its draw-state groups run nor the
     // draw itself. And what each draw drawn in a tile found (DrawSeen: the tile, its place in the tile, a hash of every
@@ -453,6 +455,7 @@ private:
     uint32_t ocMem_[48] = {};                          // the A7XX command processor's on-chip memory (CP_MEM_TO_OC_MEM)
     bool tileState(uint32_t* binW, uint32_t* binH, uint32_t win[4]);
     bool eventBlit();
+    uint64_t tileTicks_ = 0, drawTicks_ = 0;    // setTicks
     uint64_t alwaysOn_ = 0;     // CP_ALWAYS_ON_COUNTER as the fake keeps it: one more at each CP_REG_TO_MEM of it
     uint32_t drawsInSubmission_ = 0, drawsWithoutCcuFlush_ = 0, drawsWithoutCacheFlush_ = 0, drawsWithoutDepthFlush_ = 0;
     // the running sample count ZPASS_DONE copies out (an occlusion query's snapshots). The model has no rasterizer, so

@@ -736,6 +736,9 @@ void arcturus_engine_cb_wait_scheduled(arcturus_engine_cb *cb);
  * been passed by the GPU, now, without waiting */
 uint32_t arcturus_engine_cb_fence(arcturus_engine_cb *cb);
 int arcturus_engine_queue_fence_passed(arcturus_engine_queue *queue, uint32_t fence);
+/* what QUEUE's passes have been measured to cost in sysmem and in tiles (CommandQueue::likeLines), a line each, as much as
+ * SIZE bytes hold */
+void arcturus_engine_queue_like_lines(arcturus_engine_queue *queue, char *out, size_t size);
 enum arcturus_engine_status arcturus_engine_cb_status(arcturus_engine_cb *cb);
 /* why it ended in ARCTURUS_ENGINE_ERROR, or "" */
 const char *arcturus_engine_cb_error(arcturus_engine_cb *cb);

@@ -6799,32 +6799,89 @@ TEST(a_fetch_in_a_corner_reads_bins_of_the_width_its_descriptor_has) {
     CHECK_EQ((gw[2] & a6xx::A6XX_TEX_CONST_2_PITCH__MASK) >> a6xx::A6XX_TEX_CONST_2_PITCH__SHIFT, whole.binW * 4);
 }
 
+// What a pass's like cost beyond its draws (CommandQueue::likeChoice): nothing said until both ways have been timed a few
+// times, the one the draws ask for first; then the cheaper, by some margin, the dearer again now and then. A light one is
+// left to its draws; one whose draws read their attachments lately is never tried in sysmem; and one whose tiles end
+// early is not kept in them.
+TEST(a_heavy_pass_is_timed_both_ways_and_kept_the_cheaper) {
+    Rig r;
+    CommandQueue& q = *r.queue;
+    // PASSES passes of KEY, which take TILES or DIRECT cycles: how many of them were asked for in tiles and in sysmem, and timed
+    auto run = [&](uint64_t key, int byDraws, bool may, uint32_t passes, uint64_t tiles, uint64_t direct, bool broke = false) {
+        std::tuple<uint32_t, uint32_t, uint32_t> n{0, 0, 0};
+        for (uint32_t i = 0; i < passes; i++) {
+            const CommandQueue::LikeChoice c = q.likeChoice(key, byDraws, may);
+            const bool gmem = c.way != 0 ? c.way > 0 : byDraws > 0;
+            std::get<0>(n) += c.way > 0, std::get<1>(n) += c.way < 0, std::get<2>(n) += c.timed;
+            if (c.timed) q.likeTook(key, gmem, gmem && broke, gmem ? tiles : direct);
+        }
+        return n;
+    };
+    constexpr uint32_t learn = 2 * CommandQueue::kLikeRuns * CommandQueue::kLikeSoon, every = CommandQueue::kLikeEvery;
+    using N = std::tuple<uint32_t, uint32_t, uint32_t>;
+    // few draws, cheaper in tiles (backboardd over Maps): three times tried there, then kept there
+    CHECK(run(1, -1, true, learn, 2000000, 4000000) == N(3, 0, 6));
+    auto n = run(1, -1, true, 64 * every, 2000000, 4000000);
+    CHECK_EQ(std::get<2>(n), 64u);
+    CHECK_EQ(std::get<1>(n), 4u);                     // (dearer by half and more: every sixteenth timed one)
+    CHECK_EQ(std::get<0>(n), 64 * every - 4);
+    // ...and out of them again when they grow dear
+    run(1, -1, true, 64 * every, 9000000, 4000000);
+    n = run(1, -1, true, every - 1, 9000000, 4000000);
+    CHECK_EQ(std::get<1>(n), every - 1);
+    // many small draws, cheaper in sysmem (the home screen's pages); not where a draw read its attachments lately
+    CHECK(run(2, 1, true, learn, 1160000, 1060000) == N(0, 3, 6));
+    CHECK_EQ(std::get<1>(run(2, 1, true, every - 1, 1160000, 1060000)), every - 1);
+    CHECK_EQ(std::get<1>(run(2, 1, false, every - 1, 1160000, 1060000)), 0u);
+    n = run(3, 1, false, 8 * every, 1160000, 1060000);
+    CHECK(std::get<0>(n) == 0 && std::get<1>(n) == 0);
+    // no real difference: as the draws say; a light one: never tried the other way
+    run(4, 1, true, learn, 1000000, 1010000);
+    CHECK(run(4, 1, true, every - learn - 1, 1000000, 1010000) == N(0, 0, 0));   // (up to the next timed one)
+    n = run(5, -1, true, 8 * every, 100000, 200000);
+    CHECK(std::get<0>(n) == 0 && std::get<1>(n) == 0);
+    // tiles that end early for a draw they cannot have
+    n = run(6, -1, true, 32 * every, 1000000, 4000000, true);
+    CHECK(std::get<0>(n) >= 1 && std::get<0>(n) < 16);
+}
+
+// The same from the draws to the counter: buffers of one pass, over several tiles, its draws under the bar or over it, the
+// fake's clock going on by so much for each draw in sysmem and for each tile. Dear draws bring the pass into tiles, dear tiles bring one of
+// enough draws out of them, setGmemTuned(false) leaves both to the bar; the pictures are what they were.
+TEST(passes_go_where_the_gpus_cycles_say) {
+    for (int k = 0; k < 4; k++) {   // 0: few dear draws; 1: many cheap ones; 2, 3: the same by the draws alone
+        Rig r;
+        r.fake->setTicks(k % 2 == 0 ? 100000 : 900000, k % 2 == 0 ? 900000 : 100000);
+        auto t = target(r, 1125, 300, kTextureUsageRenderTarget | kTextureUsageRead, PixelFormat::kBGRA8Unorm);
+        RenderPass a;
+        a.color0 = t.get();
+        const uint32_t draws = k % 2 == 0 ? 2 : 6;
+        std::vector<uint8_t> first;
+        uint32_t gmem = 0;
+        for (uint32_t i = 0; i < 80; i++) {
+            fillCoords(*t);
+            auto cb = r.queue->commandBuffer();
+            cb->setGmemTuned(k < 2);
+            cb->setGmemMinDraws(4);
+            for (uint32_t d = 0; d < draws; d++) CHECK(cb->draw(flatProgram(), a, wholeDraw(3, 1125, 300), Bindings{}, Bindings{}));
+            cb->commit();
+            cb->waitUntilCompleted();
+            CHECK(cb->status() == CommandBuffer::kCompleted);
+            if (i >= 60) gmem += cb->counts().gmemPasses;
+            const uint8_t* p = static_cast<const uint8_t*>(t->contents());
+            std::vector<uint8_t> now(p, p + t->bytesPerRow() * 300);
+            if (i == 0) first = now;
+            CHECK(now == first);
+        }
+        CHECK_EQ(r.fake->stats().faults, 0u);
+        if (r.fake->stats().faults) std::printf("       %s\n", r.fake->stats().lastFault.c_str());
+        CHECK_EQ(gmem, k == 0 || k == 3 ? 20u : 0u);
+    }
+}
+
 // GMEM or sysmem by what such passes cost: untried sysmem first, then GMEM, then the cheaper, the other again every
 // sixteenth pass -- every sixty-fourth when it is dearer by half. And a command buffer's completion feeds its passes'
 // times in: after one sysmem pass into a target, the same pass of the next buffer is tried in GMEM.
-// What a pass's like cost beyond its draws (CommandQueue::likeVerdict): nothing said until it has been timed in sysmem a
-// few times; a heavy one (kHeavySysmemUs) never tried in tiles is tried there, now and then until timed; then tiles while
-// they are the cheaper by some margin, the dearer mode again every kLikeRetry-th time; a light one is left to its draws.
-TEST(a_pass_heavy_in_sysmem_for_few_draws_is_tried_in_tiles_and_kept_there_if_cheaper) {
-    Rig r;
-    const uint64_t heavy = 0x1001, light = 0x2001;
-    CHECK_EQ(r.queue->likeVerdict(heavy), 0);   // nothing known
-    for (int i = 0; i < 4; i++) r.queue->tuned(heavy, false, 8000);
-    for (int i = 0; i < 4; i++) r.queue->tuned(light, false, 300);
-    uint32_t tries = 0, lightTries = 0;
-    for (int i = 0; i < 32; i++) tries += r.queue->likeVerdict(heavy) > 0, lightTries += r.queue->likeVerdict(light) > 0;
-    CHECK_EQ(tries, 2u);       // tried in tiles every sixteenth time until a time comes back
-    CHECK_EQ(lightTries, 0u);  // a light pass: its draws decide
-    r.queue->tuned(heavy, true, 2500);
-    uint32_t tiles = 0;
-    for (uint32_t i = 0; i < CommandQueue::kLikeRetry; i++) tiles += r.queue->likeVerdict(heavy) > 0;
-    CHECK_EQ(tiles, CommandQueue::kLikeRetry - 1);   // tiles, sysmem again once in kLikeRetry
-    for (int i = 0; i < 8; i++) r.queue->tuned(heavy, true, 12000);   // (tiles grew dear: their average follows)
-    tiles = 0;
-    for (uint32_t i = 0; i < CommandQueue::kLikeRetry; i++) tiles += r.queue->likeVerdict(heavy) > 0;
-    CHECK_EQ(tiles, 1u);       // sysmem by the draws, tiles again once in kLikeRetry
-}
-
 TEST(the_queue_picks_gmem_or_sysmem_by_what_each_cost_a_target) {
     Rig r;
     CHECK(!r.queue->preferGmem(1));   // nothing known: sysmem tried

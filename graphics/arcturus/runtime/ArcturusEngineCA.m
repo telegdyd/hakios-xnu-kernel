@@ -562,6 +562,8 @@ _Static_assert(sizeof(struct MTLTargetDeviceArch) == 24 && __builtin_offsetof(st
 - (void *)contents;
 @end
 
+static unsigned hm_gmem_told;                         /* how often /private/var/tmp/hakios-gmem-off has changed */
+
 /*
  * A texture: arcturus-engine's, one 2D level in GPU memory of its own, laid out as the GPU reads it (linear rows of
  * -bufferBytesPerRow bytes). Metal has no _MTLTexture base class to inherit from -- Apple's chain is AGXTexture :
@@ -2067,12 +2069,14 @@ HM_REFUSES_OUT_LOUD
 	ArcturusDevice *_device;
 	arcturus_engine_queue *_queue;
 	NSUInteger _gpuPriority, _backgroundGPUPriority;
+	unsigned _likesTold;                     /* hm_gmem_told as of -hakiosTellLikes */
 	dispatch_queue_t _completionQueue;       /* only where Apple's own ivar is missing */
 	dispatch_queue_t _deferred;              /* commits held for an event, in commit order; made on the first one */
 	long _deferring;                         /* commits on _deferred not yet made (atomic) */
 }
 - (instancetype)initWithHakiosDevice:(ArcturusDevice *)device descriptor:(id)descriptor;
 - (arcturus_engine_queue *)hakiosQueue;
+- (void)hakiosTellLikes;
 - (dispatch_queue_t)hakiosCompletionQueue;
 - (BOOL)hakiosDeferring;
 - (void)hakiosDefer:(dispatch_block_t)commit;
@@ -7787,6 +7791,24 @@ HM_REFUSES_OUT_LOUD
 	return self;
 }
 
+/* what this queue's passes were measured to cost in tiles and in sysmem (CommandQueue::likeChoice), printed each time
+ * /private/var/tmp/hakios-gmem-off changes */
+- (void)hakiosTellLikes
+{
+	char lines[2048] = "", *at = lines, *line;
+
+	if (_likesTold == hm_gmem_told) {
+		return;
+	}
+	_likesTold = hm_gmem_told;
+	arcturus_engine_queue_like_lines(_queue, lines, sizeof(lines));
+	while ((line = strsep(&at, "\n")) != NULL) {
+		if (*line != '\0') {
+			hm_print("passes like %s\n", line);
+		}
+	}
+}
+
 - (void)dealloc
 {
 	if (_queue != NULL) {
@@ -8184,6 +8206,7 @@ HM_REFUSES_OUT_LOUD
 	_cb = arcturus_engine_cb_new([queue hakiosQueue]);
 	_createdAt = hm_now();
 	if (_cb != NULL) {
+		[queue hakiosTellLikes];
 		arcturus_engine_cb_skip_refused(_cb, !hm_strict());
 		arcturus_engine_cb_set_profile(_cb, hm_fps_on());
 		arcturus_engine_cb_set_gmem(_cb, hm_gmem_on() || hm_gmem_draws() != 0);
@@ -8832,7 +8855,7 @@ hm_fps_draws(void)
 }
 
 /* boot-arg metal_gmem_off=N: GMEM's refinements off by the bits of N (arcturus_engine_cb_set_gmem_off; 8: the choice of GMEM
- * or sysmem by what each costs, arcturus_engine_cb_set_gmem_tuned; 16: the hardware's binning, where metal_gmem_binning=1
+ * or sysmem by what each costs, arcturus_engine_cb_set_gmem_tuned -- by metal_gmem_draws alone, then; 16: the hardware's binning, where metal_gmem_binning=1
  * turns it on (hm_binning_on), arcturus_engine_cb_set_gmem_binning; 32: every fragment texture the null one, wrong pictures but each draw's time without
  * its texture reads, arcturus_engine_cb_set_null_fs_textures; 64: no barrier before a tile's fetch, the rasterizer's
  * ordering alone; 128: every draw of a GMEM pass in that ordering, no barrier (27.11: the Control Center 0.8 ms of GPU a
@@ -8894,6 +8917,7 @@ hm_gmem_off(void)
 			}
 			if (v != fromFile) {
 				fromFile = v;
+				hm_gmem_told++;   /* (and what the passes were measured to cost until now: -hakiosTellLikes) */
 				if (v >= 0) hm_print("metal_gmem_off=%d from /private/var/tmp/hakios-gmem-off\n", v);
 			}
 		}
