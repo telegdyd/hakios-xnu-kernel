@@ -44,6 +44,7 @@ typedef void (*thread_continue_t)(void *, wait_result_t);
 uint64_t mach_absolute_time(void);
 #define mach_continuous_time()          mach_absolute_time()   /* (no sleep here to count) */
 void absolutetime_to_nanoseconds(uint64_t abstime, uint64_t *result);
+int scnprintf(char *line, size_t size, const char *format, ...) __attribute__((format(printf, 3, 4)));
 void nanoseconds_to_absolutetime(uint64_t nanoseconds, uint64_t *result);
 void clock_interval_to_deadline(uint32_t interval, uint32_t scale, uint64_t *deadline);  /* now + interval x scale */
 void delay(int usec);

@@ -167,6 +167,256 @@ diff --git a/osfmk/vm/vm_resident.c b/osfmk/vm/vm_resident.c
  		break;
  	}
  
+@@ -5257,6 +5265,46 @@ again:
+ 	return mem;
+ }
+ 
++/*
++ * hakios: the pages of one allocation in pieces that lie together in memory, for what the GPU reads and draws into: its
++ * SMMU then finds 64 KB or 2 MB with one entry (drivers/board/adreno.c, space_shape()). hakios_pieces_begin() sets free
++ * pages aside for the calling thread, vm_page_grab_options() gives it those first, one by one in the allocation's
++ * order, and hakios_pieces_end() takes back what was not asked for. Only pages that are free anyway are taken, never
++ * another's moved (vm_page_find_contiguous() does that, under both page locks); what is not to be had in a piece comes
++ * as it always did.
++ */
++#define HAKIOS_PIECES_AT_ONCE   4               /* threads that may be at it at the same time; one more goes without */
++#define HAKIOS_PIECE_SMALLEST   (16 - PAGE_SHIFT)
++#define HAKIOS_PIECE_LARGEST    (21 - PAGE_SHIFT)
++#define HAKIOS_PIECE_ORDERS     10              /* room for a piece of 2 MB of pages of 4 KB (PAGE_SHIFT is no constant) */
++/* places looked at for one piece, at the most: 64 KB give the GPU nearly all there is to gain, bigger ones only if at hand */
++#define HAKIOS_PIECES_LOOKED(order)     ((order) == HAKIOS_PIECE_SMALLEST ? 4096 : 512)
++
++static struct {
++	thread_t                owner;
++	vm_page_t               next;
++} hakios_pieces[HAKIOS_PIECES_AT_ONCE];
++static uint32_t hakios_pieces_in_use;
++/* kern.hakios.gpu_pages_state: allocations, those that went without, pages by the size of their piece, pages taken back, time */
++uint64_t hakios_pieces_asked, hakios_pieces_without, hakios_pieces_pages[HAKIOS_PIECE_ORDERS], hakios_pieces_left, hakios_pieces_ticks;
++
++static vm_page_t
++hakios_pieces_next(void)
++{
++	for (unsigned i = 0; i < HAKIOS_PIECES_AT_ONCE; i++) {
++		if (os_atomic_load(&hakios_pieces[i].owner, relaxed) == current_thread()) {
++			vm_page_t mem = hakios_pieces[i].next;
++
++			if (mem != VM_PAGE_NULL) {
++				hakios_pieces[i].next = mem->vmp_snext;
++				VM_PAGE_ZERO_PAGEQ_ENTRY(mem);
++			}
++			return mem;
++		}
++	}
++	return VM_PAGE_NULL;
++}
++
+ __mockable vm_page_t
+ vm_page_grab_options(vm_grab_options_t options)
+ {
+@@ -5266,6 +5314,15 @@ vm_page_grab_options(vm_grab_options_t options)
+ 	scalable_counter_t *counter  = &vm_cpu_free_count;
+ 	vm_page_t           mem      = VM_PAGE_NULL;
+ 
++	/* hakios: a page set aside for this thread (it has been through vm_page_grab_finalize() already) */
++	if (__improbable(os_atomic_load(&hakios_pieces_in_use, relaxed) != 0) &&
++	    (mem = hakios_pieces_next()) != VM_PAGE_NULL) {
++		if (options & VM_PAGE_GRAB_ZERO_FILL) {
++			vm_page_zero_fill(mem);
++		}
++		return mem;
++	}
++
+ 	if (current_thread()->options & TH_OPT_VMPRIV) {
+ 		options |= VM_PAGE_GRAB_VM_PRIV;
+ 	}
+@@ -5449,6 +5506,186 @@ vm_page_free_queue_steal(vm_grab_options_t options, vm_page_t mem)
+ 	}
+ }
+ 
++/*
++ * hakios: 1 << order free pages in one piece that begins at a multiple of its size, taken off the free queue: the first
++ * one's place in vm_pages. The search goes on where the last one stopped, and rests a while once all of memory had none.
++ */
++static bool
++hakios_piece_take(unsigned order, uint32_t *found)
++{
++	static uint32_t from[HAKIOS_PIECE_ORDERS], in_vain[HAKIOS_PIECE_ORDERS];
++	static uint64_t rest_until[HAKIOS_PIECE_ORDERS];
++	const uint32_t n = 1u << order;
++	uint32_t at, looked = 0;
++	bool wrapped = false, taken = false;
++
++	vm_free_page_lock();
++	if (mach_absolute_time() < rest_until[order]) {
++		vm_free_page_unlock();
++		return false;
++	}
++	at = from[order];
++	while (looked < HAKIOS_PIECES_LOOKED(order)) {
++		ppnum_t first;
++		uint32_t k;
++
++		if (at + n > vm_pages_count) {
++			if (wrapped) {
++				break;
++			}
++			wrapped = true;
++			at = 0;
++			continue;
++		}
++		first = VM_PAGE_GET_PHYS_PAGE(vm_page_get(at));
++		if (first & (n - 1)) {
++			at += n - (first & (n - 1));
++			continue;
++		}
++		for (k = n; k > 0; k--) {
++			vm_page_t m = vm_page_get(at + k - 1);
++
++			if (m->vmp_q_state != VM_PAGE_ON_FREE_Q || VM_PAGE_GET_PHYS_PAGE(m) != first + k - 1) {
++				break;
++			}
++		}
++		if (k == 0) {
++			for (; k < n; k++) {
++				vm_page_free_queue_steal(VM_PAGE_GRAB_OPTIONS_NONE, vm_page_get(at + k));
++			}
++			*found = at;
++			at += n;
++			taken = true;
++			break;
++		}
++		at += n;
++		if (++looked % 512 == 0) {              /* (others wait for this lock) */
++			from[order] = at;
++			vm_free_page_unlock();
++			vm_free_page_lock();
++			at = from[order];
++		}
++	}
++	from[order] = at;
++	in_vain[order] = taken ? 0 : in_vain[order] + looked;
++	if (((uint64_t)in_vain[order] << order) >= vm_pages_count) {
++		uint64_t while_ago;
++
++		nanoseconds_to_absolutetime(NSEC_PER_SEC / 2, &while_ago);
++		rest_until[order] = mach_absolute_time() + while_ago;
++		in_vain[order] = 0;
++	}
++	vm_free_page_unlock();
++	return taken;
++}
++
++/*
++ * The pages of an allocation of `size` bytes that this thread is about to make, in pieces of 1 << `largest` bytes and
++ * fewer, down to 64 KB; what is left over one by one. `down`: the allocation asks for its last page first, as
++ * vm_page_alloc_list() does. false: nothing set aside, the allocation goes as ever (and needs no hakios_pieces_end()).
++ */
++bool hakios_pieces_begin(vm_size_t size, unsigned largest, bool down);
++void hakios_pieces_end(void);
++
++bool
++hakios_pieces_begin(vm_size_t size, unsigned largest, bool down)
++{
++	const uint64_t began = mach_absolute_time();
++	vm_page_t head = VM_PAGE_NULL, tail = VM_PAGE_NULL;
++	uint32_t left = (uint32_t)atop(round_page(size));
++	unsigned order = MIN(largest - PAGE_SHIFT, HAKIOS_PIECE_LARGEST), mine;
++
++	if (largest < PAGE_SHIFT + HAKIOS_PIECE_SMALLEST || left < 1u << HAKIOS_PIECE_SMALLEST) {
++		return false;
++	}
++	os_atomic_inc(&hakios_pieces_asked, relaxed);
++	for (mine = 0; mine < HAKIOS_PIECES_AT_ONCE; mine++) {
++		if (os_atomic_cmpxchg(&hakios_pieces[mine].owner, THREAD_NULL, current_thread(), acquire)) {
++			break;
++		}
++	}
++	if (mine == HAKIOS_PIECES_AT_ONCE) {
++		os_atomic_inc(&hakios_pieces_without, relaxed);
++		return false;
++	}
++	/* (memory is short: the pages one by one, by the way that waits for them and wakes who frees some) */
++	if (vm_page_free_count < left + vm_page_free_target) {
++		goto without;
++	}
++	while (left > 0) {
++		vm_page_t one = VM_PAGE_NULL;           /* (perhaps outside vm_pages: it has no place there to go by) */
++		uint32_t at = 0, n;
++
++		while (order >= HAKIOS_PIECE_SMALLEST && 1u << order > left) {
++			order--;
++		}
++		if (order >= HAKIOS_PIECE_SMALLEST) {
++			if (!hakios_piece_take(order, &at)) {
++				order--;
++				continue;
++			}
++			n = 1u << order;
++		} else {
++			one = vm_page_grab_options(VM_PAGE_GRAB_OPTIONS_NONE);
++			if (one == VM_PAGE_NULL) {
++				goto without;
++			}
++			n = 1;
++		}
++		os_atomic_add(&hakios_pieces_pages[n == 1 ? 0 : order], n, relaxed);
++		left -= n;
++		for (uint32_t k = 0; k < n; k++) {
++			vm_page_t m = one != VM_PAGE_NULL ? one : vm_page_get(at + k);
++
++			if (down) {
++				m->vmp_snext = head;
++				head = m;
++			} else {
++				m->vmp_snext = VM_PAGE_NULL;
++				if (tail != VM_PAGE_NULL) {
++					tail->vmp_snext = m;
++				} else {
++					head = m;
++				}
++				tail = m;
++			}
++		}
++	}
++	hakios_pieces[mine].next = head;
++	os_atomic_inc(&hakios_pieces_in_use, relaxed);
++	os_atomic_add(&hakios_pieces_ticks, mach_absolute_time() - began, relaxed);
++	return true;
++
++without:
++	if (head != VM_PAGE_NULL) {
++		vm_page_free_list(head, false);
++	}
++	os_atomic_store(&hakios_pieces[mine].owner, THREAD_NULL, release);
++	os_atomic_inc(&hakios_pieces_without, relaxed);
++	return false;
++}
++
++void
++hakios_pieces_end(void)
++{
++	for (unsigned i = 0; i < HAKIOS_PIECES_AT_ONCE; i++) {
++		if (os_atomic_load(&hakios_pieces[i].owner, relaxed) == current_thread()) {
++			vm_page_t rest = hakios_pieces[i].next;
++
++			hakios_pieces[i].next = VM_PAGE_NULL;
++			os_atomic_dec(&hakios_pieces_in_use, relaxed);
++			os_atomic_store(&hakios_pieces[i].owner, THREAD_NULL, release);
++			for (vm_page_t m = rest; m != VM_PAGE_NULL; m = m->vmp_snext) {
++				os_atomic_inc(&hakios_pieces_left, relaxed);
++			}
++			if (rest != VM_PAGE_NULL) {
++				vm_page_free_list(rest, false);
++			}
++			return;
++		}
++	}
++}
++
+ #if HAS_MTE
+ /*!
+  * @function _vm_page_wait_wakeup_fill_thread()
 diff --git a/osfmk/vm/vm_shared_region.c b/osfmk/vm/vm_shared_region.c
 --- a/osfmk/vm/vm_shared_region.c
 +++ b/osfmk/vm/vm_shared_region.c

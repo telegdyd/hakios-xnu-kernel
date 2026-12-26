@@ -341,6 +341,7 @@
 		// primitive-fifo = <0x00300000>; // adreno-gpulist.h: prim_fifo_threshold
 		// hang-cycles = <0x3ffff>;     // adreno-gpulist.h: hang_detect_cycles
 		// uche-cmdq-config = <0x66906>; // written to UCHE_CMDQ_CONFIG if given
+		// smmu-actlr = <0x32b>;        // the third number of kgsl-smmu's qcom,actlr: its read-ahead of translations
 		// speed-fuse = <0x1e1>;        // qcom,gpu-speed-bin: its place in the fuses
 		// gaming-fuse = <0x1ed>;       // qcom,gpu-gaming-bin
 		// highest-bank-bit = <14>;     // qcom,highest-bank-bit; 14 with LPDDR4X whatever the tree says (a6xx_init)

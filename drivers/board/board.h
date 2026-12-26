@@ -229,7 +229,7 @@ struct hakios_board {
 		const char *alt_model;          /* what the parts with the speed bins alt_bins are sold as; NULL: none */
 		uint32_t alt_bins[2];
 		uint32_t chip_id, gmem_bytes;
-		uint32_t primitive_fifo, hang_cycles, uche_cmdq_config;         /* register values; 0: left alone */
+		uint32_t primitive_fifo, hang_cycles, uche_cmdq_config, smmu_actlr;     /* register values; 0: left alone */
 		uint32_t speed_fuse, gaming_fuse;       /* where in the fuses the speed and gaming bins are */
 		uint32_t highest_bank_bit;
 		uint32_t gcc_debug_gpucc;       /* the GPU clock controller's place in GCC's debug multiplexer */

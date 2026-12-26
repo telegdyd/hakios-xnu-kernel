@@ -68,8 +68,11 @@ a comment beside it in the code. This page is the map.
   (trap telemetry) work with no kext summaries, and there is no IOKit daemon to wait for, so the
   registry becomes quiet once matching is done.
 
-## 0005-vm: the shared region and the dyld pager
+## 0005-vm: the shared region, the dyld pager, and pages in pieces
 
+- `hakios_pieces_begin()` / `_end()` (`osfmk/vm/vm_resident.c`): the pages of a thread's next allocation taken in pieces
+  of 2 MB down to 64 KB that lie together in memory, as far as such pieces are free; `vm_page_grab_options()` gives them
+  out. For what the GPU reads and draws into (`drivers/iokit`): its SMMU then needs one entry for each piece.
 - The shared region is 7 GiB: Darwin 27's dyld cache with its maximum slide does not fit in 6.
 - The dyld pager and shared-region slide apply arm64e fixups without signing: on a CPU without PAC an
   authenticated pointer stays a plain one.

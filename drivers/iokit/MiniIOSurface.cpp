@@ -306,6 +306,12 @@ scanoutSlotHolds(unsigned i)
 	return gScanoutSlot[i].map != NULL ? 2 : 1;
 }
 
+extern "C" {
+unsigned hakios_gpu_piece_largest(void);        /* board/adreno.c */
+bool hakios_pieces_begin(vm_size_t size, unsigned largest, bool down);  /* osfmk/vm/vm_resident.c */
+void hakios_pieces_end(void);
+}
+
 static IOBufferMemoryDescriptor *
 surfaceMemory(vm_size_t bytes)
 {
@@ -333,8 +339,14 @@ surfaceMemory(vm_size_t bytes)
 		}
 	}
 	if (memory == NULL) {
+		/* (in pieces the GPU's SMMU can hold in one entry each; the kernel asks for such memory's last page first) */
+		const bool pieces = hakios_pieces_begin(bytes, hakios_gpu_piece_largest(), true);
+
 		memory = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kIODirectionInOut | kIOMemoryKernelUserShared, bytes,
 		    PAGE_SIZE);
+		if (pieces) {
+			hakios_pieces_end();
+		}
 		/* (new memory is zeroed by the processor too, page by page) */
 		if (memory != NULL) {
 			surfaceMemoryWriteBack(memory->getBytesNoCopy(), memory->getCapacity());

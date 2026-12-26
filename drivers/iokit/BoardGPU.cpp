@@ -64,13 +64,18 @@ extern "C" {
 /* bsd/dev/board/adreno.c ("the GPU kept on"; declared in bsd/sys/board/input.h, which is not seen from here) */
 bool hakios_gpu_ready(void);
 bool hakios_gpu_parameter(uint32_t which, uint64_t * value);
-uint64_t hakios_gpu_address(uint64_t size);
+uint64_t hakios_gpu_address(uint64_t size, uint64_t phys, uint64_t piece);
 void hakios_gpu_address_free(uint64_t address, uint64_t size);
 void hakios_gpu_space(uint64_t * used, uint32_t * live, uint64_t * largest, unsigned * holes, unsigned * most,
     uint64_t * lost, uint32_t * refused);
 extern uint32_t gpu_va;                 /* boot-arg gpu_va: 0 as before, 1 describe the addresses, 2 also guard them */
 bool hakios_gpu_map(uint64_t address, uint64_t phys, bool read_only);
-void hakios_gpu_mapped(void);
+void hakios_gpu_mapped(uint64_t address, uint64_t size);
+unsigned hakios_gpu_piece_largest(void);
+/* osfmk/vm/vm_resident.c: the pages of this thread's next allocation set aside in pieces */
+bool hakios_pieces_begin(vm_size_t size, unsigned largest, bool down);
+void hakios_pieces_end(void);
+void hakios_gpu_pages_line(char * line, size_t size);
 bool hakios_gpu_unmap(uint64_t address, uint64_t size);
 void hakios_gpu_to_memory(void * start, uint64_t size);
 uint32_t hakios_gpu_submit(const uint64_t * addresses, const uint32_t * words, uint32_t count);
@@ -839,6 +844,21 @@ slumberStateSysctl(__unused struct sysctl_oid * oidp, __unused void * arg1, __un
 SYSCTL_PROC(_kern_hakios, OID_AUTO, gpu_slumber_state, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, slumberStateSysctl, "A",
     "gpu-slumber: allowed, asleep, failed, suspends, resumes, last transition us, cx_off");
 
+static int
+pagesStateSysctl(__unused struct sysctl_oid * oidp, __unused void * arg1, __unused int arg2, struct sysctl_req * req)
+{
+	char line[640] = "off (no GPU)\n";
+
+	if (gGPULock != NULL) {
+		IOLockLock(gGPULock);
+		hakios_gpu_pages_line(line, sizeof(line));
+		IOLockUnlock(gGPULock);
+	}
+	return SYSCTL_OUT(req, line, strlen(line));
+}
+SYSCTL_PROC(_kern_hakios, OID_AUTO, gpu_pages_state, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, pagesStateSysctl, "A",
+    "how the GPU's memory is entered: pages of 4K, entries of 64K, blocks of 2M, what could be more; the SMMU's read-ahead");
+
 /* Hang recovery (board/adreno.c, gpu_recover): how often, and a hang made on purpose to test it (root). */
 static int
 recoverStateSysctl(__unused struct sysctl_oid * oidp, __unused void * arg1, __unused int arg2, struct sysctl_req * req)
@@ -955,7 +975,9 @@ pm4Time(struct present_stream * st, uint64_t address)
 static uint64_t
 presentMapMemory(IOMemoryDescriptor * memory, uint64_t from, uint64_t phys, uint64_t size, bool readOnly)
 {
-	uint64_t address = hakios_gpu_address(size);
+	IOByteCount piece = (IOByteCount) size;
+	const uint64_t first = memory != NULL ? memory->getPhysicalSegment(from, &piece, kIOMemoryMapperNone) : phys;
+	uint64_t address = hakios_gpu_address(size, first, piece);
 	bool mapped = address != 0;
 
 	for (uint64_t offset = 0; offset < size && mapped; offset += 4096) {
@@ -971,7 +993,7 @@ presentMapMemory(IOMemoryDescriptor * memory, uint64_t from, uint64_t phys, uint
 	if (address == 0) {
 		return 0;
 	}
-	hakios_gpu_mapped();
+	hakios_gpu_mapped(address, size);
 	if (!mapped) {
 		hakios_gpu_unmap(address, size);
 		hakios_gpu_address_free(address, size);
@@ -2348,7 +2370,11 @@ HakiosGPUUserClient::newBuffer(IOMemoryDescriptor * memory, uint64_t from, uint6
 			break;
 		}
 	}
-	if (b == NULL || (b->address = hakios_gpu_address(size)) == 0) {
+	/* (where the memory begins, and how much of it is in one piece: `shift`'s first page starts that much before it) */
+	IOByteCount piece = 0;
+	const uint64_t first = memory->getPhysicalSegment(from, &piece, kIOMemoryMapperNone) - shift;
+
+	if (b == NULL || (b->address = hakios_gpu_address(size, first, piece)) == 0) {
 		if (gpuRefusalSaid()) {
 			IOLog("HakiosGPU: no %s left for a buffer of %llu bytes\n", b ? "addresses" : "handles", size);
 		}
@@ -2377,7 +2403,7 @@ HakiosGPUUserClient::newBuffer(IOMemoryDescriptor * memory, uint64_t from, uint6
 
 		mapped = phys != 0 && hakios_gpu_map(b->address + offset, phys, flags & MSM_BO_GPU_READONLY);
 	}
-	hakios_gpu_mapped();
+	hakios_gpu_mapped(b->address, size);
 	if (!mapped) {
 		(void)hakios_gpu_unmap(b->address, size);
 		hakios_gpu_address_free(b->address, size);
@@ -2527,11 +2553,17 @@ HakiosGPUUserClient::gemNew(struct msm_gem_new * request)
 	 * through a passing kernel mapping.
 	 */
 	for (int attempt = 0; attempt < 2; attempt++) {
+		/* (its pages, which prepare() takes one after another, in pieces that the SMMU can hold in one entry each) */
+		const bool pieces = hakios_pieces_begin((vm_size_t) size, hakios_gpu_piece_largest(), false);
+
 		memory = IOBufferMemoryDescriptor::inTaskWithOptions(NULL, kIODirectionInOut | kIOMemoryPageable |
 		    (gGPUCached ? 0 : kIOMapWriteCombineCache), (vm_size_t) size, PAGE_SIZE);
 		if (memory != NULL && memory->prepare() != kIOReturnSuccess) {
 			memory->release();
 			memory = NULL;
+		}
+		if (pieces) {
+			hakios_pieces_end();
 		}
 		/* (none: every program's kept buffers let go, and once more) */
 		if (memory != NULL || attempt != 0 || hakios_gpu_trim_all() == 0) {

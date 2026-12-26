@@ -2,6 +2,7 @@
  * The fake kernel of the driver tests (fakekernel.h): pthreads for threads, condition variables for waits,
  * the host's monotonic clock, a table of sysctls, boot-args and the board's name set by the test.
  */
+#include <stdarg.h>
 #include <pthread.h>
 #include <time.h>
 #include <setjmp.h>
@@ -46,6 +47,19 @@ void
 clock_interval_to_deadline(uint32_t interval, uint32_t scale, uint64_t *deadline)
 {
 	*deadline = mach_absolute_time() + (uint64_t)interval * scale;
+}
+
+/* the kernel's: how much is in the line, not how much there would have been */
+int
+scnprintf(char *line, size_t size, const char *format, ...)
+{
+	va_list args;
+	int n;
+
+	va_start(args, format);
+	n = vsnprintf(line, size, format, args);
+	va_end(args);
+	return size == 0 ? 0 : n >= (int)size ? (int)size - 1 : n;
 }
 
 void

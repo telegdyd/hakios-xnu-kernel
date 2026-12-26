@@ -17,6 +17,7 @@ struct adreno_board_profile {
 	uint32_t alt_bins[2];
 	uint32_t chip_id, gmem_bytes, primitive_fifo, hang_cycles;
 	uint32_t uche_cmdq_config;              /* 0: not written */
+	uint32_t smmu_actlr;                    /* the GPU SMMU's read-ahead of translations; 0: not written */
 	uint32_t speed_fuse, gaming_fuse, highest_bank_bit;
 	uint32_t gcc_debug_gpucc;
 	bool zap_must_authenticate;             /* stop when TrustZone does not confirm the zap shader */
@@ -57,6 +58,7 @@ adreno_profile_for_board(void)
 	p->primitive_fifo = board->gpu.primitive_fifo;
 	p->hang_cycles = board->gpu.hang_cycles;
 	p->uche_cmdq_config = board->gpu.uche_cmdq_config;
+	p->smmu_actlr = board->gpu.smmu_actlr;
 	p->speed_fuse = board->gpu.speed_fuse;
 	p->gaming_fuse = board->gpu.gaming_fuse;
 	p->highest_bank_bit = board->gpu.highest_bank_bit;

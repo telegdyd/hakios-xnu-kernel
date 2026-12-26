@@ -61,6 +61,7 @@
 		primitive-fifo = <0x00300000>;  // adreno-gpulist.h: prim_fifo_threshold
 		hang-cycles = <0x3ffff>;        // adreno-gpulist.h: hang_detect_cycles
 		uche-cmdq-config = <0x66906>;
+		smmu-actlr = <0x32b>;
 		speed-fuse = <0x1e1>;           // qcom,gpu-speed-bin: where in the fuses (0x780000) the speed bin is
 		gaming-fuse = <0x1ed>;          // qcom,gpu-gaming-bin
 		highest-bank-bit = <14>;        // LPDDR4X (a6xx_init)

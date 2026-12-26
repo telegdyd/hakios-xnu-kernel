@@ -1317,6 +1317,9 @@ step_gmu_memory(void)
  */
 #define PTE_TABLE               3ull
 #define PTE_PAGE                3ull
+#define PTE_BLOCK               1ull            /* in a table of the second level: 2 MB in one piece, no table below */
+#define PTE_KIND                3ull
+#define PTE_CONTIGUOUS          (1ull << 52)    /* one of 16 pages that lie in one piece, 64 KB, on both sides */
 #define PTE_CACHED              (1ull << 2)     /* memory attribute 1 of SMMU_MAIR0; without it 0, uncached */
 #define PTE_UNPRIVILEGED        (1ull << 6)     /* the 3D core's accesses are; the GMU's are not */
 #define PTE_SHARED              (2ull << 8)
@@ -1339,6 +1342,35 @@ to_memory(vm_offset_t start, vm_size_t size)
 }
 
 #define SPACE_TABLES            1024            /* 2 GB of addresses, were they all in use */
+#define SPACE_64K               0x10000ull
+#define SPACE_2M                0x200000ull
+
+/*
+ * Bigger entries: where a buffer's memory lies in one piece, 16 pages of it are marked as one of 64 KB (bit 0), and 2 MB
+ * are one entry of the table above (bit 1): the SMMU then looks up, and keeps, one translation for all of it. A change
+ * is taken over as the GPU next wakes, its SMMU empty then. Bit 2: memory for the GPU's buffers and for surfaces is taken
+ * in pieces of 2 MB down to 64 KB as far as there are any free (osfmk/vm/vm_resident.c, hakios_pieces_begin()); without
+ * it next to none of it lies in one piece. Bits 8 to 12, for a comparison: the largest piece asked for, 1 << N bytes.
+ */
+uint32_t hakios_gpu_big_pages = 7;
+
+/* The largest piece memory for the GPU is asked for in, 1 << N bytes; 0: not in pieces. */
+unsigned
+hakios_gpu_piece_largest(void)
+{
+	return (hakios_gpu_big_pages & 4) == 0 ? 0 : (hakios_gpu_big_pages >> 8 & 31) != 0 ? hakios_gpu_big_pages >> 8 & 31 : 21;
+}
+/* The SMMU's read-ahead of translations for the GPU: ~0 the board's (gpu { smmu-actlr }), 0 as it comes out of reset. */
+static uint32_t gpu_smmu_actlr = ~0u;
+
+struct gpu_table {
+	uint64_t phys;
+	uint64_t *table;
+	uint64_t *entry;                /* the one above that leads here (NULL: the root) */
+	uint8_t level;                  /* 1 the root, 3 the one with the pages */
+	bool whole;                     /* (level 3) all of its 2 MB are one buffer's */
+	bool changed;                   /* since it was last written out of this processor's cache (space_commit()) */
+};
 
 struct gpu_space {
 	const char *name;
@@ -1346,11 +1378,11 @@ struct gpu_space {
 	uint32_t control;               /* bits of its control register besides the usual */
 	uint32_t table_count;
 	uint64_t *root;
-	struct {
-		uint64_t phys;
-		uint64_t *table;
-		bool changed;           /* since it was last written out of this processor's cache (space_commit()) */
-	} tables[SPACE_TABLES];
+	struct gpu_table tables[SPACE_TABLES];
+	bool folds;                     /* takes bigger entries (hakios_gpu_mapped()) */
+	uint32_t folded;                /* ... as hakios_gpu_big_pages said when they were last all gone through */
+	bool actlr_known, actlr_written;
+	uint32_t actlr_reset;           /* what the context's read-ahead was before anything was written there */
 	uint64_t *last_entry, *last_table;      /* the level 2 entry looked up last, and its table */
 	uint32_t last_changed;                  /* the table an entry was written in last */
 };
@@ -1380,6 +1412,7 @@ space_new_table(struct gpu_space *space)
 	 * that fails at the level below leaves it so)
 	 */
 	space->tables[space->table_count].changed = true;
+	space->tables[space->table_count].level = 1;
 	space->tables[space->table_count++].table = table;
 	return table;
 }
@@ -1414,11 +1447,70 @@ space_commit(struct gpu_space *space)
 	}
 }
 
+/* The table behind an entry, whether the entry leads to it now or a block of 2 MB stands in its place. */
+static struct gpu_table *
+space_behind(struct gpu_space *space, const uint64_t *entry)
+{
+	for (uint32_t i = 0; i < space->table_count; i++) {
+		if (space->tables[i].entry == entry) {
+			return &space->tables[i];
+		}
+	}
+	return NULL;
+}
+
+/*
+ * Pages FIRST to END of a table's 512, as the biggest entries they can be: 16 that lie in one piece marked as one of 64 KB,
+ * and the whole table, if it is one buffer's and in one piece, a block of 2 MB. The pages' entries stay as they are behind
+ * a block, so a walk that still knows the table finds the same memory. Only for pages that no access is under way to.
+ */
+static void
+space_shape(struct gpu_space *space, struct gpu_table *t, unsigned first, unsigned end, uint32_t big)
+{
+	uint64_t *page = t->table;
+	uint64_t block;
+	unsigned in_one = 0;
+
+	for (unsigned i = (first + 15) & ~15u; i + 16 <= end; i += 16) {
+		uint64_t start = page[i] & ~PTE_CONTIGUOUS;
+		bool one = (start & PTE_KIND) == PTE_PAGE && (start & PTE_ADDRESS & (SPACE_64K - 1)) == 0;
+		uint64_t mark;
+
+		for (unsigned k = 1; k < 16 && one; k++) {
+			one = (page[i + k] & ~PTE_CONTIGUOUS) == start + 4096ull * k;
+		}
+		mark = one && (big & 1) ? PTE_CONTIGUOUS : 0;
+		for (unsigned k = 0; k < 16; k++) {
+			page[i + k] = (page[i + k] & ~PTE_CONTIGUOUS) | mark;
+		}
+		in_one += one && start == (page[0] & ~PTE_CONTIGUOUS) + 4096ull * i;
+	}
+	block = page[0] & ~PTE_CONTIGUOUS;
+	if (t->whole && (big & 2) && in_one == 32 && (block & PTE_ADDRESS & (SPACE_2M - 1)) == 0) {
+		*t->entry = (block & ~PTE_KIND) | PTE_BLOCK;
+	} else {
+		*t->entry = t->phys | PTE_TABLE;
+	}
+	space->last_entry = NULL;
+	t->changed = true;
+	space_changed(space, t->entry);
+}
+
 static uint64_t *
 space_next(struct gpu_space *space, uint64_t *entry, bool make)
 {
 	uint64_t *table;
 
+	if ((*entry & PTE_KIND) == PTE_BLOCK) {         /* a page of it is about to change: the pages again */
+		struct gpu_table *t = space_behind(space, entry);
+
+		if (t == NULL) {
+			return NULL;
+		}
+		*entry = t->phys | PTE_TABLE;
+		space_changed(space, entry);
+		return t->table;
+	}
 	if (*entry & 1) {
 		for (uint32_t i = 0; i < space->table_count; i++) {
 			if (space->tables[i].phys == (*entry & PTE_ADDRESS)) {
@@ -1432,6 +1524,10 @@ space_next(struct gpu_space *space, uint64_t *entry, bool make)
 	}
 	table = space_new_table(space);
 	if (table != NULL) {
+		struct gpu_table *t = &space->tables[space->table_count - 1];
+
+		t->entry = entry;
+		t->level = (uintptr_t)entry - (uintptr_t)space->root < 4096 ? 2 : 3;
 		*entry = kvtophys((vm_offset_t)table) | PTE_TABLE;
 		space_changed(space, entry);
 	}
@@ -1466,9 +1562,48 @@ space_map(struct gpu_space *space, uint64_t address, uint64_t phys, uint64_t att
 		space->last_entry = NULL;
 		return unmap;
 	}
+	if (level3[address >> 12 & 0x1ff] & PTE_CONTIGUOUS) {   /* (one of 16 changes: they are no longer one piece) */
+		for (unsigned k = 0, i = address >> 12 & 0x1f0; k < 16; k++) {
+			level3[i + k] &= ~PTE_CONTIGUOUS;
+		}
+	}
 	level3[address >> 12 & 0x1ff] = unmap ? 0 : phys | attributes | PTE_PAGE;
 	space_changed(space, level3);
 	return true;
+}
+
+/* A buffer's pages are all entered: the biggest entries its memory allows. */
+static void
+space_fold(struct gpu_space *space, uint64_t address, uint64_t size)
+{
+	const uint64_t end = address + size;
+
+	if (space->root == NULL || size == 0 || end < address || end >> 39) {
+		return;
+	}
+	for (uint64_t at = address & ~(SPACE_2M - 1); at < end; at += SPACE_2M) {
+		uint64_t *level2 = space_next(space, &space->root[at >> 30 & 0x1ff], false);
+		struct gpu_table *t = level2 != NULL ? space_behind(space, &level2[at >> 21 & 0x1ff]) : NULL;
+		unsigned first = at < address ? (unsigned)((address - at) >> 12) : 0;
+		unsigned last = end - at < SPACE_2M ? (unsigned)((end - at) >> 12) : 512;
+
+		if (t != NULL) {
+			t->whole = first == 0 && last == 512;
+			space_shape(space, t, first, last, hakios_gpu_big_pages);
+		}
+	}
+}
+
+/* All of a space, the SMMU's context off: hakios_gpu_big_pages has changed. */
+static void
+space_fold_again(struct gpu_space *space)
+{
+	for (uint32_t i = 0; i < space->table_count; i++) {
+		if (space->tables[i].level == 3) {
+			space_shape(space, &space->tables[i], 0, 512, hakios_gpu_big_pages);
+		}
+	}
+	space->folded = hakios_gpu_big_pages;
 }
 
 /* Memory of ours that the GPU block sees at an address of its own. */
@@ -1560,11 +1695,24 @@ space_on(struct gpu_space *space, uint32_t match, uint32_t stream)
 {
 	uint32_t context = smmu_context(space);
 	uint64_t root = space->tables[0].phys | (uint64_t)space->context << 48;        /* tagged with the context's number */
+	uint32_t ahead = gpu_smmu_actlr != ~0u ? gpu_smmu_actlr : gpu_profile != NULL ? gpu_profile->smmu_actlr : 0;
 
+	if (space->folds && space->folded != hakios_gpu_big_pages) {
+		space_fold_again(space);
+	}
 	for (uint32_t i = 0; i < space->table_count; i++) {
 		to_memory((vm_offset_t)space->tables[i].table, 4096);
 	}
 	put(&smmu, "cb sctlr", context + SMMU_CB_SCTLR, 0);
+	/* how far ahead translations are read, as the phone's own system sets it; left alone where the board does not say */
+	if (ahead != 0 || space->actlr_written) {
+		if (!space->actlr_known) {
+			space->actlr_reset = get(&smmu, "cb actlr", context + SMMU_CB_ACTLR);
+			space->actlr_known = true;
+		}
+		put(&smmu, "cb actlr", context + SMMU_CB_ACTLR, ahead != 0 ? ahead : space->actlr_reset);
+		space->actlr_written = true;
+	}
 	put(&smmu, "cba2r", smmu_page + SMMU_CBA2R(space->context), SMMU_CBA2R_64_BIT);
 	put(&smmu, "cbar", smmu_page + SMMU_CBAR(space->context), SMMU_CBAR_STAGE_1);
 	put(&smmu, "cb tcr2", context + SMMU_CB_TCR2, SMMU_TCR2);
@@ -2734,7 +2882,9 @@ step_core_power(void)
  * (adreno_blind=1) does not get that far.
  */
 #define SMMU_SCTLR_SERVE_AFTER_FAULT (1u << 8)
-static struct gpu_space core_space = { .name = "the 3D core", .context = 0, .control = SMMU_SCTLR_SERVE_AFTER_FAULT };
+static struct gpu_space core_space = {
+	.name = "the 3D core", .context = 0, .control = SMMU_SCTLR_SERVE_AFTER_FAULT, .folds = true, .folded = 7,
+};
 /* adreno_stream1=2: the second stream gets a context of its own with nothing in it, to see what it asks for */
 static struct gpu_space second_space = {
 	.name = "the 3D core's second stream", .context = 2, .control = SMMU_SCTLR_SERVE_AFTER_FAULT,
@@ -4564,10 +4714,16 @@ hakios_gpu_parameter(uint32_t which, uint64_t *value)
  * Addresses for a buffer of so many bytes; 0: none left. The address is the buffer's from here
  * until hakios_gpu_address_free(): nothing moves a live buffer, which is what userspace is
  * promised when it asks MSM_INFO_GET_IOVA once and keeps the answer (as freedreno does).
+ *
+ * `phys` is where its memory begins and `piece` how much of it lies in one piece from there: the address falls in the same
+ * place of a 64 KB, or of 2 MB where there is a piece of that size, as the memory does, or no bigger entry could hold the
+ * two (space_shape()). What is taken begins at the 64 KB the address is in; hakios_gpu_address_free() finds it so.
  */
 uint64_t
-hakios_gpu_address(uint64_t size)
+hakios_gpu_address(uint64_t size, uint64_t phys, uint64_t piece)
 {
+	uint64_t align = GPU_ADDRESS_GRANULE, place, within;
+
 	/*
 	 * (a size of 0, or one within a granule of 2^64, made a span of 0: an address given and not taken from the free
 	 * list, given again to the next buffer, and its free later a hole of nothing that made the real one's look freed twice)
@@ -4576,19 +4732,44 @@ hakios_gpu_address(uint64_t size)
 		gpu_va_refused++;
 		return 0;
 	}
-	size = gpu_address_span(size);
-	for (unsigned i = 0; i < gpu_free_count; i++) {
-		if (gpu_free[i].size >= size) {
-			uint64_t address = gpu_free[i].start;
+	if (size >= SPACE_2M && piece > PAGE_SIZE) {    /* (a surface's begin a page into the first piece) */
+		align = SPACE_2M;
+	}
+	place = size >= SPACE_64K ? phys & (align - 1) & ~4095ull : 0;
+	within = place & (GPU_ADDRESS_GRANULE - 1);
+	place -= within;
+	size = gpu_address_span(size + within);
+	for (int pass = align == GPU_ADDRESS_GRANULE; pass < 2; pass++) {       /* (no such place: any that is long enough) */
+		for (unsigned i = 0; i < gpu_free_count; i++) {
+			uint64_t before = pass == 0 ? (place - gpu_free[i].start) & (align - 1) : 0;
+			uint64_t address = gpu_free[i].start + before, after;
 
-			gpu_free[i].start += size;
-			gpu_free[i].size -= size;
-			if (gpu_free[i].size == 0) {
+			if (gpu_free[i].size < before || gpu_free[i].size - before < size) {
+				continue;
+			}
+			after = gpu_free[i].size - before - size;
+			if (before != 0 && after != 0) {        /* a hole on either side: one entry more */
+				if (gpu_free_count == sizeof(gpu_free) / sizeof(gpu_free[0])) {
+					continue;
+				}
+				memmove(&gpu_free[i + 1], &gpu_free[i], (gpu_free_count++ - i) * sizeof(gpu_free[0]));
+				gpu_free[i].size = before;
+				gpu_free[i + 1].start = address + size;
+				gpu_free[i + 1].size = after;
+				if (gpu_free_count > gpu_va_holes) {
+					gpu_va_holes = gpu_free_count;
+				}
+			} else if (before != 0) {
+				gpu_free[i].size = before;
+			} else if (after != 0) {
+				gpu_free[i].start = address + size;
+				gpu_free[i].size = after;
+			} else {
 				memmove(&gpu_free[i], &gpu_free[i + 1], (--gpu_free_count - i) * sizeof(gpu_free[0]));
 			}
 			gpu_va_used += size;
 			gpu_va_live++;
-			return address;
+			return address + within;
 		}
 	}
 	gpu_va_refused++;
@@ -4598,9 +4779,11 @@ hakios_gpu_address(uint64_t size)
 void
 hakios_gpu_address_free(uint64_t address, uint64_t size)
 {
+	const uint64_t within = address & (GPU_ADDRESS_GRANULE - 1);
 	unsigned at;
 
-	size = gpu_address_span(size);
+	size = gpu_address_span(size + within);
+	address -= within;
 	for (at = 0; at < gpu_free_count && gpu_free[at].start < address; at++) {
 	}
 	/* a range that overlaps one that is free already was given back twice: leave the list as it is, instead of merging it into nonsense */
@@ -4683,9 +4866,71 @@ hakios_gpu_map(uint64_t address, uint64_t phys, bool read_only)
 }
 
 void
-hakios_gpu_mapped(void)
+hakios_gpu_mapped(uint64_t address, uint64_t size)
 {
+	space_fold(&core_space, address, size);
 	space_commit(&core_space);
+}
+
+SYSCTL_DECL(_kern_hakios);
+SYSCTL_UINT(_kern_hakios, OID_AUTO, gpu_big_pages, CTLFLAG_RW | CTLFLAG_LOCKED, &hakios_gpu_big_pages, 0,
+    "GPU memory in one piece as one entry: 1 of 64 KB, 2 of 2 MB, from the GPU's next wake; 4: new memory asked for in pieces");
+SYSCTL_UINT(_kern_hakios, OID_AUTO, gpu_smmu_actlr, CTLFLAG_RW | CTLFLAG_LOCKED, &gpu_smmu_actlr, 0,
+    "the GPU SMMU's read-ahead of translations: 4294967295 the board's, 0 as after a reset; from the GPU's next wake");
+
+/* How the 3D core's memory is entered, in pages of 4 KB: for kern.hakios.gpu_pages_state. */
+extern uint64_t hakios_pieces_asked, hakios_pieces_without, hakios_pieces_pages[], hakios_pieces_left, hakios_pieces_ticks;
+
+void
+hakios_gpu_pages_line(char *line, size_t size)
+{
+	uint64_t took, got = 0;
+	size_t said;
+	uint32_t pages = 0, marked = 0, blocks = 0, pieces = 0, beside = 0;
+
+	for (uint32_t i = 0; i < core_space.table_count; i++) {
+		const struct gpu_table *t = &core_space.tables[i];
+		unsigned run = 0;
+
+		if (t->level != 3) {
+			continue;
+		}
+		if ((*t->entry & PTE_KIND) == PTE_BLOCK) {
+			blocks++;
+			pages += 512;
+			continue;
+		}
+		for (unsigned p = 0; p <= 512; p++) {
+			uint64_t entry = p < 512 ? t->table[p] & ~PTE_CONTIGUOUS : 0;
+
+			if ((entry & 1) == 0 || p == 0 || entry != (t->table[p - 1] & ~PTE_CONTIGUOUS) + 4096) {
+				pieces += run >= 16 ? run : 0;
+				/* (a piece whose addresses fall beside its memory's 64 KB: none of it can be one entry) */
+				beside += run >= 16 && (((t->table[p - 1] & PTE_ADDRESS) >> 12 ^ (p - 1)) & 15) != 0 ? run : 0;
+				run = 0;
+			}
+			run += entry & 1;
+			pages += entry & 1;
+			marked += p < 512 && (t->table[p] & PTE_CONTIGUOUS) != 0;
+		}
+	}
+	said = scnprintf(line, size, "big %u (in use %u): %u pages, %u in entries of 64K, %u blocks of 2M; %u in pieces of 64K and more, %u of them "
+	    "beside; read-ahead %#x (after reset %#x, now %#x)\n", hakios_gpu_big_pages, core_space.folded, pages, marked, blocks, pieces, beside,
+	    gpu_smmu_actlr != ~0u ? gpu_smmu_actlr : gpu_profile != NULL ? gpu_profile->smmu_actlr : 0, core_space.actlr_reset,
+	    gpu_kept && core_space_is_on ? rd(smmu.base + smmu_context(&core_space) + SMMU_CB_ACTLR) : 0);
+	/* the memory asked for in pieces since the start, MB by the size they came in */
+	absolutetime_to_nanoseconds(hakios_pieces_ticks, &took);
+	for (unsigned order = 0; order <= 21 - PAGE_SHIFT; order++) {
+		got += hakios_pieces_pages[order];
+	}
+	said += scnprintf(line + said, size - said, "pieces: %llu allocations, %llu without, %llu MB:", hakios_pieces_asked,
+	    hakios_pieces_without, got >> (20 - PAGE_SHIFT));
+	for (unsigned order = 21 - PAGE_SHIFT; order >= 16 - PAGE_SHIFT; order--) {
+		said += scnprintf(line + said, size - said, " %u KB %llu,", (unsigned)(PAGE_SIZE >> 10) << order,
+		    hakios_pieces_pages[order] >> (20 - PAGE_SHIFT));
+	}
+	scnprintf(line + said, size - said, " single %llu; %llu pages not used, %llu us in all\n", hakios_pieces_pages[0] >> (20 - PAGE_SHIFT),
+	    hakios_pieces_left, took / 1000);
 }
 
 bool

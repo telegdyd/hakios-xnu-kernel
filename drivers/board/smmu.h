@@ -25,6 +25,7 @@
 
 /* a context bank, at its own page */
 #define SMMU_CB_SCTLR           0x00            /* bit 0: translation on */
+#define SMMU_CB_ACTLR           0x04            /* Qualcomm's: how far ahead of a request translations are read (dt: qcom,actlr) */
 #define SMMU_CB_TCR2            0x10
 #define SMMU_CB_TTBR0           0x20
 #define SMMU_CB_TTBR1           0x28

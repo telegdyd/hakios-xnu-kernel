@@ -147,7 +147,8 @@ gpu_a642(void)
 	    strcmp(p->firmware_directory, "fw-cmd") == 0, "%s, %s, %s", p->board, p->model, p->firmware_directory);
 	CHECK(p->chip_id == 0x06060010 && p->gmem_bytes == 1536 * 1024, "chip %#x, GMEM %u", p->chip_id, p->gmem_bytes);
 	CHECK(adreno642_gmu_chip_id(p->chip_id) == 0x16060000, "as the GMU wants it: %#x", adreno642_gmu_chip_id(p->chip_id));
-	CHECK(p->primitive_fifo == 0x00300000 && p->hang_cycles == 0x3ffff && p->uche_cmdq_config == 0x66906, "register values");
+	CHECK(p->primitive_fifo == 0x00300000 && p->hang_cycles == 0x3ffff && p->uche_cmdq_config == 0x66906 &&
+	    p->smmu_actlr == 0x32b, "register values");
 	CHECK(p->speed_fuse == 0x1e1 && p->gaming_fuse == 0x1ed && p->highest_bank_bit == 14 && p->gcc_debug_gpucc == 0x13c,
 	    "fuses, bank bit, debug multiplexer");
 	CHECK(p->zap_must_authenticate, "nothing to fall back on when the zap shader is refused");
@@ -175,7 +176,8 @@ gpu_a642l(void)
 	CHECK(p->alt_model != NULL && strcmp(p->alt_model, "Adreno 643") == 0 && p->alt_bins[0] == 0xac && p->alt_bins[1] == 0xbe,
 	    "the speed bins sold as the 643");
 	CHECK(p->chip_id == 0x06030500 && p->gmem_bytes == 512 * 1024, "chip %#x, GMEM %u", p->chip_id, p->gmem_bytes);
-	CHECK(p->primitive_fifo == 0x00200000 && p->hang_cycles == 0x1fffff && p->uche_cmdq_config == 0, "register values");
+	CHECK(p->primitive_fifo == 0x00200000 && p->hang_cycles == 0x1fffff && p->uche_cmdq_config == 0 &&
+	    p->smmu_actlr == 0, "register values");
 	CHECK(p->speed_fuse == 0x1e9 && p->gaming_fuse == 0x1f5 && p->highest_bank_bit == 14 && p->gcc_debug_gpucc == 0x146,
 	    "fuses, bank bit, debug multiplexer");
 	CHECK(!p->zap_must_authenticate, "the firmware's zap shader is fallen back on");

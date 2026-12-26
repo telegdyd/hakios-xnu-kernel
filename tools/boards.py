@@ -229,6 +229,7 @@ BOARD_SCHEMA = {
              'current_positive_discharging': (bool, False), 'pack_uah': (int, False), 'oplus_charger': (bool, False)},
     'gpu': {'model': (str, True), 'chip_id': (int, True), 'firmware': (str, True), 'gmem_kb': (int, True),
             'primitive_fifo': (int, True), 'hang_cycles': (int, True), 'uche_cmdq_config': (int, False),
+            'smmu_actlr': (int, False),
             'speed_fuse': (int, True), 'gaming_fuse': (int, True), 'highest_bank_bit': (int, True),
             'gcc_debug_gpucc': (int, True), 'zap_must_authenticate': (bool, False),
             'speeds_khz': ([int], True), 'speed_levels': ([int], True), 'default_speed': (int, True),
@@ -1806,7 +1807,7 @@ def table_text(socs, boards):
             out += [
                 f'\t\t\t.chip_id = {gpu["chip_id"]:#010x}, .gmem_bytes = {gpu["gmem_kb"]} * 1024,',
                 f'\t\t\t.primitive_fifo = {gpu["primitive_fifo"]:#010x}, .hang_cycles = {gpu["hang_cycles"]:#x}, '
-                f'.uche_cmdq_config = {gpu.get("uche_cmdq_config", 0):#x},',
+                f'.uche_cmdq_config = {gpu.get("uche_cmdq_config", 0):#x}, .smmu_actlr = {gpu.get("smmu_actlr", 0):#x},',
                 f'\t\t\t.speed_fuse = {gpu["speed_fuse"]:#x}, .gaming_fuse = {gpu["gaming_fuse"]:#x}, '
                 f'.highest_bank_bit = {gpu["highest_bank_bit"]},',
                 f'\t\t\t.gcc_debug_gpucc = {gpu["gcc_debug_gpucc"]:#x}, '

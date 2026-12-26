@@ -252,6 +252,7 @@ test_thread_wakeup(void *event)
 	}
 	thread_wakeup(event);
 }
+uint64_t hakios_pieces_asked, hakios_pieces_without, hakios_pieces_pages[8], hakios_pieces_left, hakios_pieces_ticks;
 #define thread_wakeup(event) test_thread_wakeup(event)
 #include "board/adreno.c"
 #undef thread_wakeup
@@ -768,6 +769,176 @@ a730_irq_wakeup(void)
 	    "stop detached and woke waiters (%u)", fence_wakeups);
 }
 
+/* Where the SMMU would find `address`, walking the tables as it does: the entry's bits with the page's own physical address; 0: nowhere */
+static uint64_t
+walk(uint64_t address)
+{
+	uint64_t entry = core_space.root[address >> 30 & 0x1ff];
+	const uint64_t *table = NULL;
+
+	for (int level = 2; level <= 3; level++) {
+		if ((entry & 3) != PTE_TABLE) {
+			return 0;
+		}
+		table = NULL;
+		for (uint32_t i = 0; i < core_space.table_count; i++) {
+			table = core_space.tables[i].phys == (entry & PTE_ADDRESS) ? core_space.tables[i].table : table;
+		}
+		if (table == NULL) {
+			return 0;
+		}
+		entry = table[address >> (level == 2 ? 21 : 12) & 0x1ff];
+		if (level == 2 && (entry & 3) == PTE_BLOCK) {
+			CHECK((entry & PTE_ADDRESS & (SPACE_2M - 1)) == 0, "a block on a 2 MB of its own: %#llx", (unsigned long long)entry);
+			return ((entry & ~3ull) | PTE_PAGE) + (address & (SPACE_2M - 1) & ~4095ull);
+		}
+	}
+	if ((entry & 3) != PTE_PAGE) {
+		return 0;
+	}
+	if (entry & PTE_CONTIGUOUS) {           /* the SMMU may take any of the 16 for all of them */
+		const uint64_t *group = &table[address >> 12 & 0x1f0];
+
+		CHECK((group[0] & PTE_ADDRESS & (SPACE_64K - 1)) == 0, "16 pages on a 64 KB of their own: %#llx", (unsigned long long)group[0]);
+		for (unsigned k = 0; k < 16; k++) {
+			CHECK(group[k] == group[0] + 4096ull * k, "all 16 marked and in one piece (%u: %#llx)", k, (unsigned long long)group[k]);
+		}
+	}
+	return entry & ~PTE_CONTIGUOUS;
+}
+
+static unsigned
+entries(bool blocks)
+{
+	unsigned n = 0;
+
+	for (uint32_t i = 0; i < core_space.table_count; i++) {
+		const struct gpu_table *t = &core_space.tables[i];
+
+		if (t->level != 3) {
+			continue;
+		}
+		if ((*t->entry & 3) == PTE_BLOCK) {
+			n += blocks;
+		} else if (!blocks) {
+			for (unsigned p = 0; p < 512; p++) {
+				n += (t->table[p] & PTE_CONTIGUOUS) != 0;
+			}
+		}
+	}
+	return n;
+}
+
+static unsigned
+wrong(uint64_t address, uint64_t phys, uint64_t size, uint64_t bits)
+{
+	unsigned n = 0;
+
+	for (uint64_t at = 0; at < size; at += 4096) {
+		n += walk(address + at) != (phys != 0 ? (phys + at) | bits : 0);
+	}
+	return n;
+}
+
+/* Memory in one piece gets entries of 64 KB and 2 MB, and every page of it leads where it did: made, changed, switched off, given back */
+static void
+bigger_entries(void)
+{
+	const uint64_t phys = 0x880604000ull, size = 0x700000, core = PTE_CORE | PTE_PAGE;
+	uint64_t a, b, c;
+
+	phone();
+	gpu_free_count = 1;
+	gpu_free[0].start = GPU_ADDRESSES_START;
+	gpu_free[0].size = GPU_ADDRESSES_SIZE;
+	b = hakios_gpu_address(0x10000, 0x8a0000000ull, 0x4000);
+	CHECK(b == GPU_ADDRESSES_START, "a small buffer where the addresses begin: %#llx", (unsigned long long)b);
+	a = hakios_gpu_address(size, phys, size);
+	CHECK((a & (SPACE_2M - 1)) == 0x4000, "the address in its 2 MB as the memory is: %#llx", (unsigned long long)a);
+	CHECK(gpu_free_count == 2, "a hole before it, the rest after (%u)", gpu_free_count);
+	for (uint64_t at = 0; at < size; at += 4096) {
+		CHECK(hakios_gpu_map(a + at, phys + at, true), "mapped");
+	}
+	hakios_gpu_mapped(a, size);
+	CHECK(entries(true) == 2, "two blocks of 2 MB (%u)", entries(true));
+	CHECK(entries(false) == 496 + 256, "and the ends in 64 KB (%u pages)", entries(false));
+	CHECK(wrong(a, phys, size, core | PTE_READ_ONLY) == 0, "every page leads to its memory, read only");
+	CHECK(walk(a - 4096) == 0 && walk(a + size) == 0, "and nothing beside them");
+	CHECK(tables_not_in_memory(&core_space) == 0, "all of it in memory");
+
+	/* the switch: nothing big, 64 KB alone, all again */
+	hakios_gpu_big_pages = 0;
+	space_fold_again(&core_space);
+	CHECK(entries(true) == 0 && entries(false) == 0 && wrong(a, phys, size, core | PTE_READ_ONLY) == 0, "all in 4 KB");
+	hakios_gpu_big_pages = 1;
+	space_fold_again(&core_space);
+	CHECK(entries(true) == 0 && entries(false) == 1776 && wrong(a, phys, size, core | PTE_READ_ONLY) == 0, "in 64 KB (%u)", entries(false));
+	hakios_gpu_big_pages = 7;
+	space_fold_again(&core_space);
+	CHECK(entries(true) == 2 && wrong(a, phys, size, core | PTE_READ_ONLY) == 0, "blocks again");
+
+	/* one page of a block, and one of a 64 KB, lead elsewhere: the rest where they did */
+	CHECK(space_map(&core_space, a + 0x300000, 0x900000000ull, PTE_CORE), "one page of a block changed");
+	CHECK(space_map(&core_space, a + 0x20000, 0x900001000ull, PTE_CORE), "and one of 64 KB");
+	space_commit(&core_space);
+	CHECK(entries(true) == 1 && wrong(a, phys, size, core | PTE_READ_ONLY) == 2, "two pages lead elsewhere, no other (%u)",
+	    wrong(a, phys, size, core | PTE_READ_ONLY));
+	CHECK(tables_not_in_memory(&core_space) == 0, "in memory too");
+
+	/* a neighbour in the same 2 MB, its memory in one piece beside its addresses' 64 KB: 4 KB each */
+	c = hakios_gpu_address(0x20000, 0x910000000ull, 0x20000);
+	for (uint64_t at = 0; at < 0x20000; at += 4096) {
+		CHECK(hakios_gpu_map(c + at, 0x910004000ull + at, false), "mapped");
+	}
+	hakios_gpu_mapped(c, 0x20000);
+	CHECK(wrong(c, 0x910004000ull, 0x20000, core) == 0 && wrong(a, phys, size, core | PTE_READ_ONLY) == 2, "both as they are");
+
+	/* given back: nothing leads there, the neighbour stays, and all addresses are one hole again */
+	CHECK(hakios_gpu_unmap(a, size) && wrong(a, 0, size, 0) == 0, "unmapped");
+	CHECK(wrong(c, 0x910004000ull, 0x20000, core) == 0, "the neighbour is not");
+	CHECK(entries(true) == 0 && tables_not_in_memory(&core_space) == 0, "no block left, and in memory so");
+	hakios_gpu_address_free(a, size);
+	CHECK(hakios_gpu_unmap(c, 0x20000), "the neighbour too");
+	hakios_gpu_address_free(c, 0x20000);
+	hakios_gpu_address_free(b, 0x10000);
+	CHECK(gpu_free_count == 1 && gpu_free[0].start == GPU_ADDRESSES_START && gpu_free[0].size == GPU_ADDRESSES_SIZE &&
+	    gpu_va_used == 0 && gpu_va_live == 0, "one hole of all the addresses (%u, %#llx used)", gpu_free_count,
+	    (unsigned long long)gpu_va_used);
+
+	/* no room at such a place: anywhere, as before */
+	gpu_free[0].start = GPU_ADDRESSES_START;
+	gpu_free[0].size = 0x200000;
+	a = hakios_gpu_address(0x200000, 0x880010000ull, 0x200000);
+	CHECK(a == GPU_ADDRESSES_START && gpu_free_count == 0, "the only hole there is: %#llx", (unsigned long long)a);
+}
+
+/* The SMMU reads translations ahead as the board says; not touched where it says nothing; put back as it was when told so */
+static void
+read_ahead(void)
+{
+	static struct adreno_board_profile p;
+	const vm_offset_t actlr = SMMU + 0x10004;
+
+	phone();
+	need(&smmu);
+	smmu_page = 0x1000;
+	smmu_pages = 16;
+	p = *gpu_profile;
+	gpu_profile = &p;
+	CHECK(smmu.base + smmu_context(&core_space) + SMMU_CB_ACTLR == actlr, "the model's register is the core's");
+	CHECK(space_map(&core_space, 0x01000000, 0x80000000, PTE_CORE), "a page is mapped");
+	*reg(actlr) = 3;
+	p.smmu_actlr = 0;
+	(void)space_on(&core_space, CORE_MATCH, CORE_STREAM);
+	CHECK(*reg(actlr) == 3 && written(actlr, 3, 0) < 0, "not written where the board says nothing: %#x", *reg(actlr));
+	p.smmu_actlr = 0x32b;
+	(void)space_on(&core_space, CORE_MATCH, CORE_STREAM);
+	CHECK(*reg(actlr) == 0x32b, "the board's: %#x", *reg(actlr));
+	gpu_smmu_actlr = 0;
+	(void)space_on(&core_space, CORE_MATCH, CORE_STREAM);
+	CHECK(*reg(actlr) == 3, "as it was: %#x", *reg(actlr));
+}
+
 int
 main(int argc, char **argv)
 {
@@ -781,7 +952,7 @@ main(int argc, char **argv)
 		{ "a730_submission", a730_submission }, { "a730_hang_due", a730_hang_due },
 		{ "a730_forced_suspend", a730_forced_suspend }, { "a730_irq_wakeup", a730_irq_wakeup },
 		{ "a730_slumber_after_fault", a730_slumber_after_fault }, { "a730_slumber_by_force", a730_slumber_by_force },
-		{ "a730_slumber_given_up", a730_slumber_given_up },
+		{ "a730_slumber_given_up", a730_slumber_given_up }, { "bigger_entries", bigger_entries }, { "read_ahead", read_ahead },
 	};
 
 	if (argc < 2) {
