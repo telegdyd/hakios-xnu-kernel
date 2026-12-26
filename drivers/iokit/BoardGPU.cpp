@@ -853,7 +853,7 @@ recoverStateSysctl(__unused struct sysctl_oid * oidp, __unused void * arg1, __un
 	return SYSCTL_OUT(req, line, strlen(line));
 }
 SYSCTL_PROC(_kern_hakios, OID_AUTO, gpu_recover_state, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, recoverStateSysctl, "A",
-    "gpu_recover: on, recoveries, of them found by the worker, failed, given up, submissions given up, last us");
+    "gpu_recover: on, recoveries, of them found by the worker, failed, given up, submissions given up, last us, addresses refused");
 
 static int
 hangSysctl(struct sysctl_oid * oidp, __unused void * arg1, __unused int arg2, struct sysctl_req * req)
@@ -873,7 +873,7 @@ hangSysctl(struct sysctl_oid * oidp, __unused void * arg1, __unused int arg2, st
 	return error;
 }
 SYSCTL_PROC(_kern_hakios, OID_AUTO, gpu_hang, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, hangSysctl, "I",
-    "gpu_recover: written 1 or 2, a submission the A730 never finishes (to test the recovery; root)");
+    "gpu_recover: written 1 or 2, a submission the A730 never finishes; 3, a gpu-slumber that fails (to test the recovery; root)");
 
 /* gpu-dcvs's cap by the GPU's sensors, tested (board/adreno.c hakios_gpu_temp_test(); root): millidegrees, 0 the sensors */
 static int

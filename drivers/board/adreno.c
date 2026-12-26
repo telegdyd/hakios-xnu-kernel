@@ -143,6 +143,7 @@ static bool slumber_asleep, slumber_resuming, slumber_failed;
 static uint64_t slumber_idle_ns, slumber_suspends, slumber_resumes;
 static uint64_t slumber_suspend_us, slumber_resume_us;
 static bool slumber_stream1, slumber_irq;
+static bool slumber_test_stuck;         /* kern.hakios.gpu_hang=3: the next suspend finds the core stuck */
 static bool gpu_runtime_suspend(void);
 static bool gpu_runtime_resume(void);
 static void gpu_slumber_stop(void);
@@ -4165,6 +4166,8 @@ static uint32_t gpu_recover_failures;   /* ... tried and did not work (the GPU i
 static uint64_t gpu_recover_us;         /* the last one's length */
 static uint64_t gpu_given_up;           /* submissions given up as done by them */
 static uint32_t gpu_hangchecks;         /* of them, started by gpu_hangcheck() (nobody was waiting) */
+static uint32_t gpu_faults;             /* looks that found the 3D core refused an address (gpu_fault_look()) */
+#define GPU_FAULTS_SAID         32              /* the first of them said in the log; the rest counted */
 static bool gpu_lost;                   /* a recovery did not work: nothing more is taken */
 static uint32_t gpu_hang_seen;          /* gpu_hangcheck(): the fence word last seen, and since when (0: nothing outstanding) */
 static uint64_t gpu_hang_since;
@@ -6121,9 +6124,9 @@ hakios_gpu_ifpc_line(char *line, size_t size)
  * the ring, detaches completion IRQs, sends PREPARE_SLUMBER, resets the GMU, sleeps RSCC, disables SMMU streams,
  * and collapses CX. Client allocations, page tables, VAs, fence numbering, and the authenticated zap shader are
  * retained; on the next submission (or runtime sysctl write), resume restores CX, clocks, GMU firmware/HFI, SMMU,
- * ring, CP/IFPC, IRQs, counters and DCVS policy before publishing work. A failed transition latches slumber_failed
- * and refuses later submissions (no retry). The resume is also the second half of the A730's hang recovery
- * (gpu_recover_a730(), below).
+ * ring, CP/IFPC, IRQs, counters and DCVS policy before publishing work. A suspend that fails is made good by force
+ * (gpu_suspend_by_force()); only if that fails too, or a resume does, slumber_failed is latched and later submissions
+ * are refused (no retry). The resume is also the second half of the A730's hang recovery (gpu_recover_a730(), below).
  *
  *   gpu_slumber=0                 not set up at all (the GPU stays awake)
  *   kern.hakios.gpu_slumber       1 deeper idle collapse allowed; 0 kept awake (wakes immediately if asleep)
@@ -6133,18 +6136,77 @@ hakios_gpu_ifpc_line(char *line, size_t size)
  */
 #define GPU_SLUMBER_IDLE_NS     1000000000ull
 
+/*
+ * What the SMMU refused the 3D core since the last look, said and forgotten so that the next one shows. A refused read
+ * or write is ended there and the core goes on (SMMU_SCTLR_SERVE_AFTER_FAULT): what it drew may be wrong, but it is not
+ * stuck, and the record of it says nothing about the core's state later. (Left standing, it made ring_run() take a core
+ * that had done everything for a stuck one as it was put to sleep: its bus halted for good, the GMU then did not answer
+ * "slumber", and the GPU was given up: run-20261226-025851.) With the GPU awake only; under gGPULock.
+ */
+static bool
+gpu_fault_look(void)
+{
+	uint32_t context = smmu_context(&core_space);
+
+	if (!core_space_is_on || (rd(smmu.base + context + SMMU_CB_FSR) & SMMU_FSR_ALL) == 0) {
+		return false;
+	}
+	if (++gpu_faults <= GPU_FAULTS_SAID) {
+		const struct adreno_sent *last = &gpu_sent[gpu_fence % GPU_TIMES];
+
+		step = 0;
+		space_faulted(&core_space);
+		printf("adreno: gpu: that was the 3D core's fault %u in this run, seen with submission %u the last given (%s) and %u "
+		    "done; the core goes on%s\n", gpu_faults, gpu_fence, last->who == ADRENO_SENT_WINDOW_SERVER ?
+		    "the window server's" : last->who == ADRENO_SENT_PROGRAM ? "a program's" : "the kernel's",
+		    *(volatile uint32_t *)(core_scratch.memory + GPU_FENCE_AT),
+		    gpu_faults == GPU_FAULTS_SAID ? "; further ones are only counted" : "");
+	}
+	wr(smmu.base + context + SMMU_CB_FSR, SMMU_FSR_ALL);
+	return true;
+}
+
+/*
+ * A suspend that did not go as asked (a core that did not come to rest, a GMU that did not answer): everything given to
+ * the GPU was done before it, so nothing is lost by taking the block down by force, as a hang's recovery does
+ * (gpu_recover_a730()), and the next submission's resume starts it from nothing. Whether the block is down.
+ */
+static bool
+gpu_suspend_by_force(void)
+{
+	/* (CX off already: no register of the GMU is to be reached any more, and there is nothing left to take down) */
+	bool down = cx_off && !(rd(gpucc.base + GPUCC_GX_GDSCR) & GDSC_POWER_ON);
+
+	if (!gpu_recover || gpu_recoveries >= GPU_RECOVERIES) {
+		return false;
+	}
+	gpu_recoveries++;
+	if (!down && !cx_off) {
+		core_stuck = gpu_forcing = true;
+		down = gpu_block_suspend(true);
+		gpu_forcing = false;
+	}
+	core_stuck = false;
+	if (!down) {
+		gpu_recover_failures++;
+	}
+	return down;
+}
+
 static bool
 gpu_runtime_suspend(void)
 {
 	uint64_t began = dcvs_ns();
 	bool gx_access, off;
 
+	(void)gpu_fault_look();
 	slumber_stream1 = second_stream_is_on;
 	slumber_irq = hakios_gpu_irq_active();
 	gx_access = gpu_gx_get();
 	core_stuck = !gx_access;
 	if (gx_access) {
-		core_stuck = !ring_run("drain before runtime suspend");
+		core_stuck = !ring_run("drain before runtime suspend") || slumber_test_stuck;
+		slumber_test_stuck = false;
 	} else {
 		core_runs = false;              /* never touch GX after a failed wake */
 	}
@@ -6156,12 +6218,16 @@ gpu_runtime_suspend(void)
 	gpu_irq_stop();
 	hfi_quiet = true;
 	off = gpu_block_suspend(true);
+	if (!off || core_stuck) {
+		bool stuck = core_stuck, was_off = cx_off, down = gpu_suspend_by_force();
+
+		printf("adreno: gpu-slumber: runtime suspend failed (off %d, stuck %d, cx_off %d): %s\n", off, stuck, was_off,
+		    down ? "taken down by force; it starts afresh with the next submission" : "the GPU is given up");
+		slumber_failed = !down;
+	}
 	hfi_quiet = false;
 	slumber_suspend_us = (dcvs_ns() - began) / 1000;
-	if (!off || core_stuck) {
-		slumber_failed = true;
-		printf("adreno: gpu-slumber: runtime suspend failed (off %d, stuck %d, cx_off %d): the GPU is given up\n",
-		    off, core_stuck, cx_off);
+	if (slumber_failed) {
 		return false;
 	}
 	slumber_asleep = true;
@@ -6405,6 +6471,7 @@ gpu_hang_found(const char *why)
  * kern.hakios.gpu_hang (root, written; for testing the recovery): one submission of the kernel's own that the A730
  * never finishes. 1: the command processor waits for a word of memory that never changes (CP_WAIT_REG_MEM); 2: a
  * command buffer at an address nothing is mapped at (the SMMU answers with an abort: no command the core can run).
+ * 3: nothing is given to the core, but the next gpu-slumber finds it stuck (gpu_suspend_by_force()).
  */
 #define GPU_HANG_IB_AT          0xc00           /* in the scratch page: the commands of kind 1 */
 #define GPU_HANG_WORD_AT        0xd00           /* ... and the word they wait for */
@@ -6420,6 +6487,10 @@ hakios_gpu_hang_test(int kind)
 
 	if (!gpu_kept || !adreno_gen7() || gpu_lost) {
 		return ENXIO;
+	}
+	if (kind == 3) {
+		slumber_test_stuck = true;
+		return 0;
 	}
 	if (kind == 1) {
 		*(volatile uint32_t *)(core_scratch.memory + GPU_HANG_WORD_AT) = 0;
@@ -6451,8 +6522,11 @@ hakios_gpu_recover_line(char *line, size_t size)
 		snprintf(line, size, "off (%s)\n", !gpu_kept ? "the GPU is not kept" : "gpu_recover=0");
 		return;
 	}
-	snprintf(line, size, "on 1 recoveries %u hangchecks %u failed %u lost %d given_up %llu last_us %llu\n",
-	    gpu_recoveries, gpu_hangchecks, gpu_recover_failures, gpu_lost, gpu_given_up, gpu_recover_us);
+	if (adreno_gen7() && !gpu_lost && !slumber_asleep && !slumber_failed && !__atomic_load_n(&power_quiescing, __ATOMIC_ACQUIRE)) {
+		(void)gpu_fault_look();         /* (what the last submission did, without waiting for the worker's look) */
+	}
+	snprintf(line, size, "on 1 recoveries %u hangchecks %u failed %u lost %d given_up %llu last_us %llu faults %u\n",
+	    gpu_recoveries, gpu_hangchecks, gpu_recover_failures, gpu_lost, gpu_given_up, gpu_recover_us, gpu_faults);
 }
 
 static bool
@@ -6540,6 +6614,7 @@ hakios_gpu_power_tick(void)
 		return 1000;                    /* asleep: never touch powered-off CX/GMU/GX (a look a second, coalesced: BoardGPU.cpp) */
 	}
 	now = dcvs_ns();
+	(void)gpu_fault_look();
 	if (gpu_hangcheck(now)) {
 		return gpu_hang_found("no fence for 2 s") ? 50 : 0;
 	}

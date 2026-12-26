@@ -118,6 +118,7 @@ typedef int boolean_t;
 #endif
 /* memory of the kernel's map in one piece (vm/vm_kern.h): the host's, aligned; the map and the flags are not looked at */
 #define PAGE_SIZE                       16384
+#define PAGE_SHIFT                      14
 #define PAGE_MASK                       (PAGE_SIZE - 1)
 #define round_page(x)                   (((x) + PAGE_MASK) & ~(vm_offset_t)PAGE_MASK)
 #define KMA_ZERO                        0x1

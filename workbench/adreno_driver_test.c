@@ -113,6 +113,10 @@ hakios_test_wr(vm_offset_t address, uint32_t value)
 
 		*reg(GCC + 0x6203c) = 1u << 25 | (clock_runs[select] ? (value & 0xfffff) * 10 : 0);
 	}
+	/* the 3D core's SMMU context (0, 16 pages of 4K in) forgets the faults written back to it */
+	if (address == SMMU + 0x10058) {
+		value = *reg(address) & ~value;
+	}
 	*reg(address) = value;
 }
 
@@ -131,6 +135,11 @@ void HakiosGPUStop(void) {}
 /* what the GPU's user clients hold, from BoardGPU.cpp (for the log at a fault): none here */
 int hakios_gpu_memory_report(char *out, size_t room) { if (room > 0) { out[0] = 0; } return 0; }
 void hakios_tl(const char *format __unused, ...) {}
+void hakios_gpu_say_whose(void) {}
+uint32_t hakios_frame_times;            /* (fb_times, MiniIOMobileFramebuffer.cpp: off) */
+void hakios_frame_times_done(uint32_t fence __unused, uint32_t khz __unused, uint64_t given __unused, uint64_t begin __unused,
+    uint64_t end __unused) {}
+int pmap_valid_page(uint32_t page __unused) { return 1; }
 
 /* the small image's files: none, unless a scenario puts one there */
 static const uint8_t *image_data;
@@ -637,6 +646,84 @@ a730_forced_suspend(void)
 	CHECK(written(gbif.base + GBIF_HALT, 0, 0) < 0, "and the bus is not let go again before CX goes");
 }
 
+/* A core that has done everything it was given, about to be put into gpu-slumber; the GMU's queues in memory, unanswered */
+static void
+a730_before_slumber(void)
+{
+	static uint32_t ring[RING_WORDS], scratch[1024], queues[16384];
+	static struct adreno_board_profile seven;
+
+	phone();
+	seven = *gpu_profile;                   /* (the test's phone has an A6xx; gpu-slumber is the A7xx's) */
+	seven.generation = 7;
+	gpu_profile = &seven;
+	need(&gpu);
+	need(&gmu);
+	need(&gbif);
+	need(&smmu);
+	smmu_page = 0x1000;
+	smmu_pages = 16;
+	core_ring.memory = (vm_offset_t)ring;
+	core_scratch.memory = (vm_offset_t)scratch;
+	hfi = (void *)queues;
+	post_mortem_done = true;                /* (the GMU's log is not modelled) */
+	gpu_kept = core_runs = core_is_on = core_space_is_on = gmu_runs = cx_ours = true;
+	slumber_config = slumber_on = 1;
+	gpu_recover = 1;
+	*reg(GPUCC + GPUCC_CX_GDSCR) = GDSC_POWER_ON;
+	*reg(GPUCC + GPUCC_GX_GDSCR) = GDSC_POWER_ON;
+}
+
+/*
+ * An address the SMMU refused the core is no hang: said once, forgotten, and the core that has done everything goes to
+ * sleep as ever (left standing, it was taken for a stuck core and the GPU given up)
+ */
+static void
+a730_slumber_after_fault(void)
+{
+	const vm_offset_t fsr = SMMU + 0x10058;
+
+	a730_before_slumber();
+	CHECK(smmu.base + smmu_context(&core_space) + SMMU_CB_FSR == fsr, "the model's fault register is the core's");
+	CHECK(!gpu_fault_look() && gpu_faults == 0, "nothing refused: nothing said");
+	*reg(fsr) = 0x80000402;
+	CHECK(gpu_fault_look() && gpu_faults == 1 && (*reg(fsr) & SMMU_FSR_ALL) == 0, "a fault counted and forgotten: %#x", *reg(fsr));
+	CHECK(logged("THE SMMU REFUSED the 3D core") && logged("fault 1 in this run"), "and said: %s", log_text);
+	CHECK(!gpu_fault_look() && gpu_faults == 1, "once");
+	*reg(fsr) = 0x80000402;
+	CHECK(gpu_runtime_suspend() && slumber_asleep && !slumber_failed, "asleep after a fault: %s", log_text);
+	CHECK(gpu_faults == 2 && gpu_recoveries == 0, "the fault counted (%u), nothing recovered (%u)", gpu_faults, gpu_recoveries);
+	CHECK(written(gpu.base + RBBM_GBIF_HALT, 1, 0) < 0, "the core's bus not halted for good");
+}
+
+/* A suspend that fails (the core stuck, the GMU silent: kern.hakios.gpu_hang=3) takes the GPU down by force: not given up */
+static void
+a730_slumber_by_force(void)
+{
+	a730_before_slumber();
+	gmu_talks = true;
+	CHECK(hakios_gpu_hang_test(3) == 0 && slumber_test_stuck, "the next suspend is to find the core stuck");
+	CHECK(gpu_runtime_suspend(), "down all the same: %s", log_text);
+	CHECK(logged("does not answer") && logged("taken down by force"), "said: %s", log_text);
+	CHECK(slumber_asleep && !slumber_failed && !core_stuck && !gpu_forcing && !slumber_test_stuck, "asleep, for the next "
+	    "submission to wake");
+	CHECK(gpu_recoveries == 1 && gpu_recover_failures == 0, "counted as a recovery (%u, failed %u)", gpu_recoveries,
+	    gpu_recover_failures);
+	CHECK(!(*reg(GPUCC + GPUCC_CX_GDSCR) & GDSC_POWER_ON), "CX is off");
+}
+
+/* ... and with gpu_recover=0 it is given up, as it was */
+static void
+a730_slumber_given_up(void)
+{
+	a730_before_slumber();
+	gmu_talks = true;
+	gpu_recover = 0;
+	slumber_test_stuck = true;
+	CHECK(!gpu_runtime_suspend() && slumber_failed && !slumber_asleep, "given up: %s", log_text);
+	CHECK(logged("the GPU is given up") && gpu_recoveries == 0, "and said");
+}
+
 /*
  * A730 completion IRQ wakeups: completion wakes waiters, unexpected status masks and disables
  * while still waking waiters, panic quiesce masks without waking, and thread-context stop
@@ -693,6 +780,8 @@ main(int argc, char **argv)
 		{ "zap_header_short", zap_header_short }, { "display_probe_bounded", display_probe_bounded },
 		{ "a730_submission", a730_submission }, { "a730_hang_due", a730_hang_due },
 		{ "a730_forced_suspend", a730_forced_suspend }, { "a730_irq_wakeup", a730_irq_wakeup },
+		{ "a730_slumber_after_fault", a730_slumber_after_fault }, { "a730_slumber_by_force", a730_slumber_by_force },
+		{ "a730_slumber_given_up", a730_slumber_given_up },
 	};
 
 	if (argc < 2) {
