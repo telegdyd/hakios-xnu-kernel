@@ -56,6 +56,7 @@ void hakios_wifi_rx_ours(void);                                                 
 int hakios_gpu_sleep_now(void) __attribute__((weak));                                                   /* BoardGPU.cpp */
 uint32_t hakios_adsp_wake_intid(void) __attribute__((weak));
 extern "C" void hakios_slpi_awake(bool) __attribute__((weak));
+extern "C" void hakios_llcc_sleep(bool) __attribute__((weak));       /* llcc.c: the system cache off for the sleep */
 extern "C" void hakios_adsp_note_sleep(void) __attribute__((weak));
 extern "C" void hakios_mpss_note_sleep(void) __attribute__((weak));                                            /* mpss.c */                                            /* adsp.c */
 extern "C" void hakios_adsp_note_wake(bool by_dsp) __attribute__((weak));                                            /* adsp.c */
@@ -1390,7 +1391,13 @@ GenericARMPE::sleepKernel(void)
 	if (hakios_slpi_awake != NULL) {
 		hakios_slpi_awake(false);
 	}
+	if (hakios_llcc_sleep != NULL) {
+		hakios_llcc_sleep(true);
+	}
 	error = hakios_sleep_wait(seconds, &by, &ns, &pets);
+	if (hakios_llcc_sleep != NULL) {
+		hakios_llcc_sleep(false);
+	}
 	if (hakios_slpi_awake != NULL) {
 		hakios_slpi_awake(true);
 	}
