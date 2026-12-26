@@ -1878,6 +1878,7 @@ public:
 	uint32_t        fStatGPUFrames, fStatCPUFrames, fStatRefused[kRefusedKinds];
 	/* fb_flip */
 	bool            fFlipTried, fFlipPending;
+	bool            fFlipFlushed;           /* the flush of the flip that left fFlipSurfaceLeft is written: it can be seen taken */
 	int             fFlipShown;             /* the buffer the controller reads (-1: the panel's own memory) */
 	int             fFlipBefore;            /* while a flip is pending: the buffer it leaves, still read until then */
 	unsigned        fFlipPipeCount, fFlipBuffers;
@@ -5112,6 +5113,9 @@ IOMobileFramebuffer::flipCommit(int shown, uint64_t phys, uint32_t videoFlush)
 	__atomic_store_n(&gStillFrames, intfRead(INTF_FRAME_COUNT), __ATOMIC_SEQ_CST);
 	__asm__ volatile ("dsb sy" ::: "memory");
 	mdssWrite(ctl + CTL_FLUSH, fFlipFlush | videoFlush);
+	/* (read back: it is there before another processor is told that it is, see flipSurfacePoll()) */
+	(void) mdssRead(ctl + CTL_FLUSH);
+	__atomic_store_n(&fFlipFlushed, true, __ATOMIC_RELEASE);
 	fFlipWritten = mach_absolute_time();
 	stillMoved(kMovedFlip);         /* (a swap that waited for the GPU for longer than fb_still) */
 	fFlipWrittenLine = flipLine();
@@ -5245,6 +5249,7 @@ IOMobileFramebuffer::flipSurfaceSet(MiniIOSurface * s)
 		return;
 	}
 	IOLockLock(fFlipSurfaceLock);
+	__atomic_store_n(&fFlipFlushed, false, __ATOMIC_RELAXED);
 	drop = fFlipSurfaceLeft;        /* (none: a flip is written only once the one before is taken, or fb_flip goes off) */
 	fFlipSurfaceLeft = fFlipSurface;
 	fFlipSurface = s;
@@ -5272,6 +5277,9 @@ IOMobileFramebuffer::flipSurfaceTaken(void)
  * From a GPU submission waiting for a surface the display may fetch (BoardGPU.cpp, shownReading): the one the last flip
  * left, let go if its flush is seen taken -- the presenter itself looks only at its next frame, which may be the very one
  * the submission draws. Never while the panel sleeps (its registers may be off): that surface went as it went to sleep.
+ * Nor before that flush is written (fFlipFlushed): the surface is left a moment earlier, with the flush before still seen
+ * taken, and one let go then was drawn into for a whole refresh while the display read it -- a compressed frame it could
+ * not read (fb_ubwc_watch, 26 December: some microseconds, once in thousands of frames).
  */
 void
 IOMobileFramebuffer::flipSurfacePoll(void)
@@ -5282,7 +5290,8 @@ IOMobileFramebuffer::flipSurfacePoll(void)
 		return;
 	}
 	IOLockLock(fFlipSurfaceLock);
-	if (fFlipSurfaceLeft != NULL && !gPanelAsleep && (mdssRead(kDPUCTLs[FLIP_CTL] + CTL_FLUSH) & fFlipFlush) == 0) {
+	if (fFlipSurfaceLeft != NULL && __atomic_load_n(&fFlipFlushed, __ATOMIC_ACQUIRE) && !gPanelAsleep &&
+	    (mdssRead(kDPUCTLs[FLIP_CTL] + CTL_FLUSH) & fFlipFlush) == 0) {
 		drop = fFlipSurfaceLeft;
 		fFlipSurfaceLeft = NULL;
 	}
