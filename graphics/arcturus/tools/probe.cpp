@@ -5340,6 +5340,199 @@ static void drawSuite(Gpu& gpu, std::shared_ptr<CommandQueue>& queue, uint64_t c
     // a band, a box off the corner (the bins starting at the pass's area, not at 0,0), two boxes far apart; each the same
     // with the tiles unconditional. A pass that differs only when conditional names the visibility as wrong; the rows
     // that differ, and the VSC_STATE words the binning pass left (and the A7XX's copy for CP_MEM_TO_OC_MEM), say how.
+    // 9pg. what the size of the entries the GPU's memory is in costs, and the SMMU's read-ahead of them (kern.hakios.
+    // gpu_big_pages, gpu_smmu_actlr: both taken over as the GPU wakes, so each setting waits for it to have slept). Eight
+    // full-screen blended draws of four pictures of the screen's size, in sysmem and GMEM, and tex_col16's sixteen reads down
+    // a column; once with memory as it comes and once with buffers in one piece. Named only: it takes half a minute.
+    if (!gSections.empty() && section("9pg")) {
+        auto told = [](const char* name, uint32_t v) { return sysctlbyname(name, nullptr, nullptr, &v, sizeof v) == 0; };
+        auto asked = [](const char* name) {
+            uint32_t v = 0;
+            size_t size = sizeof v;
+            return sysctlbyname(name, &v, &size, nullptr, 0) == 0 ? v : ~0u;
+        };
+        auto state = [] {
+            char line[320] = {0};
+            size_t size = sizeof line - 1;
+            if (sysctlbyname("kern.hakios.gpu_pages_state", line, &size, nullptr, 0) != 0) return std::string("no state");
+            line[strcspn(line, "\n")] = 0;
+            return std::string(line);
+        };
+        const uint32_t bigWas = asked("kern.hakios.gpu_big_pages"), aheadWas = asked("kern.hakios.gpu_smmu_actlr");
+        struct Set { std::shared_ptr<Texture> target, from[4], column; std::shared_ptr<Buffer> sums; } sets[2];
+        std::string pwhy;
+        bool made = bigWas != ~0u;
+        // (`more` rows, so that no buffer is one kept from another set: the kernel gives those again, entered as they were)
+        auto makeSet = [&](Set& set, uint32_t big, uint32_t more = 0) {
+            bool made = told("kern.hakios.gpu_big_pages", big);
+            TextureDesc d;
+            d.format = PixelFormat::kBGRA8Unorm;
+            d.width = 1080;
+            d.height = 2412 + more;
+            d.usage = kTextureUsageRead | kTextureUsageRenderTarget;
+            set.target = Texture::make(gpu, d, &pwhy);
+            made = made && set.target != nullptr;
+            for (int i = 0; i < 4 && made; i++) {
+                set.from[i] = Texture::make(gpu, d, &pwhy);
+                made = set.from[i] != nullptr;
+                if (!made) break;
+                auto* px = static_cast<uint32_t*>(set.from[i]->contents());
+                for (size_t k = 0; k < set.from[i]->buffer()->length() / 4; k++) px[k] = uint32_t(k * 2654435761u + uint32_t(i)) ^ uint32_t(k >> 9);
+            }
+            d.format = PixelFormat::kR32Float;
+            d.width = 1125;
+            d.height = 2436 + 128 + more;
+            d.usage = kTextureUsageRead;
+            set.column = Texture::make(gpu, d, &pwhy);
+            set.sums = newBuffer(gpu, 4 * 1125 * (2436 + more), &pwhy);
+            return made && set.column != nullptr && set.sums != nullptr;
+        };
+        made = made && makeSet(sets[0], bigWas & ~4u) && makeSet(sets[1], bigWas | 4);
+        (void)told("kern.hakios.gpu_big_pages", bigWas);
+        auto col = compileAir(kernels::tex_col16_bc, kernels::tex_col16_bc_size, &pwhy, {}, chip);
+        Sampler smp;
+        if (!made || col == nullptr || !makeSampler(SamplerDesc{}, &smp, &pwhy)) {
+            report(false, "9pg: the pictures, the program or the switches: " + pwhy);
+        } else {
+            Program over{pick(kernels::tri_color_vs_air, kernels::a730_tri_color_vs_air), pick(kernels::tri_tex_fs_air, kernels::a730_tri_tex_fs_air), Linkage{}, "tri_tex"};
+            over.blend = ColorBlend{true, 0, 0, 4, 5, 1, 5, 0xf};
+            const Viewport whole{0, 0, 1080, 2412, 0, 1};
+            // one pass, microseconds of the GPU's; -1: it did not draw
+            auto once = [&](const Set& s, bool gm) {
+                auto c = queue->commandBuffer();
+                c->setGmem(gm);
+                c->setProfile(true);
+                RenderPass rp;
+                rp.color0 = s.target.get();
+                rp.load = LoadAction::kClear;
+                bool ok = true;
+                for (int i = 0; i < 8 && ok; i++) {
+                    Bindings b;
+                    b.textures = {s.from[i % 4].get()};
+                    b.samplers = {&smp};
+                    ok = c->draw(over, rp, drawOf(0, 6, whole), Bindings{}, b);
+                }
+                if (!ok) return -1.0;
+                c->commit();
+                c->waitUntilCompleted();
+                return completed(*c) ? gpuUs(*c) : -1.0;
+            };
+            auto columns = [&](const Set& s) {
+                Bindings b;
+                b.buffers = {Binding{s.sums.get(), 0}};
+                b.textures = {s.column.get()};
+                const uint32_t groups[3] = {1125 / 9, 2436 / 4, 1}, local[3] = {9, 4, 1};
+                auto c = queue->commandBuffer();
+                if (!c->dispatch(col->kernel, groups, local, b)) return -1.0;
+                c->commit();
+                c->waitUntilCompleted();
+                return completed(*c) ? double(c->gpuNanoseconds()) / 1000 : -1.0;
+            };
+            auto middle = [](std::vector<double> v) {
+                std::sort(v.begin(), v.end());
+                return v[v.size() / 2];
+            };
+            auto now = [] { return double(clock_gettime_nsec_np(CLOCK_UPTIME_RAW)) / 1e6; };
+            // the memory and the GPU take a while to come up to speed after a sleep: nothing counts before they have
+            auto settle = [&](uint32_t big, uint32_t ahead) {
+                (void)told("kern.hakios.gpu_big_pages", big);
+                (void)told("kern.hakios.gpu_smmu_actlr", ahead);
+                usleep(2300000);
+                for (const double from = now(); now() - from < 700;) (void)once(sets[0], true);
+            };
+            usleep(2300000);
+            std::string line;
+            const double woke = now();
+            for (double last = -100; now() - woke < 900;) {
+                const double at = now() - woke, us = once(sets[0], true);
+                if (at - last < 40) continue;
+                line += " " + std::to_string(int(at)) + ":" + std::to_string(int(us));
+                last = at;
+            }
+            std::printf("probe: 9pg after a wake, ms:us of a GMEM pass:%s\n", line.c_str());
+            // the two sets in turns, so that neither always comes first
+            auto compare = [&](Set* two, int count, double us[][3]) {
+                std::vector<double> all[2][3];
+                for (int rep = 0; rep < 14; rep++) {
+                    const int k = count == 1 ? 0 : (rep ^ rep >> 1) & 1;
+                    all[k][0].push_back(once(two[k], false));
+                    all[k][1].push_back(once(two[k], true));
+                    all[k][2].push_back(columns(two[k]));
+                }
+                for (int k = 0; k < count; k++)
+                    for (int m = 0; m < 3; m++) us[k][m] = *std::min_element(all[k][m].begin(), all[k][m].end()) < 0 ? -1.0 : middle(all[k][m]);
+            };
+            std::vector<uint8_t> first;
+            bool same = true, ran = true;
+            const struct { uint32_t big, ahead; } settings[] = {{0, 0}, {3, 0}, {0, ~0u}, {3, ~0u}};
+            const int turns = gSections.size() == 1 ? 8 : 0;    // (9pp, 9ps: those alone)
+            for (int turn = 0; turn < turns && ran; turn++) {
+                const auto& s = settings[turn < 4 ? turn : 7 - turn];
+                settle(s.big, s.ahead);
+                double us[2][3];
+                compare(sets, 2, us);
+                for (int one = 0; one < 2; one++) {
+                    std::vector<uint8_t> got = textureBo(*sets[one].target);
+                    if (first.empty()) first = got;
+                    same = same && got == first;
+                    ran = ran && us[one][0] > 0 && us[one][1] > 0 && us[one][2] > 0;
+                }
+                std::printf("probe: 9pg big %u ahead %-3s | as it comes: sysmem %.0f, GMEM %.0f, columns %.0f us | in one piece: %.0f, %.0f, %.0f us\n", s.big,
+                            s.ahead ? "on" : "off", us[0][0], us[0][1], us[0][2], us[1][0], us[1][1], us[1][2]);
+                std::fflush(stdout);
+            }
+            report(ran && same, "9pg: every setting draws the same picture");
+            // how big the pieces have to be (0: memory as it comes)
+            // is it the pieces at all: several sets of each kind, the same in all but where they lie
+            if (section("9ps")) {
+                Set many[8];
+                for (int k = 0; k < 8; k++) {
+                    // 0-2 one piece, 3-4 as it comes, 5 one piece with 16 rows more, 6 and 7 one piece again
+                    const bool one = k != 3 && k != 4;
+                    if (!makeSet(many[k], one ? 7 : 3, k == 5 ? 16 : 0)) {
+                        report(false, "9ps: " + pwhy);
+                        break;
+                    }
+                }
+                settle(3, ~0u);
+                for (int round = 0; round < 2; round++)
+                    for (int k = -2; k < 8; k++) {
+                        Set& s = k < 0 ? sets[k + 2] : many[k];
+                        double us[1][3];
+                        compare(&s, 1, us);
+                        std::string at;
+                        for (const Texture* t : {s.target.get(), s.from[0].get(), s.from[1].get(), s.from[2].get(), s.from[3].get()}) {
+                            char hex[24];
+                            snprintf(hex, sizeof hex, " %llx", (unsigned long long)t->buffer()->gpuAddress());
+                            at += hex;
+                        }
+                        std::printf("probe: 9ps set %d %s: sysmem %.0f, GMEM %.0f, columns %.0f us; at%s\n", k, k == -2 || k == 3 || k == 4 ? "as it comes" : "one piece  ", us[0][0], us[0][1],
+                                    us[0][2], at.c_str());
+                        std::fflush(stdout);
+                    }
+            }
+            if (section("9pp")) {
+                uint32_t more = 0;
+                for (const uint32_t piece : {21u, 20u, 18u, 17u, 16u, 0u}) {
+                    Set s;
+                    if (!makeSet(s, piece ? 7 | piece << 8 : 3, more += 16)) {
+                        report(false, "9pg: pieces: " + pwhy);
+                        break;
+                    }
+                    double us[2][1][3];
+                    for (int k = 0; k < 2; k++) {
+                        settle(k ? 3 : 0, k ? ~0u : 0);
+                        compare(&s, 1, us[k]);
+                    }
+                    std::printf("probe: 9pg pieces of %5u KB | entries of 4K, no read-ahead: sysmem %.0f, GMEM %.0f, columns %.0f us | biggest entries and read-ahead: %.0f, %.0f, %.0f us\n",
+                                piece ? (1u << piece) >> 10 : 0, us[0][0][0], us[0][0][1], us[0][0][2], us[1][0][0], us[1][0][1], us[1][0][2]);
+                    std::fflush(stdout);
+                }
+            }
+        }
+        (void)told("kern.hakios.gpu_big_pages", bigWas);
+        (void)told("kern.hakios.gpu_smmu_actlr", aheadWas);
+    }
     if (section("9cond")) {
         const Program over{pick(kernels::tri_flat_vs_air, kernels::a730_tri_flat_vs_air), pick(kernels::tri_cflat_fs_air, kernels::a730_tri_cflat_fs_air), Linkage{}, "tri_cflat"};
         Program blended = over;
