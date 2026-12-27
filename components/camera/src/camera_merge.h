@@ -38,8 +38,8 @@ void merge_crisp(const struct hakios_camera_frame *f, const uint8_t *raw, uint8_
 /*
  * Light that raw has cut off at white, from a frame of ratio times less exposure (the same shape; laid over raw first), and
  * the whole range brought under white again: what is below 0.4 of it is as it was, the rest is drawn together by the light
- * around it, so that its detail stays. wb: the white balance to come. The brightest there was, 1 being raw's white; up to
- * 1.02, or 0 (no memory), raw is as it was.
+ * around it, so that its detail stays. Light too bright for that frame too is white, or as the colours not cut off say. wb: the
+ * white balance to come. The brightest there was, 1 being raw's white; up to 1.02, or 0 (no memory), raw is as it was.
  */
 float merge_highlights(const struct hakios_camera_frame *f, uint8_t *raw, const uint8_t *dark, float ratio, const float wb[3],
     merge_each each);

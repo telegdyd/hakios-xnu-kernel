@@ -1465,6 +1465,32 @@ bright_grey(void *context, size_t y)
 }
 
 /*
+ * A cell of light that the dark frame has cut off as well, by how much each value is (cut, 0 to 1): it was at least as bright as
+ * that. Taken for what it was, the white balance made pink of it, red and blue being given more than green. Red and blue are
+ * as bright as the brightest there, and green as the two are; what is not cut off stays, so a red lamp is still red.
+ */
+static void
+bright_beyond(const struct bright *t, float v[4], const float cut[4])
+{
+	float top = 0, beside = 0;
+
+	for (int i = 0; i < 4; i++) {
+		top = fmaxf(top, v[i] * t->wb[t->colour[i]]);
+	}
+	for (int i = 0; i < 4; i++) {
+		if (t->colour[i] != 1) {
+			v[i] += cut[i] * (top / t->wb[t->colour[i]] - v[i]);
+			beside += v[i] * t->wb[t->colour[i]] / 2;
+		}
+	}
+	for (int i = 0; i < 4; i++) {
+		if (t->colour[i] == 1) {
+			v[i] += cut[i] * fmaxf(0, beside / t->wb[1] - v[i]);
+		}
+	}
+}
+
+/*
  * One row of cells with the dark frame's light where the picture has none left to give: v, four values to a cell, 1 at the
  * picture's white; peak, the brightest of a cell once the white balance is on it (what the processor would cut off).
  */
@@ -1501,8 +1527,16 @@ bright_cells(const struct bright *t, int y, float (*v)[4], float *peak)
 				unpack(t->dark + (size_t)(from * 2 + 1) * m->f->stride, m->w * 2, dark[1]);
 			}
 			const uint16_t other[4] = { dark[0][2 * at], dark[0][2 * at + 1], dark[1][2 * at], dark[1][2 * at + 1] };
+			float cut[4], any = 0;
 			for (int i = 0; i < 4; i++) {
-				v[x][i] += share * ((other[i] - black) * t->ratio / t->white - v[x][i]);
+				const float is = (other[i] - black) / t->white, over = fminf(1, fmaxf(0, (is - 0.9f) / 0.08f));
+
+				v[x][i] += share * (is * t->ratio - v[x][i]);
+				cut[i] = share * over * over * (3 - 2 * over);
+				any = fmaxf(any, cut[i]);
+			}
+			if (any > 0) {
+				bright_beyond(t, v[x], cut);
 			}
 		}
 		peak[x] = 1.0f / 64;

@@ -674,6 +674,87 @@ scenario_highlights(void)
 	free(was);
 }
 
+static int
+raw10_at(const uint8_t *raw, uint32_t stride, int x, int y)
+{
+	const uint8_t *g = raw + (size_t)y * stride + x / 4 * 5;
+
+	return g[x & 3] << 2 | (g[4] >> (2 * (x & 3)) & 3);
+}
+
+/* four lamps in a dim room, in the light they send: red, green and blue, 1 being what cuts green off in the picture */
+static const struct lamp {
+	const char *what;
+	int x;                          /* in cells, 40 wide */
+	float light[3];
+} lamps[] = {
+	{ "far brighter than the darker frame can tell", 60, { 12, 12, 12 } },
+	{ "somewhat brighter than it can tell", 160, { 6, 6, 6 } },
+	{ "within what it can tell", 260, { 3, 3, 3 } },
+	{ "red, brighter than it can tell", 360, { 20, 0.6f, 0.4f } },
+};
+static const float lamp_wb[3] = { 1.87f, 1, 2.27f };
+
+static void
+lamp_frame(uint8_t *raw, float exposure)
+{
+	static const int colour[4] = { 2, 1, 1, 0 };            /* BGGR */
+
+	memset(raw, 0, (size_t)(MW / 4 * 5) * MH);
+	for (int y = 0; y < MH; y++) {
+		for (int x = 0; x < MW; x++) {
+			const int c = colour[(y & 1) * 2 + (x & 1)];
+			float light = 0.15f;
+
+			for (size_t i = 0; i < sizeof(lamps) / sizeof(lamps[0]); i++) {
+				if (x / 2 >= lamps[i].x && x / 2 < lamps[i].x + 40 && y / 2 >= 100 && y / 2 < 140) {
+					light = lamps[i].light[c];
+				}
+			}
+			const float v = 64 + 959 * exposure * light / lamp_wb[c] + 0.5f;
+			const int q = v > 1023 ? 1023 : (int)v;
+			uint8_t *g = raw + (size_t)y * (MW / 4 * 5) + x / 4 * 5;
+
+			g[x & 3] = (uint8_t)(q >> 2);
+			g[4] |= (uint8_t)((q & 3) << (2 * (x & 3)));
+		}
+	}
+}
+
+/* a lamp too bright for the darker frame too is white, not the colour that the white balance makes of the sensor's white */
+static void
+scenario_glare(void)
+{
+	const struct hakios_camera_frame f = { .width = MW, .height = MH, .stride = MW / 4 * 5, .format = 1, .black = 64, .bayer = 3 };
+	uint8_t *raw = malloc((size_t)f.stride * MH), *dark = malloc((size_t)f.stride * MH);
+
+	lamp_frame(raw, 1);
+	lamp_frame(dark, 0.25f);
+	CHECK(merge_highlights(&f, raw, dark, 4, lamp_wb, one_by_one) > 2, "there is light above white");
+	for (size_t i = 0; i < sizeof(lamps) / sizeof(lamps[0]); i++) {
+		float sum[3] = { 0, 0, 0 };
+
+		for (int y = 210; y < 270; y += 2) {
+			for (int x = 2 * lamps[i].x + 10; x < 2 * lamps[i].x + 70; x += 2) {
+				const float n = 900 * 959;
+				sum[2] += (float)(raw10_at(raw, f.stride, x, y) - 64) * lamp_wb[2] / n;
+				sum[1] += (float)(raw10_at(raw, f.stride, x + 1, y) + raw10_at(raw, f.stride, x, y + 1) - 128) / 2 / n;
+				sum[0] += (float)(raw10_at(raw, f.stride, x + 1, y + 1) - 64) * lamp_wb[0] / n;
+			}
+		}
+		if (lamps[i].light[1] == lamps[i].light[0]) {
+			CHECK(fabsf(sum[0] / sum[1] - 1) < 0.03f && fabsf(sum[2] / sum[1] - 1) < 0.03f, "a white lamp, %s: red %.2f, green %.2f, blue %.2f",
+			    lamps[i].what, sum[0], sum[1], sum[2]);
+			CHECK(sum[1] > 0.6f && sum[1] < 1.01f, "a white lamp, %s: at %.2f of white", lamps[i].what, sum[1]);
+		} else {
+			CHECK(sum[1] < 0.35f * sum[0] && sum[2] < 0.35f * sum[0], "a lamp, %s: red %.2f, green %.2f, blue %.2f", lamps[i].what, sum[0],
+			    sum[1], sum[2]);
+		}
+	}
+	free(raw);
+	free(dark);
+}
+
 /* ---- a finer picture of the middle of several frames */
 
 /* light at a place of the sensor, in pixels: soft detail, and faint stripes that come every three of them */
@@ -700,14 +781,6 @@ stripes_frame(uint8_t *raw, float dx, float dy, float noise)
 			}
 		}
 	}
-}
-
-static int
-raw10_at(const uint8_t *raw, uint32_t stride, int x, int y)
-{
-	const uint8_t *g = raw + (size_t)y * stride + x / 4 * 5;
-
-	return g[x & 3] << 2 | (g[4] >> (2 * (x & 3)) & 3);
 }
 
 /*
@@ -895,6 +968,7 @@ main(int argc, char **argv)
 		{ "white_balance", scenario_white_balance },
 		{ "preview_sharpness", scenario_preview_sharpness },
 		{ "merge", scenario_merge },
+		{ "glare", scenario_glare },
 		{ "finer", scenario_finer },
 		{ "crisp", scenario_crisp },
 		{ "shading_part", scenario_shading_part },
