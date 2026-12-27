@@ -830,6 +830,13 @@ hakios_pcie_drv_cx_ready(void)
 {
 	return os_atomic_load(&drv_cx_ready, acquire);
 }
+/* ms the DSP has had the link, the system's sleeps not counted (mach_absolute_time() stands still in them); 0: it has not */
+unsigned hakios_pcie_drv_age_ms(void);
+unsigned
+hakios_pcie_drv_age_ms(void)
+{
+	return hakios_pcie_drv_cx_ready() ? (unsigned)((now_ns() - asleep_since) / 1000000ull) : 0;
+}
 static unsigned drv_errors, drv_last_error, drv_pm_mode;
 static unsigned drv_gdsc_off;
 SYSCTL_DECL(_kern_hakios);

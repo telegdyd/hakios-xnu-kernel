@@ -102,6 +102,7 @@ hakios_pcie_drv_cx_ready(void)
 {
 	return false;
 }
+extern unsigned hakios_pcie_drv_age_ms(void) __attribute__((weak));     /* pcie.c */
 extern bool hakios_aop_message(const char *text) __attribute__((weak));
 extern bool hakios_battery_get(int *soc, int *present, int *charger) __attribute__((weak));
 extern bool hakios_battery_power(int *ma, int *mv, int *charger) __attribute__((weak));
@@ -1300,24 +1301,38 @@ hakios_rpmh_llcc_down(void)
  * audio DSP, which takes it down once it has been idle in L1ss 5 ms (ENABLE_L1SS_SLEEP), its pipe and AXI clocks
  * stopping. Power round 4: every sleep off the cable that began before they stopped (4 of 9) had no AOSS sleep, no DDR
  * low power and no CX collapse at all, the DSP and the modem asleep 93..99 % of it; every one that began after had them
- * (5 of 9). On Android the hand-off is done in the devices' suspend, well before the last processor goes down. Waits up
- * to max_ms for both to stop: the ms it took, -1 still running then, -2 nothing to wait for (no hand-off, no GCC).
+ * (5 of 9). On Android the hand-off is done in the devices' suspend, well before the last processor goes down.
+ *
+ * And until the DSP has had the link age_ms: the radio, asked to doze, wakes the link once more for some 30 ms, 80 to 960 ms
+ * after the hand-off (its firmware done with going to sleep). When that came in a sleep whose SoC was not down yet, the AOSS
+ * did not sleep until the system woke, 752 s in one case, with no CX or DDR vote of anyone's; looks and pauses of the
+ * processor in between did not free it. 2026-12-27, sleeps begun right at the hand-off: some 9 of 10 so; after 300 ms 2 of
+ * 4, 600 ms 1 of 6, 1000 ms and more 0 of 11.
+ *
+ * Waits up to max_ms for the clocks and age_ms more, for a radio woken meanwhile too, which dozes again: the ms it took,
+ * -1 the clocks still running then, -2 nothing to wait for (no hand-off, no GCC).
  */
-int hakios_soc_pcie0_settle(unsigned max_ms);
+int hakios_soc_pcie0_settle(unsigned max_ms, unsigned age_ms);
 int
-hakios_soc_pcie0_settle(unsigned max_ms)
+hakios_soc_pcie0_settle(unsigned max_ms, unsigned age_ms)
 {
+	uint64_t start = mach_absolute_time(), ns;
+
 	if (arc_gcc == 0 || hakios_pcie_drv_cx_ready == NULL || !hakios_pcie_drv_cx_ready()) {
 		return -2;
 	}
-	for (unsigned ms = 0;; ms += 2) {
-		if ((rd(arc_gcc + ARC_PCIE0_PIPE_CLK) & (1u << 31)) && (rd(arc_gcc + ARC_PCIE0_AXI_CLK) & (1u << 31))) {
-			return (int)ms;
+	for (;;) {
+		bool stopped = hakios_pcie_drv_cx_ready() && (rd(arc_gcc + ARC_PCIE0_PIPE_CLK) & (1u << 31)) &&
+		    (rd(arc_gcc + ARC_PCIE0_AXI_CLK) & (1u << 31));
+		bool aged = hakios_pcie_drv_age_ms == NULL || hakios_pcie_drv_age_ms() >= age_ms;
+		unsigned ms;
+
+		absolutetime_to_nanoseconds(mach_absolute_time() - start, &ns);
+		ms = (unsigned)(ns / NSEC_PER_MSEC);
+		if ((stopped && aged) || ms >= max_ms + age_ms) {
+			return stopped ? (int)ms : -1;
 		}
-		if (ms >= max_ms) {
-			return -1;
-		}
-		delay_for_interval(2, NSEC_PER_MSEC);
+		delay_for_interval(aged ? 2 : 10, NSEC_PER_MSEC);
 	}
 }
 
@@ -2205,6 +2220,8 @@ static struct {
 	uint64_t ticks;
 } ss_subsys_start[SS_SUBSYS];
 
+static uint64_t ss_subsys_woke[SS_SUBSYS], ss_subsys_began;     /* as read last: when it woke; when the system's sleep began */
+
 static bool
 ss_subsys_read(unsigned i, uint32_t *count, uint64_t *ticks, bool *asleep)
 {
@@ -2229,6 +2246,7 @@ ss_subsys_read(unsigned i, uint32_t *count, uint64_t *ticks, bool *asleep)
 		}
 	}
 	*count = r.count;
+	ss_subsys_woke[i] = r.exited;
 	*asleep = r.entered > r.exited;
 	*ticks = r.accumulated + (*asleep ? __builtin_arm_rsr64("CNTVCT_EL0") - r.entered : 0);
 	return true;
@@ -2271,6 +2289,7 @@ hakios_soc_subsys_sleep(bool start, char *buf, size_t size)
 			ss_subsys_start[i].known = ss_subsys_read(i, &ss_subsys_start[i].count, &ss_subsys_start[i].ticks,
 			    &ss_subsys_start[i].asleep);
 		}
+		ss_subsys_began = __builtin_arm_rsr64("CNTVCT_EL0");
 		return 0;
 	}
 	for (unsigned i = 0; i < SS_SUBSYS && n >= 0 && (size_t)n < size; i++) {
@@ -2282,9 +2301,11 @@ hakios_soc_subsys_sleep(bool start, char *buf, size_t size)
 			n += snprintf(buf + n, size - (size_t)n, "%s%s: no record", n ? "; " : "", ss_subsys[i].name);
 			continue;
 		}
-		n += snprintf(buf + n, size - (size_t)n, "%s%s slept %llu ms (%u times; asleep at the start %u, at the end %u)",
-		    n ? "; " : "", ss_subsys[i].name, (ticks - ss_subsys_start[i].ticks) / 19200, count - ss_subsys_start[i].count,
-		    ss_subsys_start[i].asleep, asleep);
+		/* (last woke, in ms from the sleep's begin: the Wi-Fi link wanted by its radio; hakios_soc_pcie0_settle()) */
+		n += snprintf(buf + n, size - (size_t)n, "%s%s slept %llu ms (%u times; asleep at the start %u, at the end %u; last "
+		    "woke at %lld ms)", n ? "; " : "", ss_subsys[i].name, (ticks - ss_subsys_start[i].ticks) / 19200,
+		    count - ss_subsys_start[i].count, ss_subsys_start[i].asleep, asleep,
+		    (int64_t)(ss_subsys_woke[i] - ss_subsys_began) / 19200);
 	}
 	return n < 0 ? 0 : MIN((size_t)n, size - 1);
 }

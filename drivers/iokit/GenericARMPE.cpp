@@ -49,7 +49,7 @@ int lx_doze_for_sleep(unsigned ms);                                             
 void lx_doze_sleep_over(void);
 void lx_doze_slept(unsigned long long ns) __attribute__((weak));                                        /* lx_80211.c */
 unsigned lx_rx_ours_ms(void) __attribute__((weak));                                                     /* lx_80211.c */
-int hakios_soc_pcie0_settle(unsigned max_ms) __attribute__((weak));                                     /* soc_sleep.c */
+int hakios_soc_pcie0_settle(unsigned maxMs, unsigned ageMs) __attribute__((weak));                      /* soc_sleep.c */
 size_t hakios_soc_lpm_mon_raw(char *buf, size_t size) __attribute__((weak));                            /* soc_sleep.c */
 size_t hakios_sleep_deep_one(char *buf, size_t size) __attribute__((weak));                             /* psci_idle.c */
 void hakios_wifi_rx_ours(void);                                                                         /* lx.c's lx_os_rx_ours() */
@@ -1046,8 +1046,11 @@ SYSCTL_UINT(_kern_hakios, OID_AUTO, sleep_lpis, CTLFLAG_RW | CTLFLAG_LOCKED, &gS
  * for every frame); power round 1: one lasted 141 s, deaf, until the cable came back. 0: no retry.
  */
 static uint32_t gSleepWifiRetry = 10;
-/* kern.hakios.sleep_pcie_settle_ms: how long a sleep waits for PCIe0's clocks to stop once the radio dozes (soc_sleep.c) */
-static uint32_t gSleepPcieSettleMs = 1000;
+/* kern.hakios.sleep_pcie_settle_ms: how long a sleep waits for PCIe0's clocks to stop once the radio dozes, and _age_ms: how
+ * long the audio DSP must have had the link before a sleep begins (soc_sleep.c: hakios_soc_pcie0_settle()) */
+static uint32_t gSleepPcieSettleMs = 1000, gSleepPcieAgeMs = 1000;
+SYSCTL_UINT(_kern_hakios, OID_AUTO, sleep_pcie_age_ms, CTLFLAG_RW | CTLFLAG_LOCKED, &gSleepPcieAgeMs, 0,
+    "ms the audio DSP must have had the Wi-Fi link before a sleep begins (the radio wants it once more on its way to sleep)");
 SYSCTL_UINT(_kern_hakios, OID_AUTO, sleep_pcie_settle_ms, CTLFLAG_RW | CTLFLAG_LOCKED, &gSleepPcieSettleMs, 0,
     "ms a sleep waits for PCIe0's clocks to stop (the audio DSP done taking the Wi-Fi link down) before it begins; 0: none");
 /*
@@ -1317,19 +1320,19 @@ GenericARMPE::sleepKernel(void)
 		return;
 	}
 	hakios_sleep_keep_lpis(gSleeps.wifi_doze == 2 && gSleepLpis != 0);  /* (a dozing radio calls by MSI: a wake source) */
-	/* (storage last: what the radio and the GPU did may have written; its domain on keeps CX up the whole sleep) */
-	gSleeps.ufs = hakios_ufs_sleep_prepare != NULL ? hakios_ufs_sleep_prepare(1500, &gSleeps.ufs_why) : -1;
-	gSleeps.lpis_kept = gSleeps.wifi_doze == 2 && gSleepLpis != 0;
 	if (gSleeps.wifi_doze == 2) {
 		gSleeps.wifi_dozed++;
-		/* (the Wi-Fi link handed to the audio DSP: its clocks stopped first, soc_sleep.c says why) */
+		/* (the Wi-Fi link handed to the audio DSP: soc_sleep.c says what is waited for) */
 		if (hakios_soc_pcie0_settle != NULL && gSleepPcieSettleMs != 0) {
-			settle = hakios_soc_pcie0_settle(gSleepPcieSettleMs);
+			settle = hakios_soc_pcie0_settle(gSleepPcieSettleMs, gSleepPcieAgeMs);
 			gSleeps.settle_n += settle >= 0;
 			gSleeps.settle_late += settle == -1;
 			gSleeps.settle_ms += settle > 0 ? (uint32_t) settle : 0;
 		}
 	}
+	/* (storage last: the radio, the GPU and what ran in the wait may have written; its domain on keeps CX up the whole sleep) */
+	gSleeps.ufs = hakios_ufs_sleep_prepare != NULL ? hakios_ufs_sleep_prepare(1500, &gSleeps.ufs_why) : -1;
+	gSleeps.lpis_kept = gSleeps.wifi_doze == 2 && gSleepLpis != 0;
 	if (!test && gSleepWifiRetry != 0 && (gSleeps.wifi_doze == 0 || gSleeps.wifi_doze == 1) &&
 	    (seconds == 0 || seconds > gSleepWifiRetry)) {
 		/* (joined, awake: back soon, dark, to sleep again with it dozing; the alarm stays for the next sleep) */

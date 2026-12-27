@@ -43,6 +43,7 @@ int hakios_pcie_try_write32(volatile void *va, unsigned value);
  * serializes both with up/down. While asleep config access and the bar accessors fail (ENXIO), never touch it. */
 int hakios_pcie_sleep(_Bool fast_mhi);
 _Bool hakios_pcie_drv_cx_ready(void);
+unsigned hakios_pcie_drv_age_ms(void);
 int hakios_pcie_wake(void);
 int hakios_pcie_l1_hold(unsigned *saved);
 int hakios_pcie_l1_restore(unsigned saved);
