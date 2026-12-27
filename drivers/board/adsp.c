@@ -3449,6 +3449,83 @@ battmgr_unplug_round(uint32_t percent_hundredths)
 	return true;
 }
 
+/*
+ * What the battery gives while the system sleeps, in seconds instead of an hour of standby: the gauge's current is a
+ * reading of its last second or so, and the one asked for right after a wake is still the sleep's.
+ * kern.hakios.sleep_draw_looks=N (1; at most 8) looks N times, 250 ms apart, to see how long that holds.
+ */
+#define SLEEP_DRAW_LEAST_MS     5000            /* a shorter sleep's reading has the time awake before it in it */
+#define SLEEP_DRAW_LOOKS_MOST   8
+static struct {
+	volatile uint32_t slept_ms;             /* a sleep just over, not looked at yet; 0: none */
+	uint64_t woke_us;
+	uint32_t sleeps;                        /* looked at so far, and their first readings, in the gauge's mA */
+	int64_t sum_ma;
+	int least_ma, most_ma;
+	char line[160];
+} sleep_draw;
+static uint32_t sleep_draw_looks = 1;
+
+SYSCTL_UINT(_kern_hakios, OID_AUTO, sleep_draw_looks, CTLFLAG_RW | CTLFLAG_LOCKED, &sleep_draw_looks, 0,
+    "how many times the battery's current is read after a sleep, 250 ms apart (1-8)");
+SYSCTL_STRING(_kern_hakios, OID_AUTO, sleep_draw, CTLFLAG_RD | CTLFLAG_LOCKED, sleep_draw.line, 0,
+    "what the battery gave in the system's sleeps of 5 s and more, by the gauge's current right after each");
+
+void hakios_battmgr_woke(uint64_t slept_ms);
+void
+hakios_battmgr_woke(uint64_t slept_ms)
+{
+	if (!battmgr.runs || slept_ms < SLEEP_DRAW_LEAST_MS) {
+		return;
+	}
+	sleep_draw.woke_us = now_us();
+	os_atomic_store(&sleep_draw.slept_ms, slept_ms > UINT32_MAX ? UINT32_MAX : (uint32_t)slept_ms, release);
+	battmgr.kick = true;
+	thread_wakeup((event_t)&battmgr.wanted);
+}
+
+/* On battmgr_thread, before the round a wake asks for. */
+static void
+sleep_draw_look(void)
+{
+	uint32_t slept = os_atomic_load(&sleep_draw.slept_ms, acquire), looks = sleep_draw_looks, volt = 0;
+	char line[240];
+	int n = 0;
+
+	if (slept == 0) {
+		return;
+	}
+	os_atomic_store(&sleep_draw.slept_ms, 0, relaxed);
+	looks = looks < 1 ? 1 : looks > SLEEP_DRAW_LOOKS_MOST ? SLEEP_DRAW_LOOKS_MOST : looks;
+	for (uint32_t i = 0; i < looks && n >= 0 && (size_t)n < sizeof(line); i++) {
+		uint32_t curr = 0;
+		int ma;
+
+		if (i > 0) {
+			sleep_ms(250);
+		}
+		if (!battmgr_get(BATTMGR_BATTERY_GET, BATT_CURR_NOW, &curr)) {
+			n += snprintf(line + n, sizeof(line) - (size_t)n, "%sNO ANSWER", i ? ", " : "");
+			break;
+		}
+		ma = (current_positive_discharging ? (int)curr : -(int)curr) / 1000;
+		n += snprintf(line + n, sizeof(line) - (size_t)n, "%s%d mA at %llu ms", i ? ", " : "", ma,
+		    (now_us() - sleep_draw.woke_us) / 1000);
+		if (i == 0) {
+			(void)battmgr_get(BATTMGR_BATTERY_GET, BATT_VOLT_NOW, &volt);
+			sleep_draw.least_ma = sleep_draw.sleeps == 0 || ma < sleep_draw.least_ma ? ma : sleep_draw.least_ma;
+			sleep_draw.most_ma = sleep_draw.sleeps == 0 || ma > sleep_draw.most_ma ? ma : sleep_draw.most_ma;
+			sleep_draw.sum_ma += ma;
+			sleep_draw.sleeps++;
+			snprintf(sleep_draw.line, sizeof(sleep_draw.line), "%d mA in the last sleep (%u ms); %u sleeps: %d on average, "
+			    "%d to %d", ma, slept, sleep_draw.sleeps, (int)(sleep_draw.sum_ma / sleep_draw.sleeps),
+			    sleep_draw.least_ma, sleep_draw.most_ma);
+		}
+	}
+	tell("sleep: the battery gave, after a sleep of %u ms (the gauge's current, from the wake): %s; %u mV\n", slept, line,
+	    volt / 1000);
+}
+
 /* An input left suspended (a kernel that ended within a test) is given back before the first round. */
 static void
 battmgr_unplug_leftover(void)
@@ -3831,6 +3908,7 @@ battmgr_thread(__unused void *parameter, __unused wait_result_t result)
 
 				battmgr.kick = false;
 				battmgr_kick_count++;
+				sleep_draw_look();
 				absolutetime_to_nanoseconds(mach_absolute_time() - round_at, &ns);
 				if (ns < NSEC_PER_SEC) {
 					delay_for_interval((uint32_t)((NSEC_PER_SEC - ns) / NSEC_PER_MSEC) + 1, NSEC_PER_MSEC);

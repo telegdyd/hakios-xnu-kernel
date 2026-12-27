@@ -569,6 +569,7 @@ battmgr_status_scenario(void)
 static struct {
 	volatile bool over, deaf, stuck;        /* deaf: no answer; stuck: it says yes and the input stays */
 	uint32_t suspended, sets;
+	volatile int current_ua;                /* the battery's, more than 0 as it gives charge (the 10 Pro's gauge) */
 } charger;
 
 static void *
@@ -581,6 +582,13 @@ charger_answers(void *unused)
 		if (counts[GLINK_DATA] != 0 && !charger.deaf) {
 			uint32_t answer[6] = { BATTMGR_OWNER, BATTMGR_REQUEST, last_data[2], last_data[4], last_data[5], 0 };
 
+			if (last_data[2] == BATTMGR_BATTERY_GET) {
+				CHECK(last_data[4] == BATT_CURR_NOW || last_data[4] == BATT_VOLT_NOW, "of the battery, its current "
+				    "and voltage alone: %u", last_data[4]);
+				answer[4] = last_data[4] == BATT_CURR_NOW ? (uint32_t)charger.current_ua : 4200000;
+				battmgr_input((const uint8_t *)answer, sizeof(answer));
+				continue;
+			}
 			CHECK(last_data[4] == USB_SUSPEND_PMIC, "only the input is asked about: %u", last_data[4]);
 			if (last_data[2] == BATTMGR_USB_SET) {
 				charger.sets++;
@@ -609,7 +617,7 @@ unplug_for(int seconds)
 static void
 battery_unplug_test(void)
 {
-	uint32_t intents[32];
+	uint32_t intents[64];
 	pthread_t thread;
 
 	/* when it is on: until its end, not again once over, and not with the battery nearly empty */
@@ -623,11 +631,11 @@ battery_unplug_test(void)
 	glink_queues();
 	link_taken_up();
 	channel_opened(CHANNEL_PMIC, 4);
-	for (unsigned i = 0; i < 16; i++) {
+	for (unsigned i = 0; i < 32; i++) {
 		intents[2 * i] = 0x100;
 		intents[2 * i + 1] = i + 1;
 	}
-	dsp_says(GLINK_INTENT, 4, 16, intents, sizeof(intents));
+	dsp_says(GLINK_INTENT, 4, 32, intents, sizeof(intents));
 	pump();
 	pthread_create(&thread, NULL, charger_answers, NULL);
 
@@ -660,6 +668,30 @@ battery_unplug_test(void)
 	charger.suspended = 1;
 	battmgr_unplug_leftover();
 	CHECK(charger.suspended == 0, "an input left suspended by a kernel before is given back");
+
+	/* the battery's current in a sleep: looked at once after it, called for at once, and not after a short one */
+	current_positive_discharging = true;
+	battmgr.kick = false;
+	charger.current_ua = 21000;
+	hakios_battmgr_woke(SLEEP_DRAW_LEAST_MS - 1);
+	sleep_draw_look();
+	CHECK(!battmgr.kick && sleep_draw.sleeps == 0, "a short sleep's current is not looked at");
+	hakios_battmgr_woke(60000);
+	CHECK(battmgr.kick, "a longer one's is, at once");
+	sleep_draw_look();
+	sleep_draw_look();
+	CHECK(sleep_draw.sleeps == 1 && sleep_draw.sum_ma == 21, "once: %u, %lld mA", sleep_draw.sleeps, (long long)sleep_draw.sum_ma);
+	charger.current_ua = 35000;
+	sleep_draw_looks = 3;
+	hakios_battmgr_woke(60000);
+	sleep_draw_look();
+	CHECK(sleep_draw.sleeps == 2 && sleep_draw.sum_ma == 56 && sleep_draw.least_ma == 21 && sleep_draw.most_ma == 35,
+	    "three looks are one sleep's: %s", sleep_draw.line);
+	charger.deaf = true;
+	hakios_battmgr_woke(60000);
+	sleep_draw_look();
+	CHECK(sleep_draw.sleeps == 2, "no answer: nothing counted");
+	charger.deaf = false;
 	charger.over = true;
 	pthread_join(thread, NULL);
 }

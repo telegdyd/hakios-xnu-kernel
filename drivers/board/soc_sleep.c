@@ -2189,8 +2189,8 @@ hakios_soc_sleep_records(uint32_t count[3], uint64_t ms[3])
  * length; 0 also when the monitor cannot be asked or read.
  */
 /*
- * The DSPs' own sleep records, as Linux's qcom_stats.c reads them (SMEM item, host): the audio DSP (606, 2) and the
- * compute DSP (607, 5) -- a count, when it last went to sleep and woke, and the time asleep in all, in ticks of the
+ * The DSPs' own sleep records, as Linux's qcom_stats.c reads them (SMEM item, host): the audio DSP (606, 2), the
+ * compute DSP (607, 5) and the sensor DSP (608, 3) -- a count, when it last went to sleep and woke, and the time asleep in all, in ticks of the
  * always-on counter (19.2 MHz); entered after exited: asleep now. Round 3 of the power work: every sleep off the cable whose
  * first ask found the Wi-Fi link's pipe clock running (the link just handed to the audio DSP) had no AOSS sleep, no DDR
  * low power and no CX collapse, with no DRV voting CX for most of it. Did the audio DSP stay awake? Read at the system
@@ -2203,6 +2203,7 @@ static const struct {
 } ss_subsys[] = {
 	{ "the audio DSP", 606, 2 },
 	{ "the compute DSP", 607, 5 },
+	{ "the sensor DSP", 608, 3 },
 };
 #define SS_SUBSYS (sizeof(ss_subsys) / sizeof(ss_subsys[0]))
 
