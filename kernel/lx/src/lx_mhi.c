@@ -658,6 +658,11 @@ wake_put_locked(struct mhi_priv *p)
 	wake_update_locked(p);
 }
 
+/*
+ * The chip may rest (M2) between the host's accesses, as under Linux and Android: until this the device wake doorbell is held, and
+ * while it is held the chip keeps asking for its supplies and its clock (SW_CTRL high the whole time, also in a doze).
+ * wifi_mhi_idle=0: held for good.
+ */
 void lx_mhi_idle_start(void)
 {
 	struct mhi_priv *p = active_ctrl ? PRIV(active_ctrl) : NULL;
@@ -1642,7 +1647,9 @@ ctrl_event(struct mhi_priv *p, const struct mhi_el *ev, struct action *a)	/* und
 
 	switch (type) {
 	case PKT_STATE_CHANGE:
-		MHI_LOG("state change event: %s", state_name(code));
+		/* a chip that rests between accesses says M0 and M1 all the time */
+		if (!p->idle_enabled || (code != MHI_STATE_M0 && code != MHI_STATE_M1 && code != MHI_STATE_M2))
+			MHI_LOG("state change event: %s", state_name(code));
 		if (code == MHI_STATE_M0) {
 			m0_transition(p, "event");
 		} else if (code == MHI_STATE_SYS_ERR) {
