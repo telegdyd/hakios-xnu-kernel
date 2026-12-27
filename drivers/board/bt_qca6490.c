@@ -3204,6 +3204,63 @@ hakios_bt_qca6490_init(void)
 }
 
 /*
+ * One look of the suspend's, the UART free: the controller asked to sleep and the clocks gated. False, with nothing said
+ * and the UART in use again, when the controller is awake still (a packet of its to be taken first) and there is time left.
+ */
+#define SUSPEND_WAIT_MS         500u
+static bool
+soc_suspend_locked(bool last)
+{
+	bool was_boot = q.boot_mode, done = true;
+
+	q.boot_mode = true;             /* (polled: no interrupt waits while the system goes to sleep) */
+	q.suspended = true;
+	if (q.clocks_gated) {
+		if (hakios_sleep_wake_source != NULL) {
+			hakios_sleep_wake_source(q.wake_intid);
+		}
+		say("bt-qca6490: suspend: UART already gated\n");
+	} else if (!q.ibs_enabled) {
+		say("bt-qca6490: suspend: IBS is not enabled; UART left as it is\n");
+	} else {
+		if (q.host_awake) {
+			uint8_t sleep = IBS_SLEEP_IND;
+
+			if (uart_transmit_locked(&sleep, 1) == 0) {
+				q.host_awake = false;
+				q.last_host_tx_us = now_us();
+			}
+		}
+		if (q.ctrl_awake) {
+			(void)wait_for_ctrl_sleep_locked(200);
+		}
+		if (!q.host_awake && !q.ctrl_awake) {
+			if (!q.wake_ready) {
+				(void)wake_setup_locked();
+			}
+			if (maybe_gate_locked()) {
+				if (q.uart_irq_attached) {
+					gic_v3_spi_mask(q.uart_intid);
+				}
+				if (hakios_sleep_wake_source != NULL) {
+					hakios_sleep_wake_source(q.wake_intid);
+				}
+				say("bt-qca6490: suspend: IBS asleep; UART clocks gated, wake GIC %u armed\n", q.wake_intid);
+			} else {
+				say("bt-qca6490: suspend: IBS asleep, UART clocks left on (no wake path)\n");
+			}
+		} else if (last) {
+			say("bt-qca6490: suspend: the controller is awake; UART left as it is\n");
+		} else {
+			q.suspended = false;
+			done = false;
+		}
+	}
+	q.boot_mode = was_boot;
+	return done;
+}
+
+/*
  * System sleep, in thread context on the boot processor with the other processors stopped, before the GIC is
  * masked (psci_idle.c's hakios_sleep_wait()). May sleep briefly. Asks the controller to sleep, waits for its
  * SLEEP_IND, and gates the UART clocks only when the PDC wake path is armed and safe.
@@ -3211,6 +3268,8 @@ hakios_bt_qca6490_init(void)
 void
 hakios_bt_qca6490_soc_suspend(void)
 {
+	uint64_t began = now_us(), until = began + SUSPEND_WAIT_MS * 1000ull, waited;
+
 	if (!q.prepared || q.level <= 0 || !q.powered) {
 		return;
 	}
@@ -3223,68 +3282,40 @@ hakios_bt_qca6490_soc_suspend(void)
 		}
 		gic_v3_spi_unmask(q.uart_intid);
 	}
-	if (!lck_mtx_try_lock(&bt_qca_lock)) {
-		say("bt-qca6490: suspend: the UART state is busy; left as it is\n");
-		return;
-	}
-	if (!q.powered || q.suspended) {
-		lck_mtx_unlock(&bt_qca_lock);
-		return;
-	}
-	if (q.tx_active || q.rx_partial) {
-		say("bt-qca6490: suspend: a transfer is in progress; UART left as it is\n");
-		lck_mtx_unlock(&bt_qca_lock);
-		return;
-	}
-	{
-		bool was_boot = q.boot_mode;
+	/*
+	 * Whoever uses the UART at this moment (a command of bluetoothd's for the sleep, its answer, a wake's exchange) is done
+	 * in some ms, and runs while this thread waits. Left as it is, the UART holds its QUP clocks, and those the SoC out of
+	 * CX collapse, for the whole sleep: a busy lock was given up at the first look, twice in 7 sleeps (2026-12-27).
+	 */
+	for (;;) {
+		bool late = now_us() >= until;
 
-		q.boot_mode = true;             /* (polled: no interrupt waits while the system goes to sleep) */
-		q.suspended = true;
-		if (!q.clocks_gated) {
-			if (q.ibs_enabled) {
-				if (q.host_awake) {
-					uint8_t sleep = IBS_SLEEP_IND;
-
-					if (uart_transmit_locked(&sleep, 1) == 0) {
-						q.host_awake = false;
-						q.last_host_tx_us = now_us();
-					}
-				}
-				if (q.ctrl_awake) {
-					(void)wait_for_ctrl_sleep_locked(200);
-				}
-				if (!q.host_awake && !q.ctrl_awake) {
-					if (!q.wake_ready) {
-						(void)wake_setup_locked();
-					}
-					if (maybe_gate_locked()) {
-						if (q.uart_irq_attached) {
-							gic_v3_spi_mask(q.uart_intid);
-						}
-						if (hakios_sleep_wake_source != NULL) {
-							hakios_sleep_wake_source(q.wake_intid);
-						}
-						say("bt-qca6490: suspend: IBS asleep; UART clocks gated, wake GIC %u armed\n",
-						    q.wake_intid);
-					} else {
-						say("bt-qca6490: suspend: IBS asleep, UART clocks left on (no wake path)\n");
-					}
-				} else {
-					say("bt-qca6490: suspend: the controller is awake; UART left as it is\n");
-				}
-			} else {
-				say("bt-qca6490: suspend: IBS is not enabled; UART left as it is\n");
+		if (lck_mtx_try_lock(&bt_qca_lock)) {
+			if (!q.powered || q.suspended) {
+				lck_mtx_unlock(&bt_qca_lock);
+				return;
 			}
-		} else {
-			if (hakios_sleep_wake_source != NULL) {
-				hakios_sleep_wake_source(q.wake_intid);
+			if (!q.tx_active && !q.rx_partial) {
+				if (soc_suspend_locked(late)) {
+					waited = now_us() - began;
+					lck_mtx_unlock(&bt_qca_lock);
+					if (waited >= 1000) {
+						say("bt-qca6490: suspend: after %llu ms of the UART's use\n", waited / 1000);
+					}
+					return;
+				}
+			} else if (late) {
+				say("bt-qca6490: suspend: a transfer is in progress; UART left as it is\n");
+				lck_mtx_unlock(&bt_qca_lock);
+				return;
 			}
-			say("bt-qca6490: suspend: UART already gated\n");
+			lck_mtx_unlock(&bt_qca_lock);
+		} else if (late) {
+			say("bt-qca6490: suspend: the UART state is busy; left as it is\n");
+			return;
 		}
-		q.boot_mode = was_boot;
+		bt_sleep_ms(1);
 	}
-	lck_mtx_unlock(&bt_qca_lock);
 }
 
 /*
