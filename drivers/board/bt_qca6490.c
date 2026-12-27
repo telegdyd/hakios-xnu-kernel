@@ -3332,11 +3332,14 @@ soc_suspend_locked(bool last)
 void
 hakios_bt_qca6490_soc_suspend(void)
 {
-	uint64_t began = now_us(), until = began + SUSPEND_WAIT_MS * 1000ull, waited;
+	uint64_t began, until, waited;
 
 	if (!q.prepared || q.level <= 0 || !q.powered) {
 		return;
 	}
+	board_bt_quiet(true);           /* (no advertising report wakes the phone: bt_host.c) */
+	began = now_us();
+	until = began + SUSPEND_WAIT_MS * 1000ull;
 	/* If this sleep leaves the UART active (awake controller, transfer in progress, IBS disabled, or clocks not
 	 * gated), its SPI must be a GIC wake source: gic_v3_sleep_mask() masks every SPI not returned by the wake
 	 * predicate, which would stall Bluetooth for the whole sleep. The gated path also adds the PDC wake below. */
@@ -3396,6 +3399,7 @@ hakios_bt_qca6490_soc_resume(void)
 		/* (the UART was not gated, or a stopped processor holds its state; the next host send or wake restores it) */
 		q.suspended = false;
 		say("bt-qca6490: resume: the UART state is busy; restored on the next use\n");
+		board_bt_quiet(false);
 		return;
 	}
 	{
@@ -3413,6 +3417,7 @@ hakios_bt_qca6490_soc_resume(void)
 		}
 	}
 	lck_mtx_unlock(&bt_qca_lock);
+	board_bt_quiet(false);
 }
 
 /*

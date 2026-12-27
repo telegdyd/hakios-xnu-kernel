@@ -52,6 +52,12 @@ extern int hakios_bt_state;
 /* The Darwin side made, and a thread carrying packets for good: 0, or an errno (nothing is made then) */
 int board_bt_start(const struct board_bt_controller *controller);
 
+/*
+ * The system goes to sleep (true; waits for it, 60 ms at most), or is back (false): the controller keeps advertising reports to itself
+ * meanwhile. Only bt_host.c's thread talks to the controller for it, so the caller holds nothing of the driver's.
+ */
+void board_bt_quiet(bool quiet);
+
 /* The service bluetoothd finds the controller by (iokit/Kernel/BoardBluetooth.cpp): 0, or an errno; and taken away */
 int board_bt_publish(void);
 void board_bt_unpublish(void);

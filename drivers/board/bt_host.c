@@ -69,6 +69,7 @@
  */
 #include <kern/clock.h>
 #include <kern/locks.h>
+#include <kern/sched_prim.h>
 #include <kern/thread.h>
 #include <libkern/libkern.h>
 #include <miscfs/devfs/devfs.h>
@@ -287,10 +288,91 @@ deadline_after_ms(uint64_t ms)
  * that do not exist yet. Only the carry thread uses these while it holds bt_io_lock; a worker transition clears
  * them under bt_io_lock too, so no half-carried session survives a power cycle or a reset.
  */
+/*
+ * Advertising reports while the system sleeps. An iPhone's controller sorts them itself and wakes the phone for the ones bluetoothd
+ * waits for; this one has no such filter, and each report of its scan (30 ms every 3 s with the screen off) would wake the phone. So
+ * they are taken out of the LE event mask for the sleep and put back after it; connections, their data and everything else still wake
+ * it. Our commands' answers are not bluetoothd's: they are swallowed.
+ */
+#define LE_MASK_REPORTS_0       0x02u   /* byte 0: LE Advertising Report */
+#define LE_MASK_REPORTS_1       0x14u   /* byte 1: LE Directed Advertising Report, LE Extended Advertising Report */
+static uint8_t le_mask[8];              /* bluetoothd's, as it went out */
+static bool le_mask_known, quiet_wanted, quiet_is;
+static unsigned quiet_answers;          /* ours, still to come */
+static uint32_t quiets;
+static char quiet_event;
+static void host_kick(void);
+
+/* what bluetoothd sends, looked at for the mask (carry thread, bt_io_lock held) */
+static void
+quiet_look(const uint8_t *packet, unsigned length)
+{
+	if (length == 12 && packet[0] == BT_H4_COMMAND && packet[1] == 0x01 && packet[2] == 0x20) {
+		memcpy(le_mask, packet + 4, sizeof(le_mask));
+		le_mask_known = true;
+		quiet_is = false;
+	} else if (length >= 4 && packet[0] == BT_H4_COMMAND && packet[1] == 0x03 && packet[2] == 0x0c) {
+		le_mask_known = false;
+		quiet_is = false;
+	}
+}
+
+/* the mask made what is wanted now (carry thread, bt_io_lock held) */
+static void
+quiet_carry(void)
+{
+	uint8_t command[12] = { BT_H4_COMMAND, 0x01, 0x20, 8 };
+	bool wanted = quiet_wanted;
+
+	if (wanted == quiet_is || !le_mask_known || controller->send == NULL) {
+		return;
+	}
+	memcpy(command + 4, le_mask, sizeof(le_mask));
+	if (wanted) {
+		command[4] &= (uint8_t)~LE_MASK_REPORTS_0;
+		command[5] &= (uint8_t)~LE_MASK_REPORTS_1;
+	}
+	if (controller->send(command, sizeof(command)) == 0) {
+		trace_packet('~', command, sizeof(command));
+		sent++;
+		quiet_is = wanted;
+		quiet_answers++;
+		quiets += wanted;
+	}
+}
+
+/* true for the answer to a mask of ours */
+static bool
+quiet_answer(const uint8_t *packet, unsigned length)
+{
+	if (quiet_answers == 0 || length != 7 || packet[0] != BT_H4_EVENT || packet[1] != 0x0e || packet[4] != 0x01 || packet[5] != 0x20) {
+		return false;
+	}
+	quiet_answers--;
+	wakeup(&quiet_event);
+	return true;
+}
+
+void
+board_bt_quiet(bool quiet)
+{
+	if (controller == NULL || controller->kick == NULL) {
+		return;
+	}
+	quiet_wanted = quiet;
+	host_kick();
+	for (unsigned i = 0; quiet && i < 12 && le_mask_known && (!quiet_is || quiet_answers != 0); i++) {
+		assert_wait_timeout((event_t)&quiet_event, THREAD_UNINT, 5, NSEC_PER_MSEC);
+		thread_block(THREAD_CONTINUE_NULL);
+	}
+}
+
 static void
 session_forget_locked(void)
 {
 	memset(pending, 0, sizeof(pending));
+	le_mask_known = quiet_is = false;
+	quiet_answers = 0;
 	memset(&adv, 0, sizeof(adv));
 	adv_held_length = 0;
 	bt_le_session(&le);
@@ -583,6 +665,8 @@ send_sysctl SYSCTL_HANDLER_ARGS
 	host_kick();
 	return put ? 0 : ENOBUFS;
 }
+SYSCTL_UINT(_kern_hakios, OID_AUTO, bt_quiets, CTLFLAG_RD | CTLFLAG_LOCKED, &quiets, 0,
+    "system sleeps for which the Bluetooth controller kept its advertising reports to itself");
 SYSCTL_PROC(_kern_hakios, OID_AUTO, bt_send, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, send_sysctl, "A",
     "diag: one HCI command for the Bluetooth controller, in hexadecimal with its H4 01, as if from bluetoothd");
 
@@ -1455,6 +1539,11 @@ carry_tx_one(void)
 	if (le_reset) {
 		session_forget_locked();        /* all shim state of the last session, not only legacy LE */
 	}
+	if (quiet_wanted != quiet_is && le_mask_known && controller_talk_locked()) {
+		lck_mtx_unlock(&bt_host_lock);
+		quiet_carry();
+		lck_mtx_lock(&bt_host_lock);
+	}
 	if (tx_line.count == 0) {
 		if (tx_waiting) {
 			tx_waiting = false;
@@ -1550,6 +1639,7 @@ carry_tx_one(void)
 			deliver(answer, (unsigned)length);
 		} else if (controller->send(to_controller, (unsigned)n) == 0) {
 			sent++;
+			quiet_look(to_controller, (unsigned)n);
 			if (quirks & BT_Q_ADV_ADDRESS) {
 				bt_adv_sent(&adv, to_controller, (unsigned)n);
 			}
@@ -1597,6 +1687,10 @@ carry_rx_one(unsigned wait_ms)
 	}
 	received++;
 	trace_packet('<', from_controller, (unsigned)length);
+	if (quiet_answer(from_controller, (unsigned)length)) {
+		lck_mtx_unlock(&bt_io_lock);
+		return true;
+	}
 	{
 		bool hw = is_hardware_error(from_controller, (unsigned)length);
 		bool dump = is_qualcomm_dump(from_controller, (unsigned)length);
