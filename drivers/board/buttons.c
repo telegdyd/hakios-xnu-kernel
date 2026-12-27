@@ -1055,11 +1055,26 @@ pmic_peek_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused
 SYSCTL_PROC(_kern_hakios, OID_AUTO, pmic_peek, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0, pmic_peek_sysctl, "A",
     "the registers of the PMIC part kern.hakios.pmic_peek_at says");
 
+/* the SoC pins' registers, a page each (pins 0 to 255), mapped once; 0: this board has none given */
+static vm_offset_t
+pin_registers(uint32_t pin)
+{
+	static vm_offset_t pins;
+	const struct hakios_board *board = hakios_board();
+
+	if (board == NULL || board->pins.tlmm == 0 || pin > 255 || hakios_mmio_try_read32 == NULL) {
+		return 0;
+	}
+	if (pins == 0) {
+		pins = ml_io_map(board->pins.tlmm, 0x100000);
+	}
+	return pins == 0 ? 0 : pins + 0x1000 * (vm_offset_t)pin;
+}
+
 /* a pin as an output at that level, for a test (value: pin * 2 + level): what a part left on by the boot loader takes */
 static int
 pin_drive_sysctl(struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
 {
-	const struct hakios_board *board = hakios_board();
 	int value = -1, error = sysctl_handle_int(oidp, &value, 0, req);
 	vm_offset_t at;
 	unsigned cfg = 0;
@@ -1067,11 +1082,11 @@ pin_drive_sysctl(struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2
 	if (error != 0 || req->newptr == USER_ADDR_NULL) {
 		return error;
 	}
-	if (board == NULL || board->pins.tlmm == 0 || value < 0 || value > 511 || hakios_mmio_try_read32 == NULL) {
+	at = value < 0 ? 0 : pin_registers((uint32_t)value / 2);
+	if (at == 0) {
 		return EINVAL;
 	}
-	at = ml_io_map(board->pins.tlmm + 0x1000 * (vm_offset_t)(value / 2), 0x1000);
-	if (at == 0 || hakios_mmio_try_read32((const volatile void *)at, &cfg) != 0) {
+	if (hakios_mmio_try_read32((const volatile void *)at, &cfg) != 0) {
 		return EIO;
 	}
 	wr(at + 4, (value & 1) ? 2 : 0);        /* (the level first, so that it never drives the wrong one) */
@@ -1085,23 +1100,19 @@ SYSCTL_PROC(_kern_hakios, OID_AUTO, pin_drive, CTLTYPE_INT | CTLFLAG_RW | CTLFLA
 static int
 pin_peek_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
 {
-	static vm_offset_t pins;
-	const struct hakios_board *board = hakios_board();
 	const uint32_t pin = pin_peek_at;
+	const vm_offset_t at = pin_registers(pin);
 	unsigned cfg = 0, io = 0;
 	char text[96];
 
 	if (req->newptr != USER_ADDR_NULL) {
 		return EPERM;
 	}
-	if (board == NULL || board->pins.tlmm == 0 || pin > 255 || hakios_mmio_try_read32 == NULL) {
+	if (at == 0) {
 		return ENOENT;
 	}
-	if (pins == 0) {
-		pins = ml_io_map(board->pins.tlmm, 0x100000);
-	}
-	if (hakios_mmio_try_read32((const volatile void *)(pins + 0x1000 * pin), &cfg) != 0 ||
-	    hakios_mmio_try_read32((const volatile void *)(pins + 0x1000 * pin + 4), &io) != 0) {
+	if (hakios_mmio_try_read32((const volatile void *)at, &cfg) != 0 ||
+	    hakios_mmio_try_read32((const volatile void *)(at + 4), &io) != 0) {
 		return EIO;
 	}
 	snprintf(text, sizeof(text), "pin %u: function %u, pull %u, %s, driven %u, reads %u", pin, (cfg >> 2) & 15, cfg & 3,
@@ -1110,6 +1121,46 @@ pin_peek_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused 
 }
 SYSCTL_PROC(_kern_hakios, OID_AUTO, pin_peek, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0, pin_peek_sysctl, "A",
     "the SoC pin kern.hakios.pin_peek_at says: its function, pull, direction and level");
+
+/*
+ * That pin looked at a thousand times, a millisecond apart: how often it was high, and how often it changed. For lines that say what
+ * a part is doing, like the radio chip's SW_CTRL ("I need power and clock"): in stock Android it is high 6 to 15 % of the time with
+ * Wi-Fi joined and idle, here it was high always (2026-12-27).
+ */
+static int
+pin_watch_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+{
+	const uint32_t pin = pin_peek_at;
+	const vm_offset_t at = pin_registers(pin);
+	unsigned high = 0, changes = 0, last = 0;
+	char text[96];
+
+	if (req->newptr != USER_ADDR_NULL) {
+		return EPERM;
+	}
+	if (at == 0) {
+		return ENOENT;
+	}
+	if (req->oldptr == USER_ADDR_NULL) {
+		return SYSCTL_OUT(req, NULL, sizeof(text));     /* (its size: not a second's look for that) */
+	}
+	for (unsigned i = 0; i < 1000; i++) {
+		unsigned io = 0;
+
+		if (hakios_mmio_try_read32((const volatile void *)(at + 4), &io) != 0) {
+			return EIO;
+		}
+		high += io & 1;
+		changes += i != 0 && (io & 1) != last;
+		last = io & 1;
+		assert_wait_timeout((event_t)&pin_peek_at, THREAD_UNINT, 1, NSEC_PER_MSEC);
+		thread_block(THREAD_CONTINUE_NULL);
+	}
+	snprintf(text, sizeof(text), "pin %u: high in %u of 1000 looks, %u changes", pin, high, changes);
+	return SYSCTL_OUT(req, text, strlen(text) + 1);
+}
+SYSCTL_PROC(_kern_hakios, OID_AUTO, pin_watch, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0, pin_watch_sysctl, "A",
+    "the SoC pin kern.hakios.pin_peek_at says, looked at a thousand times a millisecond apart: how often high, how often it changed");
 SYSCTL_PROC(_kern_hakios, OID_AUTO, pmic_parts, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 1, pmic_vregs_sysctl, "A",
     "the PMICs' other parts as their registers say: type/subtype, STATUS1, ENABLE (read only)");
 
