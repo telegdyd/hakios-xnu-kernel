@@ -44,6 +44,7 @@
 		                                // controller's node (qcom,CODENAME-pinctrl): in Linux's trees its reg; in
 		                                // the vendor's, whose reg is the whole 16 MiB block, 0x100000 above it
 		// pdc = <0x0b220000>;          // optional: the qcom,pdc interrupt controller's reg, for touch-i2c { interrupt-pdc }
+		// pdc-spi-cfg = <0x174000f0>;  // optional: its second reg, "apss-shared-spi-cfg", where the vendor's tree has one
 	};
 
 	// The PMIC arbiter (qcom,spmi-pmic-arb), by its reg-names: for the features "buttons-pmic",

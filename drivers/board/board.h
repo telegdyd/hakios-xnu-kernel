@@ -282,6 +282,7 @@ struct hakios_board {
 	struct {
 		uint32_t tlmm;                  /* where GPIO 0's registers are; GPIO n's are 0x1000 n further */
 		uint32_t pdc;                   /* the power domain controller that wakes on pins (qcom,pdc); 0: not said */
+		uint32_t pdc_spi_cfg;           /* its "apss-shared-spi-cfg": a bit an SPI, set for a level, clear for an edge; 0: none */
 	} pins;
 
 	/* the SMMU that stands between the SoC's devices and memory (soc: smmu { }); the GPU has its own (adreno { }) */

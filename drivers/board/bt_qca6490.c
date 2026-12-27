@@ -113,6 +113,7 @@ extern const uint8_t *hakios_image_file(const char *dir, const char *name, uint6
 extern void hakios_sleep_wake_source(uint32_t intid) __attribute__((weak));   /* psci_idle.c */
 extern void gic_v3_spi_clear_pending(uint32_t intid);                           /* gic_v3_irq.c */
 extern uint32_t gic_v3_spi_bits(uint32_t intid);
+extern uint64_t gic_v3_spi_count(uint32_t intid);
 /* (bt_wcn6750.c defines it; include/board/bt.h declares it too) */
 extern int hakios_bt_state;
 
@@ -125,6 +126,7 @@ HAKIOS_DEFINE_SAY(ml_get_interrupts_enabled())
 #define TLMM_MAP_SIZE           0x100000UL
 #define RSC_SIZE                0x10000UL
 #define PDC_SIZE                0x2000UL
+#define PDC_SPI_CFG_SIZE        0x64UL          /* a bit an SPI: set for a level, clear for an edge */
 #define GCC_QUP_WIN             0x2c000UL
 #define GCC_QUP_WIN_SIZE        0x8000UL          /* 0x2c000..0x33fff: wrap2 branches, SE5 CBCR/RCG, core/core_2x */
 #define GCC_VOTE_WIN            0x60000UL
@@ -230,6 +232,7 @@ HAKIOS_DEFINE_SAY(ml_get_interrupts_enabled())
 #define TLMM_EGPIO_PRESENT      (1u << 11)
 #define TLMM_EGPIO_ENABLE       (1u << 12)
 #define INTR_ENABLE             (1u << 0)
+#define INTR_NOTE_FALLS         ((1u << 4) | (2u << 2) | (1u << 1))     /* raw status, falling edge, polarity; not enabled */
 #define Q_INTR_CFG(pin)         (GPIO_CFG(pin) + 8)
 #define Q_INTR_STATUS(pin)      (GPIO_CFG(pin) + 0xc)
 
@@ -249,7 +252,7 @@ HAKIOS_DEFINE_SAY(ml_get_interrupts_enabled())
 #define NAME_MOST               96u
 
 /* registers of the mapped blocks; the GCC windows are relative to their bases */
-static vm_offset_t se, qup, gcc_qup, gcc_vote, tlmm, cmd_db, rsc, pdc;
+static vm_offset_t se, qup, gcc_qup, gcc_vote, tlmm, cmd_db, rsc, pdc, pdc_spi_cfg;
 static uint32_t cmd_db_size;
 static uint8_t q_nvm[FW_NVM_MOST];
 
@@ -338,7 +341,7 @@ static struct {
 
 	uint8_t ring[RX_RING];
 	uint32_t ring_head, ring_tail, ring_count, rx_dropped;
-	uint32_t ibs_sleeps, ibs_wakes, ibs_host_sleeps, ibs_tries, ibs_timeouts, gate_count, gate_wakes;
+	uint32_t ibs_sleeps, ibs_wakes, ibs_host_sleeps, ibs_tries, ibs_timeouts, gate_count, gate_wakes, pin_falls;
 	uint32_t garbage, boot_log_packets, boot_other_packets, boot_garbage, boot_events;
 	bool no_gate_said;
 
@@ -351,10 +354,11 @@ static int
 sysctl_bt_ibs SYSCTL_HANDLER_ARGS
 {
 #pragma unused(arg1, arg2)
-	char line[200];
+	char line[260];
 
-	snprintf(line, sizeof(line), "powered %u ibs %u; awake: host %u controller %u; UART clocks gated %u (%u times, %u ended by the controller); sleeps %u, wakes %u, "
+	snprintf(line, sizeof(line), "powered %u ibs %u; awake: host %u controller %u; UART clocks gated %u (%u times, %u ended by the controller, its line fell in %u, interrupts %llu); sleeps %u, wakes %u, "
 	    "host wakes %u, no answer %u", q.powered, q.ibs_enabled, q.host_awake, q.ctrl_awake, q.clocks_gated, q.gate_count, q.gate_wakes,
+	    q.pin_falls, (unsigned long long)gic_v3_spi_count(q.wake_intid),
 	    q.ibs_sleeps, q.ibs_wakes, q.ibs_host_sleeps, q.ibs_timeouts);
 	return SYSCTL_OUT(req, line, strlen(line) + 1);
 }
@@ -1998,6 +2002,15 @@ wake_setup_locked(void)
 		q.wake_failed = true;
 		return false;
 	}
+	/* the wake's SPI is an edge between the PDC and the GIC too (Android's qcom-pdc.c: spi_configure_type()) */
+	if (pdc_spi_cfg != 0 && (q.wake_intid - 32) / 8 < PDC_SPI_CFG_SIZE) {
+		volatile uint32_t *word = (volatile uint32_t *)pdc_spi_cfg + (q.wake_intid - 32) / 32;
+		uint32_t bit = 1u << ((q.wake_intid - 32) % 32), found = *word;
+
+		*word = found & ~bit;
+		say("bt-qca6490: wake: the PDC's SPI configuration %#x -> %#x (bit %#x: %s)\n", found, *word, bit,
+		    found & bit ? "was a level" : "an edge already");
+	}
 	if (!q.wake_irq_attached) {
 		if (gic_v3_spi_attach(q.wake_intid, true, wake_interrupt, NULL) != KERN_SUCCESS) {
 			say("bt-qca6490: wake: GIC %u cannot be taken; IBS clocks will not be gated\n", q.wake_intid);
@@ -2110,6 +2123,9 @@ maybe_gate_locked(void)
 		return false;
 	}
 	gic_v3_spi_clear_pending(q.wake_intid);
+	/* (for kern.hakios.bt_ibs: the pin controller notes whether the line falls while the clocks are off, no interrupt from it) */
+	wr(Q_INTR_CFG(q.wake_pin), INTR_NOTE_FALLS | (7u << 5));
+	wr(Q_INTR_STATUS(q.wake_pin), 0);
 	sleep_us(10);                           /* (a byte that was on its way: 3.3 us at 3 Mbaud) */
 	if (rd(QSE(SE_GENI_RX_FIFO_STATUS)) & 0x1ffffffu) {
 		(void)pdc_set_wake_locked(false);
@@ -2160,6 +2176,9 @@ exit_gate_locked(bool controller_woke)
 	(void)branch_ready(q.clocks[2], false, 500);
 	(void)pdc_set_wake_locked(false);
 	gic_v3_spi_clear_pending(q.wake_intid);
+	if (rd(Q_INTR_STATUS(q.wake_pin)) & 1u) {
+		q.pin_falls++;
+	}
 	wake_pin_program_active();
 	wake_pin_intr_off_locked();
 	if (controller_woke) {
@@ -2994,6 +3013,9 @@ map_blocks_locked(void)
 	rsc = ml_io_map(b->rpmh.rsc, RSC_SIZE);
 	if (b->pins.pdc != 0 && b->bluetooth.wake_pdc != 0 && b->bluetooth.wake_intid != 0) {
 		pdc = ml_io_map(b->pins.pdc, PDC_SIZE);
+		if (b->pins.pdc_spi_cfg != 0) {
+			pdc_spi_cfg = ml_io_map(b->pins.pdc_spi_cfg, PDC_SPI_CFG_SIZE);
+		}
 	}
 	if (se == 0 || qup == 0 || gcc_qup == 0 || gcc_vote == 0 || tlmm == 0 || cmd_db == 0 || rsc == 0) {
 		say("bt-qca6490: a block could not be mapped\n");

@@ -115,7 +115,7 @@ SOC_SCHEMA = {
                'tsens_sensors': ([int], False),
                'smmu_size': (int, False), 'clock_layout': (GPU_CLOCK_LAYOUTS, False),
                'zap_memory': (int, False), 'interrupt': (int, False)},
-    'pins': {'tlmm': (int, True), 'pdc': (int, False)},
+    'pins': {'tlmm': (int, True), 'pdc': (int, False), 'pdc_spi_cfg': (int, False)},
     'smmu': {'apps': (int, True), 'audio_stream': ([int], False), 'wifi_stream': ([int], False),
              'camera_stream': ([int], False)},
     'camera': {'camcc': (int, True), 'ife': (int, True), 'csid': (int, True), 'csiphy': (int, True),
@@ -1562,7 +1562,7 @@ def table_text(socs, boards):
             out.append('\t\t},')
         pins = soc.get('pins')
         if pins:
-            pdc = f', .pdc = {pins["pdc"]:#010x}' if 'pdc' in pins else ''
+            pdc = ''.join(f', .{name} = {pins[name]:#010x}' for name in ('pdc', 'pdc_spi_cfg') if name in pins)
             out.append(f'\t\t.pins = {{ .tlmm = {pins["tlmm"]:#010x}{pdc} }},')
         camera = soc.get('camera')
         if camera:
