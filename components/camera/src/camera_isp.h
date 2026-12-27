@@ -84,6 +84,7 @@ struct isp {
 	bool            wb_locked;      /* ... and is to stay as it is (LockAWBNow) */
 	float           digital;        /* more gain, for what AE cannot reach with the sensor's */
 	float           zoom;           /* the picture is the middle 1/zoom of the sensor each way (1: the whole of it) */
+	float           zoomed;         /* a photograph: so much of its zoom is made already, and is not in zoom (0: none) */
 	float           area[4];        /* where the frame is on the sensor (a mode for video has a part of it): from u, v, by u, v */
 	bool            shading_turned; /* the tuning's lens shading is for the picture half round (the sensor turns it itself) */
 	bool            turned;         /* the picture turned half round (a sensor mounted the other way up) */
@@ -187,6 +188,8 @@ bool isp_shading_table(const struct isp *isp, float lux_index, float cct,
     uint16_t gain[4][HAKIOS_CAMERA_SHADING_H][HAKIOS_CAMERA_SHADING_W]);
 /* the colour matrix and lens shading for a scene of this lux index and colour temperature, from the tuning */
 void isp_tune(struct isp *isp, float lux_index, float cct);
+/* the lens shading made that of a part of the frame: from u, v, by u, v of it (0 to 1) */
+void isp_lsc_part(struct isp *isp, const float part[4]);
 /* the colour temperature the white balance is at, by the tuning's reference lights (0: there are none) */
 float isp_cct(const struct isp *isp);
 

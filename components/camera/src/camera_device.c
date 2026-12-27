@@ -169,7 +169,7 @@ static uint32_t sensor_tele = HAKIOS_CAMERA_NONE;
  */
 enum {
 	MD_PORT, MD_PTS, MD_EXPOSURE, MD_AGC, MD_ISP_DGAIN, MD_ISP_DGAIN_RANGE, MD_SENSOR_DGAIN, MD_ISO_BASE, MD_FRAME_RATE, MD_LUX, MD_SNR,
-	MD_AF_STATUS, MD_FOCUSING, MD_AE_STABLE, MD_AE_LOCKED, MD_AWB_STABLE, MD_AWB_LOCKED, MD_AF_LOCKED, MD_ZOOM, MD_EXPOSURE_BIAS, MD_EXPOSURE_BIAS_ID,
+	MD_AF_STATUS, MD_FOCUSING, MD_AE_STABLE, MD_AE_LOCKED, MD_AWB_STABLE, MD_AWB_LOCKED, MD_AF_LOCKED, MD_ZOOM, MD_ZOOMED, MD_EXPOSURE_BIAS, MD_EXPOSURE_BIAS_ID,
 	MD_MOTION, MD_ROWS_SKEW, MD_FRAME_SKEW, MD_RAW_WIDTH, MD_RAW_HEIGHT, MD_RAW_CROP, MD_READOUT, MD_QUADRA, MD_LENS, MD_FOCUS_AT, MD_FOCUS_DISTANCE, MD_FOCUS_REGION, MD_FOCUS_REGION_TYPE, MD_FOCUS_ID,
 	MD_MANUAL_FOCUS_ID, MD_AF_STABLE, MD_FOCUS_PEAKS, MD_KEYS
 };
@@ -181,7 +181,7 @@ static const char *const md_names[MD_KEYS] = {
 	"kFigCaptureStreamMetadata_LuxLevel", "kFigCaptureStreamMetadata_NormalizedSNR", "kFigCaptureStreamMetadata_AFStatus",
 	"kFigCaptureStreamMetadata_FocusingMethod", "kFigCaptureStreamMetadata_AEStable", "kFigCaptureStreamMetadata_AELocked",
 	"kFigCaptureStreamMetadata_AWBStable", "kFigCaptureStreamMetadata_AWBLocked", "kFigCaptureStreamMetadata_AFLocked",
-	"kFigCaptureStreamMetadata_ZoomFactor", "kFigCaptureStreamMetadata_ExposureBias",
+	"kFigCaptureStreamMetadata_ZoomFactor", "kFigCaptureStreamMetadata_DigitalZoomRatio", "kFigCaptureStreamMetadata_ExposureBias",
 	"kFigCaptureStreamMetadata_ExposureBiasCommandID",
 	"kFigCaptureStreamMetadata_ISPMotionData", "kFigCaptureStreamMetadata_RollingShutterSkew",
 	"kFigCaptureStreamMetadata_FrameRollingShutterSkew", "kFigCaptureStreamMetadata_RawSensorWidth",
@@ -2941,10 +2941,13 @@ focus_window(const struct stream *s, float window[4])
 	}
 }
 
-/* A picture to the graph, with what goes along with it; takes over the hold on PB. */
+/*
+ * A picture to the graph, with what goes along with it; takes over the hold on PB. Of a photograph's zoom, still_zoom is left for
+ * the graph to cut, and by still_zoomed it is cut already: the graph counts what it cuts itself to that for the photograph's EXIF.
+ */
 static void
 hand_over(struct stream *s, struct output *out, CVPixelBufferRef pb, const struct hakios_camera_frame *f, CFDictionaryRef metadata, bool still,
-    float still_zoom)
+    float still_zoom, float still_zoomed)
 {
 	if (mix.on && !still) {
 		pb = mix_apply(out, pb, f);
@@ -2971,6 +2974,9 @@ hand_over(struct stream *s, struct output *out, CVPixelBufferRef pb, const struc
 
 			CVBufferSetAttachment(pb, still_zoom_attachment, left, kCVAttachmentMode_ShouldNotPropagate);
 			md_put(m, MD_ZOOM, left);
+			if (still_zoomed > 1) {
+				md_put(m, MD_ZOOMED, number_f(still_zoomed));
+			}
 		}
 		/* (where it is focused, of the whole frame: what is as far as this Portrait leaves sharp; 1: not a face's) */
 		const CGRect at = CGRectMake(focus[0], focus[1], focus[2] - focus[0], focus[3] - focus[1]);
@@ -3235,7 +3241,7 @@ deliver(struct stream *s, struct output *out, const struct isp *isp, const struc
 			CVBufferRemoveAttachment(pb, HAKIOS_STILL_LARGE);
 		}
 	}
-	hand_over(s, out, pb, f, metadata, still, still_zoom);
+	hand_over(s, out, pb, f, metadata, still, still_zoom, isp->zoomed);
 	return true;
 }
 
@@ -3965,6 +3971,8 @@ struct still_job {
 	struct isp      made_isp;       /* ... and how it is to be cropped and turned still */
 	bool            large;          /* a photograph of 24 megapixels is wanted, and its frames are for one ... */
 	CVPixelBufferRef made_large;    /* ... and this is it */
+	bool            closer;         /* a zoomed one is to be made of the sensor's middle alone, and its frames are for that ... */
+	float           cut;            /* ... and by so much the picture is cut to it already (1: the whole of the sensor) */
 	struct stream   *to[2];         /* the streams that want it, and the frame's metadata for each */
 	CFDictionaryRef metadata[2];
 };
@@ -4082,7 +4090,7 @@ still_merge(struct still_job *j)
 	const float lift = fminf(4, fmaxf(1, j->isp.digital));
 	const uint64_t began = mach_absolute_time();
 	/* (those of a larger picture that the next one's hurry kept from being made are more than it needs) */
-	const int n = j->large && large_hurry() && j->have > 6 ? 6 : j->have;
+	const int n = (j->large || j->closer) && large_hurry() && j->have > 6 ? 6 : j->have;
 
 	for (int i = 1; i < n; i++) {
 		raw[i] = j->more[i - 1];
@@ -4140,59 +4148,90 @@ large_buffer(void)
 	return pb;
 }
 
+/* the memory the picture is drawn in */
+static bool
+still_canvas(struct still_job *j)
+{
+	return j->drawn != NULL || (j->drawn = malloc((size_t)STILL_WIDTH * STILL_HEIGHT * 3 / 2)) != NULL;
+}
+
+/* a part of the sensor's picture: whole groups of four pixels across, whole pairs of lines */
+struct still_part { uint32_t x, y, width, height; };
+
+/*
+ * That part of the frames in hand made one frame finer than any, of f's width, height and stride: its RAW10, for the caller to
+ * free, and isp as it is right for it. NULL: nothing is changed, the photograph is as the frames are.
+ */
+#define LARGE_FRAMES    12      /* what one is to be of ... */
+#define LARGE_LEAST     8       /* ... and what it can be of: with fewer the colours' own pattern is not told from detail */
+static uint8_t *
+still_finer(struct still_job *j, const struct still_part *part, const struct hakios_camera_frame *f, struct isp *isp)
+{
+	const uint64_t began = mach_absolute_time();
+	const float lift = fminf(4, fmaxf(1, j->isp.digital));
+	const size_t from = (size_t)part->y * j->frame.stride + part->x / 4 * 5;
+	struct hakios_camera_frame of = j->frame;
+	uint8_t *raw[MERGE_MAX] = { j->raw + from }, *finer, *dark = NULL;
+	float spread = 0, unused;
+
+	of.width = part->width;
+	of.height = part->height;
+	if (!j->icp || j->have < LARGE_LEAST || of.bayer != 3 || (finer = malloc((size_t)f->stride * f->height)) == NULL) {
+		say("the photograph: as fine as its frames only (%d of them)", j->have);
+		return NULL;
+	}
+	for (int i = 1; i < j->have; i++) {
+		raw[i] = j->more[i - 1] + from;
+	}
+	const float light = merge_large(&of, raw, j->have, lift, f, finer, &spread, large_each);
+	if (large_hurry()) {
+		say("the photograph: as fine as its frames, the next is asked for after %.0f ms", still_ms(began));
+		free(finer);
+		return NULL;
+	}
+	say("the photograph: %d frames' %ux%u made one of %ux%u in %.0f ms, the light of %.1f, %.2f pixels apart", j->have, of.width,
+	    of.height, f->width, f->height, still_ms(began), light, spread);
+	if (light <= 0) {
+		free(finer);
+		return NULL;
+	}
+	isp->digital /= lift;
+	isp->zoom = 1;
+	if (j->darks > 0 && (dark = malloc((size_t)f->stride * f->height)) != NULL) {
+		uint8_t *const darks[MERGE_MAX] = { j->dark[0] + from, j->dark[j->darks > 1 ? 1 : 0] + from, j->dark[j->darks - 1] + from };
+		const float ratio = (float)j->frame.exposure_lines / j->dark_lines * j->frame.gain / j->dark_gain;
+
+		if (merge_large(&of, darks, 3, 1, f, dark, &unused, still_each) > 0) {
+			(void)merge_highlights(f, finer, dark, ratio, isp->wb, still_each);
+		}
+	}
+	free(dark);
+	return finer;
+}
+
 /*
  * The frames in hand made a photograph of 24 megapixels, and that one of 12 in drawn. False: nothing is changed, the
  * photograph is of 12 alone.
  */
-#define LARGE_FRAMES    12      /* what one is to be of ... */
-#define LARGE_LEAST     8       /* ... and what it can be of: with fewer the colours' own pattern is not told from detail */
 static bool
 still_make_large(struct still_job *j)
 {
 	const uint64_t began = mach_absolute_time();
-	const float lift = fminf(4, fmaxf(1, j->isp.digital));
+	const struct still_part whole = { 0, 0, j->frame.width, j->frame.height };
 	struct hakios_camera_frame f = j->frame;
-	uint8_t *raw[MERGE_MAX] = { j->raw }, *finer, *dark = NULL;
 	struct isp isp = j->isp;
 	CVPixelBufferRef pb = NULL;
-	float spread = 0, unused;
 	bool made = false;
 
 	f.width = HAKIOS_STILL_LARGE_WIDTH;
 	f.height = (uint32_t)((uint64_t)f.width * j->frame.height / j->frame.width + 7) & ~7u;
 	f.stride = f.width / 4 * 5;
-	if (!j->icp || j->have < LARGE_LEAST || j->frame.bayer != 3 || f.height < HAKIOS_STILL_LARGE_HEIGHT ||
-	    (finer = malloc((size_t)f.stride * f.height)) == NULL) {
-		say("the photograph: of 12 megapixels only (%d frames)", j->have);
+	uint8_t *finer = f.height < HAKIOS_STILL_LARGE_HEIGHT ? NULL : still_finer(j, &whole, &f, &isp);
+	if (finer == NULL) {
 		return false;
 	}
-	for (int i = 1; i < j->have; i++) {
-		raw[i] = j->more[i - 1];
-	}
-	const float light = merge_large(&j->frame, raw, j->have, lift, &f, finer, &spread, large_each);
-	if (large_hurry()) {
-		say("the photograph: of 12 megapixels, the next is asked for after %.0f ms", still_ms(began));
-		free(finer);
-		return false;
-	}
-	say("the photograph: %d frames made one of %ux%u in %.0f ms, the light of %.1f, %.2f pixels apart", j->have, f.width, f.height,
-	    still_ms(began), light, spread);
-	if (light > 0) {
-		isp.digital /= lift;
-		if (j->darks > 0 && (dark = malloc((size_t)f.stride * f.height)) != NULL) {
-			uint8_t *const darks[MERGE_MAX] = { j->dark[0], j->darks > 1 ? j->dark[1] : j->dark[0], j->dark[j->darks - 1] };
-			const float ratio = (float)j->frame.exposure_lines / j->dark_lines * j->frame.gain / j->dark_gain;
-
-			if (merge_large(&j->frame, darks, 3, 1, &f, dark, &unused, still_each) > 0) {
-				(void)merge_highlights(&f, finer, dark, ratio, isp.wb, still_each);
-			}
-		}
-		free(dark);
-		isp.zoom = 1;
-		pb = large_buffer();
-	}
-	if (pb != NULL && (j->drawn != NULL || (j->drawn = malloc((size_t)STILL_WIDTH * STILL_HEIGHT * 3 / 2)) != NULL) &&
-	    CVPixelBufferLockBaseAddress(pb, 0) == kCVReturnSuccess) {
+	pb = large_buffer();
+	if (pb != NULL && still_canvas(j) && CVPixelBufferLockBaseAddress(pb, 0) == kCVReturnSuccess) {
 		uint8_t *luma = CVPixelBufferGetBaseAddressOfPlane(pb, 0), *chroma = CVPixelBufferGetBaseAddressOfPlane(pb, 1);
 		const size_t stride = CVPixelBufferGetBytesPerRowOfPlane(pb, 0);
 
@@ -4216,6 +4255,49 @@ still_make_large(struct still_job *j)
 	return made;
 }
 
+/*
+ * A zoomed photograph of the main camera: the middle of the frames in hand that the zoom shows, made as many pixels as the whole
+ * sensor has, in drawn -- up to twice as fine each way; of a larger zoom the graph cuts the rest. False: nothing is changed, and
+ * the graph cuts all of it out of the sensor's picture and makes that larger.
+ */
+#define CLOSER_FROM     1.5f    /* from this zoom on: under it there is little to be had */
+static bool
+still_make_closer(struct still_job *j)
+{
+	const uint64_t began = mach_absolute_time();
+	const uint32_t w = j->frame.width, h = j->frame.height;
+	struct still_part part = { .width = (uint32_t)(w / fminf(2, j->isp.zoom)) & ~7u };
+	struct hakios_camera_frame f = j->frame;
+	struct isp isp = j->isp;
+
+	part.height = (part.width * h / w + 1) & ~1u;
+	part.x = (w - part.width) / 2 & ~3u;
+	part.y = (h - part.height) / 2 & ~1u;
+	f.width = ICP_WIDTH;
+	f.height = ICP_HEIGHT;
+	f.stride = f.width / 4 * 5;
+	uint8_t *finer = still_canvas(j) ? still_finer(j, &part, &f, &isp) : NULL;
+	if (finer == NULL) {
+		return false;
+	}
+	/* (what the merge has softened: all of it at twice as fine, less the less finer it is) */
+	uint8_t *crisp = malloc((size_t)f.stride * f.height);
+	if (crisp != NULL) {
+		merge_crisp(&f, finer, crisp, MERGE_CRISP * ((float)f.width / part.width - 1), still_each);
+		free(finer);
+		finer = crisp;
+	}
+	isp_lsc_part(&isp, (const float[4]){ (float)part.x / w, (float)part.y / h, (float)part.width / w, (float)part.height / h });
+	const bool made = icp_still(&j->up, &isp, &f, finer, j->drawn, STILL_WIDTH, STILL_HEIGHT);
+	free(finer);
+	if (made) {
+		j->cut = (float)w / part.width;
+		j->isp.digital = isp.digital;
+		say("the photograph: at %.2fx of the sensor's middle %ux%u in %.0f ms", j->isp.zoom, part.width, part.height, still_ms(began));
+	}
+	return made;
+}
+
 /* the frame in hand made a picture (made, made_f, made_isp): false without one */
 static bool
 still_make(struct still_job *j)
@@ -4226,8 +4308,11 @@ still_make(struct still_job *j)
 		CVPixelBufferRelease(j->made_large);
 		j->made_large = NULL;
 	}
+	j->cut = 1;
 	if (j->large && !large_hurry()) {
 		drawn = still_make_large(j);
+	} else if (j->closer && !large_hurry()) {
+		drawn = still_make_closer(j);
 	}
 	if (!drawn && j->have > 1) {
 		still_merge(j);
@@ -4237,9 +4322,14 @@ still_make(struct still_job *j)
 	}
 	still_drop_more(j);
 	j->made_isp = j->isp;
+	if (j->cut > 1) {
+		/* (what is left to cut; a hundredth is not worth drawing it all anew) */
+		j->made_isp.zoom = j->isp.zoom / j->cut < 1.01f ? 1 : j->isp.zoom / j->cut;
+		j->made_isp.zoomed = j->isp.zoom / j->made_isp.zoom;
+	}
 	j->isp.zoom = 1;                /* (the whole of the sensor; made_isp keeps the zoom for deliver()) */
 	j->made = NULL;
-	if (j->drawn == NULL && (j->drawn = malloc((size_t)STILL_WIDTH * STILL_HEIGHT * 3 / 2)) == NULL) {
+	if (!still_canvas(j)) {
 		say("the photograph: no memory to draw it in, given with the frames");
 		return false;
 	}
@@ -4416,6 +4506,19 @@ still_failed(struct still_job *j)
 	bool failed = j->failed;
 	pthread_mutex_unlock(&j->lock);
 	return failed;
+}
+
+/* whether how near things are is to come with a stream's pictures (none: no stream) */
+static bool
+depth_wanted(struct stream *s)
+{
+	if (s == NULL) {
+		return false;
+	}
+	pthread_mutex_lock(&s->lock);
+	const bool wanted = s->depth_configuration != NULL;
+	pthread_mutex_unlock(&s->lock);
+	return wanted;
 }
 
 /* whether what a stream still wants begins a photograph (the first of its STILL_PICTURES) */
@@ -5706,13 +5809,16 @@ worker(void *context)
 			burst = dark && burst < 3 ? 3 : burst;
 			/*
 			 * One of 24 megapixels is of the main camera's whole picture, as it is with an iPhone, and wants light: a frame
-			 * must show the detail its neighbours are to add to.
+			 * must show the detail its neighbours are to add to. So does a zoomed one, of its middle. (Not for Portrait, whose
+			 * depth is of the whole picture.)
 			 */
-			const bool large = __atomic_load_n(&large_wanted, __ATOMIC_ACQUIRE) && !video && icp_stills && f->bayer == 3 &&
-			    f->width == ICP_WIDTH && f->height == ICP_HEIGHT && flash.lit_at == 0 && !isp.turned && sisp.zoom < 1.01f && !large_hurry() &&
+			const bool finer = !video && icp_stills && f->bayer == 3 && f->width == ICP_WIDTH && f->height == ICP_HEIGHT &&
+			    flash.lit_at == 0 && !isp.turned && !large_hurry() &&
 			    (float)f->gain / f->gain_unity * sisp.digital < LARGE_GAIN && strcmp(f->chip, "IMX789") == 0;
+			const bool large = finer && __atomic_load_n(&large_wanted, __ATOMIC_ACQUIRE) && sisp.zoom < 1.01f;
+			const bool closer = finer && sisp.zoom >= CLOSER_FROM && !depth_wanted(to[0]) && !depth_wanted(to[1]);
 
-			burst = large ? LARGE_FRAMES : burst;
+			burst = large || closer ? LARGE_FRAMES : burst;
 			const bool first = still_first(wanted) || still_first(other_wanted);
 			struct stream *asker = wanted > 0 ? active : other;
 			pthread_mutex_lock(&asker->lock);
@@ -5721,6 +5827,7 @@ worker(void *context)
 			/* (with the flash the frames of before are not of its light) */
 			if (first && still_job.have == 0) {
 				still_job.large = large;
+				still_job.closer = closer;
 			}
 			if (first && still_job.have == 0 && !still_job.missed && flash.lit_at == 0 &&
 			    still_past(&still_job, device, &sisp, f, shutter, icp_stills, burst, dark, to, md)) {
@@ -5788,7 +5895,7 @@ worker(void *context)
 				const int k = out == direct.o[0].out ? 0 : out == direct.o[1].out ? 1 : -1;
 				if (k >= 0 && taken[k] != NULL) {
 					/* (written where it is to be: nothing to draw; kept until the next frame, for the other output) */
-					hand_over(active, out, (CVPixelBufferRef)CFRetain(taken[k]), f, metadata, false, 1);
+					hand_over(active, out, (CVPixelBufferRef)CFRetain(taken[k]), f, metadata, false, 1, 1);
 					delivered = true;
 					direct.given++;
 				} else if (f->surface[0] != 0 && taken[0] == NULL) {

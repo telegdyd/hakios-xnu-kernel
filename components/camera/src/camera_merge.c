@@ -602,6 +602,7 @@ struct large {
 	float plain[MERGE_MAX][2][3];   /* the whole frame's: 1, x, y (from its middle, in cells) */
 	uint8_t *spot[MERGE_MAX];
 	int sw, sh;
+	bool wide;                      /* much finer than the frames: each pixel drawn out, or their own pattern shows */
 	bool failed;
 };
 
@@ -1208,7 +1209,7 @@ large_piece(void *context, size_t i)
 		memset(&alone, 0, sizeof(alone));
 		lay_frame(l, &cache[0], 0, true, all[0][0], steps, left, top + y, lines, &alone);
 		for (int k = 0; k < m->n; k++) {
-			lay_frame(l, &cache[k], k, false, all[k][k > 0 ? y / KEPT : 0], steps, left, top + y, lines, &near);
+			lay_frame(l, &cache[k], k, l->wide, all[k][k > 0 ? y / KEPT : 0], steps, left, top + y, lines, &near);
 		}
 		for (int row = 0; row < lines; row++) {
 			for (int side = 0; side < 2; side++) {
@@ -1233,7 +1234,7 @@ float
 merge_large(const struct hakios_camera_frame *f, uint8_t *const raw[], int n, float lift, const struct hakios_camera_frame *to,
     uint8_t *out, float *spread, merge_each each)
 {
-	struct large l = { .to = to, .out = out };
+	struct large l = { .to = to, .out = out, .wide = to->width * 2 > f->width * 3 };
 	struct merge *m = &l.m;
 	float used = 0;
 
@@ -1291,26 +1292,140 @@ merge_large(const struct hakios_camera_frame *f, uint8_t *const raw[], int n, fl
 		each((size_t)n - 1, &l, settle);
 		each((size_t)(n - 1) * l.sh, &l, trust_row);
 		each((size_t)n - 1, &l, trust_around);
-		each((size_t)((l.to->width + PIECE_WIDTH - 1) / PIECE_WIDTH) * ((l.to->height + PIECE_HEIGHT - 1) / PIECE_HEIGHT), &l, large_piece);
+		/* (how far apart: each frame counts by how much of it is taken, so one that lies wrong does not) */
 		uint64_t sum = 0;
-		float mean[2] = { 0, 0 }, square = 0;
+		float mean[2] = { 0, 0 }, square = 0, all = 1, share[MERGE_MAX] = { 1 };
 		for (int k = 1; k < n; k++) {
+			uint64_t own = 0;
+
 			for (size_t i = 0; i < spots; i++) {
-				sum += l.spot[k][i];
+				own += l.spot[k][i];
 			}
-			mean[0] += 2 * l.plain[k][0][0] / n;
-			mean[1] += 2 * l.plain[k][1][0] / n;
+			sum += own;
+			share[k] = (float)own / (255 * (float)spots);
+			all += share[k];
+			mean[0] += 2 * l.plain[k][0][0] * share[k];
+			mean[1] += 2 * l.plain[k][1][0] * share[k];
 		}
 		for (int k = 0; k < n; k++) {
-			const float x = 2 * l.plain[k][0][0] - mean[0], y = 2 * l.plain[k][1][0] - mean[1];
-			square += (x * x + y * y) / n;
+			const float x = 2 * l.plain[k][0][0] - mean[0] / all, y = 2 * l.plain[k][1][0] - mean[1] / all;
+			square += (x * x + y * y) * share[k] / all;
 		}
 		*spread = sqrtf(square);
+		each((size_t)((to->width + PIECE_WIDTH - 1) / PIECE_WIDTH) * ((to->height + PIECE_HEIGHT - 1) / PIECE_HEIGHT), &l, large_piece);
 		used = l.failed ? 0 : 1 + (float)sum / (255 * (float)spots);
 	}
 	free(trust);
 	free(room);
 	return used;
+}
+
+/* ---- crispness --------------------------------------------------------------------------------------- */
+
+/*
+ * By the brightness, not by each colour: 1 2 1 by 1 2 1 of the pixels is a quarter red, half green and a quarter blue wherever it
+ * is laid, so it has nothing of the colours' pattern in it. What that differs by from the same drawn out wider is the detail, and
+ * all colours are made as much brighter or darker by it; the faintest of it, the pixels' own pattern in what is even, is let be.
+ */
+#define CRISP_LINES     32      /* lines at once */
+#define CRISP_FAINT     0.015f  /* of the brightness: a difference as faint gets half of it, a fainter one next to nothing */
+
+struct crisp {
+	const struct hakios_camera_frame *f;
+	const uint8_t *raw;
+	uint8_t *out;
+	float by;
+};
+
+/* a line on the other side of the edge as far from it: of the same colours */
+static int
+within(int y, int h)
+{
+	return y < 0 ? -y : y >= h ? 2 * h - 2 - y : y;
+}
+
+/* brightness of line y, 16 times over, from its unpacked neighbours; two more at each end */
+static void
+crisp_light(const struct crisp *c, int y, uint16_t *line[3], uint16_t *light)
+{
+	const int w = (int)c->f->width, h = (int)c->f->height;
+
+	for (int k = 0; k < 3; k++) {
+		unpack(c->raw + (size_t)within(within(y, h) - 1 + k, h) * c->f->stride, w, line[k]);
+	}
+	const uint16_t *a = line[0], *b = line[1], *d = line[2];
+	uint16_t *sum = line[1];
+	for (int x = 0; x < w; x++) {
+		sum[x] = (uint16_t)(a[x] + 2 * b[x] + d[x]);
+	}
+	sum[-1] = sum[1];
+	sum[w] = sum[w - 2];
+	for (int x = 0; x < w; x++) {
+		light[x] = (uint16_t)(sum[x - 1] + 2 * sum[x] + sum[x + 1]);
+	}
+	for (int k = 1; k <= 2; k++) {
+		light[-k] = light[k];
+		light[w - 1 + k] = light[w - 1 - k];
+	}
+}
+
+static void
+crisp_piece(void *context, size_t i)
+{
+	const struct crisp *c = context;
+	const int w = (int)c->f->width, h = (int)c->f->height, from = (int)i * CRISP_LINES, end = low(from + CRISP_LINES, h), one = w + 8;
+	const float black = (float)c->f->black, by = c->by;
+	uint16_t *room = malloc((size_t)one * 9 * sizeof(*room)), *line[3], *light[5];
+	uint32_t *down = malloc((size_t)one * sizeof(*down));
+
+	if (room == NULL || down == NULL) {
+		memcpy(c->out + from * (size_t)c->f->stride, c->raw + from * (size_t)c->f->stride, (size_t)(end - from) * c->f->stride);
+		free(room);
+		free(down);
+		return;
+	}
+	for (int k = 0; k < 3; k++) {
+		line[k] = room + k * one + 4;
+	}
+	for (int k = 0; k < 5; k++) {
+		light[k] = room + (3 + k) * one + 4;
+		if (k < 4) {
+			crisp_light(c, from - 2 + k, line, light[k]);
+		}
+	}
+	for (int y = from; y < end; y++) {
+		uint32_t *sum = down + 4;
+		uint16_t *to = room + 8 * one + 4;
+
+		crisp_light(c, y + 2, line, light[4]);
+		for (int x = -2; x < w + 2; x++) {
+			sum[x] = light[0][x] + light[4][x] + 4u * (light[1][x] + light[3][x]) + 6u * light[2][x];
+		}
+		unpack(c->raw + (size_t)y * c->f->stride, w, to);
+		for (int x = 0; x < w; x++) {
+			const float round = (float)(sum[x - 2] + sum[x + 2] + 4 * (sum[x - 1] + sum[x + 1]) + 6 * sum[x]) * (1 / 256.0f);
+			const float here = light[2][x], level = fmaxf(round - 16 * black, 16 * 8);
+			const float off = (here - round) / level, square = off * off;
+			const float more = fminf(1, fmaxf(-0.5f, by * off * square / (square + CRISP_FAINT * CRISP_FAINT)));
+			const float v = to[x] + (to[x] - black) * more + 0.5f;
+
+			to[x] = (uint16_t)(v < 0 ? 0 : v > 1023 ? 1023 : v);
+		}
+		pack(to, w, c->out + (size_t)y * c->f->stride);
+		uint16_t *was = light[0];
+		memmove(light, light + 1, 4 * sizeof(light[0]));
+		light[4] = was;
+	}
+	free(room);
+	free(down);
+}
+
+void
+merge_crisp(const struct hakios_camera_frame *f, const uint8_t *raw, uint8_t *out, float by, merge_each each)
+{
+	struct crisp c = { f, raw, out, by };
+
+	each((f->height + CRISP_LINES - 1) / CRISP_LINES, &c, crisp_piece);
 }
 
 /* ---- highlights -------------------------------------------------------------------------------------- */

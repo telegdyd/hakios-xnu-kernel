@@ -1858,3 +1858,24 @@ isp_tune(struct isp *isp, float lux_index, float cct)
 	}
 	isp->lsc.on = true;
 }
+
+void
+isp_lsc_part(struct isp *isp, const float part[4])
+{
+	struct isp_lsc of;
+
+	if (!isp->lsc.on) {
+		return;
+	}
+	for (int gy = 0; gy < LSC_H; gy++) {
+		for (int gx = 0; gx < LSC_W; gx++) {
+			float g[3];
+
+			lsc_at(isp, part[0] + part[2] * gx / (LSC_W - 1), part[1] + part[3] * gy / (LSC_H - 1), g);
+			for (int c = 0; c < 3; c++) {
+				of.gain[c][gy][gx] = g[c];
+			}
+		}
+	}
+	memcpy(isp->lsc.gain, of.gain, sizeof(of.gain));
+}

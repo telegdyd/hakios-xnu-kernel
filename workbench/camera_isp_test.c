@@ -674,6 +674,216 @@ scenario_highlights(void)
 	free(was);
 }
 
+/* ---- a finer picture of the middle of several frames */
+
+/* light at a place of the sensor, in pixels: soft detail, and faint stripes that come every three of them */
+static float
+stripes(float x, float y)
+{
+	return 300 + 0.1f * x + 90 * sinf(x * 0.055f) * cosf(y * 0.035f) + 45 * sinf(x * 0.31f + y * 0.043f) * sinf(y * 0.27f - x * 0.019f) +
+	    24 * sinf(x * 1.95f + y * 0.35f);
+}
+
+static void
+stripes_frame(uint8_t *raw, float dx, float dy, float noise)
+{
+	for (int y = 0; y < MH; y++) {
+		for (int x = 0; x < MW; x += 4) {
+			uint8_t *g = raw + y * (MW / 4 * 5) + x / 4 * 5;
+
+			g[4] = 0;
+			for (int i = 0; i < 4; i++) {
+				const int q = (int)(64 + stripes(x + i - dx, y - dy) + noise * merge_noise() + 0.5f);
+
+				g[i] = (uint8_t)(q >> 2);
+				g[4] |= (uint8_t)((q & 3) << (2 * i));
+			}
+		}
+	}
+}
+
+static int
+raw10_at(const uint8_t *raw, uint32_t stride, int x, int y)
+{
+	const uint8_t *g = raw + (size_t)y * stride + x / 4 * 5;
+
+	return g[x & 3] << 2 | (g[4] >> (2 * (x & 3)) & 3);
+}
+
+/*
+ * The zoomed photograph's: the middle half of twelve frames that lie apart by parts of a pixel, taken where it lies in them, made
+ * twice as fine each way. It is what the middles by themselves would give, and, made crisp, nearer to the scene than one frame
+ * drawn larger.
+ */
+static void
+scenario_finer(void)
+{
+	enum { N = 12, X = MW / 4, Y = MH / 4, W = MW / 2, H = MH / 2 };
+	const uint32_t stride = MW / 4 * 5, own = W / 4 * 5;
+	const struct hakios_camera_frame in = { .width = W, .height = H, .stride = stride, .format = 1, .black = 64, .bayer = 3 };
+	const struct hakios_camera_frame to = { .width = 2 * W, .height = 2 * H, .stride = 2 * own, .format = 1, .black = 64, .bayer = 3 };
+	struct hakios_camera_frame alone = in;
+	uint8_t *raw[N], *part[N], *middle[N], *out = malloc((size_t)to.stride * to.height), *same = malloc((size_t)to.stride * to.height);
+	float spread = 0, unused = 0;
+
+	alone.stride = own;
+	for (int k = 0; k < N; k++) {
+		raw[k] = malloc((size_t)stride * MH);
+		stripes_frame(raw[k], (float)(k * 5 % 12) / 6 - 0.9f * (k > 0), (float)(k * 7 % 12) / 6 - 0.9f * (k > 0), 6);
+		middle[k] = raw[k] + (size_t)Y * stride + X / 4 * 5;
+		part[k] = malloc((size_t)own * H);
+		for (int y = 0; y < H; y++) {
+			memcpy(part[k] + (size_t)y * own, middle[k] + (size_t)y * stride, own);
+		}
+	}
+	const float light = merge_large(&in, middle, N, 1, &to, out, &spread, one_by_one);
+	CHECK(light > 8, "the light of %g frames", light);
+	CHECK(spread > 0.4f && spread < 1.2f, "%g pixels apart", spread);
+	CHECK(merge_large(&alone, part, N, 1, &to, same, &unused, one_by_one) == light && memcmp(out, same, (size_t)to.stride * to.height) == 0,
+	    "the middle where it lies is as the middle by itself");
+
+	/* one that shows something else altogether is let be, and is not what says how far they lie apart */
+	float with = 0;
+	for (int y = 0; y < H; y++) {
+		for (uint32_t x = 0; x < own; x++) {
+			part[5][(size_t)y * own + x] = (uint8_t)(60 + ((x / 45 + y / 23) % 3) * 50);
+		}
+	}
+	CHECK(merge_large(&alone, part, N, 1, &to, same, &with, one_by_one) > 7, "the others count");
+	CHECK(fabsf(with - spread) < 0.15f, "%g pixels apart, with a stranger among them %g", spread, with);
+
+	/* the green ones, against the scene there: the finer picture's, and one frame's drawn between its nearest greens */
+	merge_crisp(&to, out, same, MERGE_CRISP, one_by_one);
+	double finer = 0, larger = 0;
+	long n = 0;
+	for (int y = 32; y < 2 * H - 32; y++) {
+		for (int x = 32 + ((y & 1) == 0); x < 2 * W - 32; x += 2) {
+			const float u = X + (x + 0.5f) / 2 - 0.5f, v = Y + (y + 0.5f) / 2 - 0.5f, is = stripes(u, v);
+			const float d = raw10_at(same, to.stride, x, y) - 64 - is;
+			float sum = 0, of = 0;
+
+			for (int j = (int)v - 1; j <= (int)v + 2; j++) {
+				for (int i = (int)u - 1; i <= (int)u + 2; i++) {
+					const float w = ((i ^ j) & 1) == 0 ? 0 : fmaxf(0, 1.5f - hypotf(i - u, j - v));
+
+					sum += w * (raw10_at(raw[0], stride, i, j) - 64);
+					of += w;
+				}
+			}
+			finer += d * d;
+			larger += (sum / of - is) * (sum / of - is);
+			n++;
+		}
+	}
+	finer = sqrt(finer / n);
+	larger = sqrt(larger / n);
+	CHECK(finer < 0.8 * larger, "off the scene by %g, one frame drawn larger by %g", finer, larger);
+	for (int k = 0; k < N; k++) {
+		free(raw[k]);
+		free(part[k]);
+	}
+	free(out);
+	free(same);
+}
+
+/* that colour, with stripes so strong from the 512th pixel on */
+static void
+crisp_frame(const struct hakios_camera_frame *f, const int colour[4], float strong, uint8_t *raw)
+{
+	for (int y = 0; y < (int)f->height; y++) {
+		for (int x = 0; x < MW; x++) {
+			const float by = x < 512 ? 1 : 1 + strong * sinf(x * 1.2f);
+			const int v = (int)(64 + (colour[(y & 1) * 2 + (x & 1)] - 64) * by + 0.5f);
+			uint8_t *g = raw + (size_t)y * f->stride + x / 4 * 5;
+
+			g[x & 3] = (uint8_t)(v >> 2);
+			g[4] = (uint8_t)((g[4] & ~(3 << 2 * (x & 3))) | (v & 3) << 2 * (x & 3));
+		}
+	}
+}
+
+/* pixels from x0 to x1 that are more than one of 1023 off */
+static int
+crisp_changed(const struct hakios_camera_frame *f, const uint8_t *raw, const uint8_t *out, int x0, int x1)
+{
+	int n = 0;
+
+	for (int y = 0; y < (int)f->height; y++) {
+		for (int x = x0; x < x1; x++) {
+			n += abs(raw10_at(out, f->stride, x, y) - raw10_at(raw, f->stride, x, y)) > 1;
+		}
+	}
+	return n;
+}
+
+/* a picture made crisp: an even colour stays as it is, to the last line, and so does what is faint; detail gets stronger, evenly */
+static void
+scenario_crisp(void)
+{
+	static const int colour[4] = { 200, 480, 500, 130 };    /* (B Gb, Gr R: far from grey) */
+	const struct hakios_camera_frame f = { .width = MW, .height = 70, .stride = MW / 4 * 5, .format = 1, .black = 64, .bayer = 3 };
+	uint8_t *raw = calloc(f.stride, f.height), *out = calloc(f.stride, f.height);
+	int most = 0, least = 9999, n;
+
+	crisp_frame(&f, colour, 0.006f, raw);
+	merge_crisp(&f, raw, out, MERGE_CRISP, one_by_one);
+	n = crisp_changed(&f, raw, out, 0, MW);
+	CHECK(n == 0, "%d pixels of an even colour and of stripes of 6 thousandths are changed", n);
+	crisp_frame(&f, colour, 0.1f, raw);
+	merge_crisp(&f, raw, out, 1.5f, one_by_one);
+	n = crisp_changed(&f, raw, out, 0, 500);
+	CHECK(n == 0, "%d pixels beside stripes are changed", n);
+	for (int y = 0; y < (int)f.height; y++) {
+		for (int x = 640; x < 900; x++) {
+			const int at = (y & 1) * 2 + (x & 1), v = (raw10_at(out, f.stride, x, y) - 64) * 1000 / (colour[at] - 64);
+
+			most = v > most ? v : most;
+			least = v < least ? v : least;
+		}
+	}
+	CHECK(most > 1130 && most < 1260 && least < 870 && least > 740, "stripes of a tenth are from %d to %d thousandths", least, most);
+	merge_crisp(&f, raw, out, 0, one_by_one);
+	CHECK(memcmp(raw, out, (size_t)f.stride * f.height) == 0, "by nothing: the same");
+	refuse = allocations + 1;
+	merge_crisp(&f, raw, out, 1.5f, one_by_one);
+	refuse = 0;
+	CHECK(memcmp(raw, out, (size_t)f.stride * 32) == 0, "without memory for a piece: that piece as it was");
+	free(raw);
+	free(out);
+}
+
+/* the lens shading of a part of the frame is the whole one's there */
+static void
+scenario_shading_part(void)
+{
+	static struct isp isp, part;
+	float whole[3], there[3];
+
+	isp_init(&isp);
+	isp.lsc.on = true;
+	for (int c = 0; c < 3; c++) {
+		for (int y = 0; y < LSC_H; y++) {
+			for (int x = 0; x < LSC_W; x++) {
+				isp.lsc.gain[c][y][x] = 1 + 0.02f * (c + 1) * (x - 8) * (x - 8) + 0.03f * (y - 6) * (y - 6);
+			}
+		}
+	}
+	part = isp;
+	isp_lsc_part(&part, (const float[4]){ 0, 0, 1, 1 });
+	CHECK(memcmp(&part.lsc, &isp.lsc, sizeof(isp.lsc)) == 0, "the whole of it is as it was");
+	isp_lsc_part(&part, (const float[4]){ 0.25f, 0.25f, 0.5f, 0.5f });
+	for (int i = 0; i <= 8; i++) {
+		lsc_at(&isp, 0.25f + i / 16.0f, 0.25f + i / 16.0f, whole);
+		lsc_at(&part, i / 8.0f, i / 8.0f, there);
+		for (int c = 0; c < 3; c++) {
+			CHECK(fabsf(whole[c] - there[c]) < 0.01f, "place %d, colour %d: %g, in the part %g", i, c, whole[c], there[c]);
+		}
+	}
+	part.lsc.on = false;
+	isp_lsc_part(&part, (const float[4]){ 0, 0, 0.5f, 0.5f });
+	CHECK(!part.lsc.on, "none stays none");
+}
+
 int
 main(int argc, char **argv)
 {
@@ -685,6 +895,9 @@ main(int argc, char **argv)
 		{ "white_balance", scenario_white_balance },
 		{ "preview_sharpness", scenario_preview_sharpness },
 		{ "merge", scenario_merge },
+		{ "finer", scenario_finer },
+		{ "crisp", scenario_crisp },
+		{ "shading_part", scenario_shading_part },
 		{ "highlights", scenario_highlights },
 	};
 

@@ -29,6 +29,13 @@ float merge_large(const struct hakios_camera_frame *f, uint8_t *const raw[], int
     const struct hakios_camera_frame *to, uint8_t *out, float *spread, merge_each each);
 
 /*
+ * What merge_large() has softened made crisp again, from raw into out (as large): what the brightness differs by from that round
+ * about it, `by' times over, for all colours alike. In a picture twice as fine as the sensor that is the sensor's own finest detail.
+ */
+#define MERGE_CRISP     4.0f    /* `by' for a picture twice as fine as its frames */
+void merge_crisp(const struct hakios_camera_frame *f, const uint8_t *raw, uint8_t *out, float by, merge_each each);
+
+/*
  * Light that raw has cut off at white, from a frame of ratio times less exposure (the same shape; laid over raw first), and
  * the whole range brought under white again: what is below 0.4 of it is as it was, the rest is drawn together by the light
  * around it, so that its detail stays. wb: the white balance to come. The brightest there was, 1 being raw's white; up to
