@@ -585,6 +585,52 @@ small_cores_not_parked(void)
 	CHECK(recommended() == 0xff, "not any more: every core back: %#x", recommended());
 }
 
+/* the battery cannot give more (board/bcl.c): some fast cores not to be used, the small ones in their place, until it can */
+static uint32_t battery_pauses;
+
+uint32_t
+hakios_bcl_paused_cores(void)
+{
+	return *(volatile uint32_t *)&battery_pauses;
+}
+
+static void
+cores_paused_for_the_battery(void)
+{
+	parking_phone("", 0x0f);
+	WAIT_FOR(recommended() == 0xf0, 1000);
+	battery_pauses = 0x20;
+	WAIT_FOR(recommended() == 0xdf, 1000);
+	CHECK(recommended() == 0xdf, "level 0: core 5 not used, the small ones are: %#x", recommended());
+	battery_pauses = 0xe0;
+	WAIT_FOR(recommended() == 0x1f, 1000);
+	CHECK(recommended() == 0x1f, "level 1 as well: %#x", recommended());
+	big_cores_busy(95);
+	usleep(100000);
+	CHECK(recommended() == 0x1f, "however busy: %#x", recommended());
+	battery_pauses = 0xf0;                  /* (every fast core: a board file's mistake) */
+	WAIT_FOR(recommended() == 0xff, 1000);
+	CHECK(recommended() == 0xff, "never all of them: %#x", recommended());
+	battery_pauses = 0;
+	big_cores_busy(10);
+	WAIT_FOR(recommended() == 0xf0, 1000);
+	CHECK(recommended() == 0xf0, "over: the small ones parked again: %#x", recommended());
+	CHECK(all_writes() == 0 && epss.elsewhere == 0, "no clock touched: %u", all_writes());
+}
+
+/* ... with no core parked */
+static void
+cores_paused_without_parking(void)
+{
+	parking_phone("park_small=0", 0x0f);
+	battery_pauses = 0xc0;
+	WAIT_FOR(recommended() == 0x3f, 1000);
+	CHECK(recommended() == 0x3f, "cores 6 and 7 not used: %#x", recommended());
+	battery_pauses = 0;
+	WAIT_FOR(recommended() == 0xff, 1000);
+	CHECK(recommended() == 0xff, "and given back: %#x", recommended());
+}
+
 /* which cores each class of thread is for (qos_place), as it is by default and as its sysctl changes it */
 static void
 classes_placed(void)
@@ -643,6 +689,8 @@ main(int argc, char **argv)
 		{ "small_cores_kept_parked", small_cores_kept_parked }, { "small_cores_not_parked", small_cores_not_parked },
 		{ "nothing_to_park", nothing_to_park }, { "classes_placed", classes_placed }, { "classes_not_placed", classes_not_placed },
 		{ "classes_not_placed_if_asked", classes_not_placed_if_asked },
+		{ "cores_paused_for_the_battery", cores_paused_for_the_battery },
+		{ "cores_paused_without_parking", cores_paused_without_parking },
 	};
 
 	if (argc < 2) {

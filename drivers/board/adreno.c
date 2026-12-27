@@ -5837,7 +5837,7 @@ hakios_adreno_minute(void)
  * BoardGPU.cpp (every 50 ms, 250 ms while the GPU idles at the slowest; under the GPU's lock, as everything here)
  * asks the GMU for the speed the load wants, by the policy of adreno_dcvs.h, and never above what the GPU's two
  * sensors allow, nor above what board/thermal.c's hold on the processors allows (adreno_soc_cap(): the SoC hot from
- * whatever heats it, the GPU slower as well); a submission after 200 ms without one asks for the fastest allowed before the core sees it.
+ * whatever heats it, the GPU slower as well), nor above what the battery can give (board/bcl.c); a submission after 200 ms without one asks for the fastest allowed before the core sees it.
  * The load is the GMU's busy counter, which counts 19.2 MHz ticks while the GPU is busy whatever its speed
  * (Linux v6.12 a6xx_gpu.c: hw_init and a6xx_gpu_busy, a6xx_gmu.xml). The bus vote that goes with each speed is the
  * board's gpu { } speed-bus (an index into the GMU's table of bus votes, step 17); without it, none is changed.
@@ -5886,6 +5886,8 @@ static int32_t gpu_temp_test;           /* kern.hakios.gpu_temp_test: millidegre
 
 /* board/thermal.c, when it is in the kernel (QCOM_THERMAL): how far it holds the processors back, of how far it can */
 extern uint32_t hakios_thermal_step(uint32_t *of) __attribute__((weak));
+/* board/bcl.c: how many speeds below its fastest the battery leaves the GPU */
+extern uint32_t hakios_bcl_gpu_down(void) __attribute__((weak));
 
 static uint64_t
 dcvs_ns(void)
@@ -5994,7 +5996,10 @@ dcvs_ceiling(void)
 {
 	unsigned ceiling = dcvs_cap < dcvs_limit ? dcvs_cap : dcvs_limit;
 
-	return dcvs_soc >= 1 && dcvs_soc < ceiling ? dcvs_soc : ceiling;
+	if (dcvs_soc >= 1 && dcvs_soc < ceiling) {
+		ceiling = dcvs_soc;
+	}
+	return hakios_bcl_gpu_down != NULL ? MIN(ceiling, adreno_battery_cap(dcvs_top, hakios_bcl_gpu_down())) : ceiling;
 }
 
 /* The SoC limiter's cap, from where board/thermal.c holds the processors now; said when it changes. */

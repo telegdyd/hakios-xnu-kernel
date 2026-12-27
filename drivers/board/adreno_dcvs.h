@@ -59,6 +59,13 @@ adreno_soc_cap(unsigned top, uint32_t step, uint32_t most)
 	return down >= top ? 1 : top - down;
 }
 
+/* The fastest speed `down` speeds below the top: what board/bcl.c leaves the GPU while the battery cannot give more. */
+static inline unsigned
+adreno_battery_cap(unsigned top, uint32_t down)
+{
+	return down < top ? top - down : 1;
+}
+
 /*
  * The speed wanted now, from `level`, the speed it runs at. With the GMU's busy counter (`busy_valid`): from 40 %
  * busy the fastest (kept while at least 25 % so an active burst does not oscillate between the top two speeds),

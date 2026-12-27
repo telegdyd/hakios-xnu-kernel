@@ -36,6 +36,7 @@
 	// gpu-a660        an Adreno of the A660 family (642, 642L, 643, 660 ...) behind a GMU (gpu=1); needs gpu { }
 	// gpu-a730        an Adreno 730 (gen7) behind a GMU: the same gpu { }, steps 1 to 10 so far (adreno=10)
 	// gpu-ifpc        with gpu-a730: the GMU powers the 3D core down between frames (gpu=1; gpu_ifpc=0 keeps it up)
+	// bcl-pmic5       cores and the GPU held back while the battery is near its limit (on by itself; bcl=0 not); needs bcl { }
 	// gpu-slumber     with gpu-a730: deeper idle collapse after 1 s without work (gpu=1; gpu_slumber=0 keeps it awake)
 	// and these, each a driver of one part wired the way one phone has it -- list one only if your phone
 	// has that part on the same pins and bus (drivers/board/board.h, Documentation/drivers.md):
@@ -74,6 +75,15 @@
 	// thermal {
 		// floor-mhz = <1000 1100 1100>; // the slowest each group of cores is held back to: one value for each
 		//                              // group of the SoC file's cpufreq { } domain-cores
+	// };
+
+	// What is held back when the battery cannot give more, for the feature "bcl-pmic5": the PMICs' own monitors of it
+	// (the tree's nodes qcom,bcl-v5), and what the tree's thermal zones "...-bcl-lvl0" to "-lvl2" cool at each level.
+	// bcl {
+		// monitors = <0x347 0x247>;    // SPMI slave << 8 | the high byte of the registers; first the one that sees the current
+		// current-ma = <9000 10000>;   // the trips of the zones "...-ibat-lvl0" and "-lvl1"
+		// pause-cores = <0x20 0xc0 0>; // the cores each level leaves unused, a bit each
+		// gpu-down = <2 4 7>;          // how many speeds below its fastest the GPU stays (the GPU's cooling states)
 	// };
 
 	// The keys, for the feature "buttons-pmic". A peripheral is SPMI slave << 8 | the high byte of its

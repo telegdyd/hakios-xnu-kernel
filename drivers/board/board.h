@@ -66,6 +66,9 @@ enum {
 	                                         * psci_smp.c, cpu_idle, screen_off_cores) */
 	HAKIOS_HAS_SOC_SLEEP     = 1ull << 30,    /* APSS RPMh sleep/wake TCS sets, ARC/MMCX/CX collapse, UFS idle/power-down
 	                                         * and USB cable-out parking (drivers/board/soc_sleep.c, ufshc.c, usb_net.c) */
+	HAKIOS_HAS_BCL_PMIC5     = 1ull << 40,    /* cores and the GPU held back while the battery is near its limit, by the
+	                                         * PMICs' own monitors of its voltage and current, as the board's bcl { }
+	                                         * says (board/bcl.c, bcl) */
 	/*
 	 * Drivers of one part, wired the way one phone has it (the pins, the bus, the chip): a board lists
 	 * one only if it has that part wired that way. Asked for on any other board, the driver says so and
@@ -140,6 +143,7 @@ enum {
 
 #define HAKIOS_CPU_GROUPS       4               /* groups of cores with a clock of their own, at most */
 #define HAKIOS_TSENS_MAX        8               /* TSENS controllers of a SoC, at most (SM8845 has seven) */
+#define HAKIOS_BCL_MONITORS     2               /* the PMICs that watch the battery (bcl { }), at most */
 #define HAKIOS_CAMERA_CLOCKS    8               /* MCLKs, and CSI receivers, of a SoC's camera, at most */
 
 /* the layouts of the cores' frequency hardware (soc: cpufreq { block }; board/cpufreq_hw.h) */
@@ -638,6 +642,17 @@ struct hakios_board {
 		uint32_t tsens[HAKIOS_TSENS_MAX];       /* the TSENS controllers' readings, 0: none */
 		uint32_t floor_mhz[HAKIOS_CPU_GROUPS];  /* the slowest each group of cores is held back to */
 	} thermal;
+
+	/*
+	 * the battery's current limiter (board: bcl { }): the PMICs' monitors, SPMI slave << 8 | peripheral, the first the one
+	 * that sees the battery's current; and what each of the three levels holds back (board/bcl.c)
+	 */
+	struct {
+		uint16_t monitors[HAKIOS_BCL_MONITORS]; /* 0: none */
+		uint32_t current_ma[2];         /* the current at which levels 0 and 1 trip */
+		uint32_t pause_cores[3];        /* the cores not to be used, a bit each by the chip's numbers */
+		uint8_t gpu_down[3];            /* how many speeds below its fastest the GPU stays */
+	} bcl;
 
 	/*
 	 * the cores' idle states (soc: cpu-idle { }; board: cpu-idle { }): PSCI CPU_SUSPEND parameters, as the device tree's

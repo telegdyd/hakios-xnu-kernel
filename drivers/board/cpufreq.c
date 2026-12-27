@@ -561,6 +561,7 @@ extern uint32_t psci_smp_screen_off_level(void) __attribute__((weak));
 extern uint64_t psci_smp_screen_off_mask(void) __attribute__((weak));
 extern void psci_smp_screen_off_stats(uint64_t abs_out[4], uint32_t *levels_out, uint32_t *changes_out) __attribute__((weak));
 extern bool hakios_audio_active(void) __attribute__((weak));
+extern uint32_t hakios_bcl_paused_cores(void) __attribute__((weak));   /* board/bcl.c: not to be used, by the chip's numbers */
 extern bool hakios_screen_off(void);                          /* arch/arm64/kernel/psci_smp.c */
 extern void hakios_screen_pause_leeway(uint32_t on_ms, uint32_t off_ms, uint32_t leeway_ms);
 
@@ -1028,12 +1029,25 @@ cpupower_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused 
 SYSCTL_PROC(_kern_hakios, OID_AUTO, cpupower, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0, cpupower_sysctl, "A",
     "time at each row of each governed group with the screen on and off, and under the interface's floor, since the boot");
 
+/* the kernel's cores that are not to be used while the battery cannot give more; the others are left at least one */
+static uint32_t
+paused_cores(const ml_topology_info_t *topology, uint32_t big)
+{
+	const uint32_t cores = hakios_bcl_paused_cores != NULL ? hakios_bcl_paused_cores() : 0;
+	uint32_t paused = 0;
+
+	for (unsigned int i = 0; cores != 0 && i < topology->num_cpus && i < 32; i++) {
+		paused |= (cores >> (topology->cpus[i].phys_id >> 8 & 0xff) & 1) << i;
+	}
+	return (big & ~paused) != 0 ? paused : 0;
+}
+
 static void
 park_thread(void *arg __unused, wait_result_t wr __unused)
 {
 	const ml_topology_info_t *topology = ml_get_topology_info();
 	uint64_t idle_before[MAX_CPUS] = { 0 }, then = mach_absolute_time(), said = then, ten;
-	uint32_t big = 0, all = 0, calm = 0;
+	uint32_t big = 0, all = 0, calm = 0, told;
 	bool parked;
 
 	for (unsigned int i = 0; i < topology->num_cpus && i < MAX_CPUS && i < 32; i++) {
@@ -1054,8 +1068,10 @@ park_thread(void *arg __unused, wait_result_t wr __unused)
 	nanoseconds_to_absolutetime(10 * NSEC_PER_SEC, &ten);
 	nanoseconds_to_absolutetime(GOV_HINT_MS * NSEC_PER_MSEC, &gov_hint_span);
 	parked = unequal && park_wanted != 0;
+	told = all;
 	if (parked) {
 		sched_perfcontrol_update_recommended_cores(big);
+		told = big;
 		park_stat.parks++;
 		printf("cpufreq: small cores %#x parked while the big ones (%#x) have room (park_small=0: not)\n", all & ~big, big);
 	}
@@ -1071,12 +1087,14 @@ park_thread(void *arg __unused, wait_result_t wr __unused)
 		 */
 		const bool screen_off = hakios_screen_off();
 		const uint32_t place = screen_off ? 0 : MIN(qos_place, 2u);
+		uint32_t paused;
 
 		if (placing && place != qos_placed) {
 			qos_place_set(place);
 		}
 		hakios_screen_pause_leeway(PARK_MS, 400, 600);
 		now = mach_absolute_time();
+		paused = paused_cores(topology, big);
 		uint64_t on_mask = (screen_off && psci_smp_screen_off_mask != NULL) ? psci_smp_screen_off_mask() : all;
 		uint32_t busy_sum = 0, busy_cnt = 0;
 		for (unsigned int i = 0; i < topology->num_cpus && i < MAX_CPUS && i < 32; i++) {
@@ -1092,7 +1110,7 @@ park_thread(void *arg __unused, wait_result_t wr __unused)
 				busy_sum += busy_of[i];
 				busy_cnt++;
 			}
-			if ((big >> i) & 1) {
+			if (((big & ~paused) >> i) & 1) {
 				least = MIN(least, 100 * busy / (now - then));
 			}
 		}
@@ -1121,25 +1139,26 @@ park_thread(void *arg __unused, wait_result_t wr __unused)
 		}
 		if (!parking && !parked) {
 			/* (no parking: the governor alone) */
-		} else if (screen_off || !parking) {
+		} else if (screen_off || !parking || paused != 0) {    /* (with fast cores not to be used, the small ones stand in) */
 			if (parked) {
-				sched_perfcontrol_update_recommended_cores(all);
 				parked = false;
 				park_stat.unparked++;
 			}
 			calm = 0;
 		} else if (parked && least >= PARK_BUSY) {
-			sched_perfcontrol_update_recommended_cores(all);
 			parked = false;
 			calm = 0;
 			park_stat.unparked++;
 		} else if (!parked) {
 			calm = least < PARK_CALM ? calm + 1 : 0;
 			if (calm >= PARK_CALM_TIMES) {
-				sched_perfcontrol_update_recommended_cores(big);
 				parked = true;
 				park_stat.parks++;
 			}
+		}
+		if (told != ((parked ? big : all) & ~paused)) {
+			told = (parked ? big : all) & ~paused;
+			sched_perfcontrol_update_recommended_cores(told);
 		}
 		if (now - said >= ten) {
 			char rows[96] = "";

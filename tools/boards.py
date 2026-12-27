@@ -174,6 +174,9 @@ BOARD_SCHEMA = {
                   'panel_reset': (int, False), 'panel_enable': (int, False), 'panel_supplies': ([str], False)},
     'thermal': {'floor_mhz': ([int], False)},
     'cpu_idle': {'screen_off_cores': (int, False)},
+    # the battery's current limiter (board/bcl.c): the PMICs' monitors (SPMI slave << 8 | peripheral; the first sees the
+    # current), the current of levels 0 and 1, and what each of the three levels holds back
+    'bcl': {'monitors': ([int], True), 'current_ma': ([int], True), 'pause_cores': ([int], True), 'gpu_down': ([int], True)},
     # channels, ires_ua: the rear LED's channels of the module and their current resolution (Android's camera-flash torch-source);
     # torch_ma: the current per channel Android's flashlight asks (measured: Android's tree has only the most). Without them: one
     # LED on channel 0, 12.5 mA steps, 125 mA (the first phone's). flash_ma: the current per channel Android's camera lights
@@ -266,7 +269,7 @@ KEY_WITH_UNDERSCORE = re.compile(r'(?<![\w.])(' + '|'.join(sorted(
     {key for schema in (SOC_SCHEMA, BOARD_SCHEMA) for section, keys in schema.items() for key in list(keys) + [section]
      if '_' in key} | {key for key in CAMERA_SENSOR if '_' in key}, key=len, reverse=True)) + r')(?![\w(=])')
 # what a feature needs of the SoC file: a board cannot list a feature its SoC has no addresses for
-FEATURE_NEEDS = {'bluetooth-wcn-uart': ('pins', 'clocks', 'rpmh', 'spmi'), 'virtio': ('virtio',), 'cpufreq-scmi': ('scmi_perf',), 'cpufreq-epss': ('cpufreq',), 'display-scan': ('display',), 'display-flip': ('display',), 'display-power': ('display', 'clocks'), 'cpu-idle': ('cpu_idle',), 'soc-sleep': ('rpmh', 'clocks'), 'buttons-pmic': ('spmi',),
+FEATURE_NEEDS = {'bluetooth-wcn-uart': ('pins', 'clocks', 'rpmh', 'spmi'), 'virtio': ('virtio',), 'cpufreq-scmi': ('scmi_perf',), 'cpufreq-epss': ('cpufreq',), 'display-scan': ('display',), 'display-flip': ('display',), 'display-power': ('display', 'clocks'), 'cpu-idle': ('cpu_idle',), 'soc-sleep': ('rpmh', 'clocks'), 'buttons-pmic': ('spmi',), 'bcl-pmic5': ('spmi',),
                  'torch-pm8350c': ('spmi',), 'ddr-rpmh': ('rpmh',),
                  'camera-sm7325': ('spmi', 'pins', 'clocks', 'rpmh', 'smmu', 'camera'),
                  'camera-sm8450': ('pins', 'clocks', 'rpmh', 'smmu', 'camera'),
@@ -290,7 +293,7 @@ FEATURE_NEEDS = {'bluetooth-wcn-uart': ('pins', 'clocks', 'rpmh', 'spmi'), 'virt
 # ... and the stream of the SMMU that a part's DMA comes in on: [stream ID, mask], from the device tree's iommus
 STREAM_OF = {'speaker-aw88261': 'audio_stream', 'speaker-tfa9874': 'audio_stream', 'wifi-wcn6750': 'wifi_stream', 'camera-sm7325': 'camera_stream',
              'camera-sm8450': 'camera_stream'}
-WRITES_TO_PMIC = ('bluetooth-wcn-uart', 'torch-pm8350c', 'camera-sm7325', 'haptic-pm8350b')    # ... these through the arbiter's channels as well
+WRITES_TO_PMIC = ('bluetooth-wcn-uart', 'torch-pm8350c', 'camera-sm7325', 'haptic-pm8350b', 'bcl-pmic5')    # ... these through the arbiter's channels as well
 # The boot arguments that start a feature's driver, as a porter is to try them: the level that only looks
 # first where there is one. (Documentation/boot-args.md has every argument; a test holds these names to it.)
 FEATURE_BOOTARGS = {
@@ -300,6 +303,7 @@ FEATURE_BOOTARGS = {
     'ddr-rpmh': 'ddr=1 looks; ddr=2 with cpufreq=1 votes',
     'battery-uefi': 'battery=1',
     'buttons-pmic': 'buttons=1',
+    'bcl-pmic5': 'on by itself; bcl=0 holds nothing back for the battery',
     'adsp': 'adsp=1',
     'display-scan': 'fb_scan=1, the default',
     'display-flip': 'fb_flip=1, the default, with the GPU putting frames on the panel (gpu=1; fb_gpu=1, the default)',
@@ -338,7 +342,7 @@ FEATURE_BOOTARGS = {
 # features that are a driver of one part as one phone has it wired, by the first word of their names
 PART_DRIVERS = ('bluetooth', 'touch', 'speaker', 'haptic', 'imu', 'torch', 'camera', 'wifi', 'mic', 'modem')
 # ... and of the board's own file
-FEATURE_NEEDS_OF_BOARD = {'bluetooth-wcn-uart': 'bluetooth', 'bluetooth-qca6490': 'bluetooth', 'display-flip': 'display', 'display-power': 'display', 'gpu-a660': 'gpu', 'gpu-a730': 'gpu', 'gpu-dcvs': 'gpu', 'gpu-ifpc': 'gpu', 'gpu-slumber': 'gpu', 'adsp': 'adsp', 'buttons-pmic': 'buttons', 'torch-pm8350c': 'torch',
+FEATURE_NEEDS_OF_BOARD = {'bluetooth-wcn-uart': 'bluetooth', 'bluetooth-qca6490': 'bluetooth', 'display-flip': 'display', 'display-power': 'display', 'gpu-a660': 'gpu', 'gpu-a730': 'gpu', 'gpu-dcvs': 'gpu', 'gpu-ifpc': 'gpu', 'gpu-slumber': 'gpu', 'adsp': 'adsp', 'buttons-pmic': 'buttons', 'bcl-pmic5': 'bcl', 'torch-pm8350c': 'torch',
                           'haptic-aw86927': 'haptic', 'haptic-pm8350b': 'haptic_pmic', 'speaker-aw88261': 'speaker', 'speaker-tfa9874': 'speaker', 'mic-wcd938x': 'mic', 'touch-goodix': 'touch',
                           'touch-ft3658u': 'touch', 'touch-ft5x06': 'touch_i2c', 'touch-s3908': 'touch_i2c', 'camera-sm7325': 'camera', 'camera-sm8450': 'camera',
                           'video-iris2': 'video', 'imu-lsm6dso': 'imu',
@@ -1251,6 +1255,18 @@ def load(problems=None):
                 problems.add(f'{rel} [cpu-idle]', f'{state}: two values, the PSCI parameter and the least residency in us')
         if idle.get('screen_off_cores', 0) & 1:
             problems.add(f'{rel} [cpu-idle]', 'screen-off-cores: never the boot processor (bit 0)')
+        limiter = data.get('bcl')
+        if limiter is not None:
+            cores = (1 << soc.get('platform', {}).get('cores', 8)) - 1
+            if not 1 <= len(limiter['monitors']) <= 2 or any(not 0 < m <= 0xfff or m & 0xff == 0 for m in limiter['monitors']):
+                problems.add(f'{rel} [bcl]', "monitors: one or two, SPMI slave << 8 | the high byte of the monitor's registers "
+                                             '(0x347: slave 3, registers 0x4700)')
+            if len(limiter['current_ma']) != 2 or any(not 1000 <= ma <= 10000 for ma in limiter['current_ma']):
+                problems.add(f'{rel} [bcl]', 'current-ma: two currents of 1000 to 10000 mA')
+            if len(limiter['pause_cores']) != 3 or any(m & ~cores or m & 1 for m in limiter['pause_cores']):
+                problems.add(f'{rel} [bcl]', "pause-cores: a mask of the chip's cores for each of three levels, never core 0")
+            if len(limiter['gpu_down']) != 3 or any(not 0 <= down <= 15 for down in limiter['gpu_down']):
+                problems.add(f'{rel} [bcl]', 'gpu-down: a number of speeds, 0 to 15, for each of three levels')
         if 'virtio' in data.get('features', []) and len(data['features']) > 1:
             problems.add(rel, 'feature "virtio" is an emulator\'s: not beside the features of a phone')
         if data.get('screen', {}).get('statusbar_leading_shift', 0) > 200:
@@ -1836,6 +1852,12 @@ def table_text(socs, boards):
                        f'.l3 = {{ {pair("l3")} }}, .llcc = {{ {pair("llcc")} }}, '
                        f'.screen_off_cores = {idle_board.get("screen_off_cores", 0):#x}, '
                        f'.soc_cores = {soc.get("platform", {}).get("cores", 0)} }},')
+        limiter = board.get('bcl')
+        if limiter:
+            out.append(f'\t\t.bcl = {{ .monitors = {{ {", ".join(f"{m:#05x}" for m in limiter["monitors"])} }}, '
+                       f'.current_ma = {{ {", ".join(map(str, limiter["current_ma"]))} }}, '
+                       f'.pause_cores = {{ {", ".join(f"{m:#x}" for m in limiter["pause_cores"])} }}, '
+                       f'.gpu_down = {{ {", ".join(map(str, limiter["gpu_down"]))} }} }},')
         if has_thermal:
             floors = ', '.join(str(v) for v in thermal.get('floor_mhz', [])) or '0'
             out += [

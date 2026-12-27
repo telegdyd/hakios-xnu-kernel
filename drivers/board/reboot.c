@@ -36,6 +36,7 @@ HAKIOS_DEFINE_SAY(ml_get_interrupts_enabled())
 
 extern void hakios_s3908_quiesce(void) __attribute__((weak));
 extern void hakios_buttons_quiesce(void) __attribute__((weak));
+extern void hakios_bcl_quiesce(void) __attribute__((weak));
 extern void hakios_adsp_stop(void) __attribute__((weak));
 extern void hakios_slpi_stop(void) __attribute__((weak));
 extern int64_t psci_smp_call(uint64_t function, uint64_t arg1, uint64_t arg2, uint64_t arg3) __attribute__((weak));
@@ -166,6 +167,9 @@ hakios_fastboot_reset(void)
 {
 	if (hakios_s3908_quiesce != NULL) {
 		hakios_s3908_quiesce();
+	}
+	if (hakios_bcl_quiesce != NULL) {
+		hakios_bcl_quiesce();
 	}
 	if (hakios_buttons_quiesce != NULL) {
 		hakios_buttons_quiesce();

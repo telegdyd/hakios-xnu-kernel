@@ -129,6 +129,15 @@ config QCOM_THERMAL
 	  policy (board/thermal.c). Its rows are the cores' frequency block's (EPSS's or the OSM's), or SCMI's where the
 	  firmware sets them.
 
+config QCOM_BCL
+	bool "Holding the cores and the GPU back when the battery cannot give more (BCL)"
+	default y
+	select QCOM_SPMI
+	help
+	  The battery's current limiter of the PMIC5 generation's PMICs: fast cores not used and the GPU slower while the
+	  battery's voltage is under one of its trips or its current over one (board/bcl.c, bcl=0 not), as the board's
+	  bcl { } says.
+
 config QCOM_CPUFREQ
 	bool "CPU frequency through EPSS or the OSM, the cores' load, the small cores parked"
 	default y

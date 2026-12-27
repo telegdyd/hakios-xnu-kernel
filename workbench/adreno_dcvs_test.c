@@ -30,6 +30,8 @@ main(void)
 	assert(adreno_thermal_cap(1, 1, 3, 30000, 30000) == 1);
 
 	/* the SoC's limiter: nothing held back the top, all of it the slowest, in between to the nearest speed */
+	assert(adreno_battery_cap(12, 0) == 12 && adreno_battery_cap(12, 2) == 10 && adreno_battery_cap(12, 7) == 5);
+	assert(adreno_battery_cap(3, 2) == 1 && adreno_battery_cap(3, 3) == 1 && adreno_battery_cap(3, 7) == 1);
 	assert(adreno_soc_cap(3, 0, 10) == 3);
 	assert(adreno_soc_cap(3, 0, 0) == 3);
 	assert(adreno_soc_cap(3, 5, 0) == 3);

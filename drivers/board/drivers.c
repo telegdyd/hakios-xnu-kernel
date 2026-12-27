@@ -33,6 +33,7 @@ extern void hakios_soc_qup_votes_unclaimed(void) __attribute__((weak));   /* boa
 extern void hakios_prof_start(void);            /* osfmk/arm64/prof.c */
 extern void hakios_backlight_init(void);        /* bsd/dev/board/backlight.c */
 extern void hakios_thermal_init(void);          /* bsd/dev/board/thermal.c */
+extern void hakios_bcl_init(void);              /* bsd/dev/board/bcl.c */
 extern void hakios_imu_init(void);              /* bsd/dev/board/imu.c */
 extern void hakios_rtc_init(void);              /* bsd/dev/board/rtc.c */
 extern void hakios_slpi_init(void);             /* bsd/dev/board/slpi.c */
@@ -124,6 +125,9 @@ hakios_drivers_init(void)
 	}
 	if (CONFIG_QCOM_THERMAL) {
 		hakios_thermal_init();  /* boot-arg thermal=N: held back when hot, hw.thermal.* */
+	}
+	if (CONFIG_QCOM_BCL) {
+		hakios_bcl_init();  /* held back when the battery cannot give more (bcl=0: not), kern.hakios.bcl */
 	}
 
 	/* what talks to the other processors */

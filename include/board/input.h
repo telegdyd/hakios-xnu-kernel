@@ -83,6 +83,7 @@ bool hakios_battery_went_quiet(void);  /* its temperature was known in this run 
 /* one transfer at a time through the PMIC arbiter for this system (bsd/dev/board/buttons.c) */
 void hakios_spmi_lock(void);
 void hakios_spmi_unlock(void);
+bool hakios_spmi_interrupts(void);     /* its interrupt line is served (by the same driver) */
 /*
  * How the battery is, as the audio DSP's battery manager says (bsd/dev/board/adsp.c, with adsp=1):
  * handed to bsd/dev/board/battery.c, which keeps it for the sysctls kern.hakios.battery_* and
@@ -194,6 +195,7 @@ void hakios_soc_sleep_init(void);
 void hakios_soc_sleep_follow(const uint32_t *khz, uint32_t groups);
 bool hakios_soc_sleep_quiesce(void);
 void hakios_buttons_quiesce(void);
+void hakios_bcl_quiesce(void);
 bool hakios_ufs_power_down(void);
 /* the cameras of an SM8450 (bsd/dev/board/camera_sm8450.c, camera_icp.c, iris.c) */
 void hakios_cam_probe_init(void);      /* boot-arg cam=5 (or cam_probe=N): the camera, its ICP (icp=) and the codec (iris=) */

@@ -423,10 +423,13 @@ D:	Documentation/writing-a-driver.md
 THERMAL
 F:	drivers/board/thermal.c
 F:	drivers/board/thermal_core.h
+F:	drivers/board/bcl.c
+F:	drivers/board/bcl_core.h
+T:	workbench/bcl_driver_test.c
 T:	workbench/thermal_driver_test.c
 T:	workbench/thermal_test.c
 D:	Documentation/thermal.md
-K:	thermal { }; thermal=
+K:	thermal { }; thermal=; bcl { }; bcl=
 
 TOOLS, CHECKS AND RELEASES
 F:	Makefile

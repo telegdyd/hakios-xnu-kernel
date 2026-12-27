@@ -77,6 +77,10 @@
 #define CHANNEL_STATUS          0x08
 #define CHANNEL_WDATA0          0x10            /* the bytes to write, the first in the lowest byte */
 #define CHANNEL_WDATA1          0x14            /* ... the fifth to the eighth */
+/* ... in the channels block alone: the interrupts of the channel's peripheral, a bit for each of its inputs */
+#define CHNL_ACC_ENABLE         0x100
+#define CHNL_IRQ_STATUS         0x104
+#define CHNL_IRQ_CLEAR          0x108
 #define OBSERVER_DATA0          0x18            /* the bytes read, the first in the lowest byte */
 #define OBSERVER_DATA1          0x1c
 #define STATUS_DONE             0x1

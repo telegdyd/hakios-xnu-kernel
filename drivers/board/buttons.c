@@ -495,9 +495,6 @@ pin_input(void)
 
 /* ---- interrupts through the PMIC arbiter and PDC (soc.dtsi: spmi { intr, interrupt-pdc }, pins { pdc }) ---- */
 
-#define CHNL_ACC_ENABLE         0x100
-#define CHNL_IRQ_STATUS         0x104
-#define CHNL_IRQ_CLEAR          0x108
 #define PDC_ENABLE_BANK0        0x010
 #define PDC_CFG(pin)            (0x110 + 4 * (pin))
 #define PDC_VERSION             0x1000
@@ -513,6 +510,7 @@ extern void hakios_sleep_wake_source(uint32_t intid) __attribute__((weak));
 extern void gic_v3_spi_mask(uint32_t intid) __attribute__((weak));
 extern void gic_v3_spi_unmask(uint32_t intid) __attribute__((weak));
 extern bool hakios_screen_off(void) __attribute__((weak));
+extern bool hakios_bcl_interrupt(uint32_t channel) __attribute__((weak));       /* board/bcl.c */
 extern wait_result_t hakios_assert_wait_net(event_t event, uint32_t ms) __attribute__((weak));
 
 static struct {
@@ -649,6 +647,13 @@ keys_irq_arrived(__unused void *context, uint32_t intid)
 	thread_wakeup((event_t)&keys_irq.rang);
 }
 
+/* the arbiter's line is served: another driver's channel may bring an interrupt (hakios_bcl_interrupt()) */
+bool
+hakios_spmi_interrupts(void)
+{
+	return keys_irq.on;
+}
+
 static void
 keys_irq_service(uint8_t *pon_bits, uint8_t *pin_bits)
 {
@@ -665,6 +670,9 @@ keys_irq_service(uint8_t *pon_bits, uint8_t *pin_bits)
 
 			pending &= pending - 1;
 			ch = (pon.found && apid == pon.channel) ? pon_chnl : (pin.found && apid == pin.channel) ? pin_chnl : 0;
+			if (ch == 0 && hakios_bcl_interrupt != NULL && hakios_bcl_interrupt(apid)) {
+				continue;
+			}
 			if (ch == 0) {
 				ch = hakios_spmi_map_write(&arb, apid);
 				if (ch == 0) {
