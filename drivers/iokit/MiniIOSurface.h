@@ -146,6 +146,7 @@ public:
 	uint32_t                        writers;
 	bool                            refreshSnapshot(void);
 	uint32_t                        drawn;          /* the GPU's last submission that names the pixels (0: none; BoardGPU.cpp) */
+	bool                            programDrew;    /* ... and it was a program's, not the window server's */
 	uint32_t                        readDrawn;      /* ... as it was when the processors last read them from memory (MiniIOSurfaceForProcessors) */
 	char                            maker[17];      /* the program that made the surface (BoardGPU.cpp's account of cache pushes) */
 	uint32_t                        cpuSynced;      /* ...the one a lock last waited for and took out of the processor's cache */

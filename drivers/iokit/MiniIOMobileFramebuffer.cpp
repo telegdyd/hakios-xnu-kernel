@@ -5722,7 +5722,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 	uint32_t set = swapWord(swap, SWAP_LAYERS_SET);
 	uint64_t began = mach_absolute_time(), gpuWaitUs = 0, nanos, ready, shown, composed, drawn;
 	const uint64_t taken = began;
-	uint32_t layers = 0;
+	uint32_t layers = 0, pictures[4] = { 0, 0, 0, 0 };
 	MiniIOSurface * recorded = NULL;
 	bool report;
 
@@ -5732,6 +5732,10 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 	 * of its frame two or three swaps ago, long done, and that old picture went on the panel -- the flicker of everything that moves
 	 * (still frames are the same picture). A surface whose last submission has not changed since it was last shown is waited for, up
 	 * to SWAP_NEW_MS, to be named by a newer one; then for the GPU, as before.
+	 * Not a program's own layer (Photos' grid, Maps' map): the window server takes a picture of a program's only once the kernel
+	 * has it, and gives the one that stands again with a frame of its own. Waited for, that one was named by the program's next
+	 * drawing into the surface, three pictures on: shown too early, it was the one that stood when its turn came, and was waited
+	 * for again, every third frame of a scroll ahead of its time and the next one back.
 	 */
 	for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
 		MiniIOSurface * s = surfaces[layer];
@@ -5743,7 +5747,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 		}
 		for (slot = 0; slot < SHOWN_SLOTS && fShown[slot].sid != s->sid; slot++) {
 		}
-		if (slot < SHOWN_SLOTS && fShown[slot].drawn == s->drawn && s->drawn != 0) {
+		if (slot < SHOWN_SLOTS && fShown[slot].drawn == s->drawn && s->drawn != 0 && !s->programDrew) {
 			uint64_t waitedUs = 0;
 
 			while (s->drawn == fShown[slot].drawn && waitedUs < SWAP_NEW_MS * 1000) {
@@ -5786,6 +5790,10 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 			IOLockUnlock(fSwapLock);
 			return;
 		}
+	}
+	/* (fb_times: which pictures these are; by the time the frame is on the panel a program may have drawn the next into them) */
+	for (unsigned layer = 0; layer < SWAP_LAYERS && layer < 4; layer++) {
+		pictures[layer] = surfaces[layer] != NULL ? surfaces[layer]->drawn : 0;
 	}
 	fStatWaiting += mach_absolute_time() - began;
 	gpuWaitUs = micros(mach_absolute_time() - began);
@@ -6216,9 +6224,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 			.layers = layers | (scannedOut ? 1u << 31 : 0), .taken = taken, .ready = ready,
 			.flipped = fFlipWritten >= taken ? fFlipWritten : 0 };
 
-		for (unsigned layer = 0; layer < SWAP_LAYERS && layer < 4; layer++) {
-			t.drawn[layer] = surfaces[layer] != NULL ? surfaces[layer]->drawn : 0;
-		}
+		memcpy(t.drawn, pictures, sizeof(t.drawn));
 		frameTimesShown(&t);
 	}
 	if (recorded != NULL) {

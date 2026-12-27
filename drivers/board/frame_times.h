@@ -17,7 +17,7 @@ struct frame_times_frame {
 	uint32_t        refresh;        /* the pictures the display had begun when it was told of this one (INTF_FRAME_COUNT) */
 	uint32_t        line;           /* ... and the line it was at */
 	uint32_t        layers;         /* the layers set; bit 31: shown as it is, not copied */
-	uint32_t        drawn[4];       /* each layer's surface: the submission that drew it last */
+	uint32_t        drawn[4];       /* each layer's surface: the submission that had drawn it last when it was taken */
 	uint64_t        due;            /* the refresh told to the window server last before it began this frame */
 	uint64_t        told;           /* ... when it was told */
 	uint64_t        begun;          /* SwapBegin */

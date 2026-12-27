@@ -3395,6 +3395,7 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 			b->fence = request->fence;
 			if (b->surface != NULL && ((flags & (MSM_SUBMIT_BO_WRITE | GPU_SUBMIT_BO_TRACK)) != 0 ||
 			    (flags & (MSM_SUBMIT_BO_READ | MSM_SUBMIT_BO_WRITE)) == 0)) {
+				b->surface->programDrew = fYields;
 				b->surface->drawn = request->fence;
 				if (b->surface->ubwcPitch != 0) {
 					hakios_fb_frame_event('g', b->surface->sid, request->fence);
