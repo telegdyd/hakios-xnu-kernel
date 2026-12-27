@@ -420,6 +420,36 @@ switches(void)
 	CHECK(clean(), "nothing written elsewhere");
 }
 
+/* kern.hakios.bcl_on: off is as it was found, and nothing is held; on is as at the start, a level under way seen */
+static void
+off_and_on(void)
+{
+	uint8_t before[2][256];
+
+	phone();
+	memcpy(before[0], first.reg, 256);
+	memcpy(before[1], second.reg, 256);
+	start("");
+	levels(&first, 1);
+	set_as_root("bcl_on", 0);
+	CHECK(hakios_bcl_paused_cores() == 0 && hakios_bcl_gpu_down() == 0, "let go");
+	CHECK(memcmp(&before[0][0x11], &first.reg[0x11], 5) == 0 && memcmp(&before[0][0x46], &first.reg[0x46], 7) == 0, "the first's");
+	CHECK(memcmp(&before[1][0x11], &second.reg[0x11], 5) == 0 && channel_on[FIRST] == 0 && channel_on[SECOND] == 0, "the second's");
+	usleep(200 * 1000);
+	CHECK(hakios_bcl_paused_cores() == 0, "and not watched");
+	CHECK(try_as_root("bcl_trip_ma", 200) == EINVAL && try_as_root("bcl_on", 2) == EINVAL, "refused");
+	set_as_root("bcl_on", 1);
+	WAIT_FOR(hakios_bcl_paused_cores() == 0x20, 1000);
+	CHECK(hakios_bcl_paused_cores() == 0x20, "under way still: held again");
+	levels(&first, 0);
+	WAIT_FOR(hakios_bcl_paused_cores() == 0, 1000);
+	WAIT_FOR((spmi_get(&first, 0x15) & 7) == 7, 1000);
+	CHECK(spmi_get(&first, 0x4b) == 0x73 && (spmi_get(&first, 0x15) & 7) == 7 && channel_on[FIRST] == 1, "as at the start");
+	levels(&second, 2);
+	CHECK(hakios_bcl_paused_cores() == 0xc0, "by its interrupt: %#x", hakios_bcl_paused_cores());
+	CHECK(clean(), "nothing written elsewhere");
+}
+
 /* the run's end: every register as it was found, nothing more from the driver */
 static void
 put_back(void)
@@ -478,7 +508,7 @@ main(int argc, char **argv)
 		{ "numbers", numbers }, { "set_up", set_up }, { "trips_and_passes", trips_and_passes }, { "levels_add_up", levels_add_up },
 		{ "tripped_at_the_start", tripped_at_the_start }, { "back_before_its_interrupt", back_before_its_interrupt },
 		{ "without_interrupts", without_interrupts }, { "stops_answering", stops_answering },
-		{ "dropped_transfers", dropped_transfers }, { "not_ours", not_ours }, { "switches", switches }, { "put_back", put_back },
+		{ "dropped_transfers", dropped_transfers }, { "not_ours", not_ours }, { "switches", switches }, { "off_and_on", off_and_on }, { "put_back", put_back },
 		{ "off_when_told", off_when_told }, { "not_listed", not_listed },
 	};
 

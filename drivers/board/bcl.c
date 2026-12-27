@@ -23,6 +23,7 @@
  *   bcl=0                    off: nothing read, nothing written (on by default on a board with "bcl-pmic5")
  *   kern.hakios.bcl          what is held now; each monitor's readings, trips and how often each level tripped; the
  *                            time each level was held
+ *   kern.hakios.bcl_on       (root) 0: the monitors put back as they were found and nothing held, 1: watched again
  *   kern.hakios.bcl_test     (root) levels to hold as if they had tripped, a bit each; 0 none
  *   kern.hakios.bcl_trip_ma  (root) the current at which level 0 trips, to have the PMIC itself trip it; 0 the board's
  *
@@ -94,6 +95,7 @@ static struct hakios_spmi arb;
 static LCK_GRP_DECLARE(bcl_lck_grp, "hakios-bcl");
 static LCK_MTX_DECLARE(bcl_lock, &bcl_lck_grp);
 static bool running, leaving;
+static uint32_t watching = 1;                   /* kern.hakios.bcl_on */
 static uint32_t held, held_test;                /* levels, a bit each */
 static uint32_t trip_ma;                        /* kern.hakios.bcl_trip_ma */
 static uint32_t held_cores, held_gpu;           /* what that holds back, for cpufreq.c and adreno.c */
@@ -260,7 +262,7 @@ look(struct monitor *m)
 bool
 hakios_bcl_interrupt(uint32_t channel)
 {
-	for (unsigned i = 0; i < HAKIOS_BCL_MONITORS && !leaving; i++) {
+	for (unsigned i = 0; i < HAKIOS_BCL_MONITORS && !leaving && watching; i++) {
 		struct monitor *m = &monitors[i];
 		uint32_t status;
 
@@ -285,9 +287,9 @@ hakios_bcl_interrupt(uint32_t channel)
 
 /* ---- the start, the watch, the end ------------------------------------------------------------------ */
 
-/* The monitor found, its state said, the current's trips and the interrupts set (the lock held). */
+/* The monitor found, its state said (the lock held). */
 static bool
-monitor_start(struct monitor *m, uint16_t id, const uint32_t *current_ma)
+monitor_start(struct monitor *m, uint16_t id, bool current)
 {
 	const char *problem;
 	uint8_t kind[2] = { 0, 0 }, enable = 0, is[8] = { 0 };
@@ -310,7 +312,7 @@ monitor_start(struct monitor *m, uint16_t id, const uint32_t *current_ma)
 	}
 	memcpy(m->found_interrupts, &is[1], sizeof(m->found_interrupts));
 	memcpy(m->found_current, &m->trips[3], sizeof(m->found_current));
-	m->current = current_ma != NULL;
+	m->current = current;
 	readings(m, &mv, &ma);
 	say("bcl: slave %u channel %d: type %#x/%#x, enable %#x, trips %#x %#x %#x, current's %#x %#x; interrupts: now %#x, edge %#x, "
 	    "high %#x, low %#x, on %#x; %u mV a cell, %d mA\n", id >> 8, m->channel, kind[0], kind[1], enable, m->trips[0],
@@ -321,29 +323,56 @@ monitor_start(struct monitor *m, uint16_t id, const uint32_t *current_ma)
 		say("bcl: slave %u: its write channel cannot be mapped: not watched\n", id >> 8);
 		return false;
 	}
-	for (unsigned i = 0; current_ma != NULL && problem == NULL && i < 2; i++) {
-		problem = monitor_write(m, (uint8_t)(BCL_CURRENT_TRIPS + i), bcl_ma_code(current_ma[i]));
+	if (!(enable & 0x80)) {
+		(void)monitor_write(m, BCL_MONITOR_EN, 0x80);
 	}
-	if (problem == NULL && !(enable & 0x80)) {
-		problem = monitor_write(m, BCL_MONITOR_EN, 0x80);
+	return true;
+}
+
+/* The current's trips and the interrupts, as this driver has them (the lock held). */
+static void
+monitor_set(struct monitor *m)
+{
+	const uint32_t *current_ma = hakios_board()->bcl.current_ma;
+	const uint8_t *is = m->found_interrupts;
+	const char *problem = NULL;
+	uint8_t on = 0;
+
+	for (unsigned i = 0; m->current && problem == NULL && i < 2; i++) {
+		problem = monitor_write(m, (uint8_t)(BCL_CURRENT_TRIPS + i), bcl_ma_code(current_ma[i]));
 	}
 	/* a level's interrupt: its bit going up */
 	wr(m->write + CHNL_IRQ_CLEAR, 0xff);
 	wr(m->write + CHNL_ACC_ENABLE, 1);
-	if (problem != NULL || (problem = monitor_write(m, INT_SET_TYPE, is[1] | BCL_ALL_LEVELS)) != NULL ||
-	    (problem = monitor_write(m, INT_POLARITY_HIGH, is[2] | BCL_ALL_LEVELS)) != NULL ||
-	    (problem = monitor_write(m, INT_POLARITY_LOW, is[3] & (uint8_t)~BCL_ALL_LEVELS)) != NULL ||
+	if (problem != NULL || (problem = monitor_write(m, INT_SET_TYPE, is[0] | BCL_ALL_LEVELS)) != NULL ||
+	    (problem = monitor_write(m, INT_POLARITY_HIGH, is[1] | BCL_ALL_LEVELS)) != NULL ||
+	    (problem = monitor_write(m, INT_POLARITY_LOW, is[2] & (uint8_t)~BCL_ALL_LEVELS)) != NULL ||
 	    (problem = monitor_write(m, INT_LATCHED_CLR, BCL_ALL_LEVELS)) != NULL ||
 	    (problem = monitor_write(m, INT_EN_SET, BCL_ALL_LEVELS)) != NULL || (problem = monitor_read(m, BCL_TRIPS, m->trips, 5)) != NULL ||
-	    (problem = monitor_read(m, INT_NOW, is, 8)) != NULL) {
-		say("bcl: slave %u: setting it up: %s\n", id >> 8, problem);
+	    (problem = monitor_read(m, INT_EN_SET, &on, 1)) != NULL) {
+		say("bcl: slave %u: setting it up: %s\n", m->id >> 8, problem);
 	}
-	say("bcl: slave %u trips under %u, %u and %u mV a cell; interrupts on %#x\n", id >> 8, bcl_mv(m->trips[0]),
-	    bcl_compare_mv(m->trips[1]), bcl_compare_mv(m->trips[2]), is[5]);
+	say("bcl: slave %u trips under %u, %u and %u mV a cell; interrupts on %#x\n", m->id >> 8, bcl_mv(m->trips[0]),
+	    bcl_compare_mv(m->trips[1]), bcl_compare_mv(m->trips[2]), on);
 	if (m->current) {
-		say("bcl: slave %u trips over %d and %d mA\n", id >> 8, bcl_ma(m->trips[3]), bcl_ma(m->trips[4]));
+		say("bcl: slave %u trips over %d and %d mA\n", m->id >> 8, bcl_ma(m->trips[3]), bcl_ma(m->trips[4]));
 	}
-	return true;
+}
+
+/* ... and as the firmware left them */
+static void
+monitor_reset(struct monitor *m)
+{
+	(void)monitor_write(m, INT_EN_CLR, BCL_ALL_LEVELS);
+	(void)monitor_write(m, INT_LATCHED_CLR, BCL_ALL_LEVELS);
+	(void)monitor_write(m, INT_SET_TYPE, m->found_interrupts[0]);
+	(void)monitor_write(m, INT_POLARITY_HIGH, m->found_interrupts[1]);
+	(void)monitor_write(m, INT_POLARITY_LOW, m->found_interrupts[2]);
+	for (unsigned level = 0; m->current && level < 2; level++) {
+		(void)monitor_write(m, (uint8_t)(BCL_CURRENT_TRIPS + level), m->found_current[level]);
+	}
+	wr(m->write + CHNL_ACC_ENABLE, 0);
+	wr(m->write + CHNL_IRQ_CLEAR, 0xff);
 }
 
 /* true if an interrupt ended it */
@@ -373,7 +402,10 @@ bcl_thread(__unused void *arg, __unused wait_result_t result)
 	if (hakios_spmi_map(&arb)) {
 		running = true;
 		for (unsigned i = 0; i < HAKIOS_BCL_MONITORS && board->bcl.monitors[i] != 0; i++) {
-			watched += monitor_start(&monitors[i], board->bcl.monitors[i], i == 0 ? board->bcl.current_ma : NULL);
+			if (monitor_start(&monitors[i], board->bcl.monitors[i], i == 0)) {
+				monitor_set(&monitors[i]);
+				watched++;
+			}
 		}
 	}
 	lck_mtx_unlock(&bcl_lock);
@@ -387,14 +419,14 @@ bcl_thread(__unused void *arg, __unused wait_result_t result)
 
 		lck_mtx_lock(&bcl_lock);
 		for (unsigned i = 0; i < HAKIOS_BCL_MONITORS && !leaving; i++) {
-			if (monitors[i].write != 0) {
+			if (monitors[i].write != 0 && watching) {
 				look(&monitors[i]);
 				quiet = quiet && monitors[i].held == 0;
 			}
 		}
 		apply();
 		lck_mtx_unlock(&bcl_lock);
-		if (bcl_wait(quiet && hakios_spmi_interrupts() ? NET_MS : HOLD_MS)) {
+		if (bcl_wait(!watching || (quiet && hakios_spmi_interrupts()) ? NET_MS : HOLD_MS)) {
 			delay_for_interval(HOLD_MS, NSEC_PER_MSEC);     /* (what the interrupt held, held so long at least) */
 		}
 	}
@@ -420,16 +452,7 @@ hakios_bcl_quiesce(void)
 		if (m->write == 0) {
 			continue;
 		}
-		(void)monitor_write(m, INT_EN_CLR, BCL_ALL_LEVELS);
-		(void)monitor_write(m, INT_LATCHED_CLR, BCL_ALL_LEVELS);
-		(void)monitor_write(m, INT_SET_TYPE, m->found_interrupts[0]);
-		(void)monitor_write(m, INT_POLARITY_HIGH, m->found_interrupts[1]);
-		(void)monitor_write(m, INT_POLARITY_LOW, m->found_interrupts[2]);
-		for (unsigned level = 0; m->current && level < 2; level++) {
-			(void)monitor_write(m, (uint8_t)(BCL_CURRENT_TRIPS + level), m->found_current[level]);
-		}
-		wr(m->write + CHNL_ACC_ENABLE, 0);
-		wr(m->write + CHNL_IRQ_CLEAR, 0xff);
+		monitor_reset(m);
 		say("bcl: slave %u as it was found; levels tripped %u, %u and %u times\n", m->id >> 8, m->count[0], m->count[1],
 		    m->count[2]);
 	}
@@ -458,7 +481,7 @@ bcl_sysctl SYSCTL_HANDLER_ARGS
 	lck_mtx_lock(&bcl_lock);
 	account();
 	at = (size_t)snprintf(text, sizeof(text), "%s: levels %#x held (cores %#x, GPU -%u); held %llu %llu %llu ms; %u interrupts%s, "
-	    "%u failed transfers", running ? "on" : "off", held, held_cores, held_gpu, milliseconds(held_for[0]),
+	    "%u failed transfers", running && watching ? "on" : "off", held, held_cores, held_gpu, milliseconds(held_for[0]),
 	    milliseconds(held_for[1]), milliseconds(held_for[2]), interrupts, hakios_spmi_interrupts() ? "" : " (not served: polled)",
 	    failed);
 	for (unsigned i = 0; i < HAKIOS_BCL_MONITORS && at < sizeof(text); i++) {
@@ -506,6 +529,42 @@ bcl_test_sysctl SYSCTL_HANDLER_ARGS
 }
 
 static int
+bcl_on_sysctl SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	int value = running && watching, error = sysctl_handle_int(oidp, &value, 0, req);
+
+	if (error != 0 || req->newptr == USER_ADDR_NULL) {
+		return error;
+	}
+	if ((value != 0 && value != 1) || !running || leaving) {
+		return EINVAL;
+	}
+	if ((uint32_t)value == watching) {
+		return 0;
+	}
+	lck_mtx_lock(&bcl_lock);
+	for (unsigned i = 0; i < HAKIOS_BCL_MONITORS; i++) {
+		if (monitors[i].write == 0) {
+			continue;
+		}
+		if (value) {
+			monitor_set(&monitors[i]);
+		} else {
+			monitor_reset(&monitors[i]);
+			monitors[i].held = 0;
+		}
+	}
+	watching = (uint32_t)value;
+	trip_ma = 0;
+	apply();
+	lck_mtx_unlock(&bcl_lock);
+	__atomic_store_n(&rang, 1, __ATOMIC_RELEASE);
+	thread_wakeup((event_t)&rang);          /* (a level under way already is found by a look) */
+	return 0;
+}
+
+static int
 bcl_trip_sysctl SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
@@ -516,7 +575,7 @@ bcl_trip_sysctl SYSCTL_HANDLER_ARGS
 	if (error != 0 || req->newptr == USER_ADDR_NULL) {
 		return error;
 	}
-	if (value < 0 || (uint32_t)value > usual || m->write == 0 || leaving) {
+	if (value < 0 || (uint32_t)value > usual || m->write == 0 || !watching || leaving) {
 		return EINVAL;
 	}
 	lck_mtx_lock(&bcl_lock);
@@ -533,6 +592,8 @@ bcl_trip_sysctl SYSCTL_HANDLER_ARGS
 SYSCTL_DECL(_kern_hakios);
 SYSCTL_PROC(_kern_hakios, OID_AUTO, bcl, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, bcl_sysctl, "A",
     "the battery's current limiter: what is held back now, each monitor's readings and trips, how often each level tripped");
+SYSCTL_PROC(_kern_hakios, OID_AUTO, bcl_on, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, bcl_on_sysctl, "I",
+    "1: the battery's current limiter watches; 0: the PMICs' monitors as they were found, nothing held");
 SYSCTL_PROC(_kern_hakios, OID_AUTO, bcl_test, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, bcl_test_sysctl, "I",
     "levels of the battery's current limiter to hold as if they had tripped, a bit each (0 to 7)");
 SYSCTL_PROC(_kern_hakios, OID_AUTO, bcl_trip_ma, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, bcl_trip_sysctl, "I",
