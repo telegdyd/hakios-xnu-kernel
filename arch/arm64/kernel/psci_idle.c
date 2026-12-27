@@ -1115,6 +1115,9 @@ extern uint64_t wake_abstime;           /* osfmk/arm/cpu_common.c: machdep.wake_
 extern void gic_v3_spi_set_pending(uint32_t intid);
 #define GIC_INTID_SPI_MIN_SLEEP 32
 extern void hakios_sleep_pet(void);
+extern bool hakios_soc_sleep_span(void) __attribute__((weak));       /* drivers/board/soc_sleep.c: at a pet, whether the SoC stays up */
+#define SLEEP_BY_HELD           1023            /* woken_by: no wake source, the sleep ended for that (GenericARMPE.cpp) */
+uint32_t hakios_sleep_pet_seconds = SLEEP_PET_SECONDS;               /* kern.hakios.sleep_pet_seconds (GenericARMPE.cpp) */
 extern int hakios_its_sleep_mask(bool masked) __attribute__((weak));  /* drivers/board/its.c: the MSIs' LPIs */
 extern bool hakios_its_lpi(uint32_t intid) __attribute__((weak));     /* drivers/board/its.c: an LPI's handler */
 #define SLEEP_INTID_LPI_MIN     8192
@@ -1325,6 +1328,8 @@ hakios_sleep_wait(uint32_t seconds, uint32_t *woken_by, uint64_t *asleep_ns, uin
 	processor_t processor;
 	boolean_t enabled;
 	bool deep;
+	const uint32_t pet_seconds = hakios_sleep_pet_seconds >= 1 && hakios_sleep_pet_seconds <= 10 ?
+	    hakios_sleep_pet_seconds : SLEEP_PET_SECONDS;
 
 	*woken_by = 0;
 	*asleep_ns = 0;
@@ -1385,7 +1390,7 @@ hakios_sleep_wait(uint32_t seconds, uint32_t *woken_by, uint64_t *asleep_ns, uin
 	deep = sleep_deep_on(boot);
 	hakios_sleep_pet();
 	fed++;
-	pet_at = start + SLEEP_PET_SECONDS * freq;
+	pet_at = start + pet_seconds * freq;
 	for (;;) {
 		uint64_t next;
 		uint32_t intid;
@@ -1399,7 +1404,11 @@ hakios_sleep_wait(uint32_t seconds, uint32_t *woken_by, uint64_t *asleep_ns, uin
 			hakios_sleep_pet();
 			fed++;
 			while (pet_at <= now) {
-				pet_at += SLEEP_PET_SECONDS * freq;
+				pet_at += pet_seconds * freq;
+			}
+			if (deep && hakios_soc_sleep_span != NULL && hakios_soc_sleep_span()) {
+				by = SLEEP_BY_HELD;
+				break;
 			}
 		}
 		next = pet_at < end ? pet_at : end;

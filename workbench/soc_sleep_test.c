@@ -190,9 +190,15 @@ find_gcc_reg(vm_offset_t address)
 	return NULL;
 }
 
+#define MOCK_RECORDS    0x5a000000u              /* the AOP's sleep records: cxsd's count alone moves */
+static uint32_t mock_cxsd;
+
 uint32_t
 hakios_test_rd(vm_offset_t address)
 {
+	if (address >= MOCK_RECORDS && address < MOCK_RECORDS + 0x1000u) {
+		return address == MOCK_RECORDS + 0x100u + SS_RECORD + 4u ? mock_cxsd : 0;
+	}
 	if (address >= MOCK_RSC_PA && address < MOCK_RSC_PA + 0x10000u) {
 		uint32_t off = (uint32_t)(address - MOCK_RSC_PA);
 		if (off == 0x0) return 0x00020000u;
@@ -522,6 +528,46 @@ pcie0_settles_and_ages(void)
 	CHECK(hakios_soc_pcie0_settle(20, 20, NULL) == -1, "a clock that never stops: given up");
 }
 
+/* one span of the sleep: its CX collapses, and whether the DSP has the link's clock running at its end */
+static bool
+span_of(uint32_t downs, bool clock)
+{
+	mock_cxsd += downs;
+	mock_branches[4] = clock ? 0 : 1u << 31;
+	return hakios_soc_sleep_span();
+}
+
+static void
+spans_without_soc_sleep(void)
+{
+	char text[64];
+
+	setup_board();
+	hakios_soc_sleep_init();
+	hakios_soc_sleep_spans_begin(2);
+	CHECK(!span_of(0, false) && !span_of(0, false) && !span_of(0, false), "no records to read: no sleep is ended");
+
+	ss_window = MOCK_RECORDS;
+	ss_rec_off = 0x100;
+	mock_drv_ready = true;
+	hakios_soc_sleep_spans_begin(2);
+	CHECK(!span_of(17, false) && !span_of(15, true) && !span_of(0, true) && !span_of(16, false), "one span alone ends nothing");
+	CHECK(!span_of(0, true) && span_of(0, false), "two in a row do");
+	CHECK(hakios_soc_sleep_spans(text, sizeof(text)) == 3 && strcmp(text, "D1 d1 C1 D1 C1 H1") == 0, "told in their order: %s", text);
+
+	hakios_soc_sleep_spans_begin(0);
+	for (unsigned i = 0; i < 100; i++) {
+		CHECK(!span_of(0, false), "no limit: never ended");
+	}
+	CHECK(hakios_soc_sleep_spans(text, sizeof(text)) == 0 && strcmp(text, "H100") == 0, "a hundred: %s", text);
+
+	hakios_soc_sleep_spans_begin(0);
+	for (unsigned i = 0; i < 3 * SPAN_RUNS; i++) {
+		(void)span_of(i % 2, false);
+	}
+	CHECK(hakios_soc_sleep_spans(text, 8) == 3 * SPAN_RUNS / 2 && strlen(text) == 7, "a small buffer: cut: %s", text);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -529,7 +575,7 @@ main(int argc, char **argv)
 		{ "bcm_sum_and_sets", bcm_sum_and_sets },
 		{ "floor_follow_and_screen_off", floor_follow_and_screen_off }, { "display_rests", display_rests_and_back },
 		{ "llcc_down_gating_and_collapse", llcc_down_gating_and_collapse },
-		{ "pcie0_settles_and_ages", pcie0_settles_and_ages },
+		{ "pcie0_settles_and_ages", pcie0_settles_and_ages }, { "spans_without_soc_sleep", spans_without_soc_sleep },
 	};
 
 	if (argc < 2) {

@@ -2181,6 +2181,88 @@ hakios_soc_sleep_records(uint32_t count[3], uint64_t ms[3])
 }
 
 /*
+ * Whether the SoC goes on going down, span by span, while the system sleeps. The watchdog's pets wake our processor every 5 s
+ * (psci_idle.c's hakios_sleep_wait()), and each is a sleep begun anew: a link in the audio DSP's use right then may leave the
+ * AOSS up from there on, as one just handed over does at a sleep's start (hakios_soc_pcie0_settle(), below).
+ * 2026-12-27, unplugged: a sleep of 588 s had CX down for 269 s, the link's clock found running at 4 of its asks, at none of any
+ * other sleep's; those had it down 92 % of their time. CX goes down some 3 times a second, the modem and the DSPs waking for
+ * themselves, so a span in which its count stands still had none.
+ *
+ * _begin(): before a sleep, threads still running; limit: so many spans in a row without end it (0: never).
+ * hakios_soc_sleep_span(): at a pet, interrupts off, no other processor up: true when the sleep is to end.
+ * hakios_soc_sleep_spans(): afterwards, the spans in their order as a line, into buf (D: CX went down, H: it did not, C: nor
+ * did it and the DSP had the link's clock running at the pet, d: it did, the clock running), and how many it did in.
+ */
+#define SPAN_RUNS       16
+static struct {
+	bool on;
+	uint32_t limit, count, in_a_row, down, n;
+	struct {
+		char kind;
+		uint32_t n;
+	} run[SPAN_RUNS];
+} span;
+
+void hakios_soc_sleep_spans_begin(uint32_t limit);
+void
+hakios_soc_sleep_spans_begin(uint32_t limit)
+{
+	char name[5];
+	uint64_t ticks = 0;
+	bool in = false;
+
+	lck_mtx_lock(&ss_lock);
+	ss_map();
+	bzero(&span, sizeof(span));
+	span.limit = limit;
+	span.on = ss_record(1, name, &span.count, &ticks, &in);
+	lck_mtx_unlock(&ss_lock);
+}
+
+bool hakios_soc_sleep_span(void);
+bool
+hakios_soc_sleep_span(void)
+{
+	char name[5], kind;
+	uint32_t count = 0;
+	uint64_t ticks = 0;
+	bool in = false, clock;
+
+	if (!span.on || !ss_record(1, name, &count, &ticks, &in)) {
+		return false;
+	}
+	clock = arc_gcc != 0 && hakios_pcie_drv_cx_ready != NULL && hakios_pcie_drv_cx_ready() &&
+	    !(rd(arc_gcc + ARC_PCIE0_PIPE_CLK) & (1u << 31));
+	if (count != span.count) {
+		kind = clock ? 'd' : 'D';
+		span.down++;
+		span.in_a_row = 0;
+	} else {
+		kind = clock ? 'C' : 'H';
+		span.in_a_row++;
+	}
+	span.count = count;
+	if (span.n == 0 || (span.run[span.n - 1].kind != kind && span.n < SPAN_RUNS)) {
+		span.run[span.n++].kind = kind;
+	}
+	span.run[span.n - 1].n++;               /* (more runs than there is room for: counted with the last) */
+	return span.limit != 0 && span.in_a_row >= span.limit;
+}
+
+uint32_t hakios_soc_sleep_spans(char *buf, size_t size);
+uint32_t
+hakios_soc_sleep_spans(char *buf, size_t size)
+{
+	int n = 0;
+
+	buf[0] = 0;
+	for (uint32_t i = 0; i < span.n && n >= 0 && (size_t)n < size; i++) {
+		n += snprintf(buf + n, size - (size_t)n, "%s%c%u", i ? " " : "", span.run[i].kind, span.run[i].n);
+	}
+	return span.down;
+}
+
+/*
  * Who kept CX up while the system slept (GenericARMPE::sleepKernel()), as Linux's sys_pm_vx.c does around a suspend.
  * start: the AOP's CX monitor (the dt's sys-pm-vx) asked for again, its log starting over (a line a second, as many as
  * its log holds); then (start false) its lines read: each DRV (sequencer) that voted for CX, in how many of them and at

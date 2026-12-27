@@ -36,6 +36,7 @@ kern_return_t processor_start(processor_t processor);
 kern_return_t processor_exit(processor_t processor);
 extern uint32_t processor_avail_count;
 int hakios_sleep_wait(uint32_t seconds, uint32_t *woken_by, uint64_t *asleep_ns, uint32_t *pets);    /* psci_idle.c */
+extern uint32_t hakios_sleep_pet_seconds;                                                               /* psci_idle.c */
 size_t hakios_sleep_deep_text(char *buf, size_t size);                                                  /* psci_idle.c */
 void hakios_sleep_keep_lpis(bool keep);                                                                 /* psci_idle.c */
 int hakios_ufs_sleep_prepare(unsigned ms, int *why) __attribute__((weak));                              /* ufshc_power.h */
@@ -50,6 +51,8 @@ void lx_doze_sleep_over(void);
 void lx_doze_slept(unsigned long long ns) __attribute__((weak));                                        /* lx_80211.c */
 unsigned lx_rx_ours_ms(void) __attribute__((weak));                                                     /* lx_80211.c */
 int hakios_soc_pcie0_settle(unsigned maxMs, unsigned ageMs, bool (*calledOff)(void)) __attribute__((weak));     /* soc_sleep.c */
+void hakios_soc_sleep_spans_begin(uint32_t limit) __attribute__((weak));                                 /* soc_sleep.c */
+uint32_t hakios_soc_sleep_spans(char *buf, size_t size) __attribute__((weak));                           /* soc_sleep.c */
 uint32_t hakios_buttons_power_presses(void) __attribute__((weak));                                       /* buttons.c */
 size_t hakios_soc_lpm_mon_raw(char *buf, size_t size) __attribute__((weak));                            /* soc_sleep.c */
 size_t hakios_sleep_deep_one(char *buf, size_t size) __attribute__((weak));                             /* psci_idle.c */
@@ -1051,6 +1054,20 @@ SYSCTL_UINT(_kern_hakios, OID_AUTO, sleep_lpis, CTLFLAG_RW | CTLFLAG_LOCKED, &gS
  * to its end. 0: no retry.
  */
 static uint32_t gSleepWifiRetry = 10;
+/*
+ * kern.hakios.sleep_held_spans: a sleep in which the SoC has not gone down for that many of its 5 s spans in a row
+ * (soc_sleep.c: hakios_soc_sleep_span()) ends, dark, and the next begins with the Wi-Fi link handed over anew, which is what
+ * frees it. A dark wake takes some 4 s: one that comes back within a minute doubles the spans, up to 10 minutes' worth, for
+ * something that a new sleep does not cure. 0: never ended.
+ */
+static uint32_t gSleepHeldSpans = 2, gSleepHeldNow, gSleepHeldEnds;
+enum { kSleepHeldMost = 120, kSleepHeldWell = 12, kSleepByHeld = 1023 };      /* (psci_idle.c: SLEEP_BY_HELD) */
+SYSCTL_UINT(_kern_hakios, OID_AUTO, sleep_held_spans, CTLFLAG_RW | CTLFLAG_LOCKED, &gSleepHeldSpans, 0,
+    "spans of 5 s without SoC sleep in a row that end a system sleep, for a new one; 0: never");
+SYSCTL_UINT(_kern_hakios, OID_AUTO, sleep_pet_seconds, CTLFLAG_RW | CTLFLAG_LOCKED, &hakios_sleep_pet_seconds, 0,
+    "seconds between the watchdog's pets while the system sleeps, the spans of sleep_held_spans too (1-10; the default 5)");
+SYSCTL_UINT(_kern_hakios, OID_AUTO, sleep_held_ends, CTLFLAG_RD | CTLFLAG_LOCKED, &gSleepHeldEnds, 0,
+    "system sleeps ended for that");
 /* kern.hakios.sleep_pcie_settle_ms: how long a sleep waits for PCIe0's clocks to stop once the radio dozes, and _age_ms: how
  * long the audio DSP must have had the link before a sleep begins (soc_sleep.c: hakios_soc_pcie0_settle()) */
 static uint32_t gSleepPcieSettleMs = 1000, gSleepPcieAgeMs = 1000;
@@ -1366,6 +1383,12 @@ GenericARMPE::sleepKernel(void)
 		gSleeps.wifi_retries++;
 	}
 	known = hakios_soc_sleep_records != NULL && hakios_soc_sleep_records(n0, ms0);
+	if (hakios_soc_sleep_spans_begin != NULL) {
+		if (gSleepHeldNow < gSleepHeldSpans || gSleepHeldSpans == 0) {
+			gSleepHeldNow = gSleepHeldSpans;
+		}
+		hakios_soc_sleep_spans_begin(test || wifiRetry ? 0 : gSleepHeldNow);
+	}
 	if (hakios_soc_sleep_arc_delta != NULL) {
 		(void) hakios_soc_sleep_arc_delta(true, NULL, 0);
 	}
@@ -1555,7 +1578,28 @@ GenericARMPE::sleepKernel(void)
 	if (root == NULL) {
 		return;
 	}
-	if (by == 27 && wifiRetry) {
+	if (hakios_soc_sleep_spans != NULL && ns >= 5 * NSEC_PER_SEC) {
+		char spans[160];
+		uint32_t well = hakios_soc_sleep_spans(spans, sizeof(spans));
+
+		snprintf(line, sizeof(line), "sleep: spans: %s\n", spans);
+		loader_log_line(line);
+		if (by == kSleepByHeld) {
+			gSleepHeldEnds++;
+			gSleepHeldNow = well >= kSleepHeldWell ? gSleepHeldSpans : MIN(2 * gSleepHeldNow, (uint32_t) kSleepHeldMost);
+		} else if (well >= kSleepHeldWell) {
+			gSleepHeldNow = gSleepHeldSpans;
+		}
+	}
+	if (by == kSleepByHeld) {
+		/* (no SoC sleep any more: dark, powerd sleeps again, the link handed over anew) */
+		gSleeps.dark++;
+		snprintf(line, sizeof(line), "sleep: cut short: the SoC stays up: a dark wake; the next one's limit is %u spans\n",
+		    gSleepHeldNow);
+		loader_log_line(line);
+		root->claimSystemWakeEvent(this, kIOPMWakeEventSource, "hakios sleep held");
+		gDarkWokeAt = mach_absolute_time();
+	} else if (by == 27 && wifiRetry) {
 		/* (the sleep cut short for the radio, awake at its start: dark, powerd sleeps again) */
 		gSleeps.dark++;
 		loader_log_line("sleep: cut short for Wi-Fi (not at rest at the start): a dark wake\n");
