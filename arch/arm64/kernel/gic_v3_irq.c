@@ -401,6 +401,18 @@ gic_v3_spi_bits(uint32_t intid)
 	return r;
 }
 
+/* An edge an SPI has kept while it was masked, forgotten: before a driver starts to listen for the next one. */
+void gic_v3_spi_clear_pending(uint32_t intid);
+void
+gic_v3_spi_clear_pending(uint32_t intid)
+{
+	if (gicd_base == 0 || intid < GIC_INTID_SPI_MIN || intid > gic_intid_most) {
+		return;
+	}
+	gic_write32(gicd_base + GICD_ICPENDR(intid / 32), 1u << (intid % 32));
+	gic_distributor_settle();
+}
+
 /* An SPI pending again (one the sleep's wait took off the CPU interface to clear the way: its handler takes it after). */
 void gic_v3_spi_set_pending(uint32_t intid);
 void

@@ -34,7 +34,9 @@
  * and WAKE_IND (0xfd) are consumed at H4 packet boundaries and answered (WAKE_ACK 0xfc); after 2000 ms without
  * host TX the host sends SLEEP_IND and, once both directions are asleep, the GCC vote bits THIS driver added are
  * cleared. Clocks are gated only when the PDC wake path is armed and verified (otherwise the controller's wake
- * byte could never be received); a controller WAKE_IND through the PDC unmasks the wake interrupt, restores the
+ * byte could never be received). It listens for a falling edge, as Android's and Linux's UART drivers do: WAKE_IND pulls
+ * the line low for a third of a microsecond at a time, which a low level never held long enough to be taken; the
+ * controller went on calling, awake, for as long as it had something to say (2026-12-27). A controller WAKE_IND through the PDC unmasks the wake interrupt, restores the
  * UART clock, pin and RX command, and sends WAKE_ACK. A host packet wakes the controller with WAKE_IND (three
  * 100 ms tries) and WAKE_ACK before it goes out. The controller is still on: IBS sleep is not power-off.
  *
@@ -109,6 +111,8 @@ extern vm_offset_t ml_io_map_wcomb(vm_offset_t phys_addr, vm_size_t size);
 extern kern_return_t thread_terminate(thread_t thread);
 extern const uint8_t *hakios_image_file(const char *dir, const char *name, uint64_t *size, int *disk_out);
 extern void hakios_sleep_wake_source(uint32_t intid) __attribute__((weak));   /* psci_idle.c */
+extern void gic_v3_spi_clear_pending(uint32_t intid);                           /* gic_v3_irq.c */
+extern uint32_t gic_v3_spi_bits(uint32_t intid);
 /* (bt_wcn6750.c defines it; include/board/bt.h declares it too) */
 extern int hakios_bt_state;
 
@@ -129,6 +133,7 @@ HAKIOS_DEFINE_SAY(ml_get_interrupts_enabled())
 #define GCC_CORE2X_CBCR         0x3328cUL         /* wrap2 core_2x branch */
 #define PDC_VERSION             0x1000
 #define PDC_V3_2                0x30200u
+#define PDC_EDGE_FALLING        2u
 #define PDC_BANK(pin)           (0x10u + 4u * ((pin) / 32u))
 #define PDC_BIT(pin)            (1u << ((pin) % 32u))
 #define PDC_CFG(pin)            (0x110u + 4u * (pin))
@@ -333,7 +338,7 @@ static struct {
 
 	uint8_t ring[RX_RING];
 	uint32_t ring_head, ring_tail, ring_count, rx_dropped;
-	uint32_t ibs_sleeps, ibs_wakes, ibs_host_sleeps, ibs_tries, ibs_timeouts, gate_count;
+	uint32_t ibs_sleeps, ibs_wakes, ibs_host_sleeps, ibs_tries, ibs_timeouts, gate_count, gate_wakes;
 	uint32_t garbage, boot_log_packets, boot_other_packets, boot_garbage, boot_events;
 	bool no_gate_said;
 
@@ -348,8 +353,8 @@ sysctl_bt_ibs SYSCTL_HANDLER_ARGS
 #pragma unused(arg1, arg2)
 	char line[200];
 
-	snprintf(line, sizeof(line), "powered %u ibs %u; awake: host %u controller %u; UART clocks gated %u (%u times); sleeps %u, wakes %u, "
-	    "host wakes %u, no answer %u", q.powered, q.ibs_enabled, q.host_awake, q.ctrl_awake, q.clocks_gated, q.gate_count,
+	snprintf(line, sizeof(line), "powered %u ibs %u; awake: host %u controller %u; UART clocks gated %u (%u times, %u ended by the controller); sleeps %u, wakes %u, "
+	    "host wakes %u, no answer %u", q.powered, q.ibs_enabled, q.host_awake, q.ctrl_awake, q.clocks_gated, q.gate_count, q.gate_wakes,
 	    q.ibs_sleeps, q.ibs_wakes, q.ibs_host_sleeps, q.ibs_timeouts);
 	return SYSCTL_OUT(req, line, strlen(line) + 1);
 }
@@ -1994,7 +1999,7 @@ wake_setup_locked(void)
 		return false;
 	}
 	if (!q.wake_irq_attached) {
-		if (gic_v3_spi_attach(q.wake_intid, false, wake_interrupt, NULL) != KERN_SUCCESS) {
+		if (gic_v3_spi_attach(q.wake_intid, true, wake_interrupt, NULL) != KERN_SUCCESS) {
 			say("bt-qca6490: wake: GIC %u cannot be taken; IBS clocks will not be gated\n", q.wake_intid);
 			q.wake_failed = true;
 			return false;
@@ -2014,12 +2019,14 @@ wake_setup_locked(void)
 static bool
 pdc_set_wake_locked(bool on)
 {
-	uint32_t level;
+	uint32_t level = PDC_EDGE_FALLING;      /* (the PDC gives the GIC a rising edge for it) */
 
 	if (pdc == 0 || !q.pdc_saved) {
 		return false;
 	}
-	level = on ? (q.pdc_version >= PDC_V3_2 ? 8u : 0u) : 0u;
+	if (on && q.pdc_version >= PDC_V3_2) {
+		level |= 8u;
+	}
 	pdc_wr(PDC_CFG(q.wake_pdc), level);
 	if (q.pdc_version < PDC_V3_2) {
 		uint32_t bank = pdc_rd(PDC_BANK(q.wake_pdc));
@@ -2066,8 +2073,8 @@ wake_pin_intr_restore_locked(void)
 }
 
 /*
- * Both directions asleep and every condition satisfied: stop the RX command, mux RX to a GPIO input, arm the PDC
- * pin as a level-low wake and verify it, then clear only the GCC vote bits this driver added. If any step of the
+ * Both directions asleep and every condition satisfied: arm the PDC pin for the wake byte's falling edge and verify it,
+ * stop the RX command, mux RX to a GPIO input, then clear only the GCC vote bits this driver added. If any step of the
  * wake path fails, nothing is gated and the clocks stay on.
  */
 static bool
@@ -2092,6 +2099,22 @@ maybe_gate_locked(void)
 	if (!q.wake_irq_attached) {
 		return false;
 	}
+	/* listen for the controller's wake first: one that comes from here on is kept by the GIC, whatever happens to its byte */
+	wake_pin_intr_off_locked();
+	if (!pdc_set_wake_locked(true)) {
+		if (!q.wake_failed) {
+			say("bt-qca6490: ibs: the PDC did not take its wake pin; UART clocks left on\n");
+		}
+		q.wake_failed = true;
+		q.wake_ready = false;
+		return false;
+	}
+	gic_v3_spi_clear_pending(q.wake_intid);
+	sleep_us(10);                           /* (a byte that was on its way: 3.3 us at 3 Mbaud) */
+	if (rd(QSE(SE_GENI_RX_FIFO_STATUS)) & 0x1ffffffu) {
+		(void)pdc_set_wake_locked(false);
+		return false;                   /* taken as any other byte */
+	}
 	/* stop the read, drop what is left in the FIFO */
 	s_stop_command_locked();
 	for (unsigned i = 0; i < 256 && (rd(QSE(SE_GENI_RX_FIFO_STATUS)) & 0x1ffffffu); i++) {
@@ -2099,19 +2122,7 @@ maybe_gate_locked(void)
 	}
 	wr(QSE(SE_GENI_S_IRQ_CLEAR), 0xffffffff);
 	ring_reset_locked();
-	wake_pin_intr_off_locked();
 	wake_pin_program_sleep();
-	if (!pdc_set_wake_locked(true)) {
-		if (!q.wake_failed) {
-			say("bt-qca6490: ibs: the PDC did not take its wake pin; UART clocks left on\n");
-		}
-		q.wake_failed = true;
-		q.wake_ready = false;
-		wake_pin_program_active();
-		wake_pin_intr_off_locked();
-		wr(QSE(SE_GENI_S_CMD0), UART_START);
-		return false;
-	}
 	gcc_vote_wr(q.vote_register, gcc_vote_rd(q.vote_register) & ~q.votes_added);
 	if (q.uart_irq_attached) {
 		gic_v3_spi_mask(q.uart_intid);
@@ -2136,6 +2147,10 @@ exit_gate_locked(bool controller_woke)
 	}
 	if (q.wake_irq_attached) {
 		gic_v3_spi_mask(q.wake_intid);
+		/* (a wake whose interrupt nobody has taken yet: after a system sleep, or at the moment the host itself sends) */
+		if (gic_v3_spi_bits(q.wake_intid) & 2u) {
+			controller_woke = true;
+		}
 	}
 	gcc_vote_wr(q.vote_register, gcc_vote_rd(q.vote_register) | q.votes_added);
 	(void)branch_ready(GCC_CORE_CBCR, false, 500);
@@ -2144,6 +2159,7 @@ exit_gate_locked(bool controller_woke)
 	(void)branch_ready(q.clocks[1], true, 500);
 	(void)branch_ready(q.clocks[2], false, 500);
 	(void)pdc_set_wake_locked(false);
+	gic_v3_spi_clear_pending(q.wake_intid);
 	wake_pin_program_active();
 	wake_pin_intr_off_locked();
 	if (controller_woke) {
@@ -2157,7 +2173,8 @@ exit_gate_locked(bool controller_woke)
 
 		q.ctrl_awake = true;
 		q.wake_rang = false;
-		if (q.ibs_wakes++ < 4) {
+		q.ibs_wakes++;
+		if (q.gate_wakes++ < 4) {
 			say("bt-qca6490: ibs: controller woke the system; UART restored, WAKE_ACK sent\n");
 		}
 		if (uart_transmit_locked(&ack, 1) != 0) {
