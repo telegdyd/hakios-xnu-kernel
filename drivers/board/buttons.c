@@ -981,7 +981,7 @@ pmic_vregs_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unuse
 		all++;
 		on += (status & 0x80) != 0;
 		at += snprintf(text + at, sizeof(text) - (size_t)at,
-		    "sid %u %#06x %-8s sub %#04x status %#04x enable %#04x mode %#04x %u mV %s\n", id >> 8, (id & 0xff) << 8,
+		    "sid %u 0x%04x %-8s sub 0x%02x status 0x%02x enable 0x%02x mode 0x%02x %u mV %s\n", id >> 8, (id & 0xff) << 8,
 		    kinds[head[0]], head[1], status, enable, mode, (unsigned)set[1] << 8 | set[0], (status & 0x80) ? "ON" : "off");
 	}
 	at += snprintf(text + at, sizeof(text) - (size_t)at, "%u regulators, %u on\n", all, on);

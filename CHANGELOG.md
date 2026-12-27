@@ -262,7 +262,7 @@ tags yet, so the current work is one section.
   takes the answer of the device's cache flush after a write (`ufs_service.c`): a failed flush and a read back from the
   cache said "written" of blocks not on the flash. A review of the whole write path found nothing that could write
   outside the darwin partition or at the wrong block.
-- The Metal plug-in (`components/metal/plugin`, five new tests): a draw into another slice or depth layer of the same
+- The Metal plug-in (`graphics/arcturus`, five new tests): a draw into another slice or depth layer of the same
   texture joined the open pass and landed on the first slice; a mip level past the texture's made the default viewport
   loop four billion times; a fragment shader with enough varyings wrote past the link's mask into the position's
   location; and a command buffer, or a tile pass's draws, longer than an indirect buffer's 2^20 words was handed to the
@@ -380,7 +380,7 @@ tags yet, so the current work is one section.
   installed, a different RSN element refuses the join, and the PMK and temporary keys are wiped. Frames are now dropped
   when they fail the radio's checksum, and after keys are set when they come unciphered (counted in the station's line).
   Two Michael failures within 60 s now leave the network for 60 s (TKIP countermeasures). New test
-  `workbench/lx_wpa_test.c` with vectors made outside the driver.
+  `workbench/wpa/test_wpa.c` with vectors made outside the driver.
 - Sound (`sound.c`): a match register and context of the SMMU given back by the sound were taken again later without
   looking, though the Wi-Fi or the modem might have taken them meanwhile, so the sound wrote its stream over theirs and
   their DMA broke. At `sound=4` a period whose write was not sent was lost for good, and after eight the speakers stayed
@@ -562,7 +562,7 @@ tags yet, so the current work is one section.
   pixel types were read as 16-bit; the Metal drawable's first use on two threads at once gave one of them no GPU; a
   PosterBoard dictionary leaked on every retried check.
 
-- The Metal driver's core (`components/metal/plugin`), all found in review before a phone has run it: an indirect
+- The Metal driver's core (`graphics/arcturus`), all found in review before a phone has run it: an indirect
   draw's, an indirect dispatch's, a visibility result's and an argument-buffer member's offset were each added to a
   size and the sum could wrap past the buffer and still pass the bounds test, so the GPU read or wrote just before a
   buffer (one client's memory is every client's); a surface wrapped again while its `Buffer` was being destroyed

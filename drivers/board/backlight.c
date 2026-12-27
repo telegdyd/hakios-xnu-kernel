@@ -664,7 +664,7 @@ dsi_packet(uint8_t type, const uint8_t *buf, uint32_t len, bool low_power, bool 
 	}
 	if (rc != 0) {
 		unsent++;
-		say("backlight: DSI packet %#04x %#04x (%u bytes%s) failed %d, status %#010x int %#010x (failure %u)\n", type,
+		say("backlight: DSI packet 0x%02x 0x%02x (%u bytes%s) failed %d, status 0x%08x int 0x%08x (failure %u)\n", type,
 		    buf[0], len, memory ? ", from memory" : "", rc, rd(dsi + DSI_STATUS), rd(dsi + DSI_INT_CTRL), unsent);
 		if (unsent >= DCS_UNSENT_MAX) {
 			broken = true;

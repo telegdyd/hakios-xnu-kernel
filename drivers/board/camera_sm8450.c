@@ -1777,7 +1777,7 @@ cci_write8(vm_offset_t cci, uint16_t reg, uint8_t value)
 			cci_clear(cci, status);
 			return true;
 		}
-		cam_log("cam_probe: CCI%u M%u write %#06x = %#04x attempt %u, IRQ status %#x\n",
+		cam_log("cam_probe: CCI%u M%u write 0x%04x = 0x%02x attempt %u, IRQ status %#x\n",
 		    (unsigned)WIRED->cci, CCI_M, reg, value, attempt + 1, status);
 		if (!cci_recover(cci, status)) {
 			return false;
@@ -1825,7 +1825,7 @@ cci_write16(vm_offset_t cci, uint16_t reg, uint16_t value)
 	if (cci_dev_write(cci, slave7, bytes, 4)) {
 		return true;
 	}
-	cam_log("cam_probe: CCI%u M%u write16 %#06x = %#06x failed\n",
+	cam_log("cam_probe: CCI%u M%u write16 0x%04x = 0x%04x failed\n",
 	    (unsigned)WIRED->cci, CCI_M, reg, value);
 	return false;
 }
@@ -1837,7 +1837,7 @@ cci_table(vm_offset_t cci, const struct cam_reg *regs, unsigned count, const cha
 		bool ok = regs[i].data_bytes == 2 ? cci_write16(cci, regs[i].addr, regs[i].data) :
 		    cci_write8(cci, regs[i].addr, (uint8_t)regs[i].data);
 		if (!ok) {
-			cam_log("cam_probe: %s %s write %u/%u (%#06x = %#06x, %ub) failed\n", WIRED->chip, name, i + 1, count,
+			cam_log("cam_probe: %s %s write %u/%u (0x%04x = 0x%04x, %ub) failed\n", WIRED->chip, name, i + 1, count,
 			    regs[i].addr, regs[i].data, (unsigned)regs[i].data_bytes);
 			return false;
 		}

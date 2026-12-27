@@ -8,9 +8,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import remote_build as rb
 
 THERE = '''# inputs
-ios      /home/b/ios            tree:aa   # kept
-firmware /home/b/my firmware    tree:bb
-mu       /home/b/mu             git:cc
+ios      /home/user/ios            tree:aa   # kept
+firmware /home/user/my firmware    tree:bb
+mu       /home/user/mu             git:cc
 tool path /usr/lib/llvm/bin
 '''
 
@@ -25,7 +25,7 @@ class Inputs(unittest.TestCase):
 
     def test_one_changed(self):
         other, text = rb.differing(ours(ios='tree:aa', firmware='tree:b2', mu='git:cc'), THERE)
-        self.assertEqual(other, {'firmware': '/home/b/my firmware'})
+        self.assertEqual(other, {'firmware': '/home/user/my firmware'})
         self.assertEqual(text, THERE.replace('tree:bb', 'tree:b2'))
 
     def test_what_is_not_copied(self):

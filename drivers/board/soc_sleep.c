@@ -1135,7 +1135,7 @@ gcc_on_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused in
 		}
 		on++;
 		if (at < (int)sizeof(text) - 100) {
-			at += snprintf(text + at, sizeof(text) - (size_t)at, "%#07x %s %#x\n",
+			at += snprintf(text + at, sizeof(text) - (size_t)at, "0x%05x %s %#x\n",
 			    gcc8450_branches[i].offset, gcc8450_branches[i].name, v);
 		}
 	}
@@ -1143,7 +1143,7 @@ gcc_on_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused in
 	for (unsigned i = 0; i < sizeof(gcc8450_gdscs) / sizeof(gcc8450_gdscs[0]); i++) {
 		uint32_t v = rd(arc_gcc + gcc8450_gdscs[i].offset);
 
-		at += snprintf(text + at, sizeof(text) - (size_t)at, "gdsc %#07x %s %s (%#x)\n", gcc8450_gdscs[i].offset,
+		at += snprintf(text + at, sizeof(text) - (size_t)at, "gdsc 0x%05x %s %s (%#x)\n", gcc8450_gdscs[i].offset,
 		    gcc8450_gdscs[i].name, (v & (1u << 31)) ? "ON" : "off", v);
 	}
 	if (!mm_regs_powered()) {
@@ -1421,7 +1421,7 @@ arc_describe(void)
 		}
 		bool voted = false, by_vote = arc_gate_voted(arc_gate[g], &voted);
 
-		at += snprintf(arc_text + at, sizeof(arc_text) - (size_t)at, "gate %#07x %s: held %llu, now %s%s\n",
+		at += snprintf(arc_text + at, sizeof(arc_text) - (size_t)at, "gate 0x%05x %s: held %llu, now %s%s\n",
 		    arc_gate[g], name, arc_count.gate[g],
 		    (arc_gcc != 0 && !(rd(arc_gcc + arc_gate[g]) & (1u << 31))) ? "RUNNING" : "stopped",
 		    !by_vote ? "" : voted ? " (our vote set: holds)" : " (our vote clear: does not hold)");

@@ -48,7 +48,7 @@ TOKENS = (
     r'\\wsl.localhost\Debian\home\teleg\negroni\userland\sweetd.token',
 )
 HSREG = os.environ.get('HSREG') or os.path.join(HERE, 'bin', 'hsreg')
-WSL_LDID = os.environ.get('WSL_LDID') or '/home/teleg/theos/toolchain/linux/iphone/bin/ldid'
+WSL_LDID = os.environ.get('WSL_LDID') or '~/theos/toolchain/linux/iphone/bin/ldid'
 APPS_ROOT = '/private/var/containers/Bundle/Application'
 SH = '/var/jb/bin/sh'           # the package prefix's shell and tools (grafted at every boot)
 TAR = '/var/jb/bin/tar'

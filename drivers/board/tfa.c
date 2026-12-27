@@ -156,7 +156,7 @@ static bool
 reg_put(uint8_t address, uint8_t reg, uint16_t value)
 {
 	if (reg >= 0xf0) {
-		say("tfa: %#x: A WRITE OF %#06x TO REGISTER %#04x (THE MTP) IS REFUSED\n", address, value, reg);
+		say("tfa: %#x: A WRITE OF 0x%04x TO REGISTER 0x%02x (THE MTP) IS REFUSED\n", address, value, reg);
 		return false;
 	}
 	for (unsigned attempt = 0; attempt < TFA_I2C_RETRIES; attempt++) {
@@ -268,7 +268,7 @@ bf_get(struct amp *a, uint16_t field, uint16_t *value)
 	uint16_t reg, len = (field & 15) + 1, pos = field >> 4 & 15;
 
 	if (!reg_read(a->address, (uint8_t)(field >> 8), &reg)) {
-		say("tfa: %#x: NO ANSWER reading register %#04x\n", a->address, field >> 8);
+		say("tfa: %#x: NO ANSWER reading register 0x%02x\n", a->address, field >> 8);
 		broken = true;
 		return false;
 	}
@@ -287,20 +287,20 @@ bf_put(struct amp *a, uint16_t field, uint16_t value, bool check, const char *wh
 		return false;
 	}
 	if (!reg_read(a->address, address, &reg)) {
-		say("tfa: %#x: NO ANSWER reading register %#04x\n", a->address, address);
+		say("tfa: %#x: NO ANSWER reading register 0x%02x\n", a->address, address);
 		broken = true;
 		return false;
 	}
 	reg = (uint16_t)((reg & ~mask) | ((value << pos) & mask));
-	say("tfa: %#x: %s: register %#04x bits %u..%u = %#x (the register %#06x)\n", a->address, what, address, pos, pos + len - 1,
+	say("tfa: %#x: %s: register 0x%02x bits %u..%u = %#x (the register 0x%04x)\n", a->address, what, address, pos, pos + len - 1,
 	    value, reg);
 	if (!reg_put(a->address, address, reg)) {
-		say("tfa: %#x: THE WRITE TO %#04x WAS NOT TAKEN\n", a->address, address);
+		say("tfa: %#x: THE WRITE TO 0x%02x WAS NOT TAKEN\n", a->address, address);
 		broken = true;
 		return false;
 	}
 	if (check && reg_read(a->address, address, &back) && (back & mask) != (reg & mask)) {
-		say("tfa: %#x: register %#04x reads back %#06x (bits %u..%u: %#x, not %#x)\n", a->address, address, back, pos,
+		say("tfa: %#x: register 0x%02x reads back 0x%04x (bits %u..%u: %#x, not %#x)\n", a->address, address, back, pos,
 		    pos + len - 1, (back & mask) >> pos, value);
 	}
 	return true;
@@ -317,20 +317,20 @@ reg_write(struct amp *a, uint8_t address, uint16_t value, uint16_t mask, bool ch
 	}
 	if (mask != 0xffff) {
 		if (!reg_read(a->address, address, &reg)) {
-			say("tfa: %#x: NO ANSWER reading register %#04x\n", a->address, address);
+			say("tfa: %#x: NO ANSWER reading register 0x%02x\n", a->address, address);
 			broken = true;
 			return false;
 		}
 	}
 	reg = (uint16_t)((reg & ~mask) | (value & mask));
-	say("tfa: %#x: %s: register %#04x = %#06x\n", a->address, what, address, reg);
+	say("tfa: %#x: %s: register 0x%02x = 0x%04x\n", a->address, what, address, reg);
 	if (!reg_put(a->address, address, reg)) {
-		say("tfa: %#x: THE WRITE TO %#04x WAS NOT TAKEN\n", a->address, address);
+		say("tfa: %#x: THE WRITE TO 0x%02x WAS NOT TAKEN\n", a->address, address);
 		broken = true;
 		return false;
 	}
 	if (check && reg_read(a->address, address, &back) && back != reg) {
-		say("tfa: %#x: register %#04x reads back %#06x, not %#06x\n", a->address, address, back, reg);
+		say("tfa: %#x: register 0x%02x reads back 0x%04x, not 0x%04x\n", a->address, address, back, reg);
 	}
 	return true;
 }
@@ -368,7 +368,7 @@ find(void)
 		uint16_t revision = 0;
 
 		amps[i].found = reg_read(amps[i].address, REG_REVISION, &revision) && revision == TFA_REVISION;
-		say("tfa: %#x, the %s: %s (revision %#06x)\n", amps[i].address, amps[i].where, amps[i].found ? "A TFA9874" :
+		say("tfa: %#x, the %s: %s (revision 0x%04x)\n", amps[i].address, amps[i].where, amps[i].found ? "A TFA9874" :
 		    "NOT FOUND or not the TFA9874 Android has", revision);
 		all &= amps[i].found;
 	}
@@ -596,7 +596,7 @@ start_one(struct amp *a)
 		wait_ms(5);
 	}
 	reg_read(a->address, REG_STATUS_FLAGS0, &flags0);
-	say("tfa: %#x: the manager's state %u%s, status %#06x\n", a->address, state, state == 9 ? " (operating)" : " (NOT OPERATING)",
+	say("tfa: %#x: the manager's state %u%s, status 0x%04x\n", a->address, state, state == 9 ? " (operating)" : " (NOT OPERATING)",
 	    flags0);
 	a->on = state == 9 && !(flags0 & 0x20);
 	return a->on;
@@ -662,7 +662,7 @@ hakios_tfa_healthy(void)
 			return false;
 		}
 		if (flags0 & 0x20) {
-			say("tfa: %#x: IN ALARM (status %#06x:%s%s%s%s): both are powered down\n", amps[i].address, flags0,
+			say("tfa: %#x: IN ALARM (status 0x%04x:%s%s%s%s): both are powered down\n", amps[i].address, flags0,
 			    flags0 & 0x08 ? " over-current" : "", !(flags0 & 0x04) ? " over-temperature" : "",
 			    !(flags0 & 0x10) ? " under-voltage" : "", flags0 & 0x80 ? " no clock" : "");
 			amps[i].faulted = true;
@@ -682,7 +682,7 @@ hakios_tfa_monitor(bool tell)
 
 			if (amps[i].on && reg_read(amps[i].address, REG_STATUS_FLAGS0, &f0) &&
 			    reg_read(amps[i].address, REG_STATUS_FLAGS1, &f1) && reg_read(amps[i].address, REG_STATUS_FLAGS4, &f4)) {
-				say("tfa: %#x: status %#06x %#06x, the manager's state %u\n", amps[i].address, f0, f1, (f4 >> 3) & 15);
+				say("tfa: %#x: status 0x%04x 0x%04x, the manager's state %u\n", amps[i].address, f0, f1, (f4 >> 3) & 15);
 			}
 		}
 	}

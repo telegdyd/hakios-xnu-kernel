@@ -1320,7 +1320,7 @@ boot_wait_cc_locked(uint16_t opcode, uint32_t wait_ms, uint8_t *status)
 		}
 		if (n >= 7 && event[0] == BT_H4_EVENT && event[1] == 0x0f && event[2] >= 4 &&
 		    (uint16_t)(event[5] | event[6] << 8) == opcode && event[3] != 0) {
-			say("bt-qca6490: rom: command %#06x refused: status %#x\n", opcode, event[3]);
+			say("bt-qca6490: rom: command 0x%04x refused: status %#x\n", opcode, event[3]);
 			return EIO;
 		}
 	}
@@ -1361,7 +1361,7 @@ boot_wait_write_addr_locked(uint16_t opcode, uint32_t wait_ms, uint8_t *status)
 		}
 		if (n >= 7 && event[0] == BT_H4_EVENT && event[1] == 0x0f && event[2] >= 4 &&
 		    (uint16_t)(event[5] | event[6] << 8) == opcode && event[3] != 0) {
-			say("bt-qca6490: addr: command %#06x refused: status %#x\n", opcode, event[3]);
+			say("bt-qca6490: addr: command 0x%04x refused: status %#x\n", opcode, event[3]);
 			return EIO;
 		}
 	}

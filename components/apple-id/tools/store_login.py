@@ -53,7 +53,7 @@ def main() -> int:
     rc = subprocess.call(
         [
             "wsl", "-d", "Debian", "--",
-            "/home/teleg/hakios-build/ipatool", "auth", "login",
+            "~/hakios-build/ipatool", "auth", "login",
             "-e", email,
             "--keychain-passphrase", "hakios",
         ]
@@ -67,7 +67,7 @@ def main() -> int:
         win_tmp = Path(tf.name)
     wsl_tmp = "/mnt/" + win_tmp.drive[0].lower() + win_tmp.as_posix()[2:]
     try:
-        subprocess.check_call(["wsl", "-d", "Debian", "--", "/home/teleg/hakios-build/ipatool-dump", wsl_tmp])
+        subprocess.check_call(["wsl", "-d", "Debian", "--", "~/hakios-build/ipatool-dump", wsl_tmp])
         d = json.loads(win_tmp.read_text(encoding="utf-8"))
         base_sf = d.get("storefront", "143441-1,34").split(",")[0]
         d["storefront"] = base_sf + ",29"
@@ -78,7 +78,7 @@ def main() -> int:
         ).strip()
         d["guid"] = mac
         cookies = json.loads(
-            subprocess.check_output(["wsl", "-d", "Debian", "--", "cat", "/home/teleg/.ipatool/cookies"], text=True)
+            subprocess.check_output(["wsl", "-d", "Debian", "--", "cat", "~/.ipatool/cookies"], text=True)
         )
         d["cookie"] = "; ".join(
             c["Name"] + "=" + c["Value"] for c in cookies if c.get("Domain", "").endswith("apple.com")
@@ -88,7 +88,7 @@ def main() -> int:
         print(f"[3/4] Syncing keyring & store_session.json (guid={d['guid']} sf={d['storefront']}) to phone...")
         run_sweet("/var/jb/bin/sh", "-c", "mkdir -p /private/var/local/sapd/ipatool-keyring")
         for kname in ("account", "anisette-v4", "cookies", "kbsync-v1"):
-            wsl_copy_to_phone(f"/home/teleg/.ipatool/{kname}", f"/private/var/local/sapd/ipatool-keyring/{kname}", "600")
+            wsl_copy_to_phone(f"~/.ipatool/{kname}", f"/private/var/local/sapd/ipatool-keyring/{kname}", "600")
         run_sweet("rm", "/private/var/local/sapd/store_session.json", check=False)
         run_sweet("--put", str(win_tmp), "/private/var/local/sapd/store_session.json", "644")
 
