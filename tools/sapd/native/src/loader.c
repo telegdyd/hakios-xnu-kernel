@@ -412,16 +412,33 @@ sapd_image_t *sapd_image_load(const char *path,
     }
 
     /*
-     * Apply shared-cache pointer patches (AppleMediaServices):
-     *  - SAPD_SC_PATCH_SLOT: ADRP+LDR references a shared-cache GOT slot inside
-     *    our reserved VA span (e.g. ___stack_chk_guard, ___chkstk_darwin). Map
-     *    that single 16 KB page RW and write the resolved pointer there.
+     * Apply shared-cache pointer and branch-stub patches (AppleMediaServices, AppleAccount):
+     *  - SAPD_SC_PATCH_SLOT: ADRP+LDR references a shared-cache GOT/data slot inside
+     *    our reserved VA span (e.g. ___stack_chk_guard, ___chkstk_darwin, kCFAllocator*).
+     *    Map each unique 16 KB page RW once and write the resolved pointer there.
+     *  - SAPD_SC_PATCH_FUNC: direct B/BL calls a shared-cache stub island inside our
+     *    reserved VA span (e.g. AppleAccount 0x1a010xxxx..0x1a011xxxx). Map each unique
+     *    16 KB page RW once, write a 16-byte ARM64 trampoline (ldr x16, #8; br x16; .quad),
+     *    then flush icache and switch those pages to RX.
      *  - All patches: also scan writable / *_CONST segments for any data
      *    pointers still holding the original macOS 27 shared-cache address.
      */
     if (hdr->sc_patches_count > 0 && resolver) {
         const sapd_reloc_sc_patch_t *patches =
             (const sapd_reloc_sc_patch_t *)((const uint8_t *)hdr + hdr->sc_patches_off);
+        size_t max_pages = (size_t)hdr->sc_patches_count * 2u;
+        uintptr_t *slot_pages = (uintptr_t *)calloc(max_pages, sizeof(uintptr_t));
+        size_t slot_page_count = 0;
+        uintptr_t *func_pages = (uintptr_t *)calloc(max_pages, sizeof(uintptr_t));
+        size_t func_page_count = 0;
+        if (!slot_pages || !func_pages) {
+            free(slot_pages);
+            free(func_pages);
+            free(seg_rw_temp);
+            sapd_image_unload(img);
+            return NULL;
+        }
+
         for (uint32_t p = 0; p < hdr->sc_patches_count; p++) {
             uint64_t orig = patches[p].orig_addr;
             if (orig == 0) {
@@ -439,7 +456,6 @@ sapd_image_t *sapd_image_load(const char *path,
                 if (addr) {
                     uintptr_t slot_va = (uintptr_t)loaded_base + (uintptr_t)(orig - hdr->image_base);
                     uintptr_t slot_page = slot_va & ~SAPD_PAGE_MASK;
-                    /* Check if slot falls in an already-mapped segment */
                     bool in_seg = false;
                     for (uint32_t s = 0; s < seg_count; s++) {
                         if (orig >= segs[s].vmaddr && orig < segs[s].vmaddr + segs[s].vmsize) {
@@ -447,20 +463,81 @@ sapd_image_t *sapd_image_load(const char *path,
                             break;
                         }
                     }
-                    if (!in_seg) {
+                    bool already = false;
+                    for (size_t k = 0; k < slot_page_count; k++) {
+                        if (slot_pages[k] == slot_page) {
+                            already = true;
+                            break;
+                        }
+                    }
+                    if (!in_seg && !already) {
                         void *m = mmap((void *)slot_page, SAPD_PAGE_SIZE,
                                        PROT_READ | PROT_WRITE,
                                        MAP_PRIVATE | MAP_FIXED | MAP_ANON, -1, 0);
                         if (m == MAP_FAILED) {
                             fprintf(stderr, "sapd_loader: mmap sc slot %s failed: %s\n",
                                     name, strerror(errno));
+                            free(slot_pages);
+                            free(func_pages);
                             free(seg_rw_temp);
                             sapd_image_unload(img);
                             return NULL;
                         }
+                        slot_pages[slot_page_count++] = slot_page;
                     }
                     uint64_t val = (uint64_t)(uintptr_t)addr;
                     memcpy((void *)slot_va, &val, sizeof(val));
+                }
+            } else if (patches[p].kind == SAPD_SC_PATCH_FUNC &&
+                       orig >= hdr->image_base &&
+                       (orig - hdr->image_base) + 16u <= span) {
+                bool in_seg = false;
+                for (uint32_t s = 0; s < seg_count; s++) {
+                    if (orig >= segs[s].vmaddr && orig < segs[s].vmaddr + segs[s].vmsize) {
+                        in_seg = true;
+                        break;
+                    }
+                }
+                if (!in_seg) {
+                    addr = resolver(resolver_ctx, name);
+                    resolved = true;
+                    if (addr) {
+                        uintptr_t tramp_va = (uintptr_t)loaded_base + (uintptr_t)(orig - hdr->image_base);
+                        uintptr_t p0 = tramp_va & ~SAPD_PAGE_MASK;
+                        uintptr_t p1 = (tramp_va + 15u) & ~SAPD_PAGE_MASK;
+                        uintptr_t need[2] = { p0, p1 };
+                        size_t nneed = (p1 != p0) ? 2u : 1u;
+                        for (size_t ni = 0; ni < nneed; ni++) {
+                            bool already = false;
+                            for (size_t k = 0; k < func_page_count; k++) {
+                                if (func_pages[k] == need[ni]) {
+                                    already = true;
+                                    break;
+                                }
+                            }
+                            if (!already) {
+                                void *m = mmap((void *)need[ni], SAPD_PAGE_SIZE,
+                                               PROT_READ | PROT_WRITE,
+                                               MAP_PRIVATE | MAP_FIXED | MAP_ANON, -1, 0);
+                                if (m == MAP_FAILED) {
+                                    fprintf(stderr, "sapd_loader: mmap sc tramp %s failed: %s\n",
+                                            name, strerror(errno));
+                                    free(slot_pages);
+                                    free(func_pages);
+                                    free(seg_rw_temp);
+                                    sapd_image_unload(img);
+                                    return NULL;
+                                }
+                                func_pages[func_page_count++] = need[ni];
+                            }
+                        }
+                        uint32_t ldr_x16 = 0x58000050u; /* ldr x16, #8 */
+                        uint32_t br_x16  = 0xd61f0200u; /* br x16 */
+                        uint64_t target  = (uint64_t)(uintptr_t)addr;
+                        memcpy((uint8_t *)tramp_va + 0, &ldr_x16, 4);
+                        memcpy((uint8_t *)tramp_va + 4, &br_x16, 4);
+                        memcpy((uint8_t *)tramp_va + 8, &target, 8);
+                    }
                 }
             }
 
@@ -490,6 +567,21 @@ sapd_image_t *sapd_image_load(const char *path,
                 }
             }
         }
+
+        for (size_t k = 0; k < func_page_count; k++) {
+            sys_icache_invalidate((void *)func_pages[k], SAPD_PAGE_SIZE);
+            if (mprotect((void *)func_pages[k], SAPD_PAGE_SIZE, PROT_READ | PROT_EXEC) != 0) {
+                fprintf(stderr, "sapd_loader: mprotect RX sc tramp failed: %s\n",
+                        strerror(errno));
+                free(slot_pages);
+                free(func_pages);
+                free(seg_rw_temp);
+                sapd_image_unload(img);
+                return NULL;
+            }
+        }
+        free(slot_pages);
+        free(func_pages);
     }
 
     /* Restore protections and flush icache where needed */

@@ -415,6 +415,9 @@ static double g_idle_teardown_sec = SAPD_IDLE_TEARDOWN_SEC;
 static pthread_mutex_t g_sign_mu = PTHREAD_MUTEX_INITIALIZER;
 static sap_engine_t   *g_signer = NULL;
 
+static pthread_mutex_t g_nac_mu = PTHREAD_MUTEX_INITIALIZER;
+static nac_engine_t   *g_nac_signer = NULL;
+
 static pthread_mutex_t g_adi_mu = PTHREAD_MUTEX_INITIALIZER;
 static adi_engine_t   *g_adi_warm = NULL;
 static uint8_t         g_adi_warm_id[16];
@@ -1376,6 +1379,66 @@ static void handle_auth_cache_get(const sapd_http_req_t *req)
     free(hdrs);
 }
 
+static void handle_absinthe_sign(const sapd_http_req_t *req)
+{
+    if (strcmp(req->method, "POST") != 0) {
+        respond_err(req->fd, 405, "method not allowed\n");
+        return;
+    }
+    char err[256] = {0};
+    uint8_t *sig = NULL;
+    size_t sig_len = 0;
+
+    pthread_mutex_lock(&g_nac_mu);
+    if (!g_nac_signer) {
+        g_nac_signer = nac_engine_init(g_asset_dir, err, sizeof(err));
+    }
+    int rc = g_nac_signer
+                 ? nac_engine_sign(g_nac_signer, req->body, req->body_len, &sig, &sig_len, err, sizeof(err))
+                 : -1;
+    pthread_mutex_unlock(&g_nac_mu);
+
+    if (rc != 0 || !sig || sig_len == 0) {
+        free(sig);
+        log_msg("absinthe-sign failed: %s", err[0] ? err : "unknown error");
+        respond_err(req->fd, 500, err[0] ? err : "NAC sign failed");
+        return;
+    }
+    log_msg("absinthe-sign: in=%zu -> sig=%zu B", req->body_len, sig_len);
+    sapd_http_respond(req->fd, 200, "application/octet-stream", NULL, sig, sig_len);
+    free(sig);
+}
+
+static void handle_absinthe_health(const sapd_http_req_t *req)
+{
+    int ready = 0;
+    uint64_t hs = 0, sc = 0;
+    char serial[32] = {0};
+    bool eng = false;
+
+    pthread_mutex_lock(&g_nac_mu);
+    if (g_nac_signer) {
+        eng = true;
+        nac_engine_stats(g_nac_signer, &ready, &hs, &sc, serial, sizeof(serial));
+    }
+    pthread_mutex_unlock(&g_nac_mu);
+
+    char body[256];
+    int n = snprintf(body, sizeof(body),
+                     "{\"ok\":true,\"engine_ready\":%s,\"session_ready\":%s,"
+                     "\"serial_number\":\"%s\",\"handshakes\":%llu,\"signed_count\":%llu}",
+                     eng ? "true" : "false",
+                     ready ? "true" : "false",
+                     serial,
+                     (unsigned long long)hs,
+                     (unsigned long long)sc);
+    if (n > 0 && (size_t)n < sizeof(body)) {
+        sapd_http_respond(req->fd, 200, "application/json", NULL, body, (size_t)n);
+    } else {
+        respond_err(req->fd, 500, "format error");
+    }
+}
+
 static void route_request(const sapd_http_req_t *req, void *ctx)
 {
     (void)ctx;
@@ -1397,6 +1460,10 @@ static void route_request(const sapd_http_req_t *req, void *ctx)
         handle_auth_cache_put(req);
     } else if (strcmp(req->path, "/auth-cache") == 0) {
         handle_auth_cache_get(req);
+    } else if (strcmp(req->path, "/absinthe-sign") == 0 || strcmp(req->path, "/absinthe") == 0) {
+        handle_absinthe_sign(req);
+    } else if (strcmp(req->path, "/absinthe-healthz") == 0 || strcmp(req->path, "/health") == 0) {
+        handle_absinthe_health(req);
     } else {
         respond_err(req->fd, 404, "404 page not found\n");
     }
@@ -1442,6 +1509,7 @@ int main(int argc, char **argv)
 
     uint16_t port = SAPD_DEFAULT_PORT;
     const char *cli_assets = NULL;
+    bool test_nac = false;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--port") == 0 && i + 1 < argc) {
@@ -1450,7 +1518,38 @@ int main(int argc, char **argv)
             cli_assets = argv[++i];
         } else if (strcmp(argv[i], "--idle-teardown") == 0 && i + 1 < argc) {
             g_idle_teardown_sec = strtod(argv[++i], NULL);
+        } else if (strcmp(argv[i], "--test-nac") == 0) {
+            test_nac = true;
         }
+    }
+
+    if (test_nac) {
+        const char *dir = cli_assets ? cli_assets : g_asset_dir;
+        if (!cli_assets && !resolve_asset_dir(NULL, g_asset_dir, sizeof(g_asset_dir))) {
+            log_msg("sapd: --test-nac: pass --assets DIR");
+            return 1;
+        }
+        char err[256] = {0};
+        nac_engine_t *nac = nac_engine_init(dir, err, sizeof(err));
+        if (!nac) {
+            log_msg("sapd: --test-nac init failed: %s", err);
+            return 1;
+        }
+        const char *sample = "hakios-nac-selftest";
+        uint8_t *sig = NULL;
+        size_t sig_len = 0;
+        int rc = nac_engine_sign(nac, (const uint8_t *)sample, strlen(sample),
+                                 &sig, &sig_len, err, sizeof(err));
+        if (rc != 0 || !sig || sig_len == 0) {
+            log_msg("sapd: --test-nac sign failed: %s", err);
+            free(sig);
+            nac_engine_close(nac);
+            return 1;
+        }
+        log_msg("sapd: --test-nac OK: in=%zu -> sig=%zu bytes", strlen(sample), sig_len);
+        free(sig);
+        nac_engine_close(nac);
+        return 0;
     }
 
     if (!resolve_asset_dir(cli_assets, g_asset_dir, sizeof(g_asset_dir))) {

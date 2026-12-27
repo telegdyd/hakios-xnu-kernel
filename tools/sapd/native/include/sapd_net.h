@@ -21,6 +21,8 @@ extern "C" {
 #define SAPD_URL_GSA_START        "https://gsa.apple.com/grandslam/MidService/startMachineProvisioning"
 #define SAPD_URL_GSA_FINISH       "https://gsa.apple.com/grandslam/MidService/finishMachineProvisioning"
 #define SAPD_URL_STORE_PROVISION  "https://auth.itunes.apple.com/auth/v1/otp/1.5/finish"
+#define SAPD_URL_NAC_CERT         "https://setup.icloud.com/setup/qualify/cert?ver=P3.13.0"
+#define SAPD_URL_NAC_SESSION      "https://setup.icloud.com/setup/qualify/session"
 
 /* Fetch sign-sap-setup-cert bytes from Apple's setupCert.plist. */
 int sap_net_fetch_cert(const char *url,
@@ -79,6 +81,22 @@ int store_net_finish_provisioning(const char *url,
                                   size_t *out_keybag_len,
                                   char *err,
                                   size_t err_len);
+
+/* iCloud Absinthe/NAC certificate fetch (GET setup.icloud.com/setup/qualify/cert). */
+int nac_net_fetch_cert(const char *url,
+                       uint8_t **out_cert,
+                       size_t *out_len,
+                       char *err,
+                       size_t err_len);
+
+/* iCloud Absinthe/NAC session exchange (GET setup.icloud.com/setup/qualify/session). */
+int nac_net_exchange_session(const char *url,
+                             const uint8_t *req_bytes,
+                             size_t req_len,
+                             uint8_t **out_session_info,
+                             size_t *out_session_len,
+                             char *err,
+                             size_t err_len);
 
 #ifdef __cplusplus
 }

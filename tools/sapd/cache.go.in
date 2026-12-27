@@ -3,13 +3,54 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"log"
+	"os"
+	"path/filepath"
 
 	"github.com/majd/ipatool/v2/internal/sap/assets"
 )
 
+const appleAccountExpectedSHA = "3ce4f8abcfadbd1728983b7f55b23098ef2ac14a3ea6f821d43e47dd79bbd145"
+
 func main() {
-	if _, err := assets.Load(context.Background()); err != nil {
+	ctx := context.Background()
+	if _, err := assets.Load(ctx); err != nil {
+		log.Fatal(err)
+	}
+	cache := os.Getenv("XDG_CACHE_HOME")
+	if cache == "" {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			log.Fatal(err)
+		}
+		cache = filepath.Join(home, ".cache")
+	}
+	aaPath := filepath.Join(cache, "ipatool", "sap", "apple-assets-macos-27-26A434-arm64-v5", "AppleAccount")
+	if data, err := os.ReadFile(aaPath); err == nil {
+		sum := sha256.Sum256(data)
+		if hex.EncodeToString(sum[:]) == appleAccountExpectedSHA {
+			return
+		}
+	}
+	tmp := aaPath + ".tmp"
+	if err := assets.ExtractAppleAccount(ctx, tmp); err != nil {
+		log.Fatal(err)
+	}
+	data, err := os.ReadFile(tmp)
+	if err != nil {
+		log.Fatal(err)
+	}
+	sum := sha256.Sum256(data)
+	if hex.EncodeToString(sum[:]) != appleAccountExpectedSHA {
+		_ = os.Remove(tmp)
+		log.Fatalf("AppleAccount SHA-256 mismatch: got %s", hex.EncodeToString(sum[:]))
+	}
+	if err := os.Chmod(tmp, 0600); err != nil {
+		log.Fatal(err)
+	}
+	if err := os.Rename(tmp, aaPath); err != nil {
 		log.Fatal(err)
 	}
 }

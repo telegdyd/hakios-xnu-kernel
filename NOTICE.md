@@ -45,7 +45,9 @@ fixed gain (`board/haptic.c`, `haptic_tap_gain=`). Nothing of its GPU stack, whi
 is taken; nor its device data.
 NamiOS (`DenialOfGravity/NamiOS`, MIT where a file says nothing else), a port of Darwin 27 to the Pixel 5: that the
 iPhone's own FairPlay driver runs in a kernel built from Apple's sources, which of our functions each of its pointers
-means, and what it asks of the AES engine (`drivers/iokit/FairPlayKext.cpp`, `darwin/tools/fairplay_kext.names`).
+means, and what it asks of the AES engine (`drivers/iokit/FairPlayKext.cpp`, `darwin/tools/fairplay_kext.names`), and
+macOS 27 AppleAccount Absinthe/NAC signing plus the iCloud/BAA/cdpd/Sign-Out hooks (`tools/sapd/native/src/nac_engine.c`,
+`components/apple-id/src/inject_icloud.m`, the latter GPL-3.0-or-later, adapted in part from `tiann/iauth`).
 Thirteen more are taken as ideas only, written anew here with nothing of its code or text, because what it wrote for them
 is not, or not wholly, under the APSL by its own notes (a file of ios-sweet's, a file a patch adds, its own tools): a
 floor under the clock (its piece 0530; `drivers/iokit/build_date.h`, `init/init.c`), `/private/var` named "apfs" to

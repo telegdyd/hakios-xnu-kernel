@@ -1,0 +1,51 @@
+package assets
+
+import (
+	"archive/zip"
+	"context"
+	"fmt"
+	"io"
+	"net/http"
+)
+
+const appleAccountImage = "/System/Library/PrivateFrameworks/AppleAccount.framework/Versions/A/AppleAccount"
+
+// ExtractAppleAccount extracts macOS 27 (26A434) AppleAccount from Apple's pinned
+// SystemOS cryptex dyld shared cache via HTTP Range requests.
+func ExtractAppleAccount(ctx context.Context, destination string) error {
+	client := &http.Client{}
+	remote, err := openRemoteFile(ctx, client)
+	if err != nil {
+		return err
+	}
+	archive, err := zip.NewReader(remote, remote.size)
+	if err != nil {
+		return err
+	}
+	systemOSEntry, err := pinnedZipEntry(archive, systemOSImageName, systemOSArchiveSize, systemOSArchiveSize)
+	if err != nil {
+		return err
+	}
+	offset, err := systemOSEntry.DataOffset()
+	if err != nil {
+		return err
+	}
+	encryptedImage := io.NewSectionReader(remote, offset, int64(systemOSEntry.CompressedSize64))
+	image, err := newAEAReader(ctx, client, encryptedImage, int64(systemOSEntry.CompressedSize64))
+	if err != nil {
+		return err
+	}
+	extractor, closeExtractor, err := newAPFSExtractor(image, image.size)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = closeExtractor() }()
+	opener := func(suffix string) (*dyldCacheFile, error) {
+		file, err := extractor.openFile(ctx, arm64CachePath+suffix)
+		if err != nil {
+			return nil, fmt.Errorf("open arm64e shared-cache member %q: %w", suffix, err)
+		}
+		return &dyldCacheFile{reader: file, size: file.size, close: func() error { return nil }}, nil
+	}
+	return extractDyldImageFromFiles(opener, appleAccountImage, destination)
+}

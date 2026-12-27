@@ -49,6 +49,10 @@ PINNED_ASSETS = {
         2132320,
         "47452960ec010d3a80b02cceec73a65f8a9758850fd0fb7b2fdac7a5d1b81025",
     ),
+    "AppleAccount": (
+        4771992,
+        "3ce4f8abcfadbd1728983b7f55b23098ef2ac14a3ea6f821d43e47dd79bbd145",
+    ),
 }
 
 # ---------------------------------------------------------------------------
@@ -84,6 +88,52 @@ MACOS27_SC_FUNCTIONS = {
 MACOS27_SC_SLOTS = {
     0x00000001E02205C0: "___stack_chk_guard",
     0x00000001E800C958: "___chkstk_darwin",
+}
+
+# Additional macOS 27 (26A434) shared-cache references used by AppleAccount NAC
+# (after NamiOS phone/store/naminacd.mm)
+MACOS27_AA_SC_FUNCTIONS = {
+    0x000000018069373C: "_malloc_type_malloc",
+    0x000000018071A0A4: "___snprintf_chk",
+    0x000000018071ACA0: "___memcpy_chk",
+    0x0000000180721B44: "_time",
+    0x0000000180723148: "___strcpy_chk",
+    0x00000001807257E8: "_sscanf",
+    0x0000000180727CD4: "_arc4random_uniform",
+    0x0000000180849164: "_getpid",
+    0x000000018084A8FC: "_proc_pidpath",
+    0x0000000180894AA0: "__platform_strnlen",
+    0x0000000184D6CB74: "_IOServiceOpen",
+    0x0000000184D6DDB0: "_IOConnectCallStructMethod",
+    0x0000000184D91264: "_IOMasterPort",
+    0x00000001A0103810: "_CFGetTypeID",
+    0x00000001A0103900: "_CFRelease",
+    0x00000001A0103BF0: "_MGCopyAnswer",
+    0x00000001A0104940: "___stack_chk_fail",
+    0x00000001A0104E60: "_dispatch_once",
+    0x00000001A0104FE0: "_free",
+    0x00000001A0105380: "_malloc_type_malloc",
+    0x00000001A0106540: "_free",
+    0x00000001A0108050: "_CFDataGetBytes",
+    0x00000001A0108060: "_CFDataGetLength",
+    0x00000001A0108070: "_CFDataGetTypeID",
+    0x00000001A010B480: "_CFStringGetTypeID",
+    0x00000001A010B810: "_IOObjectRelease",
+    0x00000001A010B850: "_IORegistryEntryCreateCFProperty",
+    0x00000001A010B860: "_IORegistryEntryFromPath",
+    0x00000001A010BED0: "_CFStringGetCString",
+    0x00000001A010BEE0: "_CFStringGetLength",
+    0x00000001A010BEF0: "_CFStringGetMaximumSizeForEncoding",
+    0x00000001A010C070: "_ccdigest_init",
+    0x00000001A010C080: "_ccdigest_update",
+    0x00000001A010C170: "_ccsha256_di",
+    0x00000001A0115F00: "_CFStringCreateWithCStringNoCopy",
+}
+
+MACOS27_AA_SC_SLOTS = {
+    0x00000001E01B0BF0: "_kCFAllocatorDefault",
+    0x00000001E01B0C10: "_kCFAllocatorNull",
+    0x00000001E01BEE30: "_kIOMainPortDefault",
 }
 
 # ---------------------------------------------------------------------------
@@ -724,13 +774,18 @@ def process_macho(name: str, data: bytes, out_dir: str):
                 elif original in ext_syms:
                     binds.append((seg_off, 0, ext_syms[original], False))
 
-    elif name == "AppleMediaServices":
+    elif name in ("AppleMediaServices", "AppleAccount"):
         flags |= SAPD_RELOC_FLAG_HAS_SHARED_CACHE
+        sc_funcs = dict(MACOS27_SC_FUNCTIONS)
+        sc_slots = dict(MACOS27_SC_SLOTS)
+        if name == "AppleAccount":
+            sc_funcs.update(MACOS27_AA_SC_FUNCTIONS)
+            sc_slots.update(MACOS27_AA_SC_SLOTS)
         sc_map = {}
-        for addr, sname in MACOS27_SC_FUNCTIONS.items():
+        for addr, sname in sc_funcs.items():
             sc_patches.append((addr, sname, SAPD_SC_PATCH_FUNC))
             sc_map[addr] = sname
-        for addr, sname in MACOS27_SC_SLOTS.items():
+        for addr, sname in sc_slots.items():
             sc_patches.append((addr, sname, SAPD_SC_PATCH_SLOT))
             sc_map[addr] = sname
 
@@ -748,13 +803,18 @@ def process_macho(name: str, data: bytes, out_dir: str):
                     rebases.append((seg_off, raw - image_base))
 
     # Build deduplicated exports table from both symtab and exports trie
-    # Note: AppleMediaServices SAP symbols have N_PEXT | N_SECT (0x1e, no N_EXT).
+    # Note: AppleMediaServices SAP and AppleAccount NAC symbols have N_PEXT | N_SECT (0x1e, no N_EXT).
     required_private_syms = {
         "_cp2g1b9ro",
         "_Mib5yocT",
         "_Fc3vhtJDvr",
         "_IPaI1oem5iL",
         "_jEHf8Xzsv8K",
+        "_KxmB0CKvgWt",
+        "_nDYmeMqvWb",
+        "_t1BoNctgaUu66",
+        "_IW1PcFszqNK",
+        "_Be81a395Bf0",
     }
     export_map = {}
     for exp_name, exp_off in parse_exports_trie(data, exports_cmd):

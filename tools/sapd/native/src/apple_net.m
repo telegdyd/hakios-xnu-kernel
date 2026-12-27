@@ -542,3 +542,86 @@ int store_net_finish_provisioning(const char *url,
         return 0;
     }
 }
+
+int nac_net_fetch_cert(const char *url,
+                       uint8_t **out_cert,
+                       size_t *out_len,
+                       char *err,
+                       size_t err_len)
+{
+    @autoreleasepool {
+        if (!url || !out_cert || !out_len) {
+            set_err(err, err_len, "invalid arguments");
+            return -1;
+        }
+        *out_cert = NULL;
+        *out_len = 0;
+
+        NSURL *nsurl = [NSURL URLWithString:[NSString stringWithUTF8String:url]];
+        if (!nsurl) {
+            set_err(err, err_len, "invalid NAC cert URL");
+            return -1;
+        }
+        NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:nsurl];
+        req.HTTPMethod = @"GET";
+        req.timeoutInterval = SAPD_NET_TIMEOUT_SEC;
+
+        NSData *body = perform_request(req, err, err_len, "nac_net_fetch_cert");
+        if (!body || body.length < 100) {
+            if (body) {
+                set_err(err, err_len, "NAC cert too small (%lu bytes)", (unsigned long)body.length);
+            }
+            return -1;
+        }
+        return copy_data_out(body, out_cert, out_len, err, err_len, "NAC cert");
+    }
+}
+
+int nac_net_exchange_session(const char *url,
+                             const uint8_t *req_bytes,
+                             size_t req_len,
+                             uint8_t **out_session_info,
+                             size_t *out_session_len,
+                             char *err,
+                             size_t err_len)
+{
+    @autoreleasepool {
+        if (!url || !req_bytes || req_len == 0 || !out_session_info || !out_session_len) {
+            set_err(err, err_len, "invalid arguments");
+            return -1;
+        }
+        *out_session_info = NULL;
+        *out_session_len = 0;
+
+        NSURL *nsurl = [NSURL URLWithString:[NSString stringWithUTF8String:url]];
+        if (!nsurl) {
+            set_err(err, err_len, "invalid NAC session URL");
+            return -1;
+        }
+        NSData *rawReq = [NSData dataWithBytes:req_bytes length:req_len];
+        NSString *b64Req = [rawReq base64EncodedStringWithOptions:0];
+
+        NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:nsurl];
+        req.HTTPMethod = @"GET";
+        req.timeoutInterval = SAPD_NET_TIMEOUT_SEC;
+        [req setValue:b64Req forHTTPHeaderField:@"X-MMe-Nas-Session"];
+
+        NSData *body = perform_request(req, err, err_len, "nac_net_exchange_session");
+        if (!body || body.length == 0) {
+            return -1;
+        }
+        NSError *jerr = nil;
+        id parsed = [NSJSONSerialization JSONObjectWithData:body options:0 error:&jerr];
+        if (![parsed isKindOfClass:[NSDictionary class]]) {
+            set_err(err, err_len, "NAC session JSON parse failed: %s",
+                    jerr ? jerr.localizedDescription.UTF8String : "not a dictionary");
+            return -1;
+        }
+        id b64Val = ((NSDictionary *)parsed)[@"session-info"];
+        NSData *sessInfo = decode_base64_value(b64Val, "session-info", err, err_len);
+        if (!sessInfo) {
+            return -1;
+        }
+        return copy_data_out(sessInfo, out_session_info, out_session_len, err, err_len, "session-info");
+    }
+}

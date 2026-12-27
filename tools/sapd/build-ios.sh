@@ -24,12 +24,13 @@ work=$(mktemp -d)
 trap 'rm -rf "$work" "$stage"' EXIT
 
 # If the pinned raw macOS 27 assets are not cached yet, fetch them via ipatool.
-if [ ! -f "$raw_assets/CoreFP" ] || [ ! -f "$raw_assets/FairPlayIOKit" ]; then
+if [ ! -f "$raw_assets/CoreFP" ] || [ ! -f "$raw_assets/FairPlayIOKit" ] || [ ! -f "$raw_assets/AppleAccount" ]; then
     cd "$work"
     module=github.com/majd/ipatool/v2@v2.8.1
     go mod download "$module"
     cp -R "$(go env GOMODCACHE)/$module" ipatool
     chmod -R u+w ipatool
+    cp "$src/extract_aa.go.in" ipatool/internal/sap/assets/extract_aa.go
     mkdir -p ipatool/cmd/sap-assets
     cp "$src/cache.go.in" ipatool/cmd/sap-assets/main.go
     (cd ipatool && XDG_CACHE_HOME="$cache" go run ./cmd/sap-assets)

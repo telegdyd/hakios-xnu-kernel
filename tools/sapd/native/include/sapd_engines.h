@@ -133,6 +133,31 @@ int store_amd_headers(adi_engine_t *e,
                       char *err,
                       size_t err_len);
 
+/* --------------------------------------------------------------------------
+ * iCloud Absinthe/NAC Engine (nac_engine.c) — macOS 27 AppleAccount
+ * Produces X-MMe-Nas-Qualify signatures for setup.icloud.com.
+ * -------------------------------------------------------------------------- */
+typedef struct nac_engine nac_engine_t;
+
+nac_engine_t *nac_engine_init(const char *asset_dir, char *err, size_t err_len);
+
+int nac_engine_sign(nac_engine_t *e,
+                    const uint8_t *data,
+                    size_t data_len,
+                    uint8_t **out_sig,
+                    size_t *out_len,
+                    char *err,
+                    size_t err_len);
+
+void nac_engine_stats(const nac_engine_t *e,
+                      int *session_ready,
+                      uint64_t *handshakes,
+                      uint64_t *signed_count,
+                      char *serial_out,
+                      size_t serial_cap);
+
+void nac_engine_close(nac_engine_t *e);
+
 #ifdef __cplusplus
 }
 #endif
