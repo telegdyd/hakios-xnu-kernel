@@ -1045,7 +1045,9 @@ SYSCTL_UINT(_kern_hakios, OID_AUTO, sleep_lpis, CTLFLAG_RW | CTLFLAG_LOCKED, &gS
  * kern.hakios.sleep_wifi_retry: a sleep that begins with the radio joined but not dozing (its firmware said not now
  * until the wait for it ran out) wakes after this many seconds, dark, so that the next sleep begins with it dozing. Such
  * a sleep holds CX up (PCIe's bus vote) and Wi-Fi cannot wake it (the radio's MSIs masked: an awake radio's would wake it
- * for every frame); power round 1: one lasted 141 s, deaf, until the cable came back. 0: no retry.
+ * for every frame); power round 1: one lasted 141 s, deaf, until the cable came back. The same for one whose Wi-Fi link
+ * was not settled in time (hakios_soc_pcie0_settle(): the radio woke again in the wait), which could stay without SoC sleep
+ * to its end. 0: no retry.
  */
 static uint32_t gSleepWifiRetry = 10;
 /* kern.hakios.sleep_pcie_settle_ms: how long a sleep waits for PCIe0's clocks to stop once the radio dozes, and _age_ms: how
@@ -1354,9 +1356,9 @@ GenericARMPE::sleepKernel(void)
 	/* (storage last: the radio, the GPU and what ran in the wait may have written; its domain on keeps CX up the whole sleep) */
 	gSleeps.ufs = hakios_ufs_sleep_prepare != NULL ? hakios_ufs_sleep_prepare(1500, &gSleeps.ufs_why) : -1;
 	gSleeps.lpis_kept = gSleeps.wifi_doze == 2 && gSleepLpis != 0;
-	if (!test && gSleepWifiRetry != 0 && (gSleeps.wifi_doze == 0 || gSleeps.wifi_doze == 1) &&
+	if (!test && gSleepWifiRetry != 0 && (gSleeps.wifi_doze == 0 || gSleeps.wifi_doze == 1 || settle == -1) &&
 	    (seconds == 0 || seconds > gSleepWifiRetry)) {
-		/* (joined, awake: back soon, dark, to sleep again with it dozing; the alarm stays for the next sleep) */
+		/* (joined, awake or only just dozing: back soon, dark, to sleep again with it dozing; the alarm stays for the next sleep) */
 		seconds = gSleepWifiRetry;
 		alarm = -1;
 		wifiRetry = true;
@@ -1406,11 +1408,11 @@ GenericARMPE::sleepKernel(void)
 	}
 	snprintf(line, sizeof(line), "sleep: the system sleeps%s%s; Wi-Fi %s; PCIe0 settled %s%d ms\n",
 	    alarm >= 0 ? " until an alarm: " :
-	    wifiRetry ? " for a while: Wi-Fi awake, again when it dozes" : seconds != 0 ? " (a test: its timer wakes it)" : "",
+	    wifiRetry ? " for a while: Wi-Fi not at rest, again when it is" : seconds != 0 ? " (a test: its timer wakes it)" : "",
 	    alarm < 0 ? "" : alarm == kAlarmKinds ? kIOPMSettingDebugWakeRelativeKey : gAlarmKeys[alarm],
 	    gSleeps.wifi_doze == 2 ? "dozing" : gSleeps.wifi_doze == -3 ? "not joined" : "not dozing",
-	    settle == -1 ? "NOT, still running after " : settle == -2 ? "(nothing to wait for) " : "in ",
-	    settle == -1 ? (int) gSleepPcieSettleMs : settle < 0 ? 0 : settle);
+	    settle == -1 ? "NOT in " : settle == -2 ? "(nothing to wait for) " : "in ",
+	    settle == -1 ? (int) (gSleepPcieSettleMs + gSleepPcieAgeMs) : settle < 0 ? 0 : settle);
 	loader_log_line(line);
 	IOPlatformActionsPreSleep();
 	if (root != NULL) {
@@ -1552,7 +1554,7 @@ GenericARMPE::sleepKernel(void)
 	if (by == 27 && wifiRetry) {
 		/* (the sleep cut short for the radio, awake at its start: dark, powerd sleeps again) */
 		gSleeps.dark++;
-		loader_log_line("sleep: cut short for Wi-Fi (awake at the start): a dark wake\n");
+		loader_log_line("sleep: cut short for Wi-Fi (not at rest at the start): a dark wake\n");
 		root->claimSystemWakeEvent(this, kIOPMWakeEventSource, "hakios wifi retry");
 		gDarkWokeAt = mach_absolute_time();
 	} else if (by == 27 && alarm >= 0) {

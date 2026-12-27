@@ -514,6 +514,9 @@ pcie0_settles_and_ages(void)
 	CHECK(hakios_soc_pcie0_settle(1000, 1000, mock_called_off) == -3 && mock_called_off_asks == 3, "called off at the third ask: %u",
 	    mock_called_off_asks);
 
+	mock_drv_age = 0;
+	CHECK(hakios_soc_pcie0_settle(20, 20, NULL) == -1, "a radio that wakes again and again: not in time");
+
 	mock_drv_age = 5000;
 	mock_branches[4] = 0;
 	CHECK(hakios_soc_pcie0_settle(20, 20, NULL) == -1, "a clock that never stops: given up");

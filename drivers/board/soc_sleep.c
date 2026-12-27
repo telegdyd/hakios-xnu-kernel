@@ -1306,7 +1306,7 @@ hakios_rpmh_llcc_down(void)
  * 600 ms 1 of 6, 1000 ms and more 0 of 14.
  *
  * Waits up to max_ms for the clocks and age_ms more, for a radio woken meanwhile too, which dozes again: the ms it took,
- * -1 the clocks still running then, -2 nothing to wait for (no hand-off, no GCC), -3 called_off() said so (NULL: never asked).
+ * -1 not in time (the clocks still running, or a radio that woke again and again), -2 nothing to wait for (no hand-off, no GCC), -3 called_off() said so (NULL: never asked).
  */
 int hakios_soc_pcie0_settle(unsigned max_ms, unsigned age_ms, bool (*called_off)(void));
 int
@@ -1326,7 +1326,7 @@ hakios_soc_pcie0_settle(unsigned max_ms, unsigned age_ms, bool (*called_off)(voi
 		absolutetime_to_nanoseconds(mach_absolute_time() - start, &ns);
 		ms = (unsigned)(ns / NSEC_PER_MSEC);
 		if ((stopped && aged) || ms >= max_ms + age_ms) {
-			return stopped ? (int)ms : -1;
+			return stopped && aged ? (int)ms : -1;
 		}
 		if (called_off != NULL && called_off()) {
 			return -3;
