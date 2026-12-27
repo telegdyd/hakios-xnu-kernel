@@ -747,6 +747,38 @@ static int pump(struct mhi_priv *p);
 		}								\
 	} while (0)
 
+/* The chip's rest between accesses allowed or not, live (kern.hakios.wifi_param "5 0 1" and "5 0 0"): to compare the two. */
+int lx_mhi_rest(bool allowed);
+int
+lx_mhi_rest(bool allowed)
+{
+	struct mhi_priv *p = active_ctrl ? PRIV(active_ctrl) : NULL;
+	int rc = 0;
+
+	if (!p || p->m2_no_db) return -ENODEV;
+	L(p);
+	if (!p->mission_done || !(p->pm & (PM_M0 | PM_M2))) {
+		U(p);
+		return -EBUSY;
+	}
+	if (allowed == p->wake_hold) {
+		if (allowed) {
+			p->idle_enabled = true;
+			p->wake_hold = false;
+			wake_put_locked(p);
+		} else {
+			p->wake_hold = true;
+			wake_get_locked(p);
+			U(p);
+			MHI_WAIT(p, (p->pm & PM_M0) != 0, 1000, rc);
+			L(p);
+			if (rc == 0) p->idle_enabled = false;
+		}
+	}
+	U(p);
+	return rc;
+}
+
 /* poll one register field until it equals val: -ETIMEDOUT, -EIO (read fault or a dead link) */
 static int
 poll_field_x(struct mhi_priv *p, void *base, u32 off, u32 mask, u32 val, u32 timeout_ms, bool honor_abort)

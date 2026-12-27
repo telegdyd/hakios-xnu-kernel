@@ -1012,6 +1012,28 @@ sysctl_handle_int(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_r
 	return sysctl_io_number(req, value, sizeof(int), arg1, NULL);
 }
 
+/* XNU's: the string at arg1 (room for arg2 bytes) read out with its end and, given a new one, written */
+int
+sysctl_handle_string(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
+{
+	char *text = arg1;
+
+	(void)oidp;
+	if (req->oldptr != NULL) {
+		size_t size = strlen(text) + 1;
+
+		if (size > req->oldlen) return ENOMEM;
+		memcpy(req->oldptr, text, size);
+		req->oldidx = size;
+	}
+	if (req->newptr != NULL) {
+		if (req->newlen >= (size_t)arg2) return EINVAL;
+		memcpy(text, req->newptr, req->newlen);
+		text[req->newlen] = 0;
+	}
+	return 0;
+}
+
 /* what a program writes, taken in (XNU's SYSCTL_IN): no more than it gave */
 int
 fake_sysctl_in(struct sysctl_req *req, void *data, size_t size)

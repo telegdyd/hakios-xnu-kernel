@@ -23,4 +23,11 @@ static inline int ifnet_get_address_list_family(ifnet_t ifp, ifaddr_t **list, sa
 static inline int ifaddr_address(ifaddr_t ifa, struct sockaddr *out, unsigned size) { (void)ifa; (void)out; (void)size; return EINVAL; }
 static inline void ifnet_free_address_list(ifaddr_t *list) { (void)list; }
 static inline int ifnet_release(ifnet_t ifp) { (void)ifp; return 0; }
+/* the ports that may wake the system: no interface here, so none (XNU's names and values) */
+#define IP_PORTRANGE_BITFIELD_LEN               8192
+#define IFNET_GET_LOCAL_PORTS_WILDCARDOK        0x01
+#define IFNET_GET_LOCAL_PORTS_ACTIVEONLY        0x40
+static inline int
+ifnet_get_local_ports_extended(ifnet_t ifp, unsigned family, unsigned flags, unsigned char *bits)
+{ (void)ifp; (void)family; (void)flags; (void)bits; return ENXIO; }
 #endif

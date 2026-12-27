@@ -248,6 +248,11 @@ lx_bus_wmi_param(unsigned kind, unsigned id, unsigned value)
 	struct ath11k_vif *arvif;
 	int ret = -ENODEV, r;
 
+	if (kind == 5) {
+		int lx_mhi_rest(bool allowed);
+
+		return lx_mhi_rest(value != 0);
+	}
 	if (ab == NULL || (ar = ath11k_ab_to_ar(ab, 0)) == NULL) return -ENODEV;
 	if (kind == 4) {
 		struct sk_buff *skb = ath11k_wmi_alloc_skb(ar->wmi->wmi_ab, 8);

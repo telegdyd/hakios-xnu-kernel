@@ -889,7 +889,7 @@ sysctl_wifi_param SYSCTL_HANDLER_ARGS
 	snprintf(text, sizeof(text), "%u %u %u", wifi_param[0], wifi_param[1], wifi_param[2]);
 	int error = sysctl_handle_string(oidp, text, sizeof(text), req);
 	if (error || !req->newptr) return error;
-	if (sscanf(text, "%u %u %u", &kind, &id, &value) != 3 || kind < 1 || kind > 4) return EINVAL;
+	if (sscanf(text, "%u %u %u", &kind, &id, &value) != 3 || kind < 1 || kind > 5) return EINVAL;
 	wifi_param[0] = kind;
 	wifi_param[1] = id;
 	wifi_param[2] = value;
@@ -898,7 +898,8 @@ sysctl_wifi_param SYSCTL_HANDLER_ARGS
 	return 0;
 }
 SYSCTL_PROC(_kern_hakios, OID_AUTO, wifi_param, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, sysctl_wifi_param, "A",
-    "diag: \"KIND ID VALUE\": a setting of the radio's firmware (1 pdev, 2 vdev, 3 station power save), 4 0 0: its record of its sleep");
+    "diag: \"KIND ID VALUE\": a setting of the radio's firmware (1 pdev, 2 vdev, 3 station power save), 4 0 0: its record of its sleep,"
+    " 5 0 0 or 1: may the chip rest");
 bool lx_os_wmi_param_asked(unsigned *kind, unsigned *id, unsigned *value);
 bool
 lx_os_wmi_param_asked(unsigned *kind, unsigned *id, unsigned *value)
@@ -1123,10 +1124,12 @@ lx_pool_allocate(unsigned long size)
 		return ENOMEM;
 	}
 	bzero((void *)cached, size);
+#if defined(__arm64__) || defined(__aarch64__)            /* (a host test has no other view of its memory) */
 	for (vm_offset_t line = cached; line < cached + size; line += 64) {
 		__asm__ volatile ("dc civac, %0" : : "r" (line));
 	}
 	__asm__ volatile ("dsb sy");
+#endif
 	uncached = ml_io_map_unmappable(physical, size, VM_WIMG_WCOMB);
 	if (uncached == 0) {
 		kmem_free(kernel_map, cached, size);
