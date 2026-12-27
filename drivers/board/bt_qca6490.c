@@ -34,10 +34,11 @@
  * and WAKE_IND (0xfd) are consumed at H4 packet boundaries and answered (WAKE_ACK 0xfc); after 2000 ms without
  * host TX the host sends SLEEP_IND and, once both directions are asleep, the GCC vote bits THIS driver added are
  * cleared. Clocks are gated only when the PDC wake path is armed and verified (otherwise the controller's wake
- * byte could never be received). It listens for a falling edge, as Android's and Linux's UART drivers do: WAKE_IND pulls
- * the line low for a third of a microsecond at a time, which a low level never held long enough to be taken; the
- * controller went on calling, awake, for as long as it had something to say (2026-12-27). A controller WAKE_IND through the PDC unmasks the wake interrupt, restores the
- * UART clock, pin and RX command, and sends WAKE_ACK. A host packet wakes the controller with WAKE_IND (three
+ * byte could never be received). Meanwhile RTS is held at "ready", or the controller could not send that byte: it waited
+ * awake for as long as it had something to say, SW_CTRL high the whole time (2026-12-27). The byte is taken by a falling
+ * edge, as Android's and Linux's UART drivers do: it pulls the line low for a third of a microsecond at a time. A
+ * controller WAKE_IND through the PDC unmasks the wake interrupt, restores the UART clock, pin and RX command, and
+ * sends WAKE_ACK. A host packet wakes the controller with WAKE_IND (three
  * 100 ms tries) and WAKE_ACK before it goes out. The controller is still on: IBS sleep is not power-off.
  *
  * Interrupts: the UART's GIC SPI is attached and masked; the driver unmasks it only while its thread waits (the
@@ -209,6 +210,7 @@ HAKIOS_DEFINE_SAY(ml_get_interrupts_enabled())
 #define UART_CTS_MASK           2u
 #define SE_MANUAL_RFR_EN        (1u << 31)
 #define SE_RFR_NOT_READY        (1u << 1)
+#define SE_RFR_READY            (1u << 0)
 #define M_IRQ_EN_BITS           (0x7fc0007fu & ~(1u << 30))
 #define S_IRQ_EN_BITS           0x7fc0007fu
 
@@ -2131,6 +2133,11 @@ maybe_gate_locked(void)
 		(void)pdc_set_wake_locked(false);
 		return false;                   /* taken as any other byte */
 	}
+	/*
+	 * The controller may send while the clocks are off (Android's msm_geni_serial.c, for in-band sleep): with no read running the
+	 * engine says "not ready" on RTS, and a controller with something to report then waits, awake, unable to send its WAKE_IND.
+	 */
+	wr(QSE(SE_UART_MANUAL_RFR), SE_MANUAL_RFR_EN | SE_RFR_READY);
 	/* stop the read, drop what is left in the FIFO */
 	s_stop_command_locked();
 	for (unsigned i = 0; i < 256 && (rd(QSE(SE_GENI_RX_FIFO_STATUS)) & 0x1ffffffu); i++) {
@@ -2185,6 +2192,7 @@ exit_gate_locked(bool controller_woke)
 		sleep_us(300);          /* let the controller's in-flight WAKE_IND finish before RX restarts */
 	}
 	uart_restart_rx_locked();
+	wr(QSE(SE_UART_MANUAL_RFR), 0);         /* RTS follows the read and its FIFO again */
 	q.clocks_gated = false;
 	q.wake_acked_pending = false;
 	if (controller_woke) {
