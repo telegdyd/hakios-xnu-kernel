@@ -3609,6 +3609,8 @@ doze_ps(struct lx_radio *radio, bool on)
 	doze_say();
 }
 
+bool lx_os_wmi_param_asked(unsigned *kind, unsigned *id, unsigned *value);
+
 static void
 doze_runs(void *argument)
 {
@@ -3630,6 +3632,17 @@ doze_runs(void *argument)
 				lx_os_unlock();
 				r = lx_bus_rx_filter(mode);
 				lx_tell("lx: the firmware's receive data filter set to %u: %d\n", mode, r);
+				lx_os_lock();
+			}
+		}
+		{
+			unsigned kind, id, value;
+			if (radio != NULL && radio->vif != NULL && doze.state == 0 && lx_os_wmi_param_asked(&kind, &id, &value)) {
+				int lx_bus_wmi_param(unsigned kind, unsigned id, unsigned value);
+				int r;
+				lx_os_unlock();
+				r = lx_bus_wmi_param(kind, id, value);
+				lx_tell("lx: the firmware's setting (kind %u, %u) set to %u: %d\n", kind, id, value, r);
 				lx_os_lock();
 			}
 		}

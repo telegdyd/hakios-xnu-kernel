@@ -37,6 +37,11 @@ for path in source.iterdir():
         old = b'\tcmd->pause_iface_config = WOW_IFACE_PAUSE_ENABLED;\n'
         assert data.count(old) == 1, 'ath11k WoW enable command changed'
         data = data.replace(old, old + b'\t{ extern u32 lx_wow_enable_flags(void); cmd->flags = lx_wow_enable_flags(); }\n')
+        # each event seen by lx_bus.c (lx_wmi_event: the chip's own record of its sleep)
+        old = b'\tif (skb_pull(skb, sizeof(struct wmi_cmd_hdr)) == NULL)\n\t\tgoto out;\n\n\tswitch (id) {\n'
+        assert data.count(old) == 1, 'ath11k WMI event dispatch changed'
+        data = data.replace(old, old.replace(b'\n\tswitch', b'\n\t{ extern void lx_wmi_event(u32 id, const void *data, u32 length); '
+                                             b'lx_wmi_event(id, skb->data, skb->len); }\n\n\tswitch'))
     if path.name == 'wow.c':
         old = b'bitmap = WMI_HW_DATA_FILTER_DROP_NON_ICMPV6_MC |\n\t\t\tWMI_HW_DATA_FILTER_DROP_NON_ARP_BC;'
         assert data.count(old) == 1, 'ath11k WoW receive filter changed'

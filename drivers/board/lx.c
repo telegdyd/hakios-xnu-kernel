@@ -872,6 +872,45 @@ sysctl_wifi_rx_filter SYSCTL_HANDLER_ARGS
 }
 SYSCTL_PROC(_kern_hakios, OID_AUTO, wifi_rx_filter, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, sysctl_wifi_rx_filter,
     "I", "a write sends the firmware's receive data filter: 0 off, 1 drop broadcasts but ARP, 2 drop multicasts but ICMPv6");
+/*
+ * kern.hakios.wifi_param="KIND ID VALUE", for a test: one of the radio firmware's settings, by the doze's thread at its next pass with
+ * the radio awake (wifi_doze=0 first; kernel/lx/src/lx_bus.c, lx_bus_wmi_param()): 1 the radio's, 2 the interface's, 3 its power save's; "4 0 0" asks for
+ * the chip's own record of its sleep, said in the log.
+ */
+static unsigned wifi_param[3], wifi_param_asked;
+static int
+sysctl_wifi_param SYSCTL_HANDLER_ARGS
+{
+	(void)arg1;
+	(void)arg2;
+	char text[48];
+	unsigned kind, id, value;
+
+	snprintf(text, sizeof(text), "%u %u %u", wifi_param[0], wifi_param[1], wifi_param[2]);
+	int error = sysctl_handle_string(oidp, text, sizeof(text), req);
+	if (error || !req->newptr) return error;
+	if (sscanf(text, "%u %u %u", &kind, &id, &value) != 3 || kind < 1 || kind > 4) return EINVAL;
+	wifi_param[0] = kind;
+	wifi_param[1] = id;
+	wifi_param[2] = value;
+	wifi_param_asked = 1;
+	if (doze_event) thread_wakeup((event_t)doze_event);
+	return 0;
+}
+SYSCTL_PROC(_kern_hakios, OID_AUTO, wifi_param, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, sysctl_wifi_param, "A",
+    "diag: \"KIND ID VALUE\": a setting of the radio's firmware (1 pdev, 2 vdev, 3 station power save), 4 0 0: its record of its sleep");
+bool lx_os_wmi_param_asked(unsigned *kind, unsigned *id, unsigned *value);
+bool
+lx_os_wmi_param_asked(unsigned *kind, unsigned *id, unsigned *value)
+{
+	if (!wifi_param_asked) return false;
+	wifi_param_asked = 0;
+	*kind = wifi_param[0];
+	*id = wifi_param[1];
+	*value = wifi_param[2];
+	return true;
+}
+
 bool
 lx_os_rx_filter_asked(unsigned *mode)
 {

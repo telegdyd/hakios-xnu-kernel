@@ -17,9 +17,12 @@
  */
 #include <kern/clock.h>
 #include <kern/locks.h>
+#include <kern/sched_prim.h>
+#include <kern/thread.h>
 #include <libkern/libkern.h>
 #include <machine/machine_routines.h>
 #include <mach/vm_param.h>
+#include <pexpert/pexpert.h>
 #include <vm/memory_types.h>
 #include <sys/errno.h>
 #include <sys/systm.h>
@@ -497,6 +500,48 @@ enable_half(unsigned half, int (*prepare)(void))
 	return 0;
 }
 
+/*
+ * radio_watch=SECONDS, from the chip's first power-up on: how much of each second its SW_CTRL line ("I need power and clock") is high,
+ * said when that changes, beside the log's lines of what the radios' drivers do meanwhile. Stock Android: 6 to 15 % with a network
+ * joined and idle, nothing with both radios off.
+ */
+static void
+watch_line(void *parameter, __unused wait_result_t result)
+{
+	unsigned seconds = (unsigned)(uintptr_t)parameter, said = ~0u;
+
+	for (unsigned s = 0; s < seconds; s++) {
+		unsigned high = 0, changes = 0, last = 0, kind;
+
+		for (unsigned i = 0; i < 1000; i++) {
+			unsigned v = 0;
+
+			if (rd(tlmm + IN_PIN(SW_CTRL_PIN) + 4, &v)) return;
+			high += v & 1u;
+			changes += i != 0 && (v & 1u) != last;
+			last = v & 1u;
+			assert_wait_timeout((event_t)&owners, THREAD_UNINT, 1, NSEC_PER_MSEC);
+			thread_block(THREAD_CONTINUE_NULL);
+		}
+		kind = high == 0 ? 0 : high == 1000 ? 5 : 1 + high / 251;
+		if (kind != said) say("radio: SW_CTRL high in %u of 1000 looks, %u changes (second %u)\n", high, changes, s);
+		said = kind;
+	}
+	say("radio: SW_CTRL no longer watched\n");
+}
+
+static void
+watch_start(void)
+{
+	static bool started;
+	unsigned seconds = 0;
+	thread_t thread;
+
+	if (started || !PE_parse_boot_argn("radio_watch", &seconds, sizeof(seconds)) || seconds == 0) return;
+	started = true;
+	if (kernel_thread_start(watch_line, (void *)(uintptr_t)seconds, &thread) == KERN_SUCCESS) thread_deallocate(thread);
+}
+
 static int
 up(unsigned mask, int (*prepare)(void))
 {
@@ -513,6 +558,7 @@ up(unsigned mask, int (*prepare)(void))
 	}
 	if (!needed) goto out; /* idempotent repeated request: no mappings or writes */
 	if ((error = map_blocks())) goto out;
+	watch_start();
 	for (unsigned half = HAKIOS_RADIO_WLAN; half <= HAKIOS_RADIO_BT; half <<= 1) {
 		if (!(mask & half) || (owners & half)) continue;
 		error = enable_half(half, half == HAKIOS_RADIO_WLAN ? prepare : NULL);

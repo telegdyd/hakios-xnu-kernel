@@ -234,6 +234,62 @@ lx_bus_rx_errors(char *text, size_t size)
 	return at < (int)size ? at : (int)size - 1;
 }
 
+/*
+ * One of the firmware's settings changed while it runs, or its power record asked for (kern.hakios.wifi_param, for a test): kind 1 the
+ * radio's (WMI_PDEV_PARAM_*), 2 each interface's (WMI_VDEV_PARAM_*), 3 its station power save's (WMI_STA_PS_PARAM_*), 4 the record of
+ * how long the chip slept, which comes as an event (lx_wmi_event()). 0, or an errno.
+ */
+int lx_bus_wmi_param(unsigned kind, unsigned id, unsigned value);
+int
+lx_bus_wmi_param(unsigned kind, unsigned id, unsigned value)
+{
+	struct ath11k_base *ab = lx_pci_base();
+	struct ath11k *ar;
+	struct ath11k_vif *arvif;
+	int ret = -ENODEV, r;
+
+	if (ab == NULL || (ar = ath11k_ab_to_ar(ab, 0)) == NULL) return -ENODEV;
+	if (kind == 4) {
+		struct sk_buff *skb = ath11k_wmi_alloc_skb(ar->wmi->wmi_ab, 8);
+		u32 *words;
+
+		if (skb == NULL) return -ENOMEM;
+		words = (u32 *)skb->data;
+		words[0] = FIELD_PREP(WMI_TLV_TAG, WMI_TAG_GET_CHIP_POWER_STATS_CMD) | FIELD_PREP(WMI_TLV_LEN, 4);
+		words[1] = ar->pdev->pdev_id;
+		ret = ath11k_wmi_cmd_send(ar->wmi, skb, WMI_PDEV_GET_CHIP_POWER_STATS_CMDID);
+		if (ret != 0) dev_kfree_skb(skb);
+		return ret;
+	}
+	if (kind == 1) return ath11k_wmi_pdev_set_param(ar, id, value, ar->pdev->pdev_id);
+	mutex_lock(&ar->conf_mutex);
+	list_for_each_entry(arvif, &ar->arvifs, list) {
+		r = kind == 2 ? ath11k_wmi_vdev_set_param_cmd(ar, arvif->vdev_id, id, value) :
+		    ath11k_wmi_set_sta_ps_param(ar, arvif->vdev_id, id, value);
+		if (ret == -ENODEV || (r != 0 && ret == 0)) ret = r;
+	}
+	mutex_unlock(&ar->conf_mutex);
+	return ret;
+}
+
+/* Each WMI event as it comes (wmi.c's build copy calls it): those about the chip's sleep are said, word by word. */
+void lx_wmi_event(u32 id, const void *data, u32 length);
+void
+lx_wmi_event(u32 id, const void *data, u32 length)
+{
+	const u32 *words = data;
+	char text[360];
+	int at = 0;
+
+	if (id != WMI_PDEV_CHIP_POWER_STATS_EVENTID && id != WMI_PDEV_CHIP_POWER_SAVE_FAILURE_DETECTED_EVENTID) return;
+	text[0] = 0;
+	for (u32 i = 0; i < length / 4 && at < (int)sizeof(text) - 12; i++) {
+		at += snprintf(text + at, sizeof(text) - (size_t)at, " %x", words[i]);
+	}
+	/* (the record: tag, radio, ms asleep, ms on, deep sleeps, the last one's time, the registers' format and number, the registers) */
+	lx_tell("lx: the chip's power %s:%s\n", id == WMI_PDEV_CHIP_POWER_STATS_EVENTID ? "record" : "save FAILURE", text);
+}
+
 /* The firmware's receive data filter on each interface (wifi_rx_filter): mode 0 off, else WMI_HW_DATA_FILTER_* bits. */
 int lx_bus_rx_filter(unsigned mode);
 int
