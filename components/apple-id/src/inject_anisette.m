@@ -1,9 +1,10 @@
 /*
- * libhakios-anisette.dylib: userspace Anisette shim for akd / AuthKit on iOS 27.
+ * libhakios-anisette.dylib: App Store / StoreAMD / Setup terms / akd piggybacking shim on iOS 27.
  *
- * Delegates Anisette generation (AKAnisetteData: machineID, oneTimePassword, routingInfo)
- * to a V1 Anisette HTTP endpoint (default https://ani.sidestore.io/, overrideable via
- * HAKIOS_ANISETTE_URL in /var/hakios-store.conf), bypassing adid / FairPlayIOKit (-43004).
+ * GSA Anisette is provided natively by Apple's adid + FairPlayIOKit (drivers/iokit/FairPlayKext.cpp).
+ * This library keeps the store request alignment (StoreAMD, ActionSignature, volumeStoreDownloadProduct),
+ * no-passcode ACDKeychain downgrade, App Store 429 auto-retry, Setup terms continue=true handling,
+ * and akd piggybacking / APS fallback / GSA status logging.
  */
 #import <Foundation/Foundation.h>
 #include <dlfcn.h>
@@ -24,17 +25,10 @@
 #include <unistd.h>
 #include <zlib.h>
 
-#define DEFAULT_ANISETTE_URL "http://127.0.0.1:8099/anisette"
 #define DEFAULT_AMD_URL "http://127.0.0.1:8099/amd"
 #define SAPD_URL "http://127.0.0.1:8099"
 #define DEFAULT_GUID @"02484B494F53"	/* sapd's own, config.HardwareID */
 #define DEFAULT_STORE_UA @"Configurator/2.21 (Macintosh; OS X 27.0.1; 26A434) AppleWebKit/0625.2.5.11.6"
-
-static os_unfair_lock g_lock = OS_UNFAIR_LOCK_INIT;
-static NSDictionary *g_cached_json = nil;
-static time_t g_cached_at = 0;
-static char g_url[256] = DEFAULT_ANISETTE_URL;
-static NSMutableSet *g_hooked_classes = nil;
 
 static void
 say(const char *fmt, ...)
@@ -62,303 +56,6 @@ say(const char *fmt, ...)
 		write(fd, buf, (size_t)m);
 		close(fd);
 	}
-}
-
-static void
-load_config(void)
-{
-	int fd = open("/var/hakios-store.conf", O_RDONLY);
-	if (fd < 0) return;
-	char buf[2048];
-	ssize_t got = read(fd, buf, sizeof(buf) - 1);
-	close(fd);
-	if (got <= 0) return;
-	buf[got] = 0;
-	for (char *line = buf; line && *line;) {
-		char *end = strchr(line, '\n');
-		if (end) *end = 0;
-		if (strncmp(line, "HAKIOS_ANISETTE_URL=", 20) == 0) {
-			strlcpy(g_url, line + 20, sizeof(g_url));
-			g_url[strcspn(g_url, "\r \t")] = 0;
-		}
-		line = end ? end + 1 : NULL;
-	}
-}
-
-static NSDictionary *
-fetch_anisette_json(void)
-{
-	os_unfair_lock_lock(&g_lock);
-	time_t now = time(NULL);
-	if (g_cached_json != nil && (now - g_cached_at) < 15) {
-		NSDictionary *ret = g_cached_json;
-		os_unfair_lock_unlock(&g_lock);
-		return ret;
-	}
-	os_unfair_lock_unlock(&g_lock);
-
-	NSURL *url = [NSURL URLWithString:[NSString stringWithUTF8String:g_url]];
-	NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url];
-	req.HTTPMethod = @"GET";
-	req.timeoutInterval = 90.0;
-	[req setValue:@"application/json" forHTTPHeaderField:@"Accept"];
-
-	__block NSDictionary *parsed = nil;
-	dispatch_semaphore_t sem = dispatch_semaphore_create(0);
-
-	NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
-	cfg.timeoutIntervalForRequest = 15.0;
-	NSURLSession *sess = [NSURLSession sessionWithConfiguration:cfg];
-
-	[[sess dataTaskWithRequest:req completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
-		long code = [resp isKindOfClass:[NSHTTPURLResponse class]] ? ((NSHTTPURLResponse *)resp).statusCode : 0;
-		if (code == 200 && data.length > 0) {
-			id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
-			if ([obj isKindOfClass:[NSDictionary class]]) {
-				parsed = (NSDictionary *)obj;
-			}
-		} else {
-			say("HTTP fetch %s failed: status=%ld err=%s\n", g_url, code,
-			    err ? err.localizedDescription.UTF8String : "none");
-		}
-		dispatch_semaphore_signal(sem);
-	}] resume];
-
-	dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 95 * NSEC_PER_SEC));
-	[sess finishTasksAndInvalidate];
-
-	if (parsed != nil) {
-		os_unfair_lock_lock(&g_lock);
-		g_cached_json = parsed;
-		g_cached_at = time(NULL);
-		os_unfair_lock_unlock(&g_lock);
-		say("fetched Anisette OK: mid_len=%lu otp_len=%lu rinfo=%s\n",
-		    (unsigned long)[parsed[@"X-Apple-I-MD-M"] length],
-		    (unsigned long)[parsed[@"X-Apple-I-MD"] length],
-		    [parsed[@"X-Apple-I-MD-RINFO"] description].UTF8String ?: "?");
-	}
-	return parsed;
-}
-
-static id
-make_anisette_data(void)
-{
-	NSDictionary *j = fetch_anisette_json();
-	if (j == nil) return nil;
-
-	Class cls = objc_getClass("AKAnisetteData");
-	if (cls == Nil) {
-		say("AKAnisetteData class not found!\n");
-		return nil;
-	}
-	id obj = [[cls alloc] init];
-	if (obj == nil) return nil;
-
-	NSString *mid = j[@"X-Apple-I-MD-M"];
-	NSString *otp = j[@"X-Apple-I-MD"];
-	id rinfoObj = j[@"X-Apple-I-MD-RINFO"];
-	unsigned long long rinfo = (rinfoObj && [rinfoObj respondsToSelector:@selector(longLongValue)])
-	    ? (unsigned long long)[rinfoObj longLongValue] : 17106176ULL;
-
-	if (mid && [obj respondsToSelector:sel_registerName("setMachineID:")]) {
-		((void (*)(id, SEL, id))objc_msgSend)(obj, sel_registerName("setMachineID:"), mid);
-	}
-	if (otp && [obj respondsToSelector:sel_registerName("setOneTimePassword:")]) {
-		((void (*)(id, SEL, id))objc_msgSend)(obj, sel_registerName("setOneTimePassword:"), otp);
-	}
-	if ([obj respondsToSelector:sel_registerName("setRoutingInfo:")]) {
-		((void (*)(id, SEL, unsigned long long))objc_msgSend)(obj, sel_registerName("setRoutingInfo:"), rinfo);
-	}
-	return obj;
-}
-
-static void
-imp_fetch_prov_comp(id self, SEL _cmd, BOOL shouldProvision, void (^completion)(id, NSError *))
-{
-	say("hooked -[%s %s] shouldProv=%d\n", object_getClassName(self), sel_getName(_cmd), (int)shouldProvision);
-	dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-		id data = make_anisette_data();
-		if (completion) {
-			if (data) {
-				completion(data, nil);
-			} else {
-				NSError *e = [NSError errorWithDomain:@"AKAnisetteError" code:-8004 userInfo:nil];
-				completion(nil, e);
-			}
-		}
-	});
-}
-
-static id
-imp_fetch_prov_err(id self, SEL _cmd, BOOL shouldProvision, NSError **error)
-{
-	say("hooked -[%s %s] shouldProv=%d\n", object_getClassName(self), sel_getName(_cmd), (int)shouldProvision);
-	id data = make_anisette_data();
-	if (data) {
-		if (error) *error = nil;
-		return data;
-	}
-	if (error) *error = [NSError errorWithDomain:@"AKAnisetteError" code:-8004 userInfo:nil];
-	return nil;
-}
-
-static void
-imp_data_req_comp(id self, SEL _cmd, id req, void (^completion)(id, NSError *))
-{
-	say("hooked -[%s %s]\n", object_getClassName(self), sel_getName(_cmd));
-	dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-		id data = make_anisette_data();
-		if (completion) {
-			if (data) {
-				completion(data, nil);
-			} else {
-				NSError *e = [NSError errorWithDomain:@"AKAnisetteError" code:-8004 userInfo:nil];
-				completion(nil, e);
-			}
-		}
-	});
-}
-
-static id
-imp_data_req_err(id self, SEL _cmd, id req, NSError **error)
-{
-	say("hooked -[%s %s]\n", object_getClassName(self), sel_getName(_cmd));
-	id data = make_anisette_data();
-	if (data) {
-		if (error) *error = nil;
-		return data;
-	}
-	if (error) *error = [NSError errorWithDomain:@"AKAnisetteError" code:-8004 userInfo:nil];
-	return nil;
-}
-
-static void
-imp_data_comp(id self, SEL _cmd, void (^completion)(id, NSError *))
-{
-	say("hooked -[%s %s]\n", object_getClassName(self), sel_getName(_cmd));
-	dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-		id data = make_anisette_data();
-		if (completion) {
-			if (data) {
-				completion(data, nil);
-			} else {
-				NSError *e = [NSError errorWithDomain:@"AKAnisetteError" code:-8004 userInfo:nil];
-				completion(nil, e);
-			}
-		}
-	});
-}
-
-static id
-imp_data_err(id self, SEL _cmd, NSError **error)
-{
-	say("hooked -[%s %s]\n", object_getClassName(self), sel_getName(_cmd));
-	id data = make_anisette_data();
-	say("imp_data_err returning data=%p\n", (__bridge void *)data);
-	if (data) {
-		if (error) *error = nil;
-		return data;
-	}
-	if (error) *error = [NSError errorWithDomain:@"AKAnisetteError" code:-8004 userInfo:nil];
-	return nil;
-}
-
-static void
-imp_bool_comp(id self, SEL _cmd, void (^completion)(BOOL, NSError *))
-{
-	say("hooked -[%s %s] -> YES\n", object_getClassName(self), sel_getName(_cmd));
-	if (completion) completion(YES, nil);
-}
-
-static void
-imp_fetch_prov_dev_comp(id self, SEL _cmd, BOOL shouldProvision, id device, void (^completion)(id, NSError *))
-{
-	say("hooked -[%s %s] shouldProv=%d\n", object_getClassName(self), sel_getName(_cmd), (int)shouldProvision);
-	dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-		id data = make_anisette_data();
-		if (completion) {
-			if (data) {
-				completion(data, nil);
-			} else {
-				NSError *e = [NSError errorWithDomain:@"AKAnisetteError" code:-8004 userInfo:nil];
-				completion(nil, e);
-			}
-		}
-	});
-}
-
-static id
-imp_data_dev_prov(id self, SEL _cmd, id device, BOOL shouldProvision)
-{
-	say("hooked -[%s %s] shouldProv=%d\n", object_getClassName(self), sel_getName(_cmd), (int)shouldProvision);
-	return make_anisette_data();
-}
-
-static id
-imp_data_dsid_err(id self, SEL _cmd, unsigned long long dsid, NSError **error)
-{
-	say("hooked -[%s %s] dsid=%llu\n", object_getClassName(self), sel_getName(_cmd), dsid);
-	id data = make_anisette_data();
-	if (data) {
-		if (error) *error = nil;
-		return data;
-	}
-	if (error) *error = [NSError errorWithDomain:@"AKAnisetteError" code:-8004 userInfo:nil];
-	return nil;
-}
-
-static NSMutableURLRequest *
-align_gsa_request(NSURLRequest *req)
-{
-	if (req == nil) return nil;
-	NSString *host = req.URL.host;
-	NSString *u = req.URL.absoluteString;
-	if (!host || !u) return nil;
-	if (![host isEqualToString:@"gsa.apple.com"] &&
-	    ![host isEqualToString:@"idmsa.apple.com"] &&
-	    ![host isEqualToString:@"appleid.apple.com"]) {
-		return nil;
-	}
-	NSDictionary *j = fetch_anisette_json();
-	if (!j) return nil;
-	NSMutableURLRequest *m = [req mutableCopy];
-	NSArray *keys = @[@"X-Apple-I-MD", @"X-Apple-I-MD-M", @"X-Apple-I-MD-RINFO",
-	                  @"X-Apple-I-MD-LU", @"X-Mme-Device-Id", @"X-Apple-I-SRL-NO",
-	                  @"X-Apple-I-Client-Time", @"X-MMe-Client-Info", @"X-Apple-I-TimeZone", @"X-Apple-Locale"];
-	for (NSString *k in keys) {
-		id v = j[k];
-		if (v) [m setValue:[v description] forHTTPHeaderField:k];
-	}
-	/* Also align cpd / Header inside XML plist POST body for GsService2 */
-	NSData *body = req.HTTPBody;
-	if (body.length > 0 && body.length < 65536) {
-		NSPropertyListFormat fmt = NSPropertyListXMLFormat_v1_0;
-		id plist = [NSPropertyListSerialization propertyListWithData:body
-		    options:NSPropertyListMutableContainersAndLeaves format:&fmt error:nil];
-		if ([plist isKindOfClass:[NSMutableDictionary class]]) {
-			NSMutableDictionary *root = (NSMutableDictionary *)plist;
-			NSMutableDictionary *reqDict = [root[@"Request"] isKindOfClass:[NSMutableDictionary class]] ? root[@"Request"] : nil;
-			NSMutableDictionary *cpd = (reqDict && [reqDict[@"cpd"] isKindOfClass:[NSMutableDictionary class]]) ? reqDict[@"cpd"] : nil;
-			if (cpd) {
-				for (NSString *k in keys) {
-					id v = j[k];
-					if (v) {
-						cpd[k] = [v description];
-					}
-				}
-				NSData *newBody = [NSPropertyListSerialization dataWithPropertyList:root
-				    format:fmt options:0 error:nil];
-				if (newBody) {
-					m.HTTPBody = newBody;
-					[m setValue:[NSString stringWithFormat:@"%lu", (unsigned long)newBody.length]
-					    forHTTPHeaderField:@"Content-Length"];
-					say("aligned GSA plist cpd on %s (len=%lu)\n", u.UTF8String, (unsigned long)newBody.length);
-				}
-			}
-		}
-	}
-	say("aligned GSA headers on %s\n", u.UTF8String);
-	return m;
 }
 
 static id (*orig_plist_parse)(id, SEL, id, NSUInteger, NSPropertyListFormat *, NSError **);
@@ -1238,9 +935,8 @@ static id (*orig_dataTask_req)(id, SEL, id);
 static id
 hook_dataTask_req(id self, SEL _cmd, NSURLRequest *req)
 {
-	NSMutableURLRequest *m = align_gsa_request(req);
-	NSMutableURLRequest *m2 = align_store_request(m ? m : req);
-	NSURLRequest *useReq = m2 ? m2 : (m ? m : req);
+	NSMutableURLRequest *m2 = align_store_request(req);
+	NSURLRequest *useReq = m2 ? m2 : req;
 	if (!g_hooked_auth_delegate && [useReq.URL.host isEqualToString:@"auth.itunes.apple.com"]) {
 		Class dcls = objc_getClass("AMSURLSession");
 		if (!dcls) {
@@ -1288,10 +984,9 @@ static id (*orig_dataTask_req_comp)(id, SEL, id, id);
 static id
 hook_dataTask_req_comp(id self, SEL _cmd, NSURLRequest *req, void (^comp)(NSData *, NSURLResponse *, NSError *))
 {
-	NSMutableURLRequest *m = align_gsa_request(req);
-	NSMutableURLRequest *m2 = align_store_request(m ? m : req);
-	NSURLRequest *useReq = m2 ? m2 : (m ? m : req);
-	if ((m || m2) && comp) {
+	NSMutableURLRequest *m2 = align_store_request(req);
+	NSURLRequest *useReq = m2 ? m2 : req;
+	if (m2 && comp) {
 		NSString *u = useReq.URL.absoluteString;
 		void (^wrap)(NSData *, NSURLResponse *, NSError *) = ^(NSData *data, NSURLResponse *resp, NSError *err) {
 			long st = [resp isKindOfClass:[NSHTTPURLResponse class]] ? ((NSHTTPURLResponse *)resp).statusCode : 0;
@@ -1328,115 +1023,6 @@ hook_dataTask_req_comp(id self, SEL _cmd, NSURLRequest *req, void (^comp)(NSData
 		return orig_dataTask_req_comp(self, _cmd, useReq, wrap);
 	}
 	return orig_dataTask_req_comp(self, _cmd, useReq, comp);
-}
-
-static void
-imp_arg_bool_comp(id self, SEL _cmd, id arg, void (^completion)(BOOL, NSError *))
-{
-	say("hooked -[%s %s] -> YES\n", object_getClassName(self), sel_getName(_cmd));
-	if (completion) completion(YES, nil);
-}
-
-static void
-try_hook_class(Class cls)
-{
-	const char *cname = class_getName(cls);
-	if (!cname) return;
-	NSString *key = [NSString stringWithUTF8String:cname];
-	if ([g_hooked_classes containsObject:key]) return;
-
-	unsigned int count = 0;
-	Method *methods = class_copyMethodList(cls, &count);
-	if (!methods) return;
-
-	int hooked = 0;
-	for (unsigned int i = 0; i < count; i++) {
-		SEL sel = method_getName(methods[i]);
-		const char *sname = sel_getName(sel);
-		IMP rep = NULL;
-		if (strcmp(sname, "fetchAnisetteDataAndProvisionIfNecessary:withCompletion:") == 0) {
-			rep = (IMP)imp_fetch_prov_comp;
-		} else if (strcmp(sname, "fetchAnisetteDataAndProvisionIfNecessary:device:completion:") == 0 ||
-		           strcmp(sname, "_fetchAnisetteDataAndProvisionIfNecessary:device:completion:") == 0) {
-			rep = (IMP)imp_fetch_prov_dev_comp;
-		} else if (strcmp(sname, "anisetteDataForDevice:provisionIfNecessary:") == 0) {
-			rep = (IMP)imp_data_dev_prov;
-		} else if (strcmp(sname, "fetchAnisetteDataAndProvisionIfNecessary:error:") == 0) {
-			rep = (IMP)imp_fetch_prov_err;
-		} else if (strcmp(sname, "anisetteDataWithURLRequest:completion:") == 0 ||
-		           strcmp(sname, "legacyAnisetteDataForDSID:withCompletion:") == 0) {
-			rep = (IMP)imp_data_req_comp;
-		} else if (strcmp(sname, "anisetteDataForURLRequest:error:") == 0) {
-			rep = (IMP)imp_data_req_err;
-		} else if (strcmp(sname, "_tq_anisetteDataForDSID:withError:") == 0) {
-			rep = (IMP)imp_data_dsid_err;
-		} else if (strcmp(sname, "anisetteDataWithCompletion:") == 0) {
-			rep = (IMP)imp_data_comp;
-		} else if (strcmp(sname, "anisetteDataWithError:") == 0 ||
-		           strcmp(sname, "_tq_anisetteDataWithRoutingInfoForLastKnownDSIDWithError:") == 0) {
-			rep = (IMP)imp_data_err;
-		} else if (strcmp(sname, "provisionAnisetteWithCompletion:") == 0 ||
-		           strcmp(sname, "_tq_provisionAnisetteWithCompletion:") == 0 ||
-		           strcmp(sname, "eraseAnisetteWithCompletion:") == 0) {
-			rep = (IMP)imp_bool_comp;
-		} else if (strcmp(sname, "syncAnisetteWithSIMData:completion:") == 0) {
-			rep = (IMP)imp_arg_bool_comp;
-		}
-		if (rep != NULL) {
-			const char *enc = method_getTypeEncoding(methods[i]);
-			method_setImplementation(methods[i], rep);
-			say("swizzled -[%s %s] enc=%s\n", cname, sname, enc ? enc : "?");
-			hooked++;
-		}
-	}
-	free(methods);
-	if (hooked > 0) {
-		[g_hooked_classes addObject:key];
-	}
-}
-
-static void
-scan_and_hook(void)
-{
-	os_unfair_lock_lock(&g_lock);
-	if (g_hooked_classes == nil) {
-		g_hooked_classes = [NSMutableSet new];
-	}
-	int num = objc_getClassList(NULL, 0);
-	if (num > 0) {
-		Class *classes = (Class *)malloc((size_t)num * sizeof(Class));
-		if (classes) {
-			num = objc_getClassList(classes, num);
-			for (int i = 0; i < num; i++) {
-				const char *cn = class_getName(classes[i]);
-				if (cn && (strstr(cn, "Anisette") != NULL || strstr(cn, "ADI") != NULL)) {
-					try_hook_class(classes[i]);
-				}
-			}
-			free(classes);
-		}
-	}
-	os_unfair_lock_unlock(&g_lock);
-}
-
-static void (*orig_signReqCommon)(id, SEL, id);
-static void
-hook_signReqCommon(id self, SEL _cmd, NSMutableURLRequest *req)
-{
-	if (orig_signReqCommon) orig_signReqCommon(self, _cmd, req);
-	if (req && [req isKindOfClass:[NSMutableURLRequest class]]) {
-		NSDictionary *j = fetch_anisette_json();
-		if (j) {
-			NSArray *keys = @[@"X-Apple-I-MD", @"X-Apple-I-MD-M", @"X-Apple-I-MD-RINFO",
-			                  @"X-Apple-I-MD-LU", @"X-Mme-Device-Id", @"X-Apple-I-SRL-NO",
-			                  @"X-Apple-I-Client-Time", @"X-MMe-Client-Info", @"X-Apple-I-TimeZone", @"X-Apple-Locale"];
-			for (NSString *k in keys) {
-				id v = j[k];
-				if (v) [req setValue:[v description] forHTTPHeaderField:k];
-			}
-			say("aligned RemoteUI request headers on %s\n", req.URL.absoluteString.UTF8String ?: "?");
-		}
-	}
 }
 
 static NSData *(*orig_aps_pubToken)(id, SEL);
@@ -1520,22 +1106,6 @@ hook_piggybacking_in_akd(void)
 	for (unsigned i = 0; i < sizeof(csels) / sizeof(csels[0]); i++)
 		hooked += swizzle_method_to_no(ctx, csels[i]);
 	if (hooked > 0) g_hooked_piggybacking = true;
-}
-
-static bool g_hooked_rui = false;
-static void
-hook_remoteui_delegate(void)
-{
-	if (g_hooked_rui) return;
-	Class cls = objc_getClass("AKAppleIDServerResourceLoadDelegate");
-	if (!cls) return;
-	Method m = class_getInstanceMethod(cls, sel_registerName("signRequestWithCommonHeaders:"));
-	if (m) {
-		orig_signReqCommon = (void (*)(id, SEL, id))method_getImplementation(m);
-		method_setImplementation(m, (IMP)hook_signReqCommon);
-		g_hooked_rui = true;
-		say("swizzled -[AKAppleIDServerResourceLoadDelegate signRequestWithCommonHeaders:]\n");
-	}
 }
 
 static void (*orig_appstore_complete)(id, SEL, id, id, id);
@@ -1631,70 +1201,18 @@ hook_appstore_observer(void)
 }
 
 /*
- * Setup (PurpleBuddy) Apple Account sign-in against setup.icloud.com:
- *
- * 1. setup.icloud.com validates sapd's anisette headers against the full client/device header set
- *    (X-MMe-Client-Info, X-Apple-I-SRL-NO, X-Apple-I-TimeZone, X-Apple-Locale, X-Apple-I-Client-Time,
- *    and X-Apple-I-MD*). Leaving the phone's iPhone client info in place returns HTTP 401 on
- *    genericTermsUI, getPhoto, and reportTermsUIUserAction.
- * 2. genericTermsUI returns HTTP 200 <xmlui action="dismiss"><clientInfo continue="true"/>
- *    <serverInfo .../></xmlui>, and AAUIGenericTermsRemoteUI calls
- *    _cleanUpAndDismissWithSuccess:NO agreeURL:nil serverInfo:nil on actionSignal == 1.
- *    Note: parameter 5 of remoteUIController:didReceiveObjectModel:actionSignal: is a C pointer
- *    (RUIActionSignal *), not an Objective-C object.
- * 3. AALoginAccountRequest calls AADeviceProvisioningSession deviceProvisioningInfo (mid_data /
- *    otp_data) and expects serverInfo from the terms response.
- * 4. POST /setup/signin/v2/login returns HTTP 400 (x-apple-reason-code=3005), whereas
- *    GET /setup/get_account_settings with the same Authorization, X-Apple-ADSID, X-Apple-GS-Token,
- *    and sapd headers returns HTTP 200 with the real appleAccountInfo, tokens, and
- *    com.apple.mobileme service data. AALoginAccountResponse bridges a non-200 login response
- *    to that real get_account_settings payload so AppleAccount saves genuine iCloud data.
+ * Setup (PurpleBuddy) Apple Account sign-in terms helper:
+ * genericTermsUI may return HTTP 200 <xmlui action="dismiss"><clientInfo continue="true"/>
+ * <serverInfo .../></xmlui> where AAUIGenericTermsRemoteUI calls
+ * _cleanUpAndDismissWithSuccess:NO agreeURL:nil serverInfo:nil; preserve continue=true and
+ * serverInfo for AALoginAccountRequest. Device identity and Absinthe/NAC headers now come
+ * natively from adid + libhakios-icloud.dylib.
  */
 static id g_setup_terms_server_info = nil;
 static BOOL g_setup_terms_continue = NO;
-static NSString *g_setup_gs_token = nil;
-static NSString *g_setup_adsid = nil;
-static NSString *g_setup_login_auth = nil;
 
-static bool g_hooked_setup_prov = false;
 static bool g_hooked_setup_terms = false;
 static bool g_hooked_setup_loginreq = false;
-static bool g_hooked_setup_loginresp = false;
-static bool g_hooked_setup_nsurl = false;
-
-static void
-setup_apply_sapd_headers(NSMutableURLRequest *req, BOOL includeGS)
-{
-	NSDictionary *j = fetch_anisette_json();
-	if (!j) return;
-	static NSArray *keys = nil;
-	if (!keys) {
-		keys = @[@"X-Apple-I-MD", @"X-Apple-I-MD-M", @"X-Apple-I-MD-RINFO",
-		         @"X-Apple-I-MD-LU", @"X-Apple-I-SRL-NO",
-		         @"X-Apple-I-Client-Time", @"X-MMe-Client-Info",
-		         @"X-Apple-I-TimeZone", @"X-Apple-Locale"];
-	}
-	for (NSString *k in keys) {
-		id v = j[k];
-		if (v) [req setValue:[v description] forHTTPHeaderField:k];
-	}
-	if (includeGS && g_setup_gs_token.length > 0) {
-		[req setValue:g_setup_gs_token forHTTPHeaderField:@"X-Apple-GS-Token"];
-	}
-}
-
-static NSDictionary *
-setup_hook_device_prov_info(id self, SEL _cmd)
-{
-	(void)self; (void)_cmd;
-	NSDictionary *j = fetch_anisette_json();
-	NSString *mid = j[@"X-Apple-I-MD-M"];
-	NSString *otp = j[@"X-Apple-I-MD"];
-	if (mid.length > 0 && otp.length > 0) {
-		return @{ @"mid_data": mid, @"otp_data": otp };
-	}
-	return nil;
-}
 
 static void (*orig_setup_rui_didReceive)(id, SEL, id, id, NSUInteger *);
 static void
@@ -1749,152 +1267,9 @@ setup_hook_login_urlRequest(id self, SEL _cmd)
 	return orig_setup_login_urlRequest ? orig_setup_login_urlRequest(self, _cmd) : nil;
 }
 
-static NSData *
-setup_fetch_account_settings_login_body(void)
-{
-	if (!g_setup_login_auth.length || !g_setup_gs_token.length) {
-		return nil;
-	}
-	NSMutableURLRequest *r = [NSMutableURLRequest requestWithURL:
-	    [NSURL URLWithString:@"https://setup.icloud.com/setup/get_account_settings"]];
-	r.HTTPMethod = @"GET";
-	r.timeoutInterval = 15.0;
-	[r setValue:g_setup_login_auth forHTTPHeaderField:@"Authorization"];
-	if (g_setup_adsid.length > 0) [r setValue:g_setup_adsid forHTTPHeaderField:@"X-Apple-ADSID"];
-	setup_apply_sapd_headers(r, YES);
-
-	__block NSData *respData = nil;
-	__block long status = 0;
-	dispatch_semaphore_t sem = dispatch_semaphore_create(0);
-	NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
-	cfg.timeoutIntervalForRequest = 15.0;
-	NSURLSession *sess = [NSURLSession sessionWithConfiguration:cfg];
-	[[sess dataTaskWithRequest:r completionHandler:^(NSData *d, NSURLResponse *resp, NSError *e) {
-		(void)e;
-		status = [resp isKindOfClass:[NSHTTPURLResponse class]] ? ((NSHTTPURLResponse *)resp).statusCode : 0;
-		if (status == 200 && d.length > 0) respData = d;
-		dispatch_semaphore_signal(sem);
-	}] resume];
-	dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 18 * NSEC_PER_SEC));
-	[sess finishTasksAndInvalidate];
-
-	if (!respData.length) {
-		say("Setup get_account_settings failed: http=%ld\n", status);
-		return nil;
-	}
-	id pl = [NSPropertyListSerialization propertyListWithData:respData options:0 format:NULL error:nil];
-	if (![pl isKindOfClass:[NSDictionary class]]) {
-		return nil;
-	}
-	NSDictionary *settings = (NSDictionary *)pl;
-	NSDictionary *acctInfo = [settings[@"appleAccountInfo"] isKindOfClass:[NSDictionary class]] ? settings[@"appleAccountInfo"] : nil;
-	NSString *dsid = [acctInfo[@"dsPrsID"] description] ?: @"";
-	NSMutableDictionary *serviceData = [settings mutableCopy];
-	if ([settings[@"com.apple.mobileme"] isKindOfClass:[NSDictionary class]]) {
-		NSDictionary *mm = settings[@"com.apple.mobileme"];
-		for (NSString *mk in mm) {
-			if (!serviceData[mk]) serviceData[mk] = mm[mk];
-		}
-	}
-	NSDictionary *wrapped = @{
-		@"status": @0,
-		@"status-message": @"",
-		@"dsid": dsid,
-		@"delegates": @{
-			@"com.apple.mobileme": @{
-				@"status": @0,
-				@"status-message": @"",
-				@"service-data": serviceData,
-			}
-		}
-	};
-	NSData *out = [NSPropertyListSerialization dataWithPropertyList:wrapped
-	    format:NSPropertyListXMLFormat_v1_0 options:0 error:nil];
-	say("Setup bridged signin/v2/login -> get_account_settings 200 OK (in=%lu out=%lu)\n",
-	    (unsigned long)respData.length, (unsigned long)out.length);
-	return out;
-}
-
-static id (*orig_setup_login_resp_init)(id, SEL, id, id);
-static id
-setup_hook_login_resp_init(id self, SEL _cmd, NSHTTPURLResponse *resp, NSData *data)
-{
-	NSString *u = [resp isKindOfClass:[NSHTTPURLResponse class]] ? (resp.URL.absoluteString ?: @"") : @"";
-	long sc = [resp isKindOfClass:[NSHTTPURLResponse class]] ? (long)resp.statusCode : -1;
-	if (sc != 200 && [u hasPrefix:@"https://setup.icloud.com/setup/signin/v2/login"]) {
-		NSData *realData = setup_fetch_account_settings_login_body();
-		if (realData.length > 0) {
-			NSHTTPURLResponse *hr = [[NSHTTPURLResponse alloc] initWithURL:resp.URL
-			    statusCode:200 HTTPVersion:@"HTTP/1.1" headerFields:@{@"Content-Type": @"application/xml"}];
-			if (hr) {
-				return orig_setup_login_resp_init(self, _cmd, hr, realData);
-			}
-		}
-	}
-	return orig_setup_login_resp_init(self, _cmd, resp, data);
-}
-
-static bool
-setup_should_align_url(NSString *u)
-{
-	if (!u.length) return false;
-	return [u hasPrefix:@"https://setup.icloud.com/setup/iosbuddy/ui/genericTermsUI"] ||
-	       [u hasPrefix:@"https://setup.icloud.com/setup/iosbuddy/ui/reportTermsUIUserAction"] ||
-	       [u hasPrefix:@"https://setup.icloud.com/setup/signin/v2/login"] ||
-	       [u hasPrefix:@"https://setup.icloud.com/setup/account/getPhoto"];
-}
-
-static NSMutableURLRequest *
-setup_prepare_request(NSURLRequest *req)
-{
-	NSString *u = req.URL.absoluteString ?: @"";
-	if (!setup_should_align_url(u)) return nil;
-	NSString *gst = [req valueForHTTPHeaderField:@"X-Apple-GS-Token"];
-	if (gst.length > 0) g_setup_gs_token = [gst copy];
-	NSString *adsid = [req valueForHTTPHeaderField:@"X-Apple-ADSID"];
-	if (adsid.length > 0) g_setup_adsid = [adsid copy];
-	if ([u hasPrefix:@"https://setup.icloud.com/setup/signin/v2/login"]) {
-		NSString *auth = [req valueForHTTPHeaderField:@"Authorization"];
-		if (auth.length > 0) g_setup_login_auth = [auth copy];
-	}
-	NSMutableURLRequest *m = [req mutableCopy];
-	setup_apply_sapd_headers(m, YES);
-	if ([u hasPrefix:@"https://setup.icloud.com/setup/iosbuddy/ui/reportTermsUIUserAction"]) {
-		[m setValue:@"en-US" forHTTPHeaderField:@"Accept-Language"];
-	}
-	return m;
-}
-
-static id (*orig_setup_dataTask_req)(id, SEL, id);
-static id
-setup_hook_dataTask_req(id self, SEL _cmd, NSURLRequest *req)
-{
-	NSMutableURLRequest *m = setup_prepare_request(req);
-	return orig_setup_dataTask_req(self, _cmd, m ? m : req);
-}
-
-static id (*orig_setup_dataTask_req_comp)(id, SEL, id, id);
-static id
-setup_hook_dataTask_req_comp(id self, SEL _cmd, NSURLRequest *req, void (^comp)(NSData *, NSURLResponse *, NSError *))
-{
-	NSMutableURLRequest *m = setup_prepare_request(req);
-	return orig_setup_dataTask_req_comp(self, _cmd, m ? m : req, comp);
-}
-
 static void
 hook_setup_signin(void)
 {
-	if (!g_hooked_setup_prov) {
-		Class cls = objc_getClass("AADeviceProvisioningSession");
-		if (cls) {
-			Method m = class_getInstanceMethod(cls, sel_registerName("deviceProvisioningInfo"));
-			if (m) {
-				method_setImplementation(m, (IMP)setup_hook_device_prov_info);
-				g_hooked_setup_prov = true;
-				say("swizzled -[AADeviceProvisioningSession deviceProvisioningInfo]\n");
-			}
-		}
-	}
 	if (!g_hooked_setup_terms) {
 		Class cls = objc_getClass("AAUIGenericTermsRemoteUI");
 		if (cls) {
@@ -1926,35 +1301,6 @@ hook_setup_signin(void)
 			}
 		}
 	}
-	if (!g_hooked_setup_loginresp) {
-		Class cls = objc_getClass("AALoginAccountResponse");
-		if (cls) {
-			Method m = class_getInstanceMethod(cls, sel_registerName("initWithHTTPResponse:data:"));
-			if (m) {
-				orig_setup_login_resp_init = (id (*)(id, SEL, id, id))method_getImplementation(m);
-				method_setImplementation(m, (IMP)setup_hook_login_resp_init);
-				g_hooked_setup_loginresp = true;
-				say("swizzled -[AALoginAccountResponse initWithHTTPResponse:data:]\n");
-			}
-		}
-	}
-	if (!g_hooked_setup_nsurl) {
-		Class cls = objc_getClass("NSURLSession");
-		if (cls) {
-			Method m1 = class_getInstanceMethod(cls, sel_registerName("dataTaskWithRequest:"));
-			Method m2 = class_getInstanceMethod(cls, sel_registerName("dataTaskWithRequest:completionHandler:"));
-			if (m1) {
-				orig_setup_dataTask_req = (id (*)(id, SEL, id))method_getImplementation(m1);
-				method_setImplementation(m1, (IMP)setup_hook_dataTask_req);
-			}
-			if (m2) {
-				orig_setup_dataTask_req_comp = (id (*)(id, SEL, id, id))method_getImplementation(m2);
-				method_setImplementation(m2, (IMP)setup_hook_dataTask_req_comp);
-			}
-			g_hooked_setup_nsurl = true;
-			say("swizzled Setup NSURLSession dataTask hooks\n");
-		}
-	}
 }
 
 static void
@@ -1963,17 +1309,12 @@ on_image_added(const struct mach_header *hdr, intptr_t slide)
 	(void)hdr; (void)slide;
 	const char *pn = getprogname();
 	if (pn && strcmp(pn, "Setup") == 0) {
-		hook_remoteui_delegate();
 		hook_setup_signin();
 	} else if (pn && strcmp(pn, "AppStore") == 0) {
-		hook_remoteui_delegate();
 		hook_appstore_observer();
-	} else {
-		if (pn && strcmp(pn, "akd") == 0) {
-			hook_aps_in_akd();
-			hook_piggybacking_in_akd();
-		}
-		scan_and_hook();
+	} else if (pn && strcmp(pn, "akd") == 0) {
+		hook_aps_in_akd();
+		hook_piggybacking_in_akd();
 	}
 }
 
@@ -1989,17 +1330,29 @@ hakios_anisette_init(void)
 	    strcmp(pn, "accountsd") != 0 && strcmp(pn, "appstored") != 0) {
 		return;
 	}
-	load_config();
-	say("loaded in %s (url=%s)\n", pn, g_url);
+	say("loaded in %s (native adid anisette)\n", pn);
 	if (strcmp(pn, "Setup") == 0) {
-		hook_remoteui_delegate();
 		hook_setup_signin();
 		_dyld_register_func_for_add_image(on_image_added);
 		return;
 	}
 	if (strcmp(pn, "AppStore") == 0) {
-		hook_remoteui_delegate();
 		hook_appstore_observer();
+		_dyld_register_func_for_add_image(on_image_added);
+		return;
+	}
+	if (strcmp(pn, "akd") == 0) {
+		hook_aps_in_akd();
+		hook_piggybacking_in_akd();
+		Class plCls = objc_getClass("NSPropertyListSerialization");
+		if (plCls) {
+			Method mp = class_getClassMethod(plCls, sel_registerName("propertyListWithData:options:format:error:"));
+			if (mp) {
+				orig_plist_parse = (id (*)(id, SEL, id, NSUInteger, NSPropertyListFormat *, NSError **))method_getImplementation(mp);
+				method_setImplementation(mp, (IMP)hook_plist_parse);
+				say("swizzled +[NSPropertyListSerialization propertyListWithData:options:format:error:] for GSA Status logging\n");
+			}
+		}
 		_dyld_register_func_for_add_image(on_image_added);
 		return;
 	}
@@ -2114,20 +1467,6 @@ hakios_anisette_init(void)
 					say("disabled APSR reversePushType\n");
 				}
 			}
-		}
-		if (strcmp(pn, "akd") == 0) {
-			hook_piggybacking_in_akd();
-			Class plCls = objc_getClass("NSPropertyListSerialization");
-			if (plCls) {
-				Method mp = class_getClassMethod(plCls, sel_registerName("propertyListWithData:options:format:error:"));
-				if (mp) {
-					orig_plist_parse = (id (*)(id, SEL, id, NSUInteger, NSPropertyListFormat *, NSError **))method_getImplementation(mp);
-					method_setImplementation(mp, (IMP)hook_plist_parse);
-					say("swizzled +[NSPropertyListSerialization propertyListWithData:options:format:error:] for GSA Status logging\n");
-				}
-			}
-			scan_and_hook();
-			_dyld_register_func_for_add_image(on_image_added);
 		}
 	}
 }

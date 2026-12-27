@@ -73,10 +73,14 @@ $DYN -dynamiclib -install_name /hakios/lib/libhakios-mescal.dylib -framework Fou
 # (components/apple-id/src/inject_kc.c, 16.5's: it needs the prefix's MSHookFunction)
 $DYN -O2 -fblocks -dynamiclib -install_name /hakios/lib/libhakios-kc.dylib -framework CoreFoundation \
 	-framework Security -lobjc -o "$O/libhakios-kc.dylib" "$RN/../components/apple-id/src/inject_kc.c"
-# StoreAMD + local Anisette + volumeStoreDownloadProduct shim for signed-in App Store downloads
+# StoreAMD + volumeStoreDownloadProduct + akd piggybacking/APS shim
 # (components/apple-id/src/inject_anisette.m; talks to on-device sapd at 127.0.0.1:8099)
 $DYN -dynamiclib -install_name /hakios/lib/libhakios-anisette.dylib -framework Foundation -framework CoreGraphics -lobjc -lz -fobjc-arc \
 	-o "$O/libhakios-anisette.dylib" "$RN/../components/apple-id/src/inject_anisette.m"
+# iCloud NAC/Absinthe, BAA/cdpd guards, Settings sign-in & clean Sign-Out
+# (components/apple-id/src/inject_icloud.m; talks to on-device sapd at 127.0.0.1:8099/absinthe-sign)
+$DYN -dynamiclib -install_name /hakios/lib/libhakios-icloud.dylib -framework Foundation -lobjc -fobjc-arc \
+	-o "$O/libhakios-icloud.dylib" "$RN/../components/apple-id/src/inject_icloud.m"
 $DYN -fblocks -dynamiclib -install_name /hakios/lib/libhakios-store.dylib -framework CoreFoundation -lobjc -lc++abi -framework Foundation -o "$O/libhakios-store.dylib" "$RN/../components/apple-id/src/inject_store.c"
 # hactivation: inside mobileactivationd, make MobileGestalt read as a development-fused part so the daemon
 # short-circuits activation state to "Activated" (ported from 16.5; unblocked the App Store there). The

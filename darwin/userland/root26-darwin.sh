@@ -672,10 +672,12 @@ echo "/hakios/lib/libhakios-fairplay.dylib fairplayd.H2" >> $T/etc/inject.conf
 # - HAKIOS_FIX_ICONS=1: amp-api's placeholder iconArtwork pointed at the real artwork beside it.
 printf '%s\n' HAKIOS_MAKE_TYPES=1 HAKIOS_FAKE_MEDIA_TOKEN=1 HAKIOS_NO_APPSSO=1 HAKIOS_FIX_ICONS=1 > $T/var/hakios-store.conf
 printf 'f\t644\t0\t0\t/private/var/hakios-store.conf\t/var/hakios-store.conf\n' >> $T/etc/var.skel
-# Apple ID sign-in: the keychain class sign-in cannot store here (components/apple-id/src/inject_kc.c), and the
-# anisette data Apple's identity service asks for, made through sapd (components/apple-id/src/inject_anisette.m)
+# Apple ID sign-in and iCloud: the keychain class sign-in cannot store here (components/apple-id/src/inject_kc.c),
+# the App Store / Setup / akd hooks (components/apple-id/src/inject_anisette.m; GSA Anisette itself now comes
+# natively from adid + FairPlayIOKit), and iCloud NAC/Absinthe + BAA/cdpd/Sign-Out hooks (inject_icloud.m).
 echo "/hakios/lib/libhakios-kc.dylib akd accountsd itunesstored appstored AppStore" >> $T/etc/inject.conf
 echo "/hakios/lib/libhakios-anisette.dylib akd AppStore Setup itunesstored amsaccountsd accountsd appstored" >> $T/etc/inject.conf
+echo "/hakios/lib/libhakios-icloud.dylib Preferences accountsd appleaccountd akd cdpd cloudd ind familycircled Setup" >> $T/etc/inject.conf
 # The kernel matches executable names, not the build template's @apps token.
 python3 - "$T/etc/inject.conf" "$IOS/rootfs" <<'PY'
 import pathlib, plistlib, sys
