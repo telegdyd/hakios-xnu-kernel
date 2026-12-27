@@ -938,6 +938,10 @@ step_start(void)
 					rails_asked = false;
 				}
 				lck_mtx_unlock(&dsp_lock);
+			}
+			/* (READY may come a look after HANDOVER: a DSP that had said only that was shut down, 4 starts in 189, and the SoC
+			 * did not reach CX collapse until the next boot) */
+			if (ready && handed_over) {
 				break;
 			}
 			if (state & DSP_FATAL) {
