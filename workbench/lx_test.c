@@ -104,6 +104,53 @@ uint64_t gic_v3_spi_count(uint32_t intid __unused) { return 0; }
 #define panic(...)                      abort()
 #include "board/lx.c"
 
+/* ---- the PCIe radio's side of lx.c (board/pcie.c, its.c, smmu_ctx.c, qrtr.c, wifi_pci.c): none is here, no scenario reaches it ---- */
+
+#define ABSENT(type, name, arguments, answer) type name arguments { return answer; }
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-parameter"
+ABSENT(unsigned long long, hakios_its_count, (unsigned device, unsigned event), 0)
+ABSENT(int, hakios_its_device, (unsigned device, unsigned events, void (*handler)(void *, unsigned), void *context,
+    unsigned long long *doorbell), ENODEV)
+void hakios_its_device_off(unsigned device) { }
+void hakios_net_input_checked(unsigned unit, const uint8_t *frame, size_t length, bool checked) { }
+ABSENT(int, hakios_pcie_bar_read32, (const volatile void *va, unsigned *value), ENODEV)
+ABSENT(int, hakios_pcie_bar_write32, (volatile void *va, unsigned value), ENODEV)
+ABSENT(int, hakios_pcie_cfg_read, (unsigned rc, unsigned bdf, unsigned off, unsigned size, unsigned *value), ENODEV)
+ABSENT(int, hakios_pcie_cfg_write, (unsigned rc, unsigned bdf, unsigned off, unsigned size, unsigned value), ENODEV)
+void hakios_pcie_down(unsigned rc) { }
+ABSENT(int, hakios_pcie_down_status, (void), 0)
+ABSENT(int, hakios_pcie_l1_hold, (unsigned *saved), ENODEV)
+ABSENT(int, hakios_pcie_l1_restore, (unsigned saved), ENODEV)
+void hakios_pcie_pm_sample(void) { }
+ABSENT(int, hakios_pcie_pm_start, (void), ENODEV)
+ABSENT(int, hakios_pcie_sleep, (_Bool fast_mhi), ENODEV)
+ABSENT(unsigned, hakios_pcie_sleep_mode, (void), 0)
+ABSENT(int, hakios_pcie_up, (unsigned rc, struct hakios_pcie_link *link), ENODEV)
+ABSENT(int, hakios_pcie_wake, (void), ENODEV)
+void hakios_pcie_wake_arm(_Bool on) { }
+ABSENT(int, hakios_pcie_wake_irq, (void (*handler)(void)), ENODEV)
+ABSENT(_Bool, hakios_pcie_wake_line, (void), false)
+void hakios_qrtr_link_down(const struct hakios_qrtr_link *link) { }
+ABSENT(int, hakios_qrtr_link_up, (const struct hakios_qrtr_link *link), ENODEV)
+void hakios_qrtr_poll(void) { }
+ABSENT(int, hakios_qrtr_receive, (const struct hakios_qrtr_link *link, const void *packet, unsigned long length), ENODEV)
+const struct hakios_qrtr_ops hakios_qrtr_router_ops;
+void hakios_qrtr_stats(uint32_t *peer, uint32_t *hellos, uint32_t *in, uint32_t *out, uint32_t *services)
+{ *peer = *hellos = *in = *out = *services = 0; }
+void hakios_qrtr_wait(uint32_t ms) { }
+void hakios_qrtr_wake(void) { }
+ABSENT(bool, hakios_smmu_faults, (struct hakios_smmu_context *context), true)
+ABSENT(int, hakios_smmu_map, (struct hakios_smmu_context *context, unsigned long long iova, unsigned long long pa, unsigned long size,
+    unsigned prot), ENODEV)
+ABSENT(int, hakios_smmu_unmap, (struct hakios_smmu_context *context, unsigned long long iova, unsigned long size), ENODEV)
+ABSENT(int, hakios_wifi_pci_firmware, (const char *name, const uint8_t **data, uint64_t *size), ENOENT)
+void hakios_wifi_pci_report(unsigned n, int ok, const char *detail) { }
+ABSENT(unsigned, hakios_wifi_pci_seen, (unsigned n), 0)
+ABSENT(bool, hakios_wifi_pci_selected, (void), false)
+void hakios_wifi_stage(unsigned n, const char *name, int ok, const char *format, ...) { }
+#pragma GCC diagnostic pop
+
 static int failures;
 #define CHECK(cond, ...) do { if (!(cond)) { failures++; fprintf(stderr, "FAIL %s:%d: %s: ", __FILE__, __LINE__, #cond); \
 	fprintf(stderr, __VA_ARGS__); fprintf(stderr, "\n"); } } while (0)
