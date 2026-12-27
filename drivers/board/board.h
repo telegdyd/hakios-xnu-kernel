@@ -238,6 +238,7 @@ struct hakios_board {
 		uint32_t speeds_khz[15], speed_levels[15];      /* the core clock's steps and their supply levels (GMU has 16 slots incl. off) */
 		uint8_t speed_bus_count;        /* gpu-dcvs: how many of speed_bus (0, or one for each speed) */
 		uint8_t speed_bus[15];          /* ... the GMU's bus vote that goes with each speed (its index in the table) */
+		uint32_t acd_levels[15];        /* gpu-acd: qcom,acd-level of each speed; 0: none for it (all 0: no ACD) */
 	} gpu;
 
 	/* the PMICs' bus (soc: spmi { }): the blocks of the SPMI arbiter this system reads and writes through */

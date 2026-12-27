@@ -2164,6 +2164,9 @@ static void gmu_rpmh_program(void);
  * Everything the vendor's driver writes before it lets the processor go (a6xx_gmu_register_config,
  * a6xx_gmu_power_config), in its order; then out of reset (a6xx_gmu_device_start).
  */
+extern bool hakios_aop_message(const char *text) __attribute__((weak));       /* board/adsp.c */
+static void gpu_acd_tell(void);
+
 static bool
 step_gmu_start(void)
 {
@@ -2173,6 +2176,7 @@ step_gmu_start(void)
 	if (!cx_ready() || !gmu_space_is_on) {
 		return false;
 	}
+	gpu_acd_tell();
 	if (hfi == NULL) {
 		hfi = (volatile struct hfi_table *)block_uncached(&gmu_hfi);
 	}
@@ -2372,6 +2376,7 @@ step_gmu_queues(void)
  */
 #define HFI_BW_TABLE            3
 #define HFI_PERF_TABLE          4
+#define HFI_ACD_TABLE           7               /* struct hfi_acd_table: KGSL H2F_MSG_ACD_TBL */
 #define HFI_START               10
 #define HFI_FEATURE_CTRL        11              /* {feature, on, data}: KGSL adreno_hfi.h H2F_MSG_FEATURE_CTRL */
 #define HFI_CORE_FW_START       14
@@ -2393,6 +2398,10 @@ struct hfi_perf_table {
 struct hfi_bw_table {
 	uint32_t header, levels, cnoc_commands, ddr_commands, cnoc_wait, ddr_wait;
 	uint32_t cnoc_address[6], cnoc_data[2][6], ddr_address[8], ddr_data[16][8];
+};
+
+struct hfi_acd_table {
+	uint32_t header, version, by_level /* a bit for each speed in the table of speeds that has one */, stride, count, data[32];
 };
 
 static uint32_t hfi_number;
@@ -2646,6 +2655,88 @@ gpu_ifpc_boot(void)
 }
 
 /*
+ * gpu-acd ("adaptive clock distribution"): where the 3D core's supply dips, its clock slows by itself for that moment, so
+ * the rail can be given less in hand. What to do at each speed is the vendor's word for it (dt: qcom,acd-level, the board's
+ * acd-levels), which the GMU gets as a table before "start the core firmware" (KGSL gen7_hfi_send_acd_feature_ctrl, Linux
+ * a6xx_hfi_enable_acd: message 11 {feature 12, ACD; on; 0}, then message 7). The always-on processor, which sets the rail,
+ * is told before the GMU starts (KGSL gen7_gmu_aop_send_acd_state, Linux a6xx_gmu_acd_probe); it takes ACD as off until
+ * then. Without its word the table is not sent. Asked for anew at each start of the GMU: kern.hakios.gpu_acd takes
+ * effect when the GPU next wakes. A GMU that refuses it runs on without.
+ */
+static uint32_t gpu_acd = 1;            /* wanted */
+static uint32_t gpu_acd_on;             /* what this GMU runs with */
+static uint32_t gpu_acd_refused;
+static int gpu_acd_told = -1;           /* what the always-on processor last heard; -1: nothing */
+
+SYSCTL_DECL(_kern_hakios);
+SYSCTL_UINT(_kern_hakios, OID_AUTO, gpu_acd, CTLFLAG_RW | CTLFLAG_LOCKED, &gpu_acd, 0,
+    "1: the 3D core's clock follows dips of its supply (ACD), from the GPU's next wake on; 0: not");
+SYSCTL_UINT(_kern_hakios, OID_AUTO, gpu_acd_on, CTLFLAG_RD | CTLFLAG_LOCKED, &gpu_acd_on, 0,
+    "1: the GMU that runs now was given the ACD table");
+SYSCTL_UINT(_kern_hakios, OID_AUTO, gpu_acd_refused, CTLFLAG_RD | CTLFLAG_LOCKED, &gpu_acd_refused, 0,
+    "GMU starts that refused the ACD table");
+
+/* The table for a board's speeds: how many have a level; 0, and nothing to send */
+static unsigned
+gpu_acd_table(const struct adreno_board_profile *profile, struct hfi_acd_table *table)
+{
+	bzero(table, sizeof(*table));
+	table->version = 1;
+	table->stride = 1;
+	for (unsigned i = 1; i < profile->speed_count && i < 16; i++) {
+		if (profile->acd_levels[i] != 0) {
+			table->by_level |= 1u << i;
+			table->data[table->count++] = profile->acd_levels[i];
+		}
+	}
+	return table->count;
+}
+
+/* Before the GMU's processor is started: the always-on processor's half */
+static void
+gpu_acd_tell(void)
+{
+	struct hfi_acd_table table;
+	const int want = gpu_acd != 0 && gpu_acd_refused == 0 && adreno_gen7() && gpu_acd_table(gpu_profile, &table) != 0;
+
+	if (!slumber_resuming) {
+		uint32_t asked = 1;
+
+		if (PE_parse_boot_argn("gpu_acd", &asked, sizeof(asked)) && asked == 0) {
+			gpu_acd = 0;
+			return;
+		}
+	}
+	if (want == gpu_acd_told || (!want && gpu_acd_told < 0) || hakios_aop_message == NULL) {
+		return;
+	}
+	if (hakios_aop_message(want ? "{class: gpu, res: acd, val: 1}" : "{class: gpu, res: acd, val: 0}")) {
+		gpu_acd_told = want;
+		printf("adreno: gpu-acd: the always-on processor told: %s\n", want ? "on" : "off");
+	}
+}
+
+/* ... and the GMU's, among its tables */
+static void
+gpu_acd_boot(void)
+{
+	static struct hfi_acd_table table;
+	uint32_t feature[4] = { 0, 12, 1, 0 };
+
+	gpu_acd_on = 0;
+	if (gpu_acd_told != 1 || gpu_acd == 0 || gpu_acd_table(gpu_profile, &table) == 0) {
+		return;
+	}
+	if (!hfi_send("the feature ACD", HFI_FEATURE_CTRL, feature, 4) ||
+	    !hfi_send("the table of ACD", HFI_ACD_TABLE, &table.header, sizeof(table) / 4)) {
+		gpu_acd_refused++;
+		printf("adreno: gpu-acd: THE GMU REFUSES IT: without from here on\n");
+		return;
+	}
+	gpu_acd_on = 1;
+}
+
+/*
  * What the vendor's driver sends at this point (a6xx_hfi_start; Linux the same with fewer
  * levels): the table of speeds of the 3D core with the supply level each needs -- the phone's
  * three lowest (dt: qcom,gpu-pwrlevels: 315, 450, 550 MHz at "levels" 64, 128, 192) -- and of the
@@ -2689,7 +2780,7 @@ step_core_power(void)
 	vote[2] = gpu_profile->default_speed;
 	for (unsigned i = 0; i < perf.gpu_levels; i++) {
 		perf.gpu[i].khz = speeds[i].khz;
-		perf.gpu[i].acd = 0xffffffff;           /* no adaptive clocking */
+		perf.gpu[i].acd = 0xffffffff;           /* (KGSL: no vote for CX with it; the ACD table is its own message) */
 		if (!rail_vote(speeds[i].level, gfx, gfx_levels, mx, mx_levels, &perf.gpu[i].vote)) {
 			printf("adreno: %u: RPMh has no level %u for the 3D core's rail\n", step, speeds[i].level);
 			return false;
@@ -2755,7 +2846,7 @@ step_core_power(void)
 	    "from here on it casts votes in RPMh by itself");
 	if (!hfi_send("the table of speeds", HFI_PERF_TABLE, &perf.header, sizeof(perf) / 4) ||
 	    !hfi_send("the table of bus votes", HFI_BW_TABLE, &bw.header, sizeof(bw) / 4) ||
-	    !gpu_ifpc_boot() ||
+	    (gpu_acd_boot(), !gpu_ifpc_boot()) ||
 	    !hfi_send("\"start the core firmware\"", HFI_CORE_FW_START, core_start, 2) ||
 	    (adreno_gen7() && !hfi_send("\"start\"", HFI_START, start, 1)) ||
 	    !hfi_send("the speed wanted", HFI_GX_BW_PERF_VOTE, vote, 4)) {
