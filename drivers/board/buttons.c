@@ -939,10 +939,14 @@ keys_wait(void)
  * the set point. "on" is STATUS1's ready bit. For comparing with what stock Android leaves on (its
  * /sys/kernel/debug/regmap/0-0N/registers hold the same registers). Longer than sweetd's 4 KB: read it
  * with the phone's own sysctl.
+ *
+ * kern.hakios.pmic_parts (arg2 1): all the others alike -- clock buffers, pins, the converters, the flashlight, the vibrator,
+ * the charger --, by their type and subtype, STATUS1 and ENABLE: what draws from the battery and is no regulator.
  */
 static int
-pmic_vregs_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+pmic_vregs_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, int arg2, struct sysctl_req *req)
 {
+	const bool parts = arg2 != 0;
 	static char text[16384];
 	static uint8_t seen[0x1000 / 8];
 	static const char *const kinds[0x23] = { [0x03] = "buck", [0x04] = "ldo", [0x1c] = "fts", [0x21] = "ult-ldo",
@@ -974,7 +978,11 @@ pmic_vregs_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unuse
 		seen[id / 8] |= (uint8_t)(1u << (id % 8));
 		hakios_spmi_lock();
 		problem = hakios_spmi_read(read, 0x04, head, 2);
-		if (problem == NULL && head[0] < 0x23 && kinds[head[0]] != NULL) {
+		if (problem == NULL && parts) {
+			if ((problem = hakios_spmi_read(read, 0x08, &status, 1)) == NULL) {
+				problem = hakios_spmi_read(read, 0x46, &enable, 1);
+			}
+		} else if (problem == NULL && head[0] < 0x23 && kinds[head[0]] != NULL) {
 			if ((problem = hakios_spmi_read(read, 0x08, &status, 1)) == NULL &&
 			    (problem = hakios_spmi_read(read, 0x40, set, 2)) == NULL &&
 			    (problem = hakios_spmi_read(read, 0x45, &mode, 1)) == NULL) {
@@ -982,6 +990,13 @@ pmic_vregs_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unuse
 			}
 		}
 		hakios_spmi_unlock();
+		if (parts) {
+			if (problem == NULL && head[0] != 0 && (head[0] >= 0x23 || kinds[head[0]] == NULL)) {
+				at += snprintf(text + at, sizeof(text) - (size_t)at, "sid %u 0x%04x t%02x/%02x st%02x en%02x\n",
+				    id >> 8, (id & 0xff) << 8, head[0], head[1], status, enable);
+			}
+			continue;
+		}
 		if (problem != NULL || head[0] >= 0x23 || kinds[head[0]] == NULL) {
 			continue;
 		}
@@ -991,11 +1006,15 @@ pmic_vregs_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unuse
 		    "sid %u 0x%04x %-8s sub 0x%02x status 0x%02x enable 0x%02x mode 0x%02x %u mV %s\n", id >> 8, (id & 0xff) << 8,
 		    kinds[head[0]], head[1], status, enable, mode, (unsigned)set[1] << 8 | set[0], (status & 0x80) ? "ON" : "off");
 	}
-	at += snprintf(text + at, sizeof(text) - (size_t)at, "%u regulators, %u on\n", all, on);
+	if (!parts) {
+		at += snprintf(text + at, sizeof(text) - (size_t)at, "%u regulators, %u on\n", all, on);
+	}
 	return SYSCTL_OUT(req, text, (size_t)at + 1);
 }
 SYSCTL_PROC(_kern_hakios, OID_AUTO, pmic_vregs, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0, pmic_vregs_sysctl, "A",
     "every PMIC regulator's state as its registers say: kind, STATUS1, ENABLE, MODE, set point (read only)");
+SYSCTL_PROC(_kern_hakios, OID_AUTO, pmic_parts, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 1, pmic_vregs_sysctl, "A",
+    "the PMICs' other parts as their registers say: type/subtype, STATUS1, ENABLE (read only)");
 
 static void
 buttons_thread(void *parameter, __unused wait_result_t result)
