@@ -212,9 +212,22 @@ bring-up. The `board_bt_controller` callbacks drive the whole H4 path for `bt_ho
 (`0xfe` SLEEP_IND, `0xfd` WAKE_IND, `0xfc` WAKE_ACK) are consumed only at packet boundaries: the host answers controller
 wakes, sends SLEEP_IND after 2000 ms of TX idle, and clears only the GCC APCS vote bits it added once both directions
 are asleep. A host TX while asleep ungates clocks and sends WAKE_IND (up to 3 x 100 ms waits for WAKE_ACK). Controller
-wake while gated uses GPIO79 as a PDC level-low wake (pin 74 -> GIC 586) and the drive restores the `qup20` mux on
-wake; if the PDC route cannot be set up the driver never gates the clocks. The weak `hakios_bt_qca6490_soc_suspend()`
-/ `_soc_resume()` hooks in the system sleep path put the RX pin in the wake state before sleep and restore it after.
+wake while gated uses GPIO79 as a falling-edge wake through the PDC (pin 74 -> GIC 586; `pins { pdc-spi-cfg }` tells the
+PDC it is an edge) and the drive restores the `qup20` mux on wake; if the PDC route cannot be set up the driver never
+gates the clocks. The weak `hakios_bt_qca6490_soc_suspend()` / `_soc_resume()` hooks in the system sleep path put the RX
+pin in the wake state before sleep and restore it after.
+
+**RTS stays "ready" while the clocks are off.** With its clocks gated the UART lets RTS fall to "not ready", and the
+controller then never sends its wake byte: it stays awake with what it has to say (`SW_CTRL` high all the time, the
+radio's clock and supplies on) until the host's next command. `SE_UART_MANUAL_RFR` holds the line before the read is
+stopped, and gives it back to the hardware once the read runs again. Not the wake's kind (level or edge) was why the
+controller went unheard, as the commit message of `95058220` has it: its line never fell.
+
+**Quiet in a sleep.** `bluetoothd` scans 30 ms every 3 s with the screen off and leaves it to the controller to drop the
+adverts nobody asked for. This one passes them all on, and each would wake the phone. `board_bt_quiet()` takes the
+advertising-report bits out of the LE event mask just before a system sleep and puts them back after it; connections,
+paired devices and everything else still wake it. `kern.hakios.bt_quiets` counts the times, `kern.hakios.bt_ibs` shows
+the serial link's sleep as it is.
 
 `bt_host.c` follows the client: `/dev/btwake`, `/dev/btreset` and `/dev/btpoweroff` request power-on/wake, a full
 reset/reload and power-off through a power worker; losing the last kernel-control/Skywalk client powers the BT half

@@ -959,9 +959,9 @@ class Generate(Sandbox):
     def test_the_chips_a_board_may_name_are_the_camera_drivers(self):
         driver = (ROOT / 'drivers/board/camera.c').read_text()
         listed = re.findall(r'^\t\{ "(\w+)", "camera-[\w-]+\.tab"', driver, re.M)
-        # (and the one chip of camera-sm8450, whose driver reads that chip's tables only)
+        # (and camera-sm8450's: the chips its table of modes has, each several times)
         sm8450 = (ROOT / 'drivers/board/camera_sm8450.c').read_text()
-        listed += [c.upper() for c in re.findall(r'^#define CAM_TABLES_FILE +"camera-(\w+)\.tab"', sm8450, re.M)]
+        listed += dict.fromkeys(re.findall(r'^\t\{ "(\w+)", \d+, \d+, (?:true|false), ', sm8450, re.M))
         self.assertEqual(tuple(listed), boards.CAMERA_CHIPS)
 
     def test_part_drivers_need_the_pins_and_the_table_carries_them(self):

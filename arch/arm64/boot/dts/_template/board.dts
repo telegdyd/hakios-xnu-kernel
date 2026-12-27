@@ -86,6 +86,20 @@
 		// gpu-down = <2 4 7>;          // how many speeds below its fastest the GPU stays (the GPU's cooling states)
 	// };
 
+	// The light and proximity sensors of an Oplus phone (OnePlus, OPPO), whose sensor DSP takes what they are from shared memory
+	// (SMEM item 130) and not from its registry: the values are in the phone's own tree, node oplus,sensor-devinfo. Needs
+	// slpi { } in the SoC file.
+	// oplus-alsps {
+		// hardware = <2 2 255 14>;     // chip, bus, direction from the registry, interrupt pin
+		// light-features = <4 1 1 110 0 8 1057 0 2 0>; // type, combined device, DRI, factor, initialized, buffer,
+						// normalization, LB, matrix, ratio
+		// prox-type = <1>;
+		// prox-register = <0xbb 0>;    // the register and its value
+		// prox-parameters = <300 400 400 600 100 150 1020 500 0 600 5 400 100 1500 80 1024 20800 250 0xffffff01 255 2000 20 80>;
+						// steps, limits, dirty steps, dirty and IR limits, adjustment range, sample count, step
+						// max/min/divisor, shake delta, calibration max, offset ratio/max/range, force, jitter, margin
+	// };
+
 	// The keys, for the feature "buttons-pmic". A peripheral is SPMI slave << 8 | the high byte of its
 	// registers; `tools/boards.py new --dts` works both out from the tree.
 	// buttons {
@@ -392,6 +406,8 @@
 		// splash-size = <0x02b00000>; // the size of the reserved-memory node cont_splash_region (from fb-base on)
 		// flip-memory = <0x0>;        // memory of the firmware's below 4 GB nobody else uses, for a third flip buffer
 		// flip-memory-size = <0x0>;   // its size (0: no third buffer)
+		// scanout-memory = <0x0>;     // likewise, for the window server's frames that the display controller fetches itself
+		// scanout-memory-size = <0x0>; // its size (0: every frame is copied)
 	// };
 
 	// screen {
