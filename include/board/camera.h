@@ -77,8 +77,9 @@ enum {
 	                                 * c: (wb_r_q12 & 0xffff) | (wb_b_q12 << 16), d: wb_g_q12;
 	                                 * optional 18-byte int16_t ccm_q7[9] follows when HAKIOS_CAMERA_IQ_CCM is set */
 	HAKIOS_CAMERA_IFE_SCALE = 6,   /* IFE FULL output size: a: width, b: height (0/0: boot default); fast-restarts session */
-	HAKIOS_CAMERA_IFE_SHADING = 8, /* a struct hakios_camera_shading follows: that camera's sessions from the next one on have
-	                                 * a picture of the IFE's too (the back camera has it without) */
+	HAKIOS_CAMERA_IFE_SHADING = 8, /* a struct hakios_camera_shading follows: with it that camera's sessions have a picture of the
+	                                 * IFE's (the back camera's do without). a: 0: any light's, unless it has one already;
+	                                 * 1: by the light there is, for the session that runs too, from the next frame or so */
 	HAKIOS_CAMERA_IFE_VIEW = 9,    /* a struct hakios_camera_view follows: the IFE's picture from here on, in place of
 	                                 * HAKIOS_CAMERA_IFE_SCALE's; another size, stride: fast-restarts session; the rest between two frames */
 	HAKIOS_CAMERA_FPS = 7,         /* the sensor's mode: a: frames a second (30, 60, 120, 240), b: 1 for a 16:9 video, which may

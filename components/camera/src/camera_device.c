@@ -3639,8 +3639,8 @@ load_tuning(struct isp *isp, const struct hakios_camera_frame *f)
 
 /*
  * The lens shading of every camera that has a tuning, for the kernel: with it the IFE makes the pictures of the
- * ultra-wide, the front and the telephoto camera too, not the processors. One light's, a room's: like the back camera's
- * own in the IFE's init stream, it stays as it is.
+ * ultra-wide, the front and the telephoto camera too, not the processors. One light's, a room's, for a session to begin
+ * with: ife_push_shading() gives it that of the light there is.
  */
 static void
 give_shadings(int device)
@@ -3708,7 +3708,44 @@ struct ife_iq_state {
 	uint32_t dg_q12, wb_r_q12, wb_g_q12, wb_b_q12;
 	bool has_ccm;
 	int16_t ccm_q7[9];
+	bool has_shading;
+	uint16_t shading[4][HAKIOS_CAMERA_SHADING_H][HAKIOS_CAMERA_SHADING_W];
 };
+
+/*
+ * The lens shading by the light there is, as the photos have it: a lens darkens each colour to its edges otherwise in
+ * daylight than by a lamp, so with one light's for all of them the preview and the videos have a tint that grows to the edges.
+ */
+static void
+ife_push_shading(int device, struct ife_iq_state *q, const struct isp *isp, const char *chip, float lux, float cct)
+{
+	enum { STEP = 4 };                      /* of 1024: less than that nobody sees */
+	struct {
+		struct hakios_camera_command c;
+		struct hakios_camera_shading s;
+	} packet = { .c = { .command = HAKIOS_CAMERA_IFE_SHADING, .bytes = sizeof(packet.s), .a = 1 } };
+	const uint16_t *now = &packet.s.gain[0][0][0], *was = &q->shading[0][0][0];
+	bool other = !q->has_shading;
+
+	if (q->unsupported || cct <= 0 || !isp_shading_table(isp, lux, cct, packet.s.gain)) {
+		return;
+	}
+	for (size_t i = 0; i < sizeof(q->shading) / sizeof(*was) && !other; i++) {
+		other = abs((int)now[i] - (int)was[i]) >= STEP;
+	}
+	if (!other) {
+		return;
+	}
+	snprintf(packet.s.chip, sizeof(packet.s.chip), "%.*s", (int)sizeof(packet.s.chip) - 1, chip);
+	if (write(device, &packet, sizeof(packet)) != (ssize_t)sizeof(packet)) {
+		return;
+	}
+	if (!q->has_shading) {
+		say("the lens shading of the %s's preview by the light there is (%.0f K)", packet.s.chip, cct);
+	}
+	memcpy(q->shading, packet.s.gain, sizeof(q->shading));
+	q->has_shading = true;
+}
 
 static bool
 ife_push_iq(int device, struct ife_iq_state *q, const struct isp *isp)
@@ -5704,6 +5741,7 @@ worker(void *context)
 		if (preview != NULL) {
 			if (run_3a || !ife_iq.sent) {
 				preview_hw_iq = ife_push_iq(device, &ife_iq, &isp);
+				ife_push_shading(device, &ife_iq, &isp, f->chip, lux, cct);
 			}
 		} else {
 			preview_hw_iq = false;

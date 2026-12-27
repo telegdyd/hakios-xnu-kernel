@@ -3466,9 +3466,12 @@ static const unsigned cdm_sids[] = { 0x20c0, 0x20a0 };
 struct ife_cdm {
 	struct hakios_smmu_context *ctx[sizeof(cdm_sids) / sizeof(cdm_sids[0])];
 	vm_offset_t kva;
-	vm_size_t size;
+	vm_size_t size, live;                   /* live: where its last page is, for a list while the frames come */
 	bool idle;
 };
+static LCK_GRP_DECLARE(stream_lck_grp, "hakios-camera");
+static LCK_MTX_DECLARE(stream_lock, &stream_lck_grp);
+static bool stream_shading_pending;             /* (under stream_lock) the sensor in use was given another lens shading */
 
 /*
  * The lens shading's blocks (0x4300's): 16 by 12 of them over the picture, in pairs of pixels, an even number of them a
@@ -3480,19 +3483,49 @@ ife_shading_block(void)
 	return (MAX((ife_in.width + 31) / 32, (ife_in.height + 23) / 24) + 1) & ~1u;
 }
 
-/* The init stream's tables of lens shading replaced by the sensor's own: a word a point, R | Gr << 14, then B | Gb << 14. */
+#define SHADING_POINTS (HAKIOS_CAMERA_SHADING_W * HAKIOS_CAMERA_SHADING_H)
+/* The sensor's lens shading as the IFE has it: a word a point, sel 1: R | Gr << 14, 2: B | Gb << 14. Under stream_lock. */
+static void
+ife_shading_words(uint32_t sel, uint32_t *to)
+{
+	const uint32_t block = 2 * ife_shading_block();
+	const struct cam_mode *usual = &cam_cur->modes[0];
+	const struct cam_area area = cam_mode_area(cam_cur);
+	const unsigned colours[2] = { sel == 1 ? 0u : 3u, sel == 1 ? 1u : 2u };
+	/* (the init stream's own blocks lie as far over the picture's one edge as over the other) */
+	const int32_t left = ife_in_native() ? (int32_t)((HAKIOS_CAMERA_SHADING_W - 1) * block - ife_in.width) / 2 : 0;
+	const int32_t top = ife_in_native() ? (int32_t)((HAKIOS_CAMERA_SHADING_H - 1) * block - ife_in.height) / 2 : 0;
+
+	for (uint32_t p = 0; p < SHADING_POINTS; p++) {
+		int32_t x = (int32_t)(p % HAKIOS_CAMERA_SHADING_W * block) - left;
+		int32_t y = (int32_t)(p / HAKIOS_CAMERA_SHADING_W * block) - top;
+		/* (the table is of the usual mode's frame) */
+		x = area.x + x * (int32_t)area.pitch;
+		y = area.y + y * (int32_t)area.pitch;
+		uint32_t gx = (uint32_t)MIN(MAX(x, 0), (int32_t)usual->width - 1) * (HAKIOS_CAMERA_SHADING_W - 1) * 256 / usual->width;
+		uint32_t gy = (uint32_t)MIN(MAX(y, 0), (int32_t)usual->height - 1) * (HAKIOS_CAMERA_SHADING_H - 1) * 256 / usual->height;
+		uint32_t value[2];
+
+		for (unsigned c = 0; c < 2; c++) {
+			const uint16_t (*t)[HAKIOS_CAMERA_SHADING_W] = cam_cur->shading[colours[c]];
+			uint32_t i = gx >> 8, j = gy >> 8, u = gx & 255, l = gy & 255;
+
+			value[c] = ((t[j][i] * (256 - u) + t[j][i + 1] * u) * (256 - l) +
+			    (t[j + 1][i] * (256 - u) + t[j + 1][i + 1] * u) * l + 32768) >> 16;
+			value[c] = MIN(value[c], 0x3fffu);
+		}
+		to[p] = value[0] | value[1] << 14;
+	}
+}
+
+/* The init stream's tables of lens shading replaced by the sensor's own. */
 static bool
 ife_cdm_shading(uint32_t *cmd)
 {
-	const uint32_t points = HAKIOS_CAMERA_SHADING_W * HAKIOS_CAMERA_SHADING_H, block = 2 * ife_shading_block();
+	const uint32_t points = SHADING_POINTS;
 	const uint32_t *w = cam_ife_init, *end = cam_ife_init + cam_ife.init_words;
-	const struct cam_mode *usual = &cam_cur->modes[0];
-	const struct cam_area area = cam_mode_area(cam_cur);
 	unsigned replaced = 0;
 
-	if (!cam_cur->shaded) {
-		return false;
-	}
 	while (end - w > 2) {
 		uint32_t kind = w[0] >> 24, count = w[0] & 0xffffff, reg = w[1] & 0xffffff, sel = w[1] >> 24;
 		const uint32_t *v = w + 2;
@@ -3511,27 +3544,7 @@ ife_cdm_shading(uint32_t *cmd)
 		if (at + points > cam_ife.cdm_words) {
 			break;
 		}
-		const unsigned colours[2] = { sel == 1 ? 0u : 3u, sel == 1 ? 1u : 2u };
-		for (uint32_t p = 0; p < points; p++) {
-			int32_t x = (int32_t)(p % HAKIOS_CAMERA_SHADING_W * block);
-			int32_t y = (int32_t)(p / HAKIOS_CAMERA_SHADING_W * block);
-			/* (the table is of the usual mode's frame) */
-			x = area.x + x * (int32_t)area.pitch;
-			y = area.y + y * (int32_t)area.pitch;
-			uint32_t gx = (uint32_t)MIN(MAX(x, 0), (int32_t)usual->width - 1) * (HAKIOS_CAMERA_SHADING_W - 1) * 256 / usual->width;
-			uint32_t gy = (uint32_t)MIN(MAX(y, 0), (int32_t)usual->height - 1) * (HAKIOS_CAMERA_SHADING_H - 1) * 256 / usual->height;
-			uint32_t value[2];
-
-			for (unsigned c = 0; c < 2; c++) {
-				const uint16_t (*t)[HAKIOS_CAMERA_SHADING_W] = cam_cur->shading[colours[c]];
-				uint32_t i = gx >> 8, j = gy >> 8, u = gx & 255, l = gy & 255;
-
-				value[c] = ((t[j][i] * (256 - u) + t[j][i + 1] * u) * (256 - l) +
-				    (t[j + 1][i] * (256 - u) + t[j + 1][i + 1] * u) * l + 32768) >> 16;
-				value[c] = MIN(value[c], 0x3fffu);
-			}
-			cmd[at + p] = value[0] | value[1] << 14;
-		}
+		ife_shading_words(sel, cmd + at);
 		replaced++;
 	}
 	if (replaced < 2) {
@@ -3598,7 +3611,8 @@ ife_cdm_hlg(uint32_t *cmd)
 static bool
 ife_cdm_prepare(struct ife_cdm *cdm, bool hdr)
 {
-	cdm->size = round_page((cam_ife.cdm_words * 4u));
+	cdm->live = round_page((cam_ife.cdm_words * 4u));
+	cdm->size = cdm->live + PAGE_SIZE;
 	if (kmem_alloc(kernel_map, &cdm->kva, cdm->size, KMA_KOBJECT | KMA_ZERO | KMA_DATA,
 	    VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
 		cdm->kva = 0;
@@ -3609,7 +3623,12 @@ ife_cdm_prepare(struct ife_cdm *cdm, bool hdr)
 	for (unsigned i = 0; i < cam_ife.fixups; i++) {
 		cmd[cam_ife_cdm_fixups[i]] += CDM_IOVA;
 	}
-	if (!ife_in_native() && !(cam_ife_skip & 1) && !ife_cdm_shading(cmd)) {
+	/* (the init stream has the back camera's own, by the light it was recorded in: what it has until it is given another) */
+	lck_mtx_lock(&stream_lock);
+	bool shaded = cam_cur->shaded ? (cam_ife_skip & 1) || ife_cdm_shading(cmd) : ife_in_native() || (cam_ife_skip & 1);
+	stream_shading_pending = false;
+	lck_mtx_unlock(&stream_lock);
+	if (!shaded) {
 		return false;
 	}
 	if (hdr && !ife_cdm_hlg(cmd)) {
@@ -3726,6 +3745,93 @@ ife_cdm_replay(struct ife_cdm *dma)
 	}
 	return complete && dma->idle;
 }
+
+/* A short list of the last page's while the frames come: some tens of microseconds. */
+static bool
+ife_cdm_live(struct ife_cdm *dma, uint32_t bytes)
+{
+	vm_offset_t cdm = map_registers(CDM_PA, CDM_SIZE);
+	if (!cdm) {
+		return false;
+	}
+	if ((read_reg(cdm + CDM_PENDING) & 0x01ff01ff) || !dma->idle) {
+		unmap_registers(cdm, CDM_SIZE);
+		return false;
+	}
+	uint32_t en = read_reg(cdm + CDM_CORE_EN), cfg = read_reg(cdm + CDM_CORE_CFG);
+	uint32_t fifo_cfg = read_reg(cdm + CDM_FIFO_CFG), irq_mask = read_reg(cdm + CDM_IRQ_MASK), status = 0;
+
+	ife_cdm_clear(cdm);
+	write_reg(cdm + CDM_IRQ_MASK, CDM_RESET_DONE | CDM_INLINE_IRQ | CDM_ERRORS);
+	write_reg(cdm + CDM_CORE_CFG, 0x11f);
+	write_reg(cdm + CDM_FIFO_CFG, 64u << 16);
+	write_reg(cdm + CDM_CORE_EN, 1);
+	write_reg(cdm + CDM_FIFO_BASE, CDM_IOVA + (uint32_t)dma->live);
+	write_reg(cdm + CDM_FIFO_LEN, CDM_TAG << 24 | (bytes - 1));
+	dma->idle = false;
+	write_reg(cdm + CDM_FIFO_STORE, 1);
+	for (unsigned i = 0; i < 1000 && !(status & (CDM_INLINE_IRQ | CDM_ERRORS)); i++) {
+		spin_us(1);
+		status = read_reg(cdm + CDM_IRQ_STATUS);
+	}
+	bool complete = (status & (CDM_INLINE_IRQ | CDM_ERRORS)) == CDM_INLINE_IRQ && poll_reg(cdm + CDM_PENDING, 0x1ff, 0, 100);
+	if (complete) {
+		write_reg(cdm + CDM_CORE_EN, 0);
+		ife_cdm_clear(cdm);
+		dma->idle = true;
+	} else {
+		cam_log("cam_probe: ife: RT CDM0 did not finish a list between frames (status %#x, AHB error %#x)\n", status,
+		    read_reg(cdm + CDM_AHB_ERROR));
+		dma->idle = ife_cdm_reset(cdm);
+	}
+	write_reg(cdm + CDM_IRQ_MASK, irq_mask);
+	if (dma->idle) {
+		write_reg(cdm + CDM_CORE_CFG, cfg);
+		write_reg(cdm + CDM_FIFO_CFG, fifo_cfg);
+		write_reg(cdm + CDM_CORE_EN, en);
+	}
+	unmap_registers(cdm, CDM_SIZE);
+	return complete;
+}
+
+/*
+ * The lens shading made another while the frames come. The IFE has two of each such table: it is written to the one that is
+ * not in use (0x4358: which one is written), and the next frame is made with that (0x435c), as CamX does it with the others
+ * of its tables. In use is the first, from the init stream on.
+ */
+static bool
+ife_shading_apply(vm_offset_t ife, struct ife_cdm *dma, uint32_t *bank)
+{
+	enum { LIST = 17, REG = 0x4308 };       /* words of commands, before the tables */
+	uint32_t *w = (uint32_t *)(dma->kva + dma->live), at = (uint32_t)dma->live, n = 0;
+	const uint32_t other = *bank ^ 1u, bytes = SHADING_POINTS * 4u;
+
+	_Static_assert((LIST + 2 * SHADING_POINTS) * 4 <= 4096, "a page holds it");
+	lck_mtx_lock(&stream_lock);
+	for (uint32_t sel = 1; sel <= 2; sel++) {
+		ife_shading_words(sel, w + LIST + (sel - 1) * SHADING_POINTS);
+	}
+	lck_mtx_unlock(&stream_lock);
+	w[n++] = 8u << 24;                      /* from the IFE's first register on */
+	w[n++] = 3u << 24 | 1;                  /* one register */
+	w[n++] = 0x4358;
+	w[n++] = other;
+	for (uint32_t sel = 1; sel <= 2; sel++) {
+		w[n++] = 1u << 24 | (bytes - 1);        /* a table */
+		w[n++] = CDM_IOVA + at + LIST * 4 + (sel - 1) * bytes;
+		w[n++] = sel << 24 | REG;
+	}
+	w[n++] = 6u << 24 | 1;                  /* done */
+	w[n++] = CDM_TAG;
+	flush_dcache(dma->kva + dma->live, (unsigned)((LIST + 2 * SHADING_POINTS) * 4), FALSE);
+	if (!ife_cdm_live(dma, n * 4)) {
+		return false;
+	}
+	write_reg(ife + 0x435c, other);
+	*bank = other;
+	return true;
+}
+
 /*
  * Bit 0: data at +0xc (else +8); bit 1: address written per word; bit 2: config is DMISel alone; bit 3:
  * config 0x40 | DMISel, the TFE's (cam_tfe_core.c reads a LUT with 0x40 | n in its DMI config, the
@@ -4857,8 +4963,6 @@ stream_frame_done(uint32_t status, uint32_t *pending, bool *fault)
 #define STREAM_LINE_NS        ((uint32_t)(1000000000000ull / ((uint64_t)CAM_TABLES_FPS_MILLI * CAM_TABLES_FRAME_LENGTH)))
 
 
-static LCK_GRP_DECLARE(stream_lck_grp, "hakios-camera");
-static LCK_MTX_DECLARE(stream_lock, &stream_lck_grp);
 static vm_offset_t stream_ring;
 /* under stream_lock: open, a read wants frames, frames coming, a fault for good, reads copying now */
 static bool stream_open, stream_wanted, stream_streaming, stream_broken;
@@ -5621,8 +5725,12 @@ stream_halt(const struct sensor_hw *hw, uint64_t done)
  * (and slot 1 armed when irq).
  */
 static bool
-stream_frames(struct sensor_path *p, struct hakios_smmu_context *ctx, bool irq, uint64_t *frames, uint64_t *dropped)
+stream_frames(struct sensor_path *p, struct hakios_smmu_context *ctx, struct ife_cdm *cdm, bool irq, uint64_t *frames, uint64_t *dropped)
 {
+	uint32_t shading_bank = 0;
+	uint64_t shading_from = 0;
+	unsigned shading_logs = 0;
+	bool shading_failed = false;
 	const struct sensor_hw *hw = &p->hw;
 	/* the light of the lens before this one, to compare with (lens_light) */
 	static uint64_t light_was;
@@ -5850,6 +5958,11 @@ stream_frames(struct sensor_path *p, struct hakios_smmu_context *ctx, bool irq, 
 		uint32_t position = stream_ask.focus;
 		stream_ask.focus_pending = false;
 		bool iq_pending = stream_ife && stream_iq_ask.pending;
+		/* (not before the last one is in use: the table it is written to would still be) */
+		bool shading_pending = stream_ife && stream_shading_pending && !shading_failed && stream_sequence >= shading_from;
+		if (shading_pending) {
+			stream_shading_pending = false;
+		}
 		struct stream_iq iq = stream_iq_ask;
 		if (iq_pending) {
 			stream_iq_ask.flags = 0;
@@ -5887,6 +6000,16 @@ stream_frames(struct sensor_path *p, struct hakios_smmu_context *ctx, bool irq, 
 			if (iq_logs++ < 6) {
 				cam_log("cam_probe: stream: IFE0 IQ updated (flags %#x, dg %#x, wb %#x/%#x/%#x)\n",
 				    iq.flags, iq.dg_q12, iq.wb_r_q12, iq.wb_g_q12, iq.wb_b_q12);
+			}
+		}
+		if (shading_pending) {
+			uint64_t t0 = mach_absolute_time(), took;
+
+			shading_failed = !ife_shading_apply(hw->ife, cdm, &shading_bank);
+			shading_from = stream_sequence + 3;
+			absolutetime_to_nanoseconds(mach_absolute_time() - t0, &took);
+			if (shading_failed || shading_logs++ < 4) {
+				cam_log("cam_probe: stream: another lens shading %s in %llu us\n", shading_failed ? "refused" : "given", took / 1000);
 			}
 		}
 		if (focus) {
@@ -6219,7 +6342,7 @@ stream_session(struct stream_persist *ps)
 		    stream_full.width, stream_full.height, stream_full.stride, stream_hdr ? "P010, HLG," : "NV12");
 	}
 	step = "frames";
-	ok = stream_frames(p, ps->ctx, irq, &frames, &dropped);
+	ok = stream_frames(p, ps->ctx, &cdm, irq, &frames, &dropped);
 	/* (the last frame is on its way to its reader: some hundred microseconds) */
 	for (unsigned i = 0; ok && stream_halted && i < 12 && __atomic_load_n(&stream_given, __ATOMIC_RELAXED) < stream_sequence; i++) {
 		delay_for_interval(250, NSEC_PER_USEC);
@@ -6922,9 +7045,9 @@ stream_write_dev(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 		sh->chip[sizeof(sh->chip) - 1] = 0;
 		lck_mtx_lock(&stream_lock);
 		for (unsigned i = 0; i < hakios_board()->cameras.sensor_count && i < 4; i++) {
-			/* (once a boot: a session reads it as it begins) */
 			if (strcasecmp(hakios_board()->cameras.sensors[i].chip, sh->chip) == 0 && sensor_tabs[i].loaded) {
-				if (!sensor_tabs[i].shaded) {
+				/* (a session reads it as it begins; the one there is between two frames) */
+				if (!sensor_tabs[i].shaded || c.a == 1) {
 					memcpy(sensor_tabs[i].shading, sh->gain, sizeof(sh->gain));
 					for (unsigned c = 0; c < 4 && sensor_turns(i); c++) {
 						/* (its maker's, for the picture as the sensor has it unturned) */
@@ -6939,6 +7062,7 @@ stream_write_dev(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 						}
 					}
 					sensor_tabs[i].shaded = true;
+					stream_shading_pending = stream_shading_pending || (c.a == 1 && cam_cur == &sensor_tabs[i]);
 				}
 				error = 0;
 			}
