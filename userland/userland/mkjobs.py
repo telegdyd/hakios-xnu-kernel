@@ -21,7 +21,7 @@ refused on a flash boot for a reason true only of the thinned copy here. (fairpl
 and is never missed from a lookup again, but it does not stay: it exits 0 the moment it starts, says nothing,
 and launchd brought it back every ten seconds -- 22 times in a session, not one signal; it now waits ten
 minutes before it does (FAIRPLAYD_THROTTLE below). It wants the IOKit
-user client com_apple_driver_FairPlayIOKitUserClient, which this kernel has not got. The empty App Store and
+user client com_apple_driver_FairPlayIOKitUserClient, which this kernel had not got then. The empty App Store and
 Weather were never its doing: see the network section of README.md.) Eight more, Safari's and
 AuthenticationServicesAgent, hang on the App cryptex being unpacked beside it at all (see CRYPTEXES
 below); a workspace used to lose those silently, which tools/new-workspace.sh no longer does.

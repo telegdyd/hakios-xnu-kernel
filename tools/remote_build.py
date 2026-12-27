@@ -134,6 +134,8 @@ class Remote:
             l.split(None, 1)[1].rsplit(None, 1)[0].strip() for l in text.splitlines() if l.split()[:1] == ['ios'])
         if (ios / 'obj/sweetd.token').is_file():
             self.rsync(ios / 'obj/sweetd.token', f'{self.host}:{there}/obj/', what="sweetd's token")
+        # (the restore image's kernel, for the small image's FairPlay driver: darwin/tools/fairplay_kext.py)
+        self.rsync(*sorted(ios.glob('kernelcache.*.im4p')), f'{self.host}:{there}/', what="the iPhone's kernel")
         if full:
             self.rsync('--delete', ios / 'dyld-strip', ios / 'rootfs.slt', *sorted(ios.glob('DeviceTree.*.im4p')),
                        f'{self.host}:{there}/', what='the shared cache')

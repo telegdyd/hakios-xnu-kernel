@@ -25,8 +25,10 @@ small  line   /var/hakios-store.conf  HAKIOS_FAKE_MEDIA_TOKEN=1
 small  line   /var/hakios-store.conf  HAKIOS_NO_APPSSO=1
 small  line   /var/hakios-store.conf  HAKIOS_FIX_ICONS=1
 
-# Apple ID sign-in: the keychain class, and the anisette data made through sapd
+# Apple ID sign-in: the keychain class, the iPhone's own FairPlay driver (drivers/iokit/FairPlayKext.cpp: adid makes the
+# phone's identity with it), and the anisette data made through sapd
 small  inject /hakios/lib/libhakios-kc.dylib       akd accountsd itunesstored appstored AppStore
+small  file   /fw/FairPlayIOKit  2500000
 small  inject /hakios/lib/libhakios-anisette.dylib akd AppStore Setup itunesstored amsaccountsd accountsd appstored
 
 # sapd, the store's signer: in the system image, started by the image's job list (its state is the user's, on the data

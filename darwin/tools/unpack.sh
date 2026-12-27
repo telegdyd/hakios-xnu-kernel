@@ -7,6 +7,7 @@
 #   DIR/dyld             a link to the shared cache's directory in cryptex/os
 #   DIR/var.skel         the template of /private/var, with owners and modes (mkvarskel.py)
 #   DIR/DeviceTree.bin   the iPhone's device tree, decoded: arch/arm64/boot/build.sh takes its identity from it
+#   DIR/kernelcache.*.im4p   the iPhone's kernel as it is in the IPSW: its FairPlay driver runs in ours (fairplay_kext.py)
 #   DIR/BuildManifest.plist
 #
 #   darwin/tools/unpack.sh IPSW [DIR]       DIR: the directory of the IPSW
@@ -154,5 +155,6 @@ while read -r name path; do
 		echo "unpack.sh: the device tree: $(basename "$path")" ;;
 	esac
 done < "$WORK/parts"
+python3 "$HERE/fairplay_kext.py" --fetch "$IPSW" "$OUT"
 ln -sfn cryptex/os/System/Library/Caches/com.apple.dyld "$OUT/dyld"
 echo "unpack.sh: done: iOS $version ($build) in $OUT"

@@ -444,7 +444,7 @@ diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
  #include <san/kasan.h>
  #include <sys/cdefs.h>
  
-@@ -128,6 +130,15 @@ _Static_assert(ARM_PGBYTES == PMAP_ROOT_ALLOC_SIZE, "Unexpected L1 Size");
+@@ -128,6 +130,18 @@ _Static_assert(ARM_PGBYTES == PMAP_ROOT_ALLOC_SIZE, "Unexpected L1 Size");
  
  extern u_int32_t random(void); /* from <libkern/libkern.h> */
  
@@ -457,10 +457,13 @@ diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
 +extern uint64_t hakios_scanout_base, hakios_scanout_end, hakios_scanout_stride;
 +uint64_t hakios_scanout_base, hakios_scanout_end, hakios_scanout_stride;
 +
++/* hakios: where code may be mapped into the running kernel: only while hakios_map_kernel_pages() enters its pages */
++static vm_map_address_t hakios_kernel_code_lo, hakios_kernel_code_hi;
++
  static bool alloc_asid(pmap_t pmap);
  static void free_asid(pmap_t pmap);
  static void flush_mmu_tlb_region_asid_async(vm_offset_t va, size_t length, pmap_t pmap, bool last_level_only, bool strong);
-@@ -1544,7 +1555,7 @@ pmap_set_xprr_perm(
+@@ -1544,7 +1558,7 @@ pmap_set_xprr_perm(
  {
  	pvh_assert_locked(pai);
  
@@ -469,7 +472,7 @@ diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
  	pt_entry_t * const ptep = pmap_pte(kernel_pmap, kva);
  
  	pmap_set_pte_xprr_perm(ptep, expected_perm, new_perm);
-@@ -2819,7 +2830,8 @@ pmap_init(
+@@ -2819,7 +2833,8 @@ pmap_init(
  	 *	structures for pages we allocate to be page tables in
  	 *	pmap_expand().
  	 */
@@ -479,7 +482,7 @@ diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
  	pmap_object->copy_strategy = MEMORY_OBJECT_COPY_NONE;
  
  	/*
-@@ -4120,7 +4132,7 @@ pmap_set_ptov_ap(unsigned int pai __unused, unsigned int ap __unused, boolean_t
+@@ -4120,7 +4135,7 @@ pmap_set_ptov_ap(unsigned int pai __unused, unsigned int ap __unused, boolean_t
  {
  #if __ARM_PTE_PHYSMAP__
  	pvh_assert_locked(pai);
@@ -488,7 +491,7 @@ diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
  	pt_entry_t *pte_p = pmap_pte(kernel_pmap, kva);
  
  	pt_entry_t tmplate = *pte_p;
-@@ -4952,8 +4964,8 @@ pmap_page_protect_options_with_flush_range(
+@@ -4952,8 +4967,8 @@ pmap_page_protect_options_with_flush_range(
  			}
  #endif
  			if (remove && (options & PMAP_OPTIONS_COMPRESSOR)) {
@@ -499,7 +502,7 @@ diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
  			}
  			goto protect_skip_pve_pass1;
  		}
-@@ -5967,6 +5979,15 @@ wimg_to_pte(unsigned int wimg, pmap_paddr_t pa)
+@@ -5967,6 +5982,15 @@ wimg_to_pte(unsigned int wimg, pmap_paddr_t pa)
  {
  	pt_entry_t pte;
  
@@ -515,7 +518,7 @@ diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
  	switch (wimg & (VM_WIMG_MASK)) {
  	case VM_WIMG_IO:
  		// Map DRAM addresses with VM_WIMG_IO as Device-GRE instead of
-@@ -6028,7 +6049,11 @@ wimg_to_pte(unsigned int wimg, pmap_paddr_t pa)
+@@ -6028,7 +6052,11 @@ wimg_to_pte(unsigned int wimg, pmap_paddr_t pa)
  		pte |= ARM_PTE_NX | ARM_PTE_PNX;
  		break;
  	case VM_WIMG_WCOMB:
@@ -528,7 +531,59 @@ diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
  			pte = ARM_PTE_ATTRINDX(CACHE_ATTRINDX_WRITECOMB);
  		} else {
  #if HAS_FEAT_XS
-@@ -7235,7 +7260,8 @@ void
+@@ -6240,7 +6268,8 @@ pmap_enter_options_internal(
+ 	/* The PA should not extend beyond the architected physical address space */
+ 	pa &= ARM_PTE_PAGE_MASK;
+ 
+-	if ((prot & VM_PROT_EXECUTE) && (pmap == kernel_pmap)) {
++	if ((prot & VM_PROT_EXECUTE) && (pmap == kernel_pmap) &&
++	    !(v >= hakios_kernel_code_lo && v < hakios_kernel_code_hi)) {
+ #if (defined(KERNEL_INTEGRITY_CTRR) || defined(KERNEL_INTEGRITY_PV_CTRR)) && defined(CONFIG_XNUPOST)
+ 		extern vm_offset_t ctrr_test_page;
+ 		if (__probable(v != ctrr_test_page))
+@@ -6716,6 +6745,41 @@ pmap_enter_options_addr(
+ 	return kr;
+ }
+ 
++/*
++ * hakios: wired memory of the kernel's (MEMORY) seen at VA too, with PROTECTION: how the FairPlay driver's code gets into
++ * the running kernel (iokit/Kernel/FairPlayKext.cpp, one thread, once).
++ */
++extern kern_return_t hakios_map_kernel_pages(vm_map_address_t va, vm_offset_t memory, vm_size_t size, vm_prot_t protection);
++
++kern_return_t
++hakios_map_kernel_pages(vm_map_address_t va, vm_offset_t memory, vm_size_t size, vm_prot_t protection)
++{
++	kern_return_t kr = KERN_SUCCESS;
++
++	if (protection & VM_PROT_EXECUTE) {
++		hakios_kernel_code_lo = va;
++		hakios_kernel_code_hi = va + size;
++	}
++	for (vm_size_t at = 0; kr == KERN_SUCCESS && at < size; at += PAGE_SIZE) {
++		kr = pmap_enter_options_addr(kernel_pmap, va + at, kvtophys(memory + at), protection, VM_PROT_NONE, 0, TRUE, 0,
++		    NULL, PMAP_MAPPING_TYPE_INFER);
++	}
++	hakios_kernel_code_lo = hakios_kernel_code_hi = 0;
++	/* (the tables of the dynamic range forbid the kernel to run anything under them, ARM_DYNAMIC_TABLE_XN: not these any
++	 * longer; every other page under them forbids it itself) */
++	for (vm_map_address_t at = va & ~ARM_TT_L2_OFFMASK; (protection & VM_PROT_EXECUTE) && at < va + size; at += ARM_TT_L2_SIZE) {
++		tt_entry_t *upper = pmap_tt1e(kernel_pmap, at), *lower = pmap_tt2e(kernel_pmap, at);
++
++		if (upper != TT_ENTRY_NULL && lower != TT_ENTRY_NULL) {
++			*upper &= ~ARM_TTE_TABLE_PXN;
++			*lower &= ~ARM_TTE_TABLE_PXN;
++		}
++	}
++	__builtin_arm_dsb(DSB_ISH);
++	flush_mmu_tlb();
++	return kr;
++}
++
+ kern_return_t
+ pmap_enter_options(
+ 	pmap_t pmap,
+@@ -7235,7 +7299,8 @@ void
  pmap_sync_page_attributes_phys(
  	ppnum_t pp)
  {
@@ -538,7 +593,7 @@ diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
  }
  
  #if CONFIG_COREDUMP
-@@ -7630,6 +7656,43 @@ pmap_is_modified(
+@@ -7630,6 +7695,43 @@ pmap_is_modified(
  	return phys_attribute_test(pn, PP_ATTR_MODIFIED);
  }
  
@@ -582,7 +637,7 @@ diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
  
  /*
   *	Set the reference bit on the specified physical page.
-@@ -7804,6 +7867,12 @@ pmap_disconnect(
+@@ -7804,6 +7906,12 @@ pmap_disconnect(
  boolean_t
  pmap_has_managed_page(ppnum_t first, ppnum_t last)
  {
@@ -595,7 +650,7 @@ diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
  	if (ptoa(first) >= vm_last_phys) {
  		return FALSE;
  	}
-@@ -8128,7 +8197,10 @@ arm_force_fast_fault_with_flush_range(
+@@ -8128,7 +8236,10 @@ arm_force_fast_fault_with_flush_range(
  		    ((options & PMAP_OPTIONS_FF_WIRED) == 0);
  
  		if (wiredskip) {
@@ -607,7 +662,7 @@ diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
  			goto fff_skip_pve_pass1;
  		}
  
-@@ -12243,7 +12315,8 @@ pmap_cs_lockdown_pages(vm_address_t kva, vm_size_t size, bool ppl_writable)
+@@ -12243,7 +12354,8 @@ pmap_cs_lockdown_pages(vm_address_t kva, vm_size_t size, bool ppl_writable)
  #if XNU_MONITOR
  	pmap_ppl_lockdown_pages(kva, size, PVH_FLAG_LOCKDOWN_CS, ppl_writable);
  #else
@@ -617,7 +672,7 @@ diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
  #endif
  }
  
-@@ -12253,7 +12326,8 @@ pmap_cs_unlockdown_pages(vm_address_t kva, vm_size_t size, bool ppl_writable)
+@@ -12253,7 +12365,8 @@ pmap_cs_unlockdown_pages(vm_address_t kva, vm_size_t size, bool ppl_writable)
  #if XNU_MONITOR
  	pmap_ppl_unlockdown_pages(kva, size, PVH_FLAG_LOCKDOWN_CS, ppl_writable);
  #else

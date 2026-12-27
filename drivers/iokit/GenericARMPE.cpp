@@ -624,7 +624,7 @@ GenericARMPE::start(IOService * provider)
 	MiniIOMobileFramebufferStart(this);
 	MiniAppleKeyStoreStart();
 	MiniIONetworkStackStart();
-	MiniFairPlayStart();
+	FairPlayKextStart();
 	hakios_fairplay_crypter_start();
 	MiniIOHIDResourceStart();
 	MiniIOReportStart();

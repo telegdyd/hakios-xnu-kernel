@@ -48,5 +48,5 @@ config IOKIT_REPORT
 config IOKIT_FAIRPLAY
 	def_bool y
 	help
-	  A service named as FairPlay's driver, with its user client, for adid: every selector logged once with the shape of
-	  its arguments and refused -- the instrument for reading what adid asks (MiniFairPlay.cpp).
+	  The iPhone's own FairPlay driver, which the small image has out of the iPhone's kernel, loaded and run: adid makes
+	  the phone's identity for an Apple Account with it (FairPlayKext.cpp).

@@ -218,6 +218,44 @@ diff --git a/osfmk/ipc/mach_port.c b/osfmk/ipc/mach_port.c
  	/* Port is locked and active */
  	service_port_sblabel = label.iol_service->ispl_sblabel;
  	if (service_port_sblabel) {
+diff --git a/osfmk/kern/backtrace.c b/osfmk/kern/backtrace.c
+--- a/osfmk/kern/backtrace.c
++++ b/osfmk/kern/backtrace.c
+@@ -48,7 +48,6 @@
+ #include <arm64/mte.h>
+ #endif // HAS_MTE
+ 
+-#if __x86_64__
+ static void
+ _backtrace_packed_out_of_reach(void)
+ {
+@@ -56,9 +55,8 @@ _backtrace_packed_out_of_reach(void)
+ 	// or dynamically inserted in the kernel by some kext in a regular
+ 	// VM mapping that might be outside of the filesets.
+ 	//
+-	// This is an Intel only issue.
++	// hakios: arm64 loads FairPlayIOKit into kernel_map outside +-2 GiB too.
+ }
+-#endif // __x86_64__
+ 
+ // Pack an address according to a particular packing format.
+ static size_t
+@@ -74,15 +72,11 @@ _backtrace_pack_addr(backtrace_pack_t packing, uint8_t *dst, size_t dst_size,
+ 	case BTP_KERN_OFFSET_32:;
+ 		uintptr_t addr_delta = addr - vm_kernel_stext;
+ 		int32_t addr_packed = (int32_t)addr_delta;
+-#if __x86_64__
+ 		if ((uintptr_t)(int32_t)addr_delta != addr_delta) {
+ 			addr = (vm_offset_t)&_backtrace_packed_out_of_reach;
+ 			addr_delta = addr - vm_kernel_stext;
+ 			addr_packed = (int32_t)addr_delta;
+ 		}
+-#else // __x86_64__
+-		assert((uintptr_t)(int32_t)addr_delta == addr_delta);
+-#endif // !__x86_64__
+ 		if (dst_size >= sizeof(addr_packed)) {
+ 			memcpy(dst, &addr_packed, sizeof(addr_packed));
+ 		}
 diff --git a/osfmk/kern/debug.c b/osfmk/kern/debug.c
 --- a/osfmk/kern/debug.c
 +++ b/osfmk/kern/debug.c

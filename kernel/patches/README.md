@@ -32,6 +32,8 @@ a comment beside it in the code. This page is the map.
   hole between them. The kernel is linked 1 GB higher than Apple's (0001) to leave it room.
 - Memory: bootstrap tables for up to 8 GB, DMA memory outside the kernel's window mapped non-cacheable,
   no `DC ZVA` on mappings the Qualcomm hypervisor treats as device memory.
+- Code is mapped into the running kernel by one function only, which the FairPlay driver's loader calls
+  (`hakios_map_kernel_pages()`, `pmap.c`).
 - The console: `/dev/console` is every daemon's standard error and is copied to the loader's log; the
   text console does not scroll by reading the framebuffer back.
 
@@ -64,7 +66,8 @@ a comment beside it in the code. This page is the map.
 - No trust-cache or Image4 runtime: the AMFI and Sandbox stand-ins register instead
   (`bsd/kern/kern_minimac.c` in the overlay).
 - Panics, fatal user exceptions and unrecoverable `brk` traps are written to the loader's log.
-- No kext and no dext is ever loaded (`libkern/c++/OSKext.cpp`): backtraces that name the kexts in them
+- No kext and no dext is ever loaded here (`libkern/c++/OSKext.cpp`; the FairPlay driver goes past it, `drivers/iokit/`
+  `FairPlayKext.cpp`): backtraces that name the kexts in them
   (trap telemetry) work with no kext summaries, and there is no IOKit daemon to wait for, so the
   registry becomes quiet once matching is done.
 

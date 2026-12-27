@@ -43,6 +43,9 @@ extensions, the application log's name alone. From its own findings, not its cod
 signer waiting on fairplayd, `components/location/inject_locationd.c`) and the motor's tap as one short tick at a low
 fixed gain (`board/haptic.c`, `haptic_tap_gain=`). Nothing of its GPU stack, which it says derives from sources whose licence it has not checked,
 is taken; nor its device data.
+NamiOS (`DenialOfGravity/NamiOS`, MIT where a file says nothing else), a port of Darwin 27 to the Pixel 5: that the
+iPhone's own FairPlay driver runs in a kernel built from Apple's sources, which of our functions each of its pointers
+means, and what it asks of the AES engine (`drivers/iokit/FairPlayKext.cpp`, `darwin/tools/fairplay_kext.names`).
 Thirteen more are taken as ideas only, written anew here with nothing of its code or text, because what it wrote for them
 is not, or not wholly, under the APSL by its own notes (a file of ios-sweet's, a file a patch adds, its own tools): a
 floor under the clock (its piece 0530; `drivers/iokit/build_date.h`, `init/init.c`), `/private/var` named "apfs" to

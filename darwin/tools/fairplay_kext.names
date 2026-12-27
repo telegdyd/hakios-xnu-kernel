@@ -1,0 +1,304 @@
+# The pointers of com.apple.driver.FairPlayIOKit 72.19.0 (iOS 27.2 and 27.3) to Apple's kernel, for fairplay_kext.py: a
+# name, then which of them (0: the first in the extension) have it.
+#   _symbol   a symbol of the kernel (_hakios_...: of drivers/iokit/FairPlayKext.cpp, in place of one of Apple's)
+#   CLASS[n]  method n of the class's table; CLASS[] the table
+#   ?         not known; none was seen called
+# Which is which was found by the NamiOS project (github.com/DenialOfGravity/NamiOS, NamiFPKext.cpp, 27.3), and is the
+# same here: all 516 pointers stand in the same places of the extension, and go to the kernel's functions in the same order.
+_hakios_fairplay_zero 402
+_page_shift 403 504
+IOUserClient[] 510
+_gIOServicePlane 404
+_kernel_task 515
+IOService[] 512
+_kOSBooleanTrue 514
+__ZN8OSString9metaClassE 508
+__ZN6OSData9metaClassE 506
+OSObject[] 511
+_strlen 420
+? 419
+_ml_set_interrupts_enabled 463
+? 464
+? 408
+? 418
+? 470
+? 469
+? 475
+? 474
+? 476
+_lck_mtx_lock 428
+_lck_mtx_unlock 430
+_lck_rw_lock_exclusive 439
+_lck_rw_lock_shared 437
+_lck_rw_done 438
+? 484
+? 465
+? 480
+? 483
+? 482
+? 481
+? 466
+? 467
+? 491
+? 494
+? 495
+? 493
+? 492
+? 490
+? 478
+_read_random 477
+_random 401 411
+? 501
+? 499
+? 500
+? 497
+? 496
+? 486
+? 487
+? 485
+? 488
+? 489
+? 498
+_sysctlbyname 479
+? 473
+? 502
+IOMemoryDescriptor[8] 6 18 29 207 218 379
+OSMetaClass[11] 21 210 382
+OSMetaClass[10] 20 209 381
+OSMetaClass[9] 19 208 380
+OSMetaClass[7] 17 206 378
+OSMetaClass[5] 15 204 376
+OSMetaClass[4] 14 203 375
+OSMetaClass[3] 13 202 374
+OSMetaClass[2] 12 201 373
+__ZN11OSMetaClassC2EPKcPKS_j 442
+__ZN15OSMetaClassBase12safeMetaCastEPKS_PK11OSMetaClass 448
+__ZN11OSMetaClassD2Ev 443
+__ZNK11OSMetaClass19instanceConstructedEv 459
+IOMemoryDescriptor[13] 11 223
+IOMemoryDescriptor[11] 9 32 221
+IOMemoryDescriptor[10] 8 31 220
+IOMemoryDescriptor[9] 7 30 219
+IOMemoryDescriptor[6] 5 28 217
+IOMemoryDescriptor[5] 4 27 216
+IOMemoryDescriptor[4] 3 26 215
+IOMemoryDescriptor[3] 2 25 214
+IOMemoryDescriptor[2] 1 24 213
+__ZN8OSObjectD2Ev 454
+_hakios_fairplay_new 441
+_hakios_fairplay_delete 440
+__ZN8OSObjectC2EPK11OSMetaClass 453
+? 452
+_aes_encrypt_key 414
+_aes_encrypt_cbc 422
+_aes_decrypt_key 421 462
+_aes_decrypt_cbc 405 461
+IORegistryEntry[12] 10
+IOService[12] 222
+IOUserClient[12] 33
+_IOMalloc_external 417
+_IOMallocAligned_external 390 399 415
+_IOFreeAligned 387 397 412
+_hakios_fairplay_alloc 386 398 406
+_hakios_fairplay_free 389 393 409
+_IOMallocData_external 384 395 410 434
+_IOFreeData 385 392 407 425
+_hakios_fairplay_alloc_var 388 396 416
+_hakios_fairplay_free_var 391 394 413
+_IOLog 400 423 432
+_IOLogv 433
+_IOLockAlloc 426
+_IOLockFree 427
+_IOLockSleep 429
+_IOLockWakeup 431
+_IORWLockAlloc 435
+_IORWLockFree 436
+IOUserClient[73] 94 281
+? 447
+IOUserClient[72] 93 280
+IOUserClient[71] 92 279
+IOUserClient[70] 91 278
+IOUserClient[69] 90 277
+IOUserClient[68] 89 276
+IOUserClient[67] 88 275
+IOUserClient[66] 87 274
+IOUserClient[65] 86 273
+IOUserClient[64] 85 272
+IOUserClient[63] 84 271
+IOUserClient[62] 83 270
+IOUserClient[61] 82 269
+IOUserClient[60] 81 268
+IOUserClient[59] 80 267
+IOUserClient[58] 79 266
+IOUserClient[57] 78 265
+IOUserClient[56] 77 264
+IOUserClient[55] 76 263
+IOUserClient[54] 75 262
+IOUserClient[53] 74 261
+IOUserClient[52] 73 260
+IOUserClient[51] 72 259
+IOUserClient[50] 71 258
+IOUserClient[49] 70 257
+IOUserClient[48] 69 256
+IOUserClient[47] 68 255
+IOUserClient[46] 67 254
+IOUserClient[45] 66 253
+IOUserClient[44] 65 252
+IOUserClient[42] 63 250
+IOUserClient[41] 62 249
+IOUserClient[40] 61 248
+IOUserClient[39] 60 247
+IOUserClient[38] 59 246
+IOUserClient[37] 58 245
+IOUserClient[36] 57 244
+IOUserClient[35] 56 243
+IOUserClient[34] 55 242
+IOUserClient[33] 54 241
+IOUserClient[32] 53 240
+IOUserClient[31] 52 239
+IOUserClient[30] 51 238
+IOUserClient[29] 50 237
+IOUserClient[28] 49 236
+IOUserClient[27] 48 235
+IOUserClient[26] 47 234
+IOUserClient[25] 46 233
+IOUserClient[24] 45 232
+IOUserClient[23] 44 231
+IOUserClient[22] 43 230
+IOUserClient[20] 41 229
+IOUserClient[19] 40 228
+IOUserClient[18] 39 227
+IOUserClient[17] 38 226
+IOUserClient[16] 37 225
+IOUserClient[15] 36 224
+IOUserClient[143] 162 348
+IOUserClient[142] 161 347
+IOUserClient[141] 160 346
+IOUserClient[140] 159 345
+IOUserClient[139] 158 344
+IOUserClient[138] 157 343
+IOUserClient[137] 156 342
+IOUserClient[136] 155 341
+IOUserClient[135] 154 340
+IOUserClient[134] 153 339
+IOUserClient[133] 152 338
+IOUserClient[132] 151 337
+IOUserClient[131] 150 336
+IOUserClient[130] 149 335
+IOUserClient[129] 148 334
+IOUserClient[128] 147 333
+IOUserClient[127] 146 332
+IOUserClient[126] 145 331
+IOUserClient[125] 144 330
+IOUserClient[124] 143 329
+IOUserClient[123] 142 328
+IOUserClient[122] 141 327
+IOUserClient[121] 140 326
+IOUserClient[120] 139 325
+IOUserClient[119] 138 324
+IOUserClient[118] 137 323
+IOUserClient[117] 136 322
+IOUserClient[116] 135 321
+IOUserClient[115] 134 320
+IOUserClient[114] 133 319
+IOUserClient[113] 132 318
+IOUserClient[112] 131 317
+IOUserClient[111] 130 316
+IOUserClient[110] 129 315
+IOUserClient[109] 128 314
+IOUserClient[108] 127 313
+IOUserClient[107] 126 312
+IOUserClient[106] 125 311
+IOUserClient[105] 124 310
+IOUserClient[104] 123 309
+IOUserClient[103] 122 308
+IOUserClient[102] 121 307
+IOUserClient[101] 120 306
+IOUserClient[100] 119 305
+IOUserClient[99] 118 304
+IOUserClient[98] 117 303
+IOUserClient[97] 116 302
+IOUserClient[96] 115 301
+IOUserClient[95] 114 300
+IOUserClient[94] 113 299
+IOUserClient[93] 112 298
+IOUserClient[92] 111 297
+IOUserClient[91] 110 296
+IOUserClient[90] 109 295
+IOUserClient[89] 108 294
+IOUserClient[88] 107 293
+IOUserClient[85] 106
+IOUserClient[84] 105 292
+IOUserClient[83] 104 291
+IOUserClient[82] 103 290
+IOUserClient[81] 102 289
+IOUserClient[80] 101 288
+IOUserClient[77] 98 285
+IOUserClient[76] 97 284
+IOUserClient[75] 96 283
+IOUserClient[74] 95 282
+IOUserClient[43] 64 251
+__ZN9IOServiceC2EPK11OSMetaClass 457
+__ZN9IOServiceD2Ev 458
+__ZN9IOService14waitForServiceEP12OSDictionaryP13mach_timespec 455
+__ZN9IOService15serviceMatchingEPKcP12OSDictionary 456
+IOUserClient[144] 163 349
+IOUserClient[146] 165 351
+IOUserClient[145] 164 350
+IOUserClient[152] 171 357
+IOUserClient[153] 172 358
+IOUserClient[147] 166 352
+IOUserClient[148] 167 353
+IOUserClient[149] 168 354
+IOUserClient[154] 173 359
+IOUserClient[78] 99 286
+IOUserClient[150] 169 355
+IOUserClient[151] 170 356
+IOUserClient[161] 180 366
+IOUserClient[162] 181 367
+IOUserClient[163] 182 368
+IOUserClient[164] 183 369
+IOUserClient[165] 184 370
+IOUserClient[166] 185 371
+IOUserClient[155] 174 360
+IOUserClient[156] 175 361
+IOUserClient[157] 176 362
+IOUserClient[158] 177 363
+IOUserClient[159] 178 364
+IOUserClient[160] 179 365
+IOUserClient[167] 186 372
+IOUserClient[79] 100 287
+__ZN24IOBufferMemoryDescriptor17inTaskWithOptionsEP4taskjmm 450
+? 451
+__ZN18IOMemoryDescriptor16withAddressRangeEyyjP4task 449
+IOUserClient[185] 200
+IOUserClient[184] 199
+IOUserClient[183] 198
+IOUserClient[181] 197
+IOUserClient[180] 196
+IOUserClient[179] 195
+IOUserClient[178] 194
+IOUserClient[177] 193
+IOUserClient[176] 192
+IOUserClient[175] 191
+IOUserClient[174] 190
+IOUserClient[170] 189
+IOUserClient[169] 188
+IOUserClient[168] 187
+IOUserClient[21] 42
+IOUserClient[14] 35
+IOUserClient[13] 34
+__ZN12IOUserClientC2EPK11OSMetaClass 445
+__ZN12IOUserClientD2Ev 446
+__ZN12IOUserClient21copyClientEntitlementEP4taskPKc 444
+OSMetaClass[12] 22 211 383
+? 468
+___stack_chk_fail 460
+OSMetaClass[6] 16 205 377
+_memmove 424 471
+_memset 472
+_NDR_record 503
+___stack_chk_guard 513
+__ZN12IOUserClient10gMetaClassE 23 505
+__ZN8OSObject10gMetaClassE 0 507
+__ZN9IOService10gMetaClassE 212 509
