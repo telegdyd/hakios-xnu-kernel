@@ -1055,6 +1055,33 @@ pmic_peek_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused
 SYSCTL_PROC(_kern_hakios, OID_AUTO, pmic_peek, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0, pmic_peek_sysctl, "A",
     "the registers of the PMIC part kern.hakios.pmic_peek_at says");
 
+/* a pin as an output at that level, for a test (value: pin * 2 + level): what a part left on by the boot loader takes */
+static int
+pin_drive_sysctl(struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+{
+	const struct hakios_board *board = hakios_board();
+	int value = -1, error = sysctl_handle_int(oidp, &value, 0, req);
+	vm_offset_t at;
+	unsigned cfg = 0;
+
+	if (error != 0 || req->newptr == USER_ADDR_NULL) {
+		return error;
+	}
+	if (board == NULL || board->pins.tlmm == 0 || value < 0 || value > 511 || hakios_mmio_try_read32 == NULL) {
+		return EINVAL;
+	}
+	at = ml_io_map(board->pins.tlmm + 0x1000 * (vm_offset_t)(value / 2), 0x1000);
+	if (at == 0 || hakios_mmio_try_read32((const volatile void *)at, &cfg) != 0) {
+		return EIO;
+	}
+	wr(at + 4, (value & 1) ? 2 : 0);        /* (the level first, so that it never drives the wrong one) */
+	wr(at, (cfg & ~0x3fu) | 1u << 9);       /* function 0, no pull, output */
+	hakios_say("buttons: pin %d driven %d (pin_drive; its configuration was %#x)\n", value / 2, value & 1, cfg);
+	return 0;
+}
+SYSCTL_PROC(_kern_hakios, OID_AUTO, pin_drive, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, pin_drive_sysctl, "I",
+    "diag: PIN * 2 + LEVEL: that SoC pin driven so until the next boot");
+
 static int
 pin_peek_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
 {
