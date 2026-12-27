@@ -1691,6 +1691,15 @@ static void test_idle(void)
 		mhi_device_put(c->mhi_dev);
 		CHECK(!p->dev_wake && !p->wake_set);
 	}
+	/* held awake again, the chip's M1 is not answered; it does not ask twice, so its rest allowed again answers it */
+	CHECK(lx_mhi_rest(false) == 0 && p->pm == PM_M0 && p->wake_hold && p->wake_set && !p->idle_enabled);
+	ev_push(0, 0, MHI_STATE_M1 << 24, PKT_STATE_CHANGE << 16);
+	lx_mhi_poll(c);
+	CHECK(p->pm == PM_M0);
+	*breg(R_MHISTATUS) = (*breg(R_MHISTATUS) & 0xff) | MHI_STATE_M1 << 8;
+	CHECK(lx_mhi_rest(true) == 0 && p->pm == PM_M2 && !p->wake_hold && !p->wake_set && p->idle_enabled);
+	CHECK(mhi_device_get_sync(c->mhi_dev) == 0 && p->pm == PM_M0);
+	mhi_device_put(c->mhi_dev);
 	ev_push(0, 0, MHI_STATE_M1 << 24, PKT_STATE_CHANGE << 16);
 	lx_mhi_poll(c);
 	mhi_power_down(c, true);

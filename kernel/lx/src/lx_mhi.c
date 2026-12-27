@@ -658,25 +658,6 @@ wake_put_locked(struct mhi_priv *p)
 	wake_update_locked(p);
 }
 
-/*
- * The chip may rest (M2) between the host's accesses, as under Linux and Android: until this the device wake doorbell is held, and
- * while it is held the chip keeps asking for its supplies and its clock (SW_CTRL high the whole time, also in a doze).
- * wifi_mhi_idle=0: held for good.
- */
-void lx_mhi_idle_start(void)
-{
-	struct mhi_priv *p = active_ctrl ? PRIV(active_ctrl) : NULL;
-	if (!p || !lx_os_option("wifi_mhi_idle") || p->m2_no_db) return;
-	L(p);
-	if (!p->idle_enabled && p->mission_done && (p->pm & PM_M0)) {
-		p->idle_enabled = true;
-		if (p->wake_hold) { p->wake_hold = false; wake_put_locked(p); }
-		idle_report(p);
-		MHI_LOG("runtime idle enabled: permanent device wake released");
-	}
-	U(p);
-}
-
 /* ---- doorbells ---- */
 static void
 er_db(struct mhi_priv *p, struct mhi_event *e)	/* under L */
@@ -746,38 +727,6 @@ static int pump(struct mhi_priv *p);
 			lx_pause_ms(1);						\
 		}								\
 	} while (0)
-
-/* The chip's rest between accesses allowed or not, live (kern.hakios.wifi_param "5 0 1" and "5 0 0"): to compare the two. */
-int lx_mhi_rest(bool allowed);
-int
-lx_mhi_rest(bool allowed)
-{
-	struct mhi_priv *p = active_ctrl ? PRIV(active_ctrl) : NULL;
-	int rc = 0;
-
-	if (!p || p->m2_no_db) return -ENODEV;
-	L(p);
-	if (!p->mission_done || !(p->pm & (PM_M0 | PM_M2))) {
-		U(p);
-		return -EBUSY;
-	}
-	if (allowed == p->wake_hold) {
-		if (allowed) {
-			p->idle_enabled = true;
-			p->wake_hold = false;
-			wake_put_locked(p);
-		} else {
-			p->wake_hold = true;
-			wake_get_locked(p);
-			U(p);
-			MHI_WAIT(p, (p->pm & PM_M0) != 0, 1000, rc);
-			L(p);
-			if (rc == 0) p->idle_enabled = false;
-		}
-	}
-	U(p);
-	return rc;
-}
 
 /* poll one register field until it equals val: -ETIMEDOUT, -EIO (read fault or a dead link) */
 static int
@@ -1672,6 +1621,36 @@ syserr(struct mhi_priv *p, const char *how, struct action *a)	/* under L */
 	MHI_LOG("system error (%s)", how);
 }
 
+/* The device asked for M1: answered with M2, as Linux mhi_pm_m1_transition. */
+static void
+m2_enter(struct mhi_priv *p, struct action *a)	/* under L, in M0 */
+{
+	int r = wr_field(p->c, p->c->regs, R_MHICTRL, MHICTRL_MHISTATE_MASK, MHI_STATE_M2);
+
+	if (r) {
+		p->idle_errors++;
+		p->pm = PM_SYS_ERR_FAIL;
+		p->fail_err = r;
+		a->kind = A_STATUS;
+		a->cb = MHI_CB_SYS_ERROR;
+	} else {
+		p->pm = PM_M2;
+		p->dev_state = MHI_STATE_M2;
+		p->m2_entries++;
+		/* A request racing M1 must force a wake edge even if the previous M0 wake bit was already asserted. */
+		if (p->dev_wake || p->pending_pkts) {
+			write_db(p->c, p->wake_db, 1);
+			p->wake_set = true;
+		} else {
+			a->kind = A_STATUS;
+			a->cb = MHI_CB_IDLE;
+		}
+		if (p->m2_entries < 4 || !(p->m2_entries & (p->m2_entries - 1)))
+			MHI_LOG("M2 idle, entries %u", p->m2_entries);
+	}
+	idle_report(p);
+}
+
 static void
 ctrl_event(struct mhi_priv *p, const struct mhi_el *ev, struct action *a)	/* under L */
 {
@@ -1690,21 +1669,7 @@ ctrl_event(struct mhi_priv *p, const struct mhi_el *ev, struct action *a)	/* und
 			if (!p->idle_enabled && !p->fast_m2_ok) {
 				MHI_LOG("M1 requested by the device; device wake is held, staying in M0");
 			} else if (p->pm & PM_M0) {
-				int r = wr_field(p->c, p->c->regs, R_MHICTRL, MHICTRL_MHISTATE_MASK, MHI_STATE_M2);
-				if (r) {
-					p->idle_errors++; p->pm = PM_SYS_ERR_FAIL; p->fail_err = r;
-					a->kind = A_STATUS; a->cb = MHI_CB_SYS_ERROR;
-				} else {
-					p->pm = PM_M2; p->dev_state = MHI_STATE_M2; p->m2_entries++;
-					/* A request racing M1 must force a wake edge even if
-					 * the previous M0 wake bit was already asserted. */
-					if (p->dev_wake || p->pending_pkts) {
-						write_db(p->c, p->wake_db, 1); p->wake_set = true;
-					} else { a->kind = A_STATUS; a->cb = MHI_CB_IDLE; }
-					if (p->m2_entries < 4 || !(p->m2_entries & (p->m2_entries - 1)))
-						MHI_LOG("M2 idle, entries %u", p->m2_entries);
-				}
-				idle_report(p);
+				m2_enter(p, a);
 			}
 		} else if (code == MHI_STATE_M3) {
 			if (p->pm & PM_M3_ENTER) {
@@ -1788,6 +1753,55 @@ run_action(struct mhi_priv *p, struct action *a)
 			U(p);
 		}
 	}
+}
+
+/*
+ * The chip may rest (M2) between the host's accesses, as under Linux and Android, from its start on (lx_mhi_idle_start()): until then
+ * the device wake doorbell is held, and while it is held the chip keeps asking for its supplies and its clock (SW_CTRL high the whole
+ * time, also in a doze). A chip that asked for M1 while the wake was held and got no answer does not ask again: it is answered here.
+ * wifi_mhi_idle=0: held for good. kern.hakios.wifi_param "5 0 0" and "5 0 1": held, not held, live, to compare the two.
+ */
+int lx_mhi_rest(bool allowed);
+int
+lx_mhi_rest(bool allowed)
+{
+	struct mhi_priv *p = active_ctrl ? PRIV(active_ctrl) : NULL;
+	struct action a = { A_NONE };
+	u32 state = 0;
+	int rc = 0;
+
+	if (!p || p->m2_no_db) return -ENODEV;
+	L(p);
+	if (!p->mission_done || !(p->pm & (PM_M0 | PM_M2))) {
+		U(p);
+		return -EBUSY;
+	}
+	if (allowed && !p->idle_enabled) {
+		p->idle_enabled = true;
+		if (p->wake_hold) {
+			p->wake_hold = false;
+			wake_put_locked(p);
+		}
+		if ((p->pm & PM_M0) && rd_field(p->c, p->c->regs, R_MHISTATUS, MHISTATUS_MHISTATE_MASK, &state) == 0 &&
+		    state == MHI_STATE_M1) m2_enter(p, &a);
+		MHI_LOG("the chip may rest between accesses: device wake let go%s", state == MHI_STATE_M1 ? ", its M1 answered" : "");
+	} else if (!allowed && p->idle_enabled) {
+		p->wake_hold = true;
+		wake_get_locked(p);
+		U(p);
+		MHI_WAIT(p, (p->pm & PM_M0) != 0, 1000, rc);
+		L(p);
+		if (rc == 0) p->idle_enabled = false;
+	}
+	idle_report(p);
+	U(p);
+	run_action(p, &a);
+	return rc;
+}
+
+void lx_mhi_idle_start(void)
+{
+	if (lx_os_option("wifi_mhi_idle")) (void)lx_mhi_rest(true);
 }
 
 static int
