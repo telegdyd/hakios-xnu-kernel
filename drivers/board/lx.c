@@ -874,8 +874,8 @@ SYSCTL_PROC(_kern_hakios, OID_AUTO, wifi_rx_filter, CTLTYPE_INT | CTLFLAG_RW | C
     "I", "a write sends the firmware's receive data filter: 0 off, 1 drop broadcasts but ARP, 2 drop multicasts but ICMPv6");
 /*
  * kern.hakios.wifi_param="KIND ID VALUE", for a test: one of the radio firmware's settings, by the doze's thread at its next pass with
- * the radio awake (wifi_doze=0 first; kernel/lx/src/lx_bus.c, lx_bus_wmi_param()): 1 the radio's, 2 the interface's, 3 its power save's; "4 0 0" asks for
- * the chip's own record of its sleep, said in the log.
+ * the radio awake, so with the screen on (kernel/lx/src/lx_bus.c, lx_bus_wmi_param()): 1 the radio's, 2 the interface's, 3 its power
+ * save's; "4 0 0" asks for the chip's own record of its sleep, said in the log; "5 0 0" and "5 0 1": the chip held awake, or let rest.
  */
 static unsigned wifi_param[3], wifi_param_asked;
 static int
