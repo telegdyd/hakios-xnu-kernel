@@ -9,7 +9,8 @@ go no further when it fails.
                                        for a kernel install (boot_a alone, the system image on the flash kept): every
                                        check of an install, but BUILD needs no system image (a --kernel build is
                                        fine), and what darwin/image-contents wants of the system image is read from
-                                       SYSBUILD's, the full build whose system image the flash holds
+                                       SYSBUILD's, the full build whose system image the flash holds (but not its
+                                       "full" items, which that image may be too old to have)
 
 BUILD is a build directory (~/ncommon/images/<commit>-<package commit>/) or its name there.
 
@@ -112,8 +113,12 @@ def contents(build, check, ram, system=None):
         if not line:
             continue
         image, kind, rest = line.split(None, 2)
-        if image == 'system' and ram:
+        if image in ('system', 'full') and ram:
             continue
+        if image == 'full':
+            if system is not None:      # a kernel install keeps the system image there is
+                continue
+            image = 'system'
         if image not in images:
             check(False, f'{CONTENTS.name}:{number}: no image "{image}"')
             continue

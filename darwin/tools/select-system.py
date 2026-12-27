@@ -71,7 +71,9 @@ MAX_ASSET_CATALOG = 4 << 20
 # bitmaps (59 MB), PingFang with the regular and semibold faces for simplified, traditional and Hong Kong Chinese,
 # both those programs name and the hidden ones (".PingFangSC-Regular") the system font falls back to
 # (26 MB). Without them Safari and the rest drew emoji and Chinese characters as boxes with a question mark.
-MAX_FONT = 25 << 20
+# The limit lets in iOS 27's Korean, Japanese and Urdu faces (43, 41 and 33 MB); at 25 MB it left them out, and
+# Korean and Japanese were boxes.
+MAX_FONT = 50 << 20
 TRIMMED_FONTS = ('System/Library/Fonts/CoreAddition/AppleColorEmoji-160px.ttc',
                  'System/Library/Fonts/LanguageSupport/PingFang.ttc')
 # string tables hold every language; the biggest (Shortcuts' actions, Home) are 5-12 MB

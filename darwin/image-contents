@@ -3,8 +3,9 @@
 # that a phone needs as a phone goes on this list when it goes into the image.
 #
 #   IMAGE  CHECK   PATH  [MORE]
-#   IMAGE: small (the small image: ramdisk.apfs, the payload's ramdisk; on the phone under /hakios) or system
-#          (system.apfs, the read-only / on the flash). PATH is inside that image.
+#   IMAGE: small (the small image: ramdisk.apfs, the payload's ramdisk; on the phone under /hakios), system
+#          (system.apfs, the read-only / on the flash) or full (system.apfs too, but not asked of the one a kernel
+#          install keeps: for what an older system image may lack). PATH is inside that image.
 #   file   PATH [BYTES]       a file, at least BYTES long
 #   dir    PATH               a folder with something in it
 #   absent PATH               nothing there
@@ -50,6 +51,12 @@ small  file   /lib/H264H7.videoencoder  40000
 system file   /System/Library/Frameworks/MetalPerformanceShaders.framework/Frameworks/MPSNeuralNetwork.framework/default.metallib  20000000
 system file   /System/Library/Frameworks/MetalPerformanceShaders.framework/Frameworks/MPSNDArray.framework/default.metallib  60000000
 system file   /System/Library/PrivateFrameworks/Espresso.framework/default.metallib  20000000
+
+# The Korean, Japanese and Urdu faces; without the first two those languages are drawn as boxes
+# (darwin/tools/select-system.py, MAX_FONT)
+full   file   /System/Library/Fonts/Core/AppleSDGothicNeo.ttc  40000000
+full   file   /System/Library/Fonts/Core/HiraginoKakuGothic.ttc  40000000
+full   file   /System/Library/Fonts/Core/DecoTypeNastaleeqUrdu.ttc  30000000
 
 # Battery usage (Settings > Battery)
 system file   /System/Library/LaunchDaemons/com.apple.PerfPowerServices.plist
