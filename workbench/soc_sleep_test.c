@@ -95,7 +95,7 @@ static struct mock_tcs mock_tcs[8];
 static uint32_t mock_branches[16];
 static uint32_t mock_gdsc_usb, mock_gdsc_pcie0, mock_gdsc_pcie1, mock_gdsc_ufs;
 static uint32_t mock_gdsc_disp0, mock_gdsc_disp2, mock_gdsc_cam, mock_gdsc_v0, mock_gdsc_v1;
-static uint32_t mock_arc_read_cx = 3, mock_arc_read_mmcx = 2, mock_arc_read_xo = 1;
+static uint32_t mock_arc_read_cx = 3, mock_arc_read_mmcx = 2, mock_arc_read_xo = 1, mock_arc_read_mx = 4;
 
 static const uint32_t gate_offs[] = {
 	0x87018, 0x87064, 0x870d4, 0x49018, 0x7b03c, 0x7b028, 0x24004, 0x3300c, 0x3314c, 0x3328c
@@ -158,6 +158,7 @@ build_cmd_db(void)
 		{ "xo.lvl",   0x30000, { 0, 48, 0, 0 }, 4 },
 		{ "mmcx.lvl", 0x30004, { 0, 16, 48, 64 }, 8 },
 		{ "cx.lvl",   0x30008, { 0, 16, 48, 64 }, 8 },
+		{ "mx.lvl",   0x3000c, { 0, 16, 48, 64 }, 8 },
 	};
 	hdr->slave[1].id = CMD_DB_ARC;
 	hdr->slave[1].header_offset = h_off;
@@ -256,7 +257,8 @@ hakios_test_wr(vm_offset_t address, uint32_t value)
 								mock_tcs[t].cmd[c].resp =
 								    a == 0x30000 ? mock_arc_read_xo :
 								    a == 0x30004 ? mock_arc_read_mmcx :
-								    a == 0x30008 ? mock_arc_read_cx : 0;
+								    a == 0x30008 ? mock_arc_read_cx :
+								    a == 0x3000c ? mock_arc_read_mx : 0;
 							}
 						}
 					}
@@ -467,8 +469,10 @@ llcc_down_gating_and_collapse(void)
 
 	mock_display_off = false;
 	hakios_rpmh_llcc_down();
-	CHECK(mock_tcs[4].enable == 0x7u && mock_tcs[6].enable == 0x7u, "ARC TCS 4/6 armed: %#x/%#x",
+	CHECK(mock_tcs[4].enable == 0xfu && mock_tcs[6].enable == 0xfu, "ARC TCS 4/6 armed: %#x/%#x",
 	    mock_tcs[4].enable, mock_tcs[6].enable);
+	CHECK(mock_tcs[4].cmd[3].data == 0u && mock_tcs[6].cmd[3].data == 4u, "MX given up in the sleep set, back at the wake: %u/%u",
+	    mock_tcs[4].cmd[3].data, mock_tcs[6].cmd[3].data);
 	CHECK(mock_tcs[4].cmd[1].data == 2u && mock_tcs[4].cmd[2].data == 1u,
 	    "display on keeps CX at retention (mmcx=%u cx=%u)", mock_tcs[4].cmd[1].data, mock_tcs[4].cmd[2].data);
 
