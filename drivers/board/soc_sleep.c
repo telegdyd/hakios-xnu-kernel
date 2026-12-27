@@ -1302,8 +1302,8 @@ hakios_rpmh_llcc_down(void)
  * And until the DSP has had the link age_ms: the radio, asked to doze, wakes the link once more for some 30 ms, 80 to 960 ms
  * after the hand-off (its firmware done with going to sleep). When that came in a sleep whose SoC was not down yet, the AOSS
  * did not sleep until the system woke, 752 s in one case, with no CX or DDR vote of anyone's; looks and pauses of the
- * processor in between did not free it. 2026-12-27, sleeps begun right at the hand-off: some 9 of 10 so; after 300 ms 2 of
- * 4, 600 ms 1 of 6, 1000 ms and more 0 of 11.
+ * processor in between did not free it. 2026-12-27, sleeps begun right at the hand-off: 30 of 36 so; after 300 ms 2 of 4,
+ * 600 ms 1 of 6, 1000 ms and more 0 of 14.
  *
  * Waits up to max_ms for the clocks and age_ms more, for a radio woken meanwhile too, which dozes again: the ms it took,
  * -1 the clocks still running then, -2 nothing to wait for (no hand-off, no GCC), -3 called_off() said so (NULL: never asked).
