@@ -3471,14 +3471,18 @@ SYSCTL_UINT(_kern_hakios, OID_AUTO, sleep_draw_looks, CTLFLAG_RW | CTLFLAG_LOCKE
 SYSCTL_STRING(_kern_hakios, OID_AUTO, sleep_draw, CTLFLAG_RD | CTLFLAG_LOCKED, sleep_draw.line, 0,
     "what the battery gave in the system's sleeps of 5 s and more, by the gauge's current right after each");
 
-void hakios_battmgr_woke(uint64_t slept_ms);
+/* woke_at: mach_absolute_time() at the sleep's end, which the readings' times are told from */
+void hakios_battmgr_woke(uint64_t slept_ms, uint64_t woke_at);
 void
-hakios_battmgr_woke(uint64_t slept_ms)
+hakios_battmgr_woke(uint64_t slept_ms, uint64_t woke_at)
 {
+	uint64_t ns = 0;
+
 	if (!battmgr.runs || slept_ms < SLEEP_DRAW_LEAST_MS) {
 		return;
 	}
-	sleep_draw.woke_us = now_us();
+	absolutetime_to_nanoseconds(mach_absolute_time() - woke_at, &ns);
+	sleep_draw.woke_us = now_us() - ns / 1000;
 	os_atomic_store(&sleep_draw.slept_ms, slept_ms > UINT32_MAX ? UINT32_MAX : (uint32_t)slept_ms, release);
 	battmgr.kick = true;
 	thread_wakeup((event_t)&battmgr.wanted);

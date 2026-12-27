@@ -673,22 +673,22 @@ battery_unplug_test(void)
 	current_positive_discharging = true;
 	battmgr.kick = false;
 	charger.current_ua = 21000;
-	hakios_battmgr_woke(SLEEP_DRAW_LEAST_MS - 1);
+	hakios_battmgr_woke(SLEEP_DRAW_LEAST_MS - 1, mach_absolute_time());
 	sleep_draw_look();
 	CHECK(!battmgr.kick && sleep_draw.sleeps == 0, "a short sleep's current is not looked at");
-	hakios_battmgr_woke(60000);
+	hakios_battmgr_woke(60000, mach_absolute_time());
 	CHECK(battmgr.kick, "a longer one's is, at once");
 	sleep_draw_look();
 	sleep_draw_look();
 	CHECK(sleep_draw.sleeps == 1 && sleep_draw.sum_ma == 21, "once: %u, %lld mA", sleep_draw.sleeps, (long long)sleep_draw.sum_ma);
 	charger.current_ua = 35000;
 	sleep_draw_looks = 3;
-	hakios_battmgr_woke(60000);
+	hakios_battmgr_woke(60000, mach_absolute_time());
 	sleep_draw_look();
 	CHECK(sleep_draw.sleeps == 2 && sleep_draw.sum_ma == 56 && sleep_draw.least_ma == 21 && sleep_draw.most_ma == 35,
 	    "three looks are one sleep's: %s", sleep_draw.line);
 	charger.deaf = true;
-	hakios_battmgr_woke(60000);
+	hakios_battmgr_woke(60000, mach_absolute_time());
 	sleep_draw_look();
 	CHECK(sleep_draw.sleeps == 2, "no answer: nothing counted");
 	charger.deaf = false;

@@ -60,7 +60,7 @@ void hakios_wifi_rx_ours(void);                                                 
 int hakios_gpu_sleep_now(void) __attribute__((weak));                                                   /* BoardGPU.cpp */
 uint32_t hakios_adsp_wake_intid(void) __attribute__((weak));
 extern "C" void hakios_slpi_awake(bool) __attribute__((weak));
-extern "C" void hakios_battmgr_woke(uint64_t sleptMs) __attribute__((weak));   /* adsp.c: the battery's current in the sleep */
+extern "C" void hakios_battmgr_woke(uint64_t sleptMs, uint64_t wokeAt) __attribute__((weak));   /* adsp.c: the battery's current in the sleep */
 extern "C" void hakios_llcc_sleep(bool) __attribute__((weak));       /* llcc.c: the system cache off for the sleep */
 extern "C" void hakios_adsp_note_sleep(void) __attribute__((weak));
 extern "C" void hakios_mpss_note_sleep(void) __attribute__((weak));                                            /* mpss.c */                                            /* adsp.c */
@@ -1487,7 +1487,7 @@ GenericARMPE::sleepKernel(void)
 		}
 	}
 	if (error == 0 && hakios_battmgr_woke != NULL) {
-		hakios_battmgr_woke(ns / NSEC_PER_MSEC);        /* (after the records: it wakes the audio DSP) */
+		hakios_battmgr_woke(ns / NSEC_PER_MSEC, gWaitEndAt);        /* (after the records: it wakes the audio DSP) */
 	}
 	if (error == 0 && lx_doze_slept != NULL) {
 		lx_doze_slept(ns);

@@ -1013,6 +1013,76 @@ pmic_vregs_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, int arg
 }
 SYSCTL_PROC(_kern_hakios, OID_AUTO, pmic_vregs, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0, pmic_vregs_sysctl, "A",
     "every PMIC regulator's state as its registers say: kind, STATUS1, ENABLE, MODE, set point (read only)");
+
+/*
+ * One PMIC part's 256 registers (kern.hakios.pmic_peek_at: slave << 8 | peripheral, as 0x56 for sid 0 0x5600), and one of the
+ * SoC's pins (pin_peek_at), read only: who has switched on what the lists above show on.
+ */
+extern int hakios_mmio_try_read32(const volatile void *address, unsigned *value) __attribute__((weak));
+static uint32_t pmic_peek_at = ~0u, pin_peek_at = ~0u;
+SYSCTL_UINT(_kern_hakios, OID_AUTO, pmic_peek_at, CTLFLAG_RW | CTLFLAG_LOCKED, &pmic_peek_at, 0,
+    "the PMIC part kern.hakios.pmic_peek reads: slave << 8 | peripheral");
+SYSCTL_UINT(_kern_hakios, OID_AUTO, pin_peek_at, CTLFLAG_RW | CTLFLAG_LOCKED, &pin_peek_at, 0,
+    "the SoC pin kern.hakios.pin_peek reads (never one TrustZone keeps: the stock dt's qcom,gpios-reserved)");
+
+static int
+pmic_peek_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+{
+	static char text[1200];
+	const uint32_t id = pmic_peek_at;
+	uint8_t bytes[8];
+	int at = 0, n;
+
+	if (req->newptr != USER_ADDR_NULL) {
+		return EPERM;
+	}
+	if (arb.channels == 0 || arb.observer == 0 || id > 0xfff || (n = hakios_spmi_find(&arb, (uint16_t)id, NULL)) < 0) {
+		return ENOENT;
+	}
+	for (unsigned reg = 0; reg < 0x100; reg += sizeof(bytes)) {
+		const char *problem;
+
+		hakios_spmi_lock();
+		problem = hakios_spmi_read(hakios_spmi_observer(&arb, (uint32_t)n), (uint8_t)reg, bytes, sizeof(bytes));
+		hakios_spmi_unlock();
+		at += snprintf(text + at, sizeof(text) - (size_t)at, "%s%02x:", reg % 16 ? "  " : "\n", reg);
+		for (unsigned i = 0; i < sizeof(bytes); i++) {
+			at += snprintf(text + at, sizeof(text) - (size_t)at, problem != NULL ? " --" : " %02x", bytes[i]);
+		}
+	}
+	return SYSCTL_OUT(req, text, (size_t)at + 1);
+}
+SYSCTL_PROC(_kern_hakios, OID_AUTO, pmic_peek, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0, pmic_peek_sysctl, "A",
+    "the registers of the PMIC part kern.hakios.pmic_peek_at says");
+
+static int
+pin_peek_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+{
+	static vm_offset_t pins;
+	const struct hakios_board *board = hakios_board();
+	const uint32_t pin = pin_peek_at;
+	unsigned cfg = 0, io = 0;
+	char text[96];
+
+	if (req->newptr != USER_ADDR_NULL) {
+		return EPERM;
+	}
+	if (board == NULL || board->pins.tlmm == 0 || pin > 255 || hakios_mmio_try_read32 == NULL) {
+		return ENOENT;
+	}
+	if (pins == 0) {
+		pins = ml_io_map(board->pins.tlmm, 0x100000);
+	}
+	if (hakios_mmio_try_read32((const volatile void *)(pins + 0x1000 * pin), &cfg) != 0 ||
+	    hakios_mmio_try_read32((const volatile void *)(pins + 0x1000 * pin + 4), &io) != 0) {
+		return EIO;
+	}
+	snprintf(text, sizeof(text), "pin %u: function %u, pull %u, %s, driven %u, reads %u", pin, (cfg >> 2) & 15, cfg & 3,
+	    (cfg >> 9) & 1 ? "output" : "input", (io >> 1) & 1, io & 1);
+	return SYSCTL_OUT(req, text, strlen(text) + 1);
+}
+SYSCTL_PROC(_kern_hakios, OID_AUTO, pin_peek, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0, pin_peek_sysctl, "A",
+    "the SoC pin kern.hakios.pin_peek_at says: its function, pull, direction and level");
 SYSCTL_PROC(_kern_hakios, OID_AUTO, pmic_parts, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 1, pmic_vregs_sysctl, "A",
     "the PMICs' other parts as their registers say: type/subtype, STATUS1, ENABLE (read only)");
 
