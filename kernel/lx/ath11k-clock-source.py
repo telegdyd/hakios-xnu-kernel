@@ -5,7 +5,8 @@ The pinned upstream source remains untouched. Only a structure member's name
 changes; its declaration and accesses must agree in every translation unit.
 The monitor-status timer is serviced on existing PCI worker wakes. A country the host asked for is not
 intersected with the board data's domain (reg.c). WMI_WOW_ENABLE's
-flags come from lx_bus.c (the DRV sleep flag). Protocol
+flags come from lx_bus.c (the DRV sleep flag). A tx completion without a frame, and a frame without one, are said in full.
+Protocol
 timers, including fragment expiry and connection loss, keep their deadlines.
 """
 from pathlib import Path
@@ -55,6 +56,42 @@ for path in source.iterdir():
         assert data.count(old) == 1, 'ath11k regulatory intersection changed'
         data = data.replace(old, (b'\t    !ath11k_reg_is_world_alpha((char *)reg_info->alpha2))\n'
                                   b'\t\tintersect = memcmp(ab->pdevs[pdev_idx].ar->alpha2, reg_info->alpha2, 2) != 0;\n'))
+    if path.name == 'dp_tx.c':
+        # What a completion that fits no frame looked like. In 3 of some 210 boots one came, and in the two that dozed a frame
+        # stayed pending from then on: every doze refused, every system sleep without SoC sleep (2026-12-27).
+        old = (b'\t\t\tath11k_warn(ab, "tx completion for unknown msdu_id %d\\n",\n\t\t\t\t    msdu_id);\n'
+               b'\t\t\tspin_unlock(&tx_ring->tx_idr_lock);\n')
+        assert data.count(old) == 1, 'ath11k tx completion handler changed'
+        data = data.replace(old, old + (
+            b'\t\t\tdesc = (u32 *)tx_status;\n'
+            b'\t\t\tath11k_warn(ab, "tx completion %d of %d (ring at %u, head %u): %08x %08x %08x %08x %08x %08x %08x %08x\\n",\n'
+            b'\t\t\t\t    tx_ring->tx_status_tail, tx_ring->tx_status_head, status_ring->u.dst_ring.tp,\n'
+            b'\t\t\t\t    status_ring->u.dst_ring.cached_hp, desc[0], desc[1], desc[2], desc[3], desc[4], desc[5],\n'
+            b'\t\t\t\t    desc[6], desc[7]);\n'))
+    if path.name == 'mac.c':
+        # and which frames a flush waited for in vain
+        old = b'static int ath11k_mac_flush_tx_complete(struct ath11k *ar)\n{\n'
+        assert data.count(old) == 1, 'ath11k flush changed'
+        data = data.replace(old, (
+            b'static int lx_tx_left(int id, void *thing, void *data)\n{\n'
+            b'\tstatic const char digit[] = "0123456789abcdef";\n'
+            b'\tstruct sk_buff *skb = thing;\n\tstruct ath11k *ar = data;\n\tchar text[2 * 48 + 1];\n\tu32 n = 0;\n\n'
+            b'\tfor (; n < 48 && n < skb->len; n++) {\n'
+            b'\t\ttext[2 * n] = digit[skb->data[n] >> 4];\n\t\ttext[2 * n + 1] = digit[skb->data[n] & 15];\n\t}\n\ttext[2 * n] = 0;\n'
+            b'\tath11k_warn(ar->ab, "tx frame %d left: %u bytes, queue %u: %s\\n", id, skb->len, skb_get_queue_mapping(skb), text);\n'
+            b'\treturn 0;\n}\n\n') + old)
+        old = (b'\t\tath11k_warn(ar->ab, "failed to flush transmit queue, data pkts pending %d\\n",\n'
+               b'\t\t\t    atomic_read(&ar->dp.num_tx_pending));\n')
+        assert data.count(old) == 1, 'ath11k flush message changed'
+        data = data.replace(old, old + (
+            b'\t\tfor (int i = 0; i < ar->ab->hw_params.hal_params->num_tx_rings; i++) {\n'
+            b'\t\t\tstruct dp_tx_ring *ring = &ar->ab->dp.tx_ring[i];\n'
+            b'\t\t\tstruct hal_srng *srng = &ar->ab->hal.srng_list[ring->tcl_comp_ring.ring_id];\n\n'
+            b'\t\t\tath11k_warn(ar->ab, "tx ring %d: completions at %u, the radio\'s head %u\\n", i, srng->u.dst_ring.tp,\n'
+            b'\t\t\t\t    READ_ONCE(*srng->u.dst_ring.hp_addr));\n'
+            b'\t\t\tspin_lock_bh(&ring->tx_idr_lock);\n'
+            b'\t\t\tidr_for_each(&ring->txbuf_idr, lx_tx_left, ar);\n'
+            b'\t\t\tspin_unlock_bh(&ring->tx_idr_lock);\n\t\t}\n'))
     target = output / path.name
     if not target.exists() or target.read_bytes() != data:
         target.write_bytes(data)
