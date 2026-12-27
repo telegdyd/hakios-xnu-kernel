@@ -97,11 +97,7 @@ extern bool hakios_screen_off(void) __attribute__((weak));
 extern bool hakios_ufs_power_down(void) __attribute__((weak));
 extern bool hakios_gcc_vote_lock(void) __attribute__((weak));       /* board.c: the GCC's vote words, shared */
 extern void hakios_gcc_vote_unlock(bool held) __attribute__((weak));
-__attribute__((weak)) bool
-hakios_pcie_drv_cx_ready(void)
-{
-	return false;
-}
+extern bool hakios_pcie_drv_cx_ready(void) __attribute__((weak));       /* pcie.c */
 extern unsigned hakios_pcie_drv_age_ms(void) __attribute__((weak));     /* pcie.c */
 extern bool hakios_aop_message(const char *text) __attribute__((weak));
 extern bool hakios_battery_get(int *soc, int *present, int *charger) __attribute__((weak));
@@ -1310,11 +1306,11 @@ hakios_rpmh_llcc_down(void)
  * 4, 600 ms 1 of 6, 1000 ms and more 0 of 11.
  *
  * Waits up to max_ms for the clocks and age_ms more, for a radio woken meanwhile too, which dozes again: the ms it took,
- * -1 the clocks still running then, -2 nothing to wait for (no hand-off, no GCC).
+ * -1 the clocks still running then, -2 nothing to wait for (no hand-off, no GCC), -3 called_off() said so (NULL: never asked).
  */
-int hakios_soc_pcie0_settle(unsigned max_ms, unsigned age_ms);
+int hakios_soc_pcie0_settle(unsigned max_ms, unsigned age_ms, bool (*called_off)(void));
 int
-hakios_soc_pcie0_settle(unsigned max_ms, unsigned age_ms)
+hakios_soc_pcie0_settle(unsigned max_ms, unsigned age_ms, bool (*called_off)(void))
 {
 	uint64_t start = mach_absolute_time(), ns;
 
@@ -1331,6 +1327,9 @@ hakios_soc_pcie0_settle(unsigned max_ms, unsigned age_ms)
 		ms = (unsigned)(ns / NSEC_PER_MSEC);
 		if ((stopped && aged) || ms >= max_ms + age_ms) {
 			return stopped ? (int)ms : -1;
+		}
+		if (called_off != NULL && called_off()) {
+			return -3;
 		}
 		delay_for_interval(aged ? 2 : 10, NSEC_PER_MSEC);
 	}

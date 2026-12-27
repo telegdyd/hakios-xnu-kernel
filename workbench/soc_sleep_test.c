@@ -65,6 +65,12 @@ vm_offset_t ml_io_map_wcomb(vm_offset_t phys, vm_size_t size __unused);
 #pragma GCC diagnostic ignored "-Waddress"
 #include "board/soc_sleep.c"
 
+static bool mock_drv_ready;
+static unsigned mock_drv_age, mock_drv_step, mock_called_off_at, mock_called_off_asks;
+bool hakios_pcie_drv_cx_ready(void) { return mock_drv_ready; }
+unsigned hakios_pcie_drv_age_ms(void) { unsigned age = mock_drv_age; mock_drv_age += mock_drv_step; return age; }
+static bool mock_called_off(void) { return ++mock_called_off_asks == mock_called_off_at; }
+
 #define MOCK_CMD_DB_PA  0x80860000u
 #define MOCK_CMD_DB_SZ  0x4000u
 #define MOCK_RSC_PA     0x17a20000u
@@ -480,6 +486,35 @@ llcc_down_gating_and_collapse(void)
 	CHECK(hakios_soc_sleep_quiesce(), "quiesce ok");
 }
 
+/* a sleep's wait for the Wi-Fi link's hand-off: the clocks, the hand-off's age, and what calls the sleep off */
+static void
+pcie0_settles_and_ages(void)
+{
+	setup_board();
+	CHECK(hakios_soc_pcie0_settle(20, 20, NULL) == -2, "before the init: nothing to wait for");
+	hakios_soc_sleep_init();
+	CHECK(hakios_soc_pcie0_settle(20, 20, NULL) == -2, "the link not handed over: nothing to wait for");
+
+	mock_drv_ready = true;
+	mock_branches[4] = mock_branches[5] = 1u << 31;         /* (gate_offs: the pipe clock's and the AXI's, stopped) */
+	mock_drv_age = 5000;
+	CHECK(hakios_soc_pcie0_settle(1000, 1000, mock_called_off) >= 0 && mock_called_off_asks == 0, "handed over long ago: at once");
+
+	mock_drv_age = 0;
+	mock_drv_step = 250;
+	CHECK(hakios_soc_pcie0_settle(1000, 1000, NULL) >= 0 && mock_drv_age == 1250, "asked until it was 1000 ms old: %u",
+	    mock_drv_age);
+
+	mock_drv_age = mock_drv_step = 0;
+	mock_called_off_at = 3;
+	CHECK(hakios_soc_pcie0_settle(1000, 1000, mock_called_off) == -3 && mock_called_off_asks == 3, "called off at the third ask: %u",
+	    mock_called_off_asks);
+
+	mock_drv_age = 5000;
+	mock_branches[4] = 0;
+	CHECK(hakios_soc_pcie0_settle(20, 20, NULL) == -1, "a clock that never stops: given up");
+}
+
 int
 main(int argc, char **argv)
 {
@@ -487,6 +522,7 @@ main(int argc, char **argv)
 		{ "bcm_sum_and_sets", bcm_sum_and_sets },
 		{ "floor_follow_and_screen_off", floor_follow_and_screen_off }, { "display_rests", display_rests_and_back },
 		{ "llcc_down_gating_and_collapse", llcc_down_gating_and_collapse },
+		{ "pcie0_settles_and_ages", pcie0_settles_and_ages },
 	};
 
 	if (argc < 2) {

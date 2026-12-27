@@ -195,6 +195,7 @@ void hakios_soc_sleep_init(void);
 void hakios_soc_sleep_follow(const uint32_t *khz, uint32_t groups);
 bool hakios_soc_sleep_quiesce(void);
 void hakios_buttons_quiesce(void);
+uint32_t hakios_buttons_power_presses(void);
 void hakios_bcl_quiesce(void);
 bool hakios_ufs_power_down(void);
 /* the cameras of an SM8450 (bsd/dev/board/camera_sm8450.c, camera_icp.c, iris.c) */

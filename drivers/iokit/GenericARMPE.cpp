@@ -49,7 +49,8 @@ int lx_doze_for_sleep(unsigned ms);                                             
 void lx_doze_sleep_over(void);
 void lx_doze_slept(unsigned long long ns) __attribute__((weak));                                        /* lx_80211.c */
 unsigned lx_rx_ours_ms(void) __attribute__((weak));                                                     /* lx_80211.c */
-int hakios_soc_pcie0_settle(unsigned maxMs, unsigned ageMs) __attribute__((weak));                      /* soc_sleep.c */
+int hakios_soc_pcie0_settle(unsigned maxMs, unsigned ageMs, bool (*calledOff)(void)) __attribute__((weak));     /* soc_sleep.c */
+uint32_t hakios_buttons_power_presses(void) __attribute__((weak));                                       /* buttons.c */
 size_t hakios_soc_lpm_mon_raw(char *buf, size_t size) __attribute__((weak));                            /* soc_sleep.c */
 size_t hakios_sleep_deep_one(char *buf, size_t size) __attribute__((weak));                             /* psci_idle.c */
 void hakios_wifi_rx_ours(void);                                                                         /* lx.c's lx_os_rx_ours() */
@@ -979,6 +980,7 @@ static struct {
 	char set_line[420];             /* what the llcc-off asks found while it slept (soc_sleep.c) */
 	char cx_line[300];              /* the last sleep without CX collapse: who held CX (the AOP's monitor, soc_sleep.c) */
 	uint32_t wifi_retries;          /* sleeps cut short for the radio, awake at their start (kern.hakios.sleep_wifi_retry) */
+	uint32_t key_calls;             /* sleeps called off by the power key while they were prepared */
 	uint32_t settle_n, settle_late, settle_ms;     /* PCIe0's clocks stopped before a sleep (in ms in all), or not in time */
 	uint32_t rx_waits;              /* sleeps cut to a second by a frame for us just before (kern.hakios.sleep_rx_wake_ms) */
 	uint32_t rx_holds;              /* the "hakios wifi rx" CPU assertion taken (rxHold()) */
@@ -1209,9 +1211,9 @@ sleepsSysctl(__unused struct sysctl_oid * oidp, __unused void * arg1, __unused i
 	}
 	at = strlen(text);
 	if (at < sizeof(text)) {
-		(void) snprintf(text + at, sizeof(text) - at, "; cut short for Wi-Fi %u; a second for a frame for us %u; PCIe0 "
+		(void) snprintf(text + at, sizeof(text) - at, "; cut short for Wi-Fi %u; a second for a frame for us %u; called off by the power key %u; PCIe0 "
 		    "settled before %u sleeps (%u ms in all), not in time %u; kept awake for a frame for us %u times; the modem asleep %llu ms of ours (%u times); the last "
-		    "sleep without CX collapse: %s", gSleeps.wifi_retries, gSleeps.rx_waits, gSleeps.settle_n, gSleeps.settle_ms,
+		    "sleep without CX collapse: %s", gSleeps.wifi_retries, gSleeps.rx_waits, gSleeps.key_calls, gSleeps.settle_n, gSleeps.settle_ms,
 		    gSleeps.settle_late, gSleeps.rx_holds, gSleeps.modem_ms, gSleeps.modem_n, gSleeps.cx_line[0] ? gSleeps.cx_line : "none yet");
 	}
 	return SYSCTL_OUT(req, text, strlen(text) + 1);
@@ -1237,6 +1239,24 @@ setArmed(const char * text)
 		}
 	}
 	return false;
+}
+
+/*
+ * What calls off a sleep that is still being prepared (sleepKernel()), threads running but the radio's sends held: a frame
+ * for us, whose program answers only when the radio is let go, and a press of the power key, whose interrupt is past by the
+ * time the system sleeps and so would not wake it.
+ */
+static uint32_t gSleepPresses;
+static bool
+sleepKeyPressed(void)
+{
+	return hakios_buttons_power_presses != NULL && hakios_buttons_power_presses() != gSleepPresses;
+}
+
+static bool
+sleepCalledOff(void)
+{
+	return sleepKeyPressed() || (gSleepRxWakeMs != 0 && lx_rx_ours_ms != NULL && lx_rx_ours_ms() < gSleepRxWakeMs);
 }
 
 void
@@ -1268,6 +1288,7 @@ GenericARMPE::sleepKernel(void)
 	}
 	uint64_t enteredAt = mach_absolute_time();
 
+	gSleepPresses = hakios_buttons_power_presses != NULL ? hakios_buttons_power_presses() : 0;
 	gSleepTestSeconds = 0;
 	if (gDarkWokeAt != 0) {
 		static const uint32_t upTo[6] = { 1000, 2000, 3000, 5000, 10000, 30000 };
@@ -1324,7 +1345,7 @@ GenericARMPE::sleepKernel(void)
 		gSleeps.wifi_dozed++;
 		/* (the Wi-Fi link handed to the audio DSP: soc_sleep.c says what is waited for) */
 		if (hakios_soc_pcie0_settle != NULL && gSleepPcieSettleMs != 0) {
-			settle = hakios_soc_pcie0_settle(gSleepPcieSettleMs, gSleepPcieAgeMs);
+			settle = hakios_soc_pcie0_settle(gSleepPcieSettleMs, gSleepPcieAgeMs, test ? NULL : sleepCalledOff);
 			gSleeps.settle_n += settle >= 0;
 			gSleeps.settle_late += settle == -1;
 			gSleeps.settle_ms += settle > 0 ? (uint32_t) settle : 0;
@@ -1369,6 +1390,18 @@ GenericARMPE::sleepKernel(void)
 			root->claimSystemWakeEvent(this, kIOPMWakeEventSource, "hakios wifi rx");
 		}
 		gDarkWokeAt = mach_absolute_time();
+		return;
+	}
+	if (!test && sleepKeyPressed()) {
+		/* (the press itself went to the programs as any other; the system's part of a wake by the key, as below) */
+		lx_doze_sleep_over();
+		gPartOn = gPartCan = gPartWill = 0;
+		gSleeps.key_calls++;
+		loader_log_line("sleep: called off by the power key: the user's wake\n");
+		if (root != NULL) {
+			root->claimSystemWakeEvent(this, kIOPMWakeEventSource | kIOPMWakeEventUserPME, "hakios power key");
+			root->requestUserActive(this, "power key wake");
+		}
 		return;
 	}
 	snprintf(line, sizeof(line), "sleep: the system sleeps%s%s; Wi-Fi %s; PCIe0 settled %s%d ms\n",

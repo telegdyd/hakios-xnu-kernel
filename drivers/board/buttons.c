@@ -316,6 +316,13 @@ hakios_buttons_power_down(void)
 	return power.usable && spmi_read(&pon, REG_RT_STATUS, &status, 1) == NULL && (status & pon_kpdpwr) != 0;
 }
 
+/* Presses of the power button so far: one that comes while the system's sleep is prepared calls it off (GenericARMPE.cpp) */
+uint32_t
+hakios_buttons_power_presses(void)
+{
+	return power.presses;
+}
+
 /*
  * After a wake by the power button: its press reported if it is over already. One that is still held is left to the
  * looks that follow, which report it as any other (reporting it here as well would be a second press: the screen
