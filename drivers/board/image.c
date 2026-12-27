@@ -23,6 +23,7 @@
 #include "kernel.h"
 
 const uint8_t *hakios_image_file(const char *dir, const char *name, uint64_t *size, int *disk_out);
+void hakios_image_file_done(const uint8_t *data);
 
 /* ---- APFS ---- */
 
@@ -188,4 +189,30 @@ hakios_image_file(const char *dir, const char *name, uint64_t *size, int *disk_o
 		}
 	}
 	return NULL;
+}
+
+/* A file that is not needed again: the copy that was made of it is given back (one used where it lies stays there). */
+void
+hakios_image_file_done(const uint8_t *data)
+{
+	uint8_t *copy = NULL;
+	uint64_t size = 0;
+	uint32_t i, count = 0;
+
+	lck_mtx_lock(&image_lock);
+	while (count < sizeof(kept) / sizeof(kept[0]) && kept[count].data != NULL) {
+		count++;
+	}
+	for (i = 0; i < count && kept[i].data != data; i++) {
+	}
+	if (data != NULL && i < count) {
+		copy = kept[i].data;
+		size = kept[i].size;
+		kept[i] = kept[count - 1];
+		memset(&kept[count - 1], 0, sizeof(kept[0]));
+	}
+	lck_mtx_unlock(&image_lock);
+	if (copy != NULL) {
+		kfree_data(copy, (vm_size_t)size);
+	}
 }

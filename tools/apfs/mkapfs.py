@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Build an APFS container from directories: the port's own read-only volumes, as images.
 
-usage: mkapfs.py -o IMAGE [-z [--plain DIR]...] [--time SECONDS] [--slack BLOCKS] [--scratch DIR]
+usage: mkapfs.py -o IMAGE [-z [--plain DIR]... [--pack FILE]...] [--time SECONDS] [--slack BLOCKS] [--scratch DIR]
                  NAME=DIR[,manifest=FILE] [NAME=DIR ...]
 
 Each NAME=DIR becomes one volume of the container (volume 0 first), case-sensitive and
@@ -12,7 +12,8 @@ unless a manifest says otherwise (lines of: mode in octal with the type bits, ui
 manifest is made). With -z a regular file is stored compressed when that makes it smaller,
 as Apple stores most of the Darwin root volume: a small one whole in its decmpfs attribute (type
 3, no block of its own at all), a bigger one in 64 KB zlib pieces in its resource fork (type 4); but not what is under a --plain DIR (relative to the volume's root), which stays as
-it is and in one piece -- the firmware a driver uses where it lies in memory.  Times are all --time (default: 2023-05-12, the Darwin 16.5 images'), so the same
+it is and in one piece -- the firmware a driver uses where it lies in memory -- except for a --pack FILE there,
+which is worth a copy in memory when a driver asks for it.  Times are all --time (default: 2023-05-12, the Darwin 16.5 images'), so the same
 input gives the same image byte for byte.  --scratch DIR (a folder in memory) takes the compressed
 files until they are written, instead of a file beside IMAGE; and a symbolic link in NAME's DIR that
 leads into it stands for the file there.
@@ -296,9 +297,10 @@ def xfields(fields):
 
 
 class Volume:
-    def __init__(self, index, name, root, compress, when, spool=None, plain=()):
+    def __init__(self, index, name, root, compress, when, spool=None, plain=(), pack=()):
         self.spool = spool              # where compressed resource forks wait to be written (a file)
         self.plain = tuple(d.strip('/') + '/' for d in plain)   # never compressed below these
+        self.pack = {f.strip('/') for f in pack}                # ... but for these files
         self.index = index
         self.name = name
         self.root = root
@@ -360,7 +362,7 @@ class Volume:
             pool.shutdown()
 
     def is_plain(self, node):
-        return any(node.path.startswith(p) for p in self.plain)
+        return node.path not in self.pack and any(node.path.startswith(p) for p in self.plain)
 
     def place(self, first_block):
         """Data in order of private id, each stream in one extent.  Returns the next free block."""
@@ -954,6 +956,7 @@ def main():
     ap.add_argument('-o', '--output', required=True)
     ap.add_argument('-z', '--compress', action='store_true', help='zlib in the resource fork where it saves space')
     ap.add_argument('--plain', action='append', default=[], help='with -z: never compress what is under this directory')
+    ap.add_argument('--pack', action='append', default=[], help='with --plain: compress this file under it all the same')
     ap.add_argument('--time', type=int, default=1683900000, help='every timestamp, in seconds')
     ap.add_argument('--slack', type=int, default=256, help='free blocks to leave (at least)')
     ap.add_argument('volumes', nargs='+', help='NAME=DIR[,manifest=FILE]')
@@ -970,7 +973,7 @@ def main():
             k, _, val = opt.partition('=')
             if k == 'manifest':
                 apply_manifest(root, val)
-        vols.append(Volume(i, name, root, args.compress, args.time * 1000000000, spool, args.plain))
+        vols.append(Volume(i, name, root, args.compress, args.time * 1000000000, spool, args.plain, args.pack))
     c = Container(vols, args.slack, os.path.basename(args.output))
     c.layout()
     # written beside it and put in its place when whole: a run that stops half way leaves the image of the

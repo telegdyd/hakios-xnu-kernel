@@ -40,6 +40,7 @@ extern "C" {
 
 extern "C" void hakios_tl(const char * format, ...) __printflike(1, 2);
 extern "C" const uint8_t * hakios_image_file(const char * dir, const char * name, uint64_t * size, int * disk_out);
+extern "C" void hakios_image_file_done(const uint8_t * data);
 /* osfmk/arm/pmap/pmap.c: wired memory of the kernel's seen at VA too, with PROTECTION: the one way to code in the running
  * kernel */
 extern "C" kern_return_t hakios_map_kernel_pages(vm_map_address_t va, vm_offset_t memory, vm_size_t size,
@@ -584,15 +585,20 @@ fairplayThread(__unused void * parameter, __unused wait_result_t result)
 		return;
 	}
 
-	const FairPlayFile * head = (const FairPlayFile *)(const void *) file;
-	uint64_t base = fairplayMap(file, size, head);
+	uint64_t base = fairplayMap(file, size, (const FairPlayFile *)(const void *) file);
+	FairPlayFile head = {};
 
 	if (base != 0) {
-		const uint64_t * constructor = (const uint64_t *)(base + head->constructor);
+		head = *(const FairPlayFile *)(const void *) file;
+	}
+
+	hakios_image_file_done(file);
+	if (base != 0) {
+		const uint64_t * constructor = (const uint64_t *)(base + head.constructor);
 		/* (its classes are entered as the kernel's own: no extension of that name is known to OSKext) */
 		void * classes = OSMetaClass::preModLoad(kOSKextKernelIdentifier);
 
-		for (uint64_t i = 0; i < head->constructors; i++) {
+		for (uint64_t i = 0; i < head.constructors; i++) {
 			((void (*)(void)) constructor[i])();
 		}
 		OSReturn entered = OSMetaClass::postModLoad(classes);

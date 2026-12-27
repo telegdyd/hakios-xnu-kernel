@@ -336,6 +336,8 @@ if [ -n "$BOARD" ] && [ -d "$IOS_REPO/firmware/$BOARD/fw" ]; then
 	# the iPhone's own FairPlay driver, out of its kernel, with which adid makes the phone's identity for an Apple
 	# Account: ours reads it here and runs it (drivers/iokit/FairPlayKext.cpp)
 	python3 "$RN/tools/fairplay_kext.py" "$IOS" "$T/fw/FairPlayIOKit" | sed 's/^/  /'
+	# (compressed, unlike the rest: read once, and much smaller so -- the still photograph's settings by thirty times)
+	PLAIN+=(--pack fw/FairPlayIOKit --pack fw/BPS_REPLAY.bin)
 	echo "  firmware of $BOARD: $(find "$T/fw" -type f | wc -l) files"
 	# a board's other firmware directories, where its board.dts names one as a section's firmware (gpu { firmware =
 	# "fw-gpu"; }: the OnePlus 10 Pro's A730 files), beside fw/ and as plain
