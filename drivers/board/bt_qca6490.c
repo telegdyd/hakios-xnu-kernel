@@ -79,6 +79,7 @@
 #include <pexpert/pexpert.h>
 #include <pexpert/device_tree.h>
 #include <sys/errno.h>
+#include <sys/sysctl.h>
 #include <sys/systm.h>
 #include <sys/board/bt.h>
 #include <sys/board/input.h>
@@ -339,6 +340,22 @@ static struct {
 	/* boot arguments for the lookup */
 	bool look_done;
 } q;
+
+/* kern.hakios.bt_ibs: the serial link's sleep, as it is now and counted */
+static int
+sysctl_bt_ibs SYSCTL_HANDLER_ARGS
+{
+#pragma unused(arg1, arg2)
+	char line[200];
+
+	snprintf(line, sizeof(line), "powered %u ibs %u; awake: host %u controller %u; UART clocks gated %u (%u times); sleeps %u, wakes %u, "
+	    "host wakes %u, no answer %u", q.powered, q.ibs_enabled, q.host_awake, q.ctrl_awake, q.clocks_gated, q.gate_count,
+	    q.ibs_sleeps, q.ibs_wakes, q.ibs_host_sleeps, q.ibs_timeouts);
+	return SYSCTL_OUT(req, line, strlen(line) + 1);
+}
+SYSCTL_DECL(_kern_hakios);
+SYSCTL_PROC(_kern_hakios, OID_AUTO, bt_ibs, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, sysctl_bt_ibs, "A",
+    "Bluetooth: the serial link's in-band sleep, now and counted (sleeps: SLEEP_INDs either way)");
 
 static char q_event;                    /* the thread wait event: UART IRQ, wake IRQ and kick wake it */
 static char sleep_event;

@@ -547,6 +547,46 @@ tx_put_locked(const uint8_t *bytes, size_t length)
 }
 
 /*
+ * kern.hakios.bt_send="01 42 20 06 ...", for a test: one H4 packet for the controller, in hexadecimal, as if bluetoothd had written it
+ * (its answer goes to bluetoothd too).
+ */
+static int
+send_sysctl SYSCTL_HANDLER_ARGS
+{
+#pragma unused(arg1, arg2)
+	char text[160] = "";
+	uint8_t packet[52];
+	unsigned length = 0, digit = 0;
+	bool put;
+	int error = sysctl_handle_string(oidp, text, sizeof(text), req);
+
+	if (error != 0 || req->newptr == USER_ADDR_NULL) {
+		return error;
+	}
+	for (const char *c = text; *c != 0; c++) {
+		int value = *c >= '0' && *c <= '9' ? *c - '0' : *c >= 'a' && *c <= 'f' ? *c - 'a' + 10 : -1;
+
+		if (value < 0) {
+			if (*c != ' ' || (digit & 1)) return EINVAL;
+			continue;
+		}
+		if (length == sizeof(packet)) return EINVAL;
+		packet[length] = (uint8_t)((digit & 1) ? packet[length] | value : value << 4);
+		if (digit++ & 1) length++;
+	}
+	if ((digit & 1) || length < 4 || packet[0] != BT_H4_COMMAND || packet[3] != length - 4) {
+		return EINVAL;
+	}
+	lck_mtx_lock(&bt_host_lock);
+	put = tx_put_locked(packet, length);
+	lck_mtx_unlock(&bt_host_lock);
+	host_kick();
+	return put ? 0 : ENOBUFS;
+}
+SYSCTL_PROC(_kern_hakios, OID_AUTO, bt_send, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, send_sysctl, "A",
+    "diag: one HCI command for the Bluetooth controller, in hexadecimal with its H4 01, as if from bluetoothd");
+
+/*
  * What bluetoothd put into the channel's TX ring: into the line, its slots given back -- as far as the line has room. A
  * packet it has no room for yet is left in its slot, and those after it, in their order: the channel is told once the
  * line has drained (carry), and bluetoothd's next sync takes them. (One longer than the whole line could never go: it is
