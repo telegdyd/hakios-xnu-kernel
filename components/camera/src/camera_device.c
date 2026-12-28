@@ -5183,7 +5183,7 @@ worker(void *context)
 	struct isp isp;
 	struct isp_stats st = { 0 }, preview_stats = { 0 };
 	uint8_t *buffer = NULL;
-	uint64_t prof_read = 0, prof_isp = 0, prof_deliv = 0, prof_frames = 0;
+	uint64_t prof_offer = 0, prof_read = 0, prof_isp = 0, prof_deliv = 0, prof_frames = 0;
 	size_t bytes = 0, raw_cap = 0, preview_cap = 0;
 	uint32_t tuned_for = ~0u;
 	uint32_t switched_to = HAKIOS_CAMERA_NONE;
@@ -5376,9 +5376,11 @@ worker(void *context)
 		const float inner = icp_stills && !active->out[0].video_range ?
 		    fmaxf(1, fminf(head.width, head.height * 4 / 3.0f) / fminf(icp_at.width, icp_at.height * 4 / 3.0f)) : 1;
 		const float cut_now = lens_cut(&head, shown_now, co_running);
+		const uint64_t offering = mach_absolute_time();
 		const bool viewing = direct_offer(&direct, active, device, &head, inner *
 		    (mix.on && head.sensor == mix.sensor && mix_ns(mix.since, mach_absolute_time()) < MIX_NS ? fmaxf(1, cut_now / MIX_MARGIN) : cut_now), shown_now,
 		    !has_preview || !ife_iq.sent || !ioctl_read_ok || ife_stills > 0 || preview_using_raw || (prime && active->graph_frames < 30 && isp.headroom <= 1));
+		const uint64_t offered = mach_absolute_time();
 		pthread_mutex_unlock(&active->lock);
 		if (viewing) {
 			ife_scale_sent = 0;
@@ -5921,7 +5923,7 @@ worker(void *context)
 			if (active->graph_first_seq == 0) {
 				active->graph_first_seq = f->sequence;
 				active->graph_started_at = mach_absolute_time();
-				prof_read = prof_isp = prof_deliv = prof_frames = 0;
+				prof_offer = prof_read = prof_isp = prof_deliv = prof_frames = 0;
 			}
 			active->graph_last_seq = f->sequence;
 			active->graph_frames++;
@@ -6014,6 +6016,7 @@ worker(void *context)
 		}
 		uint64_t t3 = mach_absolute_time();
 		if (active->graph_running) {
+			prof_offer += offered - offering;
 			prof_read += t1 - t0;
 			prof_isp += t2 - t1;
 			prof_deliv += t3 - t2;
@@ -6033,14 +6036,14 @@ worker(void *context)
 			uint64_t span = active->graph_last_seq >= active->graph_first_seq ? active->graph_last_seq - active->graph_first_seq + 1 : active->graph_frames;
 			uint64_t skipped = span > active->graph_frames ? span - active->graph_frames : 0;
 			double nprof = prof_frames > 0 ? (double)prof_frames : 1.0;
-			say("preview: %.2f fps over %.2f s (%llu delivered, %llu skipped, %llu refused, seq %llu..%llu, render avg %.1f ms; read %.1f isp %.1f deliv %.1f ms; "
+			say("preview: %.2f fps over %.2f s (%llu delivered, %llu skipped, %llu refused, seq %llu..%llu, render avg %.1f ms; offer %.1f read %.1f isp %.1f deliv %.1f ms; "
 			    "%llu by the IFE itself, %llu copied from it)",
 			    secs > 0 ? (double)deliv / secs : 0.0, secs, (unsigned long long)deliv, (unsigned long long)skipped,
 			    (unsigned long long)ref, (unsigned long long)active->graph_first_seq, (unsigned long long)active->graph_last_seq,
 			    rcnt > 0 ? (double)rns / (double)rcnt / 1e6 : 0.0,
-			    prof_read * tick_ms / nprof, prof_isp * tick_ms / nprof, prof_deliv * tick_ms / nprof, (unsigned long long)direct.given, (unsigned long long)direct.copied);
+			    prof_offer * tick_ms / nprof, prof_read * tick_ms / nprof, prof_isp * tick_ms / nprof, prof_deliv * tick_ms / nprof, (unsigned long long)direct.given, (unsigned long long)direct.copied);
 			direct.given = direct.copied = 0;
-			prof_read = prof_isp = prof_deliv = prof_frames = 0;
+			prof_offer = prof_read = prof_isp = prof_deliv = prof_frames = 0;
 		}
 		pthread_mutex_unlock(&active->lock);
 		if (other != NULL) {

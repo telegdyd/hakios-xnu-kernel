@@ -4881,9 +4881,11 @@ static bool cam_select_sensor(unsigned idx);
 
 /*
  * IOSurfaces offered for the IFE's picture (HAKIOS_CAMERA_OFFER), each in a window of its own of the IFE's address space
- * behind the ring, and kept there while its pool lives: a pool goes round with a dozen or fewer. All under stream_lock.
+ * behind the ring, and kept there while its pool has it. A steadied movie's pool goes round with 44, for the pictures the graph
+ * looks ahead by, and its preview's with 7: with fewer places than that every frame's was mapped anew and its 27 MB flushed,
+ * 4 ms and more of each. All under stream_lock.
  */
-#define STREAM_MAPS           20u
+#define STREAM_MAPS           64u
 #define STREAM_MAP_BYTES      0x1c00000u /* 4000 x 2250 P010 and what may lie between its planes */
 enum { MAP_IDLE, MAP_OFFERED, MAP_SLOT };
 static struct stream_map {
@@ -5284,6 +5286,12 @@ stream_offer_locked(void *surface, uint32_t sid, unsigned cut, const struct haki
 	    v->plane[0].rows < v->height || v->plane[1].rows < v->height / 2 || v->plane[1].at < v->plane[0].at) {
 		return EINVAL;
 	}
+	/* (one that nobody else has any more, its pool gone or grown smaller, is let go: a place is looked at each time) */
+	static unsigned turn;
+	struct stream_map *const old = &stream_maps[turn++ % STREAM_MAPS];
+	if (old->surface && old->state == MAP_IDLE && hakios_surface_alone(old->surface)) {
+		(void)stream_unmap(stream_maps_ctx, old);
+	}
 	for (unsigned i = 0; i < STREAM_MAPS; i++) {
 		struct stream_map *at = &stream_maps[i];
 
@@ -5299,10 +5307,6 @@ stream_offer_locked(void *surface, uint32_t sid, unsigned cut, const struct haki
 	for (unsigned i = 0; i < STREAM_MAPS; i++) {
 		struct stream_map *at = &stream_maps[i];
 
-		/* (nobody else has it any more: its pool is gone) */
-		if (at->surface && at->state == MAP_IDLE && hakios_surface_alone(at->surface)) {
-			(void)stream_unmap(stream_maps_ctx, at);
-		}
 		if (at->state == MAP_IDLE && (!m || (m->surface && (!at->surface || at->used < m->used)))) {
 			m = at;
 		}
