@@ -59,6 +59,7 @@
 #include "camera_depth.h"
 #include "camera_scaler.h"
 #include "camera_large.h"
+#include "camera_rot.h"
 
 static int torch = -1;                  /* /dev/hakios-torch */
 static Class device_class, stream_class;
@@ -1541,11 +1542,12 @@ black_rows(CVPixelBufferRef b, size_t first, size_t end)
  * middle, and is in its own proportions on the panel.
  */
 static ci_rect
-square_pixels(CVPixelBufferRef dst, ci_rect dr)
+square_pixels_rect(CVPixelBufferRef dst, ci_rect dr, double *orig_top, double *orig_bottom, bool *shrunk)
 {
 	static double panel = -1;       /* its height over its width; 0: not known */
 	double w = dst != NULL ? (double)CVPixelBufferGetWidth(dst) : 0, h = dst != NULL ? (double)CVPixelBufferGetHeight(dst) : 0;
 
+	*shrunk = false;
 	if (panel < 0) {
 		char board[32] = { 0 };
 		size_t size = sizeof(board);
@@ -1560,12 +1562,11 @@ square_pixels(CVPixelBufferRef dst, ci_rect dr)
 	if (much <= 1.005 || much > 1.2) {
 		return dr;
 	}
-	const double top = fmax(0, dr.y), bottom = fmin(h, dr.y + dr.h);
-
+	*orig_top = fmax(0, dr.y);
+	*orig_bottom = fmin(h, dr.y + dr.h);
 	dr.y = 2 * floor((dr.y + (dr.h - low) / 2) / 2 + 0.5);
 	dr.h = low;
-	black_rows(dst, (size_t)top & ~(size_t)1, (size_t)dr.y);
-	black_rows(dst, (size_t)(dr.y + dr.h), ((size_t)ceil(bottom) + 1) & ~(size_t)1);
+	*shrunk = true;
 	return dr;
 }
 
@@ -1601,10 +1602,20 @@ middle_shaped(CVPixelBufferRef src, ci_rect dr)
 static int
 stitcher_do_rot(id self, SEL sel, void *session, CVPixelBufferRef src, ci_rect sr, CVPixelBufferRef dst, ci_rect dr, BOOL black_fill)
 {
+	double orig_top = 0, orig_bottom = 0;
+	bool shrunk = false;
+
 	if (src && (!isfinite(sr.w) || !isfinite(sr.h) || sr.w <= 1.0 || sr.h <= 1.0)) {
 		sr = middle_shaped(src, dr);
 	}
-	dr = square_pixels(dst, dr);
+	dr = square_pixels_rect(dst, dr, &orig_top, &orig_bottom, &shrunk);
+	if (hakios_camera_metal_rot(session, src, sr.x, sr.y, sr.w, sr.h, dst, dr.x, dr.y, dr.w, dr.h, black_fill || shrunk)) {
+		return 0;
+	}
+	if (shrunk) {
+		black_rows(dst, (size_t)orig_top & ~(size_t)1, (size_t)dr.y);
+		black_rows(dst, (size_t)(dr.y + dr.h), ((size_t)ceil(orig_bottom) + 1) & ~(size_t)1);
+	}
 	return orig_do_rot(self, sel, session, src, sr, dst, dr, black_fill);
 }
 
@@ -1786,12 +1797,8 @@ replace_class_method(const char *class_name, const char *selector, const char *t
  *
  * The stabilizer looks ahead for a second and a half of frames, all of them kept: of 4K in ten bits 27 MB each, 2.2 GB in all
  * with what else holds one, and the phone's memory was gone. Half a second there.
- *
- * Not UHD60, which stays as it was, in eight bits: the stabilizer, the turning of the preview and the screen take all the GPU has.
- * With the preview at 30 and ten more pictures in reserve it was between 60 and 40 a second, the warmer the phone the fewer, and
- * 43 with the 3x lens, whose pictures the processors have to make larger. (The iPhone 12's HDR ends at 30 a second.)
  */
-static const char *const hdr_formats[] = { "1080p30", "UHD30", "1080p60" };
+static const char *const hdr_formats[] = { "1080p30", "UHD30", "1080p60", "UHD60" };
 
 static CFMutableDictionaryRef
 device_called(CFArrayRef devices, CFStringRef name)
@@ -2111,14 +2118,37 @@ preview_render(id self, SEL sel, void *sample, id input)
 		get = core ? (unsigned (*)(void *))dlsym(core, "CAImageQueueGetFlags") : NULL;
 		set = core ? (void (*)(void *, unsigned, unsigned))dlsym(core, "CAImageQueueSetFlags") : NULL;
 	}
-	if (get != NULL && set != NULL) {
-		void *queue = ((void *(*)(id, SEL))objc_msgSend)(self, sel_registerName("imageQueue"));
-
-		if (queue != NULL && (get(queue) & 1) != 0) {
-			set(queue, 1, 0);
-		}
+	void *queue = (get != NULL && set != NULL) ? ((void *(*)(id, SEL))objc_msgSend)(self, sel_registerName("imageQueue")) : NULL;
+	if (queue != NULL && (get(queue) & 1) != 0) {
+		set(queue, 1, 0);
 	}
 	original_preview_render(self, sel, sample, input);
+	if (queue != NULL && (get(queue) & 1) != 0) {
+		set(queue, 1, 0);
+	}
+}
+
+/*
+ * The sensor's pictures for a movie of 4K at 60 in HDR: ten more than the graph has made, which are those the stabilizer looks
+ * ahead for (half a second, see with_hdr_formats()) and four, another four as a recording begins. All are made at once, not
+ * while they are waited for.
+ */
+#define MORE_PICTURES 10
+typedef id (*pool_init_fn)(id, SEL, id, unsigned long, id, BOOL, id, BOOL, BOOL);
+static pool_init_fn original_pool_init;
+
+static id
+pool_init(id self, SEL sel, id format, unsigned long capacity, id name, BOOL clients, id memory, BOOL pressure, BOOL report)
+{
+	const bool more = format != NULL && capacity > 30 &&
+	    ((uint32_t (*)(id, SEL))objc_msgSend)(format, sel_registerName("pixelFormat")) == 'x420' &&
+	    ((unsigned long (*)(id, SEL))objc_msgSend)(format, sel_registerName("width")) > 3840;
+	id pool = original_pool_init(self, sel, format, capacity + (more ? MORE_PICTURES : 0), name, clients, memory, pressure, report);
+
+	if (more && pool != NULL) {
+		((void (*)(id, SEL, void (^)(void)))objc_msgSend)(pool, sel_registerName("preallocateWithCompletionHandler:"), ^{ });
+	}
+	return pool;
 }
 
 /*
@@ -2183,6 +2213,11 @@ camera_init(void)
 	if (class_getInstanceMethod(objc_getClass("BWPixelBufferPool"), sel_registerName("preallocateWithCompletionHandler:")) != NULL &&
 	    replace("BWVISNode", "prepareForCurrentConfigurationToBecomeLive", "v@:", (IMP)steady_live, &was)) {
 		original_steady_live = (void (*)(id, SEL))was;
+	}
+	if (class_getInstanceMethod(objc_getClass("BWPixelBufferPool"), sel_registerName("preallocateWithCompletionHandler:")) != NULL &&
+	    replace("BWPixelBufferPool", "initWithVideoFormat:capacity:name:clientProvidesPool:memoryPool:providesBackPressure:"
+	    "reportSlowBackPressureAllocations:", "@@:@Q@B@BB", (IMP)pool_init, &was)) {
+		original_pool_init = (pool_init_fn)was;
 	}
 	if (replace("BWImageQueueSinkNode", "renderSampleBuffer:forInput:", "v@:^{}@", (IMP)preview_render, &was)) {
 		original_preview_render = (void (*)(id, SEL, void *, id))was;

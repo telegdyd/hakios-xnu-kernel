@@ -830,10 +830,12 @@ hakios_cpufreq_frame_hint(uint32_t gap_us, uint32_t period_us, uint32_t gpu_wait
 	if (!gov_on || os_atomic_load(&gov_split, relaxed) == 0 || period_us == 0) {
 		return;
 	}
-	/* Late: GPU wait exceeded half a frame, or inter-frame gap missed a 120 Hz beat (not steady 60 Hz / 10 Hz) or missed 60 Hz. */
-	const bool late = (gpu_wait_us > period_us / 2) ||
-	    (gap_us > period_us + 2000 && gap_us < 2 * period_us - 1500) ||
-	    (gap_us > 2 * period_us + 2000 && gap_us < 4 * period_us);
+	/* Late: inter-frame gap missed a 120 Hz or 60 Hz beat (not steady 60 / 30 / 10 Hz, including 3-tick 25 ms
+	 * beats of a 30 fps stream on a 120 Hz panel) while not GPU-bound. Waiting on the GPU (gpu_wait_us > period_us / 2)
+	 * is not CPU starvation: snapping big/prime clusters to max turbo cooks the SoC during camera/video workloads. */
+	const bool late = (gpu_wait_us <= period_us / 2) &&
+	    ((gap_us > period_us + 2000 && gap_us < 2 * period_us - 1500) ||
+	     (gap_us > 2 * period_us + 2000 && gap_us < 3 * period_us - 2000));
 
 	if (late) {
 		os_atomic_inc(&gov_frame_late, relaxed);
@@ -895,14 +897,14 @@ gov_look(const uint32_t *busy)
 					want = g->hint_row;
 				}
 			} else if (moving) {
-				if (late_n != 0) {
+				if (late_n != 0 && most >= 45) {
 					if (g->frame_row < g->hint_row) {
 						cpw_frame_snaps++;
 					}
 					g->frame_row = g->hint_row;
 					g->frame_ok = 0;
-				} else if (good_n != 0) {
-					g->frame_ok += good_n;
+				} else if (good_n != 0 || late_n != 0) {
+					g->frame_ok += good_n + late_n;
 					if (g->frame_ok >= 4) {
 						g->frame_ok = 0;
 						if (g->frame_row > 0) {

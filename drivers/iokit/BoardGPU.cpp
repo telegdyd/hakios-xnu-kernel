@@ -1807,6 +1807,7 @@ class HakiosGPUUserClient : public IOUserClient
 	uint32_t                fStrangers;             /* requests that named a buffer the client does not have */
 	uint32_t                fLastFence;             /* this client's last submission */
 	bool                    fYields;                /* ... which the next waits for (gpu_fair_ms): not the window server */
+	bool                    fNoFair;                /* ... except real-time capture (cameracaptured), whose queues wait themselves */
 	uint32_t                fTakes;                 /* microseconds its submissions take, of late (gpu_turn_us) */
 	char                    fName[32];              /* the program's, for what the log says of a submission that hangs */
 	int                     fPid;
@@ -2085,6 +2086,7 @@ HakiosGPUUserClient::start(IOService * provider)
 	fPid = proc_selfpid();
 	proc_name(fPid, fName, sizeof(fName));
 	fYields = strcmp(fName, "backboardd") != 0;
+	fNoFair = strcmp(fName, "cameracaptured") == 0;
 	if (fBuffers != NULL) {
 		bool first = false;
 
@@ -3205,7 +3207,7 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 		}
 		IOLockLock(gGPULock);
 	}
-	if (gGPUFairMs != 0 && fYields && fLastFence != 0 && !hakios_gpu_done(fLastFence)) {
+	if (gGPUFairMs != 0 && fYields && !fNoFair && fLastFence != 0 && !hakios_gpu_done(fLastFence)) {
 		uint64_t waited = mach_absolute_time();
 
 		(void)gpuWait(fLastFence, gGPUFairMs);
