@@ -6,6 +6,7 @@
        camera_test focus [STEP]
  *        camera_test focus [STEP]
  *        camera_test noise [SENSOR|all]
+ *        camera_test exposure [FPS] [FRAMES]
  *   raw: reads FRAMES frames (default 150) from the kernel's /dev/hakios-camera, with src/camera_isp.c's
  *   exposure (unless noae: the kernel's, boot-args cam_shutter and cam_gain) and white balance working
  *   on them, says what came and how fast, and leaves the last one as a picture for the host (xl
@@ -24,6 +25,9 @@
  *   site of the 2x2 cell the mean (the black level), the temporal noise (the two frames' difference,
  *   over the square root of 2), the fixed pattern (what is left of the two frames' mean), the rows'
  *   noise (how much whole lines move together); for one sensor or all of them.
+ *   exposure: does the back camera keep its pace while its exposure changes? FRAMES frames (default 300) of its 16:9 mode
+ *   for FPS (default 60) left alone, then as many with another gain each time the last one arrived: no frame may be
+ *   longer than the mode's. Then, by the noise (in the dark) or the light, whether a frame's header tells its own gain.
  */
 #include <dispatch/dispatch.h>
 #include <errno.h>
@@ -34,6 +38,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <unistd.h>
 #include "camera_isp.h"
 
@@ -396,6 +401,165 @@ noise(const char *which)
 	return failures ? 1 : 0;
 }
 
+/* A frame's sum of signal and noise above the black level, over some of its pixels: more with a higher gain, light or not. */
+static double
+frame_level(const struct hakios_camera_frame *f, const uint8_t *raw)
+{
+	double sum2 = 0, n = 0;
+
+	for (uint32_t y = 0; y + 1 < f->height; y += 32) {
+		for (uint32_t x = 0; x + 1 < f->width; x += 16) {
+			double v = raw10(f, raw, x, y) - (double)f->black;
+
+			sum2 += v * v;
+			n++;
+		}
+	}
+	return sqrt(sum2 / n);
+}
+
+/* The next frame's header alone. */
+static bool
+next_header(int device, struct hakios_camera_frame *f)
+{
+	struct hakios_camera_read r = { .header = (uintptr_t)f, .header_size = sizeof(*f) };
+
+	return ioctl(device, HAKIOS_CAMERA_READ, &r) == 0;
+}
+
+static int
+exposure_pace(unsigned fps, int frames)
+{
+	int device = open(HAKIOS_CAMERA_DEVICE, O_RDWR), failures = 0;
+	struct hakios_camera_frame head;
+	struct hakios_camera_command c = { .command = HAKIOS_CAMERA_FPS, .a = fps, .b = 1 };
+
+	if (device < 0) {
+		perror("camera_test: " HAKIOS_CAMERA_DEVICE);
+		return 1;
+	}
+	if (!next_header(device, &head) || !choose_sensor(device, head.darwin_back) ||
+	    write(device, &c, sizeof(c)) != (ssize_t)sizeof(c)) {
+		printf("camera_test: exposure: no camera, or no mode for %u fps\n", fps);
+		close(device);
+		return 1;
+	}
+	/* (the sensor starts again for the mode, and has its own frames' length then) */
+	for (int i = 0; i < 90; i++) {
+		(void)next_header(device, &head);
+	}
+	c = (struct hakios_camera_command){ .command = HAKIOS_CAMERA_EXPOSURE, .a = head.frame_lines_min - head.margin,
+		.b = 4 * head.gain_unity, .c = head.frame_lines_min };
+	(void)write(device, &c, sizeof(c));
+	for (int i = 0; i < 10; i++) {
+		(void)next_header(device, &head);
+	}
+	const double usual = (double)head.frame_lines_min * head.line_ns / 1e6;
+	const uint32_t lines = head.frame_lines_min - head.margin;
+
+	printf("camera_test: exposure: %.12s %ux%u, frames of %u lines of %u ns, %.3f ms\n", head.chip, head.width, head.height,
+	    head.frame_lines_min, head.line_ns, usual);
+	for (int changing = 0; changing < 2; changing++) {
+		uint64_t first = 0, first_time = 0, last = 0, last_time = 0;
+		uint32_t gain = head.gain, asked = 0, step = 0, late = 0, whole = 0, counts[7] = { 0 };
+		double longest = 0;
+
+		for (int i = 0; i < frames; i++) {
+			if (!next_header(device, &head)) {
+				printf("camera_test: exposure: no frame: %s\n", strerror(errno));
+				close(device);
+				return 1;
+			}
+			if (first == 0) {
+				first = head.sequence;
+				first_time = head.time;
+			} else {
+				double ms = ticks_ms(head.time - last_time), over = ms - (double)(head.sequence - last) * usual;
+
+				longest = ms > longest ? ms : longest;
+				late += over > 1;
+				counts[over < 0.1 ? 0 : over < 0.5 ? 1 : over < 1 ? 2 : over < 4 ? 3 : over < 10 ? 4 : over < usual ? 5 : 6]++;
+				whole += head.sequence - last > 1;
+			}
+			last = head.sequence;
+			last_time = head.time;
+			if (changing && (asked == 0 || head.gain == gain)) {
+				gain = head.gain_unity * (4 + step++ % 8);
+				gain = gain < head.gain_max ? gain : head.gain_max;
+				c = (struct hakios_camera_command){ .command = HAKIOS_CAMERA_EXPOSURE, .a = lines, .b = gain, .c = head.frame_lines_min };
+				if (write(device, &c, sizeof(c)) == (ssize_t)sizeof(c)) {
+					asked++;
+				}
+			}
+		}
+		const double mean = ticks_ms(last_time - first_time) / (double)(last - first);
+		const bool good = mean < usual * 1.002 && late == 0;
+
+		failures += !good;
+		printf("camera_test: exposure: %s: %.3f ms a frame (%.2f fps), %u changes; longer than the mode's by under 0.1 ms: %u, "
+		    "0.5: %u, 1: %u, 4: %u, 10: %u, a frame: %u, more: %u; the longest %.1f ms; %u times one not read: %s\n",
+		    changing ? "the gain changing" : "left alone", mean, 1000 / mean, asked, counts[0], counts[1], counts[2], counts[3],
+		    counts[4], counts[5], counts[6], longest, whole, good ? "PASS" : "FAIL");
+	}
+
+	/* which frame is the first with a new gain: its own header's, or another's */
+	const size_t bytes = (size_t)head.stride * head.height;
+	uint8_t *raw = malloc(bytes);
+	int early = 0, late = 0, right = 0;
+
+	for (int round = 0; round < 10 && raw != NULL; round++) {
+		const uint32_t to = round & 1 ? head.gain_unity : head.gain_max;
+		uint64_t at = 0;
+		double level[HAKIOS_CAMERA_PAST_FRAMES];
+		uint32_t told[HAKIOS_CAMERA_PAST_FRAMES];
+		bool all = true;
+
+		c = (struct hakios_camera_command){ .command = HAKIOS_CAMERA_EXPOSURE, .a = lines, .b = to, .c = head.frame_lines_min };
+		if (write(device, &c, sizeof(c)) != (ssize_t)sizeof(c)) {
+			break;
+		}
+		for (int i = 0; i < 20 && at == 0; i++) {
+			if (next_header(device, &head) && head.gain == to) {
+				at = head.sequence;
+			}
+		}
+		/* (two before it and two after) */
+		while (at != 0 && head.sequence < at + 2 && next_header(device, &head)) {
+		}
+		for (int i = 0; i < HAKIOS_CAMERA_PAST_FRAMES; i++) {
+			struct hakios_camera_frame h;
+			struct hakios_camera_past past = { .sequence = at - 2 + (uint64_t)i, .header = (uintptr_t)&h,
+				.raw = (uintptr_t)raw, .header_size = sizeof(h), .raw_size = (uint32_t)bytes };
+
+			all = all && at != 0 && ioctl(device, HAKIOS_CAMERA_PAST, &past) == 0;
+			if (all) {
+				level[i] = frame_level(&h, raw);
+				told[i] = h.gain;
+			}
+		}
+		if (round > 0 && all) {
+			const double middle = sqrt(level[0] * level[4]);
+			int first = 0;
+
+			while (first < 4 && (level[first] > middle) != (level[4] > middle)) {
+				first++;
+			}
+			first < 2 ? early++ : first > 2 ? late++ : right++;
+			printf("camera_test: exposure: gain %u: headers %u %u %u %u %u, levels %.1f %.1f %.1f %.1f %.1f\n", to, told[0], told[1],
+			    told[2], told[3], told[4], level[0], level[1], level[2], level[3], level[4]);
+		}
+		for (int i = 0; i < 6; i++) {
+			(void)next_header(device, &head);
+		}
+	}
+	free(raw);
+	failures += early + late != 0 || right == 0;
+	printf("camera_test: exposure: the headers' gain is the frame's own %d times, the frame had it earlier %d times, later %d times: %s\n",
+	    right, early, late, early + late == 0 && right != 0 ? "PASS" : "FAIL");
+	close(device);
+	return failures ? 1 : 0;
+}
+
 /* a piece of a picture of every pixel (one of 8 bands of lines, each an even number of them) */
 struct full_job {
 	const struct isp *isp;
@@ -576,12 +740,15 @@ main(int argc, char **argv)
 	if (argc >= 2 && strcmp(argv[1], "noise") == 0) {
 		return noise(argc >= 3 ? argv[2] : "all");
 	}
+	if (argc >= 2 && strcmp(argv[1], "exposure") == 0) {
+		return exposure_pace(argc >= 3 ? (unsigned)atoi(argv[2]) : 60, argc >= 4 ? atoi(argv[3]) : 300);
+	}
 	if (argc >= 2 && strcmp(argv[1], "focus") == 0) {
 		return focus_sweep(argc >= 3 ? (unsigned)atoi(argv[2]) : 64);
 	}
 	if (argc >= 2 && strcmp(argv[1], "cycle") == 0) {
 		return cycle(argc >= 3 ? atoi(argv[2]) : 30);
 	}
-	fprintf(stderr, "usage: camera_test raw [FRAMES] [noae] [noawb] [keepraw|full] [ccm M] [sensor N]\n       camera_test cycle [FRAMES]\n       camera_test noise [SENSOR|all]\n");
+	fprintf(stderr, "usage: camera_test raw [FRAMES] [noae] [noawb] [keepraw|full] [ccm M] [sensor N]\n       camera_test cycle [FRAMES]\n       camera_test noise [SENSOR|all]\n       camera_test exposure [FPS] [FRAMES]\n");
 	return 2;
 }

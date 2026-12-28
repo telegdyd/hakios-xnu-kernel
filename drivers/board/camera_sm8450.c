@@ -5404,28 +5404,94 @@ stream_pictures_back(void)
 }
 
 /*
- * CSID0 buffer done by interrupt. The handler switches the write master to the armed slot (if the
- * thread armed one) and counts; the thread does the bookkeeping. Only the RDI0 buffer-done bit is
- * routed to the line (top IRQ bit 13, seen with RX bit 2 and RDI0 bit 8 after every level 2 frame).
+ * CSID0's frames by interrupt. A slot's addresses are given to the write masters when the frame before it begins, and taken
+ * over when its own does (the paths' "update done"): a whole frame ahead, as Qualcomm's driver has it. Given when the frame
+ * before was written, as they were at first, they had the pause between two frames, 0.9 ms in the mode for 60 of them; with the
+ * memory busy the last of a frame comes later than that, and the one after it was never written: 5 in 100 of a 4K60 movie's
+ * frames, and nothing said so. The handler gives and counts; the thread does the bookkeeping and has the next slot ready
+ * (armed) once a frame is done. Routed to the line: buffer done (top IRQ bit 13; RX bit 2 and RDI0 bit 8 come too, after every
+ * level 2 frame) and the paths' update done.
  */
 #define CSID0_INTID        CAMERA.csid_interrupt
 #define CSID_TOP_BUF_DONE  (1u << 13)
+#define CSID_TOP_IPP       (1u << 4)
+#define CSID_TOP_RDI0      (1u << 8)
+#define CSID_PATH_UPDATED  (1u << 23)   /* of a path's status: what was written for the frame that begins is taken over */
 #define STREAM_IRQ_STRAYS  64u
+#define STREAM_IRQ_AFRESH  64u  /* so often in a session: another one */
 #if defined(GENERIC_GIC_V3_IRQ)
 extern kern_return_t gic_v3_spi_attach(uint32_t intid, bool edge, void (*handler)(void *, uint32_t), void *context);
 extern void gic_v3_spi_detach(uint32_t intid);
 #endif
 static struct {
 	vm_offset_t csid, ife;
-	int armed;          /* slot for the next frame, -1 none: taken by the handler */
-	int switched;       /* slot the handler switched to, -1 none: taken by the thread */
+	int armed;          /* slot for the frame after those given, -1 none (stream_irq_give) */
+	uint8_t given[STREAM_SLOTS]; /* the slots given, in turn: the nth buffer done is the nth one's */
+	uint32_t gives;     /* how many were ... */
+	uint32_t begun;     /* ... and the frames of how many have begun */
+	uint32_t updated;   /* the paths that have taken over what is given, of the frame that begins */
 	uint32_t frames;    /* buffer dones */
-	uint32_t strays;    /* interrupts without one */
+	uint32_t strays;    /* interrupts with nothing to do, since the last one */
 	uint32_t stray_top; /* top status bits besides buffer done that came with interrupts */
 	uint64_t time;      /* mach time of the last buffer done */
-	uint32_t pending;   /* completion bits since the last paired frame, owned by the handler */
+	uint32_t pending;   /* the buffers done of a frame that is not whole yet, */
+	uint64_t since;     /* ... from when on; and the frames done with, whole or not: all three the handler's */
+	uint32_t counted;
+	uint64_t ms;        /* a millisecond of its clock */
+	uint32_t together, afresh; /* interrupts with the last of one frame and the first of the next; how often that did not add up */
+	bool adrift;        /* it does not: none is given till the thread has begun afresh */
 	bool fault;
-} stream_irq = { .armed = -1, .switched = -1 };
+} stream_irq = { .armed = -1 };
+extern boolean_t ml_set_interrupts_enabled(boolean_t);
+static LCK_GRP_DECLARE(stream_irq_group, "hakios-camera-irq");
+static LCK_SPIN_DECLARE(stream_irq_lock, &stream_irq_group);    /* gives, begun, updated: with interrupts off */
+
+/*
+ * The buffers BUF says are done, at NOW: true when a frame is whole with them, the counted'th. Its raw data and its pictures are
+ * done one after the other, each with a bit. An interrupt held off for most of a frame, 4 ms at 240 a second, finds the last of one
+ * and the first of the next at once. What is done again within 1 ms is the same one, not cleared yet. And where a buffer never
+ * came, or two frames' came at once, whose the next ones are is a guess: adrift, until all those given are written
+ * (stream_irq_afresh).
+ */
+static bool
+stream_irq_whole(uint32_t buf, uint32_t mask, uint64_t now, uint64_t ms)
+{
+	const uint32_t done = buf & mask, again = stream_irq.pending & done;
+	const bool whole = (stream_irq.pending | done) == mask, next = again && now - stream_irq.since > ms;
+
+	if (stream_irq.adrift) {
+		return false;
+	}
+	if (next && !whole) {
+		stream_irq.afresh++;
+		stream_irq.adrift = true;
+		return false;
+	}
+	if (next || (stream_irq.pending == 0 && done)) {
+		stream_irq.since = now;
+	}
+	stream_irq.pending = !whole ? stream_irq.pending | done : next ? again : 0;
+	stream_irq.together += next;
+	stream_irq.counted += whole;
+	if (whole && stream_irq.counted + 1 < stream_irq.begun) {
+		stream_irq.afresh++;    /* (all of two at once look like one: the third has begun) */
+		stream_irq.adrift = true;
+	}
+	return whole;
+}
+
+/* The armed slot to the write masters, unless a frame has not begun yet whose addresses would be written over. Under stream_irq_lock. */
+static void
+stream_irq_give(void)
+{
+	const int next = stream_irq.armed;
+
+	if (next >= 0 && stream_irq.begun == stream_irq.gives && stream_irq.csid && !stream_irq.adrift) {
+		stream_arm(stream_irq.csid, stream_irq.ife, (unsigned)next);
+		stream_irq.given[stream_irq.gives++ % STREAM_SLOTS] = (uint8_t)next;
+		__atomic_store_n(&stream_irq.armed, -1, __ATOMIC_RELEASE);
+	}
+}
 
 static __unused void
 stream_irq_arrived(__unused void *context, __unused uint32_t intid)
@@ -5434,35 +5500,66 @@ stream_irq_arrived(__unused void *context, __unused uint32_t intid)
 	if (!csid) {
 		return;
 	}
-	uint32_t top = read_reg(csid + CSID_TOP_STATUS), buf = read_reg(csid + CSID_BUF_STATUS);
-	bool fault = false;
-	if (stream_frame_done(buf, &stream_irq.pending, &fault)) {
-		int next = __atomic_exchange_n(&stream_irq.armed, -1, __ATOMIC_ACQ_REL);
-		if (next >= 0) {
-			stream_arm(csid, stream_irq.ife, (unsigned)next);
-			__atomic_store_n(&stream_irq.switched, next, __ATOMIC_RELEASE);
+	const uint32_t paths = CSID_TOP_RDI0 | (stream_ife ? CSID_TOP_IPP : 0);
+	for (unsigned pass = 0; pass < 4; pass++) {
+		uint32_t top = read_reg(csid + CSID_TOP_STATUS), buf = read_reg(csid + CSID_BUF_STATUS);
+		const uint32_t rdi = read_reg(csid + CSID_RDI_STATUS), ipp = stream_ife ? read_reg(csid + CSID_IPP_STATUS) : 0;
+		const uint32_t updated = (rdi & CSID_PATH_UPDATED ? CSID_TOP_RDI0 : 0) | (ipp & CSID_PATH_UPDATED ? CSID_TOP_IPP : 0);
+		bool fault = false;
+
+		if (pass != 0 && updated == 0 && !(buf & (stream_ife ? STREAM_IFE_DONE : RDI0_BUF_DONE))) {
+			break;          /* (what came meanwhile would have had no edge of its own) */
 		}
-		__atomic_store_n(&stream_irq.time, mach_absolute_time(), __ATOMIC_RELAXED);
-		__atomic_fetch_add(&stream_irq.frames, 1, __ATOMIC_RELEASE);
-	} else if (fault) {
-		__atomic_store_n(&stream_irq.fault, true, __ATOMIC_RELEASE);
-		write_reg(csid + CSID_TOP_MASK, 0);
-	} else if (!(buf & (stream_ife ? STREAM_IFE_DONE : RDI0_BUF_DONE)) &&
-	    __atomic_add_fetch(&stream_irq.strays, 1, __ATOMIC_RELAXED) >= STREAM_IRQ_STRAYS) {
-		write_reg(csid + CSID_TOP_MASK, 0); /* a storm: the thread sees the strays and polls instead */
-	}
-	write_reg(csid + CSID_BUF_CLEAR, buf);
-	if (top & ~CSID_TOP_BUF_DONE) {
-		write_reg(csid + CSID_RX_CLEAR, UINT32_MAX);
-		write_reg(csid + CSID_RDI_CLEAR, UINT32_MAX);
+		lck_spin_lock(&stream_irq_lock);
+		stream_irq.updated |= updated;
+		if (stream_irq.updated == paths) {
+			stream_irq.updated = 0;
+			stream_irq.begun += stream_irq.begun != stream_irq.gives;
+		}
+		fault = buf == UINT32_MAX || stream_irq.afresh >= STREAM_IRQ_AFRESH;
+		const bool done = !fault && stream_irq_whole(buf, stream_ife ? STREAM_IFE_DONE : RDI0_BUF_DONE, mach_absolute_time(), stream_irq.ms);
+		if (done) {
+			const uint32_t frames = stream_irq.counted;
+
+			if (stream_irq.begun < frames) {
+				stream_irq.begun = frames;      /* (its beginning was not seen: before the line was up) */
+				stream_irq.updated = 0;
+			}
+			stream_irq.gives = MAX(stream_irq.gives, frames);
+			/* (one comes now and then for what a pass before has dealt with: a storm is many with no frame among them) */
+			if (__atomic_load_n(&stream_irq.strays, __ATOMIC_RELAXED) < STREAM_IRQ_STRAYS) {
+				__atomic_store_n(&stream_irq.strays, 0, __ATOMIC_RELAXED);
+			}
+			__atomic_store_n(&stream_irq.time, mach_absolute_time(), __ATOMIC_RELAXED);
+			__atomic_store_n(&stream_irq.frames, frames, __ATOMIC_RELEASE);
+		}
+		stream_irq_give();
+		lck_spin_unlock(&stream_irq_lock);
+		if (fault) {
+			__atomic_store_n(&stream_irq.fault, true, __ATOMIC_RELEASE);
+			write_reg(csid + CSID_TOP_MASK, 0);
+		} else if (updated == 0 && !(buf & (stream_ife ? STREAM_IFE_DONE : RDI0_BUF_DONE)) &&
+		    __atomic_add_fetch(&stream_irq.strays, 1, __ATOMIC_RELAXED) >= STREAM_IRQ_STRAYS) {
+			write_reg(csid + CSID_TOP_MASK, 0); /* a storm: the thread sees the strays and polls instead */
+		}
+		write_reg(csid + CSID_BUF_CLEAR, buf);
+		write_reg(csid + CSID_RDI_CLEAR, rdi);
 		if (stream_ife) {
-			write_reg(csid + CSID_IPP_CLEAR, UINT32_MAX);
+			write_reg(csid + CSID_IPP_CLEAR, ipp);
 		}
-		__atomic_fetch_or(&stream_irq.stray_top, top, __ATOMIC_RELAXED);
+		if (top & ~(CSID_TOP_BUF_DONE | paths)) {
+			write_reg(csid + CSID_RX_CLEAR, UINT32_MAX);
+			__atomic_fetch_or(&stream_irq.stray_top, top, __ATOMIC_RELAXED);
+		}
+		write_reg(csid + CSID_TOP_CLEAR, top);
+		write_reg(csid + CSID_IRQ_CMD, 1);
+		if (done || fault || stream_irq.adrift || __atomic_load_n(&stream_irq.strays, __ATOMIC_RELAXED) >= STREAM_IRQ_STRAYS) {
+			thread_wakeup((event_t)&stream_irq.frames);
+		}
+		if (fault) {
+			break;
+		}
 	}
-	write_reg(csid + CSID_TOP_CLEAR, top);
-	write_reg(csid + CSID_IRQ_CMD, 1);
-	thread_wakeup((event_t)&stream_irq.frames);
 }
 
 /* Wait up to ms for the interrupt count to pass seen; the count now. */
@@ -5471,7 +5568,7 @@ stream_irq_wait(uint32_t seen, uint32_t ms, bool leaving)
 {
 	assert_wait_timeout((event_t)&stream_irq.frames, THREAD_UNINT, ms, NSEC_PER_MSEC);
 	uint32_t now = __atomic_load_n(&stream_irq.frames, __ATOMIC_ACQUIRE);
-	if (now != seen || __atomic_load_n(&stream_irq.fault, __ATOMIC_ACQUIRE) ||
+	if (now != seen || __atomic_load_n(&stream_irq.fault, __ATOMIC_ACQUIRE) || __atomic_load_n(&stream_irq.adrift, __ATOMIC_ACQUIRE) ||
 	    !__atomic_load_n(&stream_open, __ATOMIC_RELAXED) ||
 	    (!leaving && __atomic_load_n(&stream_target_sensor, __ATOMIC_RELAXED) != active_sensor)) {
 		clear_wait(current_thread(), THREAD_AWAKENED);
@@ -5485,8 +5582,8 @@ static bool stream_irq_off; /* the line stormed or stayed silent: later sessions
 static bool stream_irq_attached;
 
 /*
- * Hand the frames back to polling: the line goes, the armed slot is free again. Under no lock. The
- * slot the write master was switched to and the thread has not seen yet, or -1.
+ * Hand the frames back to polling: the line goes, the armed slot and one given for a frame to come are free again. Under no
+ * lock. The slot that is being written, or -1.
  */
 static int
 stream_irq_stop(vm_offset_t csid)
@@ -5508,9 +5605,20 @@ stream_irq_stop(vm_offset_t csid)
 	if (armed >= 0 && stream_slot[armed].state == SLOT_WRITING) {
 		stream_slot[armed].state = SLOT_FREE;
 	}
-	int switched = __atomic_exchange_n(&stream_irq.switched, -1, __ATOMIC_ACQ_REL);
+	/* (the handler runs no more) */
+	int writing = -1;
+	for (uint32_t i = stream_irq.frames; i != stream_irq.gives; i++) {
+		const unsigned slot = stream_irq.given[i % STREAM_SLOTS];
+
+		if (writing < 0) {
+			writing = (int)slot;
+		} else if (stream_slot[slot].state == SLOT_WRITING) {
+			stream_slot[slot].state = SLOT_FREE;
+		}
+	}
+	stream_irq.gives = stream_irq.frames;
 	lck_mtx_unlock(&stream_lock);
-	return switched;
+	return writing;
 }
 
 /* Route RDI0 buffer done to CSID0's line and arm slot 1 for the first frame; false if it cannot. */
@@ -5530,7 +5638,13 @@ stream_irq_start(const struct sensor_hw *hw)
 	__atomic_store_n(&stream_irq.frames, 0, __ATOMIC_RELAXED);
 	__atomic_store_n(&stream_irq.strays, 0, __ATOMIC_RELAXED);
 	__atomic_store_n(&stream_irq.stray_top, 0, __ATOMIC_RELAXED);
-	__atomic_store_n(&stream_irq.switched, -1, __ATOMIC_RELAXED);
+	/* (slot 0 has the first frame: its addresses are with the write masters) */
+	stream_irq.given[0] = 0;
+	stream_irq.gives = 1;
+	stream_irq.begun = stream_irq.updated = 0;
+	stream_irq.counted = stream_irq.together = stream_irq.afresh = 0;
+	stream_irq.adrift = false;
+	nanoseconds_to_absolutetime(NSEC_PER_MSEC, &stream_irq.ms);
 	__atomic_store_n(&stream_irq.armed, 1, __ATOMIC_RELAXED);
 	/* Boot 6: with RX and RDI0 unmasked (cam_rdi_start) the line stormed on top bit 2, RX, whatever the top mask. */
 	write_reg(hw->csid + CSID_RX_MASK, 0);
@@ -5541,7 +5655,11 @@ stream_irq_start(const struct sensor_hw *hw)
 		write_reg(hw->csid + CSID_IPP_MASK, 0);
 		write_reg(hw->csid + CSID_IPP_CLEAR, UINT32_MAX);
 	}
-	write_reg(hw->csid + CSID_TOP_MASK, CSID_TOP_BUF_DONE);
+	write_reg(hw->csid + CSID_RDI_MASK, CSID_PATH_UPDATED);
+	if (stream_ife) {
+		write_reg(hw->csid + CSID_IPP_MASK, CSID_PATH_UPDATED);
+	}
+	write_reg(hw->csid + CSID_TOP_MASK, CSID_TOP_BUF_DONE | CSID_TOP_RDI0 | (stream_ife ? CSID_TOP_IPP : 0));
 	write_reg(hw->csid + CSID_TOP_CLEAR, UINT32_MAX);
 	write_reg(hw->csid + CSID_BUF_CLEAR, UINT32_MAX);
 	write_reg(hw->csid + CSID_IRQ_CMD, 1);
@@ -5560,12 +5678,12 @@ stream_irq_start(const struct sensor_hw *hw)
 #endif
 }
 
-/* Polling from here: the slot the write master writes now (a switch the thread had not seen loses one frame). */
+/* Polling from here: the slot the write master writes now (one given for the frame after it loses one). */
 static int
 stream_irq_fallback(vm_offset_t csid, int writing)
 {
 	int sw = stream_irq_stop(csid);
-	if (sw < 0) {
+	if (sw < 0 || sw == writing) {
 		return writing;
 	}
 	lck_mtx_lock(&stream_lock);
@@ -5724,6 +5842,65 @@ stream_halt(const struct sensor_hw *hw, uint64_t done)
  * Frames until the session should end; false on a fault. Called with the sensor streaming into slot 0
  * (and slot 1 armed when irq).
  */
+/*
+ * From where all that was given is written, or never will be: the write masters had nothing new for three frames. Two are given and
+ * made ready, as at the start (stream_irq_start). How many frames have been done with, for the thread to go on from.
+ */
+static uint32_t
+stream_irq_afresh(void)
+{
+	lck_mtx_lock(&stream_lock);
+	boolean_t enabled = ml_set_interrupts_enabled(FALSE);
+	lck_spin_lock(&stream_irq_lock);
+	for (uint32_t i = stream_irq.frames; i != stream_irq.gives; i++) {
+		stream_slot[stream_irq.given[i % STREAM_SLOTS]].state = SLOT_FREE;
+	}
+	const uint32_t frames = stream_irq.gives;
+	stream_irq.begun = stream_irq.counted = frames;
+	stream_irq.pending = stream_irq.updated = 0;
+	__atomic_store_n(&stream_irq.frames, frames, __ATOMIC_RELEASE);
+	lck_spin_unlock(&stream_irq_lock);
+	(void)ml_set_interrupts_enabled(enabled);
+	for (unsigned n = 0; n < 2; n++) {
+		int next = __atomic_load_n(&stream_irq.armed, __ATOMIC_ACQUIRE);
+
+		if (next < 0 && (next = stream_pick(-1)) >= 0) {
+			stream_slot[next].state = SLOT_WRITING;
+			stream_slot_prepare((unsigned)next);
+		}
+		enabled = ml_set_interrupts_enabled(FALSE);
+		lck_spin_lock(&stream_irq_lock);
+		__atomic_store_n(&stream_irq.armed, next, __ATOMIC_RELEASE);
+		__atomic_store_n(&stream_irq.adrift, false, __ATOMIC_RELEASE);
+		stream_irq_give();
+		lck_spin_unlock(&stream_irq_lock);
+		(void)ml_set_interrupts_enabled(enabled);
+	}
+	lck_mtx_unlock(&stream_lock);
+	return frames;
+}
+
+/*
+ * How many frames have passed with the one done at `now', of which `done' had an interrupt: one that was not written has none, and
+ * only the time says so. The time since the last was due, not since its interrupt: that comes up to 2.3 ms late at times, more
+ * than half a frame at 240 a second, but never early. `due' goes along with the sensor's clock.
+ */
+static uint64_t
+frames_passed(uint64_t *due, uint64_t now, uint64_t period_ns, uint64_t done, bool even)
+{
+	uint64_t now_ns;
+
+	absolutetime_to_nanoseconds(now, &now_ns);
+	if (!even || now_ns <= *due) {
+		*due = now_ns;
+		return done;
+	}
+	const uint64_t passed = MAX(done, (now_ns - *due + period_ns / 8) / period_ns), expected = *due + passed * period_ns;
+
+	*due = now_ns < expected ? now_ns : expected + (now_ns - expected) / 16;
+	return passed;
+}
+
 static bool
 stream_frames(struct sensor_path *p, struct hakios_smmu_context *ctx, struct ife_cdm *cdm, bool irq, uint64_t *frames, uint64_t *dropped)
 {
@@ -5745,6 +5922,8 @@ stream_frames(struct sensor_path *p, struct hakios_smmu_context *ctx, struct ife
 	uint64_t last_abs = mach_absolute_time(), started_ms = stream_ms(), last_ms = started_ms;
 	uint32_t crc_seen = read_reg(hw->csid + 0x248), reported = 0, exposure_logs = 0, iq_logs = 0, late_wakes = 0, irq_seen = 0;
 	uint64_t worst_late_us = 0, spin_ns = 0, worst_irq_us = 0;
+	unsigned even_frames = 0;       /* in a row, of one length */
+	uint64_t due_ns = 0;            /* when the last one was due (frames_passed) */
 	for (;;) {
 		lck_mtx_lock(&stream_lock);
 		bool open = stream_open;
@@ -5778,9 +5957,10 @@ stream_frames(struct sensor_path *p, struct hakios_smmu_context *ctx, struct ife
 		if (!open || switching || idle > STREAM_IDLE_MS) {
 			uint64_t ms = stream_ms() - started_ms;
 			cam_log("cam_probe: stream: ending after %llu frames (%llu dropped): %s; %s, %u wakes over 1 ms late, worst %llu us, "
-			    "spun %llu ms of %llu, worst interrupt-to-thread %llu us\n", *frames, *dropped,
+			    "spun %llu ms of %llu, worst interrupt-to-thread %llu us, %u with buffers of two frames, begun afresh %u times\n", *frames, *dropped,
 			    !open ? "closed" : switching ? "sensor switch" : "no read for a second", irq ? "by interrupt" : "polling",
-			    late_wakes, worst_late_us, spin_ns / NSEC_PER_MSEC, ms, worst_irq_us);
+			    late_wakes, worst_late_us, spin_ns / NSEC_PER_MSEC, ms, worst_irq_us, stream_irq.together,
+			    stream_irq.afresh);
 			return true;
 		}
 		uint64_t period_ns = (uint64_t)stream_now.frame_lines * STREAM_LINE_NS;
@@ -5801,8 +5981,16 @@ stream_frames(struct sensor_path *p, struct hakios_smmu_context *ctx, struct ife
 			}
 			uint32_t count = stream_irq_wait(irq_seen, 100, leaving || warming);
 			if (__atomic_load_n(&stream_irq.fault, __ATOMIC_ACQUIRE)) {
-				cam_log("cam_probe: stream: buffer completions out of sync\n");
+				cam_log("cam_probe: stream: buffer completions out of sync, %u times\n", stream_irq.afresh);
 				return false;
+			}
+			if (count == irq_seen && __atomic_load_n(&stream_irq.adrift, __ATOMIC_ACQUIRE)) {
+				if (stream_irq.afresh <= 4) {
+					cam_log("cam_probe: stream: whose the buffers done are is not clear after frame %llu: begun afresh\n", stream_sequence);
+				}
+				stream_sleep_us((uint32_t)(3 * period_ns / NSEC_PER_USEC));
+				irq_seen = stream_irq_afresh();
+				continue;
 			}
 			if (count == irq_seen) {
 				uint64_t quiet = stream_ms() - last_ms;
@@ -5840,21 +6028,29 @@ stream_frames(struct sensor_path *p, struct hakios_smmu_context *ctx, struct ife
 			absolutetime_to_nanoseconds(woke > now ? woke - now : 0, &late_ns);
 			worst_irq_us = MAX(worst_irq_us, late_ns / 1000);
 			lck_mtx_lock(&stream_lock);
-			int sw = __atomic_exchange_n(&stream_irq.switched, -1, __ATOMIC_ACQ_REL);
-			/* The first interrupt took the armed slot; frames after it went over that slot. */
-			done_slot = sw >= 0 ? writing : -1;
-			lost = sw >= 0 ? events - 1 : events;
-			done_sequence = stream_sequence + 1;
-			if (sw >= 0) {
-				writing = sw;
+			/* (this thread was late for all but the last of them: they are written again) */
+			for (uint32_t i = count - (uint32_t)events; i + 1 != count; i++) {
+				stream_slot[stream_irq.given[i % STREAM_SLOTS]].state = SLOT_FREE;
 			}
+			done_slot = stream_irq.given[(count - 1) % STREAM_SLOTS];
+			writing = done_slot;
+			/* (not while the frames' length changes) */
+			events = frames_passed(&due_ns, now, period_ns, events, *frames != 0 && even_frames >= 3);
+			lost = events - 1;
+			done_sequence = stream_sequence + events;
 			next = __atomic_load_n(&stream_irq.armed, __ATOMIC_ACQUIRE);
 			if (next < 0) {
 				next = stream_pick(writing);
 				if (next >= 0) {
 					stream_slot[next].state = SLOT_WRITING;
 					stream_slot_prepare((unsigned)next);
+					/* (given now if the next frame has begun already) */
+					const boolean_t enabled = ml_set_interrupts_enabled(FALSE);
+					lck_spin_lock(&stream_irq_lock);
 					__atomic_store_n(&stream_irq.armed, next, __ATOMIC_RELEASE);
+					stream_irq_give();
+					lck_spin_unlock(&stream_irq_lock);
+					(void)ml_set_interrupts_enabled(enabled);
 				}
 			}
 		} else {
@@ -5928,6 +6124,7 @@ stream_frames(struct sensor_path *p, struct hakios_smmu_context *ctx, struct ife
 		*frames += irq ? events : 1;
 		stream_cur_frames = *frames;
 		stream_cur_dropped = *dropped;
+		even_frames = stream_next.from && stream_next.frame_lines != stream_now.frame_lines ? 0 : even_frames + 1;
 		if (stream_next.from && stream_sequence >= stream_next.from) {
 			stream_now.lines = stream_next.lines;
 			stream_now.gain = stream_next.gain;
@@ -6041,11 +6238,19 @@ stream_frames(struct sensor_path *p, struct hakios_smmu_context *ctx, struct ife
 					cam_log("cam_probe: stream: exposure write failed\n");
 					return false;
 				}
+				/*
+				 * Told before the next frame began, the sensor has it for the one after that; else for one later still: in
+				 * the mode for 60 frames a second always, whose pause is as long as the writing takes.
+				 */
+				const uint64_t pause = (uint64_t)(stream_now.frame_lines - MIN(stream_now.frame_lines, RAW_HEIGHT)) * STREAM_LINE_NS;
+				uint64_t since;
+				absolutetime_to_nanoseconds(mach_absolute_time() - now, &since);
+				const bool before = since + 50000 < pause && (!irq || __atomic_load_n(&stream_irq.begun, __ATOMIC_RELAXED) == irq_seen);
 				lck_mtx_lock(&stream_lock);
 				stream_next.lines = lines;
 				stream_next.gain = gain;
 				stream_next.frame_lines = frame_lines;
-				stream_next.from = stream_sequence + 2;
+				stream_next.from = stream_sequence + (before ? 2 : 3);
 				lck_mtx_unlock(&stream_lock);
 			}
 		}
