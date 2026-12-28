@@ -20,5 +20,14 @@ void *hakios_surface_hold(uint32_t sid, struct hakios_surface_view *view);
 void hakios_surface_drop(void *surface);
 /* Whether that hold is the last: everybody else has let the surface go. */
 bool hakios_surface_alone(void *surface);
+/* The bytes of its memory from AT, in one of its planes, on. */
+uint64_t hakios_surface_room(void *surface, const uint8_t *at);
+/*
+ * A device that writes a held surface's memory itself, past the processors' caches (the video decoder): before it is given
+ * the surface, so that nothing a processor wrote is put back over what it writes; and once it has written: the surface has
+ * changed for all who look at its seed, and the next processor to lock it reads what is in memory.
+ */
+void hakios_surface_device_takes(void *surface);
+void hakios_surface_device_wrote(void *surface);
 
 #endif

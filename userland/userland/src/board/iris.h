@@ -42,6 +42,7 @@ struct hakios_iris_still {
 #define HAKIOS_IRIS_CODEC_HEVC       3u
 
 #define HAKIOS_IRIS_DEC_DECODE_ORDER (1u << 0)
+#define HAKIOS_IRIS_DEC_SURFACES     (1u << 1)  /* fed by DEC_IN, its frames taken out by DEC_OUT */
 
 #define HAKIOS_IRIS_DEC_FLAG_DRAIN   (1u << 0)
 
@@ -100,6 +101,32 @@ struct hakios_iris_dec_close {
 #define HAKIOS_IRIS_DEC_OPEN  _IOWR('I', 3, struct hakios_iris_dec_open)
 #define HAKIOS_IRIS_DEC_FRAME _IOWR('I', 4, struct hakios_iris_dec_frame)
 #define HAKIOS_IRIS_DEC_CLOSE _IOW('I', 5, struct hakios_iris_dec_close)
+
+/*
+ * A session opened with HAKIOS_IRIS_DEC_SURFACES decodes several access units at a time into the caller's IOSurfaces. IN
+ * hands over one access unit (input_size 0: none) and an empty surface (0: none), and comes back at once, or as soon as
+ * there is room for the access unit; OUT waits wait_ms at most for the next frame, in decoding order, and says which it is
+ * (the timestamp of its access unit) and in which of the surfaces. ETIMEDOUT: none yet. Of an access unit without a picture
+ * nothing comes out, and the surface it came with serves a later one: with as many surfaces handed over as access units,
+ * there is always one. Nobody may touch a surface from IN until it is out.
+ *
+ * The decoder writes the surface's own memory where the planes lie as it writes them: 'x420' for a stream of ten bits, else
+ * '420v' or '420f'; rows of both planes alike, a multiple of 128 bytes (ten bits: 256); the chroma right after the luma's
+ * rows made up to a multiple of 32 (kCVPixelBufferExtendedPixelsBottomKey). Into any other the frame is copied. IN and OUT
+ * may be called by two threads at a time.
+ */
+struct hakios_iris_dec_in {
+	uint64_t input, timestamp;
+	uint32_t session_id, input_size, surface, reserved;
+};
+struct hakios_iris_dec_out {
+	uint64_t timestamp;
+	uint32_t session_id, wait_ms;
+	uint32_t surface, copied;       /* out, as what follows */
+	uint32_t width, height;
+};
+#define HAKIOS_IRIS_DEC_IN    _IOW('I', 10, struct hakios_iris_dec_in)
+#define HAKIOS_IRIS_DEC_OUT   _IOWR('I', 11, struct hakios_iris_dec_out)
 
 /*
  * NV12 to HEVC Main, several frames at a time. IN hands over a frame, by its IOSurface, and comes back at once; OUT waits

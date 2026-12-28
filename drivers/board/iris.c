@@ -1962,7 +1962,7 @@ probe_thread(void *arg, __unused wait_result_t wait)
 static LCK_GRP_DECLARE(iris_group, "Iris2");
 static LCK_MTX_DECLARE(iris_lock, &iris_group);
 
-/* ---- Iris2 HFI Gen2 decode session (HEVC / H.264 -> linear NV12) ---- */
+/* ---- Iris2 HFI Gen2 decode session (HEVC / H.264 -> linear NV12 or P010) ---- */
 
 /* (a 4K movie's encoder and a 4K decoder beside it take 320 MB of the first and 450 of the second) */
 #define DEC_MEDIA_WINDOW    0x20000000u /* 512 MiB non-pixel IOVA window (0x25800000..0x45800000) */
@@ -2028,6 +2028,19 @@ struct movie_frame {
 	uint64_t took;
 };
 
+/*
+ * A surface for a frame of a session that decodes into the caller's (HAKIOS_IRIS_DEC_SURFACES). The firmware's number for
+ * it is its place in maps[], or MOVIE_MAPS and its place in raw[] where the frame is decoded there and copied.
+ */
+#define DEC_OFFERS          8u
+struct dec_offer {
+	void *surface;                  /* held here, or by its map; NULL: a free place */
+	struct hakios_surface_view view;
+	struct movie_map *map;
+	uint32_t sid, number;
+	bool queued;                    /* the firmware has it (none does before it has said how large the frames are) */
+};
+
 struct iris_dec_session {
 	bool active;
 	uint32_t id;
@@ -2078,6 +2091,8 @@ struct iris_dec_session {
 	struct iris_dma_buf blank;      /* what the encoder reads around a surface's planes (not mapped by itself) */
 	struct movie_map maps[MOVIE_MAPS];
 	uint32_t map_iova, map_window;
+	struct dec_offer offers[DEC_OFFERS];
+	uint32_t given, copied;         /* frames decoded into surfaces, and those of them copied */
 	struct movie_frame frames[HAKIOS_IRIS_MOVIE_DEPTH];
 	unsigned in, out;               /* frames handed over and taken out, ever */
 	uint32_t fps;
@@ -2398,6 +2413,9 @@ dec_queue_buffer(struct iris_dec_session *d, unsigned type, unsigned index, unsi
 }
 
 static const char *movie_answer(struct iris_dec_session *d, const struct hfi_buffer *out);
+static bool dec_offers_layout(struct iris_dec_session *d);
+static bool dec_offers_queue(struct iris_dec_session *d);
+static bool dec_offer_again(struct iris_dec_session *d, uint32_t number);
 
 /* A message, D's or the firmware's own. */
 static int
@@ -2485,6 +2503,10 @@ dec_dispatch_msg(struct iris_dec_session *d, const uint32_t *words, unsigned cou
 					if (next != d->ready_head) {
 						d->ready[d->ready_tail] = b;
 						d->ready_tail = next;
+					}
+				} else if (d->flags & HAKIOS_IRIS_DEC_SURFACES) {
+					if (d->raw_started && !(b.flags & HFI_BUF_FW_RELEASE)) {
+						(void)dec_offer_again(d, b.index);
 					}
 				} else if (d->raw_started && !(b.flags & HFI_BUF_FW_RELEASE) &&
 				    !((b.flags & HFI_BUF_FW_LAST) && d->draining) && b.index < d->raw_count) {
@@ -2671,6 +2693,10 @@ dec_start_output_port(struct iris_dec_session *d)
 	d->stride_uv = sz.raw_stride_uv;
 	d->scanlines_uv = sz.raw_scanlines_uv;
 	d->raw_size = sz.raw_size;
+	const bool surfaces = (d->flags & HAKIOS_IRIS_DEC_SURFACES) != 0;
+	if (surfaces && !dec_offers_layout(d)) {
+		return false;
+	}
 
 	/* Output port properties */
 	if (!hfi_u32_command(d->core, d->hfi, HFI_PROP_COLOR, 0, HFI_PORT_RAW,
@@ -2695,8 +2721,9 @@ dec_start_output_port(struct iris_dec_session *d)
 			return false;
 		}
 	}
-	d->raw_count = MIN(DEC_MAX_RAW, MAX(4u, d->fw_min_out));
-	for (uint32_t i = 0; i < d->raw_count; ++i) {
+	/* (into the caller's surfaces: only as many as must be copied, made when one comes) */
+	d->raw_count = surfaces ? DEC_OFFERS : MIN(DEC_MAX_RAW, MAX(4u, d->fw_min_out));
+	for (uint32_t i = 0; !surfaces && i < d->raw_count; ++i) {
 		if (!dec_alloc_buf(d->core->pixels, &d->next_pixel_iova, pix_limit, d->raw_size, &d->raw[i])) {
 			return false;
 		}
@@ -2714,15 +2741,15 @@ dec_start_output_port(struct iris_dec_session *d)
 			return false;
 		}
 	}
-	for (uint32_t i = 0; i < d->raw_count; ++i) {
+	for (uint32_t i = 0; !surfaces && i < d->raw_count; ++i) {
 		if (!dec_queue_buffer(d, HFI_BUF_RAW, i, HFI_PORT_RAW, d->raw[i].iova, d->raw_size, 0)) {
 			return false;
 		}
 	}
-	iris_log("iris_dec: output started %ux%u (crop %u,%u %ux%u) stride %u/%u dpb %u raw %u\n",
+	iris_log("iris_dec: output started %ux%u (crop %u,%u %ux%u) stride %u/%u dpb %u %s\n",
 	    d->width, d->height, d->crop_left, d->crop_top, d->crop_width, d->crop_height,
-	    d->stride_y, d->scanlines_y, d->dpb_count, d->raw_count);
-	return true;
+	    d->stride_y, d->scanlines_y, d->dpb_count, surfaces ? "into surfaces" : "copied out");
+	return !surfaces || dec_offers_queue(d);
 }
 
 static bool
@@ -2831,6 +2858,11 @@ dec_free_all(struct iris_dec_session *d)
 			kmem_free(kernel_map, d->maps[i].chroma, d->maps[i].chroma_bytes);
 		}
 	}
+	for (uint32_t i = 0; i < DEC_OFFERS; ++i) {
+		if (d->offers[i].surface && !d->offers[i].map) {
+			hakios_surface_drop(d->offers[i].surface);
+		}
+	}
 	dec_free_buf(&d->blank);
 	for (uint32_t i = 0; i < d->dpb_count; ++i) {
 		dec_free_buf(&d->dpb[i]);
@@ -2937,7 +2969,10 @@ dec_close_locked(struct iris_dec_session *d)
 		}
 	}
 	dec_free_all(d);
-	iris_log("iris_dec: session %u closed (the codec %s)\n", d->id, codec);
+	iris_log("iris_dec: session %u closed (the codec %s%s", d->id, codec, d->given ? "" : ")\n");
+	if (d->given) {
+		iris_log("; %u frames into surfaces, %u of them copied)\n", d->given, d->copied);
+	}
 	memset(d, 0, sizeof(*d));
 }
 
@@ -3058,7 +3093,7 @@ dec_open_locked(struct hakios_iris_dec_open *req, struct proc *proc)
 	    req->width < 16 || req->width > HAKIOS_IRIS_DEC_MAX_DIM ||
 	    req->height < 16 || req->height > HAKIOS_IRIS_DEC_MAX_DIM ||
 	    req->extradata_size > HAKIOS_IRIS_DEC_MAX_EXTRA ||
-	    (req->extradata_size && !req->extradata) || req->reserved) {
+	    (req->extradata_size && (!req->extradata || (req->flags & HAKIOS_IRIS_DEC_SURFACES))) || req->reserved) {
 		return EINVAL;
 	}
 	if (iris_result == -2) {
@@ -3279,8 +3314,8 @@ static int
 dec_frame_locked(struct hakios_iris_dec_frame *req)
 {
 	struct iris_dec_session *d = dec_find(req->session_id);
-	if (!d || d->codec == HFI_ENCODE_HEVC || d->error) {
-		return d ? EIO : EINVAL;
+	if (!d || d->codec == HFI_ENCODE_HEVC || d->error || (d->flags & HAKIOS_IRIS_DEC_SURFACES)) {
+		return d && d->error ? EIO : EINVAL;
 	}
 	if (req->input_size > HAKIOS_IRIS_DEC_MAX_INPUT || (req->input_size && !req->input)) {
 		return EINVAL;
@@ -3998,6 +4033,343 @@ movie_out_locked(struct hakios_iris_movie_out *r, pid_t pid)
 	return error;
 }
 
+/* ---- Decoding into the caller's surfaces, several frames at a time ---- */
+
+/* PID's decoding session ID, one of those. */
+static struct iris_dec_session *
+dec_surfaces_find(uint32_t id, pid_t pid)
+{
+	struct iris_dec_session *d = dec_find(id);
+
+	return d && d->codec != HFI_ENCODE_HEVC && (d->flags & HAKIOS_IRIS_DEC_SURFACES) && d->owner_pid == pid ? d : NULL;
+}
+
+/* Whether V's samples are the stream's. */
+static bool
+dec_same_samples(const struct iris_dec_session *d, const struct hakios_surface_view *v)
+{
+	return d->bit_depth == 10 ? v->format == 'x420' || v->format == 'xf20' : v->format == '420v' || v->format == '420f';
+}
+
+/* The rows between the planes of O's surface when they lie as the decoder writes a frame, 0 when they do not. */
+static uint32_t
+dec_direct_lines(const struct iris_dec_session *d, const struct dec_offer *o)
+{
+	const struct hakios_surface_view *v = &o->view;
+	const uint32_t bytes = d->bit_depth == 10 ? 2u : 1u, stride = v->plane[0].stride;
+	const uint64_t apart = (uint64_t)(v->plane[1].at - v->plane[0].at);
+
+	if (d->crop_left || d->crop_top || v->plane[1].at <= v->plane[0].at || stride != v->plane[1].stride ||
+	    (stride & (bytes * 128u - 1u)) || stride < d->width * bytes || stride > HAKIOS_IRIS_MAX_STRIDE ||
+	    ((uintptr_t)v->plane[0].at & 255u) || apart % stride || apart / stride > 2u * HAKIOS_IRIS_DEC_MAX_DIM) {
+		return 0;
+	}
+	const uint32_t lines = (uint32_t)(apart / stride);
+	const uint64_t size = iris_align(stride * lines + stride * (lines / 2u), 4096u);
+	return lines >= iris_align(d->height, 32u) && !(lines & 31u) && size <= hakios_surface_room(o->surface, v->plane[0].at) ?
+	    lines : 0;
+}
+
+/* The output's layout is the first surface's where the decoder can write it, and there is room for the surfaces in the
+ * decoder's address space. */
+static bool
+dec_offers_layout(struct iris_dec_session *d)
+{
+	for (unsigned i = 0; i < DEC_OFFERS; i++) {
+		const struct dec_offer *o = &d->offers[i];
+		const uint32_t lines = o->surface ? dec_direct_lines(d, o) : 0;
+		if (lines) {
+			d->stride_y = d->stride_uv = o->view.plane[0].stride;
+			d->scanlines_y = lines;
+			d->scanlines_uv = lines / 2u;
+			d->raw_size = iris_align(d->stride_y * lines + d->stride_uv * d->scanlines_uv, 4096u);
+			break;
+		}
+	}
+	unsigned unused;
+	d->map_window = (uint32_t)round_page(d->raw_size) + PAGE_SIZE;
+	d->map_iova = dec_take(d->core->pixels, DEC_PIXEL_IOVA, DEC_PIXEL_IOVA + DEC_PIXEL_WINDOW, MOVIE_MAPS * d->map_window,
+	    &unused);
+	if (!d->map_iova) {
+		iris_log("iris_dec: no room for the surfaces\n");
+	}
+	return d->map_iova != 0;
+}
+
+/* O's surface where the decoder writes it, entered once and kept for the next time it comes round. NULL: to be copied. */
+static struct movie_map *
+dec_map_surface(struct iris_dec_session *d, const struct dec_offer *o)
+{
+	struct movie_map *m = NULL;
+	if (o->view.plane[0].stride != d->stride_y || dec_direct_lines(d, o) != d->scanlines_y) {
+		return NULL;
+	}
+	for (unsigned i = 0; i < MOVIE_MAPS; i++) {
+		struct movie_map *at = &d->maps[i];
+		if (at->surface == o->surface) {
+			if (at->coding) {
+				return NULL;
+			}
+			hakios_surface_drop(o->surface);        /* (held once already) */
+			return at;
+		}
+		if (!at->coding && (!m || (m->surface && (!at->surface || at->used < m->used)))) {
+			m = at;
+		}
+	}
+	if (!m || (m->surface && !movie_unmap(d, m))) {
+		return NULL;
+	}
+	const vm_offset_t y = (vm_offset_t)o->view.plane[0].at;
+	const uint32_t start = (uint32_t)(y & 4095u), iova = d->map_iova + (uint32_t)(m - d->maps) * d->map_window;
+	const uint32_t bytes = (start + d->raw_size + 4095u) & ~4095u;
+	if (hakios_smmu_map_kva(d->core->pixels, iova, y - start, bytes, HAKIOS_SMMU_READ | HAKIOS_SMMU_WRITE)) {
+		iris_log("iris_dec: surface %u could not be mapped for the decoder\n", o->sid);
+		return NULL;
+	}
+	m->surface = o->surface;
+	m->sid = o->sid;
+	m->iova = iova;
+	m->start = start;
+	m->bytes = bytes;
+	return m;
+}
+
+/* The surfaces that wait, to the firmware. */
+static bool
+dec_offers_queue(struct iris_dec_session *d)
+{
+	for (unsigned i = 0; i < DEC_OFFERS; i++) {
+		struct dec_offer *o = &d->offers[i];
+		uint32_t iova;
+		if (!o->surface || o->queued) {
+			continue;
+		}
+		if (!dec_same_samples(d, &o->view)) {
+			iris_log("iris_dec: session %u: a surface of format %#x for %u bits\n", d->id, o->view.format, d->bit_depth);
+			return false;
+		}
+		o->map = dec_map_surface(d, o);
+		if (o->map) {
+			hakios_surface_device_takes(o->surface);
+			o->map->coding = 1;
+			o->map->used = mach_absolute_time();
+			o->number = (uint32_t)(o->map - d->maps);
+			iova = o->map->iova + o->map->start;
+		} else {
+			struct iris_dma_buf *to = &d->raw[i];
+			if (!to->kva && !dec_alloc_buf(d->core->pixels, &d->next_pixel_iova, DEC_PIXEL_IOVA + DEC_PIXEL_WINDOW,
+			    d->raw_size, to)) {
+				return false;
+			}
+			o->number = MOVIE_MAPS + i;
+			iova = to->iova;
+		}
+		o->queued = true;
+		if (!dec_queue_buffer(d, HFI_BUF_RAW, o->number, HFI_PORT_RAW, iova, d->raw_size, 0)) {
+			return false;
+		}
+	}
+	return true;
+}
+
+static struct dec_offer *
+dec_offer_of(struct iris_dec_session *d, uint32_t number)
+{
+	for (unsigned i = 0; i < DEC_OFFERS; i++) {
+		if (d->offers[i].surface && d->offers[i].queued && d->offers[i].number == number) {
+			return &d->offers[i];
+		}
+	}
+	return NULL;
+}
+
+/* A surface that came back with nothing in it, for the next frame. */
+static bool
+dec_offer_again(struct iris_dec_session *d, uint32_t number)
+{
+	const struct dec_offer *o = dec_offer_of(d, number);
+
+	return o && dec_queue_buffer(d, HFI_BUF_RAW, number, HFI_PORT_RAW, o->map ? o->map->iova + o->map->start :
+	    d->raw[number - MOVIE_MAPS].iova, d->raw_size, 0);
+}
+
+/* The frame at FROM, in the output's layout, into V's planes by the processors. */
+static void
+dec_copy(const struct iris_dec_session *d, const uint8_t *from, const struct hakios_surface_view *v)
+{
+	const unsigned ten = d->bit_depth == 10;
+
+	hfi_sync(from, d->raw_size);
+	for (unsigned plane = 0; plane < 2; plane++) {
+		const uint32_t stride = plane ? d->stride_uv : d->stride_y;
+		const uint8_t *src = from + (plane ? (size_t)d->stride_y * d->scanlines_y : 0) +
+		    (size_t)(d->crop_top >> plane) * stride + ((d->crop_left & (plane ? ~1u : ~0u)) << ten);
+		uint8_t *to = (uint8_t *)(uintptr_t)v->plane[plane].at;
+		const uint32_t bytes = MIN(d->crop_width << ten, MIN(v->plane[plane].stride, stride));
+		const uint32_t rows = MIN((d->crop_height + plane) >> plane, v->plane[plane].rows);
+		for (uint32_t y = 0; y < rows; y++) {
+			memcpy(to + (size_t)y * v->plane[plane].stride, src + (size_t)y * stride, bytes);
+		}
+		hfi_sync(to, v->plane[plane].stride * rows);
+	}
+}
+
+/* An access unit and a surface, those there are. *SURFACE is NULL once it is the session's. */
+static int
+dec_in_locked(const struct hakios_iris_dec_in *r, void **surface, const struct hakios_surface_view *v, pid_t pid)
+{
+	struct iris_dec_session *d = dec_surfaces_find(r->session_id, pid);
+	if (!d || r->reserved || r->input_size > HAKIOS_IRIS_DEC_MAX_INPUT || (r->input_size && !r->input)) {
+		return EINVAL;
+	}
+	if (d->error) {
+		return EIO;
+	}
+	if (*surface) {
+		struct dec_offer *o = NULL;
+		if (v->planes != 2) {
+			return EINVAL;
+		}
+		for (unsigned i = 0; i < DEC_OFFERS && !o; i++) {
+			o = d->offers[i].surface ? NULL : &d->offers[i];
+		}
+		if (!o) {
+			return EAGAIN;
+		}
+		memset(o, 0, sizeof(*o));
+		o->surface = *surface;
+		o->view = *v;
+		o->sid = r->surface;
+		*surface = NULL;
+		if (d->raw_started && !dec_offers_queue(d)) {
+			d->error = true;
+			return EIO;
+		}
+	}
+	if (!r->input_size) {
+		return 0;
+	}
+	int slot = -1;
+	for (unsigned wait = 0; wait < 4000; wait++) {
+		for (unsigned i = 0; i < DEC_BS_SLOTS && slot < 0; i++) {
+			slot = d->bs_busy[i] ? -1 : (int)i;
+		}
+		if (slot >= 0) {
+			break;
+		}
+		/* (OUT's thread reads the answers as well, and what the firmware asks for is seen to there or here) */
+		const int got = dec_poll_msg(d, 0, 0);
+		if (got < 0 || (d->ipsc_pending && !dec_handle_ipsc(d)) ||
+		    (got == 0 && !dec_pause(d, r->session_id, 250))) {
+			return EIO;
+		}
+	}
+	if (slot < 0 || r->input_size > d->bs[slot].size) {
+		return slot < 0 ? ETIMEDOUT : EMSGSIZE;
+	}
+	if (copyin(r->input, (void *)d->bs[slot].kva, r->input_size) != 0) {
+		return EFAULT;
+	}
+	hfi_sync((void *)d->bs[slot].kva, r->input_size);
+	d->bs_busy[slot] = true;
+	const struct hfi_buffer unit = {
+		.type = HFI_BUF_BITSTREAM, .index = (uint32_t)slot, .address = d->bs[slot].iova, .buffer_size = d->bs[slot].size,
+		.data_size = r->input_size, .timestamp = r->timestamp,
+	};
+	return hfi_command(d->core, d->hfi, HFI_CMD_BUFFER, 1, HFI_PORT_BITSTREAM, HFI_PAYLOAD_STRUCT, &unit, sizeof(unit)) ? 0 : EIO;
+}
+
+/* The next frame, once it is there; -1 while it is not. */
+static int
+dec_out_locked(struct hakios_iris_dec_out *r, pid_t pid)
+{
+	struct iris_dec_session *d = dec_surfaces_find(r->session_id, pid);
+	if (!d) {
+		return EINVAL;
+	}
+	while (d->ready_head == d->ready_tail) {
+		const int got = d->error ? -1 : dec_poll_msg(d, 0, 0);
+		if (got < 0 || (d->ipsc_pending && !dec_handle_ipsc(d))) {
+			log_firmware_debug(d->core);
+			d->error = true;
+			return EIO;
+		}
+		if (d->opsc_pending) {
+			d->opsc_pending = false;
+			(void)hfi_u32_command(d->core, d->hfi, HFI_CMD_RESUME, HFI_HOST_REPLY, HFI_PORT_RAW, HFI_PAYLOAD_NONE, 0, 0);
+		}
+		if (got == 0 && d->ready_head == d->ready_tail) {
+			return -1;
+		}
+	}
+	const struct hfi_buffer frame = d->ready[d->ready_head];
+	d->ready_head = (d->ready_head + 1u) % DEC_READY_RING;
+	struct dec_offer *o = dec_offer_of(d, frame.index);
+	if (!o) {
+		iris_log("iris_dec: session %u: a frame in buffer %u, which it was not given\n", d->id, frame.index);
+		d->error = true;
+		return EIO;
+	}
+	r->copied = !o->map;
+	if (o->map) {
+		o->map->coding = 0;
+	} else {
+		dec_copy(d, (const uint8_t *)d->raw[frame.index - MOVIE_MAPS].kva, &o->view);
+	}
+	hakios_surface_device_wrote(o->surface);
+	if (!o->map) {
+		hakios_surface_drop(o->surface);
+	}
+	r->timestamp = frame.timestamp;
+	r->surface = o->sid;
+	r->width = d->crop_width;
+	r->height = d->crop_height;
+	d->given++;
+	d->copied += r->copied;
+	memset(o, 0, sizeof(*o));
+	movie_let_go(d);
+	return 0;
+}
+
+static int
+dec_surfaces_ioctl(u_long cmd, void *data, pid_t pid)
+{
+	int error;
+	if (cmd == HAKIOS_IRIS_DEC_IN) {
+		const struct hakios_iris_dec_in *r = data;
+		struct hakios_surface_view view;
+		void *surface = r->surface ? hakios_surface_hold(r->surface, &view) : NULL;
+		if (r->surface && !surface) {
+			return EINVAL;
+		}
+		lck_mtx_lock(&iris_lock);
+		error = dec_in_locked(r, &surface, &view, pid);
+		lck_mtx_unlock(&iris_lock);
+		if (surface) {
+			hakios_surface_drop(surface);
+		}
+		return error;
+	}
+	/* (the lock is let go between looks, for the next access units to go in meanwhile) */
+	struct hakios_iris_dec_out *r = data;
+	const uint64_t since = mach_absolute_time();
+	uint64_t limit;
+	nanoseconds_to_absolutetime((uint64_t)MIN(r->wait_ms, 5000u) * NSEC_PER_MSEC, &limit);
+	for (;;) {
+		lck_mtx_lock(&iris_lock);
+		error = dec_out_locked(r, pid);
+		lck_mtx_unlock(&iris_lock);
+		if (error != -1) {
+			return error;
+		}
+		if (mach_absolute_time() - since >= limit) {
+			return ETIMEDOUT;
+		}
+		iris_sleep_us(250);
+	}
+}
+
 static int
 movie_ioctl(u_long cmd, void *data, pid_t pid)
 {
@@ -4034,6 +4406,9 @@ iris_ioctl(__unused dev_t device, u_long cmd, caddr_t data, __unused int flags, 
 {
 	if (cmd == HAKIOS_IRIS_MOVIE_IN || cmd == HAKIOS_IRIS_MOVIE_OUT) {
 		return movie_ioctl(cmd, data, proc_pid(proc));
+	}
+	if (cmd == HAKIOS_IRIS_DEC_IN || cmd == HAKIOS_IRIS_DEC_OUT) {
+		return dec_surfaces_ioctl(cmd, data, proc_pid(proc));
 	}
 	if (cmd == HAKIOS_IRIS_MOVIE_CLOSE) {
 		int error = EINVAL;

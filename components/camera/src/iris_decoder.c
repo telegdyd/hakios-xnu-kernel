@@ -7,10 +7,15 @@
  * (e.g. > 4096 px, monochrome or 4:2:2/4:4:4 profiles, or a second concurrent session when Iris2 is
  * busy) fall back cleanly to Apple's software decoders (VCPHEVC / H264SW), and so does a session whose first access
  * unit Iris2 refuses.
+ *
+ * A movie's frames are decoded several at a time, straight into the IOSurfaces the player shows (HAKIOS_IRIS_DEC_SURFACES):
+ * one after the other, each copied out, 4K HDR took 25 ms a frame, and 60 a second leave 16.7. An HEIC's tiles, small and
+ * asked for one by one, take the simpler way.
  */
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreMedia/CoreMedia.h>
 #include <CoreVideo/CoreVideo.h>
+#include <IOSurface/IOSurfaceRef.h>
 #include <dispatch/dispatch.h>
 #include <dlfcn.h>
 #include <errno.h>
@@ -41,9 +46,10 @@
 #define VT_DECODE_ASYNC         (1u << 0) /* kVTDecodeFrame_EnableAsynchronousDecompression */
 #define VT_INFO_ASYNC           (1u << 0) /* kVTDecodeInfo_Asynchronous */
 #define VT_INFO_DROPPED         (1u << 1) /* kVTDecodeInfo_FrameDropped */
-#define IRIS_USE_SOFTWARE       1         /* iris_decode_one: hand this session to the software decoder */
+#define IRIS_USE_SOFTWARE       1         /* hand this session to the software decoder */
 #define MAX_SESSIONS            16
-#define PENDING_SLOTS           64
+#define FLIGHTS                 6         /* a movie's frames asked for and not handed on: four with Iris2, two on their way out */
+#define NO_PICTURE_NS           1000000000ull /* an access unit's, when nothing has come out for so long */
 
 typedef OSStatus (*create_fn)(const void *, CFAllocatorRef, void **);
 typedef OSStatus (*begin_fn)(void *, void *, CMVideoFormatDescriptionRef);
@@ -64,18 +70,29 @@ struct cm_vtable {
 	const void *derived;
 };
 
-struct pending_req {
-	uint64_t tag;
+/* A frame VideoToolbox asked a movie's session for. */
+struct flight {
+	uint64_t tag;           /* 0: a free place */
 	void *request;
-	bool used;
+	bool done;              /* it is known what became of it: */
+	CVPixelBufferRef picture; /* NULL: none came out of the access unit */
+	bool handed;            /* VideoToolbox has the answer, or is being given it */
+};
+
+/* A pixel buffer that Iris2 has, to put any of them in. */
+struct empty {
+	CVPixelBufferRef buffer; /* NULL: a free place */
+	uint32_t surface;
 };
 
 struct dec_session {
 	void *decoder;
+	uint64_t serial;        /* never the same again: what is queued for a session finds out whether it is still that one */
 	void *vt_session;
 	uint32_t codec;         /* HAKIOS_IRIS_CODEC_HEVC or HAKIOS_IRIS_CODEC_AVC */
 	bool is_tile;
 	bool hardware;
+	bool failed, closing;   /* a movie's: Iris2 gave up on the stream; VideoToolbox is done with the decoder */
 	bool sent_extradata;
 	int fd;
 	uint32_t iris_id;
@@ -89,8 +106,9 @@ struct dec_session {
 	uint8_t *au_buf;
 	size_t au_cap;
 	uint64_t next_tag;
-	struct pending_req pending[PENDING_SLOTS];
-	dispatch_queue_t emit_q;
+	struct flight flights[FLIGHTS];
+	struct empty empties[FLIGHTS + 1];
+	dispatch_queue_t emit_q; /* a movie's: takes the frames out, one after the other, and hands them to VideoToolbox */
 	uint64_t frames_decoded;
 };
 
@@ -109,7 +127,10 @@ static get_pb_pool_fn vt_get_pb_pool;
 static struct cm_vtable *hevc_vtable, *avc_vtable;
 static const void *sw_vtable;
 
+/* The sessions'. Never held while a movie's frame is decoded or handed over. */
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_landed = PTHREAD_COND_INITIALIZER; /* a flight's place is free again */
+static uint64_t g_serial;
 static struct dec_session g_sessions[MAX_SESSIONS];
 
 static void
@@ -125,58 +146,12 @@ say(const char *fmt, ...)
 	}
 }
 
-struct emit_job {
-	emit_fn fn;
-	void *vt_sess;
-	void *req;
-	OSStatus status;
-	uint32_t info_flags;
-	CVPixelBufferRef pb;
-	uint32_t iris_id;
-	bool log_first;
-};
-
 static _Thread_local bool g_on_emit_q;
-
-static void
-run_emit_job(void *ctx)
-{
-	struct emit_job *j = (struct emit_job *)ctx;
-	g_on_emit_q = true;
-	OSStatus est = j->fn(j->vt_sess, j->req, j->status, j->info_flags, j->pb);
-	g_on_emit_q = false;
-	if (j->pb) {
-		CFRelease(j->pb);
-	}
-	if (j->log_first || est != noErr) {
-		say("hakios: irisdec: session %u async emit -> %d\n", j->iris_id, (int)est);
-	}
-	free(j);
-}
 
 static void
 noop_sync(void *ctx)
 {
 	(void)ctx;
-}
-
-static void
-enqueue_frame_emit(struct dec_session *s, void *req, OSStatus st, CVPixelBufferRef pb, bool log_first)
-{
-	struct emit_job *j = malloc(sizeof(*j));
-	if (!j) {
-		if (pb) CFRelease(pb);
-		return;
-	}
-	j->fn = vt_emit_frame;
-	j->vt_sess = s->vt_session;
-	j->req = req;
-	j->status = st;
-	j->info_flags = 0;
-	j->pb = pb;
-	j->iris_id = s->iris_id;
-	j->log_first = log_first;
-	dispatch_async_f(s->emit_q, j, run_emit_job);
 }
 
 static struct dec_session *
@@ -205,6 +180,7 @@ alloc_session(void *decoder, uint32_t codec)
 	if (s) {
 		memset(s, 0, sizeof(*s));
 		s->decoder = decoder;
+		s->serial = ++g_serial;
 		s->codec = codec;
 		s->fd = -1;
 	}
@@ -226,25 +202,35 @@ close_iris(struct dec_session *s)
 	s->hardware = false;
 }
 
+/* With g_lock held; it is let go meanwhile. */
 static void
 free_session(struct dec_session *s)
 {
-	if (!s) {
-		return;
+	/* (what is queued comes to its end at once: frames that nobody took are answered as dropped) */
+	s->closing = true;
+	pthread_cond_broadcast(&g_landed);
+	pthread_mutex_unlock(&g_lock);
+	if (s->emit_q && !g_on_emit_q) {
+		dispatch_sync_f(s->emit_q, NULL, noop_sync);
+	}
+	for (unsigned i = 0; i < FLIGHTS; ++i) {
+		if (s->flights[i].tag && !s->flights[i].handed) {
+			(void)vt_emit_frame(s->vt_session, s->flights[i].request, noErr, VT_INFO_DROPPED, NULL);
+			if (s->flights[i].picture) CFRelease(s->flights[i].picture);
+		}
 	}
 	close_iris(s);
-	if (s->emit_q) {
-		if (!g_on_emit_q) {
-			dispatch_sync_f(s->emit_q, NULL, noop_sync);
-		}
-		dispatch_release(s->emit_q);
+	for (unsigned i = 0; i < FLIGHTS + 1; ++i) {
+		if (s->empties[i].buffer) CFRelease(s->empties[i].buffer);
 	}
+	if (s->emit_q) dispatch_release(s->emit_q);
 	if (s->fmt) CFRelease(s->fmt);
 	if (s->primaries) CFRelease(s->primaries);
 	if (s->transfer) CFRelease(s->transfer);
 	if (s->matrix) CFRelease(s->matrix);
 	free(s->extradata);
 	free(s->au_buf);
+	pthread_mutex_lock(&g_lock);
 	memset(s, 0, sizeof(*s));
 	s->fd = -1;
 }
@@ -382,6 +368,32 @@ iris_supports_stream(CMVideoFormatDescriptionRef fmt, uint32_t codec, char *why,
 	return true;
 }
 
+/*
+ * Pixel buffers whose memory Iris2 can write a movie's frames into: rows a multiple of 128 samples, and as many more of
+ * them below the picture as bring the luma's to a multiple of 32 (iris.h).
+ */
+static CFDictionaryRef
+movie_pixels(const struct dec_session *s, uint32_t w, uint32_t h)
+{
+	const bool ten = s->pixel_fmt == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange ||
+	    s->pixel_fmt == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange;
+	const uint32_t is[] = { s->pixel_fmt, w, h, ten ? 256u : 128u, ((h + 31u) & ~31u) - h };
+	const void *keys[] = { kCVPixelBufferPixelFormatTypeKey, kCVPixelBufferWidthKey, kCVPixelBufferHeightKey,
+	    kCVPixelBufferBytesPerRowAlignmentKey, kCVPixelBufferExtendedPixelsBottomKey, kCVPixelBufferIOSurfacePropertiesKey };
+	const void *vals[6];
+
+	for (unsigned i = 0; i < 5; i++) {
+		vals[i] = CFNumberCreate(NULL, kCFNumberSInt32Type, &is[i]);
+	}
+	vals[5] = CFDictionaryCreate(NULL, NULL, NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+	CFDictionaryRef attrs = CFDictionaryCreate(NULL, keys, vals, 6, &kCFTypeDictionaryKeyCallBacks,
+	    &kCFTypeDictionaryValueCallBacks);
+	for (unsigned i = 0; i < 6; i++) {
+		CFRelease(vals[i]);
+	}
+	return attrs;
+}
+
 static void
 configure_pixel_attrs(struct dec_session *s, CMVideoFormatDescriptionRef fmt)
 {
@@ -398,28 +410,11 @@ configure_pixel_attrs(struct dec_session *s, CMVideoFormatDescriptionRef fmt)
 	if (t) s->transfer = CFRetain(t);
 	if (m) s->matrix = CFRetain(m);
 	if (!s->is_tile && vt_set_pb_attrs && s->vt_session) {
-		CFNumberRef fmt_num = CFNumberCreate(NULL, kCFNumberSInt32Type, &s->pixel_fmt);
-		CFNumberRef w_num = CFNumberCreate(NULL, kCFNumberSInt32Type, &s->width);
-		CFNumberRef h_num = CFNumberCreate(NULL, kCFNumberSInt32Type, &s->height);
-		CFDictionaryRef empty = CFDictionaryCreate(NULL, NULL, NULL, 0,
-		    &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
-		const void *keys[] = {
-			kCVPixelBufferPixelFormatTypeKey,
-			kCVPixelBufferWidthKey,
-			kCVPixelBufferHeightKey,
-			kCVPixelBufferIOSurfacePropertiesKey,
-		};
-		const void *vals[] = { fmt_num, w_num, h_num, empty };
-		CFDictionaryRef attrs = CFDictionaryCreate(NULL, keys, vals, 4,
-		    &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+		CFDictionaryRef attrs = movie_pixels(s, s->width, s->height);
 		if (attrs) {
 			(void)vt_set_pb_attrs(s->vt_session, attrs);
 			CFRelease(attrs);
 		}
-		if (empty) CFRelease(empty);
-		if (h_num) CFRelease(h_num);
-		if (w_num) CFRelease(w_num);
-		if (fmt_num) CFRelease(fmt_num);
 	}
 }
 
@@ -435,7 +430,7 @@ fits_stream(const struct dec_session *s, OSType format)
 }
 
 static CVPixelBufferRef
-alloc_pixel_buffer(struct dec_session *s, uint32_t w, uint32_t h)
+alloc_pixel_buffer(const struct dec_session *s, uint32_t w, uint32_t h)
 {
 	CVPixelBufferRef pb = NULL;
 	if (!s->is_tile && vt_get_pb_pool && s->vt_session) {
@@ -450,15 +445,9 @@ alloc_pixel_buffer(struct dec_session *s, uint32_t w, uint32_t h)
 			pb = NULL;
 		}
 	}
-	CFDictionaryRef empty = CFDictionaryCreate(NULL, NULL, NULL, 0,
-	    &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
-	const void *k[] = { kCVPixelBufferIOSurfacePropertiesKey };
-	const void *v[] = { empty };
-	CFDictionaryRef attrs = CFDictionaryCreate(NULL, k, v, 1,
-	    &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+	CFDictionaryRef attrs = movie_pixels(s, w, h);
 	CVReturn cr = CVPixelBufferCreate(NULL, w, h, s->pixel_fmt, attrs, &pb);
-	CFRelease(attrs);
-	CFRelease(empty);
+	if (attrs) CFRelease(attrs);
 	if (cr != kCVReturnSuccess) {
 		return NULL;
 	}
@@ -469,9 +458,11 @@ attach:
 	return pb;
 }
 
-/* Convert length-prefixed AVCC/HVCC sample buffer to Annex B, optionally prepending extradata. */
+/* Convert length-prefixed AVCC/HVCC sample buffer to Annex B in *AU (of *CAP bytes, made larger), optionally prepending
+ * extradata. */
 static bool
-sample_to_annexb(struct dec_session *s, CMSampleBufferRef sample, bool prepend_extra, size_t *out_len)
+sample_to_annexb(const struct dec_session *s, CMSampleBufferRef sample, bool prepend_extra, uint8_t **au, size_t *cap,
+    size_t *out_len)
 {
 	CMBlockBufferRef bb = CMSampleBufferGetDataBuffer(sample);
 	if (!bb) {
@@ -484,15 +475,15 @@ sample_to_annexb(struct dec_session *s, CMSampleBufferRef sample, bool prepend_e
 	size_t extra = (prepend_extra && s->extradata) ? s->extradata_size : 0;
 	/* Worst-case expansion: 1-byte or 2-byte length prefixes expanded to 4-byte start codes */
 	size_t need = extra + src_len + 4096;
-	if (need > s->au_cap) {
-		uint8_t *nb = realloc(s->au_buf, need);
+	if (need > *cap) {
+		uint8_t *nb = realloc(*au, need);
 		if (!nb) {
 			return false;
 		}
-		s->au_buf = nb;
-		s->au_cap = need;
+		*au = nb;
+		*cap = need;
 	}
-	uint8_t *dst = s->au_buf;
+	uint8_t *dst = *au;
 	size_t dst_at = 0;
 	if (extra) {
 		memcpy(dst, s->extradata, extra);
@@ -517,16 +508,16 @@ sample_to_annexb(struct dec_session *s, CMSampleBufferRef sample, bool prepend_e
 		if (nlen == 0 || pos + nlen > src_len) {
 			break;
 		}
-		if (dst_at + 4 + nlen > s->au_cap) {
+		if (dst_at + 4 + nlen > *cap) {
 			size_t grow = dst_at + 4 + nlen + 4096;
-			uint8_t *nb = realloc(s->au_buf, grow);
+			uint8_t *nb = realloc(*au, grow);
 			if (!nb) {
 				free(tmp);
 				return false;
 			}
-			s->au_buf = nb;
-			s->au_cap = grow;
-			dst = s->au_buf;
+			*au = nb;
+			*cap = grow;
+			dst = nb;
 		}
 		dst[dst_at++] = 0; dst[dst_at++] = 0; dst[dst_at++] = 0; dst[dst_at++] = 1;
 		memcpy(dst + dst_at, tmp + pos, nlen);
@@ -539,28 +530,6 @@ sample_to_annexb(struct dec_session *s, CMSampleBufferRef sample, bool prepend_e
 	}
 	*out_len = dst_at;
 	return true;
-}
-
-static void *
-take_pending_req(struct dec_session *s, uint64_t tag)
-{
-	for (unsigned i = 0; i < PENDING_SLOTS; ++i) {
-		if (s->pending[i].used && s->pending[i].tag == tag) {
-			void *req = s->pending[i].request;
-			s->pending[i].used = false;
-			return req;
-		}
-	}
-	return NULL;
-}
-
-static void
-store_pending_req(struct dec_session *s, uint64_t tag, void *request)
-{
-	unsigned slot = (unsigned)(tag % PENDING_SLOTS);
-	s->pending[slot].tag = tag;
-	s->pending[slot].request = request;
-	s->pending[slot].used = true;
 }
 
 static bool
@@ -592,7 +561,7 @@ open_iris_session(struct dec_session *s, CMVideoFormatDescriptionRef fmt, bool i
 	op.codec = s->codec;
 	op.width = (uint32_t)dim.width;
 	op.height = (uint32_t)dim.height;
-	op.flags = HAKIOS_IRIS_DEC_DECODE_ORDER;
+	op.flags = HAKIOS_IRIS_DEC_DECODE_ORDER | (is_tile ? 0 : HAKIOS_IRIS_DEC_SURFACES);
 	/* Prepend parameter sets onto the first access unit rather than sending a header-only buffer at open. */
 	op.extradata = 0;
 	op.extradata_size = 0;
@@ -617,7 +586,8 @@ open_iris_session(struct dec_session *s, CMVideoFormatDescriptionRef fmt, bool i
 	s->fmt = (CMVideoFormatDescriptionRef)CFRetain(fmt);
 	s->sent_extradata = (op.out_width != 0);
 	if (!is_tile) {
-		s->emit_q = dispatch_queue_create("com.hakios.irisdec.emit", DISPATCH_QUEUE_SERIAL);
+		s->emit_q = dispatch_queue_create("com.hakios.irisdec.emit",
+		    dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
 	}
 	configure_pixel_attrs(s, fmt);
 	say("hakios: irisdec: session %u opened (%s %ux%u%s)\n",
@@ -631,20 +601,15 @@ iris_begin_common(void *dec, void *vt_session, CMVideoFormatDescriptionRef fmt, 
 {
 	pthread_mutex_lock(&g_lock);
 	struct dec_session *s = alloc_session(dec, codec);
+	pthread_mutex_unlock(&g_lock);
 	if (s) {
+		/* (nobody else's until it is open) */
 		s->vt_session = vt_session;
-		bool hw = open_iris_session(s, fmt, is_tile);
-		pthread_mutex_unlock(&g_lock);
-		if (hw) {
+		if (open_iris_session(s, fmt, is_tile)) {
 			return noErr;
 		}
-		if (codec == HAKIOS_IRIS_CODEC_AVC) {
-			return VT_ERR_NOT_AVAILABLE; /* VideoToolbox falls back to H264SW */
-		}
-		return is_tile ? sw_begin_tile(dec, vt_session, fmt) : sw_begin(dec, vt_session, fmt);
 	}
-	pthread_mutex_unlock(&g_lock);
-	return codec == HAKIOS_IRIS_CODEC_AVC ? VT_ERR_NOT_AVAILABLE :
+	return codec == HAKIOS_IRIS_CODEC_AVC ? VT_ERR_NOT_AVAILABLE : /* VideoToolbox falls back to H264SW */
 	    (is_tile ? sw_begin_tile(dec, vt_session, fmt) : sw_begin(dec, vt_session, fmt));
 }
 
@@ -677,60 +642,265 @@ is_usable_pb(const struct dec_session *s, CVPixelBufferRef pb, uint32_t w, uint3
 	       CVPixelBufferGetWidth(pb) >= w && CVPixelBufferGetHeight(pb) >= h;
 }
 
-/* Hand a frame (or a drop) to VideoToolbox now, after any frames still queued for earlier asynchronous requests. */
-static OSStatus
-emit_now(struct dec_session *s, emit_fn emit, void *req, uint32_t info, CVPixelBufferRef pb)
+/* ---- A movie's frames ---- */
+
+static struct flight *
+find_flight(struct dec_session *s, uint64_t tag)
 {
-	void *vt_sess = s->vt_session;
-	dispatch_queue_t q = s->emit_q;
-	pthread_mutex_unlock(&g_lock);
-	if (q && !g_on_emit_q) {
-		dispatch_sync_f(q, NULL, noop_sync);
+	for (unsigned i = 0; i < FLIGHTS; ++i) {
+		if (s->flights[i].tag == tag) {
+			return &s->flights[i];
+		}
 	}
-	OSStatus est = emit(vt_sess, req, noErr, info, pb);
+	return NULL;
+}
+
+/* A frame came out of Iris2: whose it is. The flights before it, which got none, will get none any more. */
+static void
+frame_landed(struct dec_session *s, const struct hakios_iris_dec_out *out)
+{
+	CVPixelBufferRef buffer = NULL;
+
+	for (unsigned i = 0; i < FLIGHTS + 1; ++i) {
+		if (s->empties[i].buffer && s->empties[i].surface == out->surface) {
+			buffer = s->empties[i].buffer;
+			s->empties[i].buffer = NULL;
+			break;
+		}
+	}
+	for (unsigned i = 0; i < FLIGHTS; ++i) {
+		struct flight *f = &s->flights[i];
+		if (f->tag && !f->done && f->tag <= out->timestamp) {
+			f->done = true;
+			if (f->tag == out->timestamp) {
+				f->picture = buffer;
+				buffer = NULL;
+			}
+		}
+	}
+	if (buffer) CFRelease(buffer);
+	if (++s->frames_decoded == 1) {
+		say("hakios: irisdec: session %u first frame decoded (%ux%u%s)\n", s->iris_id, out->width, out->height,
+		    out->copied ? ", copied into its surface" : "");
+	}
+}
+
+/* Takes frames out of Iris2 until TAG's is there, or it is known that none comes. With g_lock held; it is let go meanwhile. */
+static void
+await_frame(struct dec_session *s, uint64_t tag)
+{
+	const uint64_t since = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+	struct flight *f;
+
+	while ((f = find_flight(s, tag)) != NULL && !f->done) {
+		struct hakios_iris_dec_out out = { .session_id = s->iris_id, .wait_ms = 100 };
+		const int fd = s->fd;
+		if (s->failed || s->closing) {
+			f->done = true;
+			break;
+		}
+		pthread_mutex_unlock(&g_lock);
+		const int err = ioctl(fd, HAKIOS_IRIS_DEC_OUT, &out) == 0 ? 0 : errno;
+		pthread_mutex_lock(&g_lock);
+		if (err == 0) {
+			frame_landed(s, &out);
+		} else if (err == ETIMEDOUT) {
+			if (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - since > NO_PICTURE_NS && (f = find_flight(s, tag)) != NULL) {
+				f->done = true;
+			}
+		} else if (err != EINTR) {
+			say("hakios: irisdec: session %u DEC_OUT err=%d after %llu frames\n", s->iris_id, err,
+			    (unsigned long long)s->frames_decoded);
+			s->failed = true;
+		}
+	}
+}
+
+/* TAG's frame, or that there is none, to VideoToolbox. With g_lock held; it is let go meanwhile, and the session may be gone
+ * afterwards. */
+static OSStatus
+hand_over(struct dec_session *s, uint64_t tag)
+{
+	struct flight *at = find_flight(s, tag);
+	const struct flight f = *at;
+	void *vt_session = s->vt_session;
+	const uint64_t serial = s->serial;
+	const uint32_t id = s->iris_id;
+	const OSStatus st = !f.picture && s->failed && !s->closing ? VT_ERR_MALFUNCTION : noErr;
+
+	at->handed = true;
+	at->picture = NULL;
+	pthread_mutex_unlock(&g_lock);
+	const OSStatus est = vt_emit_frame(vt_session, f.request, st, f.picture || st != noErr ? 0 : VT_INFO_DROPPED, f.picture);
+	if (f.picture) CFRelease(f.picture);
+	if (est != noErr) {
+		say("hakios: irisdec: session %u emit -> %d\n", id, (int)est);
+	}
 	pthread_mutex_lock(&g_lock);
+	at = s->serial == serial ? find_flight(s, tag) : NULL;
+	if (at) {
+		memset(at, 0, sizeof(*at));
+		pthread_cond_broadcast(&g_landed);
+	}
 	return est;
 }
 
+struct emit_job {
+	struct dec_session *s;
+	uint64_t serial, tag;
+};
+
+static void
+run_emit_job(void *ctx)
+{
+	const struct emit_job j = *(struct emit_job *)ctx;
+
+	free(ctx);
+	g_on_emit_q = true;
+	pthread_mutex_lock(&g_lock);
+	if (j.s->serial == j.serial) {
+		await_frame(j.s, j.tag);
+		if (find_flight(j.s, j.tag)) {
+			(void)hand_over(j.s, j.tag);
+		}
+	}
+	pthread_mutex_unlock(&g_lock);
+	g_on_emit_q = false;
+}
+
 /*
- * Decodes one access unit on Iris2. A frame is handed to VideoToolbox before this returns unless the caller allowed
- * asynchronous decompression (an image decode never does: CMPhoto takes whatever was emitted when DecodeFrame returns,
- * and a frame emitted later came out black). Returns IRIS_USE_SOFTWARE when Iris2 cannot decode a session's first
- * access unit, or any tile of a picture (each is decoded on its own, and the camera's movie encoder takes Iris2 from a
- * decoder: a Live Photo's movie starts while Photos decodes its picture): the caller hands the session to the software
- * decoder, which decodes this access unit and the rest.
+ * One access unit of a movie to Iris2. A caller that allowed asynchronous decompression has it back at once, or as soon as
+ * fewer than FLIGHTS are under way, and emit_q hands the frame over; any other gets the frame before this returns (an image
+ * decode: CMPhoto takes whatever was emitted when DecodeFrame returns, and a frame emitted later came out black). A
+ * session's first frame is waited for here either way: IRIS_USE_SOFTWARE when Iris2 cannot decode it. With g_lock held.
  */
 static OSStatus
-iris_decode_one(struct dec_session *s, void *request, CMSampleBufferRef sample,
-    bool is_tile, CVPixelBufferRef dst_pb, uint32_t decode_flags, uint32_t *info_flags)
+decode_movie_frame(struct dec_session *s, void *request, CMSampleBufferRef sample, uint32_t decode_flags, uint32_t *info_flags)
+{
+	const bool async = (decode_flags & VT_DECODE_ASYNC) != 0, first = s->frames_decoded == 0;
+	unsigned busy, waiting, have;
+
+	if (info_flags) {
+		*info_flags = 0;
+	}
+	for (;;) {
+		busy = waiting = 0;
+		for (unsigned i = 0; i < FLIGHTS; ++i) {
+			busy += s->flights[i].tag != 0;
+			waiting += s->flights[i].tag != 0 && !s->flights[i].done;
+		}
+		/* (on emit_q itself, from a frame's callback, nothing would land while this waited) */
+		if (busy == 0 || (busy < FLIGHTS && (g_on_emit_q || (async && !first))) || s->failed || s->closing) {
+			break;
+		}
+		if (g_on_emit_q) {
+			return VT_ERR_MALFUNCTION;
+		}
+		pthread_cond_wait(&g_landed, &g_lock);
+	}
+	if (s->failed || s->closing) {
+		return VT_ERR_MALFUNCTION;
+	}
+
+	/* Iris2 puts a frame in any surface it has: as many as there are frames to come */
+	have = 0;
+	struct empty *place = NULL;
+	for (unsigned i = 0; i < FLIGHTS + 1; ++i) {
+		have += s->empties[i].buffer != NULL;
+		place = s->empties[i].buffer ? place : &s->empties[i];
+	}
+	const uint64_t tag = ++s->next_tag;
+	struct flight *f = find_flight(s, 0);
+	*f = (struct flight){ .tag = tag, .request = request };
+	uint8_t *au = s->au_buf;
+	size_t cap = s->au_cap, au_len = 0;
+	s->au_buf = NULL;
+	s->au_cap = 0;
+	const bool headers = !s->sent_extradata;
+	struct hakios_iris_dec_in in = { .session_id = s->iris_id, .timestamp = tag };
+	const int fd = s->fd;
+	pthread_mutex_unlock(&g_lock);
+
+	OSStatus st = noErr;
+	CVPixelBufferRef buffer = have > waiting ? NULL : alloc_pixel_buffer(s, s->width, s->height);
+	IOSurfaceRef surface = buffer ? CVPixelBufferGetIOSurface(buffer) : NULL;
+	if ((have <= waiting && !surface) || !sample_to_annexb(s, sample, headers, &au, &cap, &au_len)) {
+		st = VT_ERR_MALFUNCTION;
+	}
+	in.surface = surface ? IOSurfaceGetID(surface) : 0;
+	in.input = (uintptr_t)au;
+	in.input_size = (uint32_t)au_len;
+	if (st == noErr && surface) {
+		/* (known here before a frame can come out in it) */
+		pthread_mutex_lock(&g_lock);
+		*place = (struct empty){ .buffer = buffer, .surface = in.surface };
+		buffer = NULL;
+		pthread_mutex_unlock(&g_lock);
+	}
+	if (st == noErr && ioctl(fd, HAKIOS_IRIS_DEC_IN, &in) != 0) {
+		say("hakios: irisdec: session %u DEC_IN err=%d au=%zu\n", s->iris_id, errno, au_len);
+		st = VT_ERR_MALFUNCTION;
+	}
+	if (buffer) CFRelease(buffer);
+
+	pthread_mutex_lock(&g_lock);
+	free(s->au_buf);
+	s->au_buf = au;
+	s->au_cap = cap;
+	if (st != noErr) {
+		s->failed = s->failed || in.input_size != 0;    /* (an access unit without anything in it fails alone) */
+		memset(f, 0, sizeof(*f));
+		pthread_cond_broadcast(&g_landed);
+		return first ? IRIS_USE_SOFTWARE : st;
+	}
+	s->sent_extradata = true;
+	if (!async || first) {
+		await_frame(s, tag);
+		if (first && !f->picture && (s->failed || !async)) {
+			memset(f, 0, sizeof(*f));
+			return IRIS_USE_SOFTWARE;
+		}
+	}
+	if (!async) {
+		(void)hand_over(s, tag);
+		return noErr;
+	}
+	struct emit_job *j = malloc(sizeof(*j));
+	if (!j) {
+		await_frame(s, tag);
+		(void)hand_over(s, tag);
+		return noErr;
+	}
+	*j = (struct emit_job){ .s = s, .serial = s->serial, .tag = tag };
+	dispatch_async_f(s->emit_q, j, run_emit_job);
+	if (info_flags) {
+		*info_flags = VT_INFO_ASYNC;
+	}
+	return noErr;
+}
+
+/* ---- A picture's tiles ---- */
+
+/*
+ * One tile, decoded and handed to VideoToolbox before this returns. IRIS_USE_SOFTWARE when Iris2 cannot decode it, whichever
+ * it is of its picture (each is decoded on its own, and the camera's movie encoder takes Iris2 from a decoder: a Live Photo's
+ * movie starts while Photos decodes its picture): the caller hands the session to the software decoder, which decodes this
+ * one and the rest. With g_lock held.
+ */
+static OSStatus
+decode_tile(struct dec_session *s, void *request, CMSampleBufferRef sample, CVPixelBufferRef dst_pb, uint32_t *info_flags)
 {
 	if (info_flags) {
 		*info_flags = 0;
 	}
-	bool sync = is_tile || !s->emit_q || !(decode_flags & VT_DECODE_ASYNC);
 	size_t au_len = 0;
-	if (!sample_to_annexb(s, sample, !s->sent_extradata, &au_len)) {
+	if (!sample_to_annexb(s, sample, !s->sent_extradata, &s->au_buf, &s->au_cap, &au_len)) {
 		return s->frames_decoded == 0 ? IRIS_USE_SOFTWARE : VT_ERR_MALFUNCTION;
 	}
-
-	uint64_t tag = ++s->next_tag;
-	store_pending_req(s, tag, request);
-
-	CVPixelBufferRef pb = NULL;
-	bool own_pb = false;
-	if (dst_pb && is_usable_pb(s, dst_pb, s->width, s->height)) {
-		pb = dst_pb;
-	} else {
-		pb = alloc_pixel_buffer(s, s->width, s->height);
-		own_pb = true;
-	}
-	if (!pb) {
-		(void)take_pending_req(s, tag);
-		return VT_ERR_MALFUNCTION;
-	}
-	if (CVPixelBufferLockBaseAddress(pb, 0) != kCVReturnSuccess) {
-		(void)take_pending_req(s, tag);
-		if (own_pb) CFRelease(pb);
+	const bool own_pb = !dst_pb || !is_usable_pb(s, dst_pb, s->width, s->height);
+	CVPixelBufferRef pb = own_pb ? alloc_pixel_buffer(s, s->width, s->height) : dst_pb;
+	if (!pb || CVPixelBufferLockBaseAddress(pb, 0) != kCVReturnSuccess) {
+		if (own_pb && pb) CFRelease(pb);
 		return VT_ERR_MALFUNCTION;
 	}
 	struct hakios_iris_dec_frame fr;
@@ -738,115 +908,42 @@ iris_decode_one(struct dec_session *s, void *request, CMSampleBufferRef sample,
 	fr.session_id = s->iris_id;
 	fr.input = (uintptr_t)s->au_buf;
 	fr.input_size = (uint32_t)au_len;
-	fr.timestamp = tag;
+	fr.timestamp = ++s->next_tag;
 	fr.output_y = (uintptr_t)CVPixelBufferGetBaseAddressOfPlane(pb, 0);
 	fr.output_uv = (uintptr_t)CVPixelBufferGetBaseAddressOfPlane(pb, 1);
 	fr.output_stride_y = (uint32_t)CVPixelBufferGetBytesPerRowOfPlane(pb, 0);
 	fr.output_stride_uv = (uint32_t)CVPixelBufferGetBytesPerRowOfPlane(pb, 1);
 	fr.output_max_height = (uint32_t)CVPixelBufferGetHeight(pb);
 
-	int rc = ioctl(s->fd, HAKIOS_IRIS_DEC_FRAME, &fr);
-	int io_err = rc != 0 ? errno : 0;
+	const int fd = s->fd;
+	pthread_mutex_unlock(&g_lock);
+	const int io_err = ioctl(fd, HAKIOS_IRIS_DEC_FRAME, &fr) != 0 ? errno : 0;
 	CVPixelBufferUnlockBaseAddress(pb, 0);
-	if (rc != 0) {
-		say("hakios: irisdec: session %u DEC_FRAME err=%d au=%zu\n", s->iris_id, io_err, au_len);
-		(void)take_pending_req(s, tag);
+	pthread_mutex_lock(&g_lock);
+	const bool frame = io_err == 0 && (fr.out_flags & HAKIOS_IRIS_DEC_OUT_FRAME) != 0;
+	if (!frame) {
+		say("hakios: irisdec: session %u: no picture from a tile (err=%d au=%zu us=%llu)\n", s->iris_id, io_err, au_len,
+		    (unsigned long long)fr.elapsed_us);
+	}
+	if (io_err != 0 || (!frame && s->frames_decoded == 0)) {
 		if (own_pb) CFRelease(pb);
-		return is_tile || s->frames_decoded == 0 ? IRIS_USE_SOFTWARE : VT_ERR_MALFUNCTION;
+		return IRIS_USE_SOFTWARE;
 	}
 	s->sent_extradata = true;
-
-	emit_fn emit = is_tile ? vt_emit_tile : vt_emit_frame;
-	uint32_t iris_id = s->iris_id;
-	bool emitted_self = false;
-	if (fr.out_flags & HAKIOS_IRIS_DEC_OUT_FRAME) {
-		void *emit_req = take_pending_req(s, fr.out_timestamp);
-		if (!emit_req) {
-			emit_req = request;
-		}
-		s->frames_decoded++;
-		uint64_t fnum = s->frames_decoded;
-		uint64_t out_ts = fr.out_timestamp;
-		if (fnum == 1) {
-			say("hakios: irisdec: session %u first %s decoded (%ux%u, %llu us, ts=%llu, own_pb=%d%s)\n",
-			    iris_id, is_tile ? "tile" : "frame", fr.out_width, fr.out_height,
-			    (unsigned long long)fr.elapsed_us, (unsigned long long)out_ts, own_pb ? 1 : 0,
-			    sync ? "" : ", async");
-		}
-		bool more = (fr.out_flags & HAKIOS_IRIS_DEC_OUT_MORE) != 0;
-		if (sync) {
-			if (emit_req == request) {
-				emitted_self = true;
-			}
-			OSStatus est = emit_now(s, emit, emit_req, 0, pb);
-			if (own_pb) CFRelease(pb);
-			if (est != noErr && fnum <= 2) {
-				say("hakios: irisdec: session %u emit(%s) -> %d\n",
-				    iris_id, is_tile ? "tile" : "frame", (int)est);
-			}
-		} else {
-			if (!own_pb) CFRetain(pb);
-			enqueue_frame_emit(s, emit_req, noErr, pb, fnum == 1);
-		}
-		/* Drain any additional queued frames ready right now */
-		while (more && s->hardware && s->fd >= 0) {
-			CVPixelBufferRef pb2 = alloc_pixel_buffer(s, s->width, s->height);
-			if (!pb2 || CVPixelBufferLockBaseAddress(pb2, 0) != kCVReturnSuccess) {
-				if (pb2) CFRelease(pb2);
-				break;
-			}
-			memset(&fr, 0, sizeof(fr));
-			fr.session_id = s->iris_id;
-			fr.output_y = (uintptr_t)CVPixelBufferGetBaseAddressOfPlane(pb2, 0);
-			fr.output_uv = (uintptr_t)CVPixelBufferGetBaseAddressOfPlane(pb2, 1);
-			fr.output_stride_y = (uint32_t)CVPixelBufferGetBytesPerRowOfPlane(pb2, 0);
-			fr.output_stride_uv = (uint32_t)CVPixelBufferGetBytesPerRowOfPlane(pb2, 1);
-			fr.output_max_height = (uint32_t)CVPixelBufferGetHeight(pb2);
-			rc = ioctl(s->fd, HAKIOS_IRIS_DEC_FRAME, &fr);
-			CVPixelBufferUnlockBaseAddress(pb2, 0);
-			if (rc != 0 || !(fr.out_flags & HAKIOS_IRIS_DEC_OUT_FRAME)) {
-				CFRelease(pb2);
-				break;
-			}
-			void *er2 = take_pending_req(s, fr.out_timestamp);
-			s->frames_decoded++;
-			more = (fr.out_flags & HAKIOS_IRIS_DEC_OUT_MORE) != 0;
-			if (er2) {
-				if (sync) {
-					if (er2 == request) {
-						emitted_self = true;
-					}
-					(void)emit_now(s, emit, er2, 0, pb2);
-					CFRelease(pb2);
-				} else {
-					enqueue_frame_emit(s, er2, noErr, pb2, false);
-				}
-			} else {
-				CFRelease(pb2);
-			}
-		}
-	} else {
-		if (is_tile && s->frames_decoded == 0) {
-			say("hakios: irisdec: session %u tile no-frame au=%zu us=%llu head=%02x%02x%02x%02x%02x%02x\n",
-			    s->iris_id, au_len, (unsigned long long)fr.elapsed_us,
-			    au_len > 0 ? s->au_buf[0] : 0, au_len > 1 ? s->au_buf[1] : 0,
-			    au_len > 2 ? s->au_buf[2] : 0, au_len > 3 ? s->au_buf[3] : 0,
-			    au_len > 4 ? s->au_buf[4] : 0, au_len > 5 ? s->au_buf[5] : 0);
-		}
-		if (own_pb) CFRelease(pb);
-		if (sync && s->frames_decoded == 0) {
-			(void)take_pending_req(s, tag);
-			return IRIS_USE_SOFTWARE;
-		}
+	if (frame && ++s->frames_decoded == 1) {
+		say("hakios: irisdec: session %u first tile decoded (%ux%u, %llu us, own_pb=%d)\n", s->iris_id, fr.out_width,
+		    fr.out_height, (unsigned long long)fr.elapsed_us, own_pb);
 	}
-	if (!emitted_self && sync) {
-		/* A synchronous request gets its answer now: no picture came out of this access unit. */
-		if (take_pending_req(s, tag)) {
-			(void)emit_now(s, emit, request, VT_INFO_DROPPED, NULL);
-		}
-	} else if (info_flags && !emitted_self) {
-		*info_flags = VT_INFO_ASYNC;
+	void *vt_session = s->vt_session;
+	const uint32_t id = s->iris_id;
+	const uint64_t count = s->frames_decoded;
+	pthread_mutex_unlock(&g_lock);
+	const OSStatus est = vt_emit_tile(vt_session, request, noErr, frame ? 0 : VT_INFO_DROPPED, frame ? pb : NULL);
+	if (own_pb) CFRelease(pb);
+	if (est != noErr && count <= 2) {
+		say("hakios: irisdec: session %u emit(tile) -> %d\n", id, (int)est);
 	}
+	pthread_mutex_lock(&g_lock);
 	return noErr;
 }
 
@@ -861,8 +958,8 @@ iris_give_to_software(struct dec_session *s)
 	    (unsigned long long)s->frames_decoded + 1);
 	CMVideoFormatDescriptionRef fmt = s->fmt;
 	s->fmt = NULL;
-	close_iris(s);
 	pthread_mutex_unlock(&g_lock);
+	close_iris(s);
 	return fmt;
 }
 
@@ -875,7 +972,8 @@ iris_decode_frame(void *dec, void *request, CMSampleBufferRef sample, uint32_t d
 		pthread_mutex_unlock(&g_lock);
 		return sw_decode(dec, request, sample, decode_flags, info_flags);
 	}
-	OSStatus st = iris_decode_one(s, request, sample, s->is_tile, NULL, decode_flags, info_flags);
+	OSStatus st = s->is_tile ? decode_tile(s, request, sample, NULL, info_flags) :
+	    decode_movie_frame(s, request, sample, decode_flags, info_flags);
 	if (st == IRIS_USE_SOFTWARE && s->codec == HAKIOS_IRIS_CODEC_AVC) {
 		st = VT_ERR_MALFUNCTION; /* the instance is VCPHEVC's: H.264 cannot change decoder within a session */
 	}
@@ -901,7 +999,7 @@ iris_decode_tile(void *dec, void *request, CMSampleBufferRef sample,
 		pthread_mutex_unlock(&g_lock);
 		return sw_decode_tile(dec, request, sample, a3, a4, dst_pb, tile_dims, decode_flags, info_flags);
 	}
-	OSStatus st = iris_decode_one(s, request, sample, true, dst_pb, decode_flags, info_flags);
+	OSStatus st = s->is_tile ? decode_tile(s, request, sample, dst_pb, info_flags) : IRIS_USE_SOFTWARE;
 	if (st != IRIS_USE_SOFTWARE) {
 		pthread_mutex_unlock(&g_lock);
 		return st;
@@ -914,7 +1012,7 @@ iris_decode_tile(void *dec, void *request, CMSampleBufferRef sample,
 }
 
 /*
- * "Hand over the frames held back": none is, each has gone to emit_q by the time its decode call returns, and VideoToolbox
+ * "Hand over the frames held back": none is, each is emit_q's by the time its decode call returns, and VideoToolbox
  * waits for those itself. Never wait for emit_q here or in anything else VideoToolbox asks the decoder: the emission in it
  * waits for the pixel transfers of earlier frames, and their callbacks ask the decoder. (Until 2026-12-23 this waited, and
  * was in slot 3, CopySupportedPropertyDictionary: one movie in some thirty stopped after its first frame for good, its
@@ -1070,6 +1168,56 @@ iris_avc_create(const void *spec, CFAllocatorRef alloc, void **out)
 	return iris_create_common(spec, alloc, out, false);
 }
 
+/*
+ * CoreVideo's descriptions of the pixel formats, by format: the dictionary DESCRIBE looks in first, found by how it loads
+ * it (adrp, ldr).
+ */
+typedef CFDictionaryRef (*describe_fn)(OSType);
+static CFMutableDictionaryRef
+format_table(describe_fn describe)
+{
+	const uint32_t *at = (const uint32_t *)((uintptr_t)describe & 0x0000000fffffffffull);
+
+	for (unsigned i = 0; i < 16; i++) {
+		const uint32_t load = at[i + 1];
+		if ((at[i] & 0x9f000000u) != 0x90000000u || (load & 0xffc00000u) != 0xf9400000u ||
+		    ((load >> 5) & 31u) != (at[i] & 31u)) {
+			continue;
+		}
+		const int64_t pages = (int64_t)((((uint64_t)(at[i] >> 5) & 0x7ffffu) << 2 | ((at[i] >> 29) & 3u)) << 43) >> 43;
+		const uintptr_t page = ((uintptr_t)(at + i) & ~(uintptr_t)4095) + (uintptr_t)(pages * 4096);
+		return *(CFMutableDictionaryRef *)(page + ((load >> 10) & 0xfffu) * 8u);
+	}
+	return NULL;
+}
+
+/*
+ * What an HDR movie decodes to, CoreAnimation draws here as it is. CoreVideo's description of the format does not say so
+ * (the iPhones' decoders give compressed ones instead), and VideoToolbox made a BGRA picture of eight bits of every frame
+ * for a player that asked for pixel buffers CoreAnimation can show. A description registered for a format that has one is
+ * not taken: the entry itself is replaced.
+ */
+static void
+shown_by_coreanimation(OSType format)
+{
+	describe_fn describe = (describe_fn)dlsym(RTLD_DEFAULT, "CVPixelFormatDescriptionGetDescriptionWithPixelFormatType");
+	CFDictionaryRef is = describe ? describe(format) : NULL;
+	CFMutableDictionaryRef table = is ? format_table(describe) : NULL;
+
+	if (!table || CFGetTypeID(table) != CFDictionaryGetTypeID() ||
+	    CFDictionaryGetValue(table, (const void *)(uintptr_t)format) != is) {
+		say("hakios: irisdec: CoreVideo's description of %#x not found: HDR frames are converted\n", format);
+		return;
+	}
+	CFMutableDictionaryRef made = CFDictionaryCreateMutableCopy(NULL, 0, is);
+	if (made) {
+		CFDictionarySetValue(made, CFSTR("IOSurfaceCoreAnimationCompatibility"), kCFBooleanTrue);
+		CFRetain(is);   /* (whoever has it already keeps it) */
+		CFDictionarySetValue(table, (const void *)(uintptr_t)format, made);
+		CFRelease(made);
+	}
+}
+
 __attribute__((constructor))
 static void
 iris_decoder_init(void)
@@ -1077,6 +1225,8 @@ iris_decoder_init(void)
 	if (access(HAKIOS_IRIS_DEVICE, F_OK) != 0) {
 		return;
 	}
+	shown_by_coreanimation(kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange);
+	shown_by_coreanimation(kCVPixelFormatType_420YpCbCr10BiPlanarFullRange);
 	void *vt = dlopen("/System/Library/Frameworks/VideoToolbox.framework/VideoToolbox", RTLD_NOW | RTLD_GLOBAL);
 	void *vcp = dlopen("/System/Library/VideoCodecs/VCPHEVC.videocodec", RTLD_NOW | RTLD_LOCAL);
 	if (!vt || !vcp) {

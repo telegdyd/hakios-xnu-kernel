@@ -150,6 +150,9 @@ public:
 	uint32_t                        readDrawn;      /* ... as it was when the processors last read them from memory (MiniIOSurfaceForProcessors) */
 	char                            maker[17];      /* the program that made the surface (BoardGPU.cpp's account of cache pushes) */
 	uint32_t                        cpuSynced;      /* ...the one a lock last waited for and took out of the processor's cache */
+	/* a device's writes past the caches (hakios_surface_device_wrote()): how many, as many as the processors have since
+	 * read from memory, and the seed when no processor's writes were left in a cache (0: never looked) */
+	uint32_t                        deviceWrote, deviceRead, deviceSeed;
 	/*
 	 * The display's driver is copying the pixels to the panel (MiniIOMobileFramebuffer show()): a submission that has the
 	 * GPU draw into them waits until it is done (BoardGPU.cpp submit). The window server draws its next frame into the

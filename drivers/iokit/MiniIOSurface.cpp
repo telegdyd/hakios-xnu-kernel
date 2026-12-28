@@ -1372,6 +1372,9 @@ static_assert(sizeof(struct hakios_surface_view) == 48, "surface_view.h");
 extern "C" void * hakios_surface_hold(uint32_t sid, struct hakios_surface_view * view);
 extern "C" void hakios_surface_drop(void * surface);
 extern "C" bool hakios_surface_alone(void * surface);
+extern "C" uint64_t hakios_surface_room(void * surface, const uint8_t * at);
+extern "C" void hakios_surface_device_takes(void * surface);
+extern "C" void hakios_surface_device_wrote(void * surface);
 
 extern "C" void *
 hakios_surface_hold(uint32_t sid, struct hakios_surface_view * view)
@@ -1413,6 +1416,43 @@ hakios_surface_alone(void * surface)
 	const bool alone = ((MiniIOSurface *) surface)->holders == 1;
 	IOLockUnlock(gSurfaceLock);
 	return alone;
+}
+
+extern "C" uint64_t
+hakios_surface_room(void * surface, const uint8_t * at)
+{
+	const MiniIOSurface * s = (const MiniIOSurface *) surface;
+
+	return s->kpixels != NULL && at >= s->kpixels && at < s->kpixels + s->info.allocSize ?
+	    (uint64_t) (s->kpixels + s->info.allocSize - at) : 0;
+}
+
+/* (a lock to write moves the seed, as it is taken and as it is given back: the same seed, nothing written since) */
+extern "C" void
+hakios_surface_device_takes(void * surface)
+{
+	MiniIOSurface * s = (MiniIOSurface *) surface;
+	const uint32_t seed = s->shared()->seed;
+
+	if (s->kpixels != NULL && (s->deviceSeed == 0 || s->deviceSeed != seed)) {
+		surfaceMemoryWriteBack(s->kpixels, (vm_size_t) s->info.allocSize);
+		s->deviceSeed = seed;
+	}
+}
+
+extern "C" void
+hakios_surface_device_wrote(void * surface)
+{
+	MiniIOSurface * s = (MiniIOSurface *) surface;
+
+	IOLockLock(gSurfaceLock);
+	s->deviceWrote++;
+	const bool same = s->deviceSeed == s->shared()->seed;
+	s->shared()->seed++;
+	if (same) {
+		s->deviceSeed = s->shared()->seed;
+	}
+	IOLockUnlock(gSurfaceLock);
 }
 
 MiniIOSurface *
@@ -3418,17 +3458,19 @@ IOSurfaceRootUserClient::lockCommon(uint32_t sid, uint32_t options, user_addr_t 
  * from the surface while backboardd's GPU work for it was still running -- the passes done by then in the JPEG, the
  * later ones not: Settings' card in the switcher without its title and account cell (29.11), and more often the
  * busier the GPU. The surface's own `drawn` is the submission (BoardGPU.cpp, as the display's driver waits for it).
+ * What a device wrote past the caches (the video decoder) is there already: it is only read from memory.
  */
 static void
 surfaceSyncWithGPU(MiniIOSurface * s)
 {
-	const uint32_t fence = s->drawn;
+	const uint32_t fence = s->drawn, device = s->deviceWrote;
+	const bool drawn = fence != 0 && fence != s->cpuSynced;
 
-	if (fence == 0 || fence == s->cpuSynced) {
+	if (!drawn && device == s->deviceRead) {
 		return;
 	}
 	OSIncrementAtomic64((volatile SInt64 *) &gSurfaceLockSyncs);
-	if (!MiniIOSurfaceDrawn(s, 0)) {
+	if (drawn && !MiniIOSurfaceDrawn(s, 0)) {
 		const uint64_t began = mach_absolute_time();
 		uint64_t ns;
 
@@ -3444,6 +3486,7 @@ surfaceSyncWithGPU(MiniIOSurface * s)
 		surfaceMemoryWriteBack(s->kpixels, (vm_size_t) s->info.allocSize);
 	}
 	s->cpuSynced = fence;
+	s->deviceRead = device;
 }
 
 IOReturn

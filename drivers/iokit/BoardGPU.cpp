@@ -539,11 +539,13 @@ MiniIOSurfaceDrawn(MiniIOSurface * surface, uint64_t milliseconds)
 void
 MiniIOSurfaceForProcessors(MiniIOSurface * surface)
 {
-	uint32_t drawn = surface->drawn;
+	uint32_t drawn = surface->drawn, device = surface->deviceWrote;
 
-	if (drawn != 0 && drawn != surface->readDrawn && surface->kpixels != NULL && surface->info.allocSize != 0) {
+	if (((drawn != 0 && drawn != surface->readDrawn) || device != surface->deviceRead) && surface->kpixels != NULL &&
+	    surface->info.allocSize != 0) {
 		flush_dcache64((addr64_t) (uintptr_t) surface->kpixels, surface->info.allocSize, FALSE);
 		surface->readDrawn = drawn;
+		surface->deviceRead = device;
 	}
 }
 
