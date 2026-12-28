@@ -7177,6 +7177,10 @@ hakios_camera_device_create(CFAllocatorRef allocator, CFDictionaryRef options, C
 	for (CFIndex i = 0; i < 3; i++) {
 		all_streams[i] = i < stream_count ? stream[i] : NULL;
 	}
+	/* (the main lens is a new group's primary, and named only when it is to be another: not the last device's, which may have been
+	 * let go at 0.5x) */
+	dual_primary = 0;
+	__atomic_store_n(&dual_selected, 0, __ATOMIC_RELEASE);
 	pthread_mutex_unlock(&run_lock);
 	d->supported = supported(device_props, sizeof(device_props) / sizeof(device_props[0]));
 	for (CFIndex i = 0; i < stream_count; i++) {
