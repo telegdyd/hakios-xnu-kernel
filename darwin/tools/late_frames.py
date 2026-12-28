@@ -22,7 +22,7 @@ TICKS = 24000.0                 # mach_absolute_time() a millisecond
 GPU = 19200.0                   # the GPU's counter a millisecond
 PAUSE = 40.0
 TICK = 3335                     # the line at which INTF_FRAME_COUNT ticks; a new picture is taken at 2415, where the lines begin
-FRAME = struct.Struct('<8I7Q')
+FRAME = struct.Struct('<8I8Q')
 WORK = struct.Struct('<2I5Q16s')
 
 
@@ -32,7 +32,7 @@ def frames_of(path):
     for i in range(0, len(d) // FRAME.size * FRAME.size, FRAME.size):
         v = FRAME.unpack_from(d, i)
         f = dict(id=v[0], refresh=v[1], line=v[2], layers=v[3], drawn=v[4:8], due=v[8], told=v[9], begun=v[10], came=v[11],
-                 taken=v[12], ready=v[13], flipped=v[14])
+                 taken=v[12], ready=v[13], flipped=v[14], wanted=v[15])
         if f['id'] and f['begun'] and f['came'] and f['flipped']:
             f['refresh'] += f['line'] < TICK        # (the refresh it was told in, from one picture taken to the next)
             out.append(f)

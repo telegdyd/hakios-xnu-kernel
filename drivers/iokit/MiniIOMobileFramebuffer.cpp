@@ -102,6 +102,7 @@ enum {
 #define SWAP_LAYERS_CLEARED     0x108
 #define SWAP26_SIZE             0x588                   /* Darwin 26's request ... */
 #define SWAP26_SHIFT            0x48                    /* ... with these fields that much further on */
+#define SWAP26_WANTED           0                       /* ... and first when it should be seen (IOMobileFramebufferSwapSetTimestamps, 1) */
 #define SWAP_LAYERS             4
 
 #define kFBGammaSize            3084                    /* SetGammaTable / GetGammaTable: 3 x 257 words */
@@ -419,7 +420,7 @@ SYSCTL_QUAD(_kern_hakios, OID_AUTO, fb_frame_last, CTLFLAG_RD | CTLFLAG_LOCKED, 
 #define FRAME_BEGUN             64u
 uint32_t hakios_frame_times;
 static uint64_t gVSyncDue, gVSyncTold;
-static struct { uint32_t id; uint64_t begun, due, told, came; } gFrameBegun[FRAME_BEGUN];
+static struct { uint32_t id; uint64_t begun, due, told, came, wanted; } gFrameBegun[FRAME_BEGUN];
 static struct frame_times_frame * gFrameTimesFrames;
 static struct frame_times_work * gFrameTimesWork;
 static uint32_t gFrameTimesFence;               /* the last submission given */
@@ -434,7 +435,7 @@ frameTimesBegun(uint32_t id)
 	b.begun = mach_absolute_time();
 	b.due = gVSyncDue;
 	b.told = gVSyncTold;
-	b.came = 0;
+	b.came = b.wanted = 0;
 }
 
 static void
@@ -447,6 +448,7 @@ frameTimesShown(struct frame_times_frame * t)
 		t->told = b.told;
 		t->begun = b.begun;
 		t->came = b.came;
+		t->wanted = b.wanted;
 	}
 	gFrameTimesFrames[gFrameTimesNext % FRAME_TIMES_FRAMES] = *t;
 	__atomic_store_n(&gFrameTimesNext, gFrameTimesNext + 1, __ATOMIC_RELEASE);
@@ -709,6 +711,8 @@ static const uint16_t kSSPPQoS[] = { 0x048, 0x060, 0x064, 0x068, 0x06c, 0x074, 0
 #define INTF_STATUS             0x26c
 #define INTF_TEAR_TEAR_CHECK_EN 0x284
 #define INTF_TEAR_SYNC_CONFIG_VSYNC 0x288
+#define INTF_TEAR_SYNC_CLOCKS   0x7ffff                 /* of INTF_TEAR_CLOCK_HZ a line */
+#define INTF_TEAR_CLOCK_HZ      19200000ull
 #define INTF_TEAR_SYNC_CONFIG_HEIGHT 0x28c
 #define INTF_TEAR_INT_COUNT_VAL 0x298                   /* frame count << 16 | line */
 #define INTF_TEAR_START_POS     0x2a0
@@ -948,6 +952,21 @@ sysctl_fb_video_test SYSCTL_HANDLER_ARGS
 SYSCTL_PROC(_kern_hakios, OID_AUTO, fb_video_test, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, sysctl_fb_video_test,
     "I", "fb_video: a test's two-plane surface shown as a video under every frame (root; 0 off)");
 SYSCTL_UINT(_kern_hakios, OID_AUTO, fb_flip, CTLFLAG_RW | CTLFLAG_LOCKED, &gFlip, 0, "fb_flip: frames shown by flipping between buffers");
+/*
+ * kern.hakios.fb_pace: a movie's frames shown when the window server wants them seen. It says so with every swap, to the
+ * microsecond, 16.67 ms after the one before at 60 frames a second; but while nothing but a movie moves it has the refresh
+ * notifications off and begins its frames by a timer, some milliseconds early or late. Shown as soon as they were drawn, frames
+ * stood for one refresh of the panel or three instead of two, up to a third of them, by where in a refresh that fell. Each is
+ * shown now at the first refresh PACE_ROOM hundredths of one after its time: nearly all are drawn by then, and one that is
+ * early waits. A movie is PACE_RUN frames in a row more than a refresh apart, the notifications off for all of them: the
+ * interface's own frames, the first of a swipe among them, go as soon as they are drawn.
+ */
+#define PACE_RUN                8
+#define PACE_ROOM               62
+#define PACE_AFTER_US           60                      /* a flush this long after the panel took a picture is for the next one */
+static uint32_t gPace = 1, gPaceHeld;
+SYSCTL_UINT(_kern_hakios, OID_AUTO, fb_pace, CTLFLAG_RW | CTLFLAG_LOCKED, &gPace, 0, "a movie's frames shown at the refresh they are wanted at");
+SYSCTL_UINT(_kern_hakios, OID_AUTO, fb_pace_held, CTLFLAG_RD | CTLFLAG_LOCKED, &gPaceHeld, 0, "fb_pace: frames that waited for it");
 #define FLIP_SPLASH_KEEP        0x4000                  /* the end of the firmware's display memory: its DSI command buffer */
 #define FLIP_CTL                0                       /* CTL0, which drives the panel's interface (kern.hakios.fb_dpu) */
 #define FLIP_TAKEN_MS           100
@@ -1884,6 +1903,8 @@ public:
 	unsigned        fFlipPipeCount, fFlipBuffers;
 	uint32_t        fFlipPipe[2], fFlipHomeStride[2], fFlipFlush, fFlipRowBytes, fFlipWrittenLine, fFlipCount;
 	uint64_t        fFlipPhys[FLIP_BUFFERS], fFlipWritten;
+	uint32_t        fPaceSwap, fPaceRun;            /* fb_pace: the swap being shown; a movie's frames in a row before it, */
+	uint64_t        fPaceWanted;                    /* and when the last of them was wanted */
 	IOMemoryDescriptor * fFlipMemory[FLIP_BUFFERS];
 	IOMemoryMap *   fFlipMap[FLIP_BUFFERS];
 	uint8_t *       fFlipBase[FLIP_BUFFERS];
@@ -2062,6 +2083,7 @@ public:
 	void panelForProcessor(void);
 	bool flipSetUp(void);
 	bool flipTaken(uint32_t milliseconds, bool after = false);
+	void flipPace(void);
 	void flipTo(int buffer);
 	void flipCommit(int shown, uint64_t phys, uint32_t videoFlush);
 	void flipToSurface(MiniIOSurface * s);
@@ -5103,12 +5125,47 @@ IOMobileFramebuffer::flipToSurface(MiniIOSurface * s)
 	}
 }
 
+/* fb_pace: right before a flush, the wait for the refresh the frame is wanted at. */
+void
+IOMobileFramebuffer::flipPace(void)
+{
+	const auto & b = gFrameBegun[fPaceSwap % FRAME_BEGUN];
+	const uint32_t hz = refreshHz(), line = flipLine(), start = intfRead(INTF_TEAR_START_POS);
+	const uint32_t clocks = intfRead(INTF_TEAR_SYNC_CONFIG_VSYNC) & INTF_TEAR_SYNC_CLOCKS;
+	uint64_t period, since;
+
+	nanoseconds_to_absolutetime(NSEC_PER_SEC / hz, &period);
+	const uint64_t wantedBefore = fPaceWanted;
+
+	fPaceWanted = b.wanted;
+	if (gPace == 0 || gRefreshDivNow != 1 || b.id != fPaceSwap || b.begun < b.told + 4 * period ||
+	    b.wanted < wantedBefore + period * 3 / 2 || b.wanted > wantedBefore + usToAbs(100000)) {
+		fPaceRun = 0;
+		return;
+	}
+	if (++fPaceRun <= PACE_RUN || line < start) {
+		return;
+	}
+	nanoseconds_to_absolutetime((uint64_t) (line - start) * clocks * NSEC_PER_SEC / INTF_TEAR_CLOCK_HZ, &since);
+	const uint64_t now = mach_absolute_time(), room = b.wanted + period * PACE_ROOM / 100;
+	uint64_t taken = now - since;                   /* the panel took a picture; it takes the next a refresh later */
+
+	while (taken + period < room && taken < now + 2 * period) {
+		taken += period;
+	}
+	if (taken > now && taken < now + 2 * period) {
+		clock_delay_until(taken + usToAbs(PACE_AFTER_US));
+		gPaceHeld++;
+	}
+}
+
 /* The flush of what flipTo() or flipToSurface() wrote, and what follows it: SHOWN the buffer (or FLIP_SURFACE) now shown. */
 void
 IOMobileFramebuffer::flipCommit(int shown, uint64_t phys, uint32_t videoFlush)
 {
 	uint32_t ctl = kDPUCTLs[FLIP_CTL];
 
+	flipPace();
 	packedLook(1);
 	__atomic_store_n(&gStillFrames, intfRead(INTF_FRAME_COUNT), __ATOMIC_SEQ_CST);
 	__asm__ volatile ("dsb sy" ::: "memory");
@@ -5722,6 +5779,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 	uint32_t set = swapWord(swap, SWAP_LAYERS_SET);
 	uint64_t began = mach_absolute_time(), gpuWaitUs = 0, nanos, ready, shown, composed, drawn;
 	const uint64_t taken = began;
+	fPaceSwap = swapWord(swap, SWAP_ID);
 	uint32_t layers = 0, pictures[4] = { 0, 0, 0, 0 };
 	MiniIOSurface * recorded = NULL;
 	bool report;
@@ -6736,9 +6794,7 @@ IOMobileFramebufferUserClient::method(uint32_t selector, IOExternalMethodArgumen
 		}
 		out[0] = OSIncrementAtomic(&fOwner->fSwapID) + 1;
 		hakios_fb_frame_event('b', 0, (uint32_t) out[0]);
-		if (hakios_frame_times) {
-			frameTimesBegun((uint32_t) out[0]);
-		}
+		frameTimesBegun((uint32_t) out[0]);
 		args->scalarOutputCount = 1;
 		return kIOReturnSuccess;
 
@@ -6757,6 +6813,8 @@ IOMobileFramebufferUserClient::method(uint32_t selector, IOExternalMethodArgumen
 			uint8_t old[SWAP_SIZE];
 
 			memcpy(old, (const uint8_t *) args->structureInput + SWAP26_SHIFT, SWAP_SIZE);
+			memcpy(&gFrameBegun[swapWord(old, SWAP_ID) % FRAME_BEGUN].wanted,
+			    (const uint8_t *) args->structureInput + SWAP26_WANTED, sizeof(uint64_t));
 			fOwner->present(old);
 			return kIOReturnSuccess;
 		}

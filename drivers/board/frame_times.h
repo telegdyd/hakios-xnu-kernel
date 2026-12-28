@@ -25,6 +25,7 @@ struct frame_times_frame {
 	uint64_t        taken;          /* the presenter took it up */
 	uint64_t        ready;          /* the GPU done with it, as the presenter saw it */
 	uint64_t        flipped;        /* the display told of it (0: asleep, or kept) */
+	uint64_t        wanted;         /* when the window server would have it seen (its presentation time; 0: not said) */
 };
 
 struct frame_times_work {
