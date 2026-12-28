@@ -6,7 +6,7 @@
        camera_test focus [STEP]
  *        camera_test focus [STEP]
  *        camera_test noise [SENSOR|all]
- *        camera_test exposure [FPS] [FRAMES]
+ *        camera_test exposure [FPS] [FRAMES] [SENSOR]      (FPS 0: as for photographs)
  *   raw: reads FRAMES frames (default 150) from the kernel's /dev/hakios-camera, with src/camera_isp.c's
  *   exposure (unless noae: the kernel's, boot-args cam_shutter and cam_gain) and white balance working
  *   on them, says what came and how fast, and leaves the last one as a picture for the host (xl
@@ -428,7 +428,7 @@ next_header(int device, struct hakios_camera_frame *f)
 }
 
 static int
-exposure_pace(unsigned fps, int frames)
+exposure_pace(unsigned fps, int frames, int sensor)
 {
 	int device = open(HAKIOS_CAMERA_DEVICE, O_RDWR), failures = 0;
 	struct hakios_camera_frame head;
@@ -438,8 +438,8 @@ exposure_pace(unsigned fps, int frames)
 		perror("camera_test: " HAKIOS_CAMERA_DEVICE);
 		return 1;
 	}
-	if (!next_header(device, &head) || !choose_sensor(device, head.darwin_back) ||
-	    write(device, &c, sizeof(c)) != (ssize_t)sizeof(c)) {
+	if (!next_header(device, &head) || !choose_sensor(device, sensor < 0 ? head.darwin_back : (unsigned)sensor) ||
+	    (fps != 0 && write(device, &c, sizeof(c)) != (ssize_t)sizeof(c))) {
 		printf("camera_test: exposure: no camera, or no mode for %u fps\n", fps);
 		close(device);
 		return 1;
@@ -741,7 +741,8 @@ main(int argc, char **argv)
 		return noise(argc >= 3 ? argv[2] : "all");
 	}
 	if (argc >= 2 && strcmp(argv[1], "exposure") == 0) {
-		return exposure_pace(argc >= 3 ? (unsigned)atoi(argv[2]) : 60, argc >= 4 ? atoi(argv[3]) : 300);
+		return exposure_pace(argc >= 3 ? (unsigned)atoi(argv[2]) : 60, argc >= 4 ? atoi(argv[3]) : 300,
+		    argc >= 5 ? atoi(argv[4]) : -1);
 	}
 	if (argc >= 2 && strcmp(argv[1], "focus") == 0) {
 		return focus_sweep(argc >= 3 ? (unsigned)atoi(argv[2]) : 64);
@@ -749,6 +750,6 @@ main(int argc, char **argv)
 	if (argc >= 2 && strcmp(argv[1], "cycle") == 0) {
 		return cycle(argc >= 3 ? atoi(argv[2]) : 30);
 	}
-	fprintf(stderr, "usage: camera_test raw [FRAMES] [noae] [noawb] [keepraw|full] [ccm M] [sensor N]\n       camera_test cycle [FRAMES]\n       camera_test noise [SENSOR|all]\n       camera_test exposure [FPS] [FRAMES]\n");
+	fprintf(stderr, "usage: camera_test raw [FRAMES] [noae] [noawb] [keepraw|full] [ccm M] [sensor N]\n       camera_test cycle [FRAMES]\n       camera_test noise [SENSOR|all]\n       camera_test exposure [FPS] [FRAMES] [SENSOR]\n");
 	return 2;
 }

@@ -6231,6 +6231,17 @@ stream_frames(struct sensor_path *p, struct hakios_smmu_context *ctx, struct ife
 		if (ask) {
 			stream_limits(&lines, &gain, &frame_lines);
 			if (lines != stream_now.lines || gain != stream_now.gain || frame_lines != stream_now.frame_lines) {
+				/*
+				 * A sensor has it for the frame after the next if it is told well before the next begins, else for one later
+				 * still. In the modes for photographs that is not to be told: the IMX789's pause is 1.4 ms, the writing done 1 ms
+				 * into it, and of 48 it had one in time. There the next frame is let begin first, and it never has.
+				 */
+				const uint64_t pause = (uint64_t)(stream_now.frame_lines - MIN(stream_now.frame_lines, RAW_HEIGHT)) * STREAM_LINE_NS;
+				uint64_t since;
+				absolutetime_to_nanoseconds(mach_absolute_time() - now, &since);
+				if (pause < 3000000 && period_ns > 30000000 && since < pause + 300000) {
+					stream_sleep_us((uint32_t)((pause + 300000 - since) / 1000));
+				}
 				uint64_t t0 = mach_absolute_time(), took;
 				bool written = stream_exposure(hw->cci, lines, gain, frame_lines);
 				absolutetime_to_nanoseconds(mach_absolute_time() - t0, &took);
@@ -6242,14 +6253,9 @@ stream_frames(struct sensor_path *p, struct hakios_smmu_context *ctx, struct ife
 					cam_log("cam_probe: stream: exposure write failed\n");
 					return false;
 				}
-				/*
-				 * Told before the next frame began, the sensor has it for the one after that; else for one later still: in
-				 * the mode for 60 frames a second always, whose pause is as long as the writing takes.
-				 */
-				const uint64_t pause = (uint64_t)(stream_now.frame_lines - MIN(stream_now.frame_lines, RAW_HEIGHT)) * STREAM_LINE_NS;
-				uint64_t since;
+				/* (the pause of the modes for 60 and 240 frames a second is as long as the writing takes, or shorter) */
 				absolutetime_to_nanoseconds(mach_absolute_time() - now, &since);
-				const bool before = since + 50000 < pause && (!irq || __atomic_load_n(&stream_irq.begun, __ATOMIC_RELAXED) == irq_seen);
+				const bool before = since + 1500000 < pause && (!irq || __atomic_load_n(&stream_irq.begun, __ATOMIC_RELAXED) == irq_seen);
 				lck_mtx_lock(&stream_lock);
 				stream_next.lines = lines;
 				stream_next.gain = gain;
