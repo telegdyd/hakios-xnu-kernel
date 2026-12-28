@@ -559,6 +559,7 @@ struct output {
 	bool            video_range;
 	uint32_t        last_w, last_h;
 	float           cut;            /* the zoom its picture is made with: of the sensor's middle, 1 for as much as fits */
+	float           left, zoom_said; /* of the zoom, what is left to the graph (1: nothing), and what its frames say then */
 	float           measured_bias;  /* most recent preview compensation sampled at the output */
 	uint64_t        delivered, refused;
 	uint64_t        render_ns, render_count;
@@ -2640,11 +2641,12 @@ output_number(const struct output *out)
 static struct {
 	bool on, found;
 	CVPixelBufferRef last[OUTPUTS];
-	float last_long;                /* the old pictures' */
+	float last_long;                /* the old pictures', had nothing been left to the graph ... */
+	float last_left[OUTPUTS];       /* ... and what was */
 	uint64_t since;                 /* the first new frame's time */
 	uint32_t sensor;
 	struct blend_place place;       /* in the first new picture, cut at place_cut */
-	float place_cut;
+	float place_cut, place_left;    /* ... beside an old one with that left */
 	float shown;                    /* the cut wanted for the zoom there is now */
 	float crop_was, crop;           /* what the graph takes of the old and of this picture: its zoom, where the frame's is behind */
 	unsigned given;
@@ -2715,6 +2717,7 @@ mix_begin(struct stream *was, const struct hakios_camera_frame *f, float last_lo
 
 		if (pb != NULL) {
 			mix.last[i] = CVPixelBufferRetain(pb);
+			mix.last_left[i] = fmaxf(1, was->out[i].left);
 			mix.on = true;
 		}
 	}
@@ -2744,14 +2747,15 @@ mix_at_once(size_t n, void *context, void (*piece)(void *, size_t))
 
 /* Where the old picture lies in the first new one, cut at `cut'; and with it how long the lenses are against one another. */
 static void
-mix_find(const struct blend_picture *from, const struct blend_picture *to, const struct hakios_camera_frame *f, float cut)
+mix_find(const struct blend_picture *from, const struct blend_picture *to, const struct hakios_camera_frame *f, float cut, float left)
 {
-	const float reckoned = lens_length(f) * cut / mix.last_long;
+	const float reckoned = lens_length(f) * cut / (mix.last_long / left);
 	const uint64_t t0 = mach_absolute_time();
 	const int lens = f->sensor == sensor_uw ? 1 : f->sensor == sensor_tele ? 2 : 0;
 
 	mix.place = blend_find(from, to, reckoned, mix_at_once);
 	mix.place_cut = cut;
+	mix.place_left = left;
 	mix.found = true;
 	say("from lens to lens: the last picture is at %.3f %.3f, %.3f of its size (%.3f reckoned), alike %.2f%s, %.1f ms", mix.place.dx,
 	    mix.place.dy, mix.place.scale, reckoned, mix.place.alike, mix.place.sure ? "" : ": as reckoned", mix_ns(t0, mach_absolute_time()) / 1e6);
@@ -2815,7 +2819,7 @@ mix_apply(struct output *out, CVPixelBufferRef pb, const struct hakios_camera_fr
 	const struct blend_picture to = mix_picture(pb), into = mix_picture(made), from = last != NULL ? mix_picture(last) : to;
 
 	if (!mix.found) {
-		mix_find(&from, &to, f, cut);
+		mix_find(&from, &to, f, cut, mix.last_left[number]);
 	}
 	/*
 	 * Where the old picture is in this one, whose cut may be another. What was shown of it is where the picture goes on from:
@@ -2825,10 +2829,10 @@ mix_apply(struct output *out, CVPixelBufferRef pb, const struct hakios_camera_fr
 	struct blend_mix m = { .place = mix.place, .light = 1, .black = format == PF_420F ? 0 : 16 };
 	const float grown = cut / mix.place_cut, w = (float)fmin(1, fmax(0, 1 - ns / MIX_NS)), gone = (float)fmin(1, (ns + 33e6) / MIX_OVER_NS);
 
-	m.place.scale *= grown;
+	m.place.scale *= grown * (last != NULL ? mix.last_left[number] / mix.place_left : 1);
 	m.place.dx *= grown;
 	m.place.dy *= grown;
-	m.crop_was = mix.crop_was;
+	m.crop_was = mix.crop_was * (last != NULL ? mix.last_left[number] : 1);
 	m.crop = mix.crop;
 	blend_ease(&m, w, last != NULL ? 1 - gone * gone * (3 - 2 * gone) : 0, more);
 	if (last != NULL) {
@@ -2977,6 +2981,8 @@ hand_over(struct stream *s, struct output *out, CVPixelBufferRef pb, const struc
 			if (still_zoomed > 1) {
 				md_put(m, MD_ZOOMED, number_f(still_zoomed));
 			}
+		} else if (out->left > 1) {
+			md_put(m, MD_ZOOM, number_f(out->zoom_said));
 		}
 		/* (where it is focused, of the whole frame: what is as far as this Portrait leaves sharp; 1: not a face's) */
 		const CGRect at = CGRectMake(focus[0], focus[1], focus[2] - focus[0], focus[3] - focus[1]);
@@ -4860,7 +4866,8 @@ stills_pending(struct stream *s)
 struct direct {
 	struct hakios_camera_view view;         /* as last sent; id 0: none in force */
 	float           cut[256];               /* ... and the zoom of the sensor's own that it is */
-	float           shown[256], rest[256];  /* by a view's id: the zoom to report with it, and what is left to enlarge */
+	float           shown[256], rest[256];  /* by a view's id: the zoom to report with it, and what the first picture is short of it */
+	float           left[256][2];           /* ... and what of that the graph is to do, for each output (1: nothing) */
 	uint64_t        sent[256];              /* ... and the last frame there was as it was sent */
 	uint32_t        seen;                   /* the view of the last frame that had one */
 	uint32_t        refused_w, refused_h, refused_w2;       /* sizes the kernel would not take: as before for those */
@@ -4967,7 +4974,12 @@ direct_cut(const struct hakios_camera_frame *f, uint32_t width, uint32_t height,
 /*
  * Before a frame is read: the view as it is to be now, and buffers offered up to OFFERS an output. True while the kernel's
  * pictures are, or are about to be, a view's. `whole': something needs the whole frame. Called with the stream's lock held.
+ *
+ * The IFE makes no picture larger than the sensor has it, and 4K has all of its pixels at 1x. A movie's frame says so then, and
+ * the graph takes the rest of the zoom from its middle, which it steadies on the GPU all the same (GRAPH_MOST at the most).
+ * Enlarged here by the processors, with a copy before it, a frame took 20 ms: of 60 a second in 4K, zoomed, 44 were recorded.
  */
+#define GRAPH_MOST      4.0f
 static bool
 direct_offer(struct direct *d, struct stream *s, int device, const struct hakios_camera_frame *f, float zoom, float shown, bool whole)
 {
@@ -4976,7 +4988,7 @@ direct_offer(struct direct *d, struct stream *s, int device, const struct hakios
 	struct hakios_camera_view v = { .id = d->view.id };
 	unsigned moving = 0;
 	bool smaller = false;
-	float rest = 1;
+	float rest = 1, left[2] = { 1, 1 };
 	OSType pf = 0;
 
 	for (int i = 0; s->graph_running && i < OUTPUTS; i++) {
@@ -5036,7 +5048,6 @@ direct_offer(struct direct *d, struct stream *s, int device, const struct hakios
 		OSType its = CVPixelBufferGetPixelFormatType(like[k]);
 		uint32_t width = (uint32_t)CVPixelBufferGetWidth(like[k]), height = (uint32_t)CVPixelBufferGetHeight(like[k]);
 		uint32_t stride = (uint32_t)CVPixelBufferGetBytesPerRowOfPlane(like[k], 0);
-		float its_rest;
 
 		if ((its != PF_420F && its != PF_420V && its != PF_X420) || (k != 0 && its != pf) || CVPixelBufferGetIOSurface(like[k]) == NULL ||
 		    CVPixelBufferGetBytesPerRowOfPlane(like[k], 1) != stride) {
@@ -5054,8 +5065,13 @@ direct_offer(struct direct *d, struct stream *s, int device, const struct hakios
 			stride = (width * 2 + 63) & ~63u;
 			smaller = true;
 		}
-		v.cut[k] = direct_cut(f, width, height, stride, zoom, &its_rest);
-		rest = fmaxf(rest, its_rest);
+		v.cut[k] = direct_cut(f, width, height, stride, zoom, &left[k]);
+		rest = fmaxf(rest, left[k]);
+	}
+	/* (not from one lens to another, where the pictures are laid over one another as they are shown) */
+	const bool graph = video_format(pf) && !smaller && !mix.on && rest <= GRAPH_MOST && __atomic_load_n(&steadied, __ATOMIC_ACQUIRE);
+	if (!graph) {
+		left[0] = left[1] = 1;
 	}
 	v.flags = pf == PF_X420 ? HAKIOS_CAMERA_VIEW_VIDEO_RANGE | HAKIOS_CAMERA_VIEW_HDR : pf == PF_420V ? HAKIOS_CAMERA_VIEW_VIDEO_RANGE : 0;
 	if (v.cut[0].width > f->width || v.cut[0].height > f->height) {
@@ -5065,7 +5081,8 @@ direct_offer(struct direct *d, struct stream *s, int device, const struct hakios
 		return direct_none(d, device, "%ux%u and %ux%u refused before", v.cut[0].width, v.cut[0].height, v.cut[1].width,
 		    v.cut[1].height);
 	}
-	if (v.id == 0 || memcmp(&v, &d->view, sizeof(v)) != 0 || d->rest[v.id] != rest || d->shown[v.id] != shown || d->cut[v.id] != zoom) {
+	if (v.id == 0 || memcmp(&v, &d->view, sizeof(v)) != 0 || d->rest[v.id] != rest || d->shown[v.id] != shown || d->cut[v.id] != zoom ||
+	    memcmp(d->left[v.id], left, sizeof(left)) != 0) {
 		struct {
 			struct hakios_camera_command c;
 			struct hakios_camera_view v;
@@ -5086,6 +5103,7 @@ direct_offer(struct direct *d, struct stream *s, int device, const struct hakios
 		d->shown[v.id] = shown;
 		d->cut[v.id] = zoom;
 		d->rest[v.id] = rest;
+		memcpy(d->left[v.id], left, sizeof(left));
 		d->sent[v.id] = f->sequence;
 		if (write(device, &send, sizeof(send)) != (ssize_t)sizeof(send)) {
 			say("no %ux%u and %ux%u view from the kernel (%s): drawn from the whole frame", v.cut[0].width, v.cut[0].height,
@@ -5108,7 +5126,7 @@ direct_offer(struct direct *d, struct stream *s, int device, const struct hakios
 		d->o[k].out->last_w = (uint32_t)CVPixelBufferGetWidth(like[k]);
 		d->o[k].out->last_h = (uint32_t)CVPixelBufferGetHeight(like[k]);
 	}
-	if (rest > 1.001f || f->upside_down == 1 || smaller) {
+	if ((rest > 1.001f && !graph) || f->upside_down == 1 || smaller) {
 		/* (a frame or two that are on their way into them are lost) */
 		direct_take_back(d, device);
 		return true;
@@ -5605,6 +5623,7 @@ worker(void *context)
 
 			direct.shown[f->view] = eff_zoom;
 			direct.cut[f->view] = direct.rest[f->view] = z;
+			direct.left[f->view][0] = direct.left[f->view][1] = 1;
 		} else if (f->view != 0) {
 			direct.seen = f->view;
 			direct.fitted = 0;
@@ -5929,8 +5948,15 @@ worker(void *context)
 			const uint8_t *processed = preview_using_raw || (still && !native_ife) ? NULL : preview;
 			bool delivered;
 			out->cut = f->view != 0 ? direct.cut[f->view] : isp.zoom;
+			out->left = 1;
 			if (!still && f->view != 0) {
 				const int k = out == direct.o[0].out ? 0 : out == direct.o[1].out ? 1 : -1;
+
+				if (k >= 0 && direct.left[f->view][k] > 1) {
+					out->left = direct.left[f->view][k];
+					out->cut /= out->left;
+					out->zoom_said = direct.shown[f->view] / out->left;
+				}
 				if (k >= 0 && taken[k] != NULL) {
 					/* (written where it is to be: nothing to draw; kept until the next frame, for the other output) */
 					hand_over(active, out, (CVPixelBufferRef)CFRetain(taken[k]), f, metadata, false, 1, 1);
@@ -5949,7 +5975,7 @@ worker(void *context)
 						}
 						from = CVPixelBufferGetBaseAddressOfPlane(taken[0], 0);
 					}
-					visp.zoom = direct.rest[f->view];
+					visp.zoom = direct.rest[f->view] / out->left;
 					preview_from_shadow = true;     /* its colours are done, their range too */
 					/* (its chroma follows its luma without a gap, or it is not drawn from) */
 					delivered = (taken[0] == NULL || (const uint8_t *)CVPixelBufferGetBaseAddressOfPlane(taken[0], 1) ==
