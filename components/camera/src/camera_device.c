@@ -6371,6 +6371,16 @@ stream_begin(CMBaseObjectRef o, bool graph)
 		s->graph_render_count_at_start = s->out[0].render_count;
 		pthread_mutex_unlock(&s->lock);
 		say("stream: the graph starts the stream (format %d)", s->format_index);
+		/*
+		 * iOS numbers a session's focus commands from 1 and takes a search for done only once the frames give the last
+		 * number it gave out: none yet, here. With the number left from the session before (Video's focus, then Slo-mo,
+		 * which gives none out), the first search the lens made by itself never ended for Camera.app: its focus square
+		 * stayed and moved, the whole screen drawn 120 times a second for it.
+		 */
+		pthread_mutex_lock(&s->controls_lock);
+		s->focus_command = s->manual_focus_command = 0;
+		focus_done.focus = focus_done.manual = 0;
+		pthread_mutex_unlock(&s->controls_lock);
 	}
 	if (s->worker_started && !__atomic_load_n(&s->worker_done, __ATOMIC_ACQUIRE)) {
 		pthread_mutex_unlock(&run_lock);
