@@ -582,6 +582,114 @@ isp_share(uint64_t ns, float seconds)
 }
 
 void
+isp_around(struct isp *isp, const struct isp_stats *s, float weight)
+{
+	isp->around = s->light_counted >= 32 && s->light_counted * 32 >= s->light_cells && s->light_all > 0 ? weight : 0;
+	for (int i = 0; i < 64 && isp->around > 0; i++) {
+		isp->around_light[i] = s->light[i] / s->light_all;
+	}
+	isp->around_lux = isp->lux;
+}
+
+/* how much what the last lens saw counts: less with each stop of light it is lighter or darker since */
+static float
+around_weight(const struct isp *isp)
+{
+	const float stops = isfinite(isp->lux) && isfinite(isp->around_lux) ? (isp->lux - isp->around_lux) / 46 : 0;
+
+	return isp->around * expf(-stops * stops / 4);
+}
+
+void
+isp_parts(const struct isp *isp, const struct hakios_camera_frame *f, const uint8_t *raw, float narrower, float parts[ISP_PARTS][2])
+{
+	const uint32_t cells_w = f->width / 2, cells_h = f->height / 2;
+	const uint32_t w = (uint32_t)(cells_w / fmaxf(1, narrower)), h = (uint32_t)(cells_h / fmaxf(1, narrower));
+	/* (as isp_measure() goes: the OV08A10's focus pixels, in blue's places, are not among every 8th) */
+	const uint32_t x0 = (cells_w - w) / 2 & ~7u, y0 = (cells_h - h) / 2 & ~7u;
+	double sum[ISP_PARTS][3] = { { 0 } };
+	uint32_t n[ISP_PARTS] = { 0 };
+	float gains[3] = { 1, 1, 1 };
+	int r, b;
+
+	cell_places(f->bayer, &r, &b);
+	for (uint32_t cy = y0; cy < y0 + h; cy += 8) {
+		for (uint32_t cx = x0; cx < x0 + w; cx += 8) {
+			const unsigned part = (cy - y0) * 3 / h * 4 + (cx - x0) * 4 / w;
+			int v[4], top = 0;
+
+			cell(raw + (size_t)cy * 2 * f->stride, f->stride, cx, v);
+			for (int i = 0; i < 4; i++) {
+				top = v[i] > top ? v[i] : top;
+			}
+			if (top >= WHITE * 9 / 10) {
+				continue;
+			}
+			if (isp->lsc.on) {
+				lsc_at(isp, (float)cx / (cells_w - 1), (float)cy / (cells_h - 1), gains);
+			}
+			sum[part][0] += v[r] * gains[0];
+			sum[part][1] += (v[0] + v[1] + v[2] + v[3] - v[r] - v[b]) / 2.0 * gains[1];
+			sum[part][2] += v[b] * gains[2];
+			n[part]++;
+		}
+	}
+	for (int i = 0; i < ISP_PARTS; i++) {
+		const bool good = n[i] * 2 * ISP_PARTS >= w / 8 * (h / 8) && sum[i][1] >= 16.0 * n[i] && sum[i][0] > 0 && sum[i][2] > 0;
+
+		parts[i][0] = good ? (float)(sum[i][0] / sum[i][1]) : 0;
+		parts[i][1] = good ? (float)(sum[i][2] / sum[i][1]) : 0;
+	}
+}
+
+static int
+less_float(const void *a, const void *b)
+{
+	const float x = *(const float *)a, y = *(const float *)b;
+
+	return x < y ? -1 : x > y;
+}
+
+bool
+isp_match(struct isp *isp, float light, const float wb[3], const float last[ISP_PARTS][2], const float own[ISP_PARTS][2], float by[2])
+{
+	struct isp_tuning *t = isp->tuning;
+	float ratio[2][ISP_PARTS], line[2];
+	unsigned n = 0;
+
+	if (t == NULL || t->refs < 2 || !(light > 0) || !(wb[0] > 0) || !(wb[2] > 0)) {
+		return false;
+	}
+	for (int i = 0; i < ISP_PARTS; i++) {
+		if (last[i][0] > 0 && own[i][0] > 0) {
+			ratio[0][n] = own[i][0] / last[i][0];
+			ratio[1][n++] = own[i][1] / last[i][1];
+		}
+	}
+	if (n < ISP_PARTS / 2) {
+		return false;
+	}
+	line_light(t, 1e6f / light, &line[0], &line[1]);
+	for (int c = 0; c < 2; c++) {
+		qsort(ratio[c], n, sizeof(float), less_float);
+		/* (the middle half of them within an eighth: else it is not the same scene in both, or something moved) */
+		if (ratio[c][n * 3 / 4] > ratio[c][n / 4] * 1.125f) {
+			return false;
+		}
+		by[c] = ratio[c][n / 2] / wb[c * 2] / line[c];
+		if (!(by[c] > 0.8f && by[c] < 1.25f)) {
+			return false;           /* (no two lenses differ so: one of the two is mistaken) */
+		}
+	}
+	for (uint32_t i = 0; i < t->refs; i++) {
+		t->ref[i][0] *= by[0];
+		t->ref[i][1] *= by[1];
+	}
+	isp_light(isp, light);
+	return true;
+}
+
+void
 isp_awb(struct isp *isp, const struct isp_stats *s, float share)
 {
 	/*
@@ -589,8 +697,9 @@ isp_awb(struct isp *isp, const struct isp_stats *s, float share)
 	 * white nor near black, when there are enough of those (1 in 16); else every cell's light.
 	 */
 	float r, b;
-	const bool lights = isp->tuning != NULL && isp->tuning->refs >= 2 && s->light_counted >= 32 &&
-	    s->light_counted * 32 >= s->light_cells;
+	const bool own = s->light_counted >= 32 && s->light_counted * 32 >= s->light_cells && s->light_all > 0;
+	const float around = around_weight(isp);
+	const bool lights = isp->tuning != NULL && isp->tuning->refs >= 2 && (own || around > 1);
 
 	if (lights) {
 		/*
@@ -603,7 +712,8 @@ isp_awb(struct isp *isp, const struct isp_stats *s, float share)
 
 		day = day < 0 ? 0 : day > 1 ? 1 : day;
 		for (int i = 0; i < 64; i++) {
-			weight[i] = s->light[i] * (i >= 25 ? 1 - 0.9f * day : 1);
+			weight[i] = ((own ? s->light[i] / s->light_all : 0) + (around > 0 ? around * isp->around_light[i] : 0)) *
+			    (i >= 25 ? 1 - 0.9f * day : 1);
 			half += weight[i] / 2;
 		}
 		for (int i = 0; i < 64; i++) {

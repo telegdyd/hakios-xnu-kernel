@@ -5305,6 +5305,9 @@ worker(void *context)
 	struct hakios_camera_frame head;
 	struct isp isp;
 	struct isp_stats st = { 0 }, preview_stats = { 0 };
+	/* the main lens's colours, of all its picture and where the 3x one's is, its white balance, length and light: until the first of
+	 * another's */
+	float parts[2][ISP_PARTS][2] = { { { 0 } } }, parts_wb[3] = { 0 }, parts_length = 0, parts_light = 0;
 	uint8_t *buffer = NULL;
 	uint64_t prof_offer = 0, prof_read = 0, prof_isp = 0, prof_deliv = 0, prof_frames = 0;
 	size_t bytes = 0, raw_cap = 0, preview_cap = 0;
@@ -5766,6 +5769,8 @@ worker(void *context)
 			}
 		}
 		if (f->sensor != tuned_for) {
+			const uint32_t last = tuned_for;
+
 			tuned_for = f->sensor;
 			still_wait(&still_job);
 			still_job.dark_lines = 0;       /* (its exposure went with it) */
@@ -5789,6 +5794,18 @@ worker(void *context)
 				isp_light(&isp, light);
 			} else {
 				isp.wb[0] = isp.wb[1] = isp.wb[2] = 1.0f;
+			}
+			/*
+			 * (the main lens's white balance for the other two of the back: the 3x one sees a ninth of its view and counts
+			 * for that; the 0.5x one three times of it)
+			 */
+			isp.around = 0;
+			if (light > 0 && f->sensor != f->darwin_back && f->sensor != f->darwin_front && last != f->darwin_front) {
+				isp_around(&isp, &st, f->sensor == sensor_tele ? 8 : 3);
+			}
+			parts_light = isp.around > 0 && last == f->darwin_back ? light : 0;
+			if (light > 0) {
+				isp_tune(&isp, lux_index(&isp, f), light);      /* (measured with its own shading from the first frame on) */
 			}
 		}
 
@@ -5831,6 +5848,36 @@ worker(void *context)
 			/* (quickly in a camera's first second: from D50 to the light there is, before anyone looks) */
 			const bool fresh = wb_age_ns < 1000000000;
 			isp.lux = lux_index(&isp, f);
+			if (fresh) {
+				isp.around_lux = isp.lux;       /* (by this lens's exposure, once it has found it) */
+			}
+			if (f->sensor == f->darwin_back) {
+				const struct hakios_camera_frame longer = { .sensor = sensor_tele, .darwin_back = f->darwin_back,
+					.darwin_front = f->darwin_front };
+
+				/* (of its lines the middle at 60 frames a second: sensor_of()) */
+				const float middle = __atomic_load_n(&g_target_fps, __ATOMIC_ACQUIRE) > 30 ? 3264.0f / 2400 : 1;
+
+				parts_length = lens_length(f);
+				isp_parts(&isp, f, raw, 1, parts[0]);
+				isp_parts(&isp, f, raw, middle * lens_length(&longer) / parts_length, parts[1]);
+				memcpy(parts_wb, isp.wb, sizeof(parts_wb));
+			} else if (parts_light > 0) {
+				float own[ISP_PARTS][2], by[2] = { 1, 1 };
+
+				isp_parts(&isp, f, raw, parts_length / lens_length(f), own);
+				const bool same = isp_match(&isp, parts_light, parts_wb, parts[f->sensor == sensor_tele], own, by);
+
+				/* (its first frames may be too dark for it yet) */
+				if (same || wb_age_ns > 600000000) {
+					say("white balance: by the same parts of the scene as the main lens's: %s, the lights' red x%.3f blue x%.3f (%.0f K)",
+					    same ? "matched" : "they do not agree", by[0], by[1], parts_light);
+					parts_light = 0;
+				}
+				if (same) {
+					isp_measure(&isp, f, raw, ae_spot ? window : NULL, &st);
+				}
+			}
 			isp_awb(&isp, &st, isp_share(since, fresh ? 0.1f : 0.5f));
 			/*
 			 * Slowly, a second or so: the colour temperature is guessed from the white balance, the tuning it

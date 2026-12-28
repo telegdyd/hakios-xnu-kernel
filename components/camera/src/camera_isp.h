@@ -82,6 +82,9 @@ struct isp {
 	bool            wb_settled;     /* the white balance is where the last measurement has it */
 	float           lux;            /* the scene's lux index (0 and under: daylight; the darker the more); NAN: not known */
 	bool            wb_locked;      /* ... and is to stay as it is (LockAWBNow) */
+	/* after another lens: what that one last had of each light (isp_stats' light[], of 1 together), how much it counts beside this
+	 * one's own 1 (0: there is none), and the lux index with it */
+	float           around, around_light[64], around_lux;
 	float           digital;        /* more gain, for what AE cannot reach with the sensor's */
 	float           zoom;           /* the picture is the middle 1/zoom of the sensor each way (1: the whole of it) */
 	float           zoomed;         /* a photograph: so much of its zoom is made already, and is not in zoom (0: none) */
@@ -142,6 +145,19 @@ bool isp_ae(struct isp *isp, const struct hakios_camera_frame *f, const struct i
  * grey world of the nearly grey; `share' of the way there (0 to 1: isp_share()).
  */
 void isp_awb(struct isp *isp, const struct isp_stats *s, float share);
+
+/*
+ * From one lens to another. The other's picture may be of one thing alone, a brown one as well as a grey one: it keeps to the
+ * lights the last one saw, its own counting for 1 beside `weight', until the light is another (isp_around(): the last one's last
+ * measurement). And a lamp's grey is not for both where the reference lights have it: the same parts of the scene in both of
+ * them tell the other's own (isp_parts() of each; isp_match(): its reference lights by them, `light' being the colour
+ * temperature and wb the white balance the last one had; false: the two do not agree on it).
+ */
+#define ISP_PARTS       12
+void isp_around(struct isp *isp, const struct isp_stats *s, float weight);
+/* red over green and blue over green of the middle 1/narrower of the frame each way, in 4 by 3 parts; 0: too dark or too bright */
+void isp_parts(const struct isp *isp, const struct hakios_camera_frame *f, const uint8_t *raw, float narrower, float parts[ISP_PARTS][2]);
+bool isp_match(struct isp *isp, float light, const float wb[3], const float last[ISP_PARTS][2], const float own[ISP_PARTS][2], float by[2]);
 /* the share of the way a value kept level over `seconds' goes in ns nanoseconds: the same pace however often it is run */
 float isp_share(uint64_t ns, float seconds);
 /*

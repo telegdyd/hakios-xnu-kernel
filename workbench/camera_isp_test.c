@@ -442,6 +442,93 @@ scenario_white_balance(void)
 	CHECK(fabsf(often - once) < 0.001f, "in a second, run 30 times %.4f is left, once %.4f", often, once);
 }
 
+/* from the main lens to the 3x one, which has nothing but the thing in the middle of the room: what light it comes to, in mired */
+static float
+longer(const struct frame *wide, struct isp_tuning *main_t, const struct frame *close, struct isp_tuning *own, float lux, bool match, bool *matched)
+{
+	struct isp_stats s;
+	float parts[ISP_PARTS][2], mine[ISP_PARTS][2], wb[3], by[2];
+
+	balanced(wide, main_t, 3, 300);
+	const float light = isp_cct(&isp);
+
+	isp_measure(&isp, &wide->f, wide->raw, NULL, &s);
+	isp_parts(&isp, &wide->f, wide->raw, 4, parts);
+	memcpy(wb, isp.wb, sizeof(wb));
+	isp_around(&isp, &s, 8);
+	CHECK(isp.around > 0, "what the main lens saw is not kept");
+	isp.tuning = own;
+	isp_light(&isp, light);
+	isp_parts(&isp, &close->f, close->raw, 1, mine);
+	*matched = match && isp_match(&isp, light, wb, parts, mine, by);
+	isp.lux = lux;
+	for (int i = 0; i < 60; i++) {
+		isp_measure(&isp, &close->f, close->raw, NULL, &s);
+		isp_awb(&isp, &s, 0.3f);
+	}
+	return 1e6f / isp_cct(&isp);
+}
+
+/*
+ * The white balance of a longer lens: brown wood that fills its picture stays brown under the light the wider one found, and
+ * goes by its own once the light is another; and a lamp whose grey the two have in other places than the reference lights
+ * say comes out grey in both, unless it is not the same scene.
+ */
+static void
+scenario_longer_lens(void)
+{
+	/* (the IMX789's and the OV08A10's lights) */
+	static const struct isp_tuning main_t = { .refs = 10, .ref = { { 0.228f, 1.17f, 10000 }, { 0.382f, 0.779f, 7500 }, { 0.407f, 0.735f, 6500 },
+	    { 0.461f, 0.602f, 5000 }, { 0.469f, 0.422f, 4150 }, { 0.501f, 0.432f, 4000 }, { 0.533f, 0.442f, 3800 },
+	    { 0.751f, 0.34f, 2850 }, { 0.902f, 0.276f, 2300 }, { 1.188f, 0.163f, 1900 } } };
+	static const struct isp_tuning tele_t = { .refs = 10, .ref = { { 0.125f, 1.026f, 10000 }, { 0.437f, 0.741f, 7500 }, { 0.471f, 0.713f, 6500 },
+	    { 0.545f, 0.613f, 5000 }, { 0.562f, 0.468f, 4150 }, { 0.586f, 0.485f, 4000 }, { 0.61f, 0.502f, 3800 },
+	    { 0.875f, 0.417f, 2850 }, { 1.082f, 0.365f, 2300 }, { 1.403f, 0.271f, 1900 } } };
+	/* a wall, brown wood in the middle and a blue coat; and the wood alone, brown and browner */
+	static const struct surface room[] = { { 0.36f, 300, 300, 300 }, { 0.14f, 330, 220, 130 }, { 0.14f, 300, 220, 115 }, { 0.21f, 300, 300, 300 }, { 0.15f, 60, 90, 260 } };
+	static const struct surface wood[] = { { 0.5f, 330, 220, 130 }, { 0.5f, 300, 220, 115 } };
+	static const struct surface wall[] = { { 1, 300, 300, 300 } };
+	struct isp_tuning m = main_t, t = tele_t;
+	struct frame wide, close;
+	bool matched;
+
+	/* by daylight, where brown wood alone is taken for a lamp's light */
+	frame_lit(&wide, room, 5, m.ref[3][0], m.ref[3][1]);
+	frame_lit(&close, wood, 2, t.ref[3][0], t.ref[3][1]);
+	float alone = balanced(&close, &t, 3, 300), with = longer(&wide, &m, &close, &t, 300, true, &matched);
+	CHECK(fabsf(alone - 200) > 45, "the wood alone is no trap: %.0f mired", alone);
+	CHECK(fabsf(with - 200) < 25, "brown wood filling the 3x lens's picture: %.0f mired, not 200 (alone %.0f)", with, alone);
+	CHECK(matched && fabsf(t.ref[3][0] / 0.545f - 1) < 0.03f && fabsf(t.ref[3][1] / 0.613f - 1) < 0.03f, "lights that were right are changed: %.3f %.3f",
+	    t.ref[3][0], t.ref[3][1]);
+	free(close.raw);
+
+	/* the wall alone, under a lamp in the next room, 3 stops darker: the light there is */
+	t = tele_t;
+	frame_lit(&close, wall, 1, t.ref[7][0], t.ref[7][1]);
+	float next = longer(&wide, &m, &close, &t, 300 + 3 * 46, false, &matched);
+	CHECK(fabsf(next - 351) < 40, "in the next room: %.0f mired, not 351", next);
+	/* (and the same wall with that in place of the wood: not the same scene) */
+	t = tele_t;
+	(void)longer(&wide, &m, &close, &t, 300, true, &matched);
+	CHECK(!matched && t.ref[3][0] == 0.545f, "matched with another scene");
+	free(close.raw);
+	free(wide.raw);
+
+	/* a lamp that is 5 % less red and 7 % less blue to the 3x lens than its lights say: a grey wall is grey in both */
+	t = tele_t;
+	frame_lit(&wide, room, 5, m.ref[7][0], m.ref[7][1]);
+	frame_lit(&close, wood, 2, t.ref[7][0] * 0.95f, t.ref[7][1] * 0.93f);
+	(void)longer(&wide, &m, &close, &t, 300, true, &matched);
+	float red = isp.wb[0] * tele_t.ref[7][0] * 0.95f, blue = isp.wb[2] * tele_t.ref[7][1] * 0.93f;
+	balanced(&wide, &m, 3, 300);
+	red /= isp.wb[0] * m.ref[7][0];
+	blue /= isp.wb[2] * m.ref[7][1];
+	CHECK(matched && fabsf(red - 1) < 0.03f && fabsf(blue - 1) < 0.03f, "a grey wall under that lamp, 3x against 1x: red %.3f blue %.3f", red, blue);
+	free(wide.raw);
+	free(close.raw);
+	isp_init(&isp);
+}
+
 /* The sharpness of the IFE's picture: more of a sharp edge than of a soft one, and the same with its middle lines alone. */
 static void
 scenario_preview_sharpness(void)
@@ -966,6 +1053,7 @@ main(int argc, char **argv)
 		{ "still_in_pieces", scenario_still_in_pieces },
 		{ "no_memory", scenario_no_memory },
 		{ "white_balance", scenario_white_balance },
+		{ "longer_lens", scenario_longer_lens },
 		{ "preview_sharpness", scenario_preview_sharpness },
 		{ "merge", scenario_merge },
 		{ "glare", scenario_glare },
