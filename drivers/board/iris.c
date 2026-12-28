@@ -2021,7 +2021,7 @@ _Static_assert(MOVIE_STREAMS == BS_ROOM, "a movie's stream buffers");
 /* A frame with the encoder. */
 struct movie_frame {
 	uint64_t tag, since;
-	uint64_t timestamp;             /* us; the firmware gives it back with the stream */
+	uint64_t timestamp;             /* ns; the firmware gives it back with the stream */
 	struct movie_map *map;          /* NULL: copied to raw[1 + its place] */
 	bool coded;                     /* its stream is there: */
 	uint32_t stream, offset, bytes; /* the stream buffer it is in, and where */
@@ -3853,7 +3853,7 @@ movie_in_locked(struct hakios_iris_movie_in *r, void **surface, const struct hak
 	movie_cost.copied += !m;
 	movie_cost.chroma += m && m->chroma;
 	movie_cost.together += d->in - d->out;
-	f->timestamp = (uint64_t)d->in * 1000000u / d->fps;
+	f->timestamp = (uint64_t)d->in * 1000000000ull / d->fps;
 	const struct hfi_buffer picture = {
 		.type = HFI_BUF_RAW, .index = place, .address = iova, .buffer_size = d->raw_size, .data_size = d->raw_size,
 		.timestamp = f->timestamp,
@@ -3902,7 +3902,7 @@ movie_answer(struct iris_dec_session *d, const struct hfi_buffer *out)
 	if (!f || out->index >= MOVIE_STREAMS || !d->bs_busy[out->index] || out->type != HFI_BUF_BITSTREAM ||
 	    out->address != bs->iova || out->address_offset || out->data_offset > bs->size ||
 	    out->data_size > bs->size - out->data_offset || out->data_size < 5) {
-		iris_log("iris_movie: stream buffer %u type %u of %llu us, address %#llx offset %u size %u flags %#x\n",
+		iris_log("iris_movie: stream buffer %u type %u of %llu ns, address %#llx offset %u size %u flags %#x\n",
 		    out->index, out->type, out->timestamp, out->address, out->data_offset, out->data_size, out->flags);
 		return "an unexpected stream buffer";
 	}
