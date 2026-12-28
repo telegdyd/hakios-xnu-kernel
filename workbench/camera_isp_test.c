@@ -460,7 +460,7 @@ longer(const struct frame *wide, struct isp_tuning *main_t, const struct frame *
 	isp.tuning = own;
 	isp_light(&isp, light);
 	isp_parts(&isp, &close->f, close->raw, 1, mine);
-	*matched = match && isp_match(&isp, light, wb, parts, mine, by);
+	*matched = match && isp_match(&isp, light, wb, parts, mine, by) > 0;
 	isp.lux = lux;
 	for (int i = 0; i < 60; i++) {
 		isp_measure(&isp, &close->f, close->raw, NULL, &s);
@@ -525,6 +525,13 @@ scenario_longer_lens(void)
 	blue /= isp.wb[2] * m.ref[7][1];
 	CHECK(matched && fabsf(red - 1) < 0.03f && fabsf(blue - 1) < 0.03f, "a grey wall under that lamp, 3x against 1x: red %.3f blue %.3f", red, blue);
 	free(wide.raw);
+	/* (parts too dark to tell are neither: it is asked again when there is more light) */
+	float some[ISP_PARTS][2], none[ISP_PARTS][2] = { { 0 } }, by[2];
+	for (int i = 0; i < ISP_PARTS; i++) {
+		some[i][0] = some[i][1] = 1;
+	}
+	isp.tuning = &t;
+	CHECK(isp_match(&isp, 2850, isp.wb, some, none, by) == 0, "all too dark, and yet told");
 	free(close.raw);
 	isp_init(&isp);
 }
@@ -756,6 +763,13 @@ scenario_highlights(void)
 	most = merge_highlights(&f, raw, dark, 4, even, one_by_one);
 	CHECK(most <= 1.02f && memcmp(was, raw, (size_t)f.stride * MH) == 0, "a scene within white: %g", most);
 	CHECK(merge_highlights(&f, raw, dark, 1, even, one_by_one) == 0, "no darker frame");
+
+	/* the darker frame is as light as the picture: its sensor had the exposure a frame later than said */
+	window_frame(raw, 0, 0, 1);
+	window_frame(dark, 0, 0, 1);
+	memcpy(was, raw, (size_t)f.stride * MH);
+	most = merge_highlights(&f, raw, dark, 4, even, one_by_one);
+	CHECK(most == 0 && memcmp(was, raw, (size_t)f.stride * MH) == 0, "a frame that is not darker is laid over the picture: %g", most);
 	free(raw);
 	free(dark);
 	free(was);

@@ -151,13 +151,13 @@ void isp_awb(struct isp *isp, const struct isp_stats *s, float share);
  * lights the last one saw, its own counting for 1 beside `weight', until the light is another (isp_around(): the last one's last
  * measurement). And a lamp's grey is not for both where the reference lights have it: the same parts of the scene in both of
  * them tell the other's own (isp_parts() of each; isp_match(): its reference lights by them, `light' being the colour
- * temperature and wb the white balance the last one had; false: the two do not agree on it).
+ * temperature and wb the white balance the last one had. 1: done; -1: the two do not agree on it; 0: too dark still to tell).
  */
 #define ISP_PARTS       12
 void isp_around(struct isp *isp, const struct isp_stats *s, float weight);
 /* red over green and blue over green of the middle 1/narrower of the frame each way, in 4 by 3 parts; 0: too dark or too bright */
 void isp_parts(const struct isp *isp, const struct hakios_camera_frame *f, const uint8_t *raw, float narrower, float parts[ISP_PARTS][2]);
-bool isp_match(struct isp *isp, float light, const float wb[3], const float last[ISP_PARTS][2], const float own[ISP_PARTS][2], float by[2]);
+int isp_match(struct isp *isp, float light, const float wb[3], const float last[ISP_PARTS][2], const float own[ISP_PARTS][2], float by[2]);
 /* the share of the way a value kept level over `seconds' goes in ns nanoseconds: the same pace however often it is run */
 float isp_share(uint64_t ns, float seconds);
 /*

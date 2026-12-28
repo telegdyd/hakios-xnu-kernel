@@ -1465,6 +1465,31 @@ bright_grey(void *context, size_t y)
 }
 
 /*
+ * Whether the dark frame, brought to the picture's exposure, is as light as that, by what is neither cut off nor lost in noise. (One
+ * lighter than it is said to be was laid over the picture out of place, as the wrong place came nearer to it: letters twice.)
+ */
+static bool
+bright_fits(const struct merge *m)
+{
+	const struct plane *a = &m->small[0], *b = &m->small[1];
+	const float black = 4.0f * m->f->black, white = 4 * 1023 - black;
+	const size_t cells = (size_t)a->w * a->h;
+	double is = 0, said = 0;
+	size_t n = 0;
+
+	for (size_t i = 0; i < cells; i++) {
+		const float v = (a->p[i] - black) / white;
+
+		if (v > 0.1f && v < 0.5f) {
+			is += b->p[i] - black;
+			said += a->p[i] - black;
+			n++;
+		}
+	}
+	return n * 100 < cells || (is > 0.7 * said && is < 1.4 * said);
+}
+
+/*
  * A cell of light that the dark frame has cut off as well, by how much each value is (cut, 0 to 1): it was at least as bright as
  * that. Taken for what it was, the white balance made pink of it, red and blue being given more than green. Red and blue are
  * as bright as the brightest there, and green as the two are; what is not cut off stays, so a red lamp is still red.
@@ -1716,6 +1741,10 @@ merge_highlights(const struct hakios_camera_frame *f, uint8_t *raw, const uint8_
 	each((size_t)m->h, &t, bright_grey);
 	quarter(&m->grey[1], &m->small[1]);
 	quarter(&m->small[1], &m->tiny[1]);
+	if (!bright_fits(m)) {
+		free(room);
+		return 0;
+	}
 	align_whole(m, 0);
 	each((size_t)m->th, m, align_row);
 	each((size_t)m->bh, &t, bright_blocks);

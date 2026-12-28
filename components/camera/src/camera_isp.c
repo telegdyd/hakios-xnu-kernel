@@ -650,7 +650,7 @@ less_float(const void *a, const void *b)
 	return x < y ? -1 : x > y;
 }
 
-bool
+int
 isp_match(struct isp *isp, float light, const float wb[3], const float last[ISP_PARTS][2], const float own[ISP_PARTS][2], float by[2])
 {
 	struct isp_tuning *t = isp->tuning;
@@ -658,7 +658,7 @@ isp_match(struct isp *isp, float light, const float wb[3], const float last[ISP_
 	unsigned n = 0;
 
 	if (t == NULL || t->refs < 2 || !(light > 0) || !(wb[0] > 0) || !(wb[2] > 0)) {
-		return false;
+		return -1;
 	}
 	for (int i = 0; i < ISP_PARTS; i++) {
 		if (last[i][0] > 0 && own[i][0] > 0) {
@@ -667,18 +667,18 @@ isp_match(struct isp *isp, float light, const float wb[3], const float last[ISP_
 		}
 	}
 	if (n < ISP_PARTS / 2) {
-		return false;
+		return 0;
 	}
 	line_light(t, 1e6f / light, &line[0], &line[1]);
 	for (int c = 0; c < 2; c++) {
 		qsort(ratio[c], n, sizeof(float), less_float);
 		/* (the middle half of them within an eighth: else it is not the same scene in both, or something moved) */
 		if (ratio[c][n * 3 / 4] > ratio[c][n / 4] * 1.125f) {
-			return false;
+			return -1;
 		}
 		by[c] = ratio[c][n / 2] / wb[c * 2] / line[c];
 		if (!(by[c] > 0.8f && by[c] < 1.25f)) {
-			return false;           /* (no two lenses differ so: one of the two is mistaken) */
+			return -1;              /* (no two lenses differ so: one of the two is mistaken) */
 		}
 	}
 	for (uint32_t i = 0; i < t->refs; i++) {
@@ -686,7 +686,7 @@ isp_match(struct isp *isp, float light, const float wb[3], const float last[ISP_
 		t->ref[i][1] *= by[1];
 	}
 	isp_light(isp, light);
-	return true;
+	return 1;
 }
 
 void

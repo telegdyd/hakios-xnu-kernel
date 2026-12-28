@@ -4158,8 +4158,8 @@ still_highlights(struct still_job *j)
 
 	(void)merge_raw(&j->frame, j->dark, j->darks, 1, still_each);
 	const float most = merge_highlights(&j->frame, j->raw, j->dark[0], ratio, j->isp.wb, still_each);
-	say("the photograph: light up to %.2f of white from %d frames of 1/%.1f the exposure, in %.0f ms", most, j->darks,
-	    ratio, still_ms(began));
+	say("the photograph: light up to %.2f of white from %d frames of 1/%.1f the exposure, in %.0f ms%s", most, j->darks,
+	    ratio, still_ms(began), most > 0 ? "" : ": none, they are not of that light");
 }
 
 static void
@@ -5778,7 +5778,8 @@ worker(void *context)
 			warmed = false;
 			lux = -1;
 			cct = -1;
-			wb_age_ns = 0;
+			wb_age_ns = a3_ns = 0;          /* (the last lens's frames are not this one's time) */
+			a3_sequence = 0;
 			isp.asked = false;
 			/* (the lens that ran beside has the last one's exposure, and wants as much more by numbers) */
 			isp.digital = mix.on ? isp.digital : 1.0f;
@@ -5863,18 +5864,23 @@ worker(void *context)
 				isp_parts(&isp, f, raw, middle * lens_length(&longer) / parts_length, parts[1]);
 				memcpy(parts_wb, isp.wb, sizeof(parts_wb));
 			} else if (parts_light > 0) {
+				const float was[3] = { isp.wb[0], isp.wb[1], isp.wb[2] };
 				float own[ISP_PARTS][2], by[2] = { 1, 1 };
 
 				isp_parts(&isp, f, raw, parts_length / lens_length(f), own);
-				const bool same = isp_match(&isp, parts_light, parts_wb, parts[f->sensor == sensor_tele], own, by);
+				const int same = isp_match(&isp, parts_light, parts_wb, parts[f->sensor == sensor_tele], own, by);
 
-				/* (its first frames may be too dark for it yet) */
-				if (same || wb_age_ns > 600000000) {
-					say("white balance: by the same parts of the scene as the main lens's: %s, the lights' red x%.3f blue x%.3f (%.0f K)",
-					    same ? "matched" : "they do not agree", by[0], by[1], parts_light);
+				/* (its first frames are too dark for it where it takes less light, until its exposure is found) */
+				if (same > 0 || wb_age_ns > (same < 0 ? 600000000 : 3000000000)) {
+					say("white balance: by the same parts of the scene as the main lens's: %s, the lights' red x%.3f blue x%.3f (%.0f K), "
+					    "after %llu ms", same > 0 ? "matched" : same < 0 ? "they do not agree" : "too dark", by[0], by[1], parts_light,
+					    (unsigned long long)(wb_age_ns / 1000000));
 					parts_light = 0;
 				}
-				if (same) {
+				if (same > 0) {
+					if (wb_age_ns > 300000000) {
+						memcpy(isp.wb, was, sizeof(was));       /* (seen by now: isp_awb() goes there, no jump) */
+					}
 					isp_measure(&isp, f, raw, ae_spot ? window : NULL, &st);
 				}
 			}
