@@ -117,11 +117,20 @@ typedef enum { PERFCONTROL_CLASS_IDLE = 1, PERFCONTROL_CLASS_KERNEL, PERFCONTROL
 	PERFCONTROL_CLASS_UTILITY, PERFCONTROL_CLASS_NONUI, PERFCONTROL_CLASS_USER_INITIATED, PERFCONTROL_CLASS_UI,
 	PERFCONTROL_CLASS_ABOVEUI, PERFCONTROL_CLASS_MAX } perfcontrol_class_t;
 typedef struct thread_group_data { uint64_t thread_group_id; void *thread_group_data; uint32_t thread_group_size, thread_group_flags; } *thread_group_data_t;
-#define SCHED_PERFCONTROL_CALLBACKS_VERSION_3 3
+#define SCHED_PERFCONTROL_CALLBACKS_VERSION_7 7
 #define SCHED_PERFCONTROL_PREFERRED_CLUSTER_OVERRIDE_NONE UINT32_MAX
 #define SCHED_PERFCONTROL_PREFERRED_CLUSTER_MIGRATE_RUNNING 1
 #define SCHED_PERFCONTROL_PREFERRED_CLUSTER_MIGRATE_RUNNABLE 2
-struct sched_perfcontrol_callbacks { unsigned long version; void (*thread_group_init)(thread_group_data_t); };
+/* a frame's work told (osfmk/arm/machine_routines.h) */
+typedef void *perfcontrol_state_t;
+typedef enum { WORK_INTERVAL_START, WORK_INTERVAL_UPDATE, WORK_INTERVAL_FINISH } work_interval_ctl_t;
+typedef struct perfcontrol_work_interval_instance { work_interval_ctl_t ctl; uint32_t create_flags; uint64_t complexity, thread_id,
+	work_interval_id, instance_id, start, finish, deadline, thread_group_id; void *thread_group_data; } *perfcontrol_work_interval_instance_t;
+struct sched_perfcontrol_callbacks { unsigned long version; void (*thread_group_init)(thread_group_data_t);
+	void (*work_interval_ctl)(perfcontrol_state_t, perfcontrol_work_interval_instance_t); };
+static void (*frames_told)(perfcontrol_state_t, perfcontrol_work_interval_instance_t);
+static int fake_cpu;                    /* the processor a frame's work ends on */
+static int cpu_number(void) { return fake_cpu; }
 static uint64_t a_group[1];             /* the group's machine data, which the scheduler finds the group by */
 static _Atomic uint32_t told[PERFCONTROL_CLASS_MAX], told_times;
 
@@ -143,10 +152,13 @@ sched_perfcontrol_register_callbacks(struct sched_perfcontrol_callbacks *callbac
 {
 	struct thread_group_data data = { .thread_group_id = 1, .thread_group_data = a_group };
 
-	if (callbacks->version != 3 || size_of_state != 0) {
+	if (callbacks->version != 7 || size_of_state != 0 || callbacks->work_interval_ctl == NULL) {
 		abort();
 	}
-	callbacks->thread_group_init(&data);
+	frames_told = callbacks->work_interval_ctl;
+	if (callbacks->thread_group_init != NULL) {     /* (the governor starts before the classes are placed) */
+		callbacks->thread_group_init(&data);
+	}
 }
 
 /*
@@ -463,7 +475,71 @@ governor_goes_up_at_once(void)
 	look(0);
 	CHECK(epss.wanted[1] == 1, "not down: a look at its row came between: %u", epss.wanted[1]);
 	look(90);
-	CHECK(epss.wanted[1] == 8, "90%%: the top: %u", epss.wanted[1]);
+	CHECK(epss.wanted[1] == 3, "90%% of 710.4 MHz: half as much again, 1209.6: %u", epss.wanted[1]);
+	look(100);
+	look(100);
+	CHECK(epss.wanted[1] == 8, "still: the top: %u", epss.wanted[1]);
+}
+
+/* a frame told: its work took USED of the HAD us left from its start on, and shown GAP us after the one before */
+static void
+frame(uint64_t used, uint64_t had, uint32_t gap)
+{
+	static uint64_t number;
+	struct perfcontrol_work_interval_instance told_of = { .ctl = WORK_INTERVAL_START, .create_flags = 0x2u << 28 };
+	uint64_t us;
+
+	/* (the clock goes on by itself: the work is made of it, and is as long as that or a little longer) */
+	told_of.instance_id = ++number;
+	nanoseconds_to_absolutetime(NSEC_PER_USEC, &us);
+	const uint64_t start = mach_absolute_time();
+	told_of.start = start;
+	told_of.deadline = start + had * us;
+	frames_told(NULL, &told_of);
+	while (mach_absolute_time() < start + used * us) {
+	}
+	told_of.ctl = WORK_INTERVAL_FINISH;
+	frames_told(NULL, &told_of);
+	hakios_cpufreq_frame_shown(gap, 8333);
+}
+
+/* the clocks by the frames' work: a movie's frames as fast as they need it, an interface in motion at the top */
+static void
+governor_goes_by_the_frames(void)
+{
+	governed();
+	nanoseconds_to_absolutetime(GOV_HINT_MS * NSEC_PER_MSEC, &gov_hint_span);
+	fake_cpu = 4;
+	CHECK(frames_told != NULL, "the frames' work asked for");
+	for (int i = 0; i < 40; i++) {
+		frame(200, 6000, i % 3 ? 16667 : 12000);
+		look(20);
+	}
+	CHECK(epss.wanted[1] <= 1, "easy frames, one now and then early: as the load asks: %u", epss.wanted[1]);
+	for (int i = 0; i < 12; i++) {
+		frame(2800, 4000, 16667);       /* as much as it is to be: the speed there is is enough */
+		look(20);
+	}
+	CHECK(epss.wanted[1] >= 1 && epss.wanted[1] < 8, "hardly in time at a low row: faster, not the top: %u", epss.wanted[1]);
+	for (int i = 0; i < 12; i++) {
+		frame(5000, 4000, 16667);
+		look(20);
+	}
+	CHECK(epss.wanted[1] == 8 && gov_frames_late == 12, "never in time: up to the top: %u, %llu late", epss.wanted[1],
+	    (unsigned long long)gov_frames_late);
+	for (int i = 0; i < 60; i++) {
+		frame(200, 6000, 16667);
+		look(20);
+	}
+	CHECK(epss.wanted[1] <= 1, "easy again: down: %u", epss.wanted[1]);
+	frame(200, 6000, 8333);
+	frame(200, 6000, 8333);
+	look(20);
+	CHECK(epss.wanted[1] <= 1, "two in a row: no motion yet: %u", epss.wanted[1]);
+	frame(200, 6000, 8333);
+	look(20);
+	CHECK(epss.wanted[1] == 8, "three at the panel's rate: the interface moves: the top: %u", epss.wanted[1]);
+	CHECK(gov_frames == 40 + 12 + 12 + 60 + 3, "counted: %llu", (unsigned long long)gov_frames);
 }
 
 /* at the run's end the governed groups at their top rows, and no other written */
@@ -684,6 +760,7 @@ main(int argc, char **argv)
 		{ "not_in_charge", not_in_charge }, { "core_counts_said", core_counts_said }, { "odd_tables", odd_tables }, { "off_by_default", off_by_default }, { "not_listed", not_listed },
 		{ "unknown_board", unknown_board }, { "governor_starts", governor_starts }, { "governor_row_past_the_table", governor_row_past_the_table },
 		{ "governor_goes_down_slowly", governor_goes_down_slowly }, { "governor_goes_up_at_once", governor_goes_up_at_once },
+		{ "governor_goes_by_the_frames", governor_goes_by_the_frames },
 		{ "governor_quiesced", governor_quiesced }, { "governor_leaves_a_shared_group", governor_leaves_a_shared_group },
 		{ "governor_not_with_thermal", governor_not_with_thermal }, { "small_cores_parked", small_cores_parked },
 		{ "small_cores_kept_parked", small_cores_kept_parked }, { "small_cores_not_parked", small_cores_not_parked },

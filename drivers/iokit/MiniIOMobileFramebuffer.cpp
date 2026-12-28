@@ -347,7 +347,7 @@ extern "C" void hakios_panel_hold_state(uint32_t * now, uint32_t * sets, uint32_
 extern "C" void loader_screen_shown(uint64_t phys);
 extern "C" void loader_screen_shown_frame(uint64_t phys, uint32_t width, uint32_t height, uint32_t stride);
 extern "C" void hakios_mmio_watch(const char * name, uint32_t phys);
-extern "C" void hakios_cpufreq_frame_hint(uint32_t gap_us, uint32_t period_us, uint32_t gpu_wait_us);
+extern "C" void hakios_cpufreq_frame_shown(uint32_t gap_us, uint32_t period_us);
 #define CTL_INTF_FLUSH          0x110
 #define CTL_FLUSH_INTF          (1u << 31)              /* (dpu_hw_ctl.c: INTF_IDX, with CTL_INTF_FLUSH's bit for the interface) */
 class IOMobileFramebuffer;
@@ -5777,7 +5777,7 @@ void
 IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 {
 	uint32_t set = swapWord(swap, SWAP_LAYERS_SET);
-	uint64_t began = mach_absolute_time(), gpuWaitUs = 0, nanos, ready, shown, composed, drawn;
+	uint64_t began = mach_absolute_time(), nanos, ready, shown, composed, drawn;
 	const uint64_t taken = began;
 	fPaceSwap = swapWord(swap, SWAP_ID);
 	uint32_t layers = 0, pictures[4] = { 0, 0, 0, 0 };
@@ -5854,7 +5854,6 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 		pictures[layer] = surfaces[layer] != NULL ? surfaces[layer]->drawn : 0;
 	}
 	fStatWaiting += mach_absolute_time() - began;
-	gpuWaitUs = micros(mach_absolute_time() - began);
 	began = ready = mach_absolute_time();
 	if (gOnTheBeat) {
 		uint64_t period, aim, next;
@@ -5988,11 +5987,10 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 	}
 	fSecFrames++;
 	{
-		uint32_t hz = refreshHz();
-		uint32_t periodUs = hz != 0 ? 1000000u / hz : 8333u;
-		uint32_t gapUs = fLastFrame != 0 ? (uint32_t) MIN(micros(began - fLastFrame), 1000000ULL) : 0;
+		const uint32_t hz = refreshHz();
 
-		hakios_cpufreq_frame_hint(gapUs, periodUs, (uint32_t) MIN(gpuWaitUs, 1000000ULL));
+		hakios_cpufreq_frame_shown(fLastFrame != 0 ? (uint32_t) MIN(micros(began - fLastFrame), 1000000ULL) : 1000000u,
+		    hz != 0 ? 1000000u / hz : 8333u);
 	}
 	if (fLastFrame != 0) {
 		absolutetime_to_nanoseconds(began - fLastFrame, &nanos);

@@ -1,25 +1,62 @@
 diff --git a/bsd/kern/sys_work_interval.c b/bsd/kern/sys_work_interval.c
 --- a/bsd/kern/sys_work_interval.c
 +++ b/bsd/kern/sys_work_interval.c
-@@ -265,6 +265,22 @@ work_interval_ctl(__unused proc_t p, struct work_interval_ctl_args *uap,
+@@ -265,6 +265,59 @@ work_interval_ctl(__unused proc_t p, struct work_interval_ctl_args *uap,
  
  		break;
  
-+	case 6:
-+	case 7:
-+	case 8:
++	case 6:         /* a frame's work starts, */
++	case 7:         /* has another deadline, */
++	case 8: {       /* is finished */
 +		/*
 +		 * (hakios) Not in the open source: what os_workgroup_interval_start(), _update() and
-+		 * _finish() of Darwin send, for the performance controller, which is not here either.
-+		 * CoreAudio does it in every I/O cycle and logs an error each time it is refused: fifty
-+		 * lines a second from the audio server's real-time thread. For its threads, and only
-+		 * for them, there is nothing to do and nothing wrong. (The window server asks for its
-+		 * frames too, and is used to the refusal.)
++		 * _finish() of Darwin send (work_interval_instance_t), for the performance controller:
++		 * here the governor of the cores' clocks (drivers/board/cpufreq.c), which goes by what a
++		 * frame's work took of the time it had. The instance's number goes back at the start; without
++		 * one the library does not tell the finish.
 +		 */
-+		if (kern_work_interval_type_of_thread(current_thread()) == WORK_INTERVAL_TYPE_COREAUDIO) {
++		struct {
++			uint64_t        work_interval_id, instance_id, start, finish, deadline, complexity;
++			uint32_t        create_flags, reserved;
++			uint64_t        telemetry[5];
++		} instance;
++		_Static_assert(sizeof(instance) == 96, "work_interval_instance_t of libsystem_kernel");
++		const uint32_t type = kern_work_interval_type_of_thread(current_thread());
++
++		/*
++		 * CoreAudio does it in every I/O cycle and logs an error each time it is refused: fifty
++		 * lines a second from the audio server's real-time thread. Its cycles are not judged: there is
++		 * nothing to do and nothing wrong.
++		 */
++		if (type == WORK_INTERVAL_TYPE_COREAUDIO) {
 +			return 0;
 +		}
-+		return ENOTSUP;
++		if (type != WORK_INTERVAL_TYPE_COREANIMATION && type != WORK_INTERVAL_TYPE_CA_CLIENT) {
++			return ENOTSUP;
++		}
++		if (uap->arg == USER_ADDR_NULL || uap->len != sizeof(instance)) {
++			return EINVAL;
++		}
++		if ((error = copyin(uap->arg, &instance, sizeof(instance)))) {
++			return error;
++		}
++		struct kern_work_interval_instance_args instance_args = {
++			.work_interval_id   = uap->work_interval_id,
++			.instance_id        = instance.instance_id,
++			.start              = instance.start,
++			.finish             = instance.finish,
++			.deadline           = instance.deadline,
++			.complexity         = instance.complexity,
++		};
++		if (kern_work_interval_instance(current_thread(), operation - 6, &instance_args) != KERN_SUCCESS) {
++			return EINVAL;
++		}
++		if (operation == 6) {
++			error = copyout(&instance_args.instance_id,
++			    uap->arg + __offsetof(typeof(instance), instance_id), sizeof(instance_args.instance_id));
++		}
++		break;
++	}
 +
  	default:
  		return ENOTSUP;
@@ -369,6 +406,18 @@ diff --git a/osfmk/kern/exception.c b/osfmk/kern/exception.c
  
  	exception_info_t info = {
  		/*
+diff --git a/osfmk/kern/machine.h b/osfmk/kern/machine.h
+--- a/osfmk/kern/machine.h
++++ b/osfmk/kern/machine.h
+@@ -140,6 +140,8 @@ extern void machine_max_runnable_latency(uint64_t bg_max_latency,
+     uint64_t realtime_max_latency);
+ 
+ extern void machine_work_interval_notify(thread_t thread, struct kern_work_interval_args* kwi_args);
++struct kern_work_interval_instance_args;
++extern void machine_work_interval_instance(thread_t thread, uint32_t ctl, const struct kern_work_interval_instance_args *args);
+ 
+ 
+ extern void machine_perfcontrol_deadline_passed(uint64_t deadline);
 diff --git a/osfmk/kern/processor.c b/osfmk/kern/processor.c
 --- a/osfmk/kern/processor.c
 +++ b/osfmk/kern/processor.c
@@ -1407,7 +1456,7 @@ diff --git a/osfmk/kern/thread.h b/osfmk/kern/thread.h
 diff --git a/osfmk/kern/work_interval.c b/osfmk/kern/work_interval.c
 --- a/osfmk/kern/work_interval.c
 +++ b/osfmk/kern/work_interval.c
-@@ -719,6 +719,18 @@ work_interval_get_priority(thread_t thread)
+@@ -719,6 +719,37 @@ work_interval_get_priority(thread_t thread)
  	return priority;
  }
  
@@ -1423,18 +1472,44 @@ diff --git a/osfmk/kern/work_interval.c b/osfmk/kern/work_interval.c
 +	return work_interval ? work_interval->wi_create_flags & WORK_INTERVAL_TYPE_MASK : WORK_INTERVAL_TYPE_LAST;
 +}
 +
++/* (hakios) For the performance controller, as kern_work_interval_notify(): only of the interval the thread has joined. */
++kern_return_t
++kern_work_interval_instance(thread_t thread, uint32_t ctl, struct kern_work_interval_instance_args *args)
++{
++	static _Atomic uint64_t instances = 0;
++	const struct work_interval *work_interval = thread->th_work_interval;
++
++	assert(thread == current_thread());
++	if (work_interval == NULL || work_interval->wi_id != args->work_interval_id) {
++		return KERN_INVALID_ARGUMENT;
++	}
++	if (ctl == 0) {
++		args->instance_id = os_atomic_inc(&instances, relaxed);
++	}
++	args->create_flags = work_interval->wi_create_flags;
++	machine_work_interval_instance(thread, ctl, args);
++	return KERN_SUCCESS;
++}
++
  kern_return_t
  kern_work_interval_get_policy(struct work_interval *work_interval,
      integer_t *policy,
 diff --git a/osfmk/kern/work_interval.h b/osfmk/kern/work_interval.h
 --- a/osfmk/kern/work_interval.h
 +++ b/osfmk/kern/work_interval.h
-@@ -132,6 +132,8 @@ extern kern_return_t
+@@ -132,6 +132,15 @@ extern kern_return_t
  kern_work_interval_notify(thread_t thread, struct kern_work_interval_args* kwi_args);
  extern kern_return_t
  kern_work_interval_set_name(mach_port_name_t port_name, char *name, size_t len);
 +extern uint32_t
 +kern_work_interval_type_of_thread(thread_t thread);
++/* (hakios) one piece of a work interval's work, a frame: CTL 0 it starts (its number is given), 1 changes, 2 is finished */
++struct kern_work_interval_instance_args {
++	uint64_t        work_interval_id, instance_id, start, finish, deadline, complexity;
++	uint32_t        create_flags;
++};
++extern kern_return_t
++kern_work_interval_instance(thread_t thread, uint32_t ctl, struct kern_work_interval_instance_args *args);
  extern kern_return_t
  kern_work_interval_set_workload_id(mach_port_name_t port_name,
      struct kern_work_interval_workload_id_args *workload_id_args);

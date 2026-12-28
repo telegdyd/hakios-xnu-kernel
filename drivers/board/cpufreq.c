@@ -16,6 +16,7 @@
  * whose hardware is not in charge of its clock (the block's enable bit clear) is left alone, as Linux leaves it.
  */
 #include <kern/clock.h>
+#include <kern/cpu_number.h>
 #include <kern/locks.h>
 #include <kern/thread.h>
 #include <libkern/libkern.h>
@@ -25,6 +26,7 @@
 #include <sys/board/input.h>
 #include <sys/sysctl.h>
 #include <sys/systm.h>
+#include <sys/work_interval.h>
 #include <vm/vm_kern.h>
 #include <vm/vm_kern_xnu.h>  /* xnu-12377: the KMA flags and kmem_alloc moved to the internal header */
 
@@ -520,17 +522,19 @@ qos_place_group(thread_group_data_t data)
 	    SCHED_PERFCONTROL_PREFERRED_CLUSTER_MIGRATE_RUNNING | SCHED_PERFCONTROL_PREFERRED_CLUSTER_MIGRATE_RUNNABLE);
 }
 
+static void gov_frame_work(perfcontrol_state_t state, perfcontrol_work_interval_instance_t frame);
+static struct sched_perfcontrol_callbacks perf_callbacks = {
+	.version = SCHED_PERFCONTROL_CALLBACKS_VERSION_7,
+	.work_interval_ctl = gov_frame_work,
+};
+
 /* Every thread group there is, and each made from now on (the registration goes over the ones there are) */
 static void
 qos_place_set(uint32_t how)
 {
-	static struct sched_perfcontrol_callbacks callbacks = {
-		.version = SCHED_PERFCONTROL_CALLBACKS_VERSION_3,
-		.thread_group_init = qos_place_group,
-	};
-
 	os_atomic_store(&qos_placed, how, relaxed);
-	sched_perfcontrol_register_callbacks(&callbacks, 0);
+	perf_callbacks.thread_group_init = qos_place_group;
+	sched_perfcontrol_register_callbacks(&perf_callbacks, 0);
 }
 
 /*
@@ -582,7 +586,7 @@ SYSCTL_UINT(_kern_hakios, OID_AUTO, qos_place, CTLFLAG_RW | CTLFLAG_LOCKED, &qos
  * row's voltage, and the SoC ran at 81-86 C on rc.jobs.fps (its thermal lines, logs/140658-run.log), where its
  * own limits hardware held the big cores to 2131 of 2400 MHz and the prime to 2208. Now, at every look (PARK_MS),
  * each group the kernel has all of is set to the lowest row of its table that covers what its busiest core did
- * at the speed it had, with GOV_HEADROOM_PCT to spare: up at once, to the top at once from GOV_UP_BUSY, and down
+ * at the speed it had, with GOV_HEADROOM_PCT to spare: up at once, by half as much again from GOV_UP_BUSY, and down
  * only after GOV_DOWN_LOOKS looks wanted it, to the most any of them wanted. A group with a core the kernel has
  * not got -- the small one, whose core 0 is the loader's, serving the flash while the kernel runs -- stays at
  * its top row. Not with thermal=2, which holds the rows back itself. At the run's end every group is put back
@@ -593,7 +597,7 @@ SYSCTL_UINT(_kern_hakios, OID_AUTO, qos_place, CTLFLAG_RW | CTLFLAG_LOCKED, &qos
 #define GOV_DOWN_LOOKS          4
 #define GOV_ROWS                40
 /*
- * And while the interface moves -- a finger on the screen, or a frame shown (hakios_cpufreq_hint(): the touch driver's
+ * And while the interface moves -- a finger on the screen, or a frame shown (the touch driver's
  * samples, the display's swaps) in the last GOV_HINT_MS -- no governed group below GOV_HINT_PCT of its top speed. By
  * load alone a frame's work came in bursts of a few milliseconds every 8.3, half the look busy or less, and the governor
  * held the big cores at 691-806 MHz between gestures and well into each: on the home screen's pages a frame in six
@@ -617,14 +621,15 @@ SYSCTL_DECL(_kern_hakios);
 SYSCTL_UINT(_kern_hakios, OID_AUTO, gov_hint_pct, CTLFLAG_RW | CTLFLAG_LOCKED, &gov_hint_pct, 0,
     "the governed groups' floor while the interface moves, in % of their top speed");
 SYSCTL_UINT(_kern_hakios, OID_AUTO, gov_split, CTLFLAG_RW | CTLFLAG_LOCKED, &gov_split, 0,
-    "1: instant touch boost + frame-slack floor on big/prime groups, load-only on small; 0: old flat floor");
+    "1: the fast groups at gov_hint_pct for a finger or an interface in motion, else at the speed the frames' work needs, "
+    "the small one by its load alone; 0: all of them at gov_hint_pct while any frame is shown");
 SYSCTL_UINT(_kern_hakios, OID_AUTO, screen_off_cap, CTLFLAG_RW | CTLFLAG_LOCKED, &screen_off_cap, 0,
     "1: cap small group below its efficiency knee while screen is off (lifted on audio or big-core wake); 0: uncapped");
 static uint64_t gov_hint_at;            /* mach_absolute_time() of the last hint (touch or frame) */
 static uint64_t gov_touch_at;           /* mach_absolute_time() of the last touch hint */
 static uint64_t gov_hint_span;          /* GOV_HINT_MS in absolute time */
 static uint32_t gov_hinted;             /* looks under a hint since the last line in the log */
-static uint32_t gov_frame_late, gov_frame_good;
+static uint64_t gov_motion_at;          /* ... of the last frame of an interface in motion (hakios_cpufreq_frame_shown()) */
 static int gov_small_group = -1;
 static struct gov_group {
 	vm_offset_t base;               /* 0: not governed */
@@ -632,7 +637,6 @@ static struct gov_group {
 	uint32_t cores;                 /* the kernel's cores in it, by cpu number */
 	uint32_t hint_row;              /* the lowest row while the interface moves (gov_hint_pct) */
 	uint32_t hint_pct;              /* ...for that floor */
-	uint32_t frame_row, frame_ok;   /* frame-slack floor (gov_split=1) */
 	uint64_t looks_at[GOV_ROWS];    /* (for the log: how many looks at each row) */
 	uint32_t mv[GOV_ROWS];          /* each row's voltage, from the table's voltage words (0: not read) */
 	uint64_t at[2][GOV_ROWS];       /* time at each row, mach_absolute_time() units: [0] screen on, [1] off */
@@ -642,7 +646,7 @@ static LCK_GRP_DECLARE(cpufreq_lck_grp, "hakios-cpufreq");
 static LCK_MTX_DECLARE(cpufreq_lock, &cpufreq_lck_grp);
 /* kern.hakios.cpupower: time with the screen on and off, under the interface's floor (all since the boot) */
 static uint64_t cpw_on, cpw_off, cpw_moving;
-static uint32_t cpw_touch_boosts, cpw_frame_snaps;
+static uint32_t cpw_touch_boosts;
 /*
  * EPSS's voltage table beside the frequency one (Linux qcom-cpufreq-hw.c: reg_volt_lut 0x200, bits 11:0 in mV). A
  * cycle's dynamic energy goes as the square of the voltage: the log gives each row's against the group's lowest, what
@@ -772,17 +776,13 @@ gov_start(void)
 		gov_hint_row(g);
 		/* (an index into khz[] and looks_at[]: never past the table, whatever the register reads; Linux bounds it too) */
 		g->row = MIN(rd(g->base + layout->perf_state), g->top);
-		gov_on = true;
+		if (!gov_on) {
+			gov_on = true;
+			sched_perfcontrol_register_callbacks(&perf_callbacks, 0);       /* (the frames' work told) */
+		}
 		tell("cpufreq: group %u (cores %#x) by its load: %u rows, %u to %u MHz; %u MHz at least while the interface moves\n", d,
 		    g->cores, g->rows, g->khz[0] / 1000, g->khz[g->top] / 1000, g->khz[g->hint_row] / 1000);
 	}
-}
-
-/* The interface moves: a touch sample, a frame shown (see GOV_HINT_MS). Any context but an interrupt's; cheap. */
-void
-hakios_cpufreq_hint(void)
-{
-	os_atomic_store(&gov_hint_at, mach_absolute_time(), relaxed);
 }
 
 /* When the last touch sample was, in mach_absolute_time() (0: none): the GPU's speed asks (board/adreno.c). */
@@ -812,8 +812,6 @@ hakios_cpufreq_touch_hint(void)
 		if (g->base == 0 || (int)d == gov_small_group) {
 			continue;
 		}
-		g->frame_row = g->hint_row;
-		g->frame_ok = 0;
 		if (g->row < g->hint_row) {
 			gov_set(g, g->hint_row);
 			cpw_touch_boosts++;
@@ -822,27 +820,89 @@ hakios_cpufreq_touch_hint(void)
 	lck_mtx_unlock(&cpufreq_lock);
 }
 
-/* Frame shown without requiring a touch: feed frame-slack control for big/fastest groups. */
+/*
+ * A frame shown, GAP_US after the one before. Three in a row at the panel's own rate: the interface is in motion, and all
+ * its programs with it (SpringBoard's part of a frame is told by nobody): the floor of GOV_HINT_PCT, as for a finger.
+ * Slower ones are a movie's or the camera's, one like the other: gov_frame_work() has what they need.
+ */
+#define GOV_IN_MOTION           3
 void
-hakios_cpufreq_frame_hint(uint32_t gap_us, uint32_t period_us, uint32_t gpu_wait_us)
+hakios_cpufreq_frame_shown(uint32_t gap_us, uint32_t period_us)
 {
-	os_atomic_store(&gov_hint_at, mach_absolute_time(), relaxed);
-	if (!gov_on || os_atomic_load(&gov_split, relaxed) == 0 || period_us == 0) {
-		return;
-	}
-	/* Late: inter-frame gap missed a 120 Hz or 60 Hz beat (not steady 60 / 30 / 10 Hz, including 3-tick 25 ms
-	 * beats of a 30 fps stream on a 120 Hz panel) while not GPU-bound. Waiting on the GPU (gpu_wait_us > period_us / 2)
-	 * is not CPU starvation: snapping big/prime clusters to max turbo cooks the SoC during camera/video workloads. */
-	const bool late = (gpu_wait_us <= period_us / 2) &&
-	    ((gap_us > period_us + 2000 && gap_us < 2 * period_us - 1500) ||
-	     (gap_us > 2 * period_us + 2000 && gap_us < 3 * period_us - 2000));
+	static uint32_t quick;          /* (the presenter's thread alone) */
+	const uint64_t now = mach_absolute_time();
 
-	if (late) {
-		os_atomic_inc(&gov_frame_late, relaxed);
-	} else {
-		os_atomic_inc(&gov_frame_good, relaxed);
+	os_atomic_store(&gov_hint_at, now, relaxed);
+	quick = gap_us < period_us + period_us / 2 ? quick + 1 : 0;
+	if (quick >= GOV_IN_MOTION) {
+		os_atomic_store(&gov_motion_at, now, relaxed);
 	}
 }
+
+/*
+ * A frame's work, as the window server tells it (os_workgroup_interval_start(), _finish(); bsd/kern/sys_work_interval.c):
+ * when it began, when it was done and by when it had to be, which is what the clocks are for. Before, the time between
+ * two frames on the panel was all there was to go by: the camera's 60 a second, each a millisecond or three early or late,
+ * looked like frames missed all the time, and the fast cores and the memory stood at their top for it.
+ * The speed asked for is the one that has the work done in GOV_FRAME_AIM of its time: more at once, less by an eighth of
+ * the way a frame. The frame's own start is the display's beat, some 2 ms before the thread is at it: its time is from
+ * the call on. No lock here: it is the window server's system call.
+ */
+#define GOV_FRAME_AIM           70              /* % of its time */
+static uint32_t gov_frame_need;                 /* the speed the frames need, in thousandths of the top */
+static uint64_t gov_frames, gov_frames_late, gov_frame_us, gov_frame_had_us;
+
+static void
+gov_frame_work(perfcontrol_state_t state __unused, perfcontrol_work_interval_instance_t frame)
+{
+	static uint64_t number, began;
+	const uint64_t now = mach_absolute_time();
+	const uint32_t cpu = (uint32_t)cpu_number();
+	uint64_t used, had = 0;
+
+	if (frame->ctl == WORK_INTERVAL_START) {
+		number = frame->instance_id;
+		began = now;
+	}
+	if (frame->ctl != WORK_INTERVAL_FINISH || frame->instance_id != number || frame->deadline == 0) {
+		return;
+	}
+	absolutetime_to_nanoseconds(now - began, &used);
+	if (frame->deadline > began) {
+		absolutetime_to_nanoseconds(frame->deadline - began, &had);
+	}
+	used /= NSEC_PER_USEC;
+	had = MAX(had / NSEC_PER_USEC, 1000);           /* (begun with less than a millisecond left: that was not the work's) */
+	os_atomic_inc(&gov_frames, relaxed);
+	os_atomic_add(&gov_frames_late, used > had, relaxed);
+	os_atomic_add(&gov_frame_us, used, relaxed);
+	os_atomic_add(&gov_frame_had_us, had, relaxed);
+	for (uint32_t d = 0; d < CPUFREQ_GROUPS; d++) {
+		const struct gov_group *g = &gov[d];
+
+		if (g->base != 0 && cpu < 32 && (g->cores >> cpu & 1) != 0) {
+			const uint64_t speed = 1000ull * g->khz[g->row] / g->khz[g->top];
+			const uint32_t need = (uint32_t)MIN(speed * used * 100 / (had * GOV_FRAME_AIM), 1000);
+			const uint32_t was = os_atomic_load(&gov_frame_need, relaxed);
+
+			os_atomic_store(&gov_frame_need, need >= was ? need : was - (was - need + 7) / 8, relaxed);
+		}
+	}
+}
+
+static int
+frame_work_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+{
+	const uint64_t frames = os_atomic_load(&gov_frames, relaxed), n = MAX(frames, 1);
+	char text[200];
+
+	snprintf(text, sizeof(text), "%llu frames, %llu late; %llu us of work in %llu, the mean; speed needed now %u of 1000", frames,
+	    os_atomic_load(&gov_frames_late, relaxed), os_atomic_load(&gov_frame_us, relaxed) / n,
+	    os_atomic_load(&gov_frame_had_us, relaxed) / n, os_atomic_load(&gov_frame_need, relaxed));
+	return SYSCTL_OUT(req, text, strlen(text) + 1);
+}
+SYSCTL_PROC(_kern_hakios, OID_AUTO, frame_work, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0, frame_work_sysctl, "A",
+    "the frames' work as the window server tells it, since the boot, and the speed of the fast cores it asks for");
 
 /* a look: BUSY the share of the last look each core was busy, in percent */
 static void
@@ -858,8 +918,9 @@ gov_look(const uint32_t *busy)
 	const bool cap_small = screen_off && os_atomic_load(&screen_off_cap, relaxed) != 0 &&
 	    !(hakios_audio_active != NULL && hakios_audio_active()) &&
 	    !(psci_smp_screen_off_level != NULL && psci_smp_screen_off_level() >= 2);
-	const uint32_t late_n = __atomic_exchange_n(&gov_frame_late, 0, __ATOMIC_RELAXED);
-	const uint32_t good_n = __atomic_exchange_n(&gov_frame_good, 0, __ATOMIC_RELAXED);
+	const uint64_t motion = os_atomic_load(&gov_motion_at, relaxed);
+	const bool in_motion = motion != 0 && now - motion < gov_hint_span;
+	const uint32_t frames_need = moving ? os_atomic_load(&gov_frame_need, relaxed) : 0;
 
 	gov_hinted += moving;
 	lck_mtx_lock(&cpufreq_lock);
@@ -880,7 +941,9 @@ gov_look(const uint32_t *busy)
 		for (want = 0; want < g->top && g->khz[want] < need; want++) {
 		}
 		if (most >= GOV_UP_BUSY) {
-			want = g->top;
+			/* it may want any speed: half as much again, the top in 24 ms from the lowest row */
+			for (; want < g->top && g->khz[want] < g->khz[g->row] / 2 * 3; want++) {
+			}
 		}
 		if (g->hint_pct != MIN(gov_hint_pct, 100u)) {
 			gov_hint_row(g);
@@ -890,34 +953,11 @@ gov_look(const uint32_t *busy)
 				want = g->hint_row;
 			}
 		} else if ((int)d != gov_small_group) {
-			if (touching) {
-				g->frame_row = g->hint_row;
-				g->frame_ok = 0;
-				if (want < g->hint_row) {
-					want = g->hint_row;
-				}
-			} else if (moving) {
-				if (late_n != 0 && most >= 45) {
-					if (g->frame_row < g->hint_row) {
-						cpw_frame_snaps++;
-					}
-					g->frame_row = g->hint_row;
-					g->frame_ok = 0;
-				} else if (good_n != 0 || late_n != 0) {
-					g->frame_ok += good_n + late_n;
-					if (g->frame_ok >= 4) {
-						g->frame_ok = 0;
-						if (g->frame_row > 0) {
-							g->frame_row--;
-						}
-					}
-				}
-				if (want < g->frame_row) {
-					want = g->frame_row;
-				}
+			if (touching || in_motion) {
+				want = MAX(want, g->hint_row);
 			} else {
-				g->frame_row = 0;
-				g->frame_ok = 0;
+				for (; want < g->top && g->khz[want] < g->khz[g->top] / 1000 * frames_need; want++) {
+				}
 			}
 		}
 		if (cap_small && (int)d == gov_small_group && want > g->eff_row) {
@@ -993,9 +1033,9 @@ cpupower_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused 
 
 	lck_mtx_lock(&cpufreq_lock);
 	at = (size_t)snprintf(text, sizeof(text),
-	    "screen on %llu.%llu s (moving %llu.%llu s, touch_boosts %u, frame_snaps %u), off %llu.%llu s",
+	    "screen on %llu.%llu s (moving %llu.%llu s, touch_boosts %u), off %llu.%llu s",
 	    cpupower_ds(cpw_on) / 10, cpupower_ds(cpw_on) % 10, cpupower_ds(cpw_moving) / 10, cpupower_ds(cpw_moving) % 10,
-	    cpw_touch_boosts, cpw_frame_snaps, cpupower_ds(cpw_off) / 10, cpupower_ds(cpw_off) % 10);
+	    cpw_touch_boosts, cpupower_ds(cpw_off) / 10, cpupower_ds(cpw_off) % 10);
 	if (psci_smp_screen_off_stats != NULL && at < sizeof(text) - 96) {
 		uint64_t lvl_abs[4] = { 0 };
 		uint32_t lvls = 0, chg = 0;

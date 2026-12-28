@@ -405,6 +405,43 @@ diff --git a/osfmk/arm/machine_routines.h b/osfmk/arm/machine_routines.h
  uint64_t ml_get_hwclock_speculative(void);
  
  #ifdef __arm64__
+diff --git a/osfmk/arm/machine_routines_common.c b/osfmk/arm/machine_routines_common.c
+--- a/osfmk/arm/machine_routines_common.c
++++ b/osfmk/arm/machine_routines_common.c
+@@ -792,6 +792,33 @@ machine_work_interval_notify(thread_t thread,
+ }
+ 
+ 
++/* (hakios) a frame's start (CTL 0), change (1) or finish (2) to the performance controller */
++void
++machine_work_interval_instance(thread_t thread, uint32_t ctl, const struct kern_work_interval_instance_args *args)
++{
++	if (sched_perfcontrol_work_interval_ctl == sched_perfcontrol_work_interval_ctl_default) {
++		return;
++	}
++	struct perfcontrol_work_interval_instance instance = {
++		.ctl            = ctl == 0 ? WORK_INTERVAL_START : ctl == 1 ? WORK_INTERVAL_UPDATE : WORK_INTERVAL_FINISH,
++		.create_flags   = args->create_flags,
++		.complexity     = args->complexity,
++		.thread_id      = thread->thread_id,
++		.work_interval_id = args->work_interval_id,
++		.instance_id    = args->instance_id,
++		.start          = args->start,
++		.finish         = args->finish,
++		.deadline       = args->deadline,
++	};
++#if CONFIG_THREAD_GROUPS
++	struct thread_group *tg = thread_group_get(thread);
++	instance.thread_group_id = thread_group_get_id(tg);
++	instance.thread_group_data = thread_group_get_machine_data(tg);
++#endif
++
++	sched_perfcontrol_work_interval_ctl(FIND_PERFCONTROL_STATE(thread), &instance);
++}
++
+ void
+ machine_perfcontrol_deadline_passed(uint64_t deadline)
+ {
 diff --git a/osfmk/arm/model_dep.c b/osfmk/arm/model_dep.c
 --- a/osfmk/arm/model_dep.c
 +++ b/osfmk/arm/model_dep.c
