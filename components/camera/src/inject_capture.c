@@ -2101,8 +2101,30 @@ hdr_wide_colour(id self, SEL sel, bool wide, int space, uint32_t source, dimensi
  * the glass included, at each of the panel's 120 refreshes, new picture or not: 314 MHz of the GPU's work for a preview
  * of 30 pictures a second, which left too little for recording in HDR. (Looked at with every picture: the queue is
  * made anew with each size, by a method that is not in the class.)
+ *
+ * With kCAImageQueueAsync cleared, CAImageQueueInsertImage wakes the window server immediately on insert. Sync
+ * strategy 3 (_displayTimeSyncedWithFramePTS:) still stamps each preview frame with a future 120 Hz vsync time meant
+ * for an asynchronous hardware plane, so backboardd wakes at the immediately following vsync (re-compositing the old
+ * frame) and again 8.3 ms later when the target time arrives (45-55 fps in 30 fps video, 120 fps in 60 fps video).
+ * Strategy 1 (immediate, displayTime = -1e10) lets backboardd composite once per camera frame.
  */
 static void (*original_preview_render)(id, SEL, void *, id);
+static void (*original_set_sync_strategy)(id, SEL, int);
+
+static void
+preview_set_sync_strategy(id self, SEL sel, int strategy)
+{
+	static int told;
+
+	if (strategy > 1) {
+		if (!told) {
+			told = 1;
+			say("hakios: cameracaptured: preview sync strategy %d -> 1 (immediate)\n", strategy);
+		}
+		strategy = 1;
+	}
+	original_set_sync_strategy(self, sel, strategy);
+}
 
 static void
 preview_render(id self, SEL sel, void *sample, id input)
@@ -2221,6 +2243,9 @@ camera_init(void)
 	}
 	if (replace("BWImageQueueSinkNode", "renderSampleBuffer:forInput:", "v@:^{}@", (IMP)preview_render, &was)) {
 		original_preview_render = (void (*)(id, SEL, void *, id))was;
+	}
+	if (replace("BWImageQueueSinkNode", "setSyncStrategy:", "v@:i", (IMP)preview_set_sync_strategy, &was)) {
+		original_set_sync_strategy = (void (*)(id, SEL, int))was;
 	}
 	if (!replace_class_method("BWFigCaptureDeviceVendor", "sharedCaptureDeviceVendorWithDefaultDeviceCreateFunction:",
 	    "@@:^?", (IMP)vendor_factory, &was)) {
