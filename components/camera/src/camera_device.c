@@ -574,7 +574,7 @@ static void let_go(struct output *out);
 
 #define OUTPUTS 3
 /* those out at once in Portrait: OFFERS and HELD, the delay the graph has of its own, and three for the blur */
-#define DEPTH_PICTURES  10
+#define DEPTH_PICTURES  12
 static const char *const output_names[OUTPUTS] = { "PrimaryScaler", "SecondaryScaler", "StillImage" };
 
 #define MAX_ZOOM        30              /* (15x: the factors are the ultra-wide's) */
@@ -3451,6 +3451,9 @@ af_frame(int device, struct af *af, const struct isp *isp, const struct hakios_c
 	if (af->state == AF_WATCH && af->span_ns < 90000000 && af->sharpness > 0) {
 		return;         /* (in focus: ten looks a second are enough) */
 	}
+	if (af->state == AF_STEADY && af->span_ns < needed * 30000000ull) {
+		return;         /* (till the picture is still: at 60 frames a second as many looks as at 30) */
+	}
 	sharpness = luma != NULL ? isp_sharpness_preview(isp, luma_frame, luma, luma_window[0], luma_window[1],
 	    luma_window[2], luma_window[3], &level) :
 	    isp_sharpness(f, raw, window[0], window[1], window[2], window[3], &level);
@@ -4861,7 +4864,7 @@ stills_pending(struct stream *s)
  * picture larger than the sensor's pixels at that zoom, one to be turned round -- comes as a copy of the first picture, and
  * is drawn from there as before.
  */
-#define OFFERS  3
+#define OFFERS  5       /* the IFE has two ahead; with three, one that came 17 ms late meant a copy, and that made the next one late */
 #define HDR_HEADROOM 3.77f      /* SDR's white at 0.265 of HLG's brightest light, where BT.2408 has it */
 struct direct {
 	struct hakios_camera_view view;         /* as last sent; id 0: none in force */
@@ -4891,6 +4894,124 @@ static CFTypeRef
 output_pool(const struct output *out)
 {
 	return out->config != NULL ? CFDictionaryGetValue(out->config, CFSTR("BufferPool")) : NULL;
+}
+
+/*
+ * The next buffer of each pool, made on a thread of its own. As a movie begins its pool grows by the 37 pictures the graph looks
+ * ahead by, in two thirds of a second: each was made as it was wanted, 27 MB of memory cleared in 10 ms, by the thread that has 16
+ * for a frame, and the movie's first second had 40 frames.
+ */
+static struct {
+	pthread_mutex_t lock;
+	pthread_cond_t wanted, made;
+	struct {
+		CVPixelBufferPoolRef pool;
+		CVPixelBufferRef ready;
+		bool refused;                   /* the pool gave none: asked again once one was wanted */
+	} of[2];
+	bool runs;
+} ahead = { .lock = PTHREAD_MUTEX_INITIALIZER, .wanted = PTHREAD_COND_INITIALIZER, .made = PTHREAD_COND_INITIALIZER };
+
+static void *
+ahead_thread(__unused void *context)
+{
+	pthread_setname_np("camera: buffers ahead");
+	pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+	pthread_mutex_lock(&ahead.lock);
+	for (;;) {
+		int k = 0;
+
+		while (k < 2 && (ahead.of[k].pool == NULL || ahead.of[k].ready != NULL || ahead.of[k].refused)) {
+			k++;
+		}
+		if (k == 2) {
+			pthread_cond_wait(&ahead.wanted, &ahead.lock);
+			continue;
+		}
+		CVPixelBufferPoolRef pool = (CVPixelBufferPoolRef)CFRetain(ahead.of[k].pool);
+		CVPixelBufferRef made = NULL;
+
+		pthread_mutex_unlock(&ahead.lock);
+		if (CVPixelBufferPoolCreatePixelBuffer(NULL, pool, &made) != kCVReturnSuccess) {
+			made = NULL;
+		}
+		pthread_mutex_lock(&ahead.lock);
+		if (ahead.of[k].pool == pool && ahead.of[k].ready == NULL) {
+			ahead.of[k].ready = made;
+			ahead.of[k].refused = made == NULL;
+			made = NULL;
+		}
+		if (made != NULL) {
+			CVPixelBufferRelease(made);     /* (the outputs have other pools by now) */
+		}
+		CFRelease(pool);
+		pthread_cond_broadcast(&ahead.made);
+	}
+}
+
+/* From now on for these two pools, either of them NULL: none. */
+static void
+ahead_for(CFTypeRef first, CFTypeRef second)
+{
+	const CFTypeRef pools[2] = { first, second };
+
+	pthread_mutex_lock(&ahead.lock);
+	for (int k = 0; k < 2; k++) {
+		CVPixelBufferPoolRef pool = pools[k] != NULL && CFGetTypeID(pools[k]) == CVPixelBufferPoolGetTypeID() ?
+		    (CVPixelBufferPoolRef)pools[k] : NULL;
+
+		if (ahead.of[k].pool == pool) {
+			continue;
+		}
+		if (ahead.of[k].ready != NULL) {
+			CVPixelBufferRelease(ahead.of[k].ready);
+			ahead.of[k].ready = NULL;
+		}
+		if (ahead.of[k].pool != NULL) {
+			CFRelease(ahead.of[k].pool);
+		}
+		ahead.of[k].pool = pool != NULL ? (CVPixelBufferPoolRef)CFRetain(pool) : NULL;
+		ahead.of[k].refused = false;
+		if (pool != NULL && !ahead.runs) {
+			pthread_t thread;
+
+			ahead.runs = pthread_create(&thread, NULL, ahead_thread, NULL) == 0;
+			if (ahead.runs) {
+				pthread_detach(thread);
+			}
+		}
+	}
+	pthread_cond_signal(&ahead.wanted);
+	pthread_cond_broadcast(&ahead.made);
+	pthread_mutex_unlock(&ahead.lock);
+}
+
+/* A buffer for an output, the one made ahead where there is one: with one free in the pool that is at once. */
+static CVPixelBufferRef
+ahead_buffer(struct output *out)
+{
+	const CFTypeRef pool = output_pool(out);
+	CVPixelBufferRef pb = NULL;
+
+	/* (Portrait's has a limit of its own: output_buffer()) */
+	pthread_mutex_lock(&ahead.lock);
+	for (int k = 0; pool != NULL && out->most == 0 && ahead.runs && k < 2; k++) {
+		if (ahead.of[k].pool != pool) {
+			continue;
+		}
+		while (ahead.of[k].pool == pool && ahead.of[k].ready == NULL && !ahead.of[k].refused) {
+			pthread_cond_wait(&ahead.made, &ahead.lock);
+		}
+		if (ahead.of[k].pool == pool) {
+			pb = ahead.of[k].ready;
+			ahead.of[k].ready = NULL;
+			ahead.of[k].refused = false;
+			pthread_cond_signal(&ahead.wanted);
+		}
+		break;
+	}
+	pthread_mutex_unlock(&ahead.lock);
+	return pb != NULL ? pb : output_buffer(out);
 }
 
 static void
@@ -4947,6 +5068,7 @@ direct_none(struct direct *d, int device, const char *why, ...)
 		say("no view from the IFE: %s", now);
 	}
 	direct_take_back(d, device);
+	ahead_for(NULL, NULL);
 	memset(d->o, 0, sizeof(d->o));
 	d->view.id = 0;
 	return false;
@@ -5018,11 +5140,12 @@ direct_offer(struct direct *d, struct stream *s, int device, const struct hakios
 			break;
 		}
 	}
+	ahead_for(d->o[0].pool, d->o[1].pool);
 	for (unsigned k = 0; k < moving; k++) {
 		struct direct_output *a = &d->o[k];
 
 		if (a->n < OFFERS && a->spare == NULL) {
-			a->spare = output_buffer(a->out);
+			a->spare = ahead_buffer(a->out);
 		}
 		like[k] = a->spare != NULL ? a->spare : a->n != 0 ? a->offered[0].pb : NULL;
 		if (like[k] == NULL) {
@@ -5134,7 +5257,7 @@ direct_offer(struct direct *d, struct stream *s, int device, const struct hakios
 	for (unsigned k = 0; k < moving; k++) {
 		struct direct_output *a = &d->o[k];
 
-		while (a->n < OFFERS && (a->spare != NULL || (a->spare = output_buffer(a->out)) != NULL)) {
+		while (a->n < OFFERS && (a->spare != NULL || (a->spare = ahead_buffer(a->out)) != NULL)) {
 			struct hakios_camera_offer offer = { .surface = IOSurfaceGetID(CVPixelBufferGetIOSurface(a->spare)), .cut = k };
 
 			if (ioctl(device, HAKIOS_CAMERA_OFFER, &offer) != 0) {
@@ -5464,7 +5587,9 @@ worker(void *context)
 				.header_size = (uint32_t)head.header_bytes,
 				.raw_size = want_raw ? (uint32_t)raw_cap : 0,
 				.preview_size = has_preview ? (uint32_t)preview_cap : 0,
-				.flags = (crop_16_9 ? HAKIOS_CAMERA_READ_CROP_16_9 : 0) | HAKIOS_CAMERA_READ_SURFACE,
+				.flags = (crop_16_9 ? HAKIOS_CAMERA_READ_CROP_16_9 : 0) | HAKIOS_CAMERA_READ_SURFACE |
+				    /* (a movie's all, one after the other; else the newest: a preview is not to lag) */
+				    (viewing && active->out[0].video_range ? HAKIOS_CAMERA_READ_IN_TURN : 0),
 			};
 			if (ioctl(device, HAKIOS_CAMERA_READ, &req) == 0) {
 				n = (ssize_t)bytes;
@@ -5770,31 +5895,41 @@ worker(void *context)
 		{
 			const uint8_t *luma = preview != NULL && ife_iq.sent && !preview_using_raw ? preview : NULL;
 			struct hakios_camera_frame lf = *f;
+			CVPixelBufferRef looked_at = NULL;
 			float lw[4];
 
 			memcpy(lw, window, sizeof(lw));
 			if (f->view != 0 && luma != NULL) {
 				/* the window is of the whole frame, the picture a piece of it: as if the sensor were that piece */
-				const struct hakios_camera_cut *v = &direct.view.cut[0];
 				const bool whole = direct.view.id == 0;
+				/* (the smaller one of two: it says the same by a quarter of a 4K one's pixels, which took 5 ms at every step) */
+				const int of = !whole && taken[1] != NULL ? 1 : 0;
+				const struct hakios_camera_cut *v = &direct.view.cut[of];
 				const float sw = whole ? f->preview_width : v->scaled_width, sh = whole ? f->preview_height : v->scaled_height;
 
+				looked_at = taken[of];
+				if (of == 1) {
+					lf.preview_width = (uint32_t)CVPixelBufferGetWidth(looked_at);
+					lf.preview_height = (uint32_t)CVPixelBufferGetHeight(looked_at);
+					lf.preview_stride = (uint32_t)CVPixelBufferGetBytesPerRowOfPlane(looked_at, 0);
+				}
+
 				for (int i = 0; i < 4; i++) {
-					float at = i & 1 ? (window[i] * sh - (whole ? 0 : v->y)) / f->preview_height :
-					    (window[i] * sw - (whole ? 0 : v->x)) / f->preview_width;
+					float at = i & 1 ? (window[i] * sh - (whole ? 0 : v->y)) / lf.preview_height :
+					    (window[i] * sw - (whole ? 0 : v->x)) / lf.preview_width;
 
 					lw[i] = fminf(1, fmaxf(0, at));
 				}
-				lf.width = (uint32_t)(f->width * (f->preview_width / sw) + 0.5f);
-				lf.height = (uint32_t)((uint64_t)lf.width * f->preview_height / f->preview_width);
+				lf.width = (uint32_t)(f->width * (lf.preview_width / sw) + 0.5f);
+				lf.height = (uint32_t)((uint64_t)lf.width * lf.preview_height / lf.preview_width);
 				luma = f->surface[0] == 0 ? preview : NULL;
-				if (taken[0] != NULL && CVPixelBufferLockBaseAddress(taken[0], kCVPixelBufferLock_ReadOnly) == kCVReturnSuccess) {
-					luma = CVPixelBufferGetBaseAddressOfPlane(taken[0], 0);
+				if (looked_at != NULL && CVPixelBufferLockBaseAddress(looked_at, kCVPixelBufferLock_ReadOnly) == kCVReturnSuccess) {
+					luma = CVPixelBufferGetBaseAddressOfPlane(looked_at, 0);
 				}
 			}
 			af_frame(device, &af, &isp, f, got_raw ? raw : NULL, luma, &lf, lw, window, af_locked, af_now);
-			if (taken[0] != NULL && luma != NULL) {
-				CVPixelBufferUnlockBaseAddress(taken[0], kCVPixelBufferLock_ReadOnly);
+			if (looked_at != NULL && luma != NULL) {
+				CVPixelBufferUnlockBaseAddress(looked_at, kCVPixelBufferLock_ReadOnly);
 			}
 		}
 		pthread_mutex_lock(&s->controls_lock);
@@ -6120,6 +6255,7 @@ worker(void *context)
 		}
 	}
 	direct_take_back(&direct, device);
+	ahead_for(NULL, NULL);
 	mix_end();
 	still_end(&still_job);
 	if (tap_token >= 0) {

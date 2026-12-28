@@ -6749,8 +6749,10 @@ stream_header(int b, struct hakios_camera_frame *f)
 	f->darwin_front = hakios_board()->cameras.darwin_front;
 }
 
+/* `in_turn': a movie's frames, none left out for its reader being late (HAKIOS_CAMERA_READ_IN_TURN). */
+#define STREAM_BEHIND 4u        /* of the slots, two are the IFE's, and its own pictures are fewer than they are */
 static int
-stream_acquire_slot(struct hakios_camera_frame *f, int *slot_out, vm_offset_t *at_out,
+stream_acquire_slot(bool in_turn, struct hakios_camera_frame *f, int *slot_out, vm_offset_t *at_out,
     vm_offset_t *preview_out, struct ife_capture_layout *full_out, bool *has_ife_out)
 {
 	uint64_t since = stream_ms();
@@ -6772,6 +6774,13 @@ stream_acquire_slot(struct hakios_camera_frame *f, int *slot_out, vm_offset_t *a
 		for (int i = 0; i < (int)STREAM_SLOTS; i++) {
 			if (stream_slot[i].state == SLOT_READY && stream_slot[i].sequence > stream_given &&
 			    (b < 0 || stream_slot[i].sequence > stream_slot[b].sequence)) {
+				b = i;
+			}
+		}
+		const uint64_t newest = b >= 0 ? stream_slot[b].sequence : 0;
+		for (int i = 0; in_turn && b >= 0 && i < (int)STREAM_SLOTS; i++) {
+			if (stream_slot[i].state == SLOT_READY && stream_slot[i].map[0] && stream_slot[i].sequence > stream_given &&
+			    stream_slot[i].sequence + STREAM_BEHIND > newest && stream_slot[i].sequence < stream_slot[b].sequence) {
 				b = i;
 			}
 		}
@@ -6851,7 +6860,7 @@ stream_read_dev(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 	bool has_ife = false;
 	/* (what the frames are like, to have room for one: the frame itself is still to be read) */
 	const bool look = uio_resid(uio) <= (user_ssize_t)sizeof(f);
-	int error = stream_acquire_slot(&f, &b, &at, &preview, &full, &has_ife);
+	int error = stream_acquire_slot(false, &f, &b, &at, &preview, &full, &has_ife);
 	if (error) {
 		return error;
 	}
@@ -6950,7 +6959,7 @@ stream_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int flags, _
 	vm_offset_t at = 0, preview = 0;
 	int b = -1;
 	bool has_ife = false;
-	int error = stream_acquire_slot(&f, &b, &at, &preview, &full, &has_ife);
+	int error = stream_acquire_slot((r->flags & HAKIOS_CAMERA_READ_IN_TURN) != 0, &f, &b, &at, &preview, &full, &has_ife);
 	if (error) {
 		return error;
 	}

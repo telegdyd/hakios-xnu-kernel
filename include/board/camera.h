@@ -134,6 +134,7 @@ struct hakios_camera_offer {
 
 #define HAKIOS_CAMERA_READ_CROP_16_9 (1u << 0) /* copy only the center 16:9 rows of IFE NV12 */
 #define HAKIOS_CAMERA_READ_SURFACE   (1u << 1) /* a picture in a surface offered stays there (header's surface), else it is copied */
+#define HAKIOS_CAMERA_READ_IN_TURN   (1u << 2) /* the oldest frame not read yet, up to three behind the newest, if it is in a surface; else the newest */
 
 struct hakios_camera_read {
 	uint64_t        header;         /* user pointer to struct hakios_camera_frame */
