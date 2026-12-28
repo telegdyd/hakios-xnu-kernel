@@ -190,16 +190,19 @@ done
 # drivers' tests are, with the maths library: the cameras' picture processor of Darwin's capture device
 # (components/camera/src/camera_isp.c) as libhakios-media builds it, and the WPA2 handshake of the Wi-Fi driver's object
 # (kernel/lx/src/lx_wpa.c), which needs nothing of the kernel's outside it
+# (the camera's header has Darwin's sys/ioccom.h for its ioctls: Linux's are in sys/ioctl.h)
+mkdir -p "$WORK/ioccom/sys"
+echo '#include <sys/ioctl.h>' > "$WORK/ioccom/sys/ioccom.h"
 for test in camera_isp_test camera_blend_test; do
 	echo "== $test (host${SANITIZE[0]:+, sanitizers})"
-	if "$CC" -std=gnu11 -Wall -Wextra -Werror -O2 -pthread "${SANITIZE[@]}" "$HERE/$test.c" -o "$WORK/$test" -lm; then
+	if "$CC" -std=gnu11 -Wall -Wextra -Werror -O2 -pthread "${SANITIZE[@]}" -I"$WORK/ioccom" "$HERE/$test.c" -o "$WORK/$test" -lm; then
 		scenarios "" "$WORK/$test"
 	else
 		failed=1
 	fi
 	if command -v aarch64-linux-gnu-gcc > /dev/null && command -v qemu-aarch64 > /dev/null; then
 		echo "== $test (aarch64, qemu-aarch64)"
-		if aarch64-linux-gnu-gcc -static -std=gnu11 -Wall -Wextra -Werror -O2 -pthread "$HERE/$test.c" -o "$WORK/$test.a64" -lm; then
+		if aarch64-linux-gnu-gcc -static -std=gnu11 -Wall -Wextra -Werror -O2 -pthread -I"$WORK/ioccom" "$HERE/$test.c" -o "$WORK/$test.a64" -lm; then
 			scenarios qemu-aarch64 "$WORK/$test.a64"
 		else
 			failed=1
