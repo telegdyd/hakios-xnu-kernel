@@ -69,6 +69,7 @@ static struct app_load_cpu {
 	uint64_t calls, took;                   /* what the callbacks themselves cost */
 	uint32_t asks;                          /* what the thread has asked for, as the core's row gives it; 0: nothing */
 	int how;                                /* APP_LOAD_ASK_* */
+	bool timed;                             /* AGAIN is when a frame is to be done: late, it has the top */
 	uint64_t again, timer;                  /* when it asks for more if it still runs, and when the processor's timer goes; 0: not */
 	uint32_t cycles, stalls;                /* the core's own counts at SINCE; 32 bits: a run is charged every time slice */
 } __attribute__((aligned(128))) app_load_cpus[APP_LOAD_CPUS];
@@ -382,7 +383,7 @@ app_load_wants(const struct app_load_cpu *c, const struct app_load_thread *t, ui
 	uint32_t need;
 
 	if (t->frame == APP_LOAD_FRAME_OPEN && app_load_frame_need != 0) {
-		return app_load_frame_need;
+		return app_load_frame_until != 0 && now >= app_load_frame_until ? APP_LOAD_FULL : app_load_frame_need;
 	}
 	need = t->at != 0 && now > t->at ? app_load_faded(t->peak, now - t->at, app_load_peak_half) : t->peak;
 	if (c->app != NULL && !c->app->apart && c->group != app_load_small) {
@@ -393,7 +394,8 @@ app_load_wants(const struct app_load_cpu *c, const struct app_load_thread *t, ui
 
 /*
  * The thread on processor CPU asks for ASKS; how long until it asks again, 0 if the timer is to be left as it is. A frame's work asks again
- * no sooner than it was to be done: one that takes a camera's 4 ms of 33 is not late after 2.
+ * when it was to be done, not before: a camera's takes 4 ms of 33, and is not late after 2. Then it asks for the top at once: what is
+ * left of its time is a third of what it has had.
  */
 static uint64_t
 app_load_ask(struct app_load_cpu *c, uint32_t cpu, uint32_t asks, int how, uint64_t until, uint64_t now)
@@ -401,7 +403,8 @@ app_load_ask(struct app_load_cpu *c, uint32_t cpu, uint32_t asks, int how, uint6
 	c->how = how;
 	c->asks = hakios_cpufreq_ask((uint32_t)c->group, cpu, asks, how);
 	app_load_again = app_load_ms * gov_again_us / 1000;
-	c->again = app_load_again != 0 ? MAX(now + app_load_again, until) : 0;
+	c->timed = until > now;
+	c->again = c->timed ? until : app_load_again != 0 ? now + app_load_again : 0;
 	/* (one timer for many short runs: it finds when the thread that runs then began) */
 	if (c->again == 0 || (c->timer > now && c->timer <= c->again)) {
 		return 0;
@@ -430,9 +433,10 @@ hakios_app_load_timer(uint64_t now, uint32_t flags __unused, uint32_t cpu, uint6
 		return;
 	}
 	had = c->asks;
-	c->asks = hakios_cpufreq_ask((uint32_t)c->group, cpu, MIN(had + had / 2, APP_LOAD_FULL), c->how == APP_LOAD_ASK_HELD ? c->how : APP_LOAD_ASK_LOOSE);
+	c->asks = hakios_cpufreq_ask((uint32_t)c->group, cpu, c->timed ? APP_LOAD_FULL : MIN(had + had / 2, APP_LOAD_FULL),
+	    c->how == APP_LOAD_ASK_HELD ? c->how : APP_LOAD_ASK_LOOSE);
 	c->again = 0;
-	if (c->asks > had) {
+	if (c->asks > had && app_load_again != 0) {
 		os_atomic_inc(&app_load_agains, relaxed);
 		c->again = c->timer = now + app_load_again;
 		*timeout = app_load_again;

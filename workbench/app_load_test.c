@@ -781,7 +781,10 @@ frames_have_their_time(void)
 	later(15 * MS);
 	CHECK(asked[7].times == times && asked[7].asks == APP_LOAD_FULL / 4, "more after 19 of its 20 ms: %u", asked[7].asks);
 	later(2 * MS);
-	CHECK(asked[7].asks > APP_LOAD_FULL / 4, "not after 21: %u", asked[7].asks);
+	CHECK(asked[7].asks == APP_LOAD_FULL, "not the top after 21: %u", asked[7].asks);
+	run(7, NULL, 0);
+	run(7, draws, 0);
+	CHECK(asked[7].asks == APP_LOAD_FULL, "late, it blocks and goes on: %u", asked[7].asks);
 	run(7, NULL, 0);
 	run(7, draws, 0);
 	(void)hakios_app_load_frame(draws->state, true, APP_LOAD_FULL / 4, test_clock + 20 * MS);
