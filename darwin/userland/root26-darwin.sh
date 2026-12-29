@@ -304,7 +304,11 @@ printf 'd\t700\t501\t501\t/private/var/mobile/tmp\n' >> "$T/etc/var.skel"
 # its stages in a directory of its own inside it, HM_CACHE_DIR/UID, 0700 (hm_shared_cache_parent)
 printf 'd\t1777\t0\t0\t/private/var/db/arcturus-engine-cache\n' >> "$T/etc/var.skel"
 # the libraries the kernel inserts (kern.exec_inject, set by init): LIBRARY NAME..., one line each; @apps is
-# every application (below)
+# every application (below). VARIABLE=VALUE NAME...: a variable in the environment of these programs, * all of them.
+# CA_DISPLAY_COMPAT_QUANTA_MODE=1: CoreAnimation's own switch for a display that shows a picture for whole refreshes only.
+# On an iPhone with adaptive timing (fb_apt=1) it asks for 80 and 48 a second too, one and a half and two and a half
+# refreshes of 120, which the iPhone's panel can do; ours refreshes itself 120 times a second. With this 120, 60, 40, 30.
+# Each program that draws asks for itself, so all of them have it.
 # (libhakios-setup: the setup assistant without the panes that cannot finish here, darwin/userland/inject_setup.c)
 cat > "$T/etc/inject.conf" <<'CONF'
 /hakios/lib/libhakios.dylib backboardd containermanagerd containermanagerd_system
@@ -313,6 +317,7 @@ cat > "$T/etc/inject.conf" <<'CONF'
 /hakios/lib/libhakios-tweaks.dylib Preferences
 /hakios/lib/libhakios-app.dylib Sileo
 /hakios/lib/libhakios-setup.dylib Setup
+CA_DISPLAY_COMPAT_QUANTA_MODE=1 *
 CONF
 # (libhakios-tweaks: the package manager's tweaks, in Settings, where a tweak's own pane belongs; SpringBoard's
 # library opens it by itself. libhakios-app: what killed Sileo, the prefix's application. As on 16.5.)

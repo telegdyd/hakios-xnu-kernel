@@ -1015,7 +1015,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  	return error;
  }
  
-@@ -6724,16 +7016,145 @@ bad:
+@@ -6724,16 +7016,219 @@ bad:
   * Note:	The argument and environment vectors are user space pointers
   *		to arrays of user space pointers.
   */
@@ -1033,7 +1033,81 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 + */
 +static char exec_inject_conf[4096];
 +SYSCTL_STRING(_kern, OID_AUTO, exec_inject, CTLFLAG_RW | CTLFLAG_LOCKED, exec_inject_conf, sizeof(exec_inject_conf),
-+    "LIBRARY NAME... [; LIBRARY NAME...]: programs started with the library inserted");
++    "LIBRARY NAME... [; VARIABLE=VALUE NAME...]: programs started with the library inserted, or with the variable");
++
++/*
++ * A group whose first word is VARIABLE=VALUE is not a library: the programs it names are started with that variable in
++ * their environment, "*" naming every program (exec_inject_variables). For what a framework of the system can be told
++ * by its environment alone, in whatever program it is loaded.
++ */
++static bool
++exec_inject_is_variable(const char *word, size_t len)
++{
++	if (len == 0 || *word == '/') {
++		return false;
++	}
++	for (size_t i = 0; i < len; i++) {
++		if (word[i] == '=') {
++			return true;
++		}
++	}
++	return false;
++}
++
++static int
++exec_inject_variables(struct image_params *imgp, int new_ptr_size)
++{
++	const char *name, *p = exec_inject_conf;
++	size_t namelen;
++
++	if (*p == 0 || imgp->ip_ndp == NULL) {
++		return 0;
++	}
++	name = imgp->ip_ndp->ni_cnd.cn_nameptr;
++	namelen = imgp->ip_ndp->ni_cnd.cn_namelen;
++	while (*p != 0) {
++		const char *first;
++		char variable[96];
++		size_t len;
++		bool matched = false;
++		int error;
++
++		while (*p == ' ' || *p == ';') {
++			p++;
++		}
++		first = p;
++		while (*p != 0 && *p != ' ' && *p != ';') {
++			p++;
++		}
++		len = (size_t)(p - first);
++		while (*p == ' ') {
++			const char *word = ++p;
++
++			while (*p != 0 && *p != ' ' && *p != ';') {
++				p++;
++			}
++			if ((p - word == 1 && *word == '*') ||
++			    ((size_t)(p - word) == namelen && namelen != 0 && strncmp(word, name, namelen) == 0)) {
++				matched = true;
++			}
++		}
++		if (!matched || len >= sizeof(variable) || !exec_inject_is_variable(first, len)) {
++			continue;
++		}
++		memcpy(variable, first, len);
++		variable[len] = 0;
++		error = exec_add_user_string(imgp, CAST_USER_ADDR_T(variable), UIO_SYSSPACE, TRUE);
++		if (error) {
++			return error;
++		}
++		if (imgp->ip_argspace < new_ptr_size) {
++			return E2BIG;
++		}
++		imgp->ip_argspace -= new_ptr_size;
++		imgp->ip_envc++;
++	}
++	return 0;
++}
 +
 +static bool
 +exec_inject_env(struct image_params *imgp, char *env, size_t size)
@@ -1072,7 +1146,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +				matched = true;         /* this group names this program; its library is added once */
 +			}
 +		}
-+		if (matched && liblen != 0 && used + 1 + liblen < size) {
++		if (matched && liblen != 0 && !exec_inject_is_variable(library, liblen) && used + 1 + liblen < size) {
 +			if (any) {
 +				env[used++] = ':';      /* dyld takes several libraries separated by ":" */
 +			}
@@ -1161,7 +1235,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  	/*
  	 * Adjust space reserved for the path name by however much padding it
  	 * needs. Doing this here since we didn't know if this would be a 32-
-@@ -6897,6 +7318,114 @@ exec_extract_strings(struct image_params *imgp)
+@@ -6897,6 +7392,119 @@ exec_extract_strings(struct image_params *imgp)
  		imgp->ip_envc++;
  	}
  
@@ -1222,6 +1296,11 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +			}
 +		}
 +	}
++	/* the variables of kern.exec_inject */
++	error = exec_inject_variables(imgp, new_ptr_size);
++	if (error) {
++		goto bad;
++	}
 +	/* one more variable for the programs that get our library inside them (see exec_inject_env) */
 +	if (exec_inject_env(imgp, inject_env, sizeof(inject_env))) {
 +		{
@@ -1276,7 +1355,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  	/* Save space for envv[] NULL terminator */
  	if (imgp->ip_argspace < new_ptr_size) {
  		error = E2BIG;
-@@ -7789,11 +8318,33 @@ handle_mac_transition:
+@@ -7789,11 +8397,33 @@ handle_mac_transition:
  	 * Also, ensure we always see a modified identity version (rdar://129775819).
  	 */
  	int previous_pid_version = proc_get_ro(p)->p_idversion;
@@ -1315,7 +1394,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  	task_set_uniqueid(proc_task(p));
  
  	/*
-@@ -8767,6 +9318,11 @@ process_signature(proc_t p, struct image_params *imgp)
+@@ -8767,6 +9397,11 @@ process_signature(proc_t p, struct image_params *imgp)
  	}
  
  done:

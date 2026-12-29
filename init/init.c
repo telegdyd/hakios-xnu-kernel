@@ -2449,7 +2449,8 @@ test_time(void)
 
 /*
  * etc/inject.conf is one line, "LIBRARY NAME NAME ...": the kernel starts the programs with
- * these file names with the library inserted (sysctl kern.exec_inject, see libhakios).
+ * these file names with the library inserted (sysctl kern.exec_inject, see libhakios); with VARIABLE=VALUE for
+ * LIBRARY they get that variable in their environment, "*" standing for every program.
  */
 static void
 configure_inject(void)

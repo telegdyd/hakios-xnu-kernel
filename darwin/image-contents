@@ -76,3 +76,6 @@ small  absent /var/mobile/Library/Preferences/com.apple.purplebuddy.plist
 # backboardd serves the virtual (AirPlay) displays, as on an iPhone: the setup assistant's screen in SpringBoard waits
 # on that service, and froze at "Setting Language..." while the old port's wirelessdisplay_max_count=0 stopped it
 small  absent /var/mobile/Library/Preferences/com.apple.coremedia.plist
+
+# CoreAnimation told in every program that the panel shows a picture for whole refreshes only (root26-darwin.sh)
+small  line   /etc/inject.conf  CA_DISPLAY_COMPAT_QUANTA_MODE=1 *

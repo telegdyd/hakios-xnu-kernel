@@ -86,7 +86,7 @@ a comment beside it in the code. This page is the map.
 - Both self-naming paths update the display-thread tag used by 0004. Read
   `kern.hakios.render_idle_dispatches` to count temporary placements since boot.
 - Exec: arm64e binaries accepted on arm64 CPUs; libraries inserted into programs by name
-  (`kern.exec_inject`, 4096 bytes); boot-arg `exec_swap=NAME:PATH` runs another file in a program's place.
+  (`kern.exec_inject`, 4096 bytes), and variables given to them (`VARIABLE=VALUE NAME...`, `*` for all); boot-arg `exec_swap=NAME:PATH` runs another file in a program's place.
 - Privileges an entitlement would grant are answered by the AMFI stand-in.
 - Memory pressure thresholds counted from the memory there is, not from a window half taken by the RAM
   disk.
