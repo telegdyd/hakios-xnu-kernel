@@ -268,6 +268,8 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	int torch_requested = 0;
 	/* "cam=5" there too: the phone's wide camera is Darwin's (bsd/dev/board/camera.c) */
 	int camera_requested = 0;
+	/* "fb_apt=1" there too: the display takes pictures at any rate up to its own (MiniIOMobileFramebuffer.cpp) */
+	int adaptive_display = 0;
 	/* (the loader stays for run after run: what the last run's arguments said must not hold for this one) */
 	gamut_p3 = 0;
 	/* a run that does not ask for writes does not get them, whatever an earlier run of this
@@ -287,6 +289,7 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 		    (c[9] == 0 || c[9] == ' ');
 		torch_requested |= starts_with(c, "torch=") && (c == pi.cmdline || c[-1] == ' ') && c[6] >= '1' && c[6] <= '9';
 		camera_requested |= starts_with(c, "cam=5") && (c == pi.cmdline || c[-1] == ' ') && (c[5] == 0 || c[5] == ' ');
+		adaptive_display |= starts_with(c, "fb_apt=1") && (c == pi.cmdline || c[-1] == ' ') && (c[8] == 0 || c[8] == ' ');
 		gamut_p3 |= starts_with(c, "gamut=p3") && (c == pi.cmdline || c[-1] == ' ');
 		if (starts_with(c, "ufs=") && (c == pi.cmdline || c[-1] == ' ') && c[4] >= '1' && c[4] <= '2' &&
 		    (c[5] == 0 || c[5] == ' ')) {
@@ -821,6 +824,18 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	if (camera_requested) {
 		dt_begin(&w, "isp");
 		dt_prop_u32(&w, "camera-rear", 1);
+		dt_end(&w);
+	}
+	/*
+	 * With fb_apt=1, a display with adaptive panel timing (ProMotion): MobileGestalt's SupportsPerseus is whether
+	 * IODeviceTree:/arm-io/disp0 has a "supports-apt" that is not 0. By it CoreAnimation draws at the rate its content
+	 * asks for -- a game's 60 pictures a second at every second refresh of 120, not whenever one is there -- and an
+	 * application's display link runs at 60 unless its Info.plist asks for more, as on such an iPhone. Only the name and
+	 * that property: no driver matches it, the display's is the kernel's own.
+	 */
+	if (adaptive_display) {
+		dt_begin(&w, "disp0");
+		dt_prop_u32(&w, "supports-apt", 1);
 		dt_end(&w);
 	}
 	/*

@@ -2343,6 +2343,11 @@ IOMobileFramebuffer::publishModes(void)
 	setNumber(refresh, "displayMaxRefreshInterval", (1ULL << 32) / hz);
 	setNumber(refresh, "displayMinRefreshIntervalMachTime", frameTicks);
 	setNumber(refresh, "displayMaxRefreshIntervalMachTime", frameTicks);
+	/*
+	 * (0: CoreAnimation takes its own step, which its rates are counted in -- one refresh; with fb_apt=1, a display with
+	 * adaptive timing (the loader's /arm-io/disp0 supports-apt), half of one: 240 a second, 4 of them a picture of a game
+	 * at 60. Said to be a whole refresh there, a game at 60 went at 30.)
+	 */
 	setNumber(refresh, "displayRefreshStep", 0);
 	setNumber(refresh, "displayRefreshStepMachTime", 0);
 	setProperty("IOMFBDisplayRefresh", refresh);

@@ -167,6 +167,7 @@ beside the code, so the file named in each heading has the full explanation.
 | --- | --- |
 | `arcturus` | "HakiosMetal", MetalPluginClassName "ArcturusDevice" (graphics/arcturus/runtime/ArcturusEngineCA.m, installed as /System/Library/Extensions/HakiosMetal.bundle), and a program that asks Metal for a device gets ours -- CoreAnimation in backboardd among them, which then draws the screen with the GPU. |
 | `fb_beat` | fb_beat=0: at once): frames then follow each other at an even pace whatever each took to draw, as long as there is one for every beat. |
+| `fb_apt` | fb_apt=1: the display is one with adaptive timing (ProMotion): Darwin draws at the rate the picture asks for instead of at every refresh. The loader's (`/arm-io/disp0` `supports-apt`). |
 | `fb_diff` | fb_diff=1: which pixels of the panel each frame changed (it costs: the panel's memory is slow to read) |
 | `fb_double` | fb_double=1: the frame is scaled into a copy in ordinary memory first and copied to the panel's memory afterwards. |
 | `fb_filter` | fb_filter=0: the picture is scaled to the panel nearest neighbour, as it once was. |
