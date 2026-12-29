@@ -574,7 +574,7 @@ asks_when_asked_to(void)
 	CHECK(asked[5].times == 2, "and off again");
 }
 
-/* a light thread has the speed its app's heaviest needs, half as much again; a small core, that of the thread alone */
+/* a light thread has the speed its app's heaviest needs, a quarter more; a small core, that of the thread alone */
 static void
 asks_for_its_app(void)
 {
@@ -591,14 +591,14 @@ asks_for_its_app(void)
 	need = load_of(heavy)->peak;
 	CHECK(need > APP_LOAD_FULL / 5 && need < APP_LOAD_FULL / 3, "2 ms of 8 on the fastest: %u", need);
 	run(5, light, 0);
-	CHECK(NEAR(asked[5].asks, need / 100 * 135, need / 10), "the light one asks for %u of its app's %u", asked[5].asks, need);
+	CHECK(NEAR(asked[5].asks, need / 1000 * 1125, need / 12), "the light one asks for %u of its app's %u", asked[5].asks, need);
 	run(5, other, 0);
 	CHECK(asked[5].asks == 1, "another app's, new: %u", asked[5].asks);
 	run(1, light, 0);
 	CHECK(asked[1].asks < need / 10, "on a small core: its own: %u", asked[1].asks);
 	run(1, NULL, 0);
 	run(5, heavy, 0);
-	CHECK(NEAR(asked[5].asks, need / 100 * 135, need / 10), "the heavy one: %u", asked[5].asks);
+	CHECK(NEAR(asked[5].asks, need / 1000 * 1125, need / 12), "the heavy one: %u", asked[5].asks);
 	run(5, NULL, 0);
 	later(640 * MS);
 	run(5, light, 0);
@@ -655,6 +655,60 @@ asks_again(void)
 	run(5, thread(1, &apps_of[2]), 0);
 	later(200 * MS);
 	CHECK(timers[5] == 0, "a timer goes on on a medium core at its top");
+}
+
+/* an app that draws is waited for: its threads ask for more after a quarter of the time, for a while after each of its frames */
+static void
+asks_sooner_if_it_draws(void)
+{
+	struct thread *draws, *helps, *other;
+	unsigned times;
+
+	phone();
+	hakios_app_load_ask(true);
+	gov_again_us = 8000;
+	draws = thread(0, &apps_of[1]);
+	helps = thread(1, &apps_of[1]);
+	other = thread(2, &apps_of[2]);
+	works(7, draws, 1, 8, 20);
+	works(5, other, 1, 8, 20);
+	fake_cpu = 7;
+	run(7, draws, 0);
+	times = asked[7].times;
+	later(MS);
+	hakios_app_load_draws();
+	CHECK(interrupts, "interrupts left off");
+	later(2 * MS - 1);
+	CHECK(asked[7].times == times, "asked again before its time");
+	later(1);
+	CHECK(asked[7].times == times + 1, "2 ms after its frame's beginning, its first: %u", asked[7].times - times);
+	later(2 * MS);
+	CHECK(asked[7].times == times + 2, "and 2 ms later: %u", asked[7].times - times);
+	run(7, NULL, 0);
+	run(5, helps, 0);
+	times = asked[5].times;
+	later(2 * MS);
+	CHECK(asked[5].times == times + 1, "another thread of the app's: %u", asked[5].times - times);
+	run(5, other, 0);
+	times = asked[5].times;
+	later(8 * MS - 1);
+	CHECK(asked[5].times == times, "another app's, that draws nothing: %u", asked[5].times - times);
+	later(1);
+	CHECK(asked[5].times == times + 1, "a frame's time later: %u", asked[5].times - times);
+	run(5, NULL, 0);
+	later(100 * MS);
+	run(5, helps, 0);
+	times = asked[5].times;
+	later(7 * MS);
+	CHECK(asked[5].times == times, "long after its last frame: %u", asked[5].times - times);
+	run(5, NULL, 0);
+	/* what the window server's thread is to be done by stands */
+	run(7, draws, 0);
+	(void)hakios_app_load_frame(draws->state, true, APP_LOAD_FULL / 4, test_clock + 6 * MS);
+	hakios_app_load_draws();
+	times = asked[7].times;
+	later(5 * MS);
+	CHECK(asked[7].times == times, "a frame with a time of its own: %u", asked[7].times - times);
 }
 
 /* short runs do not each set a timer, and the one there is goes by when the thread that runs then began */
@@ -800,6 +854,7 @@ frames_have_their_time(void)
 
 	phone();
 	hakios_app_load_ask(true);
+	gov_again_us = 2000;
 	draws = thread(0, &apps_of[0]);
 	other = thread(1, &apps_of[1]);
 	fake_cpu = 7;
@@ -927,7 +982,7 @@ main(int argc, char **argv)
 		{ "another_group_while_it_runs", another_group_while_it_runs }, { "groups_come_and_go", groups_come_and_go },
 		{ "switched_off", switched_off }, { "not_started", not_started }, { "report", report }, { "read_while_written", read_while_written },
 		{ "asks_when_asked_to", asks_when_asked_to }, { "asks_for_its_app", asks_for_its_app },
-		{ "shared_groups_are_apart", shared_groups_are_apart }, { "asks_again", asks_again }, { "one_timer_for_many", one_timer_for_many },
+		{ "shared_groups_are_apart", shared_groups_are_apart }, { "asks_again", asks_again }, { "asks_sooner_if_it_draws", asks_sooner_if_it_draws }, { "one_timer_for_many", one_timer_for_many },
 		{ "a_slice_asks_no_less", a_slice_asks_no_less }, { "frames_have_their_own", frames_have_their_own }, { "heavy_threads", heavy_threads },
 		{ "frames_have_their_time", frames_have_their_time }, { "frames_leave_nothing", frames_leave_nothing }, { "stalls_are_no_work", stalls_are_no_work },
 	};

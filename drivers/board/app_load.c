@@ -47,6 +47,7 @@ struct app_load_app {
 	uint32_t apart;                         /* 1: its threads have nothing to do with each other (app_load_wants()) */
 	uint64_t id;
 	_Atomic uint64_t need;                  /* its heaviest thread's peak, fading: the time in ms << 32 | the load */
+	_Atomic uint64_t drew;                  /* when it last told of a frame of its own; 0: never */
 	_Atomic uint64_t ran[APP_LOAD_GROUPS];  /* ticks on each group of cores, since the boot */
 	_Atomic uint64_t work;                  /* ticks x capacity (of 1024) */
 	_Atomic uint64_t needed[APP_LOAD_STEPS];
@@ -348,17 +349,21 @@ app_load_begin(struct app_load_cpu *c, const struct perfcontrol_thread_data *thr
 }
 
 /*
- * What a thread asks for: the speed its app has needed lately, with half as much again to spare (GOV_ROOM), from the switch that
+ * What a thread asks for: the speed its app has needed lately, with a quarter more to spare (GOV_ROOM), from the switch that
  * gives it a core. A core has one speed at a time and an app's work goes from one thread to the next, so a light one of
  * its threads has the speed of its heaviest -- but not on the small cores, where what goes there is not what anyone waits for,
  * nor when the app's threads have nothing to do with each other: the kernel's, and those of the window server, whose drawing
  * thread says itself what its frames need.
- * What an app needed is no promise: one that still runs GOV_AGAIN_US later, a quarter of a frame of the panel's 120 a second, asks
- * for half as much again, and so on up to the top: with half a frame the home pages lost 3 frames a second to single heavy ones.
+ * What an app needed is no promise: a thread that still runs GOV_AGAIN_US later, a frame of the panel's 120 a second, asks for half
+ * as much again, and so on up to the top. One whose app draws (it told of a frame of its own in the last GOV_DRAWS_MS) does so after a
+ * quarter of that: a frame waits for it, and the home pages lost 1 to 2 frames a second to single heavy ones. The camera's and a
+ * film's threads draw nothing and run for 4 ms of 33: asking as early they had the medium cores near their top all the time, and the
+ * same work drew 258 mA in place of 210. (To spare: half as much again drew 210 mA, a quarter 192, and not one frame was lost by it.)
  * What a thread asks for that tells its frames is not held for others (APP_LOAD_ASK_LOOSE): the next frame asks for itself.
  */
-#define GOV_ROOM                150             /* % */
-#define GOV_AGAIN_US            2000
+#define GOV_ROOM                125             /* % */
+#define GOV_AGAIN_US            8000
+#define GOV_DRAWS_MS            100             /* (an interface that moves tells of some 100 frames a second) */
 extern void cpu_set_perfcontrol_timer(uint64_t now, uint64_t timeout_ticks);     /* osfmk/arm/cpu_common.c */
 static uint32_t gov_room = GOV_ROOM, gov_again_us = GOV_AGAIN_US;
 static uint64_t app_load_again;                 /* gov_again_us in ticks (app_load_ms / 1000 x it) */
@@ -368,7 +373,7 @@ static _Atomic uint32_t app_load_agains;
 SYSCTL_UINT(_kern_hakios, OID_AUTO, gov_room, CTLFLAG_RW | CTLFLAG_LOCKED, &gov_room, 0,
     "with gov_by_app: the speed a thread asks for, in % of what its app has needed lately");
 SYSCTL_UINT(_kern_hakios, OID_AUTO, gov_again_us, CTLFLAG_RW | CTLFLAG_LOCKED, &gov_again_us, 0,
-    "with gov_by_app: a thread that still runs after so long asks for half as much again (0: it does not)");
+    "with gov_by_app: a thread that still runs after so long, or a quarter of it if its app draws, asks for half as much again (0: it does not)");
 SYSCTL_UINT(_kern_hakios, OID_AUTO, gov_stalls, CTLFLAG_RW | CTLFLAG_LOCKED, &gov_stalls, 0,
     "the time a core waits for the memory is not taken for work: 1: in the window server's frames, 2: in every thread's load too; 0: it is");
 
@@ -395,6 +400,16 @@ app_load_wants(const struct app_load_cpu *c, const struct app_load_thread *t, ui
 	return (uint32_t)MIN(MAX((uint64_t)need * gov_room / 100, 1), APP_LOAD_FULL);
 }
 
+/* how long the thread on C runs until it asks for more, in ticks; 0: it does not */
+static uint64_t
+app_load_again_in(const struct app_load_cpu *c, uint64_t now)
+{
+	const uint64_t drew = c->app != NULL ? os_atomic_load(&c->app->drew, relaxed) : 0;
+
+	app_load_again = app_load_ms * gov_again_us / 1000;
+	return drew != 0 && now < drew + GOV_DRAWS_MS * app_load_ms ? app_load_again / 4 : app_load_again;
+}
+
 /*
  * The thread on processor CPU asks for ASKS; how long until it asks again, 0 if the timer is to be left as it is. A frame's work asks again
  * when it was to be done, not before: a camera's takes 4 ms of 33, and is not late after 2. Then it asks for the top at once: what is
@@ -403,11 +418,12 @@ app_load_wants(const struct app_load_cpu *c, const struct app_load_thread *t, ui
 static uint64_t
 app_load_ask(struct app_load_cpu *c, uint32_t cpu, uint32_t asks, int how, uint64_t until, uint64_t now)
 {
+	const uint64_t again = app_load_again_in(c, now);
+
 	c->how = how;
 	c->asks = hakios_cpufreq_ask((uint32_t)c->group, cpu, asks, how);
-	app_load_again = app_load_ms * gov_again_us / 1000;
 	c->timed = until > now;
-	c->again = c->timed ? until : app_load_again != 0 ? now + app_load_again : 0;
+	c->again = c->timed ? until : again != 0 ? now + again : 0;
 	/* (one timer for many short runs: it finds when the thread that runs then began) */
 	if (c->again == 0 || (c->timer > now && c->timer <= c->again)) {
 		return 0;
@@ -421,6 +437,7 @@ void
 hakios_app_load_timer(uint64_t now, uint32_t flags __unused, uint32_t cpu, uint64_t *timeout)
 {
 	struct app_load_cpu *c = cpu < APP_LOAD_CPUS ? &app_load_cpus[cpu] : NULL;
+	uint64_t again;
 	uint32_t had;
 
 	if (c == NULL) {
@@ -430,7 +447,8 @@ hakios_app_load_timer(uint64_t now, uint32_t flags __unused, uint32_t cpu, uint6
 	if (!app_load_asking || c->thread == 0 || c->again == 0) {
 		return;
 	}
-	if (now + app_load_again / 8 < c->again) {
+	again = app_load_again_in(c, now);
+	if (now + again / 8 < c->again) {
 		c->timer = c->again;
 		*timeout = c->again - now;
 		return;
@@ -439,10 +457,10 @@ hakios_app_load_timer(uint64_t now, uint32_t flags __unused, uint32_t cpu, uint6
 	c->asks = hakios_cpufreq_ask((uint32_t)c->group, cpu, c->timed ? APP_LOAD_FULL : MIN(had + had / 2, APP_LOAD_FULL),
 	    c->how == APP_LOAD_ASK_HELD ? c->how : APP_LOAD_ASK_LOOSE);
 	c->again = 0;
-	if (c->asks > had && app_load_again != 0) {
+	if (c->asks > had && again != 0) {
 		os_atomic_inc(&app_load_agains, relaxed);
-		c->again = c->timer = now + app_load_again;
-		*timeout = app_load_again;
+		c->again = c->timer = now + again;
+		*timeout = again;
 	}
 }
 
@@ -573,6 +591,24 @@ hakios_app_load_frame(perfcontrol_state_t state, bool at_it, uint32_t need, uint
 	}
 	ml_set_interrupts_enabled(interrupts);
 	return (struct hakios_app_load_work){ t->did, t->stalled };
+}
+
+void
+hakios_app_load_draws(void)
+{
+	const boolean_t interrupts = ml_set_interrupts_enabled(FALSE);
+	const uint64_t now = mach_absolute_time();
+	struct app_load_cpu *c = app_load_here((uint32_t)cpu_number());
+
+	if (c != NULL && c->thread != 0 && c->app != NULL && c->app != APP_LOAD_OTHERS) {
+		os_atomic_store(&c->app->drew, now, relaxed);
+		/* (its first frame after a while: this thread has a frame's time from its switch on, and now less) */
+		if (app_load_asking && !c->timed && c->again > now + app_load_again_in(c, now)) {
+			c->again = c->timer = now + app_load_again_in(c, now);
+			cpu_set_perfcontrol_timer(now, c->again - now);
+		}
+	}
+	ml_set_interrupts_enabled(interrupts);
 }
 
 /* ---- what is shown ------------------------------------------------------------------------------- */

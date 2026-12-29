@@ -1279,6 +1279,7 @@ gov_frame_work(perfcontrol_state_t state, perfcontrol_work_interval_instance_t f
 	/* (what is kept here is of one thread, the window server's) */
 	if ((frame->create_flags & WORK_INTERVAL_TYPE_MASK) == WORK_INTERVAL_TYPE_CA_CLIENT) {
 		os_atomic_add(&gov_frames_apps, frame->ctl == WORK_INTERVAL_START, relaxed);
+		hakios_app_load_draws();
 		return;
 	}
 	if (frame->ctl == WORK_INTERVAL_START) {

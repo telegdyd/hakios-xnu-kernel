@@ -53,5 +53,7 @@ void hakios_app_load_timer(uint64_t now, uint32_t flags, uint32_t cpu, uint64_t 
  */
 struct hakios_app_load_work { uint64_t did, stalled; };
 struct hakios_app_load_work hakios_app_load_frame(perfcontrol_state_t state, bool at_it, uint32_t need, uint64_t until);
+/* The running thread's app begins or ends a frame of its own (UIKit's work intervals): its threads are waited for */
+void hakios_app_load_draws(void);
 
 #endif /* HAKIOS_BOARD_APP_LOAD_H */

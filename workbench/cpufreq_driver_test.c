@@ -166,6 +166,8 @@ void hakios_app_load_timer(uint64_t now, uint32_t flags, uint32_t cpu, uint64_t 
 #define NEAR(a, b, by) ((a) < (b) + (by) && (b) < (a) + (by))
 static uint64_t frame_work, frame_stalls, frame_until;
 static uint32_t frame_need, frame_need_was;     /* (of the call; of the last frame's beginning) */
+static unsigned apps_drew;
+void hakios_app_load_draws(void) { apps_drew++; }
 static bool frame_open;
 struct hakios_app_load_work
 hakios_app_load_frame(perfcontrol_state_t state, bool at_it, uint32_t need, uint64_t until)
@@ -873,6 +875,7 @@ by_app_frames_of_apps(void)
 	frames_told(NULL, &theirs);
 	CHECK(frame_open && gov_frames_known == known, "theirs is done, not that");
 	frame_done(7);
+	CHECK(apps_drew == 2, "the app's load is told of its begin and end alone: %u", apps_drew);
 	CHECK(!frame_open && gov_frames_apps == 1, "that is told as it ends; theirs: %llu", (unsigned long long)gov_frames_apps);
 }
 
