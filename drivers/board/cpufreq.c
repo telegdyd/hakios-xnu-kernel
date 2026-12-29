@@ -635,17 +635,8 @@ SYSCTL_UINT(_kern_hakios, OID_AUTO, qos_place, CTLFLAG_RW | CTLFLAG_LOCKED, &qos
 static uint32_t gov_hint_pct = GOV_HINT_PCT;
 /* gov_split=0: the fast cores at gov_hint_pct while any frame is shown, not at the speed a frame's work needs while it is done */
 static uint32_t gov_split = 1;
-/*
- * gov_between_pct=N (0 to 100): while frames are shown the fast cores have no less than that much of the speed a frame's work
- * needs in between, too. The camera's own threads and the GPU's work for the frame then, in bursts too short for the load to
- * show: at the lowest rows 1 in 12 of a 4K60 viewfinder's pictures came too late to be shown for itself. Half of the frames'
- * speed costs little: a cycle at 1.2 GHz takes 1.4 times the energy of the lowest row's, at the top 2.9 times.
- */
-static uint32_t gov_between_pct = 50;
 static uint32_t screen_off_cap = 1;
 SYSCTL_DECL(_kern_hakios);
-SYSCTL_UINT(_kern_hakios, OID_AUTO, gov_between_pct, CTLFLAG_RW | CTLFLAG_LOCKED, &gov_between_pct, 0,
-    "the fast groups' floor between two frames' work, in % of the speed that has");
 SYSCTL_UINT(_kern_hakios, OID_AUTO, gov_hint_pct, CTLFLAG_RW | CTLFLAG_LOCKED, &gov_hint_pct, 0,
     "the governed groups' floor while the interface moves, in % of their top speed");
 SYSCTL_UINT(_kern_hakios, OID_AUTO, gov_split, CTLFLAG_RW | CTLFLAG_LOCKED, &gov_split, 0,
@@ -1032,7 +1023,6 @@ gov_start(void)
 		}
 		PE_parse_boot_argn("gov_hint_pct", &gov_hint_pct, sizeof(gov_hint_pct));
 		PE_parse_boot_argn("gov_split", &gov_split, sizeof(gov_split));
-		PE_parse_boot_argn("gov_between_pct", &gov_between_pct, sizeof(gov_between_pct));
 		PE_parse_boot_argn("screen_off_cap", &screen_off_cap, sizeof(screen_off_cap));
 		PE_parse_boot_argn("gov_by_app", &gov_by_app, sizeof(gov_by_app));
 		gov_hint_row(g);
@@ -1047,8 +1037,13 @@ gov_start(void)
 	}
 	if (gov_on) {
 		uint64_t best = 0;
+		uint32_t asked;
 
 		for (uint32_t d = 0; d < CPUFREQ_GROUPS; d++) {
+			/* (what a thread needs of one kind of core says nothing of another without the figures; asked for, it is done all the same) */
+			if (gov[d].base != 0 && board->cpufreq.domain_per_mhz[d] == 0 && !PE_parse_boot_argn("gov_by_app", &asked, sizeof(asked))) {
+				gov_by_app = 0;
+			}
 			best = MAX(best, (uint64_t)top_khz_of[d] * (board->cpufreq.domain_per_mhz[d] != 0 ? board->cpufreq.domain_per_mhz[d] : 1024));
 		}
 		for (uint32_t d = 0; d < CPUFREQ_GROUPS; d++) {
@@ -1141,8 +1136,7 @@ hakios_cpufreq_frame_shown(uint32_t gap_us, uint32_t period_us)
  * rest of the time. The frame's own start is the display's beat, some 2 ms before the thread is at it: its time is from
  * the call on.
  * The fast groups have that speed from the call that begins a frame to the one that ends it, and are at their load's in
- * between, or at gov_between_pct of it: a camera's frame is 3.6 ms of work in 33, and all else ran at the frame's 2.4 and
- * 2.9 GHz meanwhile. The memory
+ * between: a camera's frame is 3.6 ms of work in 33, and all else ran at the frame's 2.4 and 2.9 GHz meanwhile. The memory
  * does not go up and down with each: it has the frames' speed all along (gov_memory_khz()).
  * The lock is only tried here, in the window server's system call: a look that has it does the same.
  */
@@ -1471,8 +1465,6 @@ gov_look(const uint32_t *busy)
 	const uint64_t motion = os_atomic_load(&gov_motion_at, relaxed);
 	const bool in_motion = motion != 0 && now - motion < gov_hint_span;
 
-	const uint32_t between = os_atomic_load(&gov_frame_need, relaxed) * MIN(gov_between_pct, 100u) / 100;
-
 	const bool onset = gov_touch_begins(now);
 
 	gov_hinted += moving;
@@ -1513,9 +1505,6 @@ gov_look(const uint32_t *busy)
 			}
 		} else if ((int)d != gov_small_group && (touching || in_motion)) {
 			want = MAX(want, g->hint_row);
-		} else if ((int)d != gov_small_group && moving) {
-			for (; want < g->top && g->khz[want] < g->khz[g->top] / 1000 * between; want++) {
-			}
 		}
 		if (cap_small && (int)d == gov_small_group && want > g->eff_row) {
 			want = g->eff_row;

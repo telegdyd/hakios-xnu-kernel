@@ -624,14 +624,7 @@ governor_goes_by_the_frames(void)
 	}
 	CHECK(row_working == 8 && gov_frames_late == 13, "never in time: up to the top: %u, %llu late", row_working,
 	    (unsigned long long)gov_frames_late);
-	CHECK(gov[1].khz[row_after] == 1209600, "but for its work alone, and half of it after: %u", gov[1].khz[row_after]);
-	gov_between_pct = 0;
-	for (int i = 0; i < 6; i++) {
-		frame(5000, 4000, 16667);
-		look(20);
-	}
-	CHECK(row_after <= 1, "or nothing of it: %u", row_after);
-	gov_between_pct = 50;
+	CHECK(row_after <= 1, "but for its work alone: %u", row_after);
 	for (int i = 0; i < 60; i++) {
 		frame(200, 6000, 16667);
 		look(20);
@@ -640,12 +633,11 @@ governor_goes_by_the_frames(void)
 	for (int i = 0; i < 12; i++) {
 		frame_told(5000, false, 4800, 4000, 16667);
 	}
-	CHECK(row_working <= 1 && gov_frames_late == 31, "late for what it waited for: no faster: %u, %llu late", row_working,
+	CHECK(row_working <= 1 && gov_frames_late == 25, "late for what it waited for: no faster: %u, %llu late", row_working,
 	    (unsigned long long)gov_frames_late);
 	frame(200, 6000, 40000);
 	look(20);
 	/* one begun and never ended */
-	gov_between_pct = 0;
 	os_atomic_store(&gov_frame_need, 1000, relaxed);
 	os_atomic_store(&gov_frame_open, test_clock - gov_hint_span, relaxed);
 	look(20);
@@ -656,7 +648,6 @@ governor_goes_by_the_frames(void)
 	os_atomic_store(&gov_frame_open, 0, relaxed);
 	look(20);
 	CHECK(epss.wanted[1] <= 1, "done: %u", epss.wanted[1]);
-	gov_between_pct = 50;
 	os_atomic_store(&gov_frame_need, 0, relaxed);
 	frame(200, 6000, 8333);
 	frame(200, 6000, 8333);
@@ -665,7 +656,7 @@ governor_goes_by_the_frames(void)
 	frame(200, 6000, 8333);
 	look(20);
 	CHECK(epss.wanted[1] == 8, "three at the panel's rate: the interface moves: the top: %u", epss.wanted[1]);
-	CHECK(gov_frames == 40 + 12 + 12 + 6 + 60 + 12 + 1 + 3, "counted: %llu", (unsigned long long)gov_frames);
+	CHECK(gov_frames == 40 + 12 + 12 + 60 + 12 + 1 + 3, "counted: %llu", (unsigned long long)gov_frames);
 }
 
 /* ---- by the apps that run (gov_by_app) ---- */
@@ -687,6 +678,40 @@ by_app(void)
 	test_clock = NSEC_PER_SEC;
 	gov_by_app = 1;
 	look(100);
+}
+
+/* a phone whose device tree does not say what its cores give in a MHz: by the other rule, unless asked for */
+static void
+starts_by_app(const char *name, const char *args)
+{
+	gov_by_app = 1;
+	phone(name, 8);
+	boot_args = "cpufreq=1 cpu_gov=0 park_small=0";
+	hakios_cpufreq_init();
+	boot_args = args;
+	gov_start();
+	CHECK(gov_on, "governed");
+}
+
+static void
+by_app_not_without_the_figures(void)
+{
+	starts_by_app("phone-keys", "");
+	CHECK(gov_by_app == 0, "%u", gov_by_app);
+}
+
+static void
+by_app_without_the_figures_if_asked(void)
+{
+	starts_by_app("phone-keys", "gov_by_app=1");
+	CHECK(gov_by_app == 1, "%u", gov_by_app);
+}
+
+static void
+by_app_with_the_figures(void)
+{
+	starts_by_app("phone-cmd", "");
+	CHECK(gov_by_app == 1, "%u", gov_by_app);
 }
 
 /* a speed asked for is the lowest row that has it, of the one scale all groups are on */
@@ -1448,7 +1473,10 @@ main(int argc, char **argv)
 		{ "unknown_board", unknown_board }, { "governor_starts", governor_starts }, { "governor_tells_the_loads", governor_tells_the_loads }, { "governor_row_past_the_table", governor_row_past_the_table },
 		{ "governor_goes_down_slowly", governor_goes_down_slowly }, { "governor_goes_up_at_once", governor_goes_up_at_once },
 		{ "governor_goes_by_the_frames", governor_goes_by_the_frames },
-		{ "by_app_unless_asked_not_to", by_app_unless_asked_not_to }, { "by_app_rows", by_app_rows }, { "by_app_up_and_down", by_app_up_and_down }, { "by_app_under_the_cap", by_app_under_the_cap },
+		{ "by_app_unless_asked_not_to", by_app_unless_asked_not_to },
+		{ "by_app_not_without_the_figures", by_app_not_without_the_figures }, { "by_app_with_the_figures", by_app_with_the_figures },
+		{ "by_app_without_the_figures_if_asked", by_app_without_the_figures_if_asked },
+	 { "by_app_rows", by_app_rows }, { "by_app_up_and_down", by_app_up_and_down }, { "by_app_under_the_cap", by_app_under_the_cap },
 		{ "by_app_touched", by_app_touched }, { "by_app_frames", by_app_frames },
 		{ "by_app_frames_and_others", by_app_frames_and_others }, { "late_for_the_speed", late_for_the_speed }, { "by_app_frames_that_wait", by_app_frames_that_wait }, { "by_app_frames_of_apps", by_app_frames_of_apps },
 		{ "by_app_heavy_frames", by_app_heavy_frames }, { "by_app_film", by_app_film }, { "by_app_memory", by_app_memory },
