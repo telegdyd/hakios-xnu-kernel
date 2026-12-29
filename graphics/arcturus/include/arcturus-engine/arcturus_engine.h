@@ -92,6 +92,12 @@ void arcturus_engine_buffer_free(arcturus_engine_buffer *buffer);
 void *arcturus_engine_buffer_contents(arcturus_engine_buffer *buffer);
 uint64_t arcturus_engine_buffer_length(arcturus_engine_buffer *buffer);
 uint64_t arcturus_engine_buffer_gpu_address(arcturus_engine_buffer *buffer);
+/* whether a command buffer that uses it has been committed and not finished (-isComplete's opposite), and the wait for the
+ * last of them (-waitUntilComplete); the texture's memory the same */
+int arcturus_engine_buffer_busy(arcturus_engine_buffer *buffer);
+void arcturus_engine_buffer_wait(arcturus_engine_buffer *buffer);
+int arcturus_engine_texture_busy(arcturus_engine_texture *texture);
+void arcturus_engine_texture_wait(arcturus_engine_texture *texture);
 
 /* a .metallib's bytes (thin or universal), copied; NULL when the file does not hold together, with the reason */
 arcturus_engine_library *arcturus_engine_library_open(const void *data, size_t size);
@@ -446,6 +452,14 @@ int arcturus_engine_program_set_vertex_layout(arcturus_engine_program *program, 
  * this is called. What a draw cannot serve (blending into an integer format, say) it refuses by name. */
 void arcturus_engine_program_set_blend(arcturus_engine_program *program, int enabled, unsigned rgb_op, unsigned alpha_op,
     unsigned src_rgb, unsigned dst_rgb, unsigned src_alpha, unsigned dst_alpha, unsigned write_mask);
+/* OpenGL ES 1.1's alpha test, off by default: a fragment whose alpha fails FUNC (an MTLCompareFunction) against the pass's
+ * ALPHA_REFERENCE is dropped (the private alphaTestEnabled and alphaTestFunction of a render pipeline descriptor) */
+void arcturus_engine_program_set_alpha_test(arcturus_engine_program *program, int enabled, unsigned func);
+/* OpenGL's depth, off by default: NDC depth clipped at -1 and 1 and not at 0 and 1; the viewport's depths stay the places
+ * of 0 and 1 (the private openGLModeEnabled of a render pipeline descriptor) */
+void arcturus_engine_program_set_depth_from_minus_one(arcturus_engine_program *program, int enabled);
+/* whether its vertex stage writes a [[point_size]] */
+int arcturus_engine_program_sizes_points(const arcturus_engine_program *program);
 /* MTLRenderPipelineDescriptor.rasterSampleCount: 1 (the default), 2 or 4; a draw refuses attachments of another count.
  * -1 for any other count. A fragment function that reads its target was compiled for the count it was made with
  * (arcturus_engine_program_new_bitcode_samples): a draw of it into a target of another count is refused by name */
@@ -490,8 +504,8 @@ struct arcturus_engine_render_pass {
 		unsigned slice;                   /* the 2D array's layer, cube's face or 3D texture's plane drawn into */
 	} more[7];
 	unsigned color0_level;                    /* color0's mip level drawn into (MTLRenderPassAttachmentDescriptor.level) */
-	/* the stencil attachment: the depth texture itself when it is Depth32Float_Stencil8 (260), or NULL; its MTLLoadAction,
-	 * MTLStoreAction and clear value (read for a Clear) */
+	/* the stencil attachment: the depth texture itself when it is Depth32Float_Stencil8 (260), or a Stencil8 (253) texture
+	 * of its own, or NULL; its MTLLoadAction, MTLStoreAction and clear value (read for a Clear) */
 	arcturus_engine_texture *stencil;
 	unsigned stencil_load_action, stencil_store_action;
 	unsigned clear_stencil;
@@ -522,6 +536,16 @@ struct arcturus_engine_render_pass {
 	 * attachment's STORE_ACTION says whether its samples are kept besides (Store 1) or not (DontCare 0) */
 	arcturus_engine_texture *resolve[8];
 	unsigned resolve_level[8];
+	/* -setDepthBias:slopeScale:clamp:, each draw reads it */
+	float depth_bias, depth_bias_slope, depth_bias_clamp;
+	/* what OpenGL ES's renderer sets on Metal's encoder, each draw reads it, zero being Metal's own rule: LINE_WIDTH in
+	 * pixels (0: one), NO_PRIMITIVE_RESTART an index of all ones a vertex as any other, PROVOKING_LAST the last vertex of
+	 * a primitive giving its flat varyings, ALPHA_REFERENCE what the alpha test compares with */
+	float line_width;
+	int no_primitive_restart, provoking_last;
+	float alpha_reference;
+	/* the point's coordinate turns with a viewport of negative height (the pass descriptor's pointCoordYFlipEnabled) */
+	int point_coord_turns;
 };
 
 /* One draw: PROGRAM over VERTEX_COUNT vertices from VERTEX_START, PRIMITIVE an MTLPrimitiveType (Point 0, Line 1,
@@ -737,6 +761,8 @@ void arcturus_engine_cb_wait(arcturus_engine_cb *cb);
 void arcturus_engine_cb_wait_scheduled(arcturus_engine_cb *cb);
 /* (metal_canary) the submission number a committed buffer was given, 0 before; whether QUEUE's submission FENCE has
  * been passed by the GPU, now, without waiting */
+/* its commit is put off by the caller (it waits for an event first): what it uses is busy from here on */
+void arcturus_engine_cb_held(arcturus_engine_cb *cb);
 uint32_t arcturus_engine_cb_fence(arcturus_engine_cb *cb);
 int arcturus_engine_queue_fence_passed(arcturus_engine_queue *queue, uint32_t fence);
 /* what QUEUE's passes have been measured to cost in sysmem and in tiles (CommandQueue::likeLines), a line each, as much as

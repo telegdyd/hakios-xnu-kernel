@@ -152,6 +152,16 @@ public:
     // host(): what the GPU wrote, seen by the processor -- its lines of these bytes dropped from the cache
     void seenByProcessor() const;
 
+    // Whether the GPU has it still to use (Metal's -isComplete and -waitUntilComplete of a resource, which OpenGL ES asks
+    // before it writes a buffer again): CLAIM from the commit of a command buffer that uses it until that is handed over,
+    // when UNCLAIM leaves its fence; BUSY while either is outstanding. The kernel numbers every queue's submissions with
+    // one counter, so the last fence is the largest and stands for those before it.
+    void claim() const { claims_.fetch_add(1, std::memory_order_acq_rel); }
+    void unclaim(uint32_t fence) const;    // FENCE 0: never handed over
+    static void announce();                // after a round of unclaim: whoever waits looks again
+    bool busy() const;
+    void waitIdle(int64_t timeoutNs) const;
+
 private:
     friend class Gpu;
     Bo(Gpu& gpu, uint32_t handle, uint64_t size, uint64_t iova, void* cpu)
@@ -165,6 +175,7 @@ private:
     bool counted_ = false;   // in Gpu::allocatedBytes: memory this driver asked for (not an IOSurface's)
     uint32_t flags_ = 0;     // newBo's flags (its cache's key); last, so that the members before keep their places
     bool host_ = false;
+    mutable std::atomic<uint32_t> claims_{0}, fence_{0};
 };
 
 struct BoUse {

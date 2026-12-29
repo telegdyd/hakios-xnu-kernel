@@ -69,6 +69,9 @@ pac_strip "$OBJ/screencap"
 # profile N in that process; boot-arg metal_caps=1 shows it the device)
 $DYN -framework Foundation -framework Metal -lobjc -o "$OBJ/metal_caps" "$RN/../components/metal/src/metal_caps.m"
 pac_strip "$OBJ/metal_caps"
+# OpenGL ES 1.1, 2.0 and 3.0 as an app gets them, drawn off the screen and read back (components/metal/src/gles_test.m)
+$DYN -Wno-deprecated-declarations -framework Foundation -framework OpenGLES -lobjc -o "$OBJ/gles_test" "$RN/../components/metal/src/gles_test.m"
+pac_strip "$OBJ/gles_test"
 # the command runner on the USB Ethernet link (usb_net=1: TCP 5143 of en2; the job list starts it; the client is the
 # OnePlus 10 Pro package's tools/sweet-sh.py). SWEETD=0: not in the image
 # (IOKit: the worker keeps the system awake while it serves a request, IOPMAssertionCreateWithProperties)
@@ -161,6 +164,7 @@ cp "$OBJ/uibench" "$T/bin/uibench"
 cp "$US/uibench.steps" "$T/share/uibench.steps"
 cp "$OBJ/screencap" "$T/bin/screencap"
 cp "$OBJ/metal_caps" "$T/bin/metal_caps"
+cp "$OBJ/gles_test" "$T/bin/gles_test"
 # sweetd and its token: SWEETD_TOKEN=FILE, else $OBJ/sweetd.token, made here once (never in git; the client reads the
 # same file). Not with SHARE=1: an image for somebody else gets no token of ours, and sweetd then runs nothing
 if [ -f "$OBJ/sweetd" ] && [ "${SWEETD-1}" != 0 ]; then

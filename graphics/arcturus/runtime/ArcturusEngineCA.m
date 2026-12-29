@@ -1544,6 +1544,7 @@ hm_refl_descriptor(MTLDataType type)
 @interface HakiosReflRender : MTLRenderPipelineReflection {
 @public
 	NSArray *_vertex, *_fragment;
+	BOOL _sizesPoints;
 }
 @end
 
@@ -1557,6 +1558,9 @@ hm_refl_descriptor(MTLDataType type)
 - (NSArray *)vertexArguments { return @[]; }
 - (NSArray *)fragmentArguments { return @[]; }
 - (NSArray *)tileArguments { return @[]; }
+/* what an Apple compiler noted of the shaders. OpenGL ES's renderer goes by four bits of it: bit 7, that the vertex shader
+ * writes a point size, without which it draws no points (gldRenderVertexArray), and three for the statistics it keeps */
+- (NSUInteger)usageFlags { return _sizesPoints ? 1u << 7 : 0; }
 @end
 
 @interface HakiosReflCompute : MTLComputePipelineReflection {
@@ -1834,6 +1838,79 @@ hm_refl_bindings(NSData *air, NSString *function)
 	return bindings;
 }
 
+/*
+ * The AIR of FUNCTION, whatever it was made from. OpenGL ES's renderer draws through Metal and makes its shaders with
+ * -newFunctionWithGLESIR:inputsDescription:functionType:, whose functions are all named "#main" and hold the GL front
+ * end's own form: a word saying which (0 to 4: bitcode after it, a fixed-function vertex or fragment stage of ES 1.1, a
+ * GLSL program, an ARB one), then its bytes. A driver's compiler service hands that to OpenGLES.framework's code
+ * generator, which makes a module of AIR; so does this, once for each function (the renderer keeps its functions). The
+ * generator writes into an LLVM context of the caller's and is Apple's own library's, reached through it: 1 to 4 ms a
+ * shader on the phone. nil, and said, when it makes nothing.
+ */
+static NSData *
+hm_function_air(id function)
+{
+	static char key;
+	static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+	static BOOL loaded;
+	static void *(*context_new)(void), *(*generate)(void *, const void *, size_t), *(*write_bitcode)(void *);
+	static const char *(*start_of)(void *);
+	static size_t (*size_of)(void *);
+	static void (*context_free)(void *), (*module_free)(void *), (*buffer_free)(void *);
+	NSData *own = ((NSData *(*)(id, SEL))objc_msgSend)(function, sel_getUid("bitcodeData")), *air;
+	uint32_t kind;
+
+	if ([own length] < 2 * sizeof(kind)) {
+		return own;
+	}
+	memcpy(&kind, [own bytes], sizeof(kind));
+	if (kind > 4 || ![[function name] isEqualToString:@"#main"]) {
+		return own;
+	}
+	if ((air = objc_getAssociatedObject(function, &key)) != nil) {
+		return [air length] != 0 ? air : nil;
+	}
+	air = nil;
+	pthread_mutex_lock(&lock);
+	if (!loaded) {
+		void *plugin = dlopen("/System/Library/Frameworks/OpenGLES.framework/libGLVMPlugin.dylib", RTLD_NOW | RTLD_LOCAL);
+
+		loaded = YES;
+		if (plugin != NULL) {
+			generate = (void *(*)(void *, const void *, size_t))dlsym(plugin, "oglCodeGenServiceGenerateIR");
+			/* (its LLVM's, which dlsym finds behind it) */
+			context_new = (void *(*)(void))dlsym(plugin, "LLVMContextCreate");
+			context_free = (void (*)(void *))dlsym(plugin, "LLVMContextDispose");
+			module_free = (void (*)(void *))dlsym(plugin, "LLVMDisposeModule");
+			write_bitcode = (void *(*)(void *))dlsym(plugin, "LLVMWriteBitcodeToMemoryBuffer");
+			start_of = (const char *(*)(void *))dlsym(plugin, "LLVMGetBufferStart");
+			size_of = (size_t (*)(void *))dlsym(plugin, "LLVMGetBufferSize");
+			buffer_free = (void (*)(void *))dlsym(plugin, "LLVMDisposeMemoryBuffer");
+		} else {
+			hm_print("OpenGL ES's code generator did not load: %s\n", dlerror());
+		}
+	}
+	if (generate != NULL && context_new != NULL && context_free != NULL && module_free != NULL && write_bitcode != NULL && start_of != NULL &&
+	    size_of != NULL && buffer_free != NULL) {
+		void *context = context_new(), *module = generate(context, [own bytes], [own length]);
+		void *buffer = module != NULL ? write_bitcode(module) : NULL;
+
+		if (buffer != NULL) {
+			air = [NSData dataWithBytes:start_of(buffer) length:size_of(buffer)];
+			buffer_free(buffer);
+		}
+		if (module != NULL) module_free(module);
+		context_free(context);
+	}
+	pthread_mutex_unlock(&lock);
+	if (air == nil) {
+		hm_print("refused: an OpenGL ES shader of %lu bytes (kind %u): its code generator %s\n", (unsigned long)[own length], kind,
+			 generate == NULL ? "is not there" : "made nothing of it");
+	}
+	objc_setAssociatedObject(function, &key, air != nil ? air : [NSData data], OBJC_ASSOCIATION_RETAIN);
+	return air;
+}
+
 /* a function's bindings, read once and kept on the function */
 static NSArray *
 hm_refl_function(id function)
@@ -1845,13 +1922,13 @@ hm_refl_function(id function)
 	if (function == nil) return @[];
 	if ((kept = objc_getAssociatedObject(function, &key)) != nil) return kept;
 	if (![function respondsToSelector:bitcode]) return nil;
-	kept = hm_refl_bindings(((NSData *(*)(id, SEL))objc_msgSend)(function, bitcode), [function name]);
+	kept = hm_refl_bindings(hm_function_air(function), [function name]);
 	if (kept != nil) objc_setAssociatedObject(function, &key, kept, OBJC_ASSOCIATION_RETAIN);
 	return kept;
 }
 
 static MTLRenderPipelineReflection *
-hm_refl_render(MTLRenderPipelineDescriptor *descriptor)
+hm_refl_render(MTLRenderPipelineDescriptor *descriptor, BOOL sizesPoints)
 {
 	NSArray *vertex = hm_refl_function([descriptor vertexFunction]), *fragment = hm_refl_function([descriptor fragmentFunction]);
 	HakiosReflRender *r;
@@ -1860,6 +1937,7 @@ hm_refl_render(MTLRenderPipelineDescriptor *descriptor)
 	r = [[[HakiosReflRender alloc] init] autorelease];
 	r->_vertex = [vertex retain];
 	r->_fragment = [fragment retain];
+	r->_sizesPoints = sizesPoints;
 	return r;
 }
 
@@ -2087,6 +2165,7 @@ HM_REFUSES_OUT_LOUD
 	ArcturusCommandQueue *_queue;
 	arcturus_engine_cb *_cb;
 	NSMutableArray *_scheduled, *_completed; /* handler blocks, copied to the heap */
+	pthread_mutex_t _handing;                /* held while the scheduled handlers run (-hakiosDeliverScheduled) */
 	NSError *_error;
 	BOOL _committed;
 	BOOL _completedTaken;                    /* (under @synchronized) hakiosCompletedNow has taken _completed: a handler now is run at once */
@@ -2564,7 +2643,7 @@ hm_bitcode_for(id function, NSString *pipeline, BOOL vertex)
 {
 	static unsigned said;
 	NSString *name = [function respondsToSelector:@selector(name)] ? [function name] : nil, *label = nil, *chosen = nil;
-	NSData *own = ((NSData *(*)(id, SEL))objc_msgSend)(function, sel_getUid("bitcodeData")), *variant = nil;
+	NSData *own = hm_function_air(function), *variant = nil;
 
 	if (name != nil && [name hasPrefix:@"edr_scale_"]) {
 		/* the stand-in at compile time too: the window server gets edr_scale by a road the library hooks do not see,
@@ -4814,11 +4893,10 @@ hm_set_vertex_descriptor(arcturus_engine_program *program, MTLVertexDescriptor *
 		return [NSString stringWithFormat:@"a depth attachment pixel format of %lu; Depth16Unorm (250), Depth32Float (252) and "
 						  "Depth32Float_Stencil8 (260) are the depth formats served", (unsigned long)[d depthAttachmentPixelFormat]];
 	}
-	/* the stencil is the S8 plane of a Depth32Float_Stencil8 texture, so a stencil format is that one, alone or with the
-	 * same depth format beside it */
-	if ([d stencilAttachmentPixelFormat] != MTLPixelFormatInvalid && [d stencilAttachmentPixelFormat] != MTLPixelFormatDepth32Float_Stencil8) {
-		return [NSString stringWithFormat:@"a stencil attachment pixel format of %lu; Depth32Float_Stencil8 (260) is the stencil "
-						  "format served", (unsigned long)[d stencilAttachmentPixelFormat]];
+	if ([d stencilAttachmentPixelFormat] != MTLPixelFormatInvalid && [d stencilAttachmentPixelFormat] != MTLPixelFormatDepth32Float_Stencil8 &&
+	    [d stencilAttachmentPixelFormat] != MTLPixelFormatStencil8) {
+		return [NSString stringWithFormat:@"a stencil attachment pixel format of %lu; Stencil8 (253) and Depth32Float_Stencil8 (260) are the "
+						  "stencil formats served", (unsigned long)[d stencilAttachmentPixelFormat]];
 	}
 	if ([d rasterSampleCount] != 1 && [d rasterSampleCount] != 2 && [d rasterSampleCount] != 4) {
 		return [NSString stringWithFormat:@"rasterSampleCount %lu; 1, 2 and 4 samples are served", (unsigned long)[d rasterSampleCount]];
@@ -5036,6 +5114,27 @@ hm_linked_of(MTLRenderPipelineDescriptor *d, NSString *label, arcturus_engine_li
 		}
 	}
 	arcturus_engine_program_set_samples(program, (unsigned)hm_target_samples([descriptor rasterSampleCount]));   /* 1, 2 or 4: judged above */
+	{
+		/* OpenGL ES 1.1's alpha test, which the descriptor carries for its renderer (private properties of it) */
+		static SEL enabled, func;
+
+		if (enabled == NULL) {
+			func = sel_getUid("alphaTestFunction");
+			enabled = sel_getUid("isAlphaTestEnabled");
+		}
+		if ([descriptor respondsToSelector:enabled] && [descriptor respondsToSelector:func] && ((BOOL (*)(id, SEL))objc_msgSend)(descriptor, enabled)) {
+			arcturus_engine_program_set_alpha_test(program, 1, (unsigned)((NSUInteger (*)(id, SEL))objc_msgSend)(descriptor, func));
+		}
+	}
+	{
+		/* a pipeline of OpenGL's shaders: their depth runs from -1 to 1 */
+		static SEL enabled;
+
+		if (enabled == NULL) enabled = sel_getUid("openGLModeEnabled");
+		if ([descriptor respondsToSelector:enabled] && ((BOOL (*)(id, SEL))objc_msgSend)(descriptor, enabled)) {
+			arcturus_engine_program_set_depth_from_minus_one(program, 1);
+		}
+	}
 	if (!hm_set_vertex_descriptor(program, [descriptor vertexDescriptor])) {
 		NSString *why2 = [NSString stringWithFormat:@"the vertex descriptor: %s", arcturus_engine_error()];
 		arcturus_engine_program_free(program);
@@ -5129,11 +5228,11 @@ hm_linked_of(MTLRenderPipelineDescriptor *d, NSString *label, arcturus_engine_li
 - (id)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor options:(MTLPipelineOption)options
 				reflection:(MTLAutoreleasedRenderPipelineReflection *)reflection error:(NSError **)error
 {
-	id state = [self newRenderPipelineStateWithDescriptor:descriptor error:error];
+	ArcturusRenderPipelineState *state = [self newRenderPipelineStateWithDescriptor:descriptor error:error];
 
 	(void)options;
 	if (reflection != NULL) {
-		*reflection = state != nil ? hm_refl_render(descriptor) : nil;
+		*reflection = state != nil ? hm_refl_render(descriptor, arcturus_engine_program_sizes_points([state hakiosProgram]) != 0) : nil;
 	}
 	return state;
 }
@@ -5714,7 +5813,7 @@ hm_memoryless_give(arcturus_engine_texture *t, unsigned type, unsigned format, u
 			"three uses one has here\n");
 		usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget;
 		if ([descriptor pixelFormat] == MTLPixelFormatDepth16Unorm || [descriptor pixelFormat] == MTLPixelFormatDepth32Float ||
-		    [descriptor pixelFormat] == MTLPixelFormatDepth32Float_Stencil8) {
+		    [descriptor pixelFormat] == MTLPixelFormatDepth32Float_Stencil8 || [descriptor pixelFormat] == MTLPixelFormatStencil8) {
 			usage = MTLTextureUsageRenderTarget;   /* a depth texture is tiled and is an attachment alone (arcturus-engine's texture.hpp) */
 		}
 		{
@@ -6363,7 +6462,7 @@ hm_refuse_sampler(NSString *why)
 	MTLTextureUsage usage = [descriptor usage] & ~(MTLTextureUsage)MTLTextureUsagePixelFormatView;
 	const MTLTextureType type = [descriptor textureType];
 	const BOOL depth = [descriptor pixelFormat] == MTLPixelFormatDepth16Unorm || [descriptor pixelFormat] == MTLPixelFormatDepth32Float ||
-			   [descriptor pixelFormat] == MTLPixelFormatDepth32Float_Stencil8;
+			   [descriptor pixelFormat] == MTLPixelFormatDepth32Float_Stencil8 || [descriptor pixelFormat] == MTLPixelFormatStencil8;
 	const unsigned layers = type == MTLTextureType2DArray || type == MTLTextureType1DArray ? (unsigned)[descriptor arrayLength] :
 				type == MTLTextureTypeCubeArray ? (unsigned)[descriptor arrayLength] * 6 : type == MTLTextureTypeCube ? 6 :
 				type == MTLTextureType3D ? (unsigned)[descriptor depth] : 1;
@@ -6504,6 +6603,13 @@ HM_REFUSES_OUT_LOUD
 /* The memory is write-combined and the GPU reads it through no cache of the processor's, so there is nothing to push
  * out: a no-op that is the truth about this memory, not an omission (and the method is macOS-only in any case). */
 - (void)didModifyRange:(NSRange)range { (void)range; }
+
+/* <MTLResourceSPI>: whether every command buffer committed with it is done with it, and the wait until they are. OpenGL
+ * ES's renderer writes a buffer again only once it is (its -contents, or a new buffer in its place) */
+- (BOOL)isComplete          { return arcturus_engine_buffer_busy(_buffer) == 0; }
+- (void)waitUntilComplete   { arcturus_engine_buffer_wait(_buffer); }
+- (int)responsibleProcess               { return 0; }   /* no accounting of GPU memory by process in this kernel */
+- (void)setResponsibleProcess:(int)pid  { (void)pid; }
 
 /* what was asked for does not change what was given: one kind of memory, described as what it is */
 - (MTLStorageMode)storageMode               { return MTLStorageModeShared; }
@@ -6714,10 +6820,10 @@ HM_REFUSES_OUT_LOUD
 
 /* --- <MTLResourceSPI> --- */
 
-/* complete the moment it exists: the memory is mapped and -replaceRegion: has copied when it returns; nothing is deferred
- * (CoreAnimation's finish_image waits on this, and NO would be a wait for ever) */
-- (BOOL)isComplete                               { return YES; }
-- (void)waitUntilComplete                        { }
+/* whether every command buffer committed with it is done with it, and the wait until they are (-replaceRegion: has copied
+ * when it returns; CoreAnimation's finish_image waits on this) */
+- (BOOL)isComplete                               { return arcturus_engine_texture_busy(_texture) == 0; }
+- (void)waitUntilComplete                        { arcturus_engine_texture_wait(_texture); }
 - (MTLResourceOptions)unfilteredResourceOptions  { return _askedOptions; }
 - (NSUInteger)protectionOptions                  { return 0; }   /* no protected memory on this port */
 - (BOOL)isPurgeable                              { return NO; }
@@ -7533,7 +7639,16 @@ hm_xr_to_surface(OSType layout, const uint8_t *in, size_t texel, uint8_t *p0, ui
 - (BOOL)isCompressed                      { return NO; }   /* linear rows; no lossless compression on this GPU's path */
 - (NSInteger)compressionFeedback          { return 0; }
 - (BOOL)isDrawable                        { return NO; }   /* no CAMetalLayer hands these out */
-- (unsigned)swizzleKey                    { return 0; }    /* the identity swizzle's key */
+/* the four channels in a word, red lowest (MTLTextureSwizzleChannelsToKey): OpenGL ES's renderer makes a view of a texture
+ * whose key is not the one it wants */
+- (unsigned)swizzleKey
+{
+	const MTLTextureSwizzleChannels s = [self swizzle];
+
+	return (unsigned)s.red | (unsigned)s.green << 8 | (unsigned)s.blue << 16 | (unsigned)s.alpha << 24;
+}
+/* whether the processor may make its levels in place: the renderer asks for small textures, and has the GPU do it at NO */
+- (BOOL)canGenerateMipmapLevels           { return NO; }
 - (NSUInteger)numFaces                    { return 1; }    /* a cube has six; this is not one */
 - (NSUInteger)rotation                    { return 0; }
 - (uint64_t)uniqueIdentifier              { return _uniqueIdentifier; }
@@ -7621,6 +7736,23 @@ hm_xr_to_surface(OSType layout, const uint8_t *in, size_t texel, uint8_t *p0, ui
 - (BOOL)hakiosStencil { return _stencil; }
 - (const struct arcturus_engine_stencil_face *)hakiosStencilFront { return &_front; }
 - (const struct arcturus_engine_stencil_face *)hakiosStencilBack { return &_back; }
+
+/* What a draw with this state does to the attachments (private to Metal). OpenGL ES's renderer goes by it at the end of a
+ * pass: a depth or a stencil no draw wrote is not stored, one that was written and is not discarded is */
+- (BOOL)readsDepth    { return _compare != (unsigned)MTLCompareFunctionAlways && _compare != (unsigned)MTLCompareFunctionNever; }
+- (BOOL)writesDepth   { return _write; }
+- (BOOL)readsStencil  { return _stencil; }
+- (BOOL)writesStencil
+{
+	const struct arcturus_engine_stencil_face *faces[2] = { &_front, &_back };
+
+	for (int i = 0; i < 2; i++) {
+		if (faces[i]->write_mask != 0 && (faces[i]->stencil_fail | faces[i]->depth_fail | faces[i]->pass) != (unsigned)MTLStencilOperationKeep) {
+			return YES;
+		}
+	}
+	return NO;
+}
 
 @end
 
@@ -8219,6 +8351,7 @@ HM_REFUSES_OUT_LOUD
 	if (self == nil) {
 		return nil;
 	}
+	pthread_mutex_init(&_handing, NULL);
 	_queue = [queue retain];
 	_cb = arcturus_engine_cb_new([queue hakiosQueue]);
 	_createdAt = hm_now();
@@ -8287,6 +8420,7 @@ HM_REFUSES_OUT_LOUD
 	if (_sent != NULL) {
 		dispatch_release(_sent);
 	}
+	pthread_mutex_destroy(&_handing);
 	[_error release];
 	[_queue release];
 	[super dealloc];
@@ -8490,9 +8624,24 @@ hm_read_render_pass(MTLRenderPassDescriptor *d, struct arcturus_engine_render_pa
 	}
 	depth = [[d depthAttachment] texture];
 	stencil = [[d stencilAttachment] texture];
-	if (stencil != nil && stencil != depth) {
-		snprintf(why, size, "a stencil attachment (%s) that is not the depth attachment's texture; the stencil served is the S8 "
-			 "plane of the one Depth32Float_Stencil8 texture both name", class_getName(object_getClass(stencil)));
+	{
+		/* (private properties of the descriptor, set by OpenGL ES's renderer: gl_PointCoord counts from GL's top, which is
+		 * a texture's last row; an attachment's yInvert says it is laid out as the screen is, and the renderer's viewport
+		 * is turned to match by itself) */
+		static SEL turns, invert;
+
+		if (turns == NULL) {
+			invert = sel_getUid("yInvert");
+			turns = sel_getUid("pointCoordYFlipEnabled");
+		}
+		pass->point_coord_turns = [d respondsToSelector:turns] && ((BOOL (*)(id, SEL))objc_msgSend)(d, turns);
+		if (pass->point_coord_turns && [c0 respondsToSelector:invert] && ((BOOL (*)(id, SEL))objc_msgSend)(c0, invert)) {
+			HM_ONCE("OpenGL ES draws into a target of the screen's row order (yInvert, %lux%lu)\n", (unsigned long)[t0 width],
+				(unsigned long)[t0 height]);
+		}
+	}
+	if (stencil != nil && ![stencil isKindOfClass:[ArcturusTexture class]]) {
+		snprintf(why, size, "the stencil attachment is a %s, not a texture of this device", class_getName(object_getClass(stencil)));
 		return NO;
 	}
 	if (depth != nil && ![depth isKindOfClass:[ArcturusTexture class]]) {
@@ -9908,6 +10057,7 @@ hm_completed(arcturus_engine_cb *cb, void *context)
 		_sent = dispatch_semaphore_create(0);
 		_wasHeld = YES;
 		[self retain];
+		arcturus_engine_cb_held(_cb);
 		const double heldAt = hm_now();
 		const BOOL ownWait = !met;
 		[_queue hakiosDefer:^{
@@ -10073,23 +10223,21 @@ hm_completed(arcturus_engine_cb *cb, void *context)
 	handler((id<MTLCommandBuffer>)self);
 }
 
+/*
+ * A buffer's scheduled handlers are done before its completed ones begin, as Metal has it. OpenGL's renderer counts by
+ * it: its scheduled handler marks what the buffer uses as busy, its completed one as free and empties the list, and in
+ * the other order the count never comes back to nothing and the thread that waits for it never wakes. The two run on
+ * different threads here, so whichever is first takes the handlers, under _handing, and the other waits for it.
+ */
 - (void)hakiosDeliverScheduled
 {
-	NSArray *scheduled;
-
 	@synchronized (self) {
-		scheduled = _scheduled;
-		_scheduled = nil;
-	}
-	if ([scheduled count] == 0) {
-		[scheduled release];
-		return;
+		if ([_scheduled count] == 0) {
+			return;
+		}
 	}
 	if (hm_sched_old()) {
-		for (id handler in scheduled) {
-			[self hakiosDeliver:(MTLCommandBufferHandler)handler];
-		}
-		[scheduled release];
+		[self hakiosScheduledNow];
 		return;
 	}
 	/* (once the commit has reached the kernel, as -waitUntilScheduled waits for: off this thread, which a deferred
@@ -10097,12 +10245,25 @@ hm_completed(arcturus_engine_cb *cb, void *context)
 	[self retain];
 	dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
 		arcturus_engine_cb_wait_scheduled(_cb);
-		for (id handler in scheduled) {
-			[self hakiosDeliver:(MTLCommandBufferHandler)handler];
-		}
-		[scheduled release];
+		[self hakiosScheduledNow];
 		[self release];
 	});
+}
+
+- (void)hakiosScheduledNow
+{
+	NSArray *scheduled;
+
+	pthread_mutex_lock(&_handing);
+	@synchronized (self) {
+		scheduled = _scheduled;
+		_scheduled = nil;
+	}
+	for (id handler in scheduled) {
+		[self hakiosDeliver:(MTLCommandBufferHandler)handler];
+	}
+	[scheduled release];
+	pthread_mutex_unlock(&_handing);
 }
 
 - (void)hakiosCompletedNow
@@ -10127,6 +10288,7 @@ hm_completed(arcturus_engine_cb *cb, void *context)
 	if (_canaryCount != 0) [self hakiosCanaryCheck];
 
 	[self error];   /* built now, on the completing thread, so that a handler reading -error gets the sentence */
+	[self hakiosScheduledNow];   /* (see -hakiosDeliverScheduled: they come first) */
 	/* the events this buffer signals, now that its work is done: before its handlers, which may read them */
 	for (NSArray *sg in _signals) {
 		[[sg objectAtIndex:0] hakiosSignal:[[sg objectAtIndex:1] unsignedLongLongValue]];
@@ -10501,6 +10663,24 @@ hm_blit_texture(arcturus_engine_cb *cb, id object, const char *what)
 }
 
 /* each level from the one above, halved with linear filtering (arcturus_engine_cb_generate_mipmaps) */
+/* the same copy with blit options, as a buffer's below: MTLBlitOptionNone alone */
+- (void)copyFromTexture:(id)sourceTexture sourceSlice:(NSUInteger)sourceSlice sourceLevel:(NSUInteger)sourceLevel
+	   sourceOrigin:(MTLOrigin)sourceOrigin sourceSize:(MTLSize)sourceSize toTexture:(id)destinationTexture
+       destinationSlice:(NSUInteger)destinationSlice destinationLevel:(NSUInteger)destinationLevel
+      destinationOrigin:(MTLOrigin)destinationOrigin options:(MTLBlitOption)options
+{
+	if (options != MTLBlitOptionNone) {
+		char why[120];
+
+		snprintf(why, sizeof(why), "a texture-to-texture copy with blit options %#lx: only MTLBlitOptionNone is served", (unsigned long)options);
+		hm_print("refused: %s\n", why);
+		arcturus_engine_cb_refuse([_commandBuffer hakiosCommandBuffer], why);
+		return;
+	}
+	[self copyFromTexture:sourceTexture sourceSlice:sourceSlice sourceLevel:sourceLevel sourceOrigin:sourceOrigin sourceSize:sourceSize
+		    toTexture:destinationTexture destinationSlice:destinationSlice destinationLevel:destinationLevel destinationOrigin:destinationOrigin];
+}
+
 - (void)generateMipmapsForTexture:(id)texture
 {
 	arcturus_engine_cb *cb = [_commandBuffer hakiosCommandBuffer];
@@ -11772,10 +11952,13 @@ hm_spec_sync(void)
 		MTLRenderPassColorAttachmentDescriptor *c = [[descriptor colorAttachments] objectAtIndexedSubscript:i];
 		MTLStoreAction a = [c storeAction];
 
-		if (c == nil || [c texture] == nil || [c resolveTexture] == nil) {
+		if (c == nil || [c texture] == nil || ([c resolveTexture] == nil && [[c texture] sampleCount] == 1)) {
 			continue;
 		}
 		_resolveFrom[i] = [(ArcturusTexture *)[c texture] retain];
+		if ([c resolveTexture] == nil) {
+			continue;   /* (one may be named yet: -setColorResolveTexture:...) */
+		}
 		_resolveTo[i] = [(ArcturusTexture *)[c resolveTexture] retain];
 		_resolveLevel[i] = (unsigned)[c resolveLevel];
 		/* (the pass resolves into it itself when the descriptor said so: hm_store_of gave the core its RESOLVE) */
@@ -12207,14 +12390,25 @@ hm_spec_sync(void)
 	_pass.blend_color[3] = alpha;
 }
 
-/* inert given the fixed state, each said once: there is no depth and no stencil, so a depth bias or a stencil reference
- * changes nothing a draw here could show */
-
 - (void)setDepthBias:(float)depthBias slopeScale:(float)slopeScale clamp:(float)clamp
 {
-	if (depthBias != 0.0f || slopeScale != 0.0f || clamp != 0.0f) {
-		HM_ONCE("a depth bias (%g, slope %g, clamp %g) was set; there is no depth attachment, so it is not applied\n",
-			(double)depthBias, (double)slopeScale, (double)clamp);
+	_pass.depth_bias = depthBias;
+	_pass.depth_bias_slope = slopeScale;
+	_pass.depth_bias_clamp = clamp;
+}
+
+/* What OpenGL ES has and Metal does not, set by its renderer alone (private methods of Metal's encoder): each later draw
+ * reads it */
+- (void)setLineWidth:(float)width                      { _pass.line_width = width; }
+- (void)setPrimitiveRestartEnabled:(BOOL)enabled       { _pass.no_primitive_restart = !enabled; }
+- (void)setProvokingVertexMode:(NSUInteger)mode        { _pass.provoking_last = mode == 1; }   /* 0 the first, Metal's own */
+- (void)setAlphaTestReferenceValue:(float)value        { _pass.alpha_reference = value; }
+/* positions already in pixels (NO) are for a renderer of its own transforms: nothing asks for them */
+- (void)setViewportTransformEnabled:(BOOL)enabled
+{
+	if (!enabled) {
+		hm_print("refused: vertices with no viewport transform; the next draw is failed\n");
+		snprintf(_refused, sizeof(_refused), "the viewport transform was turned off");
 	}
 }
 
@@ -12249,6 +12443,35 @@ hm_spec_sync(void)
 }
 
 /* --- store actions set during the pass (Metal allows them when the descriptor said Unknown) --- */
+
+/* The texture an attachment is resolved into, named while the pass is encoded (private to Metal: OpenGL ES's renderer
+ * learns of it from the glBlitFramebuffer after the draws); the store action that follows says that it resolves */
+- (void)setColorResolveTexture:(id)texture slice:(NSUInteger)slice depthPlane:(NSUInteger)depthPlane level:(NSUInteger)level atIndex:(NSUInteger)index
+{
+	if (index >= 8 || _resolveFrom[index] == nil || slice != 0 || depthPlane != 0 || ![texture isKindOfClass:[ArcturusTexture class]]) {
+		hm_print("refused: a resolve of colour attachment %lu into slice %lu, plane %lu of a %s: a multisample attachment into a texture's "
+			 "first slice is served; the next draw is failed\n", (unsigned long)index, (unsigned long)slice, (unsigned long)depthPlane,
+			 texture != nil ? class_getName(object_getClass(texture)) : "nil");
+		snprintf(_refused, sizeof(_refused), "a resolve of colour attachment %lu that is not served", (unsigned long)index);
+		return;
+	}
+	[texture retain];
+	[_resolveTo[index] release];
+	_resolveTo[index] = texture;
+	_resolveLevel[index] = (unsigned)level;
+	_pass.resolve[index] = NULL;
+}
+
+- (void)setColorResolveTexture:(id)texture slice:(NSUInteger)slice depthPlane:(NSUInteger)depthPlane level:(NSUInteger)level
+			yInvert:(BOOL)yInvert atIndex:(NSUInteger)index
+{
+	if (yInvert) HM_ONCE("a resolve into a target of the screen's row order (yInvert)\n");
+	[self setColorResolveTexture:texture slice:slice depthPlane:depthPlane level:level atIndex:index];
+}
+
+/* a draw has just cleared the whole attachment: a hint for a GPU that keeps depth and stencil compressed */
+- (void)setDepthCleared   { }
+- (void)setStencilCleared { }
 
 - (void)setColorStoreAction:(MTLStoreAction)action atIndex:(NSUInteger)index
 {

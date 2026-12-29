@@ -41,6 +41,8 @@ std::string n(uint64_t v) { return std::to_string(v); }
 // what the RB, SP_FS_MRT and the 2D engine's destination are given: the colour column of fd6_format_table.c, which
 // differs from the TP's FMT for RGB10A2 (10_10_10_2_UNORM_DEST)
 a6xx_format colorFmt(const FormatInfo& f) { return f.rbFmt != FMT6_NONE ? f.rbFmt : f.fmt6; }
+// ...and in which order: the TP's own but for A1BGR5Unorm, which it reads as another format (texture.cpp's row says how)
+a3xx_color_swap colorSwap(const FormatInfo& f) { return f.format == PixelFormat::kA1BGR5Unorm ? XYZW : f.swap; }
 
 bool refuse(std::string* why, const std::string& text) {
     if (why != nullptr) *why = text;
@@ -156,7 +158,7 @@ MrtWords mrtWords(const Texture& t, uint32_t level, uint32_t slice = 0) {
     const uint64_t base = t.levelAddress(level) + (slice != 0 ? uint64_t(slice) * t.sliceBytes() : 0);
     // (a compressed one tiled, its components WZYX whatever the format's swap: "CCU ignores swap and always uses WZYX
     // when tiled", fd6_pipe2swap in fd6_format_table.c:370-375, which is what the sampled view reads it with)
-    m.bufInfo = rbMrtBufInfo(colorFmt(f), t.compressed() ? TILE6_3 : TILE6_LINEAR, t.compressed() ? WZYX : f.swap);
+    m.bufInfo = rbMrtBufInfo(colorFmt(f), t.compressed() ? TILE6_3 : TILE6_LINEAR, t.compressed() ? WZYX : colorSwap(f));
     if (t.compressed()) {
         // its flag buffer, as tu6_emit_mrt / fd6 emit_mrt write it (fd6_view.c's FLAG_BUFFER_PITCH: the pitch, the layer
         // size over 4); RB_RENDER_CNTL.FLAG_MRTS turns its use on -- in a tile too, where turnip writes the same words
@@ -584,6 +586,7 @@ bool clearWords(const FormatInfo& f, const double colour[4], ClearWords* out, st
     // (5- and 6-bit channels go through the 2D engine's 8-bit unorm too: turnip's format_to_ifmt picks by the red
     // channel's size, 4, 5 and 8 alike, tu_clear_blit.cc:55-59)
     case FMT6_8_UNORM: case FMT6_8_8_UNORM: case FMT6_8_8_8_8_UNORM: case FMT6_5_6_5_UNORM: case FMT6_5_5_5_1_UNORM:
+    case FMT6_4_4_4_4_UNORM: case FMT6_1_5_5_5_UNORM:
         out->ifmt = f.srgb ? R2D_UNORM8_SRGB : R2D_UNORM8;
         for (uint32_t i = 0; i < channels; i++) {
             const float linear = float(colour[i]);
@@ -695,6 +698,39 @@ std::pair<uint32_t, uint32_t> windowOf(const RenderPass& pass) {
         h = std::min(h, pass.depth->level(pass.depthLevel).height);
     }
     return {w, h};
+}
+
+// the level of the stencil attachment a pass draws into: the depth's when they are one texture, else its only one
+uint32_t stencilLevelOf(const RenderPass& pass) { return pass.stencil == pass.depth ? pass.depthLevel : 0; }
+
+// the pixels a viewport covers. A negative height is the same rectangle drawn upside down, as Metal has it (the OpenGL ES
+// renderer draws every texture so, whose first row is GL's lowest): viewportWords' scale turns with it
+struct ViewBox { double x0, y0, x1, y1; };
+ViewBox boxOf(const Viewport& vp) {
+    return ViewBox{std::min(vp.x, vp.x + vp.width), std::min(vp.y, vp.y + vp.height), std::max(vp.x, vp.x + vp.width), std::max(vp.y, vp.y + vp.height)};
+}
+
+// the depths a viewport can give, least first: where NDC's 0 (OpenGL's -1, Program::depthFromMinusOne) and 1 go
+std::pair<float, float> depthRangeOf(const Viewport& vp, bool fromMinusOne) {
+    const double start = fromMinusOne ? 2 * vp.znear - vp.zfar : vp.znear;
+    return {float(std::min(start, vp.zfar)), float(std::max(start, vp.zfar))};
+}
+
+// GRAS_SU_CNTL's and GRAS_SU_POLY_OFFSET_*'s inputs of a draw: half the line's width in quarter pixels, whether depth is biased
+uint32_t lineQuarters(const Draw& d) { return uint32_t(std::clamp(d.lineWidth * 2.0f, 1.0f, 255.0f)); }
+bool depthBiased(const Draw& d) { return d.depthBias != 0.0f || d.depthBiasSlope != 0.0f; }
+
+// PC_PRIMITIVE_CNTL_0 (and the A7XX VPC's copy): Metal restarts an indexed strip at the all-ones index, always
+uint32_t primitiveCntl(const Draw& d) {
+    return (d.indexBuffer != nullptr && d.primitiveRestart ? A6XX_PC_PRIMITIVE_CNTL_0_PRIMITIVE_RESTART : 0u) |
+           (d.provokingLast ? A6XX_PC_PRIMITIVE_CNTL_0_PROVOKING_VTX_LAST : 0u);
+}
+
+// RB_ALPHA_CONTROL (fd6_zsa.cc: the reference in 255ths, the function's number Metal's)
+uint32_t alphaControl(const Program& p, const Draw& d) {
+    if (!p.alphaTest) return 0;
+    return A6XX_RB_ALPHA_CONTROL_ALPHA_TEST | A6XX_RB_ALPHA_CONTROL_ALPHA_REF(uint32_t(std::clamp(d.alphaReference, 0.0f, 1.0f) * 255.0f)) |
+           A6XX_RB_ALPHA_CONTROL_ALPHA_TEST_FUNC(adreno_compare_func(p.alphaFunc));
 }
 
 // the first attachment the pass has, colour before depth: what a draw's defaults (viewport, the LRZ's format) take
@@ -1007,23 +1043,32 @@ bool blendWords(const ColorBlend& b, const FormatInfo& f, BlendWords* out, std::
     if (f.element != kElemFloat) {
         return refuse(why, std::string("blending into ") + f.name + ": an integer format has no blend (Metal refuses the pipeline too)");
     }
-    const uint32_t factors[4] = {b.srcRgb, b.dstRgb, b.srcAlpha, b.dstAlpha};
+    uint32_t factors[4] = {b.srcRgb, b.dstRgb, b.srcAlpha, b.dstAlpha};
     static const char* const kWhich[4] = {"source RGB", "destination RGB", "source alpha", "destination alpha"};
     for (int i = 0; i < 4; i++) {
         if (factors[i] > 18) {
             return refuse(why, std::string("the ") + kWhich[i] + " blend factor " + n(factors[i]) + ": MTLBlendFactor runs 0 to 18");
         }
     }
+    // a format of four components the last of which is no alpha (RGBX): the RB would blend with what lies there, where a
+    // format without alpha has one (its own three-component ones know that)
+    if (!f.hasAlpha && (f.fmt6 == FMT6_8_8_8_8_UNORM || f.fmt6 == FMT6_8_8_8_8_SNORM || f.fmt6 == FMT6_16_16_16_16_FLOAT || f.fmt6 == FMT6_32_32_32_32_FLOAT)) {
+        for (int i = 0; i < 4; i++) {
+            if (factors[i] == 8) factors[i] = 1;                       // DestinationAlpha: One
+            else if (factors[i] == 9) factors[i] = 0;                  // OneMinusDestinationAlpha: Zero
+            else if (factors[i] == 10) factors[i] = i < 2 ? 0 : 1;     // SourceAlphaSaturated: min(As, 1 - Ad), and one for alpha
+        }
+    }
     if (b.rgbOp > 4 || b.alphaOp > 4) {
         return refuse(why, "blend operation " + n(b.rgbOp > 4 ? b.rgbOp : b.alphaOp) + ": MTLBlendOperation runs Add 0 to Max 4");
     }
     out->mrtControl |= A6XX_RB_MRT_CONTROL_BLEND | A6XX_RB_MRT_CONTROL_BLEND2;
-    out->mrtBlendControl = A6XX_RB_MRT_BLEND_CONTROL_RGB_SRC_FACTOR(kFactor[b.srcRgb]) |
+    out->mrtBlendControl = A6XX_RB_MRT_BLEND_CONTROL_RGB_SRC_FACTOR(kFactor[factors[0]]) |
                            A6XX_RB_MRT_BLEND_CONTROL_RGB_BLEND_OPCODE(a3xx_rb_blend_opcode(b.rgbOp)) |
-                           A6XX_RB_MRT_BLEND_CONTROL_RGB_DEST_FACTOR(kFactor[b.dstRgb]) |
-                           A6XX_RB_MRT_BLEND_CONTROL_ALPHA_SRC_FACTOR(kFactor[b.srcAlpha]) |
+                           A6XX_RB_MRT_BLEND_CONTROL_RGB_DEST_FACTOR(kFactor[factors[1]]) |
+                           A6XX_RB_MRT_BLEND_CONTROL_ALPHA_SRC_FACTOR(kFactor[factors[2]]) |
                            A6XX_RB_MRT_BLEND_CONTROL_ALPHA_BLEND_OPCODE(a3xx_rb_blend_opcode(b.alphaOp)) |
-                           A6XX_RB_MRT_BLEND_CONTROL_ALPHA_DEST_FACTOR(kFactor[b.dstAlpha]);
+                           A6XX_RB_MRT_BLEND_CONTROL_ALPHA_DEST_FACTOR(kFactor[factors[3]]);
     return true;
 }
 
@@ -1058,7 +1103,7 @@ void fillStream(pm4::Stream& stream, const Texture& target, const ClearWords& c,
                                                 A6XX_RB_2D_DST_PITCH(uint32_t(L.pitch))});
         regs(stream, REG_A6XX_RB_2D_DST_FLAGS, {uint32_t(target.flagAddress()), uint32_t(target.flagAddress() >> 32), A6XX_RB_2D_DST_FLAGS_PITCH(target.flagPitch())});
     } else {
-        regs(stream, REG_A6XX_RB_2D_DST_INFO, {rb2dDstInfo(colorFmt(f), tile, f.swap, f.srgb), uint32_t(at), uint32_t(at >> 32), A6XX_RB_2D_DST_PITCH(uint32_t(L.pitch))});
+        regs(stream, REG_A6XX_RB_2D_DST_INFO, {rb2dDstInfo(colorFmt(f), tile, colorSwap(f), f.srgb), uint32_t(at), uint32_t(at >> 32), A6XX_RB_2D_DST_PITCH(uint32_t(L.pitch))});
         regs(stream, REG_A6XX_RB_2D_DST_FLAGS, {0, 0, 0});
     }
     command1(stream, CP_BLIT, cpBlit0(BLIT_OP_SCALE));
@@ -1125,7 +1170,7 @@ void zsClears(pm4::Stream& stream, const RenderPass& pass, uint64_t table, uint3
         depthClearStream(stream, *pass.depth, pass.clearDepth, table, pass.depthLevel, pass.depthSlice);
     }
     if (pass.stencil != nullptr && pass.stencilLoad == LoadAction::kClear && !((skip >> kGmemClearStencilBit) & 1)) {
-        stencilClearStream(stream, *pass.stencil, pass.clearStencil, table, pass.depthLevel);
+        stencilClearStream(stream, *pass.stencil, pass.clearStencil, table, stencilLevelOf(pass));
     }
 }
 
@@ -1156,6 +1201,9 @@ bool checkTarget(const RenderPass& pass, std::string* why) {
         if ((t.usage() & kTextureUsageRenderTarget) == 0) {
             return refuse(why, "the " + n(t.width()) + " x " + n(t.height()) + " " + f.name + " texture" + of() +
                                    " was made without render-target usage (MTLTextureUsageRenderTarget, 4); a draw needs it");
+        }
+        if (f.fmt6 == FMT6_9_9_9_E5_FLOAT) {
+            return refuse(why, which() + " is of format " + f.name + ", which this GPU samples and does not draw into");
         }
         if (t.type() != TextureType::k2D && t.type() != TextureType::k2DMultisample && t.type() != TextureType::k2DArray && t.type() != TextureType::kCube &&
             t.type() != TextureType::k3D && t.type() != TextureType::kCubeArray) {
@@ -1194,7 +1242,7 @@ bool checkTarget(const RenderPass& pass, std::string* why) {
     }
     if (pass.depth != nullptr) {
         const Texture& d = *pass.depth;
-        if (!d.info().depth) {
+        if (!d.info().depth || d.format() == PixelFormat::kStencil8 || d.format() == PixelFormat::kX32Stencil8) {
             return refuse(why, std::string("a ") + d.info().name + " texture as the depth attachment: a depth format is required");
         }
         if (d.samples() != firstAttachment(pass)->samples()) {
@@ -1238,8 +1286,22 @@ bool checkTarget(const RenderPass& pass, std::string* why) {
         }
     }
     if (pass.stencil != nullptr) {
-        if (pass.stencil != pass.depth || !pass.stencil->info().stencil) {
-            return refuse(why, "a stencil attachment that is not the depth attachment's own Depth32Float_Stencil8 texture: the S8 plane of that one texture is what is served");
+        const Texture& s = *pass.stencil;
+        if (!s.info().stencil) {
+            return refuse(why, std::string("a ") + s.info().name + " texture as the stencil attachment: Stencil8 or Depth32Float_Stencil8 is required");
+        }
+        if (pass.stencil != pass.depth) {
+            // a stencil of its own beside the depth, or with none (OpenGL ES's framebuffers: Depth32Float and Stencil8)
+            const Texture* first = firstAttachment(pass);
+            const auto [W, H] = windowOf(pass);
+            if (first == nullptr) return refuse(why, "a pass of a stencil attachment alone: no colour and no depth to go by");
+            if ((s.usage() & kTextureUsageRenderTarget) == 0) {
+                return refuse(why, "the stencil texture was made without render-target usage (MTLTextureUsageRenderTarget, 4)");
+            }
+            if (s.samples() != first->samples() || s.width() < W || s.height() < H) {
+                return refuse(why, "a " + n(s.width()) + " x " + n(s.height()) + " stencil attachment of " + n(s.samples()) + " sample(s) for a pass of " + n(W) +
+                                       " x " + n(H) + " with " + n(first->samples()) + ": it must cover the pass, with its sample count");
+            }
         }
         if (pass.stencilLoad != LoadAction::kLoad && pass.stencilLoad != LoadAction::kDontCare && pass.stencilLoad != LoadAction::kClear) {
             return refuse(why, "stencil load action " + n(uint32_t(pass.stencilLoad)) + ": MTLLoadAction is DontCare (0), Load (1) or Clear (2)");
@@ -1585,23 +1647,27 @@ const ProgramMemo::StaticInfo& staticInfoOf(const Program& program) {
 // (The grouped draws once wrote BASE_GMEM 0 here in tiles: the depth over colour attachment 0's bin, its test reading
 // the attachment's pixels and its writes streaking them -- the merge's home screen icons, each a pass with a depth.)
 void emitZs(pm4::Stream& stream, const RenderPass& pass, bool g7, const GmemPlan* gmem) {
-    if (pass.depth == nullptr) return;
-    const Texture& d = *pass.depth;
-    const uint64_t depthAt = d.levelAddress(pass.depthLevel) + uint64_t(pass.depthSlice) * d.sliceBytes();
-    const a6xx_depth_format depthFormat = d.format() == PixelFormat::kDepth16Unorm ? DEPTH6_16 : DEPTH6_32;
-    regs(stream, REG_A6XX_RB_DEPTH_BUFFER_INFO,
-         {A6XX_RB_DEPTH_BUFFER_INFO_DEPTH_FORMAT(depthFormat) | (g7 ? gen7::A7XX_RB_DEPTH_BUFFER_INFO_TILEMODE(TILE6_3) : 0u),
-          A6XX_RB_DEPTH_BUFFER_PITCH(uint32_t(d.level(pass.depthLevel).pitch)), A6XX_RB_DEPTH_BUFFER_ARRAY_PITCH(uint32_t(d.depthPlaneBytes())),
-          uint32_t(depthAt), uint32_t(depthAt >> 32), gmem != nullptr ? gmem->depthBase : 0u});
-    reg(stream, REG_A6XX_GRAS_SU_DEPTH_BUFFER_INFO, A6XX_GRAS_SU_DEPTH_BUFFER_INFO_DEPTH_FORMAT(depthFormat));
-    regs(stream, REG_A6XX_RB_DEPTH_FLAG_BUFFER_BASE, {0, 0, 0});
+    // (a stencil may be a texture of its own beside the depth, or with none: OpenGL ES's framebuffers)
+    if (pass.depth != nullptr) {
+        const Texture& d = *pass.depth;
+        const uint64_t depthAt = d.levelAddress(pass.depthLevel) + uint64_t(pass.depthSlice) * d.sliceBytes();
+        const a6xx_depth_format depthFormat = d.format() == PixelFormat::kDepth16Unorm ? DEPTH6_16 : DEPTH6_32;
+        regs(stream, REG_A6XX_RB_DEPTH_BUFFER_INFO,
+             {A6XX_RB_DEPTH_BUFFER_INFO_DEPTH_FORMAT(depthFormat) | (g7 ? gen7::A7XX_RB_DEPTH_BUFFER_INFO_TILEMODE(TILE6_3) : 0u),
+              A6XX_RB_DEPTH_BUFFER_PITCH(uint32_t(d.level(pass.depthLevel).pitch)), A6XX_RB_DEPTH_BUFFER_ARRAY_PITCH(uint32_t(d.depthPlaneBytes())),
+              uint32_t(depthAt), uint32_t(depthAt >> 32), gmem != nullptr ? gmem->depthBase : 0u});
+        reg(stream, REG_A6XX_GRAS_SU_DEPTH_BUFFER_INFO, A6XX_GRAS_SU_DEPTH_BUFFER_INFO_DEPTH_FORMAT(depthFormat));
+        regs(stream, REG_A6XX_RB_DEPTH_FLAG_BUFFER_BASE, {0, 0, 0});
+    }
     if (pass.stencil != nullptr) {
-        const uint64_t sb = d.gpuAddress() + d.stencilOffset(pass.depthLevel);
+        const Texture& s = *pass.stencil;
+        const uint32_t level = stencilLevelOf(pass);
+        const uint64_t sb = s.gpuAddress() + s.stencilOffset(level);
         regs(stream, REG_A6XX_RB_STENCIL_INFO,
              {A6XX_RB_STENCIL_INFO_SEPARATE_STENCIL | (g7 ? gen7::A7XX_RB_STENCIL_INFO_TILEMODE(TILE6_3) : 0u),
-              uint32_t(d.stencilPitch(pass.depthLevel) >> 6), uint32_t(d.stencilPlaneBytes(pass.depthLevel) >> 6), uint32_t(sb), uint32_t(sb >> 32),
+              uint32_t(s.stencilPitch(level) >> 6), uint32_t(s.stencilPlaneBytes(level) >> 6), uint32_t(sb), uint32_t(sb >> 32),
               gmem != nullptr ? gmem->stencilBase : 0u});
-    } else {
+    } else if (pass.depth != nullptr) {
         reg(stream, REG_A6XX_RB_STENCIL_INFO, 0);
     }
 }
@@ -1783,16 +1849,16 @@ void emitVpcAndFsSteps(pm4::Stream& sVpc, pm4::Stream& sFs, const Stage& fs, con
     }
 }
 
-void emitRastGroupRegs(pm4::Stream& st, const Draw& draw, bool g7, bool ordered, bool orderedSysmem) {
-    reg(st, REG_A6XX_GRAS_CL_CNTL, grasClCntl(true, true, false, false, g7));
-    reg(st, REG_A6XX_GRAS_SU_CNTL, grasSuCntl(draw.cullMode == 1, draw.cullMode == 2, draw.winding == 0));
+void emitRastGroupRegs(pm4::Stream& st, const Draw& draw, bool g7, bool ordered, bool orderedSysmem, bool fromMinusOne) {
+    reg(st, REG_A6XX_GRAS_CL_CNTL, grasClCntl(!fromMinusOne, true, false, false, g7));
+    reg(st, REG_A6XX_GRAS_SU_CNTL, grasSuCntl(draw.cullMode == 1, draw.cullMode == 2, draw.winding == 0, lineQuarters(draw), RECTANGULAR, depthBiased(draw)));
     reg(st, REG_A6XX_VPC_POLYGON_MODE, A6XX_VPC_POLYGON_MODE_MODE(POLYMODE6_TRIANGLES));
     reg(st, REG_A6XX_PC_POLYGON_MODE, A6XX_PC_POLYGON_MODE_MODE(POLYMODE6_TRIANGLES));
     if (g7) gen7::raw(st, 0x9307, A6XX_VPC_POLYGON_MODE_MODE(POLYMODE6_TRIANGLES));
     reg(st, REG_A6XX_PC_RASTER_CNTL, 0);
     if (!g7) reg(st, REG_A6XX_VPC_UNKNOWN_9107, 0);
     regs(st, REG_A6XX_GRAS_SU_POINT_MINMAX, {grasSuPointMinmax(1, 0xffc0), grasSuPointSize(16)});
-    regs(st, REG_A6XX_GRAS_SU_POLY_OFFSET_SCALE, {0, 0, 0});
+    regs(st, REG_A6XX_GRAS_SU_POLY_OFFSET_SCALE, {fui(draw.depthBiasSlope), fui(draw.depthBias), fui(draw.depthBiasClamp)});
     if (!g7) {
         reg(st, REG_A6XX_RB_UNKNOWN_8A00, 0);
         reg(st, REG_A6XX_RB_UNKNOWN_8A10, 0);
@@ -1805,25 +1871,29 @@ void emitRastGroupRegs(pm4::Stream& st, const Draw& draw, bool g7, bool ordered,
                         : grasScCntlSysmem());
 }
 
-void emitViewportGroupRegs(pm4::Stream& st, const Viewport& vp, const Scissor& sc, uint32_t W, uint32_t H) {
+void emitViewportGroupRegs(pm4::Stream& st, const Viewport& vp, const Scissor& sc, uint32_t W, uint32_t H, bool pointCoordTurns, bool fromMinusOne) {
     const ViewportWords v = viewportWords(vp.x, vp.y, vp.width, vp.height, vp.znear, vp.zfar);
     regs(st, regGrasClVport(REG_A6XX_GRAS_CL_VPORT_XOFFSET, 0), {v.xoffset, v.xscale, v.yoffset, v.yscale, v.zoffset, v.zscale});
-    const uint32_t vx0 = uint32_t(std::max(0.0, std::floor(vp.x))), vy0 = uint32_t(std::max(0.0, std::floor(vp.y)));
-    const uint32_t vx1 = std::min(W, uint32_t(std::ceil(vp.x + vp.width))) - 1, vy1 = std::min(H, uint32_t(std::ceil(vp.y + vp.height))) - 1;
+    const ViewBox vb = boxOf(vp);
+    const uint32_t vx0 = uint32_t(std::max(0.0, std::floor(vb.x0))), vy0 = uint32_t(std::max(0.0, std::floor(vb.y0)));
+    const uint32_t vx1 = std::min(W, uint32_t(std::ceil(vb.x1))) - 1, vy1 = std::min(H, uint32_t(std::ceil(vb.y1))) - 1;
     regs(st, regGrasScViewportScissor(REG_A6XX_GRAS_SC_VIEWPORT_SCISSOR_TL, 0), {scissorXY(vx0, vy0), scissorXY(vx1, vy1)});
-    const float zmin = float(std::min(vp.znear, vp.zfar)), zmax = float(std::max(vp.znear, vp.zfar));
+    const auto [zmin, zmax] = depthRangeOf(vp, fromMinusOne);
     regs(st, regGrasClZClamp(REG_A6XX_GRAS_CL_Z_CLAMP_MIN, 0), {fui(zmin), fui(zmax)});
     reg(st, REG_A6XX_GRAS_CL_GUARDBAND_CLIP_ADJ, guardbandClipAdj(vp.x + vp.width / 2, vp.width / 2, vp.y + vp.height / 2, -vp.height / 2));
     regs(st, REG_A6XX_RB_Z_CLAMP_MIN, {fui(zmin), fui(zmax)});
     regs(st, regGrasScScreenScissor(REG_A6XX_GRAS_SC_SCREEN_SCISSOR_TL, 0), {scissorXY(sc.x, sc.y), scissorXY(sc.x + sc.width - 1, sc.y + sc.height - 1)});
+    if (pointCoordTurns) reg(st, REG_A6XX_VPC_POINT_COORD_INVERT, vp.height < 0.0 ? A6XX_VPC_POINT_COORD_INVERT_INVERT : 0u);
 }
 
-void emitZsaGroupRegs(pm4::Stream& st, const Draw& draw, const RenderPass& pass, const Stage& fs, bool depthTest, bool g7, const Lrz* lrz, uint32_t lrzCntl) {
+void emitZsaGroupRegs(pm4::Stream& st, const Draw& draw, const RenderPass& pass, const Program& program, bool depthTest, bool g7, const Lrz* lrz, uint32_t lrzCntl) {
+    const Stage& fs = program.fs;
     const StencilState& dSt = draw.stencil;
-    regs(st, REG_A6XX_RB_BLEND_RED_F32, {fui(draw.blendColor[0]), fui(draw.blendColor[1]), fui(draw.blendColor[2]), fui(draw.blendColor[3]), 0});
+    regs(st, REG_A6XX_RB_BLEND_RED_F32,
+         {fui(draw.blendColor[0]), fui(draw.blendColor[1]), fui(draw.blendColor[2]), fui(draw.blendColor[3]), alphaControl(program, draw)});
     const bool stencilWrites = dSt.enabled && (dSt.front.writeMask != 0 || dSt.back.writeMask != 0);
-    a6xx_ztest_mode zmode = pass.depth == nullptr ? (g7 ? A6XX_LATE_Z : A6XX_EARLY_Z)
-                                  : (!depthTest && !dSt.enabled) || (fs.hasKill && (draw.depth.write || stencilWrites)) || fs.depthRegid != kRegidNone
+    a6xx_ztest_mode zmode = pass.depth == nullptr ? (g7 || pass.stencil != nullptr ? A6XX_LATE_Z : A6XX_EARLY_Z)
+                                  : (!depthTest && !dSt.enabled) || (program.drops() && (draw.depth.write || stencilWrites)) || fs.depthRegid != kRegidNone
                                       ? A6XX_LATE_Z
                                       : A6XX_EARLY_Z;
     // (one whose depth waits for its shader's kill is still tested against the LRZ before it: tu6_build_depth_plane_z_mode)
@@ -1865,7 +1935,7 @@ bool sameViewportKey(const PassDrawState::ViewportKey& a, const PassDrawState::V
     return a.x == b.x && a.y == b.y && a.width == b.width && a.height == b.height &&
            a.znear == b.znear && a.zfar == b.zfar &&
            a.scX == b.scX && a.scY == b.scY && a.scW == b.scW && a.scH == b.scH &&
-           a.winW == b.winW && a.winH == b.winH;
+           a.winW == b.winW && a.winH == b.winH && a.fromMinusOne == b.fromMinusOne;
 }
 
 bool sameStencilFace(const StencilFace& a, const StencilFace& b) {
@@ -1877,7 +1947,7 @@ bool sameZsaKey(const PassDrawState::ZsaKey& a, const PassDrawState::ZsaKey& b) 
     if (a.blendColor[0] != b.blendColor[0] || a.blendColor[1] != b.blendColor[1] ||
         a.blendColor[2] != b.blendColor[2] || a.blendColor[3] != b.blendColor[3] ||
         a.depthCompare != b.depthCompare || a.depthWrite != b.depthWrite ||
-        a.hasDepth != b.hasDepth || a.g7 != b.g7 || a.fsKillOrDepth != b.fsKillOrDepth || a.lrz != b.lrz ||
+        a.hasDepth != b.hasDepth || a.g7 != b.g7 || a.fsKillOrDepth != b.fsKillOrDepth || a.lrz != b.lrz || a.alpha != b.alpha ||
         a.stencil.enabled != b.stencil.enabled) {
         return false;
     }
@@ -2257,10 +2327,10 @@ bool emitGroupedDraw(pm4::Stream& stream, const Program& program, const ProgramM
     if (!finite(vp.x) || !finite(vp.y) || !finite(vp.width) || !finite(vp.height) || !finite(vp.znear) || !finite(vp.zfar)) {
         return refuse(why, "a viewport with a non-finite value");
     }
-    if (!(vp.width > 0.0) || !(vp.height > 0.0)) {
-        return refuse(why, "a viewport of " + n(uint64_t(std::max(vp.width, 0.0))) + " x " + n(uint64_t(std::max(vp.height, 0.0))) + " pixels: both sides must be positive");
+    if (!(vp.width > 0.0) || vp.height == 0.0) {
+        return refuse(why, "a viewport of " + std::to_string(vp.width) + " x " + std::to_string(vp.height) + " pixels: it covers nothing (a negative height is one drawn upside down)");
     }
-    if (vp.x >= double(W) || vp.y >= double(H) || vp.x + vp.width <= 0.0 || vp.y + vp.height <= 0.0) {
+    if (const ViewBox vb = boxOf(vp); vb.x0 >= double(W) || vb.y0 >= double(H) || vb.x1 <= 0.0 || vb.y1 <= 0.0) {
         return refuse(why, "viewport (" + std::to_string(vp.x) + ", " + std::to_string(vp.y) + ", " + std::to_string(vp.width) + ", " + std::to_string(vp.height) +
                                ") covers no pixel of the " + n(W) + " x " + n(H) + " target");
     }
@@ -2778,8 +2848,9 @@ bool emitGroupedDraw(pm4::Stream& stream, const Program& program, const ProgramM
     const bool ordered = (fs.fbRead || o.fbReadOrderAll) && o.fbReadOrdered && gmem != nullptr;
     const bool orderedSysmem = fs.fbRead && o.fbReadOrderedSysmem && gmem == nullptr;
     if (o.rast) {
-        const uint32_t rastKey = uint32_t(g7) | (draw.cullMode << 1) | (draw.winding << 3) |
-                                 (uint32_t(ordered) << 4) | (uint32_t(orderedSysmem) << 5);
+        const PassDrawState::RastKey rastKey{uint32_t(g7) | (draw.cullMode << 1) | (draw.winding << 3) | (uint32_t(ordered) << 4) | (uint32_t(orderedSysmem) << 5) |
+                                                 (uint32_t(program.depthFromMinusOne) << 6),
+                                             lineQuarters(draw), fui(draw.depthBias), fui(draw.depthBiasSlope), fui(draw.depthBiasClamp)};
         int hitSlot = -1;
         for (int s = 0; s < 2; s++) {
             if (ps.rast[s].valid && ps.rast[s].key == rastKey) { hitSlot = s; break; }
@@ -2789,7 +2860,7 @@ bool emitGroupedDraw(pm4::Stream& stream, const Program& program, const ProgramM
             newCount[gRast] = ps.rast[hitSlot].words;
         } else {
             tDrawGroup.clear();
-            emitRastGroupRegs(tDrawGroup, draw, g7, ordered, orderedSysmem);
+            emitRastGroupRegs(tDrawGroup, draw, g7, ordered, orderedSysmem, program.depthFromMinusOne);
             if (!allocGroupStream(groups, tDrawGroup, &newAddr[gRast], &newCount[gRast], why)) return false;
             auto& e = ps.rast[ps.rastNext++ & 1u];
             e.valid = true;
@@ -2802,7 +2873,7 @@ bool emitGroupedDraw(pm4::Stream& stream, const Program& program, const ProgramM
     // --- VIEWPORT (21) ---
     if (o.viewportScissor) {
         const PassDrawState::ViewportKey vk{vp.x, vp.y, vp.width, vp.height, vp.znear, vp.zfar,
-                                            sc.x, sc.y, sc.width, sc.height, W, H};
+                                            sc.x, sc.y, sc.width, sc.height, W, H, program.depthFromMinusOne};
         int hitSlot = -1;
         for (int s = 0; s < 2; s++) {
             if (ps.viewport[s].valid && sameViewportKey(ps.viewport[s].key, vk)) { hitSlot = s; break; }
@@ -2812,7 +2883,7 @@ bool emitGroupedDraw(pm4::Stream& stream, const Program& program, const ProgramM
             newCount[gViewport] = ps.viewport[hitSlot].words;
         } else {
             tDrawGroup.clear();
-            emitViewportGroupRegs(tDrawGroup, vp, sc, W, H);
+            emitViewportGroupRegs(tDrawGroup, vp, sc, W, H, draw.pointCoordTurns, program.depthFromMinusOne);
             if (!allocGroupStream(groups, tDrawGroup, &newAddr[gViewport], &newCount[gViewport], why)) return false;
             auto& e = ps.viewport[ps.viewportNext++ & 1u];
             e.valid = true;
@@ -2826,10 +2897,10 @@ bool emitGroupedDraw(pm4::Stream& stream, const Program& program, const ProgramM
     if (o.blendZsa) {
         const bool hasD = pass.depth != nullptr;
         const bool stencilWrites = st.enabled && (st.front.writeMask != 0 || st.back.writeMask != 0);
-        const bool zModeLate = (hasD && (fs.hasKill && (draw.depth.write || stencilWrites))) || (hasD && fs.depthRegid != kRegidNone);
+        const bool zModeLate = (hasD && (program.drops() && (draw.depth.write || stencilWrites))) || (hasD && fs.depthRegid != kRegidNone);
         const PassDrawState::ZsaKey zk{{fui(draw.blendColor[0]), fui(draw.blendColor[1]), fui(draw.blendColor[2]), fui(draw.blendColor[3])},
                                        draw.depth.compare, uint8_t(draw.depth.write), uint8_t(hasD), uint8_t(g7), uint8_t(zModeLate),
-                                       groups->lrzCntl | (groups->lrz != nullptr ? 1u << 31 : 0u), st};
+                                       groups->lrzCntl | (groups->lrz != nullptr ? 1u << 31 : 0u), alphaControl(program, draw), st};
         int hitSlot = -1;
         for (int s = 0; s < 2; s++) {
             if (ps.zsa[s].valid && sameZsaKey(ps.zsa[s].key, zk)) { hitSlot = s; break; }
@@ -2839,7 +2910,7 @@ bool emitGroupedDraw(pm4::Stream& stream, const Program& program, const ProgramM
             newCount[gZsa] = ps.zsa[hitSlot].words;
         } else {
             tDrawGroup.clear();
-            emitZsaGroupRegs(tDrawGroup, draw, pass, fs, depthTest, g7, groups->lrz, groups->lrzCntl);
+            emitZsaGroupRegs(tDrawGroup, draw, pass, program, depthTest, g7, groups->lrz, groups->lrzCntl);
             if (!allocGroupStream(groups, tDrawGroup, &newAddr[gZsa], &newCount[gZsa], why)) return false;
             auto& e = ps.zsa[ps.zsaNext++ & 1u];
             e.valid = true;
@@ -2974,7 +3045,7 @@ bool emitGroupedDraw(pm4::Stream& stream, const Program& program, const ProgramM
         }
     }
     if (o.rast) {
-        const uint32_t pcPrim0 = draw.indexBuffer != nullptr ? A6XX_PC_PRIMITIVE_CNTL_0_PRIMITIVE_RESTART : 0u;
+        const uint32_t pcPrim0 = primitiveCntl(draw);
         if (!ps.primCntlSet || ps.primCntl0 != pcPrim0) {
             reg(stream, REG_A6XX_PC_PRIMITIVE_CNTL_0, pcPrim0);
             if (g7) gen7::raw(stream, 0x9109, pcPrim0);
@@ -3363,13 +3434,13 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
     if (!finite(vp.x) || !finite(vp.y) || !finite(vp.width) || !finite(vp.height) || !finite(vp.znear) || !finite(vp.zfar)) {
         return refuse(why, "a viewport with a non-finite value");
     }
-    if (!(vp.width > 0.0) || !(vp.height > 0.0)) {
-        return refuse(why, "a viewport of " + n(uint64_t(std::max(vp.width, 0.0))) + " x " + n(uint64_t(std::max(vp.height, 0.0))) + " pixels: both sides must be positive");
+    if (!(vp.width > 0.0) || vp.height == 0.0) {
+        return refuse(why, "a viewport of " + std::to_string(vp.width) + " x " + std::to_string(vp.height) + " pixels: it covers nothing (a negative height is one drawn upside down)");
     }
     // A viewport may reach past the target, as Metal's may (sokol's sgl sample draws through a 406 x 406 one into a 375 x
     // 812 drawable): what falls outside is clipped by the viewport scissor, which step 16 clamps to the window. One that
     // covers no pixel of the window at all would need an empty scissor, which inclusive corners cannot say: refused.
-    if (vp.x >= double(W) || vp.y >= double(H) || vp.x + vp.width <= 0.0 || vp.y + vp.height <= 0.0) {
+    if (const ViewBox vb = boxOf(vp); vb.x0 >= double(W) || vb.y0 >= double(H) || vb.x1 <= 0.0 || vb.y1 <= 0.0) {
         return refuse(why, "viewport (" + std::to_string(vp.x) + ", " + std::to_string(vp.y) + ", " + std::to_string(vp.width) + ", " + std::to_string(vp.height) +
                                ") covers no pixel of the " + n(W) + " x " + n(H) + " target");
     }
@@ -3602,7 +3673,7 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
     // (steps 4-8 as the last pass's memo has them, when everything they read is the same: the step flags, the chip,
     // tiles or not, the depth and stencil attachments -- where they are and how they are laid out -- and each colour
     // target's words, the sRGB mask and the sample count)
-    uint32_t passKey[16 + 10 * kMaxColorOutputs];
+    uint32_t passKey[20 + 10 * kMaxColorOutputs];
     uint32_t passKeyCount = 0;
     auto keyAdd = [&](uint64_t v) {
         passKey[passKeyCount++] = uint32_t(v);
@@ -3619,6 +3690,10 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
         keyAdd(uint64_t(pass.depthLevel) | uint64_t(pass.depthSlice) << 16 | uint64_t(d.format()) << 32);
         keyAdd(d.level(pass.depthLevel).pitch);
         keyAdd(uint64_t(d.depthPlaneBytes()) ^ uint64_t(d.sliceBytes()) << 32);
+    }
+    if (pass.stencil != nullptr && pass.stencil != pass.depth) {
+        keyAdd(pass.stencil->gpuAddress());
+        keyAdd(pass.stencil->stencilPitch() | uint64_t(pass.stencil->stencilPlaneBytes()) << 32);
     }
     for (uint32_t i = 0; i < numRt; i++) {
         const MrtWords& m = mrts[i];
@@ -4069,15 +4144,15 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
         // the depth clamp registers below holding the viewport's range; VPC_POLYGON_MODE2 and VPC_PRIMITIVE_CNTL_0 as
         // the VPC's own copies; no VPC_UNKNOWN_9107, whose offset is PC_RASTER_CNTL there, and no legacy shading-rate
         // registers, an A6XX feature)
-        reg(sDraw, REG_A6XX_GRAS_CL_CNTL, grasClCntl(true, true, false, false, g7));
-        reg(sDraw, REG_A6XX_GRAS_SU_CNTL, grasSuCntl(draw.cullMode == 1, draw.cullMode == 2, draw.winding == 0));
+        reg(sDraw, REG_A6XX_GRAS_CL_CNTL, grasClCntl(!program.depthFromMinusOne, true, false, false, g7));
+        reg(sDraw, REG_A6XX_GRAS_SU_CNTL, grasSuCntl(draw.cullMode == 1, draw.cullMode == 2, draw.winding == 0, lineQuarters(draw), RECTANGULAR, depthBiased(draw)));
         reg(sDraw, REG_A6XX_VPC_POLYGON_MODE, A6XX_VPC_POLYGON_MODE_MODE(POLYMODE6_TRIANGLES));
         reg(sDraw, REG_A6XX_PC_POLYGON_MODE, A6XX_PC_POLYGON_MODE_MODE(POLYMODE6_TRIANGLES));
         if (g7) gen7::raw(sDraw, 0x9307, A6XX_VPC_POLYGON_MODE_MODE(POLYMODE6_TRIANGLES));   // VPC_POLYGON_MODE2
         reg(sDraw, REG_A6XX_PC_RASTER_CNTL, 0);
         if (!g7) reg(sDraw, REG_A6XX_VPC_UNKNOWN_9107, 0);
         regs(sDraw, REG_A6XX_GRAS_SU_POINT_MINMAX, {grasSuPointMinmax(1, 0xffc0), grasSuPointSize(16)});
-        regs(sDraw, REG_A6XX_GRAS_SU_POLY_OFFSET_SCALE, {0, 0, 0});
+        regs(sDraw, REG_A6XX_GRAS_SU_POLY_OFFSET_SCALE, {fui(draw.depthBiasSlope), fui(draw.depthBias), fui(draw.depthBiasClamp)});
         if (!g7) {
             reg(sDraw, REG_A6XX_RB_UNKNOWN_8A00, 0);
             reg(sDraw, REG_A6XX_RB_UNKNOWN_8A10, 0);
@@ -4093,9 +4168,9 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
                             : grasScCntlSysmem());
         // primitive restart on for an indexed draw (Metal restarts at the all-ones index; tu6_draw_common's primitive_restart,
         // :5851-5862, which is off for a draw without indices, where the index register would be stale)
-        reg(stream, REG_A6XX_PC_PRIMITIVE_CNTL_0, draw.indexBuffer != nullptr ? A6XX_PC_PRIMITIVE_CNTL_0_PRIMITIVE_RESTART : 0u);
+        reg(stream, REG_A6XX_PC_PRIMITIVE_CNTL_0, primitiveCntl(draw));
         // VPC_PRIMITIVE_CNTL_0, the A7XX VPC's copy (fd6_rasterizer.cc writes the same restart and provoking bits there)
-        if (g7) gen7::raw(stream, 0x9109, draw.indexBuffer != nullptr ? A6XX_PC_PRIMITIVE_CNTL_0_PRIMITIVE_RESTART : 0u);
+        if (g7) gen7::raw(stream, 0x9109, primitiveCntl(draw));
     }
     // 16. the viewport and the scissors (tu6_emit_viewport, tu_pipeline.cc:2432-2540; tu6_emit_scissor :2657-2688):
     // GRAS_CL_VPORT[0]'s six floats with Metal's NEGATIVE y scale (viewportWords: NDC y up, row 0 at the top -- reasoning
@@ -4106,14 +4181,16 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
     if (o.viewportScissor) {
         const ViewportWords v = viewportWords(vp.x, vp.y, vp.width, vp.height, vp.znear, vp.zfar);
         regs(sDraw, regGrasClVport(REG_A6XX_GRAS_CL_VPORT_XOFFSET, 0), {v.xoffset, v.xscale, v.yoffset, v.yscale, v.zoffset, v.zscale});
-        const uint32_t vx0 = uint32_t(std::max(0.0, std::floor(vp.x))), vy0 = uint32_t(std::max(0.0, std::floor(vp.y)));   // (clamped to the window)
-        const uint32_t vx1 = std::min(W, uint32_t(std::ceil(vp.x + vp.width))) - 1, vy1 = std::min(H, uint32_t(std::ceil(vp.y + vp.height))) - 1;
+        const ViewBox vb = boxOf(vp);
+        const uint32_t vx0 = uint32_t(std::max(0.0, std::floor(vb.x0))), vy0 = uint32_t(std::max(0.0, std::floor(vb.y0)));   // (clamped to the window)
+        const uint32_t vx1 = std::min(W, uint32_t(std::ceil(vb.x1))) - 1, vy1 = std::min(H, uint32_t(std::ceil(vb.y1))) - 1;
         regs(sDraw, regGrasScViewportScissor(REG_A6XX_GRAS_SC_VIEWPORT_SCISSOR_TL, 0), {scissorXY(vx0, vy0), scissorXY(vx1, vy1)});
-        const float zmin = float(std::min(vp.znear, vp.zfar)), zmax = float(std::max(vp.znear, vp.zfar));
+        const auto [zmin, zmax] = depthRangeOf(vp, program.depthFromMinusOne);
         regs(sDraw, regGrasClZClamp(REG_A6XX_GRAS_CL_Z_CLAMP_MIN, 0), {fui(zmin), fui(zmax)});
         reg(sDraw, REG_A6XX_GRAS_CL_GUARDBAND_CLIP_ADJ, guardbandClipAdj(vp.x + vp.width / 2, vp.width / 2, vp.y + vp.height / 2, -vp.height / 2));
         regs(sDraw, REG_A6XX_RB_Z_CLAMP_MIN, {fui(zmin), fui(zmax)});
         regs(sDraw, regGrasScScreenScissor(REG_A6XX_GRAS_SC_SCREEN_SCISSOR_TL, 0), {scissorXY(sc.x, sc.y), scissorXY(sc.x + sc.width - 1, sc.y + sc.height - 1)});
+        if (draw.pointCoordTurns) reg(sDraw, REG_A6XX_VPC_POINT_COORD_INVERT, vp.height < 0.0 ? A6XX_VPC_POINT_COORD_INVERT_INVERT : 0u);
     }
     // 17. blending off, depth and stencil off (tu_pipeline.cc:2980-3062, 3240-3331; fd6_blend.cc:45-150; fd6_zsa.cc):
     // SP_BLEND_CNTL UNK8 (both pipelines; r3d 0), RB_BLEND_CNTL with every sample and turnip's INDEPENDENT_BLEND,
@@ -4133,8 +4210,9 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
                 regs(sBlend, regRbMrt(REG_A6XX_RB_MRT_CONTROL, i), {blends[i].mrtControl, blends[i].mrtBlendControl});
             }
         }
-        // the blend constants as floats (tu6_emit_blend_constants), RB_ALPHA_CONTROL 0 after them
-        regs(sDraw, REG_A6XX_RB_BLEND_RED_F32, {fui(draw.blendColor[0]), fui(draw.blendColor[1]), fui(draw.blendColor[2]), fui(draw.blendColor[3]), 0});
+        // the blend constants as floats (tu6_emit_blend_constants), RB_ALPHA_CONTROL after them (0 but for OpenGL ES's alpha test)
+        regs(sDraw, REG_A6XX_RB_BLEND_RED_F32,
+             {fui(draw.blendColor[0]), fui(draw.blendColor[1]), fui(draw.blendColor[2]), fui(draw.blendColor[3]), alphaControl(program, draw)});
         // the depth test (tu6_emit_depth_stencil, tu_pipeline.cc:3300-3332: Z_READ with the test, Z_WRITE only with it)
         // and the Z mode (tu6_build_depth_plane_z_mode, tu_cmd_buffer.cc:5538-5583: LATE_Z with the test off or a kill
         // that writes depth, EARLY_Z otherwise); with no depth attachment r3d's zeros and EARLY_Z, as measured
@@ -4142,8 +4220,8 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
         // (the A730 with no depth attachment: LATE_Z, as freedreno and turnip write it whenever the test is off. EARLY_Z
         // there hung the first A730 draw: the HLSQ held the fragment waves for a depth answer that never came --
         // RBBM_STATUS 0xe20095, HLSQ, RB and UCHE busy, SP idle; metal-a730-phone/draw-1-netlog.txt)
-        const a6xx_ztest_mode zmode = pass.depth == nullptr ? (g7 ? A6XX_LATE_Z : A6XX_EARLY_Z)
-                                      : (!depthTest && !st.enabled) || (fs.hasKill && (draw.depth.write || stencilWrites)) || fs.depthRegid != kRegidNone
+        const a6xx_ztest_mode zmode = pass.depth == nullptr ? (g7 || pass.stencil != nullptr ? A6XX_LATE_Z : A6XX_EARLY_Z)
+                                      : (!depthTest && !st.enabled) || (program.drops() && (draw.depth.write || stencilWrites)) || fs.depthRegid != kRegidNone
                                           ? A6XX_LATE_Z
                                           : A6XX_EARLY_Z;
         const uint32_t depthCntl = pass.depth == nullptr ? 0u
@@ -4323,7 +4401,7 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
         stream.packet(pm4::kWaitMemWrites, nullptr, 0);
     }
     if (whole) {
-        passTail(stream, table, o, pass.depth != nullptr);
+        passTail(stream, table, o, pass.depth != nullptr || pass.stencil != nullptr);
     }
     clock.mark(drawprof::kEmit);
     return true;
@@ -4400,7 +4478,9 @@ bool encodeBegin(pm4::Stream& stream, const RenderPass& pass, uint64_t table, ui
 }
 void setA730Trace(uint64_t address) { gA730Trace = address; }
 
-void encodeEnd(pm4::Stream& stream, const RenderPass& pass, uint64_t table, const Options& o) { passTail(stream, table, o, pass.depth != nullptr); }
+void encodeEnd(pm4::Stream& stream, const RenderPass& pass, uint64_t table, const Options& o) {
+    passTail(stream, table, o, pass.depth != nullptr || pass.stencil != nullptr);
+}
 
 namespace {
 uint32_t alignUp(uint32_t v, uint32_t a) { return (v + a - 1) / a * a; }
@@ -4432,8 +4512,9 @@ bool gmemPlan(const RenderPass& pass, GmemPlan* plan, std::string* why, uint32_t
             return refuse(why, which + " loaded or stored: GMEM keeps a depth in the bins alone (DontCare or Clear, then DontCare)");
         }
     }
-    if (pass.stencil != nullptr && (pass.stencil != pass.depth || pass.stencilLoad == LoadAction::kLoad || pass.stencilStore != StoreAction::kDontCare)) {
-        return refuse(why, "the stencil attachment loaded or stored, or not the depth texture's S8 plane: GMEM keeps a stencil in the bins alone");
+    if (pass.stencil != nullptr && (pass.depth == nullptr || pass.stencilLoad == LoadAction::kLoad || pass.stencilStore != StoreAction::kDontCare ||
+                                    pass.stencil->samples() != S || pass.stencil->width() != W || pass.stencil->height() != H)) {
+        return refuse(why, "the stencil attachment loaded or stored, without a depth or not the window's size: GMEM keeps a stencil beside a depth, in the bins alone");
     }
     uint32_t bytes = 0;   // a pixel's, every attachment's together
     for (uint32_t i = 0; i < kMaxColorOutputs; i++) {
@@ -4657,12 +4738,13 @@ bool gmemClearWords(const FormatInfo& f, const double rgba[4], uint32_t out[4]) 
 bool drawArea(const RenderPass& pass, const Draw& draw, uint32_t area[4]) {
     const auto [W, H] = windowOf(pass);
     const Viewport& vp = draw.viewport;
-    if (!finite(vp.x) || !finite(vp.y) || !finite(vp.width) || !finite(vp.height) || !(vp.width > 0.0) || !(vp.height > 0.0) || vp.x >= double(W) ||
-        vp.y >= double(H) || vp.x + vp.width <= 0.0 || vp.y + vp.height <= 0.0) {
+    const ViewBox vb = boxOf(vp);
+    if (!finite(vp.x) || !finite(vp.y) || !finite(vp.width) || !finite(vp.height) || !(vp.width > 0.0) || vp.height == 0.0 || vb.x0 >= double(W) ||
+        vb.y0 >= double(H) || vb.x1 <= 0.0 || vb.y1 <= 0.0) {
         return false;
     }
-    uint32_t x0 = uint32_t(std::max(0.0, std::floor(vp.x))), y0 = uint32_t(std::max(0.0, std::floor(vp.y)));
-    uint32_t x1 = std::min(W, uint32_t(std::ceil(vp.x + vp.width))) - 1, y1 = std::min(H, uint32_t(std::ceil(vp.y + vp.height))) - 1;
+    uint32_t x0 = uint32_t(std::max(0.0, std::floor(vb.x0))), y0 = uint32_t(std::max(0.0, std::floor(vb.y0)));
+    uint32_t x1 = std::min(W, uint32_t(std::ceil(vb.x1))) - 1, y1 = std::min(H, uint32_t(std::ceil(vb.y1))) - 1;
     const Scissor& sc = draw.scissor;
     if (sc.width != 0) {
         if (sc.height == 0 || uint64_t(sc.x) + sc.width > W || uint64_t(sc.y) + sc.height > H) return false;
@@ -4823,7 +4905,7 @@ void encodeGmem(pm4::Stream& stream, const RenderPass& pass, const GmemPlan& pla
                                                      A6XX_RB_BLIT_FLAG_DST_PITCH_PITCH(t.flagPitch()) | A6XX_RB_BLIT_FLAG_DST_PITCH_ARRAY_PITCH(t.flagLayerSize() >> 2)});
         } else {
             regs(stream, REG_A6XX_RB_BLIT_DST_INFO,
-                 {rbBlitDstInfo(colorFmt(f), TILE6_LINEAR, f.swap) | samples, uint32_t(base), uint32_t(base >> 32), uint32_t(t.level(level).pitch) >> 6});
+                 {rbBlitDstInfo(colorFmt(f), TILE6_LINEAR, colorSwap(f)) | samples, uint32_t(base), uint32_t(base >> 32), uint32_t(t.level(level).pitch) >> 6});
             regs(stream, REG_A6XX_RB_BLIT_FLAG_DST, {0, 0, 0});
         }
         reg(stream, REG_A6XX_RB_BLIT_BASE_GMEM, plan.base[i]);
@@ -5178,7 +5260,7 @@ bool encodeClear(pm4::Stream& stream, const RenderPass& pass, uint64_t table, ui
     passStart(stream, windowOf(pass).first, windowOf(pass).second, table, o);
     clearAll(stream, pass, clears, table);
     zsClears(stream, pass, table);
-    if (!cheapBreak) passTail(stream, table, o, pass.depth != nullptr);
+    if (!cheapBreak) passTail(stream, table, o, pass.depth != nullptr || pass.stencil != nullptr);
     return true;
 }
 
@@ -5246,11 +5328,12 @@ bool encodeBlit(pm4::Stream& stream, const Texture& src, uint32_t srcLevel, Blit
     // for 1, 2 and 4 bytes (a unorm8 copy is exact), 32-bit uint pairs and quads for 8 and 16. RGBA8Snorm and
     // RGBA16Unorm, which Resident Evil 4 uploads, go that way; nothing about them is converted, so nothing can be wrong.
     a6xx_format srcFmt = sf.fmt6, dstFmt = colorFmt(df);
-    a3xx_color_swap srcSwap = sf.swap, dstSwap = df.swap;
+    a3xx_color_swap srcSwap = sf.swap, dstSwap = colorSwap(df);
     bool dstInt = df.element == kElemInt, dstUint = df.element == kElemUint;
     uint32_t ifmt;
     switch (df.fmt6) {
     case FMT6_A8_UNORM: case FMT6_8_UNORM: case FMT6_8_8_UNORM: case FMT6_8_8_8_8_UNORM: case FMT6_5_6_5_UNORM: case FMT6_5_5_5_1_UNORM:
+    case FMT6_4_4_4_4_UNORM: case FMT6_1_5_5_5_UNORM:
         ifmt = R2D_UNORM8;
         break;
     case FMT6_16_FLOAT: case FMT6_16_16_FLOAT: case FMT6_16_16_16_16_FLOAT: case FMT6_11_11_10_FLOAT: case FMT6_10_10_10_2_UNORM: ifmt = R2D_FLOAT16; break;
@@ -6424,7 +6507,7 @@ bool CommandBuffer::generateMipmaps(const Texture& t, const render::Options& opt
 
 // every attachment of a pass, used for writing and kept until completion
 void CommandBuffer::useAttachments(const RenderPass& pass) {
-    for (const Texture* t : {pass.color0, pass.depth}) {
+    for (const Texture* t : {pass.color0, pass.depth, pass.stencil != pass.depth ? pass.stencil : nullptr}) {
         if (t == nullptr) continue;
         useOnce(*t->buffer(), true);
         keepOnce(t->buffer());

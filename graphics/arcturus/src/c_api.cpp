@@ -219,6 +219,17 @@ struct PassCopy {
     }
     const arcturus_engine_render_pass* get() const { return given ? &pass : nullptr; }
 };
+// Commits posted to a queue's thread (deferred recording) and not made yet: what they use is not known here, so every
+// resource counts as busy until they are
+std::atomic<int> postedCommits{0};
+std::mutex postedLock;
+std::condition_variable postedDone;
+constexpr int64_t kResourcePatienceNs = 5000000000;   // as long as a queue waits for a command buffer (kPatienceNs)
+void waitPosted() {
+    if (postedCommits.load() == 0 || Deferrer::inWorker()) return;
+    std::unique_lock<std::mutex> g(postedLock);
+    postedDone.wait_for(g, std::chrono::nanoseconds(kResourcePatienceNs), [] { return postedCommits.load() == 0; });
+}
 // a draw done on the queue's thread is refused there: what the caller would have done with a refusal, done there
 void refusedThere(arcturus_engine_cb* cb, int r) {
     if (r == 0) return;
@@ -505,6 +516,20 @@ void arcturus_engine_buffer_free(arcturus_engine_buffer* b) { delete b; }
 void* arcturus_engine_buffer_contents(arcturus_engine_buffer* b) { return b->buffer->contents(); }
 uint64_t arcturus_engine_buffer_length(arcturus_engine_buffer* b) { return b->buffer->length(); }
 uint64_t arcturus_engine_buffer_gpu_address(arcturus_engine_buffer* b) { return b->buffer->gpuAddress(); }
+
+int arcturus_engine_buffer_busy(arcturus_engine_buffer* b) { return postedCommits.load() != 0 || b->buffer->bo().busy(); }
+
+void arcturus_engine_buffer_wait(arcturus_engine_buffer* b) {
+    waitPosted();
+    b->buffer->bo().waitIdle(kResourcePatienceNs);
+}
+
+int arcturus_engine_texture_busy(arcturus_engine_texture* t) { return postedCommits.load() != 0 || t->texture->buffer()->bo().busy(); }
+
+void arcturus_engine_texture_wait(arcturus_engine_texture* t) {
+    waitPosted();
+    t->texture->buffer()->bo().waitIdle(kResourcePatienceNs);
+}
 
 // --- textures and samplers ---------------------------------------------------------------------------------------------
 
@@ -1677,6 +1702,15 @@ void arcturus_engine_program_set_blend(arcturus_engine_program* p, int enabled, 
     arcturus_engine_program_set_blend_at(p, 0, enabled, rgbOp, alphaOp, srcRgb, dstRgb, srcAlpha, dstAlpha, writeMask);
 }
 
+void arcturus_engine_program_set_alpha_test(arcturus_engine_program* p, int enabled, unsigned func) {
+    p->program->program.alphaTest = enabled != 0;
+    p->program->program.alphaFunc = func & 7;
+}
+
+void arcturus_engine_program_set_depth_from_minus_one(arcturus_engine_program* p, int enabled) { p->program->program.depthFromMinusOne = enabled != 0; }
+
+int arcturus_engine_program_sizes_points(const arcturus_engine_program* p) { return p->program->program.vs.pointSizeRegid != a6xx::kRegidNone; }
+
 int arcturus_engine_program_set_samples(arcturus_engine_program* p, unsigned samples) {
     if (samples != 1 && samples != 2 && samples != 4) {
         failed("rasterSampleCount " + std::to_string(samples) + ": 1, 2 or 4 are served");
@@ -1882,6 +1916,14 @@ int drawCommon(arcturus_engine_cb* cb, arcturus_engine_program* p, const struct 
         if (pass->depth_state_set) d.depth = DepthState{pass->depth_compare, pass->depth_write != 0};
         d.cullMode = pass->cull_mode;
         d.winding = pass->winding;
+        d.depthBias = pass->depth_bias;
+        d.depthBiasSlope = pass->depth_bias_slope;
+        d.depthBiasClamp = pass->depth_bias_clamp;
+        d.lineWidth = pass->line_width != 0.0f ? pass->line_width : 1.0f;
+        d.primitiveRestart = pass->no_primitive_restart == 0;
+        d.provokingLast = pass->provoking_last != 0;
+        d.alphaReference = pass->alpha_reference;
+        d.pointCoordTurns = pass->point_coord_turns != 0;
         if (pass->stencil_state_set) {
             auto face = [](const arcturus_engine_render_pass::arcturus_engine_stencil_face& f) {
                 return StencilFace{f.compare, f.stencil_fail, f.depth_fail, f.pass, f.read_mask, f.write_mask};
@@ -2142,11 +2184,25 @@ void arcturus_engine_cb_fail(arcturus_engine_cb* cb, const char* why) {
 }
 
 void arcturus_engine_cb_commit(arcturus_engine_cb* cb, void (*callback)(arcturus_engine_cb*, void*), void* context) {
-    if (deferring(cb)) return cb->deferrer->post(cb->pending, [cb, callback, context] { arcturus_engine_cb_commit(cb, callback, context); });
+    if (deferring(cb)) {
+        postedCommits.fetch_add(1);
+        return cb->deferrer->post(cb->pending, [cb, callback, context] {
+            arcturus_engine_cb_commit(cb, callback, context);
+            if (postedCommits.fetch_sub(1) == 1) {
+                std::lock_guard<std::mutex> g(postedLock);
+                postedDone.notify_all();
+            }
+        });
+    }
     if (callback != nullptr) {
         cb->cb->addCompletedHandler([cb, callback, context](CommandBuffer&) { callback(cb, context); });
     }
     cb->cb->commit();
+}
+
+void arcturus_engine_cb_held(arcturus_engine_cb* cb) {
+    syncOne(cb);
+    cb->cb->held();
 }
 
 void arcturus_engine_cb_wait(arcturus_engine_cb* cb) {

@@ -3,6 +3,7 @@
 #include "arcturus-engine/pm4.hpp"
 
 #include <cerrno>
+#include <chrono>
 #include <cstring>
 #include <iterator>
 #include <unordered_map>
@@ -224,6 +225,49 @@ void Bo::seenByProcessor() const {
         __asm__ volatile("dsb ish" : : : "memory");
     }
 #endif
+}
+
+namespace {
+std::mutex gIdleLock;
+std::condition_variable gIdleChanged;
+std::atomic<int> gIdleWaiters{0};
+}  // namespace
+
+void Bo::unclaim(uint32_t fence) const {
+    if (fence != 0) {
+        uint32_t was = fence_.load(std::memory_order_relaxed);
+        while ((was == 0 || int32_t(fence - was) > 0) && !fence_.compare_exchange_weak(was, fence, std::memory_order_acq_rel)) {}
+    }
+    claims_.fetch_sub(1, std::memory_order_acq_rel);
+}
+
+void Bo::announce() {
+    if (gIdleWaiters.load(std::memory_order_acquire) == 0) return;
+    { std::lock_guard<std::mutex> g(gIdleLock); }
+    gIdleChanged.notify_all();
+}
+
+bool Bo::busy() const {
+    if (claims_.load(std::memory_order_acquire) != 0) return true;
+    uint32_t f = fence_.load(std::memory_order_acquire);
+    if (f == 0) return false;
+    if (gpu_.wait(0, f, 0) != 0) return true;
+    fence_.compare_exchange_strong(f, 0, std::memory_order_acq_rel);   // (passed: not asked of the kernel again)
+    return false;
+}
+
+void Bo::waitIdle(int64_t timeoutNs) const {
+    if (claims_.load(std::memory_order_acquire) != 0) {
+        gIdleWaiters.fetch_add(1, std::memory_order_acq_rel);
+        {
+            std::unique_lock<std::mutex> g(gIdleLock);
+            gIdleChanged.wait_for(g, std::chrono::nanoseconds(timeoutNs), [this] { return claims_.load(std::memory_order_acquire) == 0; });
+        }
+        gIdleWaiters.fetch_sub(1, std::memory_order_acq_rel);
+    }
+    uint32_t f = fence_.load(std::memory_order_acquire);
+    if (f != 0 && gpu_.wait(0, f, timeoutNs) == 0) fence_.compare_exchange_strong(f, 0, std::memory_order_acq_rel);
+    if (host_) seenByProcessor();
 }
 
 uint32_t Gpu::surfaceWritten(uint32_t surfaceId) {

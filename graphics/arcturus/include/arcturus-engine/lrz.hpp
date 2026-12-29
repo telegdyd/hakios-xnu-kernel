@@ -86,7 +86,7 @@ inline uint32_t lrzDraw(LrzState* s, const Program& program, const RenderPass& p
         reads |= b.enabled || (b.writeMask & 0xf) != 0xf || fs.colorRegid[i] == a6xx::kRegidNone;
     }
     if (reads && write) return giveUp();
-    bool lrzWrite = write && !fs.hasKill;
+    bool lrzWrite = write && !program.drops();
     if (d.stencil.enabled) {
         for (const StencilFace* f : {&d.stencil.front, &d.stencil.back}) {
             // (a stencil that is written wants every fragment, hidden or not; one kept whatever happens is not written)

@@ -783,6 +783,22 @@ TEST(compiler_matches_the_stage_fixtures) {
             }
         }
     }
+    // OpenGL ES's mediump position, point coordinate and point size: halves narrowed from floats and widened to them, with
+    // no integer conversion anywhere (one made every position 1 and more a white pixel, and every point nothing)
+    for (const char* name : {"tri_gl_fs", "tri_gl_vs"}) {
+        std::vector<uint8_t> bc = bitcodeOf(name);
+        std::string why;
+        auto s = bc.empty() ? nullptr : compileStage(bc.data(), bc.size(), &why);
+        CHECK(s != nullptr);
+        if (s == nullptr) std::printf("       %s: %s\n", name, why.c_str());
+        if (s == nullptr) continue;
+        const bool vertex = name[7] == 'v';
+        // (the position itself comes from the hardware in sixteenths, which ir3 converts: cov.u32f32)
+        const bool good = vertex ? s->listing.find("; psize: r") != std::string::npos
+                                 : s->listing.find("cov.f32f16") != std::string::npos && s->listing.find("cov.u32f16") == std::string::npos;
+        CHECK(good);
+        if (!good) std::printf("%s\n", s->listing.c_str());
+    }
     // a fragment stage's device buffers moved past the vertex stage's (compileStage's iboBase): compiled with base 1,
     // tri_dbuf_fs counts 2 SSBO slots and addresses the second; with base 0 one, and the first
     {

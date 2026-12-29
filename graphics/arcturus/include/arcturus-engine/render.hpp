@@ -313,6 +313,17 @@ struct Program {
     uint32_t fsIboBase = 0;
     // MTLRenderPipelineDescriptor.rasterSampleCount: 1, or the 2 or 4 samples of the multisample attachments it draws into
     uint32_t samples = 1;
+    // OpenGL ES 1.1's alpha test, which Metal's descriptor carries for the GL renderer (alphaTestEnabled, alphaTestFunction,
+    // an MTLCompareFunction): a fragment whose alpha (colour 0's) fails against Draw::alphaReference is dropped, as a
+    // shader's discard drops one
+    bool alphaTest = false;
+    uint32_t alphaFunc = 7;
+    // openGLModeEnabled, which the GL renderer sets on its pipelines: NDC depth is clipped at -1 and 1, not at Metal's 0
+    // and 1. The viewport still says where 0 and 1 go (that renderer's says 0.5 and 1), so -1 goes as far below 0's place
+    // as 1 goes above it
+    bool depthFromMinusOne = false;
+    bool alphaTests() const { return alphaTest && alphaFunc != 7; }
+    bool drops() const { return fs.hasKill || alphaTests(); }
     // whether each stage stores to or does atomics on its device buffers (bit 0 the VS, bit 1 the FS), as the compiler
     // found in the NIR: a stage that only reads them may be replayed tile by tile (gmemDrawOk). A program not made by
     // linkProgram says all: unknown is taken as writing.
@@ -416,7 +427,7 @@ struct Draw {
     uint32_t instanceCount = 1;                  // NUM_INSTANCES, 1 or more
     // an indexed draw (-drawIndexedPrimitives:...): INDEX_BUFFER's indices from INDEX_OFFSET, INDEX_TYPE an MTLIndexType
     // (UInt16 0, UInt32 1), BASE_VERTEX added to each (VFD_INDEX_OFFSET; a negative one is refused). Primitive restart is
-    // on, as Metal has it, at the type's all-ones index. VERTEX_START is not read then.
+    // on, as Metal has it, at the type's all-ones index (primitiveRestart). VERTEX_START is not read then.
     const Buffer* indexBuffer = nullptr;
     uint64_t indexOffset = 0;
     uint32_t indexType = 0;
@@ -431,6 +442,16 @@ struct Draw {
     Viewport viewport{};
     Scissor scissor{};                           // width 0: the whole target
     float blendColor[4] = {0, 0, 0, 0};          // -setBlendColorRed:green:blue:alpha: (RB_BLEND_*_F32), read by the BlendColor/BlendAlpha factors
+    float depthBias = 0, depthBiasSlope = 0, depthBiasClamp = 0;   // -setDepthBias:slopeScale:clamp: (GRAS_SU_POLY_OFFSET_*)
+    // what Metal's encoder keeps for the OpenGL ES renderer alone, Metal's own rule until it is set: lines wider than a
+    // pixel, primitive restart off, the last vertex giving a flat varying's value, the alpha test's reference
+    float lineWidth = 1;
+    bool primitiveRestart = true;
+    bool provokingLast = false;
+    float alphaReference = 0;
+    // [[point_coord]] turns with an upside-down viewport (VPC_POINT_COORD_INVERT), whose first row is at GL's bottom; without
+    // it the origin is the top left of the target's rows, Metal's rule
+    bool pointCoordTurns = false;
     DepthState depth{};                          // -setDepthStencilState: (refused with a depth test and no depth attachment)
     StencilState stencil{};                      // ...its stencil half (refused enabled with no stencil attachment)
     // -setVisibilityResultMode:offset: over the pass's visibilityResultBuffer: VISIBILITY_MODE an MTLVisibilityResultMode
@@ -820,13 +841,20 @@ struct PassDrawState {
     uint32_t vsParamsWords = 0;
 
     // 20: RAST (2-slot cache for alternating cull/ordering)
-    struct RastEntry { uint32_t key = 0; uint64_t addr = 0; uint32_t words = 0; bool valid = false; } rast[2];
+    struct RastKey {
+        uint32_t bits = 0, lineQuarters = 0, bias = 0, biasSlope = 0, biasClamp = 0;   // (the floats' bits)
+        bool operator==(const RastKey& k) const {
+            return bits == k.bits && lineQuarters == k.lineQuarters && bias == k.bias && biasSlope == k.biasSlope && biasClamp == k.biasClamp;
+        }
+    };
+    struct RastEntry { RastKey key{}; uint64_t addr = 0; uint32_t words = 0; bool valid = false; } rast[2];
     uint32_t rastNext = 0;
 
     // 21: VIEWPORT (2-slot cache)
     struct ViewportKey {
         double x, y, width, height, znear, zfar;
         uint32_t scX, scY, scW, scH, winW, winH;
+        bool fromMinusOne;
     };
     struct ViewportEntry { ViewportKey key{}; uint64_t addr = 0; uint32_t words = 0; bool valid = false; } viewport[2];
     uint32_t viewportNext = 0;
@@ -837,6 +865,7 @@ struct PassDrawState {
         uint32_t depthCompare;
         uint8_t depthWrite, hasDepth, g7, fsKillOrDepth;
         uint32_t lrz;   // GRAS_LRZ_CNTL and, in bit 31, that the pass has an LRZ buffer
+        uint32_t alpha;   // RB_ALPHA_CONTROL
         StencilState stencil;
     };
     struct ZsaEntry { ZsaKey key{}; uint64_t addr = 0; uint32_t words = 0; bool valid = false; } zsa[2];

@@ -660,7 +660,7 @@ TEST(render_refuses_what_the_first_draw_does_not_serve_by_name) {
         refused(r, p, pass, x, "a viewport with a non-finite value");
         x = d;
         x.viewport.width = 0;
-        refused(r, p, pass, x, "a viewport of 0 x 64 pixels: both sides must be positive");
+        refused(r, p, pass, x, "a viewport of 0.000000 x 64.000000 pixels: it covers nothing (a negative height is one drawn upside down)");
         x = d;
         x.viewport.x = 64;   // past the window altogether (one that only reaches past it is drawn, clipped: below)
         refused(r, p, pass, x, "viewport (64.000000, 0.000000, 64.000000, 64.000000) covers no pixel of the 64 x 64 target");
@@ -1785,7 +1785,7 @@ TEST(the_fake_refuses_a_draw_whose_fragment_output_path_is_broken) {
         Twin w;
         w.at(REG_A6XX_RB_STENCIL_CONTROL) = A6XX_RB_STENCIL_CONTROL_STENCIL_ENABLE;
         w.at(REG_A6XX_GRAS_SU_STENCIL_CNTL) = A6XX_GRAS_SU_STENCIL_CNTL_STENCIL_ENABLE;   // both, and no stencil buffer
-        CHECK(has(w.fault(), "stencil state with no separate stencil buffer beside a depth buffer"));
+        CHECK(has(w.fault(), "stencil state with no separate stencil buffer"));
     }
     {
         // a depth format with nothing behind it: GRAS_SU's copy still says none
@@ -5418,11 +5418,232 @@ TEST(a_stencil_attachment_is_the_s8_plane_and_its_test_the_draws_state) {
     TextureDesc d32 = dd;
     d32.format = PixelFormat::kDepth32Float;
     auto plain = Texture::make(*r.gpu, d32, &why);
+    // a depth of one texture and the stencil of another: each its own registers
     RenderPass other = pass;
     other.depth = plain.get();
     Encoded e3(r, flatProgram(), other, d);
-    CHECK(!e3.ok);
-    expectRefusal(e3.error, "a stencil attachment that is not the depth attachment's own Depth32Float_Stencil8 texture: the S8 plane of that one texture is what is served");
+    CHECK(e3.ok);
+    if (!e3.ok) std::printf("       %s\n", e3.error.c_str());
+    CHECK_EQ(uint64_t(e3.reg(REG_A6XX_RB_STENCIL_INFO + 3)) | uint64_t(e3.reg(REG_A6XX_RB_STENCIL_INFO + 4)) << 32, plane);
+    CHECK_EQ(r.fake->stats().faults, 0u);
+}
+
+// Stencil8, a stencil that is a texture of its own (OpenGL ES's framebuffers): Depth32Float_Stencil8's S8 plane with no
+// depth before it, beside a Depth32Float depth or with no depth at all
+TEST(a_stencil8_texture_is_a_stencil_attachment_with_a_depth_or_without) {
+    using namespace a6xx;
+    Rig r;
+    auto t = target(r);
+    std::string why;
+    auto make = [&](PixelFormat f, uint32_t w, uint32_t h) {
+        TextureDesc desc;
+        desc.format = f;
+        desc.width = w;
+        desc.height = h;
+        desc.usage = kTextureUsageRenderTarget;
+        auto made = Texture::make(*r.gpu, desc, &why);
+        CHECK(made != nullptr);
+        return made;
+    };
+    auto depth = make(PixelFormat::kDepth32Float, 64, 64), s8 = make(PixelFormat::kStencil8, 64, 64), small = make(PixelFormat::kStencil8, 32, 64);
+    if (!depth || !s8 || !small) return;
+    CHECK_EQ(s8->depthPlaneBytes(), 0u);
+    CHECK_EQ(s8->stencilOffset(), 0u);
+    CHECK_EQ(s8->stencilPitch(), 128u);
+    CHECK_EQ(s8->stencilPlaneBytes(), 8192u);
+    CHECK_EQ(s8->buffer()->length(), 8192u);
+    RenderPass pass;
+    pass.color0 = t.get();
+    pass.stencil = s8.get();
+    pass.stencilLoad = LoadAction::kClear;
+    pass.stencilStore = StoreAction::kStore;
+    pass.clearStencil = 0x5a;
+    Draw d = wholeDraw(6);
+    d.stencil.enabled = true;
+    d.stencil.front = StencilFace{3, 0, 0, 2, 0xff, 0xff};
+    d.stencil.back = d.stencil.front;
+    for (const Texture* with : {static_cast<const Texture*>(nullptr), static_cast<const Texture*>(depth.get())}) {
+        pass.depth = with;
+        Encoded e(r, flatProgram(), pass, d);
+        CHECK(e.ok);
+        if (!e.ok) std::printf("       %s\n", e.error.c_str());
+        CHECK_EQ(e.reg(REG_A6XX_RB_STENCIL_INFO), A6XX_RB_STENCIL_INFO_SEPARATE_STENCIL);
+        CHECK_EQ(e.reg(REG_A6XX_RB_STENCIL_INFO + 1), 128u >> 6);
+        CHECK_EQ(e.reg(REG_A6XX_RB_STENCIL_INFO + 2), 8192u >> 6);
+        CHECK_EQ(uint64_t(e.reg(REG_A6XX_RB_STENCIL_INFO + 3)) | uint64_t(e.reg(REG_A6XX_RB_STENCIL_INFO + 4)) << 32, s8->gpuAddress());
+        CHECK((e.reg(REG_A6XX_RB_STENCIL_CONTROL) & A6XX_RB_STENCIL_CONTROL_STENCIL_ENABLE) != 0);
+        const uint32_t tiledBefore = r.fake->stats().tiledFills;
+        auto cb = drawOnce(r, flatProgram(), pass, d);
+        CHECK(cb->status() == CommandBuffer::kCompleted);
+        if (cb->status() != CommandBuffer::kCompleted) std::printf("       %s | %s\n", cb->error().c_str(), r.fake->stats().lastFault.c_str());
+        CHECK_EQ(r.fake->stats().tiledFills - tiledBefore, 1u);
+    }
+    // not kept past the pass, beside a depth: in tiles, cleared in its bin alone
+    {
+        pass.stencilStore = StoreAction::kDontCare;
+        const uint32_t tilesBefore = r.fake->stats().tiles, tiledBefore = r.fake->stats().tiledFills;
+        auto cb = drawOnce(r, flatProgram(), pass, d);
+        CHECK(cb->status() == CommandBuffer::kCompleted);
+        if (cb->status() != CommandBuffer::kCompleted) std::printf("       %s | %s\n", cb->error().c_str(), r.fake->stats().lastFault.c_str());
+        CHECK(r.fake->stats().tiles > tilesBefore);
+        CHECK_EQ(r.fake->stats().tiledFills, tiledBefore);
+    }
+    pass.depth = nullptr;
+    pass.stencil = small.get();
+    Encoded e4(r, flatProgram(), pass, d);
+    expectRefusal(e4.error, "a 32 x 64 stencil attachment of 1 sample(s) for a pass of 64 x 64 with 1: it must cover the pass, with its sample count");
+    pass.stencil = nullptr;
+    pass.depth = s8.get();
+    Encoded e5(r, flatProgram(), pass, wholeDraw(6));
+    expectRefusal(e5.error, "a Stencil8 texture as the depth attachment: a depth format is required");
+    TextureDesc levels;
+    levels.format = PixelFormat::kStencil8;
+    levels.width = levels.height = 64;
+    levels.mipLevels = 3;
+    levels.usage = kTextureUsageRenderTarget;
+    CHECK(Texture::make(*r.gpu, levels, &why) == nullptr);
+    CHECK_EQ(r.fake->stats().faults, 0u);
+}
+
+// The formats OpenGL ES's renderer asks for and Metal's apps do not: 16-bit ones with alpha at the low end, the 5551 one
+// under another number and order as a target than as a texture; four components of which the last is no alpha
+TEST(the_formats_of_opengl_es_as_targets_and_textures) {
+    using namespace a6xx;
+    Rig r;
+    uint32_t first = 0;   // the first 16 bits the clear left
+    auto mrt = [&](PixelFormat f) {
+        auto t = target(r, 64, 64, kTextureUsageRenderTarget | kTextureUsageRead, f);
+        RenderPass pass;
+        pass.color0 = t.get();
+        pass.load = LoadAction::kClear;
+        pass.clearColor[0] = 1.0;    // red alone and no alpha, as the texture has it: the clear's packing checked below
+        pass.clearColor[1] = pass.clearColor[2] = pass.clearColor[3] = 0.0;
+        Encoded e(r, flatProgram(), pass, wholeDraw());
+        CHECK(e.ok);
+        if (!e.ok) std::printf("       %s\n", e.error.c_str());
+        auto cb = drawOnce(r, flatProgram(), pass, wholeDraw());
+        CHECK(cb->status() == CommandBuffer::kCompleted);
+        if (cb->status() != CommandBuffer::kCompleted) std::printf("       %s | %s\n", cb->error().c_str(), r.fake->stats().lastFault.c_str());
+        first = *static_cast<const uint16_t*>(t->buffer()->contents());
+        return e.reg(regRbMrt(REG_A6XX_RB_MRT_BUF_INFO, 0));
+    };
+    CHECK_EQ(mrt(PixelFormat::kABGR4Unorm), rbMrtBufInfo(FMT6_4_4_4_4_UNORM, TILE6_LINEAR, XYZW));
+    CHECK_EQ(first, 0xf000u);
+    CHECK_EQ(mrt(PixelFormat::kA1BGR5Unorm), rbMrtBufInfo(FMT6_5_5_5_1_UNORM, TILE6_LINEAR, XYZW));
+    CHECK_EQ(first, 0xf800u);
+    CHECK_EQ(mrt(PixelFormat::kBGR5A1Unorm), rbMrtBufInfo(FMT6_5_5_5_1_UNORM, TILE6_LINEAR, WXYZ));
+    CHECK_EQ(mrt(PixelFormat::kRGBX8Unorm), rbMrtBufInfo(FMT6_8_8_8_8_UNORM, TILE6_LINEAR, WZYX));
+    const FormatInfo* a1 = formatInfo(PixelFormat::kA1BGR5Unorm);
+    CHECK(a1->fmt6 == FMT6_1_5_5_5_UNORM && a1->swap == WXYZ && a1->hasAlpha);
+    CHECK(!formatInfo(PixelFormat::kRGBX8Unorm)->hasAlpha && !formatInfo(PixelFormat::kRGBX16Float)->hasAlpha);
+    // a blend by the destination's alpha, into a target that has none: one, whatever lies in the fourth component
+    auto blend = [&](PixelFormat f) {
+        auto t = target(r, 64, 64, kTextureUsageRenderTarget, f);
+        RenderPass pass;
+        pass.color0 = t.get();
+        Program p = flatProgram();
+        p.blend.enabled = true;
+        p.blend.srcRgb = 8;    // DestinationAlpha
+        p.blend.dstRgb = 9;    // OneMinusDestinationAlpha
+        p.blend.srcAlpha = 10; // SourceAlphaSaturated
+        p.blend.dstAlpha = 0;
+        Encoded e(r, p, pass, wholeDraw());
+        CHECK(e.ok);
+        return e.reg(regRbMrt(REG_A6XX_RB_MRT_BLEND_CONTROL, 0));
+    };
+    auto factors = [](uint32_t v) {
+        return std::array<uint32_t, 3>{(v & A6XX_RB_MRT_BLEND_CONTROL_RGB_SRC_FACTOR__MASK) >> A6XX_RB_MRT_BLEND_CONTROL_RGB_SRC_FACTOR__SHIFT,
+                                       (v & A6XX_RB_MRT_BLEND_CONTROL_RGB_DEST_FACTOR__MASK) >> A6XX_RB_MRT_BLEND_CONTROL_RGB_DEST_FACTOR__SHIFT,
+                                       (v & A6XX_RB_MRT_BLEND_CONTROL_ALPHA_SRC_FACTOR__MASK) >> A6XX_RB_MRT_BLEND_CONTROL_ALPHA_SRC_FACTOR__SHIFT};
+    };
+    CHECK(factors(blend(PixelFormat::kRGBA8Unorm)) == (std::array<uint32_t, 3>{FACTOR_DST_ALPHA, FACTOR_ONE_MINUS_DST_ALPHA, FACTOR_SRC_ALPHA_SATURATE}));
+    CHECK(factors(blend(PixelFormat::kRGBX8Unorm)) == (std::array<uint32_t, 3>{FACTOR_ONE, FACTOR_ZERO, FACTOR_ONE}));
+    auto e5 = target(r, 64, 64, kTextureUsageRenderTarget | kTextureUsageRead, PixelFormat::kRGB9E5Float);
+    RenderPass pass;
+    pass.color0 = e5.get();
+    Encoded e(r, flatProgram(), pass, wholeDraw());
+    expectRefusal(e.error, "colour attachment 0 is of format RGB9E5Float, which this GPU samples and does not draw into");
+    CHECK_EQ(r.fake->stats().faults, 0u);
+}
+
+// What Metal's encoder keeps for OpenGL ES's renderer: a viewport drawn upside down (its point coordinates with it), wide
+// lines, depth bias, restart off, the last vertex a flat varying's, the alpha test
+TEST(the_draw_state_of_opengl_es) {
+    using namespace a6xx;
+    Rig r;
+    auto t = target(r);
+    TextureDesc dd;
+    dd.format = PixelFormat::kDepth32Float;
+    dd.width = dd.height = 64;
+    dd.usage = kTextureUsageRenderTarget;
+    std::string why;
+    auto depth = Texture::make(*r.gpu, dd, &why);
+    CHECK(depth != nullptr);
+    if (depth == nullptr) return;
+    RenderPass pass;
+    pass.color0 = t.get();
+    pass.depth = depth.get();
+    Draw d = wholeDraw();
+    d.depth.compare = 1;
+    d.depth.write = true;
+    Encoded plain(r, flatProgram(), pass, d);
+    CHECK(plain.ok);
+    CHECK_EQ(plain.reg(REG_A6XX_GRAS_SU_CNTL) & A6XX_GRAS_SU_CNTL_POLY_OFFSET, 0u);
+    CHECK_EQ(plain.reg(REG_A6XX_RB_ALPHA_CONTROL), 0u);
+    CHECK_EQ(plain.reg(REG_A6XX_PC_PRIMITIVE_CNTL_0), 0u);
+    d.viewport = Viewport{8, 48, 32, -40, 0, 1};
+    d.depthBias = 3;
+    d.depthBiasSlope = 1.5f;
+    d.depthBiasClamp = 0.25f;
+    d.lineWidth = 4;
+    d.provokingLast = true;
+    d.pointCoordTurns = true;
+    d.alphaReference = 0.5f;
+    Program p = flatProgram();
+    p.alphaTest = true;
+    p.alphaFunc = 4;   // Greater
+    Encoded e(r, p, pass, d);
+    CHECK(e.ok);
+    if (!e.ok) std::printf("       %s\n", e.error.c_str());
+    // (rows 8 to 47, whichever way up; NDC's +1 at row 48)
+    auto f = [&](uint32_t i) { float v; const uint32_t w = e.reg(REG_A6XX_GRAS_CL_VPORT_XOFFSET + i); memcpy(&v, &w, 4); return v; };
+    CHECK(f(0) == 24 && f(1) == 16 && f(2) == 28 && f(3) == 20);
+    CHECK_EQ(e.reg(regGrasScViewportScissor(REG_A6XX_GRAS_SC_VIEWPORT_SCISSOR_TL, 0)), 8u | 8u << 16);
+    CHECK_EQ(e.reg(regGrasScViewportScissor(REG_A6XX_GRAS_SC_VIEWPORT_SCISSOR_TL, 0) + 1), 39u | 47u << 16);
+    CHECK_EQ(e.reg(REG_A6XX_VPC_POINT_COORD_INVERT), 1u);
+    CHECK_EQ(e.reg(REG_A6XX_GRAS_SU_CNTL), grasSuCntl(false, false, true, 8, RECTANGULAR, true));
+    CHECK_EQ(e.reg(REG_A6XX_GRAS_SU_POLY_OFFSET_SCALE), 0x3fc00000u);
+    CHECK_EQ(e.reg(REG_A6XX_GRAS_SU_POLY_OFFSET_SCALE + 1), 0x40400000u);
+    CHECK_EQ(e.reg(REG_A6XX_GRAS_SU_POLY_OFFSET_SCALE + 2), 0x3e800000u);
+    CHECK_EQ(e.reg(REG_A6XX_PC_PRIMITIVE_CNTL_0), 2u);
+    CHECK_EQ(e.reg(REG_A6XX_RB_ALPHA_CONTROL), A6XX_RB_ALPHA_CONTROL_ALPHA_TEST | A6XX_RB_ALPHA_CONTROL_ALPHA_REF(127) |
+                                                   A6XX_RB_ALPHA_CONTROL_ALPHA_TEST_FUNC(adreno_compare_func(4)));
+    // (a fragment the alpha test drops writes no depth: the test runs after the shader)
+    CHECK(e.reg(REG_A6XX_RB_DEPTH_PLANE_CNTL) != plain.reg(REG_A6XX_RB_DEPTH_PLANE_CNTL));
+    // OpenGL's depth: clipped at -1, which goes as far below the viewport's nearer depth as 1 goes above it, and Metal's
+    // places for 0 and 1
+    CHECK(f(4) == 0 && f(5) == 1);
+    CHECK((e.reg(REG_A6XX_GRAS_CL_CNTL) & A6XX_GRAS_CL_CNTL_ZERO_GB_SCALE_Z) != 0);
+    p.depthFromMinusOne = true;
+    d.viewport.znear = 0.5;
+    {
+        Encoded gl(r, p, pass, d);
+        auto z = [&](uint32_t i) { float v; const uint32_t w = gl.reg(REG_A6XX_GRAS_CL_VPORT_XOFFSET + i); memcpy(&v, &w, 4); return v; };
+        CHECK(gl.ok && z(4) == 0.5f && z(5) == 0.5f);
+        CHECK_EQ(gl.reg(REG_A6XX_RB_Z_CLAMP_MIN), 0u);
+        CHECK_EQ(gl.reg(REG_A6XX_RB_Z_CLAMP_MIN + 1), 0x3f800000u);
+        CHECK_EQ(Encoded(r, flatProgram(), pass, d).reg(REG_A6XX_RB_Z_CLAMP_MIN), 0x3f000000u);
+        CHECK_EQ(gl.reg(REG_A6XX_GRAS_CL_CNTL) & A6XX_GRAS_CL_CNTL_ZERO_GB_SCALE_Z, 0u);
+    }
+    // an index of all ones, a restart or a vertex like any other
+    auto indices = newBuffer(*r.gpu, 64, &why);
+    d.indexBuffer = indices.get();
+    CHECK_EQ(Encoded(r, p, pass, d).reg(REG_A6XX_PC_PRIMITIVE_CNTL_0), 3u);
+    d.primitiveRestart = false;
+    CHECK_EQ(Encoded(r, p, pass, d).reg(REG_A6XX_PC_PRIMITIVE_CNTL_0), 2u);
+    // a viewport wholly above the target is refused upside down as it is upright
+    d.viewport = Viewport{0, 0, 64, -10, 0, 1};
+    CHECK(!Encoded(r, p, pass, d).ok);
     CHECK_EQ(r.fake->stats().faults, 0u);
 }
 

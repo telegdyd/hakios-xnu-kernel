@@ -64,6 +64,8 @@ uint32_t bytesPerPixel(uint32_t fmt) {
     case a6xx::FMT6_8_8_UNORM: return 2;
     case a6xx::FMT6_5_6_5_UNORM: return 2;
     case a6xx::FMT6_5_5_5_1_UNORM: return 2;
+    case a6xx::FMT6_4_4_4_4_UNORM: return 2;
+    case a6xx::FMT6_1_5_5_5_UNORM: return 2;
     case a6xx::FMT6_16_16_FLOAT: return 4;
     case a6xx::FMT6_11_11_10_FLOAT: return 4;
     case a6xx::FMT6_10_10_10_2_UNORM: return 4;
@@ -1231,6 +1233,7 @@ bool FakeGpu::execBlit(const uint32_t* p, uint32_t count) {
     uint32_t want = 0;
     switch (fmt) {
     case FMT6_A8_UNORM: case FMT6_8_UNORM: case FMT6_8_8_UNORM: case FMT6_8_8_8_8_UNORM: case FMT6_5_6_5_UNORM: case FMT6_5_5_5_1_UNORM:
+    case FMT6_4_4_4_4_UNORM:
         want = srgbIfmt ? uint32_t(R2D_UNORM8_SRGB) : uint32_t(R2D_UNORM8);
         break;
     case FMT6_16_FLOAT: case FMT6_16_16_FLOAT: case FMT6_16_16_16_16_FLOAT: case FMT6_11_11_10_FLOAT: case FMT6_10_10_10_2_UNORM_DEST:
@@ -1308,13 +1311,14 @@ bool FakeGpu::execBlit(const uint32_t* p, uint32_t count) {
         static const uint32_t rgba[4] = {0, 1, 2, 3}, bgra[4] = {2, 1, 0, 3};
         for (uint32_t i = 0; i < bpp; i++) pixel[i] = uint8_t(c[(swap == WXYZ ? bgra : rgba)[i]]);
         if (fmt == FMT6_A8_UNORM) pixel[0] = uint8_t(c[3]);   // the one channel is alpha: the fill's fourth word (as measured, probe 9v)
-        if (fmt == FMT6_5_6_5_UNORM || fmt == FMT6_5_5_5_1_UNORM) {
+        if (fmt == FMT6_5_6_5_UNORM || fmt == FMT6_5_5_5_1_UNORM || fmt == FMT6_4_4_4_4_UNORM) {
             // packed from the low bits in the swap's order, each 8-bit value cut to the channel's width by rounding
             // (probe 9v2 measures the layout: BGR5A1 cleared to red and alpha is 0xfc00)
-            static const uint32_t rgba[4] = {0, 1, 2, 3}, bgra[4] = {2, 1, 0, 3};
-            const uint32_t* order = swap == WXYZ ? bgra : rgba;
-            const uint32_t w565[3] = {5, 6, 5}, w5551[4] = {5, 5, 5, 1};
-            const uint32_t* widths = fmt == FMT6_5_6_5_UNORM ? w565 : w5551;
+            // (XYZW has alpha lowest, its one bit with it)
+            static const uint32_t rgba[4] = {0, 1, 2, 3}, bgra[4] = {2, 1, 0, 3}, abgr[4] = {3, 2, 1, 0};
+            const uint32_t* order = swap == WXYZ ? bgra : swap == XYZW ? abgr : rgba;
+            const uint32_t w565[3] = {5, 6, 5}, w5551[4] = {5, 5, 5, 1}, w1555[4] = {1, 5, 5, 5}, w4444[4] = {4, 4, 4, 4};
+            const uint32_t* widths = fmt == FMT6_5_6_5_UNORM ? w565 : fmt == FMT6_4_4_4_4_UNORM ? w4444 : swap == XYZW ? w1555 : w5551;
             uint32_t v = 0, at = 0;
             for (uint32_t i = 0; i < (fmt == FMT6_5_6_5_UNORM ? 3u : 4u); i++) {
                 const uint32_t max = (1u << widths[i]) - 1;
@@ -2223,7 +2227,8 @@ bool FakeGpu::execDraw(const uint32_t* p, uint32_t count) {
         const uint32_t depthFormat = fieldOf(reg(REG_A6XX_RB_DEPTH_BUFFER_INFO), A6XX_RB_DEPTH_BUFFER_INFO_DEPTH_FORMAT__MASK, A6XX_RB_DEPTH_BUFFER_INFO_DEPTH_FORMAT__SHIFT);
         const uint32_t depthCntl = reg(REG_A6XX_RB_DEPTH_CNTL);
         const bool test = (depthCntl & A6XX_RB_DEPTH_CNTL_Z_TEST_ENABLE) != 0, write = (depthCntl & A6XX_RB_DEPTH_CNTL_Z_WRITE_ENABLE) != 0;
-        // stencil: a test only with a separate S8 buffer (RB_STENCIL_INFO SEPARATE_STENCIL, beside a depth buffer), laid out
+        // stencil: a test only with a separate S8 buffer (RB_STENCIL_INFO SEPARATE_STENCIL; with no depth buffer beside it
+        // the Z mode is LATE_Z, turnip's rule for S8_UINT: tu6_build_depth_plane_z_mode), laid out
         // as texture.cpp lays the plane out (4096-aligned, the pitch a multiple of 128 bytes holding the width, the
         // window's rows counted to 32 inside a buffer), the enable the same in RB_STENCIL_CONTROL and GRAS_SU_STENCIL_CNTL;
         // what is written goes into the depth CCU as depth does
@@ -2233,8 +2238,13 @@ bool FakeGpu::execDraw(const uint32_t* p, uint32_t count) {
             fault(text("RB_STENCIL_CONTROL %#llx and GRAS_SU_STENCIL_CNTL %#llx: the stencil enable must agree", stencilControl, reg(REG_A6XX_GRAS_SU_STENCIL_CNTL)));
             return false;
         }
-        if (stencilControl != 0 && ((stencilInfo & A6XX_RB_STENCIL_INFO_SEPARATE_STENCIL) == 0 || depthFormat == DEPTH6_NONE)) {
-            fault("stencil state with no separate stencil buffer beside a depth buffer: what this GPU model runs is the S8 plane of a Depth32Float_Stencil8 texture");
+        if (stencilControl != 0 && (stencilInfo & A6XX_RB_STENCIL_INFO_SEPARATE_STENCIL) == 0) {
+            fault("stencil state with no separate stencil buffer: what this GPU model runs is an S8 plane of its own");
+            return false;
+        }
+        if (stencilControl != 0 && depthFormat == DEPTH6_NONE &&
+            fieldOf(reg(REG_A6XX_RB_DEPTH_PLANE_CNTL), A6XX_RB_DEPTH_PLANE_CNTL_Z_MODE__MASK, A6XX_RB_DEPTH_PLANE_CNTL_Z_MODE__SHIFT) != A6XX_LATE_Z) {
+            fault(text("a stencil with no depth buffer and RB_DEPTH_PLANE_CNTL %#llx: its Z mode is LATE_Z", reg(REG_A6XX_RB_DEPTH_PLANE_CNTL)));
             return false;
         }
         if (chipId_ == kChipA730.id) {

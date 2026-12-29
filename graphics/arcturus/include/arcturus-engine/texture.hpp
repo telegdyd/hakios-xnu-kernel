@@ -35,6 +35,8 @@ namespace arcturus::engine {
 enum class PixelFormat : uint32_t {
     kA8Unorm = 1,
     kB5G6R5Unorm = 40,     // packed in 16 bits, named from the low bits as Gallium names them: B in 0..4, R in 11..15
+    kA1BGR5Unorm = 41,     // the other end up: A in bit 0, B 1..5, G 6..10, R 11..15 (OpenGL ES's 5_5_5_1)
+    kABGR4Unorm = 42,      // A in 0..3, B 4..7, G 8..11, R 12..15 (OpenGL ES's 4_4_4_4)
     kBGR5A1Unorm = 43,     // B in 0..4, G 5..9, R 10..14, A 15 (CoreAnimation backs some layers with it)
     kR8Unorm = 10,
     // the integer and signed-normalised colour formats, one to four channels: each one FMT6 to the TP, the RB and the
@@ -78,10 +80,27 @@ enum class PixelFormat : uint32_t {
     kRG11B10Float = 92,
     kRGB10A2Unorm = 90,    // red in the low 10 bits, alpha in the top 2 (Gallium's R10G10B10A2_UNORM)
     kBGR10A2Unorm = 94,    // blue in the low 10 bits (B10G10R10A2_UNORM): the same layout, the swap WXYZ    // three unsigned floats packed in 32 bits, red in the low 11 (Gallium's R11G11B10_FLOAT): an HDR target
+    kRGB10A2Uint = 91,
+    kRGB9E5Float = 93,     // three 9-bit mantissas under one exponent: sampled alone
+    // Metal's private RGBX formats, OpenGL ES's three-component textures: the RGBA layout, its fourth component reading one
+    kRGBX8Unorm = 300,
+    kRGBX8UnormSrgb = 301,
+    kRGBX8Snorm = 302,
+    kRGBX8Uint = 303,
+    kRGBX8Sint = 304,
+    kRGBX16Uint = 313,
+    kRGBX16Sint = 314,
+    kRGBX16Float = 315,
+    kRGBX32Uint = 323,
+    kRGBX32Sint = 324,
+    kRGBX32Float = 325,
     kRGBA32Uint = 123,
     kRGBA32Float = 125,
     kDepth16Unorm = 250,
     kDepth32Float = 252,   // a depth attachment only: tiled (TILE6_3), since the hardware has no linear depth buffer
+    // a stencil plane that is a texture of its own: Depth32Float_Stencil8's S8 plane without the depth before it (OpenGL
+    // ES's framebuffers have a depth and a stencil of their own each). An attachment, tiled as every stencil is
+    kStencil8 = 253,
     kDepth32FloatStencil8 = 260,
     kX32Stencil8 = 261,    // a view of a Depth32Float_Stencil8 texture's S8 plane, sampled as a uint: Texture::view alone   // the same depth plane and a separate S8 plane after it (turnip's D32_SFLOAT_S8_UINT)
     // Metal's private 500, the format CoreAnimation asks for over a '420f' or '420v' IOSurface (a decoded photo): both

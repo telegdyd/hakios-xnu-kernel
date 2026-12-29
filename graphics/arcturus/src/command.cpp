@@ -849,6 +849,7 @@ void CommandBuffer::finish(Status s, bool recycle) {
     for (const BoUse& u : uses_) {
         if (u.write && u.bo->host()) u.bo->seenByProcessor();
     }
+    unclaimUses(0);   // (one never handed over; hand has let go of the others')
     status_ = s;
     if (s == kCompleted && counts_.binnedPasses != 0) queue_.checkVsc();
     if (s == kCompleted && tuning_) {
@@ -1505,6 +1506,7 @@ void CommandQueue::submit(std::shared_ptr<CommandBuffer> cb) {
         cb->finish(CommandBuffer::kError);
         return;
     }
+    cb->claimUses();   // (every use is known: nothing is recorded past here)
     for (auto& r : runs) r.first *= 4;   // (in bytes into the command buffer's memory)
     cb->runs_ = std::move(runs);
     int error = 0;
@@ -1588,6 +1590,7 @@ void CommandQueue::hand(std::shared_ptr<CommandBuffer> cb) {
         cb->finish(CommandBuffer::kError);
         return;
     }
+    cb->unclaimUses(cb->fence_);
     cb->status_ = CommandBuffer::kScheduled;
     inFlight_.push_back(std::move(cb));
     changed_.notify_all();

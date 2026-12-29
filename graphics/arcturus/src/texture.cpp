@@ -62,6 +62,10 @@ constexpr FormatInfo kFormats[] = {
     // the two packed 16-bit formats: Metal names their channels from the low bits up, as Gallium does, so they are
     // Gallium's B5G6R5_UNORM and B5G5R5A1_UNORM, both WXYZ to the TP and the RB (fd6_format_table.c:108, 111)
     {PixelFormat::kB5G6R5Unorm, FMT6_5_6_5_UNORM, 2, WXYZ, false, false, kElemFloat, "B5G6R5Unorm"},
+    // ...and the two OpenGL ES has, alpha at the low end: A4B4G4R4_UNORM (:119), and A1B5G5R5_UNORM, which the TP reads
+    // of a linear layout as 1_5_5_5 in WXYZ order and the RB writes as 5_5_5_1 in XYZW (fd6_texture_format; colorSwap)
+    {PixelFormat::kABGR4Unorm, FMT6_4_4_4_4_UNORM, 2, XYZW, true, false, kElemFloat, "ABGR4Unorm"},
+    {PixelFormat::kA1BGR5Unorm, FMT6_1_5_5_5_UNORM, 2, WXYZ, true, false, kElemFloat, "A1BGR5Unorm", false, false, false, 1, 1, FMT6_5_5_5_1_UNORM},
     {PixelFormat::kBGR5A1Unorm, FMT6_5_5_5_1_UNORM, 2, WXYZ, true, false, kElemFloat, "BGR5A1Unorm"},
     {PixelFormat::kR16Float, FMT6_16_FLOAT, 2, WZYX, false, false, kElemFloat, "R16Float"},
     {PixelFormat::kR16Unorm, FMT6_16_UNORM, 2, WZYX, false, false, kElemFloat, "R16Unorm"},
@@ -88,6 +92,19 @@ constexpr FormatInfo kFormats[] = {
     {PixelFormat::kBGRA10_XR_sRGB, FMT6_16_16_16_16_FLOAT, 8, WZYX, true, false, kElemFloat, "BGRA10_XR_sRGB", false, false, false, 1, 1, FMT6_NONE, 0, true},
     {PixelFormat::kBGR10_XR, FMT6_16_16_16_16_FLOAT, 8, WZYX, false, false, kElemFloat, "BGR10_XR", false, false, false, 1, 1, FMT6_NONE, 0, true},
     {PixelFormat::kBGR10_XR_sRGB, FMT6_16_16_16_16_FLOAT, 8, WZYX, false, false, kElemFloat, "BGR10_XR_sRGB", false, false, false, 1, 1, FMT6_NONE, 0, true},
+    {PixelFormat::kRGB10A2Uint, FMT6_10_10_10_2_UINT, 4, WZYX, true, false, kElemUint, "RGB10A2Uint"},
+    {PixelFormat::kRGB9E5Float, FMT6_9_9_9_E5_FLOAT, 4, WZYX, false, false, kElemFloat, "RGB9E5Float"},
+    {PixelFormat::kRGBX8Unorm, FMT6_8_8_8_8_UNORM, 4, WZYX, false, false, kElemFloat, "RGBX8Unorm"},
+    {PixelFormat::kRGBX8UnormSrgb, FMT6_8_8_8_8_UNORM, 4, WZYX, false, true, kElemFloat, "RGBX8Unorm_sRGB"},
+    {PixelFormat::kRGBX8Snorm, FMT6_8_8_8_8_SNORM, 4, WZYX, false, false, kElemFloat, "RGBX8Snorm"},
+    {PixelFormat::kRGBX8Uint, FMT6_8_8_8_8_UINT, 4, WZYX, false, false, kElemUint, "RGBX8Uint"},
+    {PixelFormat::kRGBX8Sint, FMT6_8_8_8_8_SINT, 4, WZYX, false, false, kElemInt, "RGBX8Sint"},
+    {PixelFormat::kRGBX16Uint, FMT6_16_16_16_16_UINT, 8, WZYX, false, false, kElemUint, "RGBX16Uint"},
+    {PixelFormat::kRGBX16Sint, FMT6_16_16_16_16_SINT, 8, WZYX, false, false, kElemInt, "RGBX16Sint"},
+    {PixelFormat::kRGBX16Float, FMT6_16_16_16_16_FLOAT, 8, WZYX, false, false, kElemFloat, "RGBX16Float"},
+    {PixelFormat::kRGBX32Uint, FMT6_32_32_32_32_UINT, 16, WZYX, false, false, kElemUint, "RGBX32Uint"},
+    {PixelFormat::kRGBX32Sint, FMT6_32_32_32_32_SINT, 16, WZYX, false, false, kElemInt, "RGBX32Sint"},
+    {PixelFormat::kRGBX32Float, FMT6_32_32_32_32_FLOAT, 16, WZYX, false, false, kElemFloat, "RGBX32Float"},
     {PixelFormat::kRGBA32Uint, FMT6_32_32_32_32_UINT, 16, WZYX, true, false, kElemUint, "RGBA32Uint"},
     {PixelFormat::kRGBA32Float, FMT6_32_32_32_32_FLOAT, 16, WZYX, true, false, kElemFloat, "RGBA32Float"},
     {PixelFormat::kDepth16Unorm, FMT6_16_UNORM, 2, WZYX, false, false, kElemFloat, "Depth16Unorm", true},
@@ -97,6 +114,8 @@ constexpr FormatInfo kFormats[] = {
     // the S8 plane read as its own image (fdl6_view_init over a stencil layout): FMT6_8_UINT, tiled as the plane is laid
     // out (TILE6_3, its rows to 32, its pitch to 128) -- "depth" here for the tiling, which a stencil view shares
     {PixelFormat::kX32Stencil8, FMT6_8_UINT, 1, WZYX, false, false, kElemUint, "X32_Stencil8", true},
+    // ...and an S8 plane that is a texture of its own, laid out as that one is
+    {PixelFormat::kStencil8, FMT6_8_UINT, 1, WZYX, false, false, kElemUint, "Stencil8", true, true},
     {PixelFormat::kDepth32FloatStencil8, FMT6_32_FLOAT, 4, WZYX, false, false, kElemFloat, "Depth32Float_Stencil8", true, true},
     // NV12: R8_G8B8_420_UNORM, WZYX (fd6_format_table.c:357): Y in x, Cb in y, Cr in z, and no alpha, so w reads one
     {PixelFormat::kYCbCr8_420_2P, FMT6_R8_G8B8_2PLANE_420_UNORM, 1, WZYX, false, false, kElemFloat, "YCbCr8_420_2P", false, false, true},
@@ -206,7 +225,10 @@ const FormatInfo* formatInfo(PixelFormat format) {
     return nullptr;
 }
 
+static uint64_t s8Pitch(uint32_t width) { return (uint64_t(width) + 127) / 128 * 128; }
+
 uint64_t texturePitch(const FormatInfo& format, uint32_t width) {
+    if (format.format == PixelFormat::kStencil8) return s8Pitch(width);
     // fd6_layout.c:181-201 for a layout the driver chooses: pitchalign = cpp_shift, then pitch0 = align(width * cpp,
     // 1 << (pitchalign + 6)) = align(width * cpp, 64 * cpp); so a row is a multiple of 64 pixels
     // (a block format counts blocks across, as fdl_set_pitchalign does: nblocksx * cpp, cpp the block's bytes)
@@ -234,12 +256,14 @@ TextureLevel textureLevel(const FormatInfo& format, uint32_t width, uint32_t hei
 
 namespace {
 // (TEX_CONST_2's PITCHALIGN: log2 of texturePitch's unit, past 64 bytes)
-uint32_t pitchAlignOf(const FormatInfo& format) { return format.depth && format.bytesPerPixel == 2 ? 2 : log2u(format.bytesPerPixel); }
+uint32_t pitchAlignOf(const FormatInfo& format) {
+    if (format.format == PixelFormat::kStencil8) return 1;   // (s8Pitch's 128, fdl6's tiled alignment for cpp 1)
+    return format.depth && format.bytesPerPixel == 2 ? 2 : log2u(format.bytesPerPixel);
+}
 uint64_t depthBytes(const FormatInfo& format, uint32_t width, uint32_t height) {
     uint64_t rows = (uint64_t(height) + 15) / 16 * 16;
     return (rows * texturePitch(format, width) + 4095) / 4096 * 4096;
 }
-uint64_t s8Pitch(uint32_t width) { return (uint64_t(width) + 127) / 128 * 128; }
 }  // namespace
 
 // A depth texture's mip level: each level its own tiled layout -- the pitch for its width, its rows to 16, its start
@@ -280,6 +304,7 @@ uint64_t s8LevelsBytes(uint32_t width, uint32_t height, uint32_t level) {
 }  // namespace
 
 uint64_t textureBytes(const FormatInfo& format, uint32_t width, uint32_t height, uint32_t levels) {
+    if (format.format == PixelFormat::kStencil8) return s8Bytes(width, height);   // (one level: plan)
     // (a Depth32Float_Stencil8 texture of several levels: the depth levels, then the stencil levels -- Weather's
     // astronomy view makes a 16 x 16 one of 4)
     if (format.depth && levels > 1) {
@@ -390,6 +415,10 @@ bool Texture::plan(const TextureDesc& desc, const FormatInfo** infoOut, uint64_t
                         "are not served");
         return false;
     }
+    if (info->format == PixelFormat::kStencil8 && (desc.mipLevels != 1 || slices)) {
+        refuse(why, "a Stencil8 texture of type " + std::string(typeName(desc.type)) + " and " + n(desc.mipLevels) + " mip levels: one 2D level is served");
+        return false;
+    }
     if (info->depth && (desc.usage & ~kTextureUsageRead) != kTextureUsageRenderTarget) {
         // a depth texture is an attachment the RB writes, and may be sampled (a shadow map): the TP reads the tiled layout
         // as fdl6_view_init describes it (sampledDescriptor); a store into it would need the tiled IBO, which is not here
@@ -430,7 +459,10 @@ bool Texture::plan(const TextureDesc& desc, const FormatInfo** infoOut, uint64_t
                            : desc.mipLevels > 1 ? textureBytes(*info, desc.width, desc.height, desc.mipLevels)
                                                 : (uint64_t(blocksDown(*info, desc.height)) * pitch + 4095) / 4096 * 4096;
     uint64_t bytes = slices ? layer * desc.depth : textureBytes(*info, memoryWidth, desc.height, desc.mipLevels);
-    if (info->depth && desc.samples > 1) {
+    if (info->format == PixelFormat::kStencil8 && desc.samples > 1) {
+        pitch = s8MsaaPitch(desc.width, desc.samples);
+        bytes = s8MsaaBytes(desc.width, desc.height, desc.samples);
+    } else if (info->depth && desc.samples > 1) {
         // a multisample depth layout is fdl6's tiled one at cpp 4 * samples: the pitch aligned to 64 such texels
         // (fdl6_tile_alignment's pitchalign = log2(cpp)), its rows counted to 16, the layer 4096-aligned
         const uint64_t cpp = uint64_t(info->bytesPerPixel) * desc.samples;
@@ -712,6 +744,7 @@ bool regionFits(const Texture& t, uint32_t level, uint32_t x, uint32_t y, uint32
 
 uint64_t Texture::depthPlaneBytes() const {
     if (!info_->depth) return buffer_->length();
+    if (info_->format == PixelFormat::kStencil8) return 0;   // (no depth before its S8 plane)
     // (a multisample one's tiled plane at its own pitch, rows to 16; a stencil plane follows it)
     if (desc_.samples > 1) return ((uint64_t(desc_.height) + 15) / 16 * 16 * pitch_ + 4095) / 4096 * 4096;
     return depthBytes(*info_, desc_.width, desc_.height);

@@ -123,6 +123,8 @@ public:
     void addCompletedHandler(std::function<void(CommandBuffer&)> handler);
     void enqueue();
     void commit();
+    // a commit put off (it waits for an event first): what it uses is in use from here on all the same (Bo::claim)
+    void held() { claimUses(); }
     void waitUntilCompleted();
     // how long the GPU had it: from commit to the fence, in nanoseconds (Metal's GPUStartTime..GPUEndTime, roughly)
     int64_t gpuNanoseconds() const { return completedAt_ - committedAt_; }
@@ -358,6 +360,16 @@ private:
                      const uint32_t* immediates, const compute::Options& options);
     // the end of it, however it ends: the status, the handlers (which see that status), and only then the waiters
     void finish(Status s, bool recycle = true);
+    // Bo::claim for every use not claimed yet, and Bo::unclaim for all that were
+    void claimUses() {
+        for (; claimed_ < uses_.size(); claimed_++) uses_[claimed_].bo->claim();
+    }
+    void unclaimUses(uint32_t fence) {
+        if (claimed_ == 0) return;
+        for (size_t i = 0; i < claimed_; i++) uses_[i].bo->unclaim(fence);
+        claimed_ = 0;
+        Bo::announce();
+    }
     void use(const Buffer& b, bool write) {
         uses_.push_back(BoUse{&b.bo(), write});
         if (write && b.discarded()) b.setDiscarded(false);   // (written: its contents defined again)
@@ -725,6 +737,7 @@ private:
     pm4::Stream drawHead_, drawHeadSys_;
     std::unique_ptr<render::PassDrawState> draw0State_, sysDraw0State_;
     std::vector<BoUse> uses_;
+    size_t claimed_ = 0;     // the first of them that are claimed (claimUses)
     std::vector<std::shared_ptr<const Buffer>> kept_;   // the buffers it uses stay alive until it completes
     std::vector<std::shared_ptr<const void>> keptAny_;
     std::vector<std::function<void(CommandBuffer&)>> handlers_;

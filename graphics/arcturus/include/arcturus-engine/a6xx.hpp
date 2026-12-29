@@ -87,6 +87,10 @@ enum a6xx_tile_mode : uint32_t {
 enum a6xx_format : uint32_t {
     FMT6_A8_UNORM = 2,             // a6xx.xml.h:63   A8Unorm: the TP returns (0, 0, 0, a) and the RB writes alpha (fd6_format_table.c:53 _TC)
     FMT6_8_UNORM = 3,              // a6xx.xml.h:64   R8Unorm
+    FMT6_4_4_4_4_UNORM = 8,        // a6xx.xml.h:68   ABGR4Unorm with SWAP = XYZW (fd6_format_table.c:119 _TC(A4B4G4R4_UNORM))
+    FMT6_1_5_5_5_UNORM = 12,       // a6xx.xml.h:70   A1BGR5Unorm to the TP in a linear layout, SWAP = WXYZ (fd6_texture_format, fd6_texture_swap)
+    FMT6_9_9_9_E5_FLOAT = 53,      // a6xx.xml.h:91   RGB9E5Float, sampled alone (fd6_format_table.c:217 _T_(R9G9B9E5_FLOAT))
+    FMT6_10_10_10_2_UINT = 58,     // a6xx.xml.h:95   RGB10A2Uint (fd6_format_table.c:207 VTC(R10G10B10A2_UINT))
     FMT6_5_5_5_1_UNORM = 10,       // a6xx.xml.h:69   BGR5A1Unorm with SWAP = WXYZ (fd6_format_table.c:111 _TC(B5G5R5A1_UNORM))
     FMT6_5_6_5_UNORM = 14,         // a6xx.xml.h:71   B5G6R5Unorm with SWAP = WXYZ (fd6_format_table.c:108 _TC(B5G6R5_UNORM))
     FMT6_8_UINT = 5,               // a6xx.xml.h:66   a stencil plane (S8_UINT: fd6_format_table.c, the 2D engine's clear of it)

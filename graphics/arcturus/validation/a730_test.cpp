@@ -2642,3 +2642,84 @@ TEST(a730_grouped_draws_around_a_per_sample_one_find_their_own_state) {
         CHECK(diff.empty());
     }
 }
+
+// OpenGL ES's draw state in groups and in the stream: every draw of a pass that changes one part of it at a time finds
+// what the words written out would have given it
+TEST(a730_opengl_es_draw_state_in_groups_is_the_streams) {
+    const uint32_t was = render::drawState();
+    struct Restore { uint32_t was; ~Restore() { render::setDrawState(was); } } restore{was};
+    std::vector<std::vector<FakeGpu::DrawSnapshot>> runs[2];
+    for (uint32_t mode : {0u, 1u}) {
+        render::setDrawState(mode);
+        FakeGpu* fake = nullptr;
+        Gpu gpu([&] { auto f = std::make_unique<FakeGpu>(false, 0, true, kChipA730.id); fake = f.get(); return f; }());
+        fake->recordDraws(true);
+        std::string why;
+        auto queue = CommandQueue::make(gpu, &why);
+        auto rt = a730Target(gpu, 64, 64);
+        TextureDesc desc;
+        desc.width = desc.height = 64;
+        desc.usage = kTextureUsageRenderTarget;
+        desc.format = PixelFormat::kDepth32Float;
+        auto depth = Texture::make(gpu, desc, &why);
+        desc.format = PixelFormat::kStencil8;
+        auto stencil = Texture::make(gpu, desc, &why);
+        auto indices = newBuffer(gpu, 64, &why);
+        CHECK(queue != nullptr && rt && depth && stencil && indices);
+        if (!rt || !depth || !stencil || !indices) return;
+        const Program flat{kernels::a730_tri_flat_vs_air, kernels::a730_tri_flat_fs_air, Linkage{}, "flat"};
+        Program tested = flat;
+        tested.alphaTest = true;
+        tested.alphaFunc = 6;
+        Program gl = flat;
+        gl.depthFromMinusOne = true;
+        RenderPass p;
+        p.color0 = rt.get();
+        p.depth = depth.get();
+        p.stencil = stencil.get();
+        p.load = p.depthLoad = p.stencilLoad = LoadAction::kClear;
+        auto cb = queue->commandBuffer();
+        cb->setGmem(false);
+        Draw d = a730Whole(64, 64);
+        d.depth.compare = 3;
+        d.depth.write = true;
+        d.pointCoordTurns = true;
+        auto draw = [&](const Program& program) {
+            CHECK(cb->draw(program, p, d, {}, {}));
+            p.load = p.depthLoad = p.stencilLoad = LoadAction::kLoad;
+        };
+        draw(flat);
+        d.viewport = Viewport{0, 64, 64, -64, 0, 1};
+        draw(flat);
+        draw(gl);
+        draw(flat);
+        d.lineWidth = 3;
+        draw(flat);
+        d.depthBias = 2;
+        draw(flat);
+        d.depthBiasSlope = 1;
+        draw(flat);
+        draw(tested);
+        d.alphaReference = 0.25f;
+        draw(tested);
+        draw(flat);
+        d.stencil.enabled = true;
+        d.stencil.front = d.stencil.back = StencilFace{7, 0, 0, 2, 0xff, 0xff};
+        draw(tested);
+        d.provokingLast = true;
+        draw(flat);
+        d.indexBuffer = indices.get();
+        draw(flat);
+        d.primitiveRestart = false;
+        draw(flat);
+        finish(cb);
+        if (fake->stats().faults) std::printf("       fake: %s\n", fake->stats().lastFault.c_str());
+        CHECK_EQ(fake->stats().faults, 0u);
+        CHECK_EQ(cb->counts().passes, 1u);
+        runs[mode].push_back(fake->drawSnapshots());
+        CHECK_EQ(runs[mode][0].size(), 14u);
+    }
+    const std::string diff = FakeGpu::compareDraws(runs[0], runs[1]);
+    if (!diff.empty()) std::printf("       %s\n", diff.c_str());
+    CHECK(diff.empty());
+}

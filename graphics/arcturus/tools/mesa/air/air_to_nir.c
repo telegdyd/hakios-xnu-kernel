@@ -1361,7 +1361,7 @@ module_stage(const struct air_module *m, const struct air_md **entry)
    return -2; /* no entry point at all */
 }
 
-static nir_def *fit(struct air_ctx *c, nir_def *def, const struct air_type *t);
+static nir_def *fit(struct air_ctx *c, nir_def *def, const struct air_type *t, bool floats);
 
 /* A call of a post-tessellation function's control point function
  * (`{ <3 x float> } NAME.MTL_CONTROL_POINT_FN(i32 index, ptr points)`): its
@@ -1386,7 +1386,7 @@ translate_control_point_call(struct air_ctx *c, const struct air_inst *in)
       nir_deref_instr *d = nir_build_deref_array(&c->b, nir_build_deref_var(&c->b, c->cp_vars[loc]),
                                                  nir_u2u32(&c->b, index));
       nir_def *x = nir_load_deref(&c->b, d);
-      v->elems[m] = air_val_ssa(c, fit(c, x, rt->members[m]));
+      v->elems[m] = air_val_ssa(c, fit(c, x, rt->members[m], glsl_type_is_float_16_32(glsl_without_array(c->cp_vars[loc]->type))));
       m++;
    }
    if (m != rt->num_members)
@@ -1785,9 +1785,11 @@ load_sysval(struct air_ctx *c, enum air_sysval sv)
    return NULL;
 }
 
-/* a system value cut or widened to the type the shader declared */
+/* a system value cut or widened to the type the shader declared; FLOATS says that it is one of the values that are
+ * numbers with a fraction (a position, a point coordinate) rather than counts, which OpenGL's fragment shaders declare
+ * as half4 and half2 */
 static nir_def *
-fit(struct air_ctx *c, nir_def *def, const struct air_type *t)
+fit(struct air_ctx *c, nir_def *def, const struct air_type *t, bool floats)
 {
    unsigned want = air_nir_components(t);
    unsigned bits = air_nir_bit_size(c, t);
@@ -1796,9 +1798,9 @@ fit(struct air_ctx *c, nir_def *def, const struct air_type *t)
    else if (def->num_components < want)
       def = nir_pad_vector(&c->b, def, want);
    if (def->bit_size != bits)
-      def = air_type_is_float(air_type_scalar(t))
-               ? nir_u2fN(&c->b, def, bits)
-               : nir_u2uN(&c->b, def, bits);
+      def = !air_type_is_float(air_type_scalar(t)) ? nir_u2uN(&c->b, def, bits)
+            : floats ? nir_f2fN(&c->b, def, bits)
+                     : nir_u2fN(&c->b, def, bits);
    return def;
 }
 
@@ -3280,7 +3282,8 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
       nir_def *def = load_sysval(c, sysvals[i].sv);
       if (!def)
          return air_error(c, "interface: %s", sysvals[i].key);
-      c->params[param] = air_val_ssa(c, fit(c, def, t));
+      c->params[param] = air_val_ssa(c, fit(c, def, t, sysvals[i].sv == AIR_SV_POINT_COORD ||
+                                                       sysvals[i].sv == AIR_SV_POSITION_IN_PATCH));
       return true;
    }
 
@@ -3331,7 +3334,7 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
          var->data.location = SYSTEM_VALUE_FRAG_COORD;
          var->data.interpolation = INTERP_MODE_NOPERSPECTIVE;
          nir_def *pos = nir_load_var(&c->b, var);
-         c->params[param] = air_val_ssa(c, fit(c, pos, t));
+         c->params[param] = air_val_ssa(c, fit(c, pos, t, true));
          c->nir->info.fs.origin_upper_left = true;
          c->nir->info.fs.pixel_center_integer = false;
          /* nothing in this path calls nir_shader_gather_info, and nir_to_tgsi emits the
@@ -3640,6 +3643,11 @@ translate_output(struct air_ctx *c, const struct air_md *node, unsigned field,
    }
 
    nir_variable *var = make_io_var(c, nir_var_shader_out, t, location, name);
+   /* the fixed hardware reads these as 32-bit floats whatever the shader computed them in: OpenGL's mediump
+    * gl_PointSize arrives as a half */
+   if ((location == VARYING_SLOT_POS || location == VARYING_SLOT_PSIZ || location == FRAG_RESULT_DEPTH) &&
+       glsl_type_is_16bit(var->type))
+      var->type = glsl_vec_type(air_nir_components(t));
    var->data.index = index;
    var->data.driver_location = c->nir->num_outputs++;
    c->outputs[field].location = location;
@@ -5178,6 +5186,8 @@ emit_return(struct air_ctx *c, const struct air_inst *in)
          if (glsl_type_is_integer(ot) && glsl_get_bit_size(ot) == 32 && d->bit_size < 32 &&
              d->bit_size > 1)
             d = nir_u2u32(&c->b, d);
+         if (glsl_type_is_float(ot) && d->bit_size == 16)
+            d = nir_f2f32(&c->b, d);   /* see translate_output: a position, a point size, a depth */
          nir_store_var(&c->b, c->outputs[i].var, d,
                        BITFIELD_MASK(d->num_components));
       }
@@ -5187,7 +5197,10 @@ emit_return(struct air_ctx *c, const struct air_inst *in)
       return air_error(c, "instruction: a returned value that is not a number");
    if (!c->num_outputs || !c->outputs[0].var)
       return air_error(c, "interface: a returned value with no output");
-   nir_store_var(&c->b, c->outputs[0].var, v->def, BITFIELD_MASK(v->def->num_components));
+   nir_def *only = v->def;
+   if (glsl_type_is_float(c->outputs[0].var->type) && only->bit_size == 16)
+      only = nir_f2f32(&c->b, only);
+   nir_store_var(&c->b, c->outputs[0].var, only, BITFIELD_MASK(only->num_components));
    return true;
 }
 

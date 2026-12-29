@@ -4,6 +4,7 @@
 #include <cerrno>
 #include <cstring>
 #include <random>
+#include <thread>
 
 #include "arcturus-engine/command.hpp"
 #include "arcturus-engine/fake_gpu.hpp"
@@ -250,6 +251,56 @@ TEST(handlers_run_in_commit_order_while_the_gpu_is_behind) {
     CHECK(inOrder);
     auto* p = static_cast<uint8_t*>(b->contents());
     CHECK_EQ(p[4 * 39], 39);
+}
+
+// Whether the GPU still has a buffer to use (Metal's -isComplete and -waitUntilComplete of a resource): from the commit
+// that uses it until the GPU is past it, whoever waits and whether or not the command buffer's handlers have run
+TEST(memory_is_busy_from_the_commit_that_uses_it_until_the_gpu_is_past_it) {
+    Rig r(true, 200);
+    auto used = buffer(r, 4096), other = buffer(r, 4096);
+    CHECK(!used->bo().busy());
+    r.fake->pause();
+    auto cb = r.queue->commandBuffer();
+    cb->fill(*used, 0, 4096, 7);
+    CHECK(!used->bo().busy());      // recorded, not committed
+    cb->commit();
+    CHECK(used->bo().busy());
+    CHECK(!other->bo().busy());
+    used->bo().waitIdle(1000000);   // (out of patience: the GPU is held)
+    CHECK(used->bo().busy());
+    std::thread later([&] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        r.fake->resume();
+    });
+    used->bo().waitIdle(5000000000);
+    CHECK(!used->bo().busy());
+    CHECK_EQ(static_cast<uint8_t*>(used->contents())[4095], 7);
+    later.join();
+    cb->waitUntilCompleted();
+
+    // a commit put off is one all the same, though the GPU has not seen it, and a waiter on another thread wakes for it
+    auto held = r.queue->commandBuffer();
+    held->fill(*used, 0, 4096, 9);
+    held->held();
+    CHECK(used->bo().busy());
+    std::thread commits([&] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        held->commit();
+    });
+    used->bo().waitIdle(5000000000);
+    CHECK(!used->bo().busy());
+    CHECK_EQ(static_cast<uint8_t*>(used->contents())[0], 9);
+    commits.join();
+    held->waitUntilCompleted();
+
+    // one that fails lets go of what it had
+    auto bad = r.queue->commandBuffer();
+    bad->fill(*other, 0, 4096, 1);
+    bad->held();
+    bad->refuse("on purpose");
+    bad->commit();
+    bad->waitUntilCompleted();
+    CHECK(!other->bo().busy());
 }
 
 TEST(command_memory_is_used_again) {
