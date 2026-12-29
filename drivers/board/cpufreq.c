@@ -1139,6 +1139,8 @@ static uint64_t gov_frame_open;                 /* mach_absolute_time() at the s
 static uint64_t gov_frames, gov_frames_late, gov_frame_us, gov_frame_wait_us, gov_frame_had_us;
 /* for gov_by_app: a frame's work lately and its waiting for the memory (app_load.h), of a typical one and of a heavy one */
 static struct hakios_app_load_work gov_frame_did, gov_frame_most;
+static uint64_t gov_frame_began;                /* mach_absolute_time() at the start of the last one */
+static uint32_t gov_frame_pace;                 /* the most the last ones asked for, an eighth less with each: the memory's (gov_memory_khz()) */
 static uint32_t gov_frame_asks;                 /* and the speed the last one asked for, of APP_LOAD_FULL */
 
 /* a typical frame: an eighth of the way to each one; a heavy one: up at once, and an eighth of the way down with each lighter one */
@@ -1224,6 +1226,8 @@ gov_frame_work(perfcontrol_state_t state, perfcontrol_work_interval_instance_t f
 
 		/* (a millisecond at least: begun with less, that was not the work's) */
 		gov_frame_asks = known ? gov_frame_speed(MAX(frame->deadline - now, gov_hint_span / GOV_HINT_MS), &plan) : 0;
+		gov_frame_pace = (uint32_t)gov_frame_heavy(gov_frame_pace, gov_frame_asks);
+		os_atomic_store(&gov_frame_began, now, relaxed);
 		before = hakios_app_load_frame(state, true, gov_frame_asks, known ? now + plan : 0);
 		gov_frame_rows();
 	}
@@ -1275,7 +1279,16 @@ gov_memory_khz(uint32_t d)
 	const uint64_t hint = os_atomic_load(&gov_hint_at, relaxed);
 	uint32_t khz = g->khz[g->load_row];
 
-	if (os_atomic_load(&gov_split, relaxed) != 0 && !gov_app_live && (int)d != gov_small_group && hint != 0 &&
+	if (gov_app_live) {
+		/* (at the looks it would be at the frames' speed by chance: with it low as one began, a film's took a fifth longer) */
+		const uint64_t began = os_atomic_load(&gov_frame_began, relaxed);
+
+		if ((int)d != gov_small_group && began != 0 && mach_absolute_time() - began < gov_hint_span) {
+			khz = MAX(khz, MIN(g->khz[gov_app_row(g, gov_frame_pace)], GOV_FRAME_MEMORY_KHZ));
+		}
+		return khz;
+	}
+	if (os_atomic_load(&gov_split, relaxed) != 0 && (int)d != gov_small_group && hint != 0 &&
 	    mach_absolute_time() - hint < gov_hint_span) {
 		khz = MAX(khz, MIN(g->khz[g->top] / 1000 * os_atomic_load(&gov_frame_need, relaxed), GOV_FRAME_MEMORY_KHZ));
 	}
