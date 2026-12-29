@@ -449,6 +449,7 @@ show_crash_reason(void)
 /* ---- the doorbells, and the mailbox to the always-on processor (board/wifi.c, steps 2 and 7) ------ */
 
 #include "ipc.h"                     /* the mailbox's words and the doorbells' registers */
+#include "ipcc.h"                    /* ... and who hears them */
 
 static struct block aoss = { "mailbox", 0, 0x400 };              /* where: the SoC file's ipc { }, at the start */
 
@@ -456,19 +457,19 @@ static struct block aoss = { "mailbox", 0, 0x400 };              /* where: the S
 
 static struct block ipcc = { "ipcc", 0, 0x1000 };                /* where: the SoC file's ipc { }, at the start */
 
+static struct hakios_ipcc_ring ring = { .name = "the audio DSP", .client = IPCC_LPASS };
 static struct {
-	uint32_t glink, smp2p, aop, said;
+	uint32_t said;
 	uint64_t since;
 } doorbell;
 static bool clear_aop_rings;            /* nobody else listens on this block (no wifi-wcn6750): the AOP's rings are ours to clear */
 
 /*
- * The audio DSP's rings, counted and cleared. Another's ring (the Wi-Fi DSP's, the always-on
- * processor's) is left for whoever listens for it: IPCC names the same one until it is cleared,
- * so the look ends there. With nobody else on the block (no Wi-Fi DSP: the 10 Pro's radio is on
- * PCIe) the always-on processor's rings are cleared here: it rings after each mailbox message,
- * which nobody waits for, and the ring would hold the doorbells' interrupt high for good (Linux's
- * IPCC handler clears every ring).
+ * The audio DSP's rings, counted and cleared, on a phone whose doorbells' interrupt is not taken (board/ipcc.c).
+ * Another's ring (the Wi-Fi DSP's, the always-on processor's) is left for whoever listens for it: IPCC names the same
+ * one until it is cleared, so the look ends there. With nobody else on the block (no Wi-Fi DSP: the 10 Pro's radio is
+ * on PCIe) the always-on processor's rings are cleared here: it rings after each mailbox message, which nobody waits
+ * for, and the ring would hold the doorbells' interrupt high for good (Linux's IPCC handler clears every ring).
  */
 /* (kern.hakios.adsp_wakes, below: the first ring after the sleep's mark, and the last message to the AOP before it) */
 static volatile uint32_t adsp_ring_armed;                /* 1 + the note's index */
@@ -477,33 +478,42 @@ static uint32_t adsp_ring_log[ADSP_RING_LOG][2];         /* by the note's index:
 static uint64_t adsp_ring_marked_at, adsp_aop_sent_at;
 static char adsp_aop_sent[48];
 
+/* Whoever rings, from the doorbells' interrupt (board/ipcc.c) or from the look below */
+void hakios_adsp_note_ring(uint32_t who);
+void
+hakios_adsp_note_ring(uint32_t who)
+{
+	uint32_t armed = adsp_ring_armed;
+
+	if (armed != 0 && os_atomic_cmpxchg(&adsp_ring_armed, armed, 0u, relaxed)) {
+		uint64_t ns;
+
+		absolutetime_to_nanoseconds(mach_absolute_time() - adsp_ring_marked_at, &ns);
+		adsp_ring_log[(armed - 1) % ADSP_RING_LOG][0] = who;
+		adsp_ring_log[(armed - 1) % ADSP_RING_LOG][1] = (uint32_t)(ns / NSEC_PER_MSEC);
+	}
+}
+
 static void
 doorbells(void)
 {
-	for (unsigned i = 0; i < 8; i++) {
+	for (unsigned i = 0; i < 8 && !hakios_ipcc_taken(); i++) {
 		uint32_t who = rd(ipcc.base + IPCC_RECEIVED);
 
-		uint32_t armed = adsp_ring_armed;
-
-		if (who != IPCC_NOBODY && armed != 0 && os_atomic_cmpxchg(&adsp_ring_armed, armed, 0u, relaxed)) {
-			uint64_t ns;
-
-			absolutetime_to_nanoseconds(mach_absolute_time() - adsp_ring_marked_at, &ns);
-			adsp_ring_log[(armed - 1) % ADSP_RING_LOG][0] = who;
-			adsp_ring_log[(armed - 1) % ADSP_RING_LOG][1] = (uint32_t)(ns / NSEC_PER_MSEC);
+		if (who != IPCC_NOBODY) {
+			hakios_adsp_note_ring(who);
 		}
 
 		if (who != IPCC_NOBODY && who >> 16 == IPCC_AOP && clear_aop_rings) {
 			wr(ipcc.base + IPCC_CLEAR, who);
-			doorbell.aop++;
 			continue;
 		}
 		if (who == IPCC_NOBODY || who >> 16 != IPCC_LPASS) {
 			return;
 		}
 		wr(ipcc.base + IPCC_CLEAR, who);
-		doorbell.glink += (who & 0xffff) == IPCC_GLINK;
-		doorbell.smp2p += (who & 0xffff) == IPCC_SMP2P;
+		ring.glink += (who & 0xffff) == IPCC_GLINK;
+		ring.smp2p += (who & 0xffff) == IPCC_SMP2P;
 		if (doorbell.said < 24) {
 			uint64_t now = now_us() - doorbell.since;
 
@@ -1287,6 +1297,9 @@ dsp_shutdown(const char *why)
 	wr(ipcc.base + IPCC_DISABLE, IPCC_LPASS << 16 | IPCC_SMP2P);
 	wr(ipcc.base + IPCC_DISABLE, IPCC_LPASS << 16 | IPCC_GLINK);   /* (both of the two step 7 listened for) */
 	doorbells();
+	if (!leaving) {
+		hakios_ipcc_unlisten(&ring);
+	}
 	dsp_started = false;
 	mailbox_send("{class: image, res: load_state, name: adsp, val: off}");
 	if (rails_asked) {
@@ -1576,12 +1589,14 @@ step_start(void)
 	announce("listen for the audio DSP's doorbells, ask RPMh for its rails, tell the always-on processor that its image is "
 	    "loaded, and ask TrustZone to authenticate the image and let the DSP out of reset");
 	need(&ipcc);
-	for (unsigned i = 0; i < 8 && (rang = rd(ipcc.base + IPCC_RECEIVED)) != IPCC_NOBODY && rang >> 16 == IPCC_LPASS; i++) {
+	for (unsigned i = 0; i < 8 && !hakios_ipcc_taken() && (rang = rd(ipcc.base + IPCC_RECEIVED)) != IPCC_NOBODY &&
+	    rang >> 16 == IPCC_LPASS; i++) {
 		put(&ipcc, "heard", IPCC_CLEAR, rang);
 	}
+	bzero(&doorbell, sizeof(doorbell));
+	hakios_ipcc_listen(&ring);
 	put(&ipcc, "listened for", IPCC_ENABLE, IPCC_LPASS << 16 | IPCC_SMP2P);
 	put(&ipcc, "listened for", IPCC_ENABLE, IPCC_LPASS << 16 | IPCC_GLINK);
-	bzero(&doorbell, sizeof(doorbell));
 	lck_mtx_lock(&dsp_lock);
 	if (!rails(384)) {
 		lck_mtx_unlock(&dsp_lock);
@@ -1618,7 +1633,7 @@ step_start(void)
 			break;
 		}
 		doorbells();
-		spoke = spoke || doorbell.glink + doorbell.smp2p != 0;
+		spoke = spoke || ring.glink + ring.smp2p != 0;
 		if (dsp_words(&words) && (!have || memcmp(&words, &last, sizeof(words)) != 0)) {
 			char when[64];
 
@@ -1657,7 +1672,7 @@ step_start(void)
 		sleep_us(200);
 	}
 	printf("adsp: %u: the watch is over after %llu ms; its doorbells heard: GLINK %u, SMP2P %u\n", step,
-	    (now_us() - started) / 1000, doorbell.glink, doorbell.smp2p);
+	    (now_us() - started) / 1000, ring.glink, ring.smp2p);
 	show_partition();
 	if (our_item != 0 && smem_peek(our_item, &words, sizeof(words))) {
 		show_words("our item (429) now", &words);
@@ -2688,6 +2703,7 @@ qrtr_lookup(struct hakios_qrtr_port *port, uint32_t service, uint32_t version, u
 		}
 	}
 	lck_mtx_unlock(&qrtr_lock);
+	hakios_ipcc_kick(&ring);        /* (the link's thread tells it of the services that are there: qrtr_fresh()) */
 	return error;
 }
 
@@ -3963,37 +3979,9 @@ battmgr_stop(void)
 	}
 }
 
-/* ---- the doorbells' interrupt (adsp { } interrupt) --------------------------------------------------- */
-
-/*
- * The IPCC block of the DSP's doorbells interrupts the processors (the 10 Pro's qcom,ipcc@ed18000: interrupts <0 0xe5 4>,
- * SPI 229, level) for as long as a signal it listens for (IPCC_ENABLE: the DSP's GLINK and SMP2P) is uncleared. With
- * adsp { } interrupt the handler masks the line and wakes the link's thread; the thread clears what rang (doorbells())
- * and unmasks it. So the thread sleeps until the DSP says something instead of looking every millisecond. A wait also
- * ends by itself after LINK_NET_MS, as a net: work that such a wait finds is counted, a ring the line did not bring. A
- * ring of another processor's that stays uncleared (nobody here clears it, so the line would not go low) keeps the
- * line masked and the thread looking every millisecond while it is there. More than LINK_IRQ_STORM interrupts in a
- * second give the line up for this boot. adsp_irq=0: never taken (the millisecond look).
- */
-#define LINK_NET_MS             100
-#define LINK_NET_OFF_MS         1000
-#define LINK_IRQ_STORM          5000
-
-extern kern_return_t gic_v3_spi_attach(uint32_t intid, bool edge, void (*handler)(void *, uint32_t), void *context);
-extern void gic_v3_spi_mask(uint32_t intid);
-extern void gic_v3_spi_unmask(uint32_t intid);
-extern void gic_v3_spi_detach(uint32_t intid);
-extern void hakios_sleep_wake_source(uint32_t intid) __attribute__((weak));     /* psci_idle.c */
+/* ---- what wakes the link's thread (the doorbells' interrupt: board/ipcc.c) ------------------------------ */
 
 static volatile bool link_wanted, link_runs;
-
-static struct {
-	uint32_t intid;                 /* the board's; 0: none */
-	bool attached, given_up, foreign_now;
-	volatile uint32_t on, rang;
-	uint32_t count, period_count, by_line, by_net, net_found, foreign;
-	uint64_t period, second;
-} link_irq;
 
 /*
  * What the DSP sends, by channel, and what came first after a doorbell with the screen off: a dark wake by the DSP
@@ -4102,143 +4090,12 @@ SYSCTL_DECL(_kern_hakios);
 SYSCTL_PROC(_kern_hakios, OID_AUTO, adsp_rx, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, sysctl_adsp_rx, "A",
     "what the audio DSP sent, by channel, and what came first after a doorbell with the screen off (a DSP wake)");
 
-/* In interrupt context. */
-static void
-link_irq_arrived(__unused void *context, uint32_t intid)
-{
-	uint64_t now = mach_absolute_time();
-
-	gic_v3_spi_mask(intid);
-	link_irq.count++;
-	if (now - link_irq.period >= link_irq.second) {
-		link_irq.period = now;
-		link_irq.period_count = 0;
-	}
-	if (++link_irq.period_count > LINK_IRQ_STORM) {
-		__atomic_store_n(&link_irq.on, 0, __ATOMIC_RELEASE);      /* (left masked; the thread says so) */
-	}
-	__atomic_store_n(&link_irq.rang, 1, __ATOMIC_RELEASE);
-	thread_wakeup((event_t)&link_irq.rang);
-}
-
-static void
-link_irq_start(void)
-{
-	uint32_t wanted = 1;
-
-	if (link_irq.intid == 0 || link_irq.attached || link_irq.given_up) {
-		return;
-	}
-	PE_parse_boot_argn("adsp_irq", &wanted, sizeof(wanted));
-	if (wanted == 0) {
-		tell("adsp: link: the doorbells' interrupt is not used (adsp_irq=0): the link's thread looks every millisecond\n");
-		return;
-	}
-	nanoseconds_to_absolutetime(NSEC_PER_SEC, &link_irq.second);
-	link_irq.foreign_now = false;
-	__atomic_store_n(&link_irq.rang, 0, __ATOMIC_RELAXED);
-	__atomic_store_n(&link_irq.on, 1, __ATOMIC_RELEASE);
-	/* (attaching enables the line: a ring already there comes at once, and only wakes the thread) */
-	if (gic_v3_spi_attach(link_irq.intid, false, link_irq_arrived, NULL) != KERN_SUCCESS) {
-		__atomic_store_n(&link_irq.on, 0, __ATOMIC_RELEASE);
-		tell("adsp: link: THE DOORBELLS' INTERRUPT (GIC %u) CANNOT BE TAKEN: the link's thread looks every millisecond\n",
-		    link_irq.intid);
-		return;
-	}
-	link_irq.attached = true;
-	tell("adsp: link: the doorbells' interrupt (GIC %u, level) wakes the link's thread; a net every %u ms\n", link_irq.intid,
-	    LINK_NET_MS);
-	/*
-	 * And the system while it sleeps (COMMON-PORT.md "System sleep", step 3): the battery manager's notices (a charger
-	 * plugged in or pulled out) ring these doorbells. Its handler runs once the sleep is over (a dark wake), the link's
-	 * thread reads the notice, the battery manager's round tells battery.c, and a charger plugged in lights the display.
-	 */
-	if (hakios_sleep_wake_source != NULL) {
-		hakios_sleep_wake_source(link_irq.intid);
-	}
-}
-
 /* The doorbells' interrupt while it wakes the system (GenericARMPE.cpp names such a wake); 0: none. */
 uint32_t hakios_adsp_wake_intid(void);
 uint32_t
 hakios_adsp_wake_intid(void)
 {
-	return link_irq.attached ? link_irq.intid : 0;
-}
-
-static void
-link_irq_stop(void)
-{
-	if (link_irq.attached) {
-		gic_v3_spi_detach(link_irq.intid);
-		link_irq.attached = false;
-		tell("adsp: link: the doorbells' interrupt: %u taken; waits ended by it %u, by the net %u (of those %u found work); "
-		    "another's ring left uncleared %u times; the always-on processor's rings cleared %u\n", link_irq.count,
-		    link_irq.by_line, link_irq.by_net, link_irq.net_found, link_irq.foreign, doorbell.aop);
-	}
-	__atomic_store_n(&link_irq.on, 0, __ATOMIC_RELEASE);
-}
-
-/* Until the DSP may have said something. True if a ring (or the millisecond look) ended it, false if the net did. */
-static bool
-link_wait(void)
-{
-	bool off;
-
-	if (!link_irq.attached || !__atomic_load_n(&link_irq.on, __ATOMIC_ACQUIRE) || link_irq.foreign_now) {
-		sleep_us(1000);
-		return true;
-	}
-	off = hakios_screen_off != NULL && hakios_screen_off();
-	if (off && hakios_assert_wait_net != NULL) {
-		(void)hakios_assert_wait_net((event_t)&link_irq.rang, LINK_NET_OFF_MS);
-	} else {
-		assert_wait_timeout((event_t)&link_irq.rang, THREAD_UNINT, off ? LINK_NET_OFF_MS : LINK_NET_MS, NSEC_PER_MSEC);
-	}
-	if (__atomic_exchange_n(&link_irq.rang, 0, __ATOMIC_ACQUIRE) != 0 || !link_wanted) {
-		clear_wait(current_thread(), THREAD_AWAKENED);
-		link_irq.by_line++;
-		return true;
-	}
-	(void)thread_block(THREAD_CONTINUE_NULL);
-	if (__atomic_exchange_n(&link_irq.rang, 0, __ATOMIC_ACQUIRE) != 0) {
-		link_irq.by_line++;
-		return true;
-	}
-	link_irq.by_net++;
-	return false;
-}
-
-/* After doorbells(): the line on again, unless a ring that is not the audio DSP's is left (it would hold the line high). */
-static void
-link_irq_rearm(void)
-{
-	uint32_t who;
-
-	if (!link_irq.attached) {
-		return;
-	}
-	if (!__atomic_load_n(&link_irq.on, __ATOMIC_ACQUIRE)) {
-		if (!link_irq.given_up) {
-			link_irq.given_up = true;
-			tell("adsp: link: MORE THAN %u DOORBELL INTERRUPTS IN A SECOND: the line is given up for this boot; the link's "
-			    "thread looks every millisecond\n", LINK_IRQ_STORM);
-		}
-		return;
-	}
-	who = rd(ipcc.base + IPCC_RECEIVED);
-	/* (a ring of the DSP's, or the always-on processor's we clear, since doorbells(): the line brings it again at once) */
-	if (who != IPCC_NOBODY && who >> 16 != IPCC_LPASS && !(who >> 16 == IPCC_AOP && clear_aop_rings)) {
-		if (!link_irq.foreign_now && link_irq.foreign < 4) {
-			tell("adsp: link: a ring of another processor's is left uncleared (%#x): the line stays masked and the link's "
-			    "thread looks every millisecond while it is there\n", who);
-		}
-		link_irq.foreign++;
-		link_irq.foreign_now = true;
-		return;
-	}
-	link_irq.foreign_now = false;
-	gic_v3_spi_unmask(link_irq.intid);
+	return hakios_ipcc_intid();
 }
 
 /* ---- the link's thread ----------------------------------------------------------------------------- */
@@ -4254,11 +4111,10 @@ link_thread(__unused void *parameter, __unused wait_result_t result)
 	bzero(&last, sizeof(last));
 	dsp_words(&last);
 	while (link_wanted) {
-		bool rung = link_wait(), found = false;
+		bool rung = hakios_ipcc_wait(&ring, 0), found = false;
 		bool off_ring = rung && hakios_screen_off != NULL && hakios_screen_off();
 
 		doorbells();
-		link_irq_rearm();
 		if (dsp_words(&words) && memcmp(&words, &last, sizeof(words)) != 0) {
 			last = words;
 			found = true;
@@ -4349,7 +4205,7 @@ link_thread(__unused void *parameter, __unused wait_result_t result)
 			kfree_data(packet, sizeof(*packet) + packet->length);
 		}
 		if (!rung && found) {
-			link_irq.net_found++;
+			ring.net_found++;
 		}
 		if (off_ring) {
 			adsp_rx_empty_off++;
@@ -4369,16 +4225,13 @@ link_stop(void)
 
 	if (link_runs) {
 		link_wanted = false;
-		thread_wakeup((event_t)&link_irq.rang);
+		hakios_ipcc_kick(&ring);
 		for (unsigned ms = 0; ms < 2000 && link_runs; ms++) {
 			sleep_ms(1);
 		}
-		if (!link_runs) {
-			link_irq_stop();
-		}
 		printf("adsp: link: %s; GLINK said %u and heard %u messages, QRTR sent %u and received %u datagrams, APR %u and %u "
 		    "packets; its doorbells heard: GLINK %u, SMP2P %u\n", link_runs ? "THE THREAD DOES NOT END" : "down", glink.said,
-		    glink.heard, qrtr_out, qrtr_in, apr_out, apr_in, doorbell.glink, doorbell.smp2p);
+		    glink.heard, qrtr_out, qrtr_in, apr_out, apr_in, ring.glink, ring.smp2p);
 	}
 	lck_mtx_lock(&glink_lock);
 	glink.up = false;
@@ -4477,10 +4330,8 @@ step_link(void)
 	glink_say(GLINK_VERSION, GLINK_VERSION_1, glink.features, NULL, 0);
 	lck_mtx_unlock(&glink_lock);
 	link_wanted = link_runs = true;
-	link_irq_start();
 	if (kernel_thread_start(link_thread, NULL, &thread) != KERN_SUCCESS) {
 		link_wanted = link_runs = false;
-		link_irq_stop();
 		printf("adsp: %u: no thread\n", step);
 		return false;
 	}
@@ -4799,7 +4650,6 @@ hakios_adsp_init(void)
 	if (gpr) {
 		glink.channel[CHANNEL_APR].name = "adsp_apps";  /* (dt: qcom,gpr under qcom,glink, intents 20 x 512) */
 	}
-	link_irq.intid = board->adsp.interrupt;
 	batt_shift = board->adsp.battery_linux_numbers ? 0 : 1;
 	current_positive_discharging = board->adsp.current_positive_discharging;
 	pack_uah = board->adsp.pack_uah;

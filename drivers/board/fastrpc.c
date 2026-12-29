@@ -35,6 +35,7 @@
 #include <kern/clock.h>
 #include <kern/kalloc.h>
 #include <kern/locks.h>
+#include <kern/sched_prim.h>
 #include <kern/thread.h>
 #include <libkern/libkern.h>
 #include <mach/vm_param.h>
@@ -56,6 +57,7 @@ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern uint64_t kvtophys(vm_offset_t va);
 extern lck_mtx_t hakios_smmu_lock;
 extern void loader_log_putc(char c);
+extern wait_result_t hakios_assert_wait_net(event_t event, uint32_t ms) __attribute__((weak));   /* psci_idle.c */
 
 static LCK_GRP_DECLARE(frpc_lock_group, "hakios-fastrpc");
 static LCK_MTX_DECLARE(tell_lock, &frpc_lock_group);
@@ -426,6 +428,7 @@ hakios_fastrpc_input(const uint8_t *data, uint32_t length)
 		frpc.answers++;
 		__asm__ volatile ("dmb ish" ::: "memory");
 		frpc.answered = true;
+		thread_wakeup((event_t)&frpc.answered);
 	} else if (frpc.strays++ < 8) {
 		tell("fastrpc: an answer for context %#llx (value %d) while %#llx is outstanding\n", context, value, frpc.context);
 	}
@@ -494,16 +497,23 @@ frpc_call(uint32_t handle, uint32_t scalars, struct frpc_arg *args, bool kernel,
 		return error;
 	}
 	frpc.sent++;
-	for (uint32_t waited = 0; !frpc.answered; waited++) {
+	/* (the listener's call is answered when the DSP wants a file, which may be never: no looking. The second is for a link gone) */
+	while (!frpc.answered) {
 		if (!frpc.wanted || !frpc_ops->open()) {
 			return ECANCELED;
 		}
-		if (waited < 50) {
-			delay_for_interval(100, NSEC_PER_USEC);
+		if (hakios_assert_wait_net != NULL) {
+			(void)hakios_assert_wait_net((event_t)&frpc.answered, 1000);
 		} else {
-			sleep_ms(1);
+			assert_wait_timeout((event_t)&frpc.answered, THREAD_UNINT, 1000, NSEC_PER_MSEC);
+		}
+		if (frpc.answered || !frpc.wanted) {
+			clear_wait(current_thread(), THREAD_AWAKENED);
+		} else {
+			(void)thread_block(THREAD_CONTINUE_NULL);
 		}
 	}
+	__asm__ volatile ("dmb ish" ::: "memory");
 	flush(pool, at);
 	for (uint32_t i = SCALARS_IN(scalars); i < n; i++) {
 		uint64_t *remote = (uint64_t *)(base + 16 * i);
@@ -1250,6 +1260,7 @@ void
 hakios_fastrpc_dsp_down(void)
 {
 	frpc.wanted = false;
+	thread_wakeup((event_t)&frpc.answered);
 	for (unsigned ms = 0; ms < 2000 && frpc.runs; ms += 10) {
 		sleep_ms(10);
 	}

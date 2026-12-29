@@ -32,6 +32,8 @@ F:	drivers/board/tfa.c
 F:	drivers/board/mic.c
 F:	drivers/board/guard.c
 F:	drivers/board/adsp.c
+F:	drivers/board/ipcc.c
+F:	drivers/board/ipcc.h
 F:	components/audio/
 F:	include/board/audio.h
 T:	workbench/audio_device_test.c
@@ -371,6 +373,7 @@ T:	workbench/cmd_db_test.c
 T:	workbench/smem_test.c
 T:	workbench/mdt_test.c
 T:	workbench/ipc_test.c
+T:	workbench/ipcc_test.c
 T:	workbench/glink_queue_test.c
 T:	workbench/qrtr_frame_test.c
 T:	workbench/qmi/run.sh

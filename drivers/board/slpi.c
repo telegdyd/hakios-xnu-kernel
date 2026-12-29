@@ -50,6 +50,7 @@
 #include "smem.h"
 #include "smp2p.h"
 #include "ipc.h"
+#include "ipcc.h"
 #include "mdt.h"
 #include "glink_queue.h"
 #include "qrtr_frame.h"
@@ -305,23 +306,22 @@ show_crash_reason(void)
 	}
 }
 
-static struct {
-	uint32_t glink, smp2p;
-} doorbell;
+static struct hakios_ipcc_ring ring = { .name = "the sensor DSP" };
 
+/* (on a phone whose doorbells' interrupt is not taken: board/ipcc.c) */
 static void
 doorbells(void)
 {
 	need_ipcc();
-	for (unsigned i = 0; i < 8; i++) {
+	for (unsigned i = 0; i < 8 && !hakios_ipcc_taken(); i++) {
 		uint32_t who = rd(ipcc_base + IPCC_RECEIVED);
 
 		if (who == IPCC_NOBODY || who >> 16 != cfg.ipcc_client) {
 			return;
 		}
 		wr(ipcc_base + IPCC_CLEAR, who);
-		doorbell.glink += (who & 0xffff) == IPCC_GLINK;
-		doorbell.smp2p += (who & 0xffff) == IPCC_SMP2P;
+		ring.glink += (who & 0xffff) == IPCC_GLINK;
+		ring.smp2p += (who & 0xffff) == IPCC_SMP2P;
 	}
 }
 
@@ -591,6 +591,9 @@ dsp_shutdown(const char *why)
 	wr(ipcc_base + IPCC_DISABLE, cfg.ipcc_client << 16 | IPCC_SMP2P);
 	wr(ipcc_base + IPCC_DISABLE, cfg.ipcc_client << 16 | IPCC_GLINK);
 	doorbells();
+	if (!leaving) {
+		hakios_ipcc_unlisten(&ring);
+	}
 	dsp_started = false;
 	if (!leaving) {
 		hakios_adsp_mailbox_send("{class: image, res: load_state, name: slpi, val: off}");
@@ -883,9 +886,10 @@ step_start(void)
 	bzero(&last, sizeof(last));
 	have = dsp_words(&last);
 	need_ipcc();
+	ring.client = cfg.ipcc_client;
+	hakios_ipcc_listen(&ring);
 	wr(ipcc_base + IPCC_ENABLE, cfg.ipcc_client << 16 | IPCC_SMP2P);
 	wr(ipcc_base + IPCC_ENABLE, cfg.ipcc_client << 16 | IPCC_GLINK);
-	bzero(&doorbell, sizeof(doorbell));
 	lck_mtx_lock(&dsp_lock);
 	if (!hakios_lpass_rails_vote(true)) {
 		lck_mtx_unlock(&dsp_lock);
@@ -955,7 +959,7 @@ step_start(void)
 	}
 	if (!ready && !fatal) {
 		tell("slpi: 7: timeout waiting for READY (state %#x, glink_db=%u smp2p_db=%u)\n",
-		    state, doorbell.glink, doorbell.smp2p);
+		    state, ring.glink, ring.smp2p);
 	}
 	return ready && !fatal;
 }
@@ -1822,7 +1826,7 @@ sysctl_slpi_status SYSCTL_HANDLER_ARGS
 	    "intents=%u fastrpc_rx=%u glink_bells=%u smp2p_bells=%u "
 	    "frpc_tx=%u frpc_done=%u alloc_wait=%u ack_wait=%u ctrl_full=%u",
 	    dsp_started, state, awake, link_runs, c->open, c->tx_pkts, c->done_cnt, c->rx_pkts,
-	    c->their_count, gl.ch[CH_FASTRPC].rx_pkts, doorbell.glink, doorbell.smp2p,
+	    c->their_count, gl.ch[CH_FASTRPC].rx_pkts, ring.glink, ring.smp2p,
 	    gl.ch[CH_FASTRPC].tx_pkts, gl.ch[CH_FASTRPC].done_cnt, gl.alloc_wait, gl.ack_wait, gl.ctrl_full);
 	lck_mtx_unlock(&glink_lock);
 	return SYSCTL_OUT(req, line, strlen(line) + 1);
@@ -1835,14 +1839,17 @@ SYSCTL_PROC(_kern_hakios, OID_AUTO, slpi_status, CTLTYPE_STRING | CTLFLAG_RD | C
 static void
 link_thread(__unused void *param, __unused wait_result_t wr)
 {
-	uint32_t idle_ticks = 0;
+	bool left = false;
 
 	while (link_wanted) {
-		bool busy = false;
+		bool rung = hakios_ipcc_wait(&ring, left ? 1 : 0), busy = false;
 
 		doorbells();
 		lck_mtx_lock(&glink_lock);
 		glink_pump_rx(true);
+		/* (what is not read yet, no room for its answer or more than one look takes: read soon, without a ring) */
+		left = gl.up && glink_queue_unread(smem_word(gl.desc + GLINK_THEIR_HEAD), smem_word(gl.desc + GLINK_THEIR_TAIL),
+		    gl.theirs_size) != 0;
 		lck_mtx_unlock(&glink_lock);
 		for (unsigned c = 0; c < CH_COUNT; c++) {
 			for (;;) {
@@ -1869,14 +1876,7 @@ link_thread(__unused void *param, __unused wait_result_t wr)
 				kfree_data(p, sizeof(*p) + p->len);
 			}
 		}
-		if (busy) {
-			idle_ticks = 0;
-		} else if (idle_ticks < 200) {
-			idle_ticks++;
-			delay_for_interval(100, NSEC_PER_USEC);
-		} else {
-			sleep_ms(1);
-		}
+		ring.net_found += !rung && busy;
 	}
 	link_runs = false;
 	thread_terminate(current_thread());
@@ -1889,6 +1889,7 @@ link_stop(void)
 		return;
 	}
 	link_wanted = false;
+	hakios_ipcc_kick(&ring);
 	for (unsigned ms = 0; ms < 2000 && link_runs; ms++) {
 		sleep_ms(1);
 	}

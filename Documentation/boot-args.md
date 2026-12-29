@@ -316,7 +316,6 @@ beside the code, so the file named in each heading has the full explanation.
 | --- | --- |
 | `adsp` | Once everything is up with adsp=1, the sound's path takes over (board/sound.c, boot-arg sound=N): hakios_adsp_apr() is how it speaks to the audio services (any service, port and token; what nobody waits for goes to its handler of events), and it is stopped before the DSP is. |
 | `adsp_apr_wait` | adsp_apr_wait=N: for how many seconds (default 10) the core service is asked whether the audio services are up |
-| `adsp_irq` | adsp_irq=0: never taken (the millisecond look). |
 | `adsp_listen` | adsp_listen=N: for how many seconds (default 3) the services the DSP tells of are written down |
 | `adsp_new` | More boot-args: adsp_new=K (steps K on have not been seen to work, and wait adsp_pause=MS after each announcement, default 2200: what the loader needs to note the end of the log), adsp_wait=S (how long step 7 watches for "up", default 10), adsp_keep=1, adsp_again=1, adsp_return=1 (back to the loader… |
 | `adsp_pause` | More boot-args: adsp_new=K (steps K on have not been seen to work, and wait adsp_pause=MS after each announcement, default 2200: what the loader needs to note the end of the log), adsp_wait=S (how long step 7 watches for "up", default 10), adsp_keep=1, adsp_again=1, adsp_return=1 (back to the loader… |
@@ -387,6 +386,12 @@ beside the code, so the file named in each heading has the full explanation.
 | `haptic_effect` | and one short effect played (haptic_effect=N, default 1: Android's effect 0) |
 | `haptic_settle` | haptic_settle=N: how much of Darwin's waveform, in frames at 48 kHz, is heard before a tap starts (its loudness says the tap's gain); 256 (5.3 ms of waveform) unless said. 0: by the clock only, SETTLE_US after the waveform's first write. |
 | `haptic_tap_gain` | haptic_tap_gain=N with 5: every tap at this one gain (1..0x80, Android's; more is taken as 0x80), whatever Darwin's loudness, and as the shortest of Android's short waveforms (1..10, by their lengths in the file), started as soon as Darwin's waveform is heard. 0, the default: taps as above. |
+
+### `bsd/dev/board/ipcc.c`
+
+| Argument | What the source says |
+| --- | --- |
+| `adsp_irq` | adsp_irq=0: the interrupt is not taken, and every driver looks every millisecond. |
 
 ### `bsd/dev/board/mic.c`
 

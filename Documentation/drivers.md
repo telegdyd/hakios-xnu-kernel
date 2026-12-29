@@ -119,6 +119,7 @@ side to see it by.
 | File | Part | Feature / boot argument | Portability |
 | --- | --- | --- | --- |
 | `bsd/dev/board/adsp.c` | The audio DSP: started, and spoken to. Also carries the battery manager. | `adsp`, `adsp { }` / `adsp=1` | phone: the firmware directory, memory size and the gauge's units are data (`adsp { }`); the DSP's own addresses are the 7-series' |
+| `bsd/dev/board/ipcc.c` | The doorbells the audio DSP, the modem and the sensor DSP ring us through: one interrupt, which wakes the thread of the one that rang (`kern.hakios.ipcc`). | with `adsp { }` `interrupt` / `adsp_irq=0` off | the block and its interrupt are data (`ipc { }`, `adsp { }`); without an interrupt each link looks every millisecond |
 | `bsd/dev/board/slpi.c` | Starts the dedicated sensor processor and carries SSC and FastRPC over GLINK. `kern.hakios.slpi_status` shows SMP2P state and transport counters. | `sensors-slpi` / `slpi=1 sensors=1` | SM8450. The reserved memory, processor identifiers and FastRPC mapping come from `slpi { }`. |
 | `bsd/dev/board/ssc.c`, `board/fastrpc.c` | Qualcomm's sensor hub (SSC) on the audio DSP or SLPI. FastRPC serves the registry. The hub can provide the accelerometer, gyroscope, magnetometer, light and proximity sensor, steps and the pick-up gesture, for backboardd (`sys/board/motion.h`). | `adsp=1 sensors=1` or `slpi=1 sensors=1` | `kern.hakios.ssc_status` shows discovery, requests and retries. |
 | `bsd/dev/board/audio.c` | `/dev/hakios-audio`: what Darwin plays, to whichever sink is there. | — | any |
@@ -230,6 +231,7 @@ says what each test covers and what it leaves out.
 | `board/board.c` | `board_test.c` | (none: the generated tables) |
 | `board/backlight.c` | `backlight_driver_test.c` | the DSI controller and the display's clocks |
 | `board/thermal.c` | `thermal_driver_test.c` | two TSENS controllers, three frequency domains |
+| `board/ipcc.c` | `ipcc_test.c` | the doorbells' block and its level interrupt |
 | `board/bcl.c` | `bcl_driver_test.c` | the PMIC arbiter, two monitors and their interrupts |
 | `board/cpufreq.c` | `cpufreq_driver_test.c` | the frequency block's tables |
 | `board/app_load.c` | `app_load_test.c` | the scheduler's switches, a clock of the test's own |

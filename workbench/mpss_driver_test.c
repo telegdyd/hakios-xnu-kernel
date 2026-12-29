@@ -95,6 +95,11 @@ void hakios_ipa_data_stop(bool leaving __unused) { }
 bool hakios_board_has(uint64_t feature __unused) { return true; }
 const struct hakios_board *hakios_board(void) { return NULL; }      /* (an SM8450 asks it for its places: none here) */
 void loader_return(void) { }
+/* (the doorbells' interrupt, board/ipcc.c: no board here to name one, so never taken) */
+kern_return_t gic_v3_spi_attach(uint32_t intid __unused, bool edge __unused, void (*handler)(void *, uint32_t) __unused,
+    void *context __unused) { return KERN_FAILURE; }
+void gic_v3_spi_mask(uint32_t intid __unused) { }
+void gic_v3_spi_detach(uint32_t intid __unused) { }
 
 static char *
 host_strnstr(const char *s, const char *find, size_t slen)
@@ -121,6 +126,7 @@ host_strnstr(const char *s, const char *find, size_t slen)
 #define KERNEL 1
 #define HAKIOS_MMIO_TEST 1
 #include "board/nas.c"
+#include "board/ipcc.c"
 #define get mpss_get
 #include "board/mpss.c"
 

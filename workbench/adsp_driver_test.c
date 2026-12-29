@@ -121,6 +121,7 @@ void gic_v3_spi_detach(uint32_t intid __unused) { }
 #define KERNEL 1
 #define HAKIOS_MMIO_TEST 1
 #include "board/board.c"
+#include "board/ipcc.c"
 #define get adsp_get
 #include "board/adsp.c"
 #undef get

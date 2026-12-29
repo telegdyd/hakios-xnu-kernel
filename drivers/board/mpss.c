@@ -653,60 +653,38 @@ show_crash_reason(void)
 
 /* ---- the doorbells, and the mailbox to the always-on processor (board/wifi.c, steps 2 and 7) ------ */
 
-#define QMP_MAGIC               0x00
-#define QMP_MAGIC_VALUE         0x4d41494c
-#define QMP_VERSION             0x04
-#define QMP_THEIR_LINK          0x0c
-#define QMP_THEIR_LINK_ACK      0x10
-#define QMP_THEIR_CHANNEL       0x14
-#define QMP_THEIR_CHANNEL_ACK   0x18
-#define QMP_OUR_LINK            0x24
-#define QMP_OUR_LINK_ACK        0x28
-#define QMP_OUR_CHANNEL         0x2c
-#define QMP_OUR_CHANNEL_ACK     0x30
-#define QMP_OUR_BOX_SIZE        0x34
-#define QMP_OUR_BOX             0x38
-#define QMP_UP                  0x0000ffffu
-#define QMP_DOWN                0xffff0000u
-#define QMP_MESSAGE             64
+#include "ipc.h"                     /* the mailbox's words and the doorbells' registers */
+#include "ipcc.h"                    /* ... and who hears them */
 
 static struct block aoss = { "mailbox", 0x0c300000, 0x400 };
 
-#define IPCC_SEND               0x0c
-#define IPCC_RECEIVED           0x10
-#define IPCC_ENABLE             0x14
-#define IPCC_DISABLE            0x18
-#define IPCC_CLEAR              0x1c
-#define IPCC_NOBODY             0xffffffffu
-#define IPCC_AOP                0u
-#define IPCC_MPSS              2u              /* dt: mboxes of qcom,smp2p-modem and qcom,glink/modem */
-#define IPCC_GLINK              0u
-#define IPCC_SMP2P              2u
+#define IPCC_MPSS               2u              /* dt: mboxes of qcom,smp2p-modem and qcom,glink/modem */
 
 static struct block ipcc = { "ipcc", 0x00408000, 0x1000 };
 
+static struct hakios_ipcc_ring ring = { .name = "the modem", .client = IPCC_MPSS };
 static struct {
-	uint32_t glink, smp2p, said;
+	uint32_t said;
 	uint64_t since;
 } doorbell;
 
 /*
- * The modem's rings, counted and cleared. Another's ring (the Wi-Fi DSP's, the always-on
- * processor's) is left for whoever listens for it: IPCC names the same one until it is cleared,
- * so the look ends there.
+ * The modem's rings, counted and cleared, on a phone whose doorbells' interrupt is not taken (board/ipcc.c).
+ * Another's ring (the Wi-Fi DSP's, the always-on processor's) is left for whoever listens for it: IPCC names the same
+ * one until it is cleared, so the look ends there.
  */
 static void
 doorbells(void)
 {
-	for (unsigned i = 0; i < 8; i++) {
+	for (unsigned i = 0; i < 8 && !hakios_ipcc_taken(); i++) {
 		uint32_t who = rd(ipcc.base + IPCC_RECEIVED);
 
 		if (who == IPCC_NOBODY || who >> 16 != IPCC_MPSS) {
 			return;
 		}
 		wr(ipcc.base + IPCC_CLEAR, who);
-		doorbell.glink += (who & 0xffff) == IPCC_GLINK;
-		doorbell.smp2p += (who & 0xffff) == IPCC_SMP2P;
+		ring.glink += (who & 0xffff) == IPCC_GLINK;
+		ring.smp2p += (who & 0xffff) == IPCC_SMP2P;
 		if (doorbell.said < 24) {
 			uint64_t now = now_us() - doorbell.since;
 
@@ -1704,6 +1682,9 @@ dsp_shutdown(const char *why)
 	need(&ipcc);
 	wr(ipcc.base + IPCC_DISABLE, IPCC_MPSS << 16 | IPCC_SMP2P);
 	doorbells();
+	if (!leaving) {
+		hakios_ipcc_unlisten(&ring);
+	}
 	dsp_started = false;
 	mailbox_send("{class: image, res: load_state, name: modem, val: off}");
 	if (rails_asked) {
@@ -2768,12 +2749,14 @@ step_start(void)
 	announce("listen for the modem's doorbells, ask RPMh for its rails, tell the always-on processor that its image is "
 	    "loaded, and ask TrustZone to authenticate the image and let the DSP out of reset");
 	need(&ipcc);
-	for (unsigned i = 0; i < 8 && (rang = rd(ipcc.base + IPCC_RECEIVED)) != IPCC_NOBODY && rang >> 16 == IPCC_MPSS; i++) {
+	for (unsigned i = 0; i < 8 && !hakios_ipcc_taken() && (rang = rd(ipcc.base + IPCC_RECEIVED)) != IPCC_NOBODY &&
+	    rang >> 16 == IPCC_MPSS; i++) {
 		put(&ipcc, "heard", IPCC_CLEAR, rang);
 	}
+	bzero(&doorbell, sizeof(doorbell));
+	hakios_ipcc_listen(&ring);
 	put(&ipcc, "listened for", IPCC_ENABLE, IPCC_MPSS << 16 | IPCC_SMP2P);
 	put(&ipcc, "listened for", IPCC_ENABLE, IPCC_MPSS << 16 | IPCC_GLINK);
-	bzero(&doorbell, sizeof(doorbell));
 	lck_mtx_lock(&dsp_lock);
 	{
 		uint32_t ipa_fw = ipa_fw_default;
@@ -2821,7 +2804,7 @@ step_start(void)
 			break;
 		}
 		doorbells();
-		spoke = spoke || doorbell.glink + doorbell.smp2p != 0;
+		spoke = spoke || ring.glink + ring.smp2p != 0;
 		if (dsp_words(&words) && (!have || memcmp(&words, &last, sizeof(words)) != 0)) {
 			char when[64];
 
@@ -2860,7 +2843,7 @@ step_start(void)
 		sleep_us(200);
 	}
 	printf("mpss: %u: the watch is over after %llu ms; its doorbells heard: GLINK %u, SMP2P %u\n", step,
-	    (now_us() - started) / 1000, doorbell.glink, doorbell.smp2p);
+	    (now_us() - started) / 1000, ring.glink, ring.smp2p);
 	show_partition();
 	if (our_item != 0 && smem_peek(our_item, &words, sizeof(words))) {
 		show_words("our item (428) now", &words);
@@ -3130,6 +3113,7 @@ glink_say(unsigned command, uint32_t param1, uint32_t param2, const void *more, 
 			memcpy(glink.pending[at].more, more, more_length);
 		}
 		glink.pending_count++;
+		hakios_ipcc_kick(&ring);        /* (the link's thread sends it once there is room, and no ring says so) */
 		if (glink.trace > 0) {
 			glink.trace--;
 			printf("mpss: glink: > %s %u %#x: no room in our queue yet, sent once there is\n", glink_name(command), param1, param2);
@@ -3939,6 +3923,7 @@ qrtr_lookup(struct hakios_qrtr_port *port, uint32_t service, uint32_t version, u
 		}
 	}
 	lck_mtx_unlock(&qrtr_lock);
+	hakios_ipcc_kick(&ring);        /* (the link's thread tells it of the services that are there: qrtr_fresh()) */
 	return error;
 }
 
@@ -3984,15 +3969,17 @@ link_thread(__unused void *parameter, __unused wait_result_t result)
 {
 	struct smp2p words, last;
 	struct glink_packet *packet;
-	bool gave_up = false;
+	bool gave_up = false, left = false;
 
 	bzero(&last, sizeof(last));
 	dsp_words(&last);
 	while (link_wanted) {
-		sleep_us(1000);
+		bool rung = hakios_ipcc_wait(&ring, left ? 1 : 0), found = false;
+
 		doorbells();
 		if (dsp_words(&words) && memcmp(&words, &last, sizeof(words)) != 0) {
 			last = words;
+			found = true;
 			dsp_listen(&words);
 			if ((dsp_state(&words) & DSP_FATAL) && !gave_up) {
 				gave_up = true;
@@ -4000,7 +3987,7 @@ link_thread(__unused void *parameter, __unused wait_result_t result)
 				show_crash_reason();
 			}
 		}
-		for (;;) {
+		for (;; found = true) {
 			struct glink_channel *channel = &glink.channel[CHANNEL_QRTR];
 
 			lck_mtx_lock(&glink_lock);
@@ -4010,6 +3997,8 @@ link_thread(__unused void *parameter, __unused wait_result_t result)
 				channel->first = packet->next;
 				channel->last = channel->first == NULL ? NULL : channel->last;
 			}
+			/* (what is not read yet, no memory for it, or not sent yet, no room: looked at again soon, without a ring) */
+			left = glink.up && !glink.broken && (glink.pending_count != 0 || glink_waiting() != 0);
 			lck_mtx_unlock(&glink_lock);
 			if (packet == NULL) {
 				break;
@@ -4019,6 +4008,7 @@ link_thread(__unused void *parameter, __unused wait_result_t result)
 			lck_mtx_unlock(&qrtr_calling);
 			kfree_data(packet, sizeof(*packet) + packet->length);
 		}
+		ring.net_found += !rung && found;
 		lck_mtx_lock(&qrtr_calling);
 		qrtr_fresh();
 		lck_mtx_unlock(&qrtr_calling);
@@ -4035,6 +4025,7 @@ link_stop(void)
 
 	if (link_runs) {
 		link_wanted = false;
+		hakios_ipcc_kick(&ring);
 		/*
 		 * (longer than glink_send() waits for an intent: a callback that is sending when the link is taken down
 		 * returns before the link's memory and the modem's buffer go. At the run's end nothing waits for an
@@ -4045,7 +4036,7 @@ link_stop(void)
 		}
 		printf("mpss: link: %s; GLINK said %u and heard %u messages, QRTR sent %u and received %u datagrams; its doorbells heard: "
 		    "GLINK %u, SMP2P %u; rmtfs: %u requests, %u reads (%u sectors), %u writes (%u sectors), %u refused\n", link_runs ?
-		    "THE THREAD DOES NOT END" : "down", glink.said, glink.heard, qrtr_out, qrtr_in, doorbell.glink, doorbell.smp2p,
+		    "THE THREAD DOES NOT END" : "down", glink.said, glink.heard, qrtr_out, qrtr_in, ring.glink, ring.smp2p,
 		    rmtfs_requests, rmtfs_reads, rmtfs_sectors_read, rmtfs_writes, rmtfs_sectors_written, rmtfs_refused);
 		printf("mpss: link: tftp: %u requests, %u served whole, %u refused; the registry: %u questions\n", tftp_requests, tftp_served,
 		    tftp_refused, servreg_requests);

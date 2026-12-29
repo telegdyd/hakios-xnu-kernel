@@ -136,7 +136,7 @@ AREAS = [
     ('Power, CPU and temperature', (B + 'app_load', B + 'cpufreq', B + 'scmi_perf', B + 'ddr', B + 'bench', B + 'thermal', B + 'cputop',
                                     B + 'battery', B + 'rtc', 'iokit/Kernel/BoardBattery', 'osfmk/arm64/cpu_idle', 'osfmk/arm64/psci_smp',
                                     'iokit/Kernel/GenericARMPE', 'iokit/Kernel/IOPMrootDomain')),
-    ('Sound, camera, haptics, flashlight', (B + 'adsp', B + 'audio', B + 'sound', B + 'speaker', B + 'guard', B + 'mic',
+    ('Sound, camera, haptics, flashlight', (B + 'adsp', B + 'ipcc', B + 'audio', B + 'sound', B + 'speaker', B + 'guard', B + 'mic',
                                             B + 'virtio_sound', B + 'camera', B + 'haptic', B + 'torch')),
     ('Wi-Fi, Bluetooth and network', (B + 'wifi', B + 'wlfw', B + 'qmi', B + 'lx', B + 'sta', B + 'net', B + 'virtio_net',
                                       B + 'apple80211', B + 'bt_uart', B + 'bt_wcn6750', B + 'bt_qca6490', B + 'bt_host', B + 'mpss', B + 'loc',
