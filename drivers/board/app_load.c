@@ -66,6 +66,7 @@ static struct app_load_cpu {
 	uint64_t since;
 	uint64_t gave;                          /* its group's app_load_speeds[].gave at that time */
 	int8_t group;                           /* of cores; -1: not known */
+	_Atomic uint32_t heavy;                 /* 1: hakios_app_load_is_heavy(), of what runs there; read by the others, as a hint */
 	uint64_t calls, took;                   /* what the callbacks themselves cost */
 	uint32_t asks;                          /* what the thread has asked for, as the core's row gives it; 0: nothing */
 	int how;                                /* APP_LOAD_ASK_* */
@@ -296,6 +297,7 @@ app_load_charge(struct app_load_cpu *c, struct app_load_thread *t, uint64_t now)
 	}
 	t->did += did;
 	app_load_ran(t, c->since, now, (uint32_t)MIN((gov_stalls >= 2 ? did : gave) / ticks, APP_LOAD_FULL), app_load_half, app_load_peak_half);
+	os_atomic_store(&c->heavy, t->mean >= app_load_heavy, relaxed);
 	c->since = now;
 	if (a == NULL) {
 		return;
@@ -322,6 +324,7 @@ app_load_begin(struct app_load_cpu *c, const struct perfcontrol_thread_data *thr
 
 	c->thread = thread->thread_id;
 	c->app = a;
+	os_atomic_store(&c->heavy, hakios_app_load_is_heavy(thread->perfctl_state), relaxed);
 	c->since = now;
 	c->gave = app_load_gave((uint32_t)c->group, now);
 	if (app_load_counting) {
@@ -481,6 +484,7 @@ hakios_app_load_switch(perfcontrol_event event, uint32_t cpu, uint64_t now, uint
 		app_load_charge(c, (struct app_load_thread *)off->perfctl_state, now);
 	}
 	c->thread = 0;
+	os_atomic_store(&c->heavy, 0, relaxed);
 	if (event != IDLE) {
 		app_load_begin(c, on, now);
 	}
@@ -523,7 +527,16 @@ hakios_app_load_update(perfcontrol_event event __unused, uint32_t cpu, uint64_t 
 bool
 hakios_app_load_is_heavy(const void *state)
 {
-	return app_load_on != 0 && ((const struct app_load_thread *)state)->peak >= app_load_heavy;
+	const struct app_load_thread *t = (const struct app_load_thread *)state;
+
+	/* (what it was as it last ran: one that has slept since is looked at as it has run again) */
+	return app_load_on != 0 && t->mean >= app_load_heavy;
+}
+
+bool
+hakios_app_load_runs_heavy(uint32_t cpu)
+{
+	return cpu < APP_LOAD_CPUS && app_load_on != 0 && os_atomic_load(&app_load_cpus[cpu].heavy, relaxed) != 0;
 }
 
 struct hakios_app_load_work

@@ -17,6 +17,7 @@
  * How fast a load follows: half of the way in 8 ms, a frame of the panel's 120 a second. A thread that begins to work all the
  * time has 7/8 of it after three frames. The most it was fades by half in 64 ms, eight frames: a thread that works once in a frame
  * of 60, 30 or 24 a second is known by its work and not by the pause after it.
+ * Its mean goes half of the way in the same 64 ms: a few ms of hard work in each frame are a high peak and a low mean.
  */
 #define APP_LOAD_HALF_MS        8
 #define APP_LOAD_PEAK_HALF_MS   64
@@ -32,6 +33,7 @@ struct app_load_thread {
 	uint64_t did;                   /* its work since it was made: ticks x capacity, without ... */
 	uint64_t stalled;               /* ... the ticks its core stood still for the memory meanwhile, which no clock shortens */
 	uint32_t frame;                 /* APP_LOAD_FRAME_*: whether it tells the kernel when it is at a frame's work */
+	uint32_t mean;                  /* the load over eight frames */
 };
 
 /* 2^-(ticks/half) in 2^32nds: a cubic that is right to 1 in 12,000, and at both of its ends */
@@ -71,6 +73,11 @@ app_load_ran(struct app_load_thread *t, uint64_t start, uint64_t end, uint32_t c
 	left = app_load_fade(end - start, half);
 	t->load = (uint32_t)((t->load * left + capacity * ((1ull << 32) - left)) >> 32);
 	t->peak = t->at != 0 && end > t->at ? app_load_faded(t->peak, end - t->at, peak_half) : t->peak;
+	if (t->at != 0 && start > t->at) {
+		t->mean = app_load_faded(t->mean, start - t->at, peak_half);
+	}
+	left = app_load_fade(end - start, peak_half);
+	t->mean = (uint32_t)((t->mean * left + capacity * ((1ull << 32) - left)) >> 32);
 	if (t->peak < t->load) {
 		t->peak = t->load;
 	}

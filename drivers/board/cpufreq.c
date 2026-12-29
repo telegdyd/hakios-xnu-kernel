@@ -1137,6 +1137,7 @@ hakios_cpufreq_frame_shown(uint32_t gap_us, uint32_t period_us)
 static uint32_t gov_frame_need;                 /* the speed the frames need, in thousandths of the top */
 static uint64_t gov_frame_open;                 /* mach_absolute_time() at the start of the frame being worked on (0: none) */
 static uint64_t gov_frames, gov_frames_late, gov_frame_us, gov_frame_wait_us, gov_frame_had_us;
+static uint64_t gov_frames_apps;                /* that apps told of, of their own */
 /* for gov_by_app: a frame's work lately and its waiting for the memory (app_load.h), of a typical one and of a heavy one */
 static struct hakios_app_load_work gov_frame_did, gov_frame_most;
 static uint64_t gov_frame_began;                /* mach_absolute_time() at the start of the last one */
@@ -1216,6 +1217,11 @@ gov_frame_work(perfcontrol_state_t state, perfcontrol_work_interval_instance_t f
 	const uint32_t cpu = (uint32_t)cpu_number();
 	uint64_t took, used, had = 0;
 
+	/* (what is kept here is of one thread, the window server's) */
+	if ((frame->create_flags & WORK_INTERVAL_TYPE_MASK) == WORK_INTERVAL_TYPE_CA_CLIENT) {
+		os_atomic_add(&gov_frames_apps, frame->ctl == WORK_INTERVAL_START, relaxed);
+		return;
+	}
 	if (frame->ctl == WORK_INTERVAL_START) {
 		number = frame->instance_id;
 		began = now;
@@ -1302,9 +1308,9 @@ frame_work_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unuse
 	char text[200];
 
 	snprintf(text, sizeof(text), "%llu frames, %llu late; %llu us of work and %llu of waiting in %llu, the mean; speed needed now "
-	    "%u of 1000", frames, os_atomic_load(&gov_frames_late, relaxed), os_atomic_load(&gov_frame_us, relaxed) / n,
+	    "%u of 1000; apps told of %llu of theirs", frames, os_atomic_load(&gov_frames_late, relaxed), os_atomic_load(&gov_frame_us, relaxed) / n,
 	    os_atomic_load(&gov_frame_wait_us, relaxed) / n, os_atomic_load(&gov_frame_had_us, relaxed) / n,
-	    os_atomic_load(&gov_frame_need, relaxed));
+	    os_atomic_load(&gov_frame_need, relaxed), os_atomic_load(&gov_frames_apps, relaxed));
 	return SYSCTL_OUT(req, text, strlen(text) + 1);
 }
 SYSCTL_PROC(_kern_hakios, OID_AUTO, frame_work, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0, frame_work_sysctl, "A",

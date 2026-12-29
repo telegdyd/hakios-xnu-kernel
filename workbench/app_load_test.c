@@ -833,24 +833,28 @@ stalls_are_no_work(void)
 	CHECK(NEAR(os_atomic_load(&app_load_of(apps_of[1].data)->stalled, relaxed), 6ull * MS, MS / 100), "the app's");
 }
 
-/* who needs the fastest core: a thread that fills a medium one at its top, for as long as its peak says so; not one that waits */
+/* who needs the fastest core: a thread that fills a medium one at its top, over time; not one with some ms in each frame */
 static void
 heavy_threads(void)
 {
-	struct thread *t, *u, *v;
+	struct thread *t, *u, *v, *w;
 
 	phone();
 	t = thread(0, &apps_of[1]);
 	CHECK(!hakios_app_load_is_heavy(t->state), "a new one");
 	run(5, t, 0);
-	later(10 * MS);
+	later(100 * MS);
 	run(5, NULL, 0);
-	CHECK(!hakios_app_load_is_heavy(t->state), "after 10 ms of work");
+	CHECK(!hakios_app_load_is_heavy(t->state) && load_of(t)->peak >= app_load_heavy, "after 100 ms of work: %u of %u", load_of(t)->mean, app_load_heavy);
 	run(5, t, 0);
-	later(30 * MS);
+	CHECK(!hakios_app_load_runs_heavy(5), "nor is it as it runs");
+	later(110 * MS);
+	run(5, t, 0);
+	CHECK(hakios_app_load_is_heavy(t->state) && hakios_app_load_runs_heavy(5), "after 210: %u of %u", load_of(t)->mean, app_load_heavy);
 	run(5, NULL, 0);
-	CHECK(hakios_app_load_is_heavy(t->state), "after 40: %u of %u", load_of(t)->peak, app_load_heavy);
+	CHECK(!hakios_app_load_runs_heavy(5), "nothing runs there");
 	run(7, t, 0);
+	CHECK(hakios_app_load_runs_heavy(7) && !hakios_app_load_runs_heavy(5) && !hakios_app_load_runs_heavy(99), "there it does");
 	later(100 * MS);
 	run(7, NULL, 0);
 	CHECK(hakios_app_load_is_heavy(t->state), "and on the fastest");
@@ -858,15 +862,27 @@ heavy_threads(void)
 	CHECK(!hakios_app_load_is_heavy(t->state), "nothing is known without the loads");
 	app_load_on = 1;
 	works(7, t, 1, 8, 12);
-	CHECK(!hakios_app_load_is_heavy(t->state), "no more, 0.1 s after its work was light: %u of %u", load_of(t)->peak, app_load_heavy);
+	CHECK(!hakios_app_load_is_heavy(t->state), "no more, 0.1 s after its work was light: %u of %u", load_of(t)->mean, app_load_heavy);
 	u = thread(1, &apps_of[1]);
 	works(5, u, 6, 8, 50);
-	CHECK(!hakios_app_load_is_heavy(u->state), "three quarters of a medium core: %u of %u", load_of(u)->peak, app_load_heavy);
+	CHECK(!hakios_app_load_is_heavy(u->state), "three quarters of a medium core: %u of %u", load_of(u)->mean, app_load_heavy);
 	v = thread(2, &apps_of[2]);
 	run(1, v, 0);
 	later(500 * MS);
 	run(1, NULL, 0);
 	CHECK(!hakios_app_load_is_heavy(v->state), "all of a small one");
+	/* an app's main thread at the top of the fastest core: half of each frame, and one of 40 ms now and then */
+	w = thread(3, &apps_of[2]);
+	for (int i = 0; i < 6; i++) {
+		works(7, w, 4, 8, 20);
+		CHECK(!hakios_app_load_is_heavy(w->state), "half of each frame: %u of %u", load_of(w)->mean, app_load_heavy);
+		works(7, w, 40, 48, 1);
+		CHECK(!hakios_app_load_is_heavy(w->state) && load_of(w)->peak >= app_load_heavy, "and one that takes 40: %u, the peak %u",
+		    load_of(w)->mean, load_of(w)->peak);
+	}
+	/* a game's that has the core for 7 ms of each 8 */
+	works(7, w, 7, 8, 60);
+	CHECK(hakios_app_load_is_heavy(w->state), "nearly all the time: %u of %u", load_of(w)->mean, app_load_heavy);
 }
 
 int
