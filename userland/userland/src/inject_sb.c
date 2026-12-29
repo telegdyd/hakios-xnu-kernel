@@ -1538,9 +1538,10 @@ load_tweaks(void)
  * The frame rates SpringBoard's display links ask for. After a page of the home screen settles, something of
  * SpringBoard's goes on drawing at exactly 30 a second for most of a second (its run loop and the window server's
  * frames 33.3 ms apart, tl: a and tl: g). It is UIKit's: the display link of UIViewInProcessAnimationManager, which
- * runs the animations done in the application's own process, asks for 20..30. With dl_max=1 (the default) the rates
- * asked of that one are dropped and it runs at the panel's rate; on an iPhone with ProMotion the lower rate saves
- * power, here the panel refreshes at 120 whatever is drawn. The other display links keep what they ask (the clock's
+ * runs the animations done in the application's own process, asks for 20..30. With dl_max=1 (the default) that one
+ * asks for 80..120 whatever it is given, and runs at the panel's rate; on an iPhone with ProMotion the lower rate saves
+ * power, here the panel refreshes at 120 whatever is drawn. (It asks: on a display with adaptive timing, fb_apt=1, a
+ * link that asks for nothing runs at 60.) The other display links keep what they ask (the clock's
  * 10 and 60, the motion effects' 32): run at 120 they woke SpringBoard six times as often for nothing.
  * With touch_lat=1 every display link made and every rate asked of one is said ("hakios: display link ...").
  */
@@ -1563,6 +1564,8 @@ full_rate(id link)
 {
 	return dl_max && objc_getAssociatedObject(link, &dl_full) != NULL;
 }
+
+static const frame_rate_range dl_full_range = { 80, 120, 120 };
 
 static const char *
 caller(const void *address, char *buffer, size_t size)
@@ -1587,6 +1590,9 @@ display_link_with(id self, SEL selector, id target, SEL action)
 
 	if (link != NULL && target != NULL && strcmp(object_getClassName(target), DL_FULL_FOR) == 0) {
 		objc_setAssociatedObject(link, &dl_full, (id)kCFBooleanTrue, OBJC_ASSOCIATION_ASSIGN);
+		if (dl_max && original_set_range != NULL) {
+			original_set_range(link, sel_registerName("setPreferredFrameRateRange:"), dl_full_range);
+		}
 	}
 	if (dl_say && dl_said++ < DL_SAY_MAX) {
 		say("hakios: display link %p made for -[%s %s] by %s\n", (void *)link, target ? object_getClassName(target) : "nil",
@@ -1626,6 +1632,10 @@ set_fps(id self, SEL selector, long fps)
 		say("hakios: display link %p asked for %ld a second%s by %s\n", (void *)self, fps, full_rate(self) ? " (dropped)" : "",
 		    caller(__builtin_return_address(0), who, sizeof(who)));
 	}
+	if (full_rate(self) && original_set_range != NULL) {
+		original_set_range(self, sel_registerName("setPreferredFrameRateRange:"), dl_full_range);
+		return;
+	}
 	original_set_fps(self, selector, full_rate(self) ? 0 : fps);
 }
 
@@ -1641,7 +1651,7 @@ set_range(id self, SEL selector, frame_rate_range range)
 		    range.maximum, range.preferred, full_rate(self) ? " (dropped)" : "", caller(__builtin_return_address(0), who, sizeof(who)));
 	}
 	if (full_rate(self)) {
-		range = (frame_rate_range){ 0, 0, 0 };
+		range = dl_full_range;
 	}
 	original_set_range(self, selector, range);
 }
@@ -1739,15 +1749,10 @@ display_link_rates(void)
 	if (!dl_say && !dl_max) {
 		return;
 	}
-	/* (in each, the original is kept before the replacement is set: another thread can call it at once) */
-	if ((made = class_getClassMethod(link, sel_registerName("displayLinkWithTarget:selector:"))) != NULL) {
-		original_display_link_with = (id (*)(id, SEL, id, SEL))method_getImplementation(made);
-		method_setImplementation(made, (IMP)display_link_with);
-	}
-	if ((fps = class_getInstanceMethod(link, sel_registerName("setPreferredFramesPerSecond:"))) != NULL) {
-		original_set_fps = (void (*)(id, SEL, long))method_getImplementation(fps);
-		method_setImplementation(fps, (IMP)set_fps);
-	}
+	/*
+	 * (in each, the original is kept before the replacement is set: another thread can call it at once; the range's
+	 * first, which the two others use)
+	 */
 	/* set_range takes the range as three floats by value: with any other argument it would pass on garbage */
 	if ((range = class_getInstanceMethod(link, sel_registerName("setPreferredFrameRateRange:"))) != NULL &&
 	    !same_types(method_getTypeEncoding(range), "v28@0:8{CAFrameRateRange=fff}16")) {
@@ -1758,6 +1763,14 @@ display_link_rates(void)
 	if (range != NULL) {
 		original_set_range = (void (*)(id, SEL, frame_rate_range))method_getImplementation(range);
 		method_setImplementation(range, (IMP)set_range);
+	}
+	if ((made = class_getClassMethod(link, sel_registerName("displayLinkWithTarget:selector:"))) != NULL) {
+		original_display_link_with = (id (*)(id, SEL, id, SEL))method_getImplementation(made);
+		method_setImplementation(made, (IMP)display_link_with);
+	}
+	if ((fps = class_getInstanceMethod(link, sel_registerName("setPreferredFramesPerSecond:"))) != NULL) {
+		original_set_fps = (void (*)(id, SEL, long))method_getImplementation(fps);
+		method_setImplementation(fps, (IMP)set_fps);
 	}
 	say("hakios: display links: made %s, fps %s, range %s%s\n", made ? "ok" : "NO", fps ? "ok" : "NO", range ? "ok" : "NO",
 	    dl_max ? "; " DL_FULL_FOR "'s at the panel's rate (dl_max=1)" : "");
