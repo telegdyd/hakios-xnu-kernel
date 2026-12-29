@@ -7057,6 +7057,14 @@ publishDisplayNode(void)
  * resolve via /hakios/lib/HakiosMetal.bundle -> ArcturusEngine.bundle and instantiate ArcturusDevice. */
 #define kAcceleratorPluginName         "HakiosMetal"
 #define kAcceleratorPluginClassName    "ArcturusDevice"
+/*
+ * OpenGL ES, which many games still draw with. iOS has no driver of its own for it any more: its GLEngine draws through
+ * Metal with this bundle of Apple's, a part of the system. libGFXShared reads the name off
+ * this service (_gfxInitializeLibrary), builds "/System/Library/Extensions/" + it + ".bundle/" + it and opens that; with
+ * no name it finds no renderer and -[EAGLContext initWithAPI:] answers nil: a game's screen stays black, or it ends.
+ */
+#define kAcceleratorGLESNameKey        "IOGLESBundleName"
+#define kAcceleratorGLESName           "AppleMetalGLRenderer"
 
 static bool gAcceleratorTakesProperties;        /* boot-arg metal=1 */
 
@@ -7075,7 +7083,7 @@ OSDefineMetaClassAndStructors(IOAcceleratorES, IOService);
  * MetalPluginName and MetalPluginClassName. Metal reads the first (getMetalPluginClassForService,
  * 0x181a39ba4), builds "/System/Library/Extensions/" + it + ".bundle", opens that with NSBundle
  * and takes the class the second names; with the first missing it returns nil before it even
- * reads the second, and that single `cbz` is where the chain breaks on this port today.
+ * reads the second.
  *
  * This method is the only thing that was in the way. IORegistryEntry::setProperties is
  * "return kIOReturnUnsupported" (IORegistryEntry.cpp) and IOService does not override it; the
@@ -7192,6 +7200,7 @@ publishAccelerator(IOService * provider)
 		if (gAcceleratorTakesProperties) {
 			accelerator->setProperty(kAcceleratorPluginNameKey, kAcceleratorPluginName);
 			accelerator->setProperty(kAcceleratorPluginClassNameKey, kAcceleratorPluginClassName);
+			accelerator->setProperty(kAcceleratorGLESNameKey, kAcceleratorGLESName);
 			/* the first line to look for in the log of such a boot */
 			IOLog("ArcturusEngine: %s=%u: bound ArcturusDevice via ArcturusEngine.bundle; "
 			    "user space may remove or restore " kAcceleratorPluginNameKey " and " kAcceleratorPluginClassNameKey "\n",
