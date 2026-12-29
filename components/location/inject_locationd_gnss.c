@@ -278,6 +278,7 @@ static const struct {
 	{ 0x100008614ULL, 0x94022478 },         /* bl 0x1000917f4 */
 	{ 0x10000861cULL, 0x9460a5cf },         /* bl 0x101831d58 */
 	{ 0x100051328ULL, 0xf9449e68 },         /* ldr x8, [x19, #0x938]: the motion thread's run loop */
+	{ 0x100004ff4ULL, 0xf9450108 },         /* ldr x8, [x8, #0xa00]: the dispatch_once word before it */
 };
 
 static struct {
@@ -334,9 +335,27 @@ steps_give(uint32_t count, double now, double first, double cadence, double stri
 	}
 }
 
+/*
+ * locationd's motion thread's run loop, or NULL while there is none. locationd makes the thread when something first
+ * wants motion, which can be long after its start: until then the pointer at 0x10259e938 is NULL, and for a moment it
+ * is an object whose run loop the new thread has yet to write. The dispatch_once word (0x1025c3a00) is all ones only
+ * after that, and locationd too looks at it before each use (0x100004ff0). We do not make the thread ourselves.
+ */
+static CFRunLoopRef
+motion_loop(void)
+{
+	uintptr_t slide = (uintptr_t)locationd_slide;
+
+	if (__atomic_load_n((const intptr_t *)(slide + 0x1025c3a00ULL), __ATOMIC_ACQUIRE) != -1) {
+		return NULL;
+	}
+	return **(CFRunLoopRef **)(slide + 0x10259e938ULL);
+}
+
 static void
 steps_tick(void)
 {
+	CFRunLoopRef loop;
 	struct hakios_motion m;
 	size_t size = sizeof(m);
 	struct hakios_motion_sample *s;
@@ -364,6 +383,10 @@ steps_tick(void)
 	}
 	if (s->count == steps_state.seen) {
 		return;
+	}
+	loop = motion_loop();
+	if (loop == NULL) {
+		return;                 /* (nobody to give them to yet: the count is cumulative, a later tick takes it) */
 	}
 	steps_state.seen = s->count;
 	{
@@ -393,12 +416,8 @@ steps_tick(void)
 	steps_state.last_step = now;
 	steps_state.cadence = cadence;
 	{
-		CFRunLoopRef loop = **(CFRunLoopRef **)((uintptr_t)locationd_slide + 0x10259e938ULL);
 		double first = steps_state.walk_start, active = steps_state.active;
 
-		if (loop == NULL) {
-			return;
-		}
 		CFRunLoopPerformBlock(loop, kCFRunLoopDefaultMode, ^{ steps_give(count, now, first, cadence, stride, active); });
 		CFRunLoopWakeUp(loop);
 	}
