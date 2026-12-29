@@ -1094,10 +1094,22 @@ by_app_frames_and_others(void)
 	look(0);
 	look(0);
 	CHECK(epss.wanted[1] == 0, "and then not: %u", epss.wanted[1]);
+	/* done with one the thread goes: down to the others', without a look */
+	a_frame(5, 2, 1);
+	CHECK(epss.wanted[1] > gov_app_row(&gov[1], APP_LOAD_FULL / 4), "one in a hurry: %u", epss.wanted[1]);
+	hakios_cpufreq_ask(1, 4, APP_LOAD_FULL / 4, APP_LOAD_ASK_LOOSE);
+	frame_done(5);
+	hakios_cpufreq_settle(1);
+	CHECK(epss.wanted[1] == gov_app_row(&gov[1], APP_LOAD_FULL / 4), "another's speed: %u", epss.wanted[1]);
+	hakios_cpufreq_ask(1, 4, 0, APP_LOAD_ASK_LOOSE);
+	hakios_cpufreq_settle(1);
+	CHECK(epss.wanted[1] == 0, "none: %u", epss.wanted[1]);
 	hakios_cpufreq_touch_hint();
 	a_frame(5, 8, 1);
 	CHECK(epss.wanted[1] == 8, "a finger: %u", epss.wanted[1]);
 	frame_done(5);
+	hakios_cpufreq_settle(1);
+	CHECK(epss.wanted[1] == 8, "and that stays: %u", epss.wanted[1]);
 	test_clock += 300 * NSEC_PER_MSEC;
 	hakios_cpufreq_ask(1, 5, APP_LOAD_FULL, APP_LOAD_ASK_LOOSE);
 	hakios_cpufreq_set_cap(1, 1);

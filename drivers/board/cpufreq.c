@@ -883,6 +883,17 @@ hakios_cpufreq_ask(uint32_t group, uint32_t cpu, uint32_t asks, int how)
 	return g->gives[row];
 }
 
+void
+hakios_cpufreq_settle(uint32_t group)
+{
+	struct gov_group *g = &gov[MIN(group, CPUFREQ_GROUPS - 1)];
+
+	if (group < CPUFREQ_GROUPS && g->base != 0 && gov_app_live && os_atomic_load(&g->row, relaxed) != 0 &&
+	    !gov_touch_begins(mach_absolute_time())) {
+		gov_app_settle(g);
+	}
+}
+
 /* a look (under cpufreq_lock) */
 static void
 gov_app_look(struct gov_group *g, bool onset)

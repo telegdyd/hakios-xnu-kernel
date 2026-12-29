@@ -87,6 +87,9 @@ hakios_cpufreq_ask(uint32_t group, uint32_t cpu, uint32_t asks, int how)
 	return asks < top ? asks : top;
 }
 
+static unsigned settled[3];
+void hakios_cpufreq_settle(uint32_t group) { settled[group]++; }
+
 static void
 group_told(void (*tell)(thread_group_data_t), struct group *g, uint32_t flags)
 {
@@ -758,6 +761,36 @@ frames_have_their_own(void)
 	CHECK(interrupts, "interrupts left off");
 }
 
+/* the thread with the frames leaves its core: its group goes down at once, unless it only waits in the middle of one */
+static void
+frames_leave_nothing(void)
+{
+	struct thread *draws, *other;
+
+	phone();
+	hakios_app_load_ask(true);
+	draws = thread(0, &apps_of[0]);
+	other = thread(1, &apps_of[1]);
+	fake_cpu = 7;
+	settled[2] = 0;
+	run(7, draws, 0);
+	(void)hakios_app_load_frame(draws->state, true, APP_LOAD_FULL / 4, test_clock + 6 * MS);
+	later(MS);
+	run(7, NULL, 0);
+	run(7, draws, 0);
+	CHECK(settled[2] == 0, "it waits for something");
+	later(MS);
+	(void)hakios_app_load_frame(draws->state, false, 0, 0);
+	CHECK(settled[2] == 0, "done, and it still runs");
+	run(7, NULL, 0);
+	CHECK(settled[2] == 1 && asked[7].asks == 0, "it is idle: %u", settled[2]);
+	run(7, draws, 0);
+	run(7, other, 0);
+	CHECK(settled[2] == 2 && asked[7].asks != 0, "another thread goes on there: %u", settled[2]);
+	run(7, NULL, 0);
+	CHECK(settled[2] == 2, "that one's going is as ever");
+}
+
 /* a frame asks for more once it should have been done, not before; whoever has the core after it does as ever */
 static void
 frames_have_their_time(void)
@@ -896,7 +929,7 @@ main(int argc, char **argv)
 		{ "asks_when_asked_to", asks_when_asked_to }, { "asks_for_its_app", asks_for_its_app },
 		{ "shared_groups_are_apart", shared_groups_are_apart }, { "asks_again", asks_again }, { "one_timer_for_many", one_timer_for_many },
 		{ "a_slice_asks_no_less", a_slice_asks_no_less }, { "frames_have_their_own", frames_have_their_own }, { "heavy_threads", heavy_threads },
-		{ "frames_have_their_time", frames_have_their_time }, { "stalls_are_no_work", stalls_are_no_work },
+		{ "frames_have_their_time", frames_have_their_time }, { "frames_leave_nothing", frames_leave_nothing }, { "stalls_are_no_work", stalls_are_no_work },
 	};
 
 	if (argc < 2) {

@@ -476,12 +476,14 @@ hakios_app_load_switch(perfcontrol_event event, uint32_t cpu, uint64_t now, uint
 {
 	const uint64_t from = mach_absolute_time();
 	struct app_load_cpu *c = app_load_here(cpu);
+	bool drew = false;
 
 	if (c == NULL) {
 		return;
 	}
 	if (c->thread != 0 && c->thread == off->thread_id) {
 		app_load_charge(c, (struct app_load_thread *)off->perfctl_state, now);
+		drew = ((const struct app_load_thread *)off->perfctl_state)->frame == APP_LOAD_FRAME_TOLD;
 	}
 	c->thread = 0;
 	os_atomic_store(&c->heavy, 0, relaxed);
@@ -499,6 +501,10 @@ hakios_app_load_switch(perfcontrol_event event, uint32_t cpu, uint64_t now, uint
 		} else {
 			c->asks = hakios_cpufreq_ask((uint32_t)c->group, cpu, 0, APP_LOAD_ASK_LOOSE);
 			c->again = 0;
+		}
+		/* (a frame has its speed for 1 or 2 ms of 8: until the next look the core stood idle at the voltage for it, 7/10 of a film's time) */
+		if (drew) {
+			hakios_cpufreq_settle((uint32_t)c->group);
 		}
 	}
 	c->calls++;

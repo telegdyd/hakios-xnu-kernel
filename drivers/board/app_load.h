@@ -42,6 +42,8 @@ bool hakios_app_load_ask(bool on);
  */
 enum { APP_LOAD_ASK_HELD, APP_LOAD_ASK_LOOSE, APP_LOAD_ASK_FRAME };
 uint32_t hakios_cpufreq_ask(uint32_t group, uint32_t cpu, uint32_t asks, int how);
+/* ... and that the thread with the frames has left a core of the group, done with one: down now to what the others need */
+void hakios_cpufreq_settle(uint32_t group);
 void hakios_app_load_timer(uint64_t now, uint32_t flags, uint32_t cpu, uint64_t *timeout);
 /*
  * The running thread (STATE: its own) begins a frame's work (AT_IT), or is done with it. All its work so far, in ticks x capacity, and
