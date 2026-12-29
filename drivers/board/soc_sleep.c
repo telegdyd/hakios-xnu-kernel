@@ -2897,10 +2897,15 @@ hakios_cam_rails_ready(void)
 	return rsc_base != 0;
 }
 
-/* the shared BCM slots, so a camera client's release keeps the display's and DDR's votes */
+/*
+ * AVERAGE bytes a second for CLIENT, 0 for none any more, and 3 GB/s at the peak (the live tree's camnoc-axi-min-ib-bw): in
+ * the shared BCM slots, so a camera client's release keeps the display's and DDR's votes.
+ */
+#define CAM_BANDWIDTH           1000000000ull   /* before a session says what it writes, and the video codec's */
 static bool
-cam_bandwidth(unsigned client, bool on)
+cam_bandwidth(unsigned client, uint64_t average)
 {
+	const bool on = average != 0;
 	static const struct {
 		const char *name;
 		uint32_t buswidth, channels;
@@ -2923,7 +2928,7 @@ cam_bandwidth(unsigned client, bool on)
 			/* bytes a second, scaled by the node's width and the command database's units */
 			uint64_t unit = (uint64_t)paths[i].buswidth * keep[slot].unit;
 
-			ab = (uint32_t)MIN(1000000000ull * keep[slot].width / (unit * paths[i].channels), 0x3fffull);
+			ab = (uint32_t)MIN(average * keep[slot].width / (unit * paths[i].channels), 0x3fffull);
 			ib = (uint32_t)MIN(3000000000ull * keep[slot].width / unit, 0x3fffull);
 		} else if (on) {
 			ib = 1;
@@ -3023,10 +3028,10 @@ hakios_cam_power_vote(struct hakios_cam_power *saved, unsigned client, bool on)
 		ok = cam_power_ready;
 		if (ok) {
 			saved->bandwidth_attempted = true;
-			ok = cam_bandwidth(client, true);
+			ok = cam_bandwidth(client, CAM_BANDWIDTH);
 		}
 	} else if (saved->claimed) {
-		ok = !saved->bandwidth_attempted || cam_bandwidth(client, false);
+		ok = !saved->bandwidth_attempted || cam_bandwidth(client, 0);
 		saved->bandwidth_attempted = !ok;
 		if (cam_power_clients == bit) {
 			/* no new client after a restore that did not finish, until a cleanup retries it */
@@ -3042,6 +3047,18 @@ hakios_cam_power_vote(struct hakios_cam_power *saved, unsigned client, bool on)
 		}
 	}
 out:
+	lck_mtx_unlock(&cam_power_lock);
+	return ok;
+}
+
+/* The bandwidth of a client that has its power: AVERAGE bytes a second (the peak's stays). */
+bool
+hakios_cam_bandwidth_vote(const struct hakios_cam_power *saved, unsigned client, uint64_t average)
+{
+	bool ok;
+
+	lck_mtx_lock(&cam_power_lock);
+	ok = saved->claimed && saved->bandwidth_attempted && cam_bandwidth(client, MAX(average, CAM_BANDWIDTH));
 	lck_mtx_unlock(&cam_power_lock);
 	return ok;
 }

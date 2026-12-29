@@ -217,6 +217,8 @@ struct hakios_cam_power {
 	bool bandwidth_attempted;
 };
 bool hakios_cam_power_vote(struct hakios_cam_power *saved, unsigned client, bool on);
+/* ... its bandwidth, once it has that: AVERAGE bytes a second */
+bool hakios_cam_bandwidth_vote(const struct hakios_cam_power *saved, unsigned client, uint64_t average);
 #endif
 
 #endif /* _SYS_HAKIOS_INPUT_H_ */

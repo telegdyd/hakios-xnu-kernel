@@ -373,6 +373,27 @@ kept(const char *name)
 	return k >= 0 ? keep[k].sent : 0;
 }
 
+/* the camera's bytes a second, as its session says them: in its own share of the votes, the display's beside it kept */
+static void
+camera_votes_what_it_writes(void)
+{
+	uint32_t low[3] = { 800000, 800000, 800000 }, mc0;
+	const int k = (setup_board(), hakios_soc_sleep_init(), hakios_soc_sleep_follow(low, 3), keep_slot("MC0"));
+
+	mc0 = kept("MC0");
+	CHECK(k >= 0 && cam_bandwidth(HAKIOS_RPMH_CAMERA, CAM_BANDWIDTH), "before it says");
+	CHECK(keep[k].ab[HAKIOS_RPMH_CAMERA] == 312 && keep[k].ib[HAKIOS_RPMH_CAMERA] == 3750, "1 GB/s, 3 at the peak: %u %u",
+	    keep[k].ab[HAKIOS_RPMH_CAMERA], keep[k].ib[HAKIOS_RPMH_CAMERA]);
+	CHECK(cam_bandwidth(HAKIOS_RPMH_CAMERA, 2400000000ull), "slow motion's");
+	CHECK(keep[k].ab[HAKIOS_RPMH_CAMERA] == 750 && keep[k].ib[HAKIOS_RPMH_CAMERA] == 3750, "2.4 GB/s: %u %u",
+	    keep[k].ab[HAKIOS_RPMH_CAMERA], keep[k].ib[HAKIOS_RPMH_CAMERA]);
+	CHECK(kept("MC0") != mc0, "sent: %#x", kept("MC0"));
+	const struct hakios_cam_power none = { 0 };
+	CHECK(!hakios_cam_bandwidth_vote(&none, HAKIOS_RPMH_CAMERA, 1), "not without the power");
+	CHECK(cam_bandwidth(HAKIOS_RPMH_CAMERA, 0) && kept("MC0") == mc0, "given back: %#x, was %#x", kept("MC0"), mc0);
+	CHECK(hakios_soc_sleep_quiesce(), "quiesce returns true");
+}
+
 /* the screen lit but nothing sent to it: the display's votes and the lowest row's floor given up, and back before a frame */
 static void
 display_rests_and_back(void)
@@ -574,6 +595,7 @@ main(int argc, char **argv)
 	static const struct { const char *name; void (*run)(void); } scenarios[] = {
 		{ "bcm_sum_and_sets", bcm_sum_and_sets },
 		{ "floor_follow_and_screen_off", floor_follow_and_screen_off }, { "display_rests", display_rests_and_back },
+		{ "camera_votes_what_it_writes", camera_votes_what_it_writes },
 		{ "llcc_down_gating_and_collapse", llcc_down_gating_and_collapse },
 		{ "pcie0_settles_and_ages", pcie0_settles_and_ages }, { "spans_without_soc_sleep", spans_without_soc_sleep },
 	};

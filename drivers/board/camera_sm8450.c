@@ -1043,11 +1043,21 @@ static const uint32_t capture_sources[] = { 0x10018, 0x1104c, 0x13174, 0x11018 }
 /* CPAS fast AHB, CSID core/RX, IFE fast AHB/core/CPAS. The separate
  * CPAS core AHB enable at 0x131f0 did not latch on the NE2213. */
 static const uint32_t capture_gates[] = { 0x1316c, 0x1318c, 0x15100, 0x11048, 0x11030, 0x11038 };
+/*
+ * The IFE's ports of the camera's network, as the vendor's driver has them (cpastop_v680_110.h): the priority a port asks
+ * for goes up as its buffer fills. A port left out keeps the reset's, the same however full it is: with the raw one alone
+ * here, the pictures' (their full output is on IFE_UBWC, the smaller ones on IFE_LINEAR_STATS) waited behind the
+ * processors, the GPU and the encoder, now and then for longer than their buffer lasts at 240 frames a second. The IFE's
+ * overflow of write master 0 stopped the pixel path for good, and slow motion lost 1.8 s, some 425 frames, until the next session.
+ * (The vendor's 0 for each port's MAXWR, no limit of its writes, is the reset's, and the register counts by itself.)
+ */
 static const struct {
 	uint32_t reg, value;
-} rdi_qos[] = {
-	{ 0x5230, 0x66665433 }, { 0x5234, 0x66666666 }, { 0x5238, 0x00001e30 },
-	{ 0x5240, 0xffffff00 }, { 0x5248, 0x0000000f },
+} ife_qos[] = {
+	{ 0x5230, 0x66665433 }, { 0x5234, 0x66666666 }, { 0x5238, 0x00001e30 }, { 0x5240, 0xffffff00 }, { 0x5248, 0x0000000f }, /* IFE_RDI_WR */
+	{ 0x5830, 0x66665433 }, { 0x5834, 0x66666666 }, { 0x5838, 0x00001e30 }, { 0x5840, 0xffffff00 }, { 0x5848, 0x0000000f }, /* IFE_UBWC */
+	{ 0x4030, 0x66665433 }, { 0x4034, 0x66666666 }, { 0x4038, 0x00001b30 }, { 0x4040, 0xffffff00 }, { 0x4048, 0x0000000f }, /* IFE_LINEAR_STATS */
+	{ 0x4c30, 0x66665433 }, { 0x4c34, 0x66666666 }, { 0x4c38, 0x00001b30 }, { 0x4c40, 0xffffff00 }, { 0x4c48, 0x0000000f }, /* IFE_PDAF */
 };
 
 static bool
@@ -1131,10 +1141,10 @@ cam_pattern_run(bool *stopped)
 	}
 	uint32_t saved_route = read_reg(top);
 	write_reg(top, 0x101); /* CSID0 to full IFE0 */
-	uint32_t saved_qos[sizeof(rdi_qos) / sizeof(rdi_qos[0])];
-	for (unsigned i = 0; i < sizeof(rdi_qos) / sizeof(rdi_qos[0]); i++) {
-		saved_qos[i] = read_reg(camnoc + rdi_qos[i].reg);
-		write_reg(camnoc + rdi_qos[i].reg, rdi_qos[i].value);
+	uint32_t saved_qos[sizeof(ife_qos) / sizeof(ife_qos[0])];
+	for (unsigned i = 0; i < sizeof(ife_qos) / sizeof(ife_qos[0]); i++) {
+		saved_qos[i] = read_reg(camnoc + ife_qos[i].reg);
+		write_reg(camnoc + ife_qos[i].reg, ife_qos[i].value);
 	}
 	step = "TPG through CSID0 and IFE0 RDI0";
 	captured = cam_capture_pattern(csid, ife, tpg, &tpg_link, stopped);
@@ -1143,9 +1153,9 @@ cam_pattern_run(bool *stopped)
 	    noc_error, read_reg(camnoc + 0x2024), read_reg(camnoc + 0x2020));
 	captured = captured && !(noc_error & 1u);
 	bool routing_restored = true;
-	for (unsigned i = 0; i < sizeof(rdi_qos) / sizeof(rdi_qos[0]); i++) {
-		write_reg(camnoc + rdi_qos[i].reg, saved_qos[i]);
-		routing_restored = (read_reg(camnoc + rdi_qos[i].reg) == saved_qos[i]) && routing_restored;
+	for (unsigned i = 0; i < sizeof(ife_qos) / sizeof(ife_qos[0]); i++) {
+		write_reg(camnoc + ife_qos[i].reg, saved_qos[i]);
+		routing_restored = (read_reg(camnoc + ife_qos[i].reg) == saved_qos[i]) && routing_restored;
 	}
 	write_reg(top, saved_route);
 	captured = captured && routing_restored && read_reg(top) == saved_route;
@@ -2731,7 +2741,7 @@ struct sensor_path {
 	struct hakios_cam_power power;
 	struct clock_source sources[sizeof(sensor_sources) / sizeof(sensor_sources[0])];
 	bool pll_ours[sizeof(cam_plls) / sizeof(cam_plls[0])], pll_tried[sizeof(cam_plls) / sizeof(cam_plls[0])];
-	uint32_t gates, gdsc, saved_route, saved_qos[sizeof(rdi_qos) / sizeof(rdi_qos[0])];
+	uint32_t gates, gdsc, saved_route, saved_qos[sizeof(ife_qos) / sizeof(ife_qos[0])];
 	bool gdsc_changed, routed, power_held, up;
 	vm_offset_t cpas, top;
 	struct sensor_hw hw;
@@ -2837,9 +2847,9 @@ sensor_base_up(struct sensor_path *p)
 	p->saved_route = read_reg(p->top);
 	p->routed = true;
 	write_reg(p->top, 0x101); /* CSID0 to full IFE0 */
-	for (unsigned i = 0; i < sizeof(rdi_qos) / sizeof(rdi_qos[0]); i++) {
-		p->saved_qos[i] = read_reg(p->hw.camnoc + rdi_qos[i].reg);
-		write_reg(p->hw.camnoc + rdi_qos[i].reg, rdi_qos[i].value);
+	for (unsigned i = 0; i < sizeof(ife_qos) / sizeof(ife_qos[0]); i++) {
+		p->saved_qos[i] = read_reg(p->hw.camnoc + ife_qos[i].reg);
+		write_reg(p->hw.camnoc + ife_qos[i].reg, ife_qos[i].value);
 	}
 	path_step(p, "CSID0 routed to IFE0");
 	return true;
@@ -2852,9 +2862,9 @@ sensor_base_down(struct sensor_path *p)
 	struct cam_probe *cam = &p->cam;
 	bool restored = true;
 	if (p->routed) {
-		for (unsigned i = 0; i < sizeof(rdi_qos) / sizeof(rdi_qos[0]); i++) {
-			write_reg(p->hw.camnoc + rdi_qos[i].reg, p->saved_qos[i]);
-			restored = read_reg(p->hw.camnoc + rdi_qos[i].reg) == p->saved_qos[i] && restored;
+		for (unsigned i = 0; i < sizeof(ife_qos) / sizeof(ife_qos[0]); i++) {
+			write_reg(p->hw.camnoc + ife_qos[i].reg, p->saved_qos[i]);
+			restored = read_reg(p->hw.camnoc + ife_qos[i].reg) == p->saved_qos[i] && restored;
 		}
 		write_reg(p->top, p->saved_route);
 		restored = read_reg(p->top) == p->saved_route && restored;
@@ -6462,6 +6472,18 @@ stream_session(struct stream_persist *ps)
 	stream_now.gain = gain;
 	stream_now.frame_lines = frame_lines;
 	stream_next.from = 0;
+	{
+		/* what is written while the sensor is read out, of a frame's lines without the pause after them */
+		uint64_t bytes = (uint64_t)RAW_STRIDE * RAW_HEIGHT;
+
+		if (stream_ife) {
+			bytes += (uint64_t)stream_full.stride * stream_full.height * 3 / 2 +
+			    (uint64_t)stream_second.stride * stream_second.height * 3 / 2 + FD_WIDTH * FD_HEIGHT * 3 / 2;
+		}
+		bytes = bytes * NSEC_PER_SEC / ((uint64_t)RAW_HEIGHT * STREAM_LINE_NS);
+		const bool voted = hakios_cam_bandwidth_vote(&p->power, HAKIOS_RPMH_CAMERA, bytes);
+		cam_log("cam_probe: stream: %llu MB a second to memory%s\n", bytes / 1000000, voted ? "" : ", NOT voted for");
+	}
 	step = "CSID0 reset";
 	if (!csid_reset(p->hw.csid)) {
 		goto out;
