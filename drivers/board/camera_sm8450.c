@@ -2863,8 +2863,15 @@ sensor_base_down(struct sensor_path *p)
 	bool restored = true;
 	if (p->routed) {
 		for (unsigned i = 0; i < sizeof(ife_qos) / sizeof(ife_qos[0]); i++) {
+			const uint32_t held = read_reg(p->hw.camnoc + ife_qos[i].reg);
+
 			write_reg(p->hw.camnoc + ife_qos[i].reg, p->saved_qos[i]);
-			restored = read_reg(p->hw.camnoc + ife_qos[i].reg) == p->saved_qos[i] && restored;
+			const uint32_t back = read_reg(p->hw.camnoc + ife_qos[i].reg);
+			if (back != p->saved_qos[i] || held != ife_qos[i].value) {
+				cam_log("cam_probe: camera network %#x: %#x at first, given %#x, held %#x, back at %#x\n", ife_qos[i].reg,
+				    p->saved_qos[i], ife_qos[i].value, held, back);
+			}
+			restored = back == p->saved_qos[i] && restored;
 		}
 		write_reg(p->top, p->saved_route);
 		restored = read_reg(p->top) == p->saved_route && restored;

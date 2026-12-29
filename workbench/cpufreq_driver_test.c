@@ -167,7 +167,17 @@ sched_perfcontrol_register_callbacks(struct sched_perfcontrol_callbacks *callbac
  * scenario reads them. What is checked is what the driver sets at its start.)
  */
 #include "board/board.c"
+/* the driver's clock: the test's own where that is set, or a busy machine's milliseconds would be the frames' work */
+static uint64_t test_clock;
+
+static uint64_t
+test_time(void)
+{
+	return test_clock != 0 ? test_clock : mach_absolute_time();
+}
+#define mach_absolute_time test_time
 #include "board/cpufreq.c"
+#undef mach_absolute_time
 
 static int failures;
 #define CHECK(cond, ...) do { if (!(cond)) { failures++; fprintf(stderr, "FAIL %s:%d: %s: ", __FILE__, __LINE__, #cond); \
@@ -481,26 +491,47 @@ governor_goes_up_at_once(void)
 	CHECK(epss.wanted[1] == 8, "still: the top: %u", epss.wanted[1]);
 }
 
-/* a frame told: its work took USED of the HAD us left from its start on, and shown GAP us after the one before */
+/* what the window server's thread ran: all the time but what it waited */
+static uint64_t fake_waited;
+
+uint64_t
+thread_get_runtime_self(void)
+{
+	return test_time() - fake_waited;
+}
+
+/* the big group's row while the last frame was worked on, and once it was done */
+static uint32_t row_working, row_after;
+
+/* a frame told: its work took USED of the HAD us left from its start on (AT_TOP: as long as that at the group's top speed), WAITED
+ * of them waiting, and shown GAP us after the one before */
 static void
-frame(uint64_t used, uint64_t had, uint32_t gap)
+frame_told(uint64_t used, bool at_top, uint64_t waited, uint64_t had, uint32_t gap)
 {
 	static uint64_t number;
 	struct perfcontrol_work_interval_instance told_of = { .ctl = WORK_INTERVAL_START, .create_flags = 0x2u << 28 };
-	uint64_t us;
 
-	/* (the clock goes on by itself: the work is made of it, and is as long as that or a little longer) */
 	told_of.instance_id = ++number;
-	nanoseconds_to_absolutetime(NSEC_PER_USEC, &us);
-	const uint64_t start = mach_absolute_time();
-	told_of.start = start;
-	told_of.deadline = start + had * us;
+	told_of.start = test_clock;
+	told_of.deadline = test_clock + had * NSEC_PER_USEC;
 	frames_told(NULL, &told_of);
-	while (mach_absolute_time() < start + used * us) {
+	row_working = epss.wanted[1];
+	if (at_top) {
+		used = used * gov[1].khz[gov[1].top] / gov[1].khz[row_working];
 	}
+	test_clock += used * NSEC_PER_USEC;
+	fake_waited += waited * NSEC_PER_USEC;
 	told_of.ctl = WORK_INTERVAL_FINISH;
 	frames_told(NULL, &told_of);
+	row_after = epss.wanted[1];
 	hakios_cpufreq_frame_shown(gap, 8333);
+	test_clock += gap > used ? (gap - used) * NSEC_PER_USEC : 0;
+}
+
+static void
+frame(uint64_t used, uint64_t had, uint32_t gap)
+{
+	frame_told(used, false, 0, had, gap);
 }
 
 /* the clocks by the frames' work: a movie's frames as fast as they need it, an interface in motion at the top */
@@ -510,6 +541,7 @@ governor_goes_by_the_frames(void)
 	governed();
 	nanoseconds_to_absolutetime(GOV_HINT_MS * NSEC_PER_MSEC, &gov_hint_span);
 	fake_cpu = 4;
+	test_clock = NSEC_PER_SEC;
 	CHECK(frames_told != NULL, "the frames' work asked for");
 	for (int i = 0; i < 40; i++) {
 		frame(200, 6000, i % 3 ? 16667 : 12000);
@@ -517,21 +549,53 @@ governor_goes_by_the_frames(void)
 	}
 	CHECK(epss.wanted[1] <= 1, "easy frames, one now and then early: as the load asks: %u", epss.wanted[1]);
 	for (int i = 0; i < 12; i++) {
-		frame(2800, 4000, 16667);       /* as much as it is to be: the speed there is is enough */
+		frame_told(1000, true, 0, 4000, 16667);
 		look(20);
 	}
-	CHECK(epss.wanted[1] >= 1 && epss.wanted[1] < 8, "hardly in time at a low row: faster, not the top: %u", epss.wanted[1]);
+	CHECK(row_working >= 1 && row_working < 8, "never in time at the lowest row: faster, not the top: %u", row_working);
+	CHECK(gov_frames_late == 1, "in time from the second one on: %llu late", (unsigned long long)gov_frames_late);
+	CHECK(row_after <= 1 && epss.wanted[1] <= 1, "and as the load asks once it is done: %u, %u", row_after, epss.wanted[1]);
+	CHECK(gov_memory_khz(1) > gov[1].khz[gov[1].row], "the memory stays with the frames: %u", gov_memory_khz(1));
 	for (int i = 0; i < 12; i++) {
 		frame(5000, 4000, 16667);
 		look(20);
 	}
-	CHECK(epss.wanted[1] == 8 && gov_frames_late == 12, "never in time: up to the top: %u, %llu late", epss.wanted[1],
+	CHECK(row_working == 8 && gov_frames_late == 13, "never in time: up to the top: %u, %llu late", row_working,
 	    (unsigned long long)gov_frames_late);
+	CHECK(gov[1].khz[row_after] == 1209600, "but for its work alone, and half of it after: %u", gov[1].khz[row_after]);
+	gov_between_pct = 0;
+	for (int i = 0; i < 6; i++) {
+		frame(5000, 4000, 16667);
+		look(20);
+	}
+	CHECK(row_after <= 1, "or nothing of it: %u", row_after);
+	gov_between_pct = 50;
 	for (int i = 0; i < 60; i++) {
 		frame(200, 6000, 16667);
 		look(20);
 	}
-	CHECK(epss.wanted[1] <= 1, "easy again: down: %u", epss.wanted[1]);
+	CHECK(row_working <= 1, "easy again: down: %u", row_working);
+	for (int i = 0; i < 12; i++) {
+		frame_told(5000, false, 4800, 4000, 16667);
+	}
+	CHECK(row_working <= 1 && gov_frames_late == 31, "late for what it waited for: no faster: %u, %llu late", row_working,
+	    (unsigned long long)gov_frames_late);
+	frame(200, 6000, 40000);
+	look(20);
+	/* one begun and never ended */
+	gov_between_pct = 0;
+	os_atomic_store(&gov_frame_need, 1000, relaxed);
+	os_atomic_store(&gov_frame_open, test_clock - gov_hint_span, relaxed);
+	look(20);
+	CHECK(epss.wanted[1] <= 1, "a frame that never ends is none: %u", epss.wanted[1]);
+	os_atomic_store(&gov_frame_open, test_clock, relaxed);
+	look(20);
+	CHECK(epss.wanted[1] == 8, "a look in a frame's work leaves it its speed: %u", epss.wanted[1]);
+	os_atomic_store(&gov_frame_open, 0, relaxed);
+	look(20);
+	CHECK(epss.wanted[1] <= 1, "done: %u", epss.wanted[1]);
+	gov_between_pct = 50;
+	os_atomic_store(&gov_frame_need, 0, relaxed);
 	frame(200, 6000, 8333);
 	frame(200, 6000, 8333);
 	look(20);
@@ -539,7 +603,7 @@ governor_goes_by_the_frames(void)
 	frame(200, 6000, 8333);
 	look(20);
 	CHECK(epss.wanted[1] == 8, "three at the panel's rate: the interface moves: the top: %u", epss.wanted[1]);
-	CHECK(gov_frames == 40 + 12 + 12 + 60 + 3, "counted: %llu", (unsigned long long)gov_frames);
+	CHECK(gov_frames == 40 + 12 + 12 + 6 + 60 + 12 + 1 + 3, "counted: %llu", (unsigned long long)gov_frames);
 }
 
 /* at the run's end the governed groups at their top rows, and no other written */

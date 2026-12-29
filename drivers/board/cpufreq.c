@@ -615,14 +615,24 @@ SYSCTL_UINT(_kern_hakios, OID_AUTO, qos_place, CTLFLAG_RW | CTLFLAG_LOCKED, &qos
 /* (boot-arg gov_hint_pct=N and sysctl kern.hakios.gov_hint_pct: another floor while the interface moves, 0 to 100 -- for
  * an A/B in one boot, the governor taking a change at its next look) */
 static uint32_t gov_hint_pct = GOV_HINT_PCT;
+/* gov_split=0: the fast cores at gov_hint_pct while any frame is shown, not at the speed a frame's work needs while it is done */
 static uint32_t gov_split = 1;
+/*
+ * gov_between_pct=N (0 to 100): while frames are shown the fast cores have no less than that much of the speed a frame's work
+ * needs in between, too. The camera's own threads and the GPU's work for the frame then, in bursts too short for the load to
+ * show: at the lowest rows 1 in 12 of a 4K60 viewfinder's pictures came too late to be shown for itself. Half of the frames'
+ * speed costs little: a cycle at 1.2 GHz takes 1.4 times the energy of the lowest row's, at the top 2.9 times.
+ */
+static uint32_t gov_between_pct = 50;
 static uint32_t screen_off_cap = 1;
 SYSCTL_DECL(_kern_hakios);
+SYSCTL_UINT(_kern_hakios, OID_AUTO, gov_between_pct, CTLFLAG_RW | CTLFLAG_LOCKED, &gov_between_pct, 0,
+    "the fast groups' floor between two frames' work, in % of the speed that has");
 SYSCTL_UINT(_kern_hakios, OID_AUTO, gov_hint_pct, CTLFLAG_RW | CTLFLAG_LOCKED, &gov_hint_pct, 0,
     "the governed groups' floor while the interface moves, in % of their top speed");
 SYSCTL_UINT(_kern_hakios, OID_AUTO, gov_split, CTLFLAG_RW | CTLFLAG_LOCKED, &gov_split, 0,
-    "1: the fast groups at gov_hint_pct for a finger or an interface in motion, else at the speed the frames' work needs, "
-    "the small one by its load alone; 0: all of them at gov_hint_pct while any frame is shown");
+    "1: the fast groups at gov_hint_pct for a finger or an interface in motion, else at the speed a frame's work needs while "
+    "it is done, the small one by its load alone; 0: all of them at gov_hint_pct while any frame is shown");
 SYSCTL_UINT(_kern_hakios, OID_AUTO, screen_off_cap, CTLFLAG_RW | CTLFLAG_LOCKED, &screen_off_cap, 0,
     "1: cap small group below its efficiency knee while screen is off (lifted on audio or big-core wake); 0: uncapped");
 static uint64_t gov_hint_at;            /* mach_absolute_time() of the last hint (touch or frame) */
@@ -634,6 +644,7 @@ static int gov_small_group = -1;
 static struct gov_group {
 	vm_offset_t base;               /* 0: not governed */
 	uint32_t rows, khz[GOV_ROWS], top, cap_row, eff_row, row, down_looks, down_most;
+	uint32_t load_row;              /* the row its load asks for, and between two frames' work the one it has */
 	uint32_t cores;                 /* the kernel's cores in it, by cpu number */
 	uint32_t hint_row;              /* the lowest row while the interface moves (gov_hint_pct) */
 	uint32_t hint_pct;              /* ...for that floor */
@@ -692,6 +703,7 @@ hakios_cpufreq_set_cap(uint32_t domain, uint32_t row)
 	g = &gov[domain];
 	if (g->base != 0) {
 		g->cap_row = MIN(row, g->top);
+		g->load_row = MIN(g->load_row, g->cap_row);
 		if (g->row > g->cap_row) {
 			gov_set(g, g->cap_row);
 		}
@@ -772,10 +784,11 @@ gov_start(void)
 		}
 		PE_parse_boot_argn("gov_hint_pct", &gov_hint_pct, sizeof(gov_hint_pct));
 		PE_parse_boot_argn("gov_split", &gov_split, sizeof(gov_split));
+		PE_parse_boot_argn("gov_between_pct", &gov_between_pct, sizeof(gov_between_pct));
 		PE_parse_boot_argn("screen_off_cap", &screen_off_cap, sizeof(screen_off_cap));
 		gov_hint_row(g);
 		/* (an index into khz[] and looks_at[]: never past the table, whatever the register reads; Linux bounds it too) */
-		g->row = MIN(rd(g->base + layout->perf_state), g->top);
+		g->load_row = g->row = MIN(rd(g->base + layout->perf_state), g->top);
 		if (!gov_on) {
 			gov_on = true;
 			sched_perfcontrol_register_callbacks(&perf_callbacks, 0);       /* (the frames' work told) */
@@ -816,6 +829,7 @@ hakios_cpufreq_touch_hint(void)
 			gov_set(g, g->hint_row);
 			cpw_touch_boosts++;
 		}
+		g->load_row = MAX(g->load_row, MIN(g->hint_row, g->cap_row));
 	}
 	lck_mtx_unlock(&cpufreq_lock);
 }
@@ -845,39 +859,79 @@ hakios_cpufreq_frame_shown(uint32_t gap_us, uint32_t period_us)
  * two frames on the panel was all there was to go by: the camera's 60 a second, each a millisecond or three early or late,
  * looked like frames missed all the time, and the fast cores and the memory stood at their top for it.
  * The speed asked for is the one that has the work done in GOV_FRAME_AIM of its time: more at once, less by an eighth of
- * the way a frame. The frame's own start is the display's beat, some 2 ms before the thread is at it: its time is from
- * the call on. No lock here: it is the window server's system call.
+ * the way a frame. The work is what the thread ran: what it waited for in between takes as long at any speed, and has the
+ * rest of the time. The frame's own start is the display's beat, some 2 ms before the thread is at it: its time is from
+ * the call on.
+ * The fast groups have that speed from the call that begins a frame to the one that ends it, and are at their load's in
+ * between, or at gov_between_pct of it: a camera's frame is 3.6 ms of work in 33, and all else ran at the frame's 2.4 and
+ * 2.9 GHz meanwhile. The memory
+ * does not go up and down with each: it has the frames' speed all along (gov_memory_khz()).
+ * The lock is only tried here, in the window server's system call: a look that has it does the same.
  */
 #define GOV_FRAME_AIM           70              /* % of its time */
+#define GOV_FRAME_MEMORY_KHZ    2600000u        /* as far as the memory goes for frames: the row under its top (soc_sleep.c, floor_rows[]) */
 static uint32_t gov_frame_need;                 /* the speed the frames need, in thousandths of the top */
-static uint64_t gov_frames, gov_frames_late, gov_frame_us, gov_frame_had_us;
+static uint64_t gov_frame_open;                 /* mach_absolute_time() at the start of the frame being worked on (0: none) */
+static uint64_t gov_frames, gov_frames_late, gov_frame_us, gov_frame_wait_us, gov_frame_had_us;
+
+/* the row of G a frame's work has: its load's and no less than the frames' need while one is worked on */
+static uint32_t
+gov_frame_row(const struct gov_group *g)
+{
+	const uint64_t open = os_atomic_load(&gov_frame_open, relaxed);
+	const uint32_t need = os_atomic_load(&gov_frame_need, relaxed);
+	uint32_t row = g->load_row;
+
+	/* (one that never ends is none) */
+	if (os_atomic_load(&gov_split, relaxed) != 0 && (int)(g - gov) != gov_small_group && open != 0 &&
+	    mach_absolute_time() - open < gov_hint_span) {
+		for (; row < g->top && g->khz[row] < g->khz[g->top] / 1000 * need; row++) {
+		}
+	}
+	return row;
+}
+
+static void
+gov_frame_rows(void)
+{
+	if (!lck_mtx_try_lock(&cpufreq_lock)) {
+		return;
+	}
+	for (uint32_t d = 0; gov_on && d < CPUFREQ_GROUPS; d++) {
+		if (gov[d].base != 0 && (int)d != gov_small_group) {
+			gov_set(&gov[d], gov_frame_row(&gov[d]));
+		}
+	}
+	lck_mtx_unlock(&cpufreq_lock);
+}
 
 static void
 gov_frame_work(perfcontrol_state_t state __unused, perfcontrol_work_interval_instance_t frame)
 {
-	static uint64_t number, began;
-	const uint64_t now = mach_absolute_time();
+	static uint64_t number, began, ran;
+	const uint64_t now = mach_absolute_time(), runs = thread_get_runtime_self();
 	const uint32_t cpu = (uint32_t)cpu_number();
-	uint64_t used, had = 0;
+	uint64_t took, used, had = 0;
 
 	if (frame->ctl == WORK_INTERVAL_START) {
 		number = frame->instance_id;
 		began = now;
+		ran = runs;
+		os_atomic_store(&gov_frame_open, now, relaxed);
+		gov_frame_rows();
 	}
-	if (frame->ctl != WORK_INTERVAL_FINISH || frame->instance_id != number || frame->deadline == 0) {
+	if (frame->ctl != WORK_INTERVAL_FINISH || frame->instance_id != number) {
 		return;
 	}
-	absolutetime_to_nanoseconds(now - began, &used);
+	absolutetime_to_nanoseconds(now - began, &took);
+	absolutetime_to_nanoseconds(runs - ran, &used);
 	if (frame->deadline > began) {
 		absolutetime_to_nanoseconds(frame->deadline - began, &had);
 	}
-	used /= NSEC_PER_USEC;
+	took /= NSEC_PER_USEC;
+	used = MIN(used / NSEC_PER_USEC, took);
 	had = MAX(had / NSEC_PER_USEC, 1000);           /* (begun with less than a millisecond left: that was not the work's) */
-	os_atomic_inc(&gov_frames, relaxed);
-	os_atomic_add(&gov_frames_late, used > had, relaxed);
-	os_atomic_add(&gov_frame_us, used, relaxed);
-	os_atomic_add(&gov_frame_had_us, had, relaxed);
-	for (uint32_t d = 0; d < CPUFREQ_GROUPS; d++) {
+	for (uint32_t d = 0; frame->deadline != 0 && d < CPUFREQ_GROUPS; d++) {
 		const struct gov_group *g = &gov[d];
 
 		if (g->base != 0 && cpu < 32 && (g->cores >> cpu & 1) != 0) {
@@ -888,6 +942,30 @@ gov_frame_work(perfcontrol_state_t state __unused, perfcontrol_work_interval_ins
 			os_atomic_store(&gov_frame_need, need >= was ? need : was - (was - need + 7) / 8, relaxed);
 		}
 	}
+	os_atomic_store(&gov_frame_open, 0, relaxed);
+	gov_frame_rows();
+	if (frame->deadline != 0) {
+		os_atomic_inc(&gov_frames, relaxed);
+		os_atomic_add(&gov_frames_late, took > had, relaxed);
+		os_atomic_add(&gov_frame_us, used, relaxed);
+		os_atomic_add(&gov_frame_wait_us, took - used, relaxed);
+		os_atomic_add(&gov_frame_had_us, had, relaxed);
+	}
+}
+
+/* the speed of group D as the memory follows it (under the lock): its load's, and while frames are shown the one they need */
+static uint32_t
+gov_memory_khz(uint32_t d)
+{
+	const struct gov_group *g = &gov[d];
+	const uint64_t hint = os_atomic_load(&gov_hint_at, relaxed);
+	uint32_t khz = g->khz[g->load_row];
+
+	if (os_atomic_load(&gov_split, relaxed) != 0 && (int)d != gov_small_group && hint != 0 &&
+	    mach_absolute_time() - hint < gov_hint_span) {
+		khz = MAX(khz, MIN(g->khz[g->top] / 1000 * os_atomic_load(&gov_frame_need, relaxed), GOV_FRAME_MEMORY_KHZ));
+	}
+	return khz;
 }
 
 static int
@@ -896,9 +974,10 @@ frame_work_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unuse
 	const uint64_t frames = os_atomic_load(&gov_frames, relaxed), n = MAX(frames, 1);
 	char text[200];
 
-	snprintf(text, sizeof(text), "%llu frames, %llu late; %llu us of work in %llu, the mean; speed needed now %u of 1000", frames,
-	    os_atomic_load(&gov_frames_late, relaxed), os_atomic_load(&gov_frame_us, relaxed) / n,
-	    os_atomic_load(&gov_frame_had_us, relaxed) / n, os_atomic_load(&gov_frame_need, relaxed));
+	snprintf(text, sizeof(text), "%llu frames, %llu late; %llu us of work and %llu of waiting in %llu, the mean; speed needed now "
+	    "%u of 1000", frames, os_atomic_load(&gov_frames_late, relaxed), os_atomic_load(&gov_frame_us, relaxed) / n,
+	    os_atomic_load(&gov_frame_wait_us, relaxed) / n, os_atomic_load(&gov_frame_had_us, relaxed) / n,
+	    os_atomic_load(&gov_frame_need, relaxed));
 	return SYSCTL_OUT(req, text, strlen(text) + 1);
 }
 SYSCTL_PROC(_kern_hakios, OID_AUTO, frame_work, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0, frame_work_sysctl, "A",
@@ -920,7 +999,8 @@ gov_look(const uint32_t *busy)
 	    !(psci_smp_screen_off_level != NULL && psci_smp_screen_off_level() >= 2);
 	const uint64_t motion = os_atomic_load(&gov_motion_at, relaxed);
 	const bool in_motion = motion != 0 && now - motion < gov_hint_span;
-	const uint32_t frames_need = moving ? os_atomic_load(&gov_frame_need, relaxed) : 0;
+
+	const uint32_t between = os_atomic_load(&gov_frame_need, relaxed) * MIN(gov_between_pct, 100u) / 100;
 
 	gov_hinted += moving;
 	lck_mtx_lock(&cpufreq_lock);
@@ -936,13 +1016,13 @@ gov_look(const uint32_t *busy)
 				most = MAX(most, busy[i]);
 			}
 		}
-		/* what the busiest core did, at the speed it had, with room to spare */
-		need = (uint32_t)((uint64_t)g->khz[g->row] * most * GOV_HEADROOM_PCT / 10000);
+		/* what the busiest core did, at the speed it had (a frame's work has its own), with room to spare */
+		need = (uint32_t)((uint64_t)g->khz[g->load_row] * most * GOV_HEADROOM_PCT / 10000);
 		for (want = 0; want < g->top && g->khz[want] < need; want++) {
 		}
 		if (most >= GOV_UP_BUSY) {
 			/* it may want any speed: half as much again, the top in 24 ms from the lowest row */
-			for (; want < g->top && g->khz[want] < g->khz[g->row] / 2 * 3; want++) {
+			for (; want < g->top && g->khz[want] < g->khz[g->load_row] / 2 * 3; want++) {
 			}
 		}
 		if (g->hint_pct != MIN(gov_hint_pct, 100u)) {
@@ -952,29 +1032,29 @@ gov_look(const uint32_t *busy)
 			if (moving && want < g->hint_row) {
 				want = g->hint_row;
 			}
-		} else if ((int)d != gov_small_group) {
-			if (touching || in_motion) {
-				want = MAX(want, g->hint_row);
-			} else {
-				for (; want < g->top && g->khz[want] < g->khz[g->top] / 1000 * frames_need; want++) {
-				}
+		} else if ((int)d != gov_small_group && (touching || in_motion)) {
+			want = MAX(want, g->hint_row);
+		} else if ((int)d != gov_small_group && moving) {
+			for (; want < g->top && g->khz[want] < g->khz[g->top] / 1000 * between; want++) {
 			}
 		}
 		if (cap_small && (int)d == gov_small_group && want > g->eff_row) {
 			want = g->eff_row;
 		}
-		if (want >= g->row) {
-			gov_set(g, want);
+		want = MIN(want, g->cap_row);
+		if (want >= g->load_row) {
+			g->load_row = want;
 			g->down_looks = 0;
 			g->down_most = 0;
 		} else {
 			g->down_most = MAX(g->down_most, want);
 			if (++g->down_looks >= GOV_DOWN_LOOKS) {
-				gov_set(g, g->down_most);
+				g->load_row = g->down_most;
 				g->down_looks = 0;
 				g->down_most = 0;
 			}
 		}
+		gov_set(g, gov_frame_row(g));
 		g->looks_at[g->row]++;
 	}
 	lck_mtx_unlock(&cpufreq_lock);
@@ -1173,7 +1253,7 @@ park_thread(void *arg __unused, wait_result_t wr __unused)
 			lck_mtx_lock(&cpufreq_lock);
 			for (uint32_t d = 0; d < CPUFREQ_GROUPS; d++) {
 				if (gov[d].base != 0) {
-					khz[d] = gov[d].khz[gov[d].row];
+					khz[d] = gov_memory_khz(d);
 				}
 			}
 			lck_mtx_unlock(&cpufreq_lock);

@@ -163,6 +163,7 @@ void thread_wakeup_one(void *event);
 kern_return_t kernel_thread_start(thread_continue_t fn, void *arg, thread_t *thread);
 void thread_deallocate(thread_t thread);
 thread_t current_thread(void);
+uint64_t thread_get_runtime_self(void);        /* (the test's own) */
 kern_return_t clear_wait(thread_t thread, wait_result_t result);   /* a wait that was declared is taken back */
 /*
  * Called, if a test sets it, when a thread is about to declare a wait without a time: the moment between
