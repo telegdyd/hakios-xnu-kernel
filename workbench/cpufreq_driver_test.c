@@ -932,6 +932,42 @@ by_app_memory(void)
 	CHECK(gov_memory_khz(2) == gov[2].khz[0], "none for a while: %u", gov_memory_khz(2));
 }
 
+/* the memory: up at once, down when several looks wanted less, and then to the most of theirs */
+static void
+by_app_memory_holds(void)
+{
+	uint32_t top, low, some;
+
+	by_app();
+	look(0);
+	low = gov_memory_look(2);
+	CHECK(low == gov[2].khz[0], "nothing runs: %u", low);
+	gov[2].load_row = gov[2].top;
+	top = gov_memory_look(2);
+	CHECK(top == gov[2].khz[gov[2].top], "at once: %u", top);
+	for (uint32_t i = 1; i < gov_memory_looks; i++) {
+		gov[2].load_row = i == 2 ? 5 : 0;
+		CHECK(gov_memory_look(2) == top, "held at look %u", i);
+	}
+	gov[2].load_row = 0;
+	some = gov_memory_look(2);
+	CHECK(some == gov[2].khz[5], "the most of them: %u", some);
+	for (uint32_t i = 0; i < 10 * gov_memory_looks; i++) {
+		gov[2].load_row = i % gov_memory_looks == 0 ? 5 : 0;
+		CHECK(gov_memory_look(2) == some, "wanted now and then: it stays");
+	}
+	gov[2].load_row = 0;
+	for (uint32_t i = 0; i < 2 * gov_memory_looks; i++) {
+		(void)gov_memory_look(2);
+	}
+	CHECK(gov_memory_look(2) == low, "and down");
+	gov_app_live = false;
+	gov[2].load_row = gov[2].top;
+	(void)gov_memory_look(2);
+	gov[2].load_row = 0;
+	CHECK(gov_memory_look(2) == gov_memory_khz(2) && gov_memory_look(2) < top, "without the switch as before");
+}
+
 /* a frame that needs little takes nothing from the others of its group, nor from a finger that has just landed */
 static void
 by_app_frames_and_others(void)
@@ -1276,7 +1312,8 @@ main(int argc, char **argv)
 		{ "by_app_rows", by_app_rows }, { "by_app_up_and_down", by_app_up_and_down }, { "by_app_under_the_cap", by_app_under_the_cap },
 		{ "by_app_touched", by_app_touched }, { "by_app_frames", by_app_frames },
 		{ "by_app_frames_and_others", by_app_frames_and_others }, { "by_app_frames_that_wait", by_app_frames_that_wait },
-		{ "by_app_heavy_frames", by_app_heavy_frames }, { "by_app_memory", by_app_memory }, { "by_app_on_and_off", by_app_on_and_off },
+		{ "by_app_heavy_frames", by_app_heavy_frames }, { "by_app_memory", by_app_memory },
+		{ "by_app_memory_holds", by_app_memory_holds }, { "by_app_on_and_off", by_app_on_and_off },
 		{ "by_app_no_ask_is_lost", by_app_no_ask_is_lost }, { "rows_are_timed", rows_are_timed },
 		{ "governor_quiesced", governor_quiesced }, { "governor_leaves_a_shared_group", governor_leaves_a_shared_group },
 		{ "governor_not_with_thermal", governor_not_with_thermal }, { "small_cores_parked", small_cores_parked },

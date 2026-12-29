@@ -672,6 +672,7 @@ static struct gov_group {
 	uint64_t at[2][GOV_ROWS];       /* time at each row, mach_absolute_time() units: [0] screen on, [1] off */
 	uint64_t row_since;             /* ... counted up to here */
 	_Atomic uint32_t held;          /* 1: its row is being set (gov_hold()) */
+	uint32_t memory_khz, memory_most, memory_downs; /* gov_memory_look() */
 	/* gov_by_app (below) */
 	uint32_t gives[GOV_ROWS];       /* what a core gives at each row, of APP_LOAD_FULL */
 	uint8_t row_of[GOV_STEPS + 1];  /* the lowest row that gives so many GOV_STEPS'ths of it */
@@ -1301,6 +1302,36 @@ gov_memory_khz(uint32_t d)
 	return khz;
 }
 
+/*
+ * ... at a look (once in each): up at once, down to the most that any look wanted when gov_memory_looks of them wanted less. With
+ * gov_by_app the cores' speed is another at each look, and the memory's changed 48 times a second with it as a list was scrolled:
+ * 112 frames a second, 116 with the old rule, whose loads come down slowly themselves.
+ */
+static uint32_t gov_memory_looks = GOV_DOWN_LOOKS;
+SYSCTL_UINT(_kern_hakios, OID_AUTO, gov_memory_looks, CTLFLAG_RW | CTLFLAG_LOCKED, &gov_memory_looks, 0,
+    "with gov_by_app: after so many looks (of 8 ms) that want less the memory is slower");
+
+static uint32_t
+gov_memory_look(uint32_t d)
+{
+	struct gov_group *g = &gov[d];
+	const uint32_t khz = gov_memory_khz(d);
+
+	if (!gov_app_live || khz >= g->memory_khz) {
+		g->memory_khz = khz;
+		g->memory_most = 0;
+		g->memory_downs = 0;
+	} else {
+		g->memory_most = MAX(g->memory_most, khz);
+		if (++g->memory_downs >= gov_memory_looks) {
+			g->memory_khz = g->memory_most;
+			g->memory_most = 0;
+			g->memory_downs = 0;
+		}
+	}
+	return g->memory_khz;
+}
+
 static int
 frame_work_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
 {
@@ -1612,7 +1643,7 @@ park_thread(void *arg __unused, wait_result_t wr __unused)
 			lck_mtx_lock(&cpufreq_lock);
 			for (uint32_t d = 0; d < CPUFREQ_GROUPS; d++) {
 				if (gov[d].base != 0) {
-					khz[d] = gov_memory_khz(d);
+					khz[d] = gov_memory_look(d);
 				}
 			}
 			lck_mtx_unlock(&cpufreq_lock);
