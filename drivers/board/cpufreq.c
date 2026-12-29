@@ -1137,24 +1137,40 @@ hakios_cpufreq_frame_shown(uint32_t gap_us, uint32_t period_us)
 static uint32_t gov_frame_need;                 /* the speed the frames need, in thousandths of the top */
 static uint64_t gov_frame_open;                 /* mach_absolute_time() at the start of the frame being worked on (0: none) */
 static uint64_t gov_frames, gov_frames_late, gov_frame_us, gov_frame_wait_us, gov_frame_had_us;
-static struct hakios_app_load_work gov_frame_did; /* for gov_by_app: a frame's work lately, and its waiting for the memory (app_load.h) */
+/* for gov_by_app: a frame's work lately and its waiting for the memory (app_load.h), of a typical one and of a heavy one */
+static struct hakios_app_load_work gov_frame_did, gov_frame_most;
 static uint32_t gov_frame_asks;                 /* and the speed the last one asked for, of APP_LOAD_FULL */
 
-/* up with a heavier frame at once, an eighth of the way down with each lighter one, as gov_frame_need */
+/* a typical frame: an eighth of the way to each one; a heavy one: up at once, and an eighth of the way down with each lighter one */
 static inline uint64_t
-gov_frame_follow(uint64_t was, uint64_t is)
+gov_frame_typical(uint64_t was, uint64_t is)
 {
-	return is >= was ? is : was - (was - is + 7) / 8;
+	return was == 0 ? is : is >= was ? was + (is - was) / 8 : was - (was - is) / 8;
+}
+
+static inline uint64_t
+gov_frame_heavy(uint64_t was, uint64_t is)
+{
+	return is >= was ? is : was - (was - is) / 8;
 }
 
 /*
- * What a frame that begins now and has LEFT ticks asks for, to be done in them: its work in the time that remains beside its waiting for the
- * memory, which no clock shortens. That is an estimate from the frames before: it is believed for half of LEFT at most.
+ * What a frame that begins now and has LEFT ticks asks for: the speed that a typical one is done with in *PLAN ticks. If it is not done
+ * then it has the top speed (board/app_load.c), and the plan leaves just the time that a heavy one takes longer than a typical one at
+ * the top. So a heavy one is in time as well, and the others do not pay for it: a film's frames are 2 ms of work, one in ten 5. Without
+ * such heavy ones a frame is done after GOV_FRAME_AIM of its time all the same.
+ * What a frame waits for the memory no clock shortens: it goes from its time. That is an estimate, believed for half of the plan at most.
  */
 static uint32_t
-gov_frame_speed(uint64_t left)
+gov_frame_speed(uint64_t left, uint64_t *plan)
 {
-	return (uint32_t)MIN(gov_frame_did.did / (left - MIN(gov_frame_did.stalled, left / 2)), APP_LOAD_FULL);
+	const uint64_t heavy = (gov_frame_most.did >> 20) + gov_frame_most.stalled, typical = (gov_frame_did.did >> 20) + gov_frame_did.stalled;
+	const uint64_t longer = heavy > typical ? heavy - typical : 0;
+	const uint64_t time = MIN(left * GOV_FRAME_AIM / 100, left > longer ? left - longer : 0);
+	const uint64_t work = time - MIN(gov_frame_did.stalled, time / 2);
+
+	*plan = time;
+	return work == 0 ? APP_LOAD_FULL : (uint32_t)MAX(MIN(gov_frame_did.did / work, APP_LOAD_FULL), 1);
 }
 
 /* the row of G a frame's work has: its load's and no less than the frames' need while one is worked on */
@@ -1203,11 +1219,12 @@ gov_frame_work(perfcontrol_state_t state, perfcontrol_work_interval_instance_t f
 		began = now;
 		ran = runs;
 		os_atomic_store(&gov_frame_open, now, relaxed);
-		/* (done after GOV_FRAME_AIM of the time it has, a millisecond at least) */
-		const uint64_t left = frame->deadline > now ? MAX(frame->deadline - now, gov_hint_span / GOV_HINT_MS) * GOV_FRAME_AIM / 100 : 0;
+		const bool known = frame->deadline > now && gov_frame_did.did != 0;
+		uint64_t plan = 0;
 
-		gov_frame_asks = left != 0 ? gov_frame_speed(left) : 0;
-		before = hakios_app_load_frame(state, true, gov_frame_asks, left != 0 ? now + left : 0);
+		/* (a millisecond at least: begun with less, that was not the work's) */
+		gov_frame_asks = known ? gov_frame_speed(MAX(frame->deadline - now, gov_hint_span / GOV_HINT_MS), &plan) : 0;
+		before = hakios_app_load_frame(state, true, gov_frame_asks, known ? now + plan : 0);
 		gov_frame_rows();
 	}
 	if (frame->ctl != WORK_INTERVAL_FINISH || frame->instance_id != number) {
@@ -1233,8 +1250,12 @@ gov_frame_work(perfcontrol_state_t state, perfcontrol_work_interval_instance_t f
 		}
 	}
 	did = hakios_app_load_frame(state, false, 0, 0);
-	gov_frame_did.did = gov_frame_follow(gov_frame_did.did, did.did - before.did);
-	gov_frame_did.stalled = gov_frame_follow(gov_frame_did.stalled, did.stalled - before.stalled);
+	did.did -= before.did;
+	did.stalled -= before.stalled;
+	gov_frame_most.did = gov_frame_heavy(gov_frame_most.did, did.did);
+	gov_frame_most.stalled = gov_frame_heavy(gov_frame_most.stalled, did.stalled);
+	gov_frame_did.did = gov_frame_typical(gov_frame_did.did, did.did);
+	gov_frame_did.stalled = gov_frame_typical(gov_frame_did.stalled, did.stalled);
 	os_atomic_store(&gov_frame_open, 0, relaxed);
 	gov_frame_rows();
 	if (frame->deadline != 0) {
@@ -1429,10 +1450,11 @@ cpupower_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused 
 	lck_mtx_lock(&cpufreq_lock);
 	at = (size_t)snprintf(text, sizeof(text),
 	    "screen on %llu.%llu s (moving %llu.%llu s, touch_boosts %u), off %llu.%llu s; by app %u, up %llu down %llu, frames ask %llu of 1000 "
-	    "for %llu us of work and %llu of stalls",
+	    "for %llu us of work and %llu of stalls, a heavy one %llu and %llu",
 	    cpupower_ds(cpw_on) / 10, cpupower_ds(cpw_on) % 10, cpupower_ds(cpw_moving) / 10, cpupower_ds(cpw_moving) % 10,
 	    cpw_touch_boosts, cpupower_ds(cpw_off) / 10, cpupower_ds(cpw_off) % 10, gov_app_live, os_atomic_load(&gov_app_raises, relaxed),
-	    gov_app_lowers, gov_frame_asks * 1000ull >> 20, gov_us(gov_frame_did.did >> 20), gov_us(gov_frame_did.stalled));
+	    gov_app_lowers, gov_frame_asks * 1000ull >> 20, gov_us(gov_frame_did.did >> 20), gov_us(gov_frame_did.stalled),
+	    gov_us(gov_frame_most.did >> 20), gov_us(gov_frame_most.stalled));
 	if (psci_smp_screen_off_stats != NULL && at < sizeof(text) - 96) {
 		uint64_t lvl_abs[4] = { 0 };
 		uint32_t lvls = 0, chg = 0;

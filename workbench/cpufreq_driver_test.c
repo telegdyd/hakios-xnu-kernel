@@ -860,13 +860,49 @@ by_app_frames_that_wait(void)
 	CHECK(frame_until == test_clock - NSEC_PER_MSEC + 56 * NSEC_PER_MSEC / 10, "to be done after 5.6 ms");
 	CHECK(NEAR(frame_need, APP_LOAD_FULL / 100 * 55, APP_LOAD_FULL / 100), "2 ms of work and 2 of waiting in 5.6: %u of 1000",
 	    (unsigned)(frame_need * 1000ull >> 20));
-	frame_stalls += 9 * NSEC_PER_MSEC;
-	frame_done(7);
-	CHECK(frame_until == 0, "done");
-	a_frame(7, 8, 2);
-	CHECK(NEAR(frame_need, APP_LOAD_FULL / 100 * 71, APP_LOAD_FULL / 100), "2 ms of work in half of 5.6: %u of 1000",
+	for (int i = 0; i < 60; i++) {
+		frame_stalls += 9 * NSEC_PER_MSEC;
+		frame_done(7);
+		CHECK(frame_until == 0, "done");
+		a_frame(7, 8, 2);
+	}
+	CHECK(NEAR(frame_need, APP_LOAD_FULL / 100 * 71, APP_LOAD_FULL / 100), "all wait for longer than there is: 2 ms of work in half of 5.6: %u of 1000",
 	    (unsigned)(frame_need * 1000ull >> 20));
 	frame_done(7);
+}
+
+/* the plan is a typical frame's, and leaves a heavy one the time it needs: each at the top from the plan's end on is in time */
+static void
+by_app_heavy_frames(void)
+{
+	uint64_t plan;
+	uint32_t need;
+
+	by_app();
+	for (int i = 0; i < 40; i++) {
+		a_frame(7, 8, i == 38 ? 5 : 2);
+		frame_done(7);
+	}
+	/* (one of 5 and one of 2 after it: typical 2.33, heavy 4.625) */
+	a_frame(7, 8, 2);
+	plan = frame_until - (test_clock - NSEC_PER_MSEC);
+	CHECK(NEAR(plan, 5705 * NSEC_PER_USEC, 150 * NSEC_PER_USEC), "the heavy one's 2.3 ms more are left: %llu us", (unsigned long long)plan / NSEC_PER_USEC);
+	CHECK(frame_need < APP_LOAD_FULL / 100 * 45, "and the speed is a typical one's: %u of 1000", (unsigned)(frame_need * 1000ull >> 20));
+	frame_done(7);
+	for (uint32_t left = 1; left <= 33; left++) {
+		for (uint32_t heavy = 1; heavy <= left; heavy++) {
+			for (uint32_t typical = 1; typical <= heavy; typical++) {
+				gov_frame_did = (struct hakios_app_load_work){ typical * NSEC_PER_MSEC * APP_LOAD_FULL, 0 };
+				gov_frame_most = (struct hakios_app_load_work){ heavy * NSEC_PER_MSEC * APP_LOAD_FULL, 0 };
+				need = gov_frame_speed(left * NSEC_PER_MSEC, &plan);
+				if (plan > left * NSEC_PER_MSEC * 7 / 10 ||
+				    (need * plan >> 20) + left * NSEC_PER_MSEC - plan + NSEC_PER_USEC < heavy * NSEC_PER_MSEC) {
+					CHECK(false, "%u ms left, typical %u, heavy %u: %u for %llu", left, typical, heavy, need, (unsigned long long)plan);
+					return;
+				}
+			}
+		}
+	}
 }
 
 /* a frame that needs little takes nothing from the others of its group, nor from a finger that has just landed */
@@ -1212,7 +1248,8 @@ main(int argc, char **argv)
 		{ "governor_goes_by_the_frames", governor_goes_by_the_frames },
 		{ "by_app_rows", by_app_rows }, { "by_app_up_and_down", by_app_up_and_down }, { "by_app_under_the_cap", by_app_under_the_cap },
 		{ "by_app_touched", by_app_touched }, { "by_app_frames", by_app_frames },
-		{ "by_app_frames_and_others", by_app_frames_and_others }, { "by_app_frames_that_wait", by_app_frames_that_wait }, { "by_app_on_and_off", by_app_on_and_off },
+		{ "by_app_frames_and_others", by_app_frames_and_others }, { "by_app_frames_that_wait", by_app_frames_that_wait },
+		{ "by_app_heavy_frames", by_app_heavy_frames }, { "by_app_on_and_off", by_app_on_and_off },
 		{ "by_app_no_ask_is_lost", by_app_no_ask_is_lost }, { "rows_are_timed", rows_are_timed },
 		{ "governor_quiesced", governor_quiesced }, { "governor_leaves_a_shared_group", governor_leaves_a_shared_group },
 		{ "governor_not_with_thermal", governor_not_with_thermal }, { "small_cores_parked", small_cores_parked },
