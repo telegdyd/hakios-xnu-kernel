@@ -23,4 +23,18 @@ void hakios_app_load_update(perfcontrol_event event, uint32_t cpu, uint64_t now,
     uint64_t *timeout);
 extern const uint32_t hakios_app_load_state_size;
 
+/*
+ * The speeds by what runs (cpufreq.c, gov_by_app): from hakios_app_load_ask(true) on each thread that gets a core asks for the
+ * speed it needs there. False if nothing is known of the apps (app_load=0).
+ */
+bool hakios_app_load_ask(bool on);
+/* ... which cpufreq.c is told by: ASKS of APP_LOAD_FULL (0: the processor is idle). What the row that has it gives. Interrupts off. */
+uint32_t hakios_cpufreq_ask(uint32_t group, uint32_t cpu, uint32_t asks);
+void hakios_app_load_timer(uint64_t now, uint32_t flags, uint32_t cpu, uint64_t *timeout);
+/*
+ * The running thread (STATE: its own) begins a frame's work (AT_IT), or is done with it: all its work so far, in ticks x capacity.
+ * NEED: the speed its frames need, of APP_LOAD_FULL, which it has while it is at one.
+ */
+uint64_t hakios_app_load_frame(perfcontrol_state_t state, bool at_it, uint32_t need);
+
 #endif /* HAKIOS_BOARD_APP_LOAD_H */

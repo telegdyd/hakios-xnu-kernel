@@ -117,6 +117,8 @@ void hakios_tl(const char *format __unused, ...) {}
 static void (*frames_told)(perfcontrol_state_t, perfcontrol_work_interval_instance_t);
 static int fake_cpu;                    /* the processor a frame's work ends on */
 static int cpu_number(void) { return fake_cpu; }
+static __thread boolean_t interrupts = TRUE;
+static boolean_t ml_set_interrupts_enabled(boolean_t on) { boolean_t was = interrupts; interrupts = on; return was; }
 static uint64_t a_group[1];             /* the group's machine data, which the scheduler finds the group by */
 static _Atomic uint32_t told[PERFCONTROL_CLASS_MAX], told_times;
 
@@ -138,7 +140,7 @@ sched_perfcontrol_register_callbacks(struct sched_perfcontrol_callbacks *callbac
 {
 	struct thread_group_data data = { .thread_group_id = 1, .thread_group_data = a_group };
 
-	if (callbacks->version != 7 || size_of_state != 16 || callbacks->work_interval_ctl == NULL || callbacks->csw == NULL ||
+	if (callbacks->version != 10 || size_of_state != 32 || callbacks->running_timer_expire == NULL || callbacks->work_interval_ctl == NULL || callbacks->csw == NULL ||
 	    callbacks->state_update == NULL || callbacks->thread_group_deinit == NULL) {
 		abort();
 	}
@@ -154,7 +156,21 @@ static struct {
 	uint32_t khz[4], top_khz[4];
 	uint16_t per_mhz[4];
 } loads;
-const uint32_t hakios_app_load_state_size = 16;
+const uint32_t hakios_app_load_state_size = 32;
+static bool loads_known = true, loads_ask;
+bool hakios_app_load_ask(bool on) { return loads_ask = on && loads_known; }
+void hakios_app_load_timer(uint64_t now, uint32_t flags, uint32_t cpu, uint64_t *timeout) {}
+/* (a frame's work, by the test) */
+static uint64_t frame_work;
+static uint32_t frame_need;
+static bool frame_open;
+uint64_t
+hakios_app_load_frame(perfcontrol_state_t state, bool at_it, uint32_t need)
+{
+	frame_need = need;
+	frame_open = at_it;
+	return frame_work;
+}
 
 void
 hakios_app_load_start(const int8_t *group_of, uint32_t cpus, const uint32_t *khz, const uint32_t *top_khz, const uint16_t *per_mhz,
@@ -643,6 +659,247 @@ governor_goes_by_the_frames(void)
 	CHECK(gov_frames == 40 + 12 + 12 + 6 + 60 + 12 + 1 + 3, "counted: %llu", (unsigned long long)gov_frames);
 }
 
+/* ---- by the apps that run (gov_by_app) ---- */
+
+static void
+by_app(void)
+{
+	governed();
+	nanoseconds_to_absolutetime(GOV_HINT_MS * NSEC_PER_MSEC, &gov_hint_span);
+	nanoseconds_to_absolutetime(GOV_ONSET_MS * NSEC_PER_MSEC, &gov_onset_span);
+	gov_small_group = 0;                    /* (no core here says it is a small one) */
+	test_clock = NSEC_PER_SEC;
+	gov_by_app = 1;
+	look(100);
+}
+
+/* a speed asked for is the lowest row that has it, of the one scale all groups are on */
+static void
+by_app_rows(void)
+{
+	by_app();
+	CHECK(gov_app_live && loads_ask, "on");
+	CHECK(gov[2].gives[gov[2].top] == APP_LOAD_FULL, "the fastest core's top is all: %u", gov[2].gives[gov[2].top]);
+	CHECK(gov[1].gives[gov[1].top] < APP_LOAD_FULL && gov[1].gives[gov[1].top] > APP_LOAD_FULL / 4 * 3 &&
+	    gov[0].gives[gov[0].top] < APP_LOAD_FULL / 3, "a medium core's %u, a small one's %u", gov[1].gives[gov[1].top], gov[0].gives[gov[0].top]);
+	for (uint32_t d = 0; d < 3; d++) {
+		for (uint32_t asks = 1; asks <= APP_LOAD_FULL; asks += 997) {
+			const uint32_t row = gov_app_row(&gov[d], asks);
+
+			if ((row < gov[d].top && gov[d].gives[row] < asks) ||
+			    (row > 0 && gov[d].gives[row - 1] >= asks + APP_LOAD_FULL / GOV_STEPS)) {
+				CHECK(false, "group %u: %u asked for, row %u gives %u", d, asks, row, gov[d].gives[row]);
+				return;
+			}
+		}
+	}
+	CHECK(hakios_cpufreq_ask(1, 5, 1) == gov[1].gives[0], "the least there is");
+	CHECK(hakios_cpufreq_ask(1, 5, APP_LOAD_FULL) == gov[1].gives[gov[1].top], "more than a medium core has: its top");
+	CHECK(hakios_cpufreq_ask(3, 5, 77) == 77 && hakios_cpufreq_ask(9, 5, 77) == 77 && epss.elsewhere == 0, "a group that is not governed");
+}
+
+/* up from the switch on; down at the looks, once two of them have passed without its being asked for */
+static void
+by_app_up_and_down(void)
+{
+	by_app();
+	look(100);
+	look(100);
+	CHECK(epss.wanted[1] == 0 && epss.wanted[2] == 0, "nobody asks: the lowest, however busy: %u %u", epss.wanted[1], epss.wanted[2]);
+	hakios_cpufreq_ask(1, 5, APP_LOAD_FULL / 2);
+	CHECK(epss.wanted[1] == gov_app_row(&gov[1], APP_LOAD_FULL / 2) && epss.wanted[1] > 2, "at once: row %u", epss.wanted[1]);
+	CHECK(epss.wanted[2] == 0 && epss.wanted[0] == 0, "its group alone");
+	hakios_cpufreq_ask(1, 4, APP_LOAD_FULL / 8);
+	hakios_cpufreq_ask(1, 5, 0);
+	look(100);
+	CHECK(epss.wanted[1] == gov_app_row(&gov[1], APP_LOAD_FULL / 2), "over a pause: %u", epss.wanted[1]);
+	look(100);
+	CHECK(epss.wanted[1] == gov_app_row(&gov[1], APP_LOAD_FULL / 2), "of less than two looks: %u", epss.wanted[1]);
+	look(100);
+	CHECK(epss.wanted[1] == gov_app_row(&gov[1], APP_LOAD_FULL / 8), "then what runs asks for: %u", epss.wanted[1]);
+	for (int i = 0; i < 9; i++) {
+		look(100);
+	}
+	CHECK(epss.wanted[1] == gov_app_row(&gov[1], APP_LOAD_FULL / 8), "as long as it runs: %u", epss.wanted[1]);
+	hakios_cpufreq_ask(1, 4, 0);
+	look(100);
+	look(100);
+	CHECK(epss.wanted[1] == 0, "idle: %u", epss.wanted[1]);
+	CHECK(gov_memory_khz(1) == gov[1].khz[0], "and the memory with it");
+	for (int i = 0; i < 6; i++) {
+		hakios_cpufreq_frame_shown(8333, 8333);
+		look(20);
+	}
+	CHECK(epss.wanted[1] == 0 && epss.wanted[2] == 0, "frames shown ask for nothing: %u %u", epss.wanted[1], epss.wanted[2]);
+}
+
+/* what the heat allows is the most, whoever asks */
+static void
+by_app_under_the_cap(void)
+{
+	by_app();
+	hakios_cpufreq_ask(1, 5, APP_LOAD_FULL);
+	CHECK(epss.wanted[1] == 8, "the top: %u", epss.wanted[1]);
+	hakios_cpufreq_set_cap(1, 3);
+	CHECK(epss.wanted[1] == 3, "down to the cap: %u", epss.wanted[1]);
+	hakios_cpufreq_ask(1, 5, APP_LOAD_FULL);
+	look(100);
+	CHECK(epss.wanted[1] == 3, "and no further up: %u", epss.wanted[1]);
+	hakios_cpufreq_set_cap(1, 8);
+	look(100);
+	CHECK(epss.wanted[1] == 8, "until it is lifted: %u", epss.wanted[1]);
+}
+
+/* a finger: the fast cores at the top while nobody has seen yet what it starts, not for as long as it stays */
+static void
+by_app_touched(void)
+{
+	by_app();
+	look(0);
+	look(0);
+	hakios_cpufreq_touch_hint();
+	CHECK(epss.wanted[1] == 8 && epss.wanted[2] == 6 && epss.wanted[0] == 0, "at once: %u %u %u", epss.wanted[0], epss.wanted[1], epss.wanted[2]);
+	for (int ms = 0; ms < 96; ms += 8) {
+		test_clock += 8 * NSEC_PER_MSEC;
+		hakios_cpufreq_touch_hint();
+		look(0);
+	}
+	CHECK(epss.wanted[1] == 8, "for its beginning: %u", epss.wanted[1]);
+	for (int ms = 0; ms < 40; ms += 8) {
+		test_clock += 8 * NSEC_PER_MSEC;
+		hakios_cpufreq_touch_hint();
+		look(0);
+	}
+	CHECK(epss.wanted[1] == 0 && epss.wanted[2] == 0, "a finger that stays: by what it moves: %u %u", epss.wanted[1], epss.wanted[2]);
+	test_clock += 300 * NSEC_PER_MSEC;
+	hakios_cpufreq_touch_hint();
+	CHECK(epss.wanted[1] == 8, "the next one: %u", epss.wanted[1]);
+}
+
+/* the frames' need from their work and the time they have: up at once, down by an eighth of the way */
+static void
+by_app_frames(void)
+{
+	const uint64_t ms = NSEC_PER_MSEC;
+	uint32_t need;
+
+	by_app();
+	for (int i = 0; i < 3; i++) {
+		struct perfcontrol_work_interval_instance f = { .ctl = WORK_INTERVAL_START, .instance_id = 10 + i, .deadline = test_clock + 8 * ms };
+
+		frames_told(NULL, &f);
+		CHECK(frame_open, "begun");
+		test_clock += 5 * ms;
+		frame_work += 2 * ms * APP_LOAD_FULL;   /* (2 ms of the fastest core's at its top, in 8) */
+		f.ctl = WORK_INTERVAL_FINISH;
+		frames_told(NULL, &f);
+		CHECK(!frame_open, "done");
+		test_clock += 3 * ms;
+	}
+	need = frame_need;
+	CHECK(need > APP_LOAD_FULL / 100 * 35 && need < APP_LOAD_FULL / 100 * 37, "2 ms in 70 %% of 8: %u of 1000", (unsigned)(need * 1000ull >> 20));
+	for (int i = 0; i < 2; i++) {
+		struct perfcontrol_work_interval_instance f = { .ctl = WORK_INTERVAL_START, .instance_id = 20 + i, .deadline = test_clock + 8 * ms };
+
+		frames_told(NULL, &f);
+		test_clock += ms;
+		f.ctl = WORK_INTERVAL_FINISH;
+		frames_told(NULL, &f);
+	}
+	CHECK(frame_need < need && frame_need > need / 4 * 3, "one with nothing to do: %u after %u", frame_need, need);
+}
+
+/* back and forth in one boot; and without the loads the old rule goes on */
+static void
+by_app_on_and_off(void)
+{
+	loads_known = false;
+	by_app();
+	CHECK(!gov_app_live && epss.wanted[1] == 8, "without the loads: by the look's: %u", epss.wanted[1]);
+	loads_known = true;
+	look(100);
+	CHECK(gov_app_live && epss.wanted[1] == 0, "by the apps: %u", epss.wanted[1]);
+	hakios_cpufreq_ask(1, 5, APP_LOAD_FULL / 4);
+	gov_by_app = 0;
+	look(100);
+	CHECK(!gov_app_live && !loads_ask && epss.wanted[1] > 0, "off again: %u", epss.wanted[1]);
+	for (int i = 0; i < 6; i++) {
+		look(100);
+	}
+	CHECK(epss.wanted[1] == 8, "the old rule goes up by the load: %u", epss.wanted[1]);
+	hakios_cpufreq_ask(1, 5, APP_LOAD_FULL);
+	for (int i = 0; i < 6; i++) {
+		look(5);
+	}
+	CHECK(epss.wanted[1] == 0, "and down, whatever was asked: %u", epss.wanted[1]);
+}
+
+/* switches of threads on three processors while the looks lower the speed: who still runs is never left with less than it asked for */
+static _Atomic uint32_t race_round, race_done;
+static uint32_t race_asks[3];
+static void *
+race_asker(void *which)
+{
+	const uint32_t n = (uint32_t)(uintptr_t)which;
+
+	for (uint32_t round = 1; round <= 20000; round++) {
+		while (os_atomic_load(&race_round, relaxed) != round) {
+		}
+		hakios_cpufreq_ask(1, 4 + n, 0);
+		hakios_cpufreq_ask(1, 4 + n, race_asks[n]);
+		os_atomic_inc(&race_done, relaxed);
+	}
+	return NULL;
+}
+
+static void
+by_app_no_ask_is_lost(void)
+{
+	pthread_t t[3];
+	unsigned short_of = 0;
+
+	by_app();
+	for (uintptr_t n = 0; n < 3; n++) {
+		pthread_create(&t[n], NULL, race_asker, (void *)n);
+	}
+	for (uint32_t round = 1; round <= 20000; round++) {
+		uint32_t most = 0;
+
+		for (uint32_t n = 0; n < 3; n++) {
+			race_asks[n] = (round * 2654435761u >> (n * 7)) % APP_LOAD_FULL + 1;
+			most = race_asks[n] > most ? race_asks[n] : most;
+		}
+		os_atomic_store(&race_done, 0, relaxed);
+		os_atomic_store(&race_round, round, relaxed);
+		while (os_atomic_load(&race_done, relaxed) != 3) {
+			gov_app_look(&gov[1], false);
+		}
+		short_of += epss.wanted[1] < gov_app_row(&gov[1], most);
+		short_of += epss.wanted[1] != gov[1].row;
+	}
+	for (unsigned n = 0; n < 3; n++) {
+		pthread_join(t[n], NULL);
+	}
+	CHECK(short_of == 0, "%u times", short_of);
+}
+
+/* the time at each row is counted when it changes, not at the look after */
+static void
+rows_are_timed(void)
+{
+	by_app();
+	look(0);
+	look(0);
+	memset(gov[1].at, 0, sizeof(gov[1].at));
+	gov[1].row_since = test_clock;
+	test_clock += NSEC_PER_MSEC;
+	hakios_cpufreq_ask(1, 5, APP_LOAD_FULL);
+	test_clock += 3 * NSEC_PER_MSEC;
+	cpupower_account(4 * NSEC_PER_MSEC, false);
+	CHECK(gov[1].at[0][0] == NSEC_PER_MSEC && gov[1].at[0][8] == 3 * NSEC_PER_MSEC, "%llu %llu", (unsigned long long)gov[1].at[0][0],
+	    (unsigned long long)gov[1].at[0][8]);
+}
+
 /* at the run's end the governed groups at their top rows, and no other written */
 static void
 governor_quiesced(void)
@@ -863,6 +1120,9 @@ main(int argc, char **argv)
 		{ "unknown_board", unknown_board }, { "governor_starts", governor_starts }, { "governor_tells_the_loads", governor_tells_the_loads }, { "governor_row_past_the_table", governor_row_past_the_table },
 		{ "governor_goes_down_slowly", governor_goes_down_slowly }, { "governor_goes_up_at_once", governor_goes_up_at_once },
 		{ "governor_goes_by_the_frames", governor_goes_by_the_frames },
+		{ "by_app_rows", by_app_rows }, { "by_app_up_and_down", by_app_up_and_down }, { "by_app_under_the_cap", by_app_under_the_cap },
+		{ "by_app_touched", by_app_touched }, { "by_app_frames", by_app_frames }, { "by_app_on_and_off", by_app_on_and_off },
+		{ "by_app_no_ask_is_lost", by_app_no_ask_is_lost }, { "rows_are_timed", rows_are_timed },
 		{ "governor_quiesced", governor_quiesced }, { "governor_leaves_a_shared_group", governor_leaves_a_shared_group },
 		{ "governor_not_with_thermal", governor_not_with_thermal }, { "small_cores_parked", small_cores_parked },
 		{ "small_cores_kept_parked", small_cores_kept_parked }, { "small_cores_not_parked", small_cores_not_parked },

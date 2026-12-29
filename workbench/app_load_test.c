@@ -16,6 +16,8 @@
 
 static boolean_t interrupts = TRUE;
 static boolean_t ml_set_interrupts_enabled(boolean_t on) { boolean_t was = interrupts; interrupts = on; return was; }
+static int fake_cpu;
+static int cpu_number(void) { return fake_cpu; }
 
 /* a thread group as XNU has it, with the 16 bytes it gives a performance controller */
 struct group {
@@ -30,6 +32,14 @@ sched_perfcontrol_thread_group_get_name(void *data)
 }
 
 static uint64_t test_clock = 1000 * NSEC_PER_MSEC;     /* (a tick is a nanosecond here) */
+static uint64_t timers[8];                      /* when each processor's timer goes; 0: not set */
+static unsigned timers_set;
+void
+cpu_set_perfcontrol_timer(uint64_t now, uint64_t ticks)
+{
+	timers[fake_cpu] = now + ticks;
+	timers_set++;
+}
 static uint64_t test_time(void) { return *(volatile uint64_t *)&test_clock; }
 #pragma GCC diagnostic ignored "-Wformat"
 #define mach_absolute_time test_time
@@ -56,6 +66,19 @@ static struct thread {
 static struct group apps_of[4] = { { 11, "com.apple.backboardd", { NULL } }, { 12, "a game", { NULL } },
 	{ 13, "a_name_that_fills_all_32_letters", { NULL } }, { 14, "", { NULL } } };
 static struct thread *on[8];                    /* what runs on each processor; NULL: idle */
+
+/* the clocks' side (board/cpufreq.c): what each processor asked for last; a row gives as much, the group's top at most */
+static struct { uint32_t group, asks; unsigned times; } asked[8];
+uint32_t
+hakios_cpufreq_ask(uint32_t group, uint32_t cpu, uint32_t asks)
+{
+	const uint32_t top = group == 0 ? 268000 : group == 1 ? 825000 : APP_LOAD_FULL;
+
+	asked[cpu].group = group;
+	asked[cpu].asks = asks;
+	asked[cpu].times++;
+	return asks < top ? asks : top;
+}
 
 static void
 group_told(void (*tell)(thread_group_data_t), struct group *g, uint32_t flags)
@@ -99,6 +122,40 @@ run(uint32_t cpu, struct thread *t, uint64_t waited)
 	next->data.scheduling_latency_at_same_basepri = waited;
 	hakios_app_load_switch(t != NULL ? CONTEXT_SWITCH : IDLE, cpu, test_clock, 0, &off->data, &next->data, NULL, &timeout);
 	on[cpu] = t;
+	if (timeout != 0) {
+		timers[cpu] = test_clock + timeout;
+		timers_set++;
+	}
+}
+
+/* the time goes on, and the timers with it */
+static void
+later(uint64_t by)
+{
+	const uint64_t until = test_clock + by;
+
+	for (;;) {
+		uint32_t next = 8;
+
+		for (uint32_t cpu = 0; cpu < 8; cpu++) {
+			if (timers[cpu] != 0 && timers[cpu] <= until && (next == 8 || timers[cpu] < timers[next])) {
+				next = cpu;
+			}
+		}
+		if (next == 8) {
+			break;
+		}
+		uint64_t timeout = UINT64_MAX;
+
+		test_clock = timers[next];
+		timers[next] = 0;
+		hakios_app_load_timer(test_clock, 0, next, &timeout);
+		if (timeout != UINT64_MAX) {
+			timers[next] = test_clock + timeout;
+			timers_set++;
+		}
+	}
+	test_clock = until;
 }
 
 static struct app_load_thread *
@@ -470,6 +527,217 @@ read_while_written(void)
 	pthread_join(writer, NULL);
 }
 
+/* a thread that works MS_OF of every EVERY milliseconds on CPU, for a while */
+static void
+works(uint32_t cpu, struct thread *t, uint64_t ms_of, uint64_t every, unsigned times)
+{
+	while (times-- > 0) {
+		run(cpu, t, 0);
+		later(ms_of * MS);
+		run(cpu, NULL, 0);
+		later((every - ms_of) * MS);
+	}
+}
+
+/* nothing is asked for until the clocks go by it, nor when nothing is known of the apps */
+static void
+asks_when_asked_to(void)
+{
+	struct thread *t;
+
+	phone();
+	t = thread(0, &apps_of[1]);
+	works(5, t, 4, 8, 4);
+	CHECK(asked[5].times == 0 && timers_set == 0, "asked %u times, %u timers", asked[5].times, timers_set);
+	app_load_on = 0;
+	CHECK(!hakios_app_load_ask(true), "without the loads");
+	works(5, t, 4, 8, 4);
+	CHECK(asked[5].times == 0, "asked without the loads");
+	app_load_on = 1;
+	CHECK(hakios_app_load_ask(true), "not with them");
+	run(5, t, 0);
+	CHECK(asked[5].times == 1 && asked[5].group == 1 && asked[5].asks > 0, "asks %u of group %u", asked[5].asks, asked[5].group);
+	run(5, NULL, 0);
+	CHECK(asked[5].asks == 0, "an idle processor asks for %u", asked[5].asks);
+	CHECK(!hakios_app_load_ask(false), "off");
+	run(5, t, 0);
+	CHECK(asked[5].times == 2, "and off again");
+}
+
+/* a light thread has the speed its app's heaviest needs, half as much again; a small core, that of the thread alone */
+static void
+asks_for_its_app(void)
+{
+	struct thread *heavy, *light, *other;
+	uint32_t need;
+
+	phone();
+	hakios_app_load_ask(true);
+	gov_again_us = 0;
+	heavy = thread(0, &apps_of[1]);
+	light = thread(1, &apps_of[1]);
+	other = thread(2, &apps_of[2]);
+	works(7, heavy, 2, 8, 30);
+	need = load_of(heavy)->peak;
+	CHECK(need > APP_LOAD_FULL / 5 && need < APP_LOAD_FULL / 3, "2 ms of 8 on the fastest: %u", need);
+	run(5, light, 0);
+	CHECK(NEAR(asked[5].asks, need / 100 * 135, need / 10), "the light one asks for %u of its app's %u", asked[5].asks, need);
+	run(5, other, 0);
+	CHECK(asked[5].asks == 1, "another app's, new: %u", asked[5].asks);
+	run(1, light, 0);
+	CHECK(asked[1].asks < need / 10, "on a small core: its own: %u", asked[1].asks);
+	run(1, NULL, 0);
+	run(5, heavy, 0);
+	CHECK(NEAR(asked[5].asks, need / 100 * 135, need / 10), "the heavy one: %u", asked[5].asks);
+	run(5, NULL, 0);
+	later(640 * MS);
+	run(5, light, 0);
+	CHECK(asked[5].asks < need / 100, "long after: %u", asked[5].asks);
+}
+
+/* the kernel's threads, and the background daemons', have nothing to do with each other */
+static void
+shared_groups_are_apart(void)
+{
+	static struct group kernel = { 0, "system", { NULL } };
+	struct thread *heavy, *light;
+
+	phone();
+	group_told(hakios_app_load_group_new, &kernel, 0);
+	hakios_app_load_ask(true);
+	heavy = thread(0, &kernel);
+	light = thread(1, &kernel);
+	works(7, heavy, 4, 8, 20);
+	run(5, light, 0);
+	CHECK(asked[5].asks == 1, "a light thread of the kernel's asks for %u", asked[5].asks);
+	run(5, heavy, 0);
+	CHECK(asked[5].asks > APP_LOAD_FULL / 2, "the heavy one for %u", asked[5].asks);
+}
+
+/* one that still runs half a frame later asks for half as much again, up to the top, and then no more */
+static void
+asks_again(void)
+{
+	struct thread *t;
+	uint32_t first;
+	unsigned times;
+
+	phone();
+	hakios_app_load_ask(true);
+	t = thread(0, &apps_of[1]);
+	works(7, t, 1, 8, 20);
+	run(7, t, 0);
+	first = asked[7].asks;
+	times = asked[7].times;
+	later(4 * MS - 1);
+	CHECK(asked[7].times == times, "asked again before its time");
+	later(1);
+	CHECK(asked[7].times == times + 1 && NEAR(asked[7].asks, first / 2 * 3, 2), "after 4 ms %u, then %u", first, asked[7].asks);
+	later(4 * MS);
+	CHECK(NEAR(asked[7].asks, first / 4 * 9, 6), "after 8 ms %u", asked[7].asks);
+	later(20 * MS);
+	CHECK(asked[7].asks == APP_LOAD_FULL, "and then the top: %u", asked[7].asks);
+	times = asked[7].times;
+	later(100 * MS);
+	CHECK(asked[7].times == times && timers[7] == 0, "%u more at the top, the timer %s", asked[7].times - times, timers[7] ? "on" : "off");
+	/* a medium core's top is less than all */
+	run(5, thread(1, &apps_of[2]), 0);
+	later(200 * MS);
+	CHECK(timers[5] == 0, "a timer goes on on a medium core at its top");
+}
+
+/* short runs do not each set a timer, and the one there is goes by when the thread that runs then began */
+static void
+one_timer_for_many(void)
+{
+	struct thread *a, *b;
+	unsigned times;
+
+	phone();
+	hakios_app_load_ask(true);
+	a = thread(0, &apps_of[1]);
+	b = thread(1, &apps_of[2]);
+	for (int i = 0; i < 100; i++) {
+		run(5, i % 2 ? a : b, 0);
+		later(MS / 10);
+	}
+	CHECK(timers_set <= 5, "%u timers set for 100 switches in 10 ms", timers_set);
+	CHECK(os_atomic_load(&app_load_agains, relaxed) == 0, "more asked for after 0.1 ms");
+	run(5, a, 0);
+	times = asked[5].times;
+	later(4 * MS + MS / 2);
+	CHECK(asked[5].times > times, "but not for one that goes on");
+	run(5, NULL, 0);
+	times = asked[5].times;
+	later(20 * MS);
+	CHECK(asked[5].times == times && timers[5] == 0, "nothing for an idle processor");
+}
+
+/* a time slice over, a load that has grown: more, never less than it had */
+static void
+a_slice_asks_no_less(void)
+{
+	struct thread *t;
+	uint64_t timeout = 0;
+	uint32_t had;
+
+	phone();
+	hakios_app_load_ask(true);
+	t = thread(0, &apps_of[1]);
+	run(7, t, 0);
+	later(13 * MS);
+	had = app_load_cpus[7].asks;
+	hakios_app_load_update(QUANTUM_EXPIRY, 7, test_clock, 0, &t->data, &timeout);
+	CHECK(app_load_cpus[7].asks >= had && app_load_cpus[7].asks > APP_LOAD_FULL / 2, "%u after %u", app_load_cpus[7].asks, had);
+	/* what it asked for because it is not done stands, though its load does not say so yet */
+	gov_again_us = 1000;
+	t = thread(1, &apps_of[2]);
+	run(7, NULL, 0);
+	hakios_app_load_speed(2, tops[2] / 20);
+	works(7, t, 1, 8, 20);
+	run(7, t, 0);
+	later(5 * MS);
+	had = app_load_cpus[7].asks;
+	hakios_app_load_update(QUANTUM_EXPIRY, 7, test_clock, 0, &t->data, &timeout);
+	CHECK(app_load_cpus[7].asks == had && app_load_wants(&app_load_cpus[7], load_of(t), test_clock) < had, "%u after %u",
+	    app_load_cpus[7].asks, had);
+}
+
+/* a frame's work: its thread has the speed it is told, the app's others their own; and the work is told whatever speed it had */
+static void
+frames_have_their_own(void)
+{
+	struct thread *draws, *other;
+	uint64_t before, work;
+
+	phone();
+	hakios_app_load_ask(true);
+	gov_again_us = 0;
+	draws = thread(0, &apps_of[0]);
+	other = thread(1, &apps_of[0]);
+	works(7, draws, 5, 8, 20);
+	fake_cpu = 7;
+	run(7, draws, 0);
+	later(MS);
+	before = hakios_app_load_frame(draws->state, true, APP_LOAD_FULL / 3);
+	CHECK(asked[7].asks == APP_LOAD_FULL / 3, "at a frame's work: %u", asked[7].asks);
+	later(2 * MS);
+	hakios_app_load_speed(2, tops[2] / 2);
+	later(2 * MS);
+	run(7, NULL, 0);                        /* (it waits, and that is no work) */
+	later(3 * MS);
+	run(5, other, 0);
+	CHECK(asked[5].asks == 1, "another thread of the window server's: %u", asked[5].asks);
+	run(5, NULL, 0);
+	run(7, draws, 0);
+	CHECK(asked[7].asks == APP_LOAD_FULL / 3, "back at it: %u", asked[7].asks);
+	work = hakios_app_load_frame(draws->state, false, APP_LOAD_FULL / 4) - before;
+	CHECK(NEAR(work, 3ull * MS * APP_LOAD_FULL, 3ull * MS * APP_LOAD_FULL / 1000), "2 ms at the top and 2 at half of it: %llu ms",
+	    (unsigned long long)(work / MS >> 20));
+	CHECK(asked[7].asks > APP_LOAD_FULL / 3, "done: its load's: %u", asked[7].asks);
+	CHECK(interrupts, "interrupts left off");
+}
+
 int
 main(int argc, char **argv)
 {
@@ -478,6 +746,9 @@ main(int argc, char **argv)
 		{ "speed_in_the_middle", speed_in_the_middle }, { "the_heaviest_thread", the_heaviest_thread },
 		{ "another_group_while_it_runs", another_group_while_it_runs }, { "groups_come_and_go", groups_come_and_go },
 		{ "switched_off", switched_off }, { "not_started", not_started }, { "report", report }, { "read_while_written", read_while_written },
+		{ "asks_when_asked_to", asks_when_asked_to }, { "asks_for_its_app", asks_for_its_app },
+		{ "shared_groups_are_apart", shared_groups_are_apart }, { "asks_again", asks_again }, { "one_timer_for_many", one_timer_for_many },
+		{ "a_slice_asks_no_less", a_slice_asks_no_less }, { "frames_have_their_own", frames_have_their_own },
 	};
 
 	if (argc < 2) {

@@ -3,8 +3,8 @@
  *
  * XNU keeps every app and daemon's threads in a thread group of its own, and tells a performance controller of each switch of
  * threads, with the groups they are in (sched_perfcontrol_csw_t). On an iPhone that controller is Apple's CLPC: it keeps a load for
- * each group and sets clocks and cores by it. This is the first half of ours: the loads. They are only kept and shown
- * (kern.hakios.app_load), and nothing goes by them yet; the clocks are board/cpufreq.c's.
+ * each group and sets clocks and cores by it. This is ours: the loads (kern.hakios.app_load), and from them what each thread asks
+ * of the core it gets (below, "What a thread asks for"), which board/cpufreq.c sets the clocks by with gov_by_app=1.
  *
  *   app_load=0     (boot-arg, sysctl kern.hakios.app_load_on) nothing is kept
  *
@@ -16,6 +16,7 @@
  * two processors add to one group at the same time is added atomically.
  */
 #include <kern/clock.h>
+#include <kern/cpu_number.h>
 #include <kern/locks.h>
 #include <kern/startup.h>
 #include <libkern/libkern.h>
@@ -38,10 +39,12 @@
 #define APP_LOAD_SHOWN          48
 #define APP_LOAD_STEPS          8               /* the time an app ran by what it needed then, in eighths of the fastest core */
 #define APP_LOAD_NAME           32              /* THREAD_GROUP_MAXNAME (osfmk/kern/thread_group.h) */
+#define APP_LOAD_SHARED         6               /* the ids up to THREAD_GROUP_CELLULAR (the same): the kernel's threads', the background daemons' */
 
 struct app_load_app {
 	_Atomic uint32_t used;
 	uint32_t flags;                         /* THREAD_GROUP_FLAGS_*, when it was made */
+	uint32_t apart;                         /* 1: its threads have nothing to do with each other (app_load_wants()) */
 	uint64_t id;
 	_Atomic uint64_t need;                  /* its heaviest thread's peak, fading: the time in ms << 32 | the load */
 	_Atomic uint64_t ran[APP_LOAD_GROUPS];  /* ticks on each group of cores, since the boot */
@@ -63,6 +66,8 @@ static struct app_load_cpu {
 	uint64_t gave;                          /* its group's app_load_speeds[].gave at that time */
 	int8_t group;                           /* of cores; -1: not known */
 	uint64_t calls, took;                   /* what the callbacks themselves cost */
+	uint32_t asks;                          /* what the thread has asked for, as the core's row gives it; 0: nothing */
+	uint64_t again, timer;                  /* when it asks for more if it still runs, and when the processor's timer goes; 0: not */
 } __attribute__((aligned(128))) app_load_cpus[APP_LOAD_CPUS];
 
 /*
@@ -78,7 +83,8 @@ static struct app_load_speed {
 } __attribute__((aligned(128))) app_load_speeds[APP_LOAD_GROUPS];
 
 static uint64_t app_load_best, app_load_half, app_load_peak_half, app_load_ms;
-static bool app_load_started;
+static int app_load_small = -1;                 /* the group of small cores: at its top less than half of the fastest */
+static bool app_load_started, app_load_asking;
 static uint32_t app_load_on = 1;
 const uint32_t hakios_app_load_state_size = sizeof(struct app_load_thread);
 
@@ -146,10 +152,14 @@ hakios_app_load_start(const int8_t *group_of, uint32_t cpus, const uint32_t *khz
 		app_load_speeds[g].at = now;
 		app_load_speeds[g].capacity = app_load_capacity(khz[g], app_load_speeds[g].per_mhz, app_load_best);
 		app_load_speeds[g].before = app_load_speeds[g].capacity;
+		if (top_khz[g] != 0 && app_load_capacity(top_khz[g], app_load_speeds[g].per_mhz, app_load_best) < APP_LOAD_FULL / 2) {
+			app_load_small = (int)g;
+		}
 	}
 	for (uint32_t cpu = 0; cpu < APP_LOAD_CPUS; cpu++) {
 		app_load_cpus[cpu].group = cpu < cpus && group_of[cpu] < (int)groups ? group_of[cpu] : -1;
 	}
+	APP_LOAD_OTHERS->apart = 1;
 	app_load_started = true;
 }
 
@@ -179,6 +189,7 @@ hakios_app_load_group_new(thread_group_data_t group)
 			memset((char *)a + offsetof(struct app_load_app, flags), 0, sizeof(*a) - offsetof(struct app_load_app, flags));
 			a->id = group->thread_group_id;
 			a->flags = group->thread_group_flags;
+			a->apart = group->thread_group_id <= APP_LOAD_SHARED;
 			*place = a;
 			break;
 		}
@@ -213,6 +224,7 @@ app_load_charge(struct app_load_cpu *c, struct app_load_thread *t, uint64_t now)
 	gave = app_load_gave((uint32_t)c->group, now) - c->gave;
 	gave = (int64_t)gave > 0 ? gave : 0;    /* (two changes at once, a run of a microsecond between them) */
 	app_load_ran(t, c->since, now, (uint32_t)MIN(gave / ticks, APP_LOAD_FULL), app_load_half, app_load_peak_half);
+	t->did += gave;
 	c->since = now;
 	c->gave += gave;
 	if (a == NULL) {
@@ -256,6 +268,102 @@ app_load_begin(struct app_load_cpu *c, const struct perfcontrol_thread_data *thr
 	}
 }
 
+/*
+ * What a thread asks for: the speed its app has needed lately, with half as much again to spare (GOV_ROOM), from the switch that
+ * gives it a core. A core has one speed at a time and an app's work goes from one thread to the next, so a light one of
+ * its threads has the speed of its heaviest -- but not on the small cores, where what goes there is not what anyone waits for,
+ * nor when the app's threads have nothing to do with each other: the kernel's, and those of the window server, whose drawing
+ * thread says itself what its frames need.
+ * What an app needed is no promise: one that still runs GOV_AGAIN_US later, half a frame of the panel's 120 a second, asks for
+ * half as much again, and so on up to the top. A frame twice as heavy as the ones before is late by that much less.
+ */
+#define GOV_ROOM                150             /* % */
+#define GOV_AGAIN_US            4000
+extern void cpu_set_perfcontrol_timer(uint64_t now, uint64_t timeout_ticks);     /* osfmk/arm/cpu_common.c */
+static uint32_t gov_room = GOV_ROOM, gov_again_us = GOV_AGAIN_US;
+static uint64_t app_load_again;                 /* gov_again_us in ticks (app_load_ms / 1000 x it) */
+static uint32_t app_load_frame_need;
+static _Atomic uint32_t app_load_agains;
+SYSCTL_UINT(_kern_hakios, OID_AUTO, gov_room, CTLFLAG_RW | CTLFLAG_LOCKED, &gov_room, 0,
+    "with gov_by_app: the speed a thread asks for, in % of what its app has needed lately");
+SYSCTL_UINT(_kern_hakios, OID_AUTO, gov_again_us, CTLFLAG_RW | CTLFLAG_LOCKED, &gov_again_us, 0,
+    "with gov_by_app: a thread that still runs after so long asks for half as much again (0: it does not)");
+
+static uint32_t
+app_load_need(const struct app_load_app *a, uint64_t now)
+{
+	const uint64_t need = os_atomic_load(&a->need, relaxed), ms = now / app_load_ms;
+
+	return ms > need >> 32 ? app_load_faded((uint32_t)need, ms - (need >> 32), APP_LOAD_PEAK_HALF_MS) : (uint32_t)need;
+}
+
+static uint32_t
+app_load_wants(const struct app_load_cpu *c, const struct app_load_thread *t, uint64_t now)
+{
+	uint32_t need;
+
+	if (t->frame) {
+		return MAX(app_load_frame_need, 1u);
+	}
+	need = t->at != 0 && now > t->at ? app_load_faded(t->peak, now - t->at, app_load_peak_half) : t->peak;
+	if (c->app != NULL && !c->app->apart && c->group != app_load_small) {
+		need = MAX(need, app_load_need(c->app, now));
+	}
+	return (uint32_t)MIN(MAX((uint64_t)need * gov_room / 100, 1), APP_LOAD_FULL);
+}
+
+/* the thread on processor CPU asks for ASKS; how long until it asks again, 0 if the timer is to be left as it is */
+static uint64_t
+app_load_ask(struct app_load_cpu *c, uint32_t cpu, uint32_t asks, uint64_t now)
+{
+	c->asks = hakios_cpufreq_ask((uint32_t)c->group, cpu, asks);
+	app_load_again = app_load_ms * gov_again_us / 1000;
+	c->again = app_load_again != 0 ? now + app_load_again : 0;
+	/* (one timer for many short runs: it finds when the thread that runs then began) */
+	if (c->again == 0 || c->timer > now) {
+		return 0;
+	}
+	c->timer = c->again;
+	return app_load_again;
+}
+
+/* The processor's timer: interrupts off, on the processor */
+void
+hakios_app_load_timer(uint64_t now, uint32_t flags __unused, uint32_t cpu, uint64_t *timeout)
+{
+	struct app_load_cpu *c = cpu < APP_LOAD_CPUS ? &app_load_cpus[cpu] : NULL;
+	uint32_t had;
+
+	if (c == NULL) {
+		return;
+	}
+	c->timer = 0;
+	if (!app_load_asking || c->thread == 0 || c->again == 0) {
+		return;
+	}
+	if (now + app_load_again / 8 < c->again) {
+		c->timer = c->again;
+		*timeout = c->again - now;
+		return;
+	}
+	had = c->asks;
+	c->asks = hakios_cpufreq_ask((uint32_t)c->group, cpu, MIN(had + had / 2, APP_LOAD_FULL));
+	c->again = 0;
+	if (c->asks > had) {
+		os_atomic_inc(&app_load_agains, relaxed);
+		c->again = c->timer = now + app_load_again;
+		*timeout = app_load_again;
+	}
+}
+
+bool
+hakios_app_load_ask(bool on)
+{
+	on = on && app_load_started && app_load_small != -1 && os_atomic_load(&app_load_on, relaxed) != 0;
+	os_atomic_store(&app_load_asking, on, release);
+	return on;
+}
+
 /* the processor's record, or NULL when nothing is kept (and what runs there is not known afterwards) */
 static struct app_load_cpu *
 app_load_here(uint32_t cpu)
@@ -289,6 +397,16 @@ hakios_app_load_switch(perfcontrol_event event, uint32_t cpu, uint64_t now, uint
 	if (event != IDLE) {
 		app_load_begin(c, on, now);
 	}
+	if (app_load_asking) {
+		if (event != IDLE) {
+			const uint64_t again = app_load_ask(c, cpu, app_load_wants(c, (struct app_load_thread *)on->perfctl_state, now), now);
+
+			*timeout = again != 0 ? again : *timeout;
+		} else {
+			c->asks = hakios_cpufreq_ask((uint32_t)c->group, cpu, 0);
+			c->again = 0;
+		}
+	}
 	c->calls++;
 	c->took += mach_absolute_time() - from;
 }
@@ -299,12 +417,45 @@ hakios_app_load_update(perfcontrol_event event __unused, uint32_t cpu, uint64_t 
     struct perfcontrol_thread_data *thread, uint64_t *timeout __unused)
 {
 	struct app_load_cpu *c = app_load_here(cpu);
+	uint32_t wants;
 
 	if (c == NULL || c->thread == 0 || c->thread != thread->thread_id) {
 		return;
 	}
 	app_load_charge(c, (struct app_load_thread *)thread->perfctl_state, now);
 	c->app = app_load_of(thread->thread_group_data);
+	/* (no less than it has: it asked for more because it was not done) */
+	if (app_load_asking && (wants = app_load_wants(c, (struct app_load_thread *)thread->perfctl_state, now)) > c->asks) {
+		c->asks = hakios_cpufreq_ask((uint32_t)c->group, cpu, wants);
+	}
+}
+
+uint64_t
+hakios_app_load_frame(perfcontrol_state_t state, bool at_it, uint32_t need)
+{
+	struct app_load_thread *t = (struct app_load_thread *)state;
+	const boolean_t interrupts = ml_set_interrupts_enabled(FALSE);
+	const uint32_t cpu = (uint32_t)cpu_number();
+	const uint64_t now = mach_absolute_time();
+	struct app_load_cpu *c = app_load_here(cpu);
+
+	app_load_frame_need = need;
+	t->frame = at_it;
+	if (c != NULL && c->thread != 0) {
+		app_load_charge(c, t, now);
+		if (c->app != NULL && c->app != APP_LOAD_OTHERS) {
+			c->app->apart = 1;
+		}
+		if (app_load_asking) {
+			const uint64_t again = app_load_ask(c, cpu, app_load_wants(c, t, now), now);
+
+			if (again != 0) {
+				cpu_set_perfcontrol_timer(now, again);
+			}
+		}
+	}
+	ml_set_interrupts_enabled(interrupts);
+	return t->did;
 }
 
 /* ---- what is shown ------------------------------------------------------------------------------- */
@@ -370,12 +521,11 @@ app_load_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused 
 		took += app_load_cpus[cpu].took;
 	}
 	absolutetime_to_nanoseconds(took, &ns);
-	at = (size_t)snprintf(text, sizeof(text), "%u groups; at %llu us; %llu switches told, %llu ns each\n", there, app_load_us(now), calls,
-	    ns / MAX(calls, 1));
+	at = (size_t)snprintf(text, sizeof(text), "%u groups; at %llu us; %llu switches told, %llu ns each; %u times more was asked for\n",
+	    there, app_load_us(now), calls, ns / MAX(calls, 1), os_atomic_load(&app_load_agains, relaxed));
 	for (uint32_t k = 0; k < shown && at < sizeof(text) - 320; k++) {
 		const struct app_load_app *a = &apps[order[k]];
-		const uint64_t need = os_atomic_load(&a->need, relaxed);
-		const uint32_t load = app_load_faded((uint32_t)need, MAX(now / app_load_ms, need >> 32) - (need >> 32), APP_LOAD_PEAK_HALF_MS);
+		const uint32_t load = app_load_need(a, now);
 		char name[APP_LOAD_NAME + 1];
 
 		memcpy(name, a->name, APP_LOAD_NAME);

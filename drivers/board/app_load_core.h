@@ -26,6 +26,8 @@ struct app_load_thread {
 	uint64_t at;                    /* the time the load is worked out to, in ticks of the clock */
 	uint32_t load;
 	uint32_t peak;                  /* the most it was, fading */
+	uint64_t did;                   /* its work since it was made: ticks x capacity */
+	uint32_t frame;                 /* 1: it is at a frame's work, and says itself when that is done */
 };
 
 /* 2^-(ticks/half) in 2^32nds: a cubic that is right to 1 in 12,000, and at both of its ends */

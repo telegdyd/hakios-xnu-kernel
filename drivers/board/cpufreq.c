@@ -32,6 +32,7 @@
 
 #include "kernel.h"
 #include "app_load.h"
+#include "app_load_core.h"
 #include "board.h"
 #include "cpufreq_hw.h"
 #include "kconfig.h"
@@ -536,12 +537,13 @@ perf_group_new(thread_group_data_t data)
 
 static void gov_frame_work(perfcontrol_state_t state, perfcontrol_work_interval_instance_t frame);
 static struct sched_perfcontrol_callbacks perf_callbacks = {
-	.version = SCHED_PERFCONTROL_CALLBACKS_VERSION_7,
+	.version = SCHED_PERFCONTROL_CALLBACKS_VERSION_10,
 	.work_interval_ctl = gov_frame_work,
 	.thread_group_init = perf_group_new,
 	.thread_group_deinit = hakios_app_load_group_gone,
 	.csw = hakios_app_load_switch,
 	.state_update = hakios_app_load_update,
+	.running_timer_expire = hakios_app_load_timer,
 };
 
 /* Every thread group there is, and each made from now on (the registration goes over the ones there are) */
@@ -657,6 +659,7 @@ static uint64_t gov_hint_span;          /* GOV_HINT_MS in absolute time */
 static uint32_t gov_hinted;             /* looks under a hint since the last line in the log */
 static uint64_t gov_motion_at;          /* ... of the last frame of an interface in motion (hakios_cpufreq_frame_shown()) */
 static int gov_small_group = -1;
+#define GOV_STEPS               64      /* (gov_by_app: speeds are asked for this finely) */
 static struct gov_group {
 	vm_offset_t base;               /* 0: not governed */
 	uint32_t rows, khz[GOV_ROWS], top, cap_row, eff_row, row, down_looks, down_most;
@@ -667,6 +670,13 @@ static struct gov_group {
 	uint64_t looks_at[GOV_ROWS];    /* (for the log: how many looks at each row) */
 	uint32_t mv[GOV_ROWS];          /* each row's voltage, from the table's voltage words (0: not read) */
 	uint64_t at[2][GOV_ROWS];       /* time at each row, mach_absolute_time() units: [0] screen on, [1] off */
+	uint64_t row_since;             /* ... counted up to here */
+	_Atomic uint32_t held;          /* 1: its row is being set (gov_hold()) */
+	/* gov_by_app (below) */
+	uint32_t gives[GOV_ROWS];       /* what a core gives at each row, of APP_LOAD_FULL */
+	uint8_t row_of[GOV_STEPS + 1];  /* the lowest row that gives so many GOV_STEPS'ths of it */
+	_Atomic uint32_t asked;         /* the highest row asked for since the last look, and one; 0: none */
+	uint32_t asked_before;          /* ... in the look before that */
 } gov[CPUFREQ_GROUPS];
 static bool gov_on;
 static LCK_GRP_DECLARE(cpufreq_lck_grp, "hakios-cpufreq");
@@ -695,15 +705,188 @@ gov_hint_row(struct gov_group *g)
 	g->hint_pct = pct;
 }
 
+/* G's row is one processor's to set at a time, some of them in the middle of a switch of threads: interrupts off, and no wait but for that */
+static boolean_t
+gov_hold(struct gov_group *g)
+{
+	const boolean_t interrupts = ml_set_interrupts_enabled(FALSE);
+
+	while (os_atomic_xchg(&g->held, 1, acquire) != 0) {
+	}
+	return interrupts;
+}
+
 static void
-gov_set(struct gov_group *g, uint32_t row)
+gov_let_go(struct gov_group *g, boolean_t interrupts)
+{
+	os_atomic_store(&g->held, 0, release);
+	ml_set_interrupts_enabled(interrupts);
+}
+
+static bool gov_count_off;              /* the display was off at the last look: whose time it is */
+
+/* (held) the time since the last count, at the row G has had */
+static void
+gov_count(struct gov_group *g)
+{
+	const uint64_t now = mach_absolute_time();
+
+	g->at[gov_count_off][g->row] += now - g->row_since;
+	g->row_since = now;
+}
+
+/* (held) */
+static void
+gov_set_held(struct gov_group *g, uint32_t row)
 {
 	row = MIN(row, g->cap_row);
 	if (row != g->row) {
+		gov_count(g);
 		wr(g->base + layout->perf_state, row);
-		g->row = row;
+		os_atomic_store(&g->row, row, relaxed);
 		hakios_app_load_speed((uint32_t)(g - gov), g->khz[row]);
 	}
+}
+
+static void
+gov_set(struct gov_group *g, uint32_t row)
+{
+	const boolean_t interrupts = gov_hold(g);
+
+	gov_set_held(g, row);
+	gov_let_go(g, interrupts);
+}
+
+/*
+ * The clocks by what runs (gov_by_app=1, boot-arg and sysctl kern.hakios.gov_by_app), in place of the rules above that go by what
+ * the screen does. Each thread that gets a core asks for the speed it needs there (board/app_load.c, "What a thread asks for"), and
+ * its group of cores has it from that switch on. Down it goes at the looks, to the most that was asked for in the last one or two of
+ * them or is asked for by what runs now: at 120 frames a second it stays at what a frame needs, at 30 it rests in between.
+ *
+ * What nobody has asked for yet is the work a finger starts: for the first GOV_ONSET_MS of a touch the fast cores have
+ * gov_hint_pct of their top speed, as before; after that the apps have been seen at it. With the display off it is the old rule.
+ */
+#define GOV_ONSET_MS            100
+static uint32_t gov_by_app;
+static bool gov_app_live;
+static _Atomic uint32_t gov_cpu_asks[32];       /* the row that what runs there has asked for, and one; 0: idle */
+static uint64_t gov_touch_began, gov_onset_span;
+static uint64_t gov_app_raises, gov_app_lowers;
+SYSCTL_UINT(_kern_hakios, OID_AUTO, gov_by_app, CTLFLAG_RW | CTLFLAG_LOCKED, &gov_by_app, 0,
+    "1: each group of cores at the speed that the apps whose threads run on it need, from the switch of threads on; 0: by the "
+    "load at every look, and by what the screen does");
+
+static uint32_t
+gov_app_row(const struct gov_group *g, uint32_t asks)
+{
+	return g->row_of[(MIN(asks, APP_LOAD_FULL) + APP_LOAD_FULL / GOV_STEPS - 1) / (APP_LOAD_FULL / GOV_STEPS)];
+}
+
+static void
+gov_app_table(struct gov_group *g, uint32_t per_mhz, uint64_t best)
+{
+	uint32_t row = 0;
+
+	for (uint32_t r = 0; r < g->rows; r++) {
+		g->gives[r] = app_load_capacity(g->khz[r], per_mhz, best);
+	}
+	for (uint32_t s = 0; s <= GOV_STEPS; s++) {
+		for (; row < g->top && g->gives[row] < s * (APP_LOAD_FULL / GOV_STEPS); row++) {
+		}
+		g->row_of[s] = (uint8_t)row;
+	}
+}
+
+/* the highest row what runs on G now has asked for, and one */
+static uint32_t
+gov_app_running(const struct gov_group *g)
+{
+	uint32_t most = 0;
+
+	for (uint32_t cpus = g->cores; cpus != 0; cpus &= cpus - 1) {
+		most = MAX(most, os_atomic_load(&gov_cpu_asks[__builtin_ctz(cpus)], relaxed));
+	}
+	return most;
+}
+
+/* up to ROW, if G is under it. Interrupts off, or not */
+static void
+gov_app_raise(struct gov_group *g, uint32_t row)
+{
+	const boolean_t interrupts = gov_hold(g);
+
+	if (row > g->row && g->row < g->cap_row) {
+		gov_set_held(g, row);
+		os_atomic_inc(&gov_app_raises, relaxed);
+	}
+	gov_let_go(g, interrupts);
+}
+
+uint32_t
+hakios_cpufreq_ask(uint32_t group, uint32_t cpu, uint32_t asks)
+{
+	struct gov_group *g = &gov[MIN(group, CPUFREQ_GROUPS - 1)];
+	uint32_t row;
+
+	if (group >= CPUFREQ_GROUPS || g->base == 0 || cpu >= 32) {
+		return asks;
+	}
+	if (asks == 0) {
+		os_atomic_store(&gov_cpu_asks[cpu], 0, relaxed);
+		return 0;
+	}
+	row = gov_app_row(g, asks);
+	os_atomic_store(&gov_cpu_asks[cpu], row + 1, relaxed);
+	if (row + 1 > os_atomic_load(&g->asked, relaxed)) {
+		os_atomic_max(&g->asked, row + 1, relaxed);
+	}
+	/* (a look that lowers it at this moment looks at the line above again after it has: one of the two sees the other's) */
+	os_atomic_thread_fence(seq_cst);
+	if (gov_app_live && row > os_atomic_load(&g->row, relaxed)) {
+		gov_app_raise(g, row);
+	}
+	return g->gives[row];
+}
+
+/* a look (under cpufreq_lock) */
+static void
+gov_app_look(struct gov_group *g, bool onset)
+{
+	const uint32_t asked = os_atomic_xchg(&g->asked, 0, relaxed);
+	uint32_t most = MAX(MAX(asked, g->asked_before), gov_app_running(g)), row = most != 0 ? most - 1 : 0;
+
+	g->asked_before = asked;
+	if (onset && (int)(g - gov) != gov_small_group) {
+		row = MAX(row, g->hint_row);
+	}
+	g->load_row = MIN(row, g->cap_row);
+	gov_app_lowers += g->load_row < g->row;
+	gov_set(g, g->load_row);
+	os_atomic_thread_fence(seq_cst);
+	if ((most = gov_app_running(g)) > g->row + 1) {
+		gov_app_raise(g, most - 1);
+	}
+}
+
+/* (at a look) by the apps from now on, or not any more */
+static void
+gov_app_go(bool on)
+{
+	on = on && hakios_app_load_ask(true);
+	if (on == gov_app_live) {
+		return;
+	}
+	if (!on) {
+		(void)hakios_app_load_ask(false);
+	}
+	for (uint32_t d = 0; d < CPUFREQ_GROUPS; d++) {
+		os_atomic_store(&gov[d].asked, 0, relaxed);
+		gov[d].asked_before = gov[d].down_looks = gov[d].down_most = 0;
+	}
+	for (uint32_t cpu = 0; cpu < 32 && !on; cpu++) {
+		os_atomic_store(&gov_cpu_asks[cpu], 0, relaxed);
+	}
+	os_atomic_store(&gov_app_live, on, release);
 }
 
 /* thermal.c asks to hold a domain at or below row while the governor runs it; false if ungoverned. */
@@ -804,9 +987,11 @@ gov_start(void)
 		PE_parse_boot_argn("gov_split", &gov_split, sizeof(gov_split));
 		PE_parse_boot_argn("gov_between_pct", &gov_between_pct, sizeof(gov_between_pct));
 		PE_parse_boot_argn("screen_off_cap", &screen_off_cap, sizeof(screen_off_cap));
+		PE_parse_boot_argn("gov_by_app", &gov_by_app, sizeof(gov_by_app));
 		gov_hint_row(g);
 		/* (an index into khz[] and looks_at[]: never past the table, whatever the register reads; Linux bounds it too) */
 		g->load_row = g->row = MIN(rd(g->base + layout->perf_state), g->top);
+		g->row_since = mach_absolute_time();
 		gov_on = true;
 		khz[d] = g->khz[g->row];
 		top_khz_of[d] = g->khz[g->top];
@@ -814,6 +999,16 @@ gov_start(void)
 		    g->cores, g->rows, g->khz[0] / 1000, g->khz[g->top] / 1000, g->khz[g->hint_row] / 1000);
 	}
 	if (gov_on) {
+		uint64_t best = 0;
+
+		for (uint32_t d = 0; d < CPUFREQ_GROUPS; d++) {
+			best = MAX(best, (uint64_t)top_khz_of[d] * (board->cpufreq.domain_per_mhz[d] != 0 ? board->cpufreq.domain_per_mhz[d] : 1024));
+		}
+		for (uint32_t d = 0; d < CPUFREQ_GROUPS; d++) {
+			if (gov[d].base != 0) {
+				gov_app_table(&gov[d], board->cpufreq.domain_per_mhz[d] != 0 ? board->cpufreq.domain_per_mhz[d] : 1024, best);
+			}
+		}
 		for (unsigned int i = 0; i < 32; i++) {
 			group_of[i] = -1;
 			for (uint32_t d = 0; d < CPUFREQ_GROUPS; d++) {
@@ -839,11 +1034,17 @@ hakios_cpufreq_touch_at(void)
 void
 hakios_cpufreq_touch_hint(void)
 {
-	const uint64_t now = mach_absolute_time();
+	const uint64_t now = mach_absolute_time(), last = os_atomic_load(&gov_touch_at, relaxed);
 
+	if (last == 0 || now - last > gov_hint_span) {
+		os_atomic_store(&gov_touch_began, now, relaxed);
+	}
 	os_atomic_store(&gov_hint_at, now, relaxed);
 	os_atomic_store(&gov_touch_at, now, relaxed);
 	if (!gov_on || os_atomic_load(&gov_split, relaxed) == 0) {
+		return;
+	}
+	if (gov_app_live && now - os_atomic_load(&gov_touch_began, relaxed) >= gov_onset_span) {
 		return;
 	}
 	if (!lck_mtx_try_lock(&cpufreq_lock)) {
@@ -903,6 +1104,7 @@ hakios_cpufreq_frame_shown(uint32_t gap_us, uint32_t period_us)
 static uint32_t gov_frame_need;                 /* the speed the frames need, in thousandths of the top */
 static uint64_t gov_frame_open;                 /* mach_absolute_time() at the start of the frame being worked on (0: none) */
 static uint64_t gov_frames, gov_frames_late, gov_frame_us, gov_frame_wait_us, gov_frame_had_us;
+static uint32_t gov_frame_asks;                 /* the same for gov_by_app, from the work itself: of APP_LOAD_FULL */
 
 /* the row of G a frame's work has: its load's and no less than the frames' need while one is worked on */
 static uint32_t
@@ -927,7 +1129,7 @@ gov_frame_rows(void)
 	if (!lck_mtx_try_lock(&cpufreq_lock)) {
 		return;
 	}
-	for (uint32_t d = 0; gov_on && d < CPUFREQ_GROUPS; d++) {
+	for (uint32_t d = 0; gov_on && !gov_app_live && d < CPUFREQ_GROUPS; d++) {
 		if (gov[d].base != 0 && (int)d != gov_small_group) {
 			gov_set(&gov[d], gov_frame_row(&gov[d]));
 		}
@@ -936,9 +1138,9 @@ gov_frame_rows(void)
 }
 
 static void
-gov_frame_work(perfcontrol_state_t state __unused, perfcontrol_work_interval_instance_t frame)
+gov_frame_work(perfcontrol_state_t state, perfcontrol_work_interval_instance_t frame)
 {
-	static uint64_t number, began, ran;
+	static uint64_t number, began, ran, did;
 	const uint64_t now = mach_absolute_time(), runs = thread_get_runtime_self();
 	const uint32_t cpu = (uint32_t)cpu_number();
 	uint64_t took, used, had = 0;
@@ -948,6 +1150,7 @@ gov_frame_work(perfcontrol_state_t state __unused, perfcontrol_work_interval_ins
 		began = now;
 		ran = runs;
 		os_atomic_store(&gov_frame_open, now, relaxed);
+		did = hakios_app_load_frame(state, true, gov_frame_asks);
 		gov_frame_rows();
 	}
 	if (frame->ctl != WORK_INTERVAL_FINISH || frame->instance_id != number) {
@@ -972,6 +1175,14 @@ gov_frame_work(perfcontrol_state_t state __unused, perfcontrol_work_interval_ins
 			os_atomic_store(&gov_frame_need, need >= was ? need : was - (was - need + 7) / 8, relaxed);
 		}
 	}
+	did = hakios_app_load_frame(state, false, gov_frame_asks) - did;
+	if (frame->deadline > began) {
+		/* (GOV_FRAME_AIM of its time, a millisecond at least, and an eighth of the way down a frame, as above) */
+		const uint64_t time = MAX(frame->deadline - began, gov_hint_span / GOV_HINT_MS);
+		const uint32_t need = (uint32_t)MIN(did * 100 / (time * GOV_FRAME_AIM), APP_LOAD_FULL);
+
+		gov_frame_asks = need >= gov_frame_asks ? need : gov_frame_asks - (gov_frame_asks - need + 7) / 8;
+	}
 	os_atomic_store(&gov_frame_open, 0, relaxed);
 	gov_frame_rows();
 	if (frame->deadline != 0) {
@@ -991,7 +1202,7 @@ gov_memory_khz(uint32_t d)
 	const uint64_t hint = os_atomic_load(&gov_hint_at, relaxed);
 	uint32_t khz = g->khz[g->load_row];
 
-	if (os_atomic_load(&gov_split, relaxed) != 0 && (int)d != gov_small_group && hint != 0 &&
+	if (os_atomic_load(&gov_split, relaxed) != 0 && !gov_app_live && (int)d != gov_small_group && hint != 0 &&
 	    mach_absolute_time() - hint < gov_hint_span) {
 		khz = MAX(khz, MIN(g->khz[g->top] / 1000 * os_atomic_load(&gov_frame_need, relaxed), GOV_FRAME_MEMORY_KHZ));
 	}
@@ -1032,13 +1243,25 @@ gov_look(const uint32_t *busy)
 
 	const uint32_t between = os_atomic_load(&gov_frame_need, relaxed) * MIN(gov_between_pct, 100u) / 100;
 
+	const uint64_t began = os_atomic_load(&gov_touch_began, relaxed);
+	const bool onset = touching && now - began < gov_onset_span;
+
 	gov_hinted += moving;
 	lck_mtx_lock(&cpufreq_lock);
+	gov_app_go(os_atomic_load(&gov_by_app, relaxed) != 0 && !screen_off);
 	for (uint32_t d = 0; d < CPUFREQ_GROUPS; d++) {
 		struct gov_group *g = &gov[d];
 		uint32_t most = 0, want, need;
 
 		if (g->base == 0) {
+			continue;
+		}
+		if (g->hint_pct != MIN(gov_hint_pct, 100u)) {
+			gov_hint_row(g);
+		}
+		if (gov_app_live) {
+			gov_app_look(g, onset);
+			g->looks_at[g->row]++;
 			continue;
 		}
 		for (unsigned int i = 0; i < 32; i++) {
@@ -1054,9 +1277,6 @@ gov_look(const uint32_t *busy)
 			/* it may want any speed: half as much again, the top in 24 ms from the lowest row */
 			for (; want < g->top && g->khz[want] < g->khz[g->load_row] / 2 * 3; want++) {
 			}
-		}
-		if (g->hint_pct != MIN(gov_hint_pct, 100u)) {
-			gov_hint_row(g);
 		}
 		if (!split) {
 			if (moving && want < g->hint_row) {
@@ -1094,6 +1314,7 @@ gov_look(const uint32_t *busy)
 static void
 gov_quiesce(void)
 {
+	gov_app_live = false;
 	for (uint32_t d = 0; d < CPUFREQ_GROUPS; d++) {
 		if (gov[d].base != 0) {
 			wr(gov[d].base + layout->perf_state, gov[d].top);
@@ -1111,9 +1332,13 @@ cpupower_account(uint64_t span, bool screen_off)
 	lck_mtx_lock(&cpufreq_lock);
 	for (uint32_t d = 0; d < CPUFREQ_GROUPS; d++) {
 		if (gov[d].base != 0) {
-			gov[d].at[screen_off][gov[d].row] += span;
+			const boolean_t interrupts = gov_hold(&gov[d]);
+
+			gov_count(&gov[d]);
+			gov_let_go(&gov[d], interrupts);
 		}
 	}
+	gov_count_off = screen_off;
 	if (screen_off) {
 		cpw_off += span;
 	} else {
@@ -1143,9 +1368,10 @@ cpupower_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused 
 
 	lck_mtx_lock(&cpufreq_lock);
 	at = (size_t)snprintf(text, sizeof(text),
-	    "screen on %llu.%llu s (moving %llu.%llu s, touch_boosts %u), off %llu.%llu s",
+	    "screen on %llu.%llu s (moving %llu.%llu s, touch_boosts %u), off %llu.%llu s; by app %u, up %llu down %llu, frames ask %llu of 1000",
 	    cpupower_ds(cpw_on) / 10, cpupower_ds(cpw_on) % 10, cpupower_ds(cpw_moving) / 10, cpupower_ds(cpw_moving) % 10,
-	    cpw_touch_boosts, cpupower_ds(cpw_off) / 10, cpupower_ds(cpw_off) % 10);
+	    cpw_touch_boosts, cpupower_ds(cpw_off) / 10, cpupower_ds(cpw_off) % 10, gov_app_live, os_atomic_load(&gov_app_raises, relaxed),
+	    gov_app_lowers, gov_frame_asks * 1000ull >> 20);
 	if (psci_smp_screen_off_stats != NULL && at < sizeof(text) - 96) {
 		uint64_t lvl_abs[4] = { 0 };
 		uint32_t lvls = 0, chg = 0;
@@ -1219,6 +1445,7 @@ park_thread(void *arg __unused, wait_result_t wr __unused)
 	}
 	nanoseconds_to_absolutetime(10 * NSEC_PER_SEC, &ten);
 	nanoseconds_to_absolutetime(GOV_HINT_MS * NSEC_PER_MSEC, &gov_hint_span);
+	nanoseconds_to_absolutetime(GOV_ONSET_MS * NSEC_PER_MSEC, &gov_onset_span);
 	parked = unequal && park_wanted != 0;
 	told = all;
 	if (parked) {

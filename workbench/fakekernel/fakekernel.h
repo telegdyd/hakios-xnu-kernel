@@ -113,6 +113,11 @@ bool thread_call_cancel(thread_call_t call);
 #define os_atomic_load(pointer, order)          __atomic_load_n((pointer), __ATOMIC_SEQ_CST)
 #define os_atomic_store(pointer, value, order)  __atomic_store_n((pointer), (value), __ATOMIC_SEQ_CST)
 #define os_atomic_thread_fence(order)           __atomic_thread_fence(__ATOMIC_SEQ_CST)
+#ifndef os_atomic_xchg
+#define os_atomic_xchg(pointer, value, order)   __atomic_exchange_n((pointer), (value), __ATOMIC_SEQ_CST)
+#endif
+#define os_atomic_max(pointer, value, order)    do { __typeof__(*(pointer) + 0) had_ = os_atomic_load(pointer, order), new_ = (value); \
+	while (new_ > had_ && !__atomic_compare_exchange_n((pointer), &had_, new_, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) { } } while (0)
 typedef int boolean_t;
 #ifndef TRUE
 #define TRUE                            1

@@ -13,7 +13,7 @@ typedef enum { PERFCONTROL_CLASS_IDLE = 1, PERFCONTROL_CLASS_KERNEL, PERFCONTROL
 typedef enum perfcontrol_event { QUANTUM_EXPIRY = 1, THREAD_GROUP_UPDATE = 2, PERFCONTROL_ATTR_UPDATE = 3, CONTEXT_SWITCH = 10,
 	IDLE = 11 } perfcontrol_event;
 typedef struct thread_group_data { uint64_t thread_group_id; void *thread_group_data; uint32_t thread_group_size, thread_group_flags; } *thread_group_data_t;
-#define SCHED_PERFCONTROL_CALLBACKS_VERSION_7 7
+#define SCHED_PERFCONTROL_CALLBACKS_VERSION_10 10
 #define SCHED_PERFCONTROL_PREFERRED_CLUSTER_OVERRIDE_NONE UINT32_MAX
 #define SCHED_PERFCONTROL_PREFERRED_CLUSTER_MIGRATE_RUNNING 1
 #define SCHED_PERFCONTROL_PREFERRED_CLUSTER_MIGRATE_RUNNABLE 2
@@ -31,6 +31,7 @@ struct sched_perfcontrol_callbacks { unsigned long version; void (*thread_group_
 	void (*csw)(perfcontrol_event, uint32_t, uint64_t, uint32_t, struct perfcontrol_thread_data *, struct perfcontrol_thread_data *,
 	    struct perfcontrol_cpu_counters *, uint64_t *);
 	void (*state_update)(perfcontrol_event, uint32_t, uint64_t, uint32_t, struct perfcontrol_thread_data *, uint64_t *);
-	void (*work_interval_ctl)(perfcontrol_state_t, perfcontrol_work_interval_instance_t); };
+	void (*work_interval_ctl)(perfcontrol_state_t, perfcontrol_work_interval_instance_t);
+	void (*running_timer_expire)(uint64_t, uint32_t, uint32_t, uint64_t *); };
 
 #endif /* PERFCONTROL_MODEL_H */

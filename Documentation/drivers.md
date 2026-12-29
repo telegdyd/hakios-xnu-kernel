@@ -71,7 +71,7 @@ global surfaces.
 | File | Part | Feature / boot argument | Portability |
 | --- | --- | --- | --- |
 | `bsd/dev/board/cpufreq.c` | CPU frequency through EPSS (SM8350 and later) or the OSM's firmware before it (SDM845 to SM8250). | `cpufreq-epss` / `cpufreq=1` | data (`cpufreq { }`) |
-| `bsd/dev/board/app_load.c`, `board/app_load_core.h` | What each app's threads ask of the cores, kept at every switch of a thread as a performance controller's (`kern.hakios.app_load`); nothing goes by it yet. | on by itself with `cpufreq=1`; `app_load=0` not | data (`cpufreq { }` `domain-per-mhz`) |
+| `bsd/dev/board/app_load.c`, `board/app_load_core.h` | What each app's threads ask of the cores, kept at every switch of a thread as a performance controller's (`kern.hakios.app_load`), and the speed each asks for (`gov_by_app=1`, `board/cpufreq.c`). | on by itself with `cpufreq=1`; `app_load=0` not | data (`cpufreq { }` `domain-per-mhz`) |
 | `bsd/dev/board/bcl.c`, `board/bcl_core.h` | Fast cores left unused and the GPU slower while the battery cannot give more, by the PMICs' own monitors of its voltage and current (`kern.hakios.bcl`). | `bcl-pmic5` / on by itself; `bcl=0` not | data (`bcl { }`, `spmi { }`) |
 | `bsd/dev/board/llcc.c` | The SM8450's system cache switched on for the processors, and a count of what goes between it and the memory (`kern.hakios.mem_traffic`). | on by itself on an SM8450; `llcc=0` not | in the driver, as Linux's table |
 | `bsd/dev/board/scmi_perf.c` | CPU performance levels and limits through SCMI. | `cpufreq-scmi` / `scmi-perf=1` | data (`scmi-perf { }`) |
