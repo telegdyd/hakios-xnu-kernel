@@ -117,6 +117,7 @@ static bool stop_sent_to(uint32_t phys_id)
 	return false;
 }
 
+void hakios_panic_cpus(void) {}         /* (arch/arm64/kernel/prof.c: what each core was running, for a panic's log) */
 static unsigned loader_returns;
 void loader_return(void) { loader_returns++; }
 
