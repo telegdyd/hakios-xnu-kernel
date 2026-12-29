@@ -102,11 +102,13 @@ assert_wait_timeout(void *event, int interruptible __unused, uint32_t interval, 
 	pthread_mutex_unlock(&big);
 }
 
-/* arch/arm64/kernel/psci_smp.c's display state: the display is always on here */
+/* arch/arm64/kernel/psci_smp.c's display state: on, unless a test turns it off */
+bool fake_screen_off;
+
 bool
 hakios_screen_off(void)
 {
-	return false;
+	return fake_screen_off;
 }
 
 void

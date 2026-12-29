@@ -553,6 +553,40 @@ governor_goes_up_at_once(void)
 	CHECK(epss.wanted[1] == 8, "still: the top: %u", epss.wanted[1]);
 }
 
+/* with the display off: one piece of work handed from thread to thread, a part of it on each small core, is as fast as on one
+ * core alone, up to the efficiency row; with the display on the busiest core says it, as ever */
+static void
+governor_work_handed_on(void)
+{
+	fake_small_cores = 0xf;
+	governed();
+	CHECK(gov_small_group == 0 && gov[0].eff_row > 0 && gov[0].eff_row < gov[0].top, "the small group's row for the display off: %u of %u",
+	    gov[0].eff_row, gov[0].top);
+	for (int i = 0; i < 8; i++) {
+		look(0);
+	}
+	for (unsigned i = 0; i < 4; i++) {
+		busy_of[i] = 30;
+	}
+	for (int i = 0; i < 8; i++) {
+		look(0);
+	}
+	CHECK(epss.wanted[0] == 0, "the display on: by the busiest core: %u", epss.wanted[0]);
+	fake_screen_off = true;
+	for (int i = 0; i < 8; i++) {
+		look(30);
+	}
+	CHECK(epss.wanted[0] == gov[0].eff_row, "the display off: row %u, not %u", gov[0].eff_row, epss.wanted[0]);
+	CHECK(epss.wanted[1] == 0, "the fast cores by their busiest: %u", epss.wanted[1]);
+	for (unsigned i = 0; i < 4; i++) {
+		busy_of[i] = 5;
+	}
+	for (int i = 0; i < 8; i++) {
+		look(0);
+	}
+	CHECK(epss.wanted[0] == 0, "a little on each core: the lowest again: %u", epss.wanted[0]);
+}
+
 /* what the window server's thread ran: all the time but what it waited */
 static uint64_t fake_waited;
 
@@ -1472,6 +1506,7 @@ main(int argc, char **argv)
 		{ "not_in_charge", not_in_charge }, { "core_counts_said", core_counts_said }, { "odd_tables", odd_tables }, { "off_by_default", off_by_default }, { "not_listed", not_listed },
 		{ "unknown_board", unknown_board }, { "governor_starts", governor_starts }, { "governor_tells_the_loads", governor_tells_the_loads }, { "governor_row_past_the_table", governor_row_past_the_table },
 		{ "governor_goes_down_slowly", governor_goes_down_slowly }, { "governor_goes_up_at_once", governor_goes_up_at_once },
+		{ "governor_work_handed_on", governor_work_handed_on },
 		{ "governor_goes_by_the_frames", governor_goes_by_the_frames },
 		{ "by_app_unless_asked_not_to", by_app_unless_asked_not_to },
 		{ "by_app_not_without_the_figures", by_app_not_without_the_figures }, { "by_app_with_the_figures", by_app_with_the_figures },

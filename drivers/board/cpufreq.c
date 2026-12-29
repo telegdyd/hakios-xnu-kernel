@@ -1448,6 +1448,23 @@ frame_work_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unuse
 SYSCTL_PROC(_kern_hakios, OID_AUTO, frame_work, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0, frame_work_sysctl, "A",
     "the frames' work as the window server tells it, since the boot, and the speed of the fast cores it asks for");
 
+/* the lowest row of G that covers BUSY percent of a core at the speed it had, with room to spare */
+static uint32_t
+gov_row_for(const struct gov_group *g, uint32_t busy)
+{
+	const uint32_t need = (uint32_t)((uint64_t)g->khz[g->load_row] * busy * GOV_HEADROOM_PCT / 10000);
+	uint32_t want;
+
+	for (want = 0; want < g->top && g->khz[want] < need; want++) {
+	}
+	if (busy >= GOV_UP_BUSY) {
+		/* it may want any speed: half as much again, the top in 24 ms from the lowest row */
+		for (; want < g->top && g->khz[want] < g->khz[g->load_row] / 2 * 3; want++) {
+		}
+	}
+	return want;
+}
+
 /* a look: BUSY the share of the last look each core was busy, in percent */
 static void
 gov_look(const uint32_t *busy)
@@ -1472,7 +1489,7 @@ gov_look(const uint32_t *busy)
 	gov_app_go(os_atomic_load(&gov_by_app, relaxed) != 0 && !screen_off);
 	for (uint32_t d = 0; d < CPUFREQ_GROUPS; d++) {
 		struct gov_group *g = &gov[d];
-		uint32_t most = 0, want, need;
+		uint32_t most = 0, together = 0, want;
 
 		if (g->base == 0) {
 			continue;
@@ -1488,17 +1505,11 @@ gov_look(const uint32_t *busy)
 		for (unsigned int i = 0; i < 32; i++) {
 			if ((g->cores >> i) & 1) {
 				most = MAX(most, busy[i]);
+				together += busy[i];
 			}
 		}
 		/* what the busiest core did, at the speed it had (a frame's work has its own), with room to spare */
-		need = (uint32_t)((uint64_t)g->khz[g->load_row] * most * GOV_HEADROOM_PCT / 10000);
-		for (want = 0; want < g->top && g->khz[want] < need; want++) {
-		}
-		if (most >= GOV_UP_BUSY) {
-			/* it may want any speed: half as much again, the top in 24 ms from the lowest row */
-			for (; want < g->top && g->khz[want] < g->khz[g->load_row] / 2 * 3; want++) {
-			}
-		}
+		want = gov_row_for(g, most);
 		if (!split) {
 			if (moving && want < g->hint_row) {
 				want = g->hint_row;
@@ -1508,6 +1519,15 @@ gov_look(const uint32_t *busy)
 		}
 		if (cap_small && (int)d == gov_small_group && want > g->eff_row) {
 			want = g->eff_row;
+		}
+		if (screen_off && (int)d == gov_small_group) {
+			/*
+			 * With the display off, what the small cores did together as well: threads that hand a piece of work to each other and
+			 * wait for it do one thread's work, on several cores that are each busy for a part of the time. routined's daily
+			 * training does that for every distance between two locations: four cores, each a third busy, at 307 MHz for all of it,
+			 * and dasd ends it after ten minutes. Only up to eff_row, where a cycle still costs little more than at the lowest.
+			 */
+			want = MAX(want, MIN(gov_row_for(g, MIN(together, 100u)), g->eff_row));
 		}
 		want = MIN(want, g->cap_row);
 		if (want >= g->load_row) {
