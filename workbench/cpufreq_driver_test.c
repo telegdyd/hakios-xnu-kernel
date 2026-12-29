@@ -670,6 +670,13 @@ governor_goes_by_the_frames(void)
 
 /* ---- by the apps that run (gov_by_app) ---- */
 
+static uint32_t by_app_said;                    /* as the kernel starts */
+static void
+by_app_unless_asked_not_to(void)
+{
+	CHECK(by_app_said == 1, "%u", by_app_said);
+}
+
 static void
 by_app(void)
 {
@@ -1441,7 +1448,7 @@ main(int argc, char **argv)
 		{ "unknown_board", unknown_board }, { "governor_starts", governor_starts }, { "governor_tells_the_loads", governor_tells_the_loads }, { "governor_row_past_the_table", governor_row_past_the_table },
 		{ "governor_goes_down_slowly", governor_goes_down_slowly }, { "governor_goes_up_at_once", governor_goes_up_at_once },
 		{ "governor_goes_by_the_frames", governor_goes_by_the_frames },
-		{ "by_app_rows", by_app_rows }, { "by_app_up_and_down", by_app_up_and_down }, { "by_app_under_the_cap", by_app_under_the_cap },
+		{ "by_app_unless_asked_not_to", by_app_unless_asked_not_to }, { "by_app_rows", by_app_rows }, { "by_app_up_and_down", by_app_up_and_down }, { "by_app_under_the_cap", by_app_under_the_cap },
 		{ "by_app_touched", by_app_touched }, { "by_app_frames", by_app_frames },
 		{ "by_app_frames_and_others", by_app_frames_and_others }, { "late_for_the_speed", late_for_the_speed }, { "by_app_frames_that_wait", by_app_frames_that_wait }, { "by_app_frames_of_apps", by_app_frames_of_apps },
 		{ "by_app_heavy_frames", by_app_heavy_frames }, { "by_app_film", by_app_film }, { "by_app_memory", by_app_memory },
@@ -1456,6 +1463,9 @@ main(int argc, char **argv)
 		{ "cores_paused_without_parking", cores_paused_without_parking },
 	};
 
+	/* (the other rule is still there, for boards that do not say what their cores give, and with the display off) */
+	by_app_said = gov_by_app;
+	gov_by_app = 0;
 	if (argc < 2) {
 		for (unsigned i = 0; i < sizeof(scenarios) / sizeof(scenarios[0]); i++) {
 			printf("%s\n", scenarios[i].name);

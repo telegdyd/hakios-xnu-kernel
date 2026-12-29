@@ -760,8 +760,8 @@ gov_set(struct gov_group *g, uint32_t row)
 }
 
 /*
- * The clocks by what runs (gov_by_app=1, boot-arg and sysctl kern.hakios.gov_by_app), in place of the rules above that go by what
- * the screen does. Each thread that gets a core asks for the speed it needs there (board/app_load.c, "What a thread asks for"), and
+ * The clocks by what runs (gov_by_app=0, boot-arg and sysctl kern.hakios.gov_by_app: not), in place of the rules above that go by what
+ * the screen does, on every board that says what its cores give in a MHz. Each thread that gets a core asks for the speed it needs there (board/app_load.c, "What a thread asks for"), and
  * its group of cores has it from that switch on. Down it goes at the looks, to the most that was asked for in the last one or two of
  * them or is asked for by what runs now. The window server's drawing thread tells its frames: each has the speed that its own time
  * left asks for, from its beginning on, and down it goes there as well (gov_app_settle()). A film's frames begin 8 ms before their
@@ -771,7 +771,7 @@ gov_set(struct gov_group *g, uint32_t row)
  * gov_hint_pct of their top speed, as before; after that the apps have been seen at it. With the display off it is the old rule.
  */
 #define GOV_ONSET_MS            100
-static uint32_t gov_by_app;
+static uint32_t gov_by_app = 1;
 static bool gov_app_live;
 static _Atomic uint32_t gov_cpu_asks[32];       /* the row that what runs there has asked for, and one; 0: idle */
 static uint64_t gov_touch_began, gov_onset_span;

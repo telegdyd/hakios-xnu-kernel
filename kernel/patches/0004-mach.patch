@@ -666,14 +666,14 @@ diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
 +}
 +
 +/*
-+ * The fastest core for others too, the drawing first (prime_share=1, boot-arg and sysctl; 0: they have it only when every
++ * The fastest core for others too, the drawing first (prime_share=0, boot-arg and sysctl: they have it only when every
 + * other fast core is busy). A thread that needs more than any other core gives (hakios_app_load_is_heavy()) goes there
 + * while that is idle and the display thread does not run: as it wakes, or as its time slice ends on a slower core. The
 + * display thread takes the core back from it the moment it wakes; not from others, which are there for a moment. Either is
 + * bound to the core until it runs there (the slower core it leaves would take it back otherwise), or until that has
 + * something better to run: then sched_render_idle_displaced() has it, and it goes where it would have gone without this.
 + */
-+TUNABLE_WRITEABLE(int, sched_prime_share, "prime_share", 0);
++TUNABLE_WRITEABLE(int, sched_prime_share, "prime_share", 1);
 +uint64_t sched_prime_guests;    /* times such a thread was sent there */
 +uint64_t sched_prime_takes;     /* and times the display thread came while one ran */
 +

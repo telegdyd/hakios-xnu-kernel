@@ -239,7 +239,7 @@ beside the code, so the file named in each heading has the full explanation.
 | `cpu_gov` | The speed of each group of cores by its load (boot-arg cpu_gov=0: every group at its top row all along, as before). |
 | `cpufreq` | With cpufreq=1 every group was raised to its top row and kept there: idle cores too stood at the top row's voltage, and the SoC ran at 81-86 C on rc.jobs.fps (its thermal lines, logs/140658-run.log), where its own limits hardware held the big cores to 2131 of 2400 MHz and the prime to 2208. |
 | `gov_between_pct` | gov_between_pct=N (0 to 100): while frames are shown the fast cores have no less than that much of the speed a frame's work needs in between, too. |
-| `gov_by_app` | The clocks by what runs (gov_by_app=1, boot-arg and sysctl kern.hakios.gov_by_app), in place of the rules above that go by what the screen does. |
+| `gov_by_app` | The clocks by what runs (gov_by_app=0, boot-arg and sysctl kern.hakios.gov_by_app: not), in place of the rules above that go by what the screen does, on every board that says what its cores give in a MHz. |
 | `gov_hint_pct` | gov_hint_pct=N and sysctl kern.hakios.gov_hint_pct: another floor while the interface moves, 0 to 100 -- for an A/B in one boot, the governor taking a change at its next look) |
 | `gov_split` | gov_split=0: the fast cores at gov_hint_pct while any frame is shown, not at the speed a frame's work needs while it is done |
 | `l3` | The L3 cache's clock, for a look (boot-arg l3=1: raised to its top row; l3_probe=1: its table, the block's words that are not 0, and a load chasing through 2 MB -- past L2, inside L3 -- before and after). |
@@ -935,7 +935,7 @@ beside the code, so the file named in each heading has the full explanation.
 | --- | --- |
 | `fast_core_pri` | — |
 | `prime_core_pri` | — |
-| `prime_share` | The fastest core for others too, the drawing first (prime_share=1, boot-arg and sysctl; 0: they have it only when every other fast core is busy). |
+| `prime_share` | The fastest core for others too, the drawing first (prime_share=0, boot-arg and sysctl: they have it only when every other fast core is busy). |
 | `render_pull` | and sysctl render_pull=0: off. |
 | `slow_wait_test` | slow_wait_test=MS (sysctl kern.hakios.slow_wait_ms; 0: off): a thread of a process that was off its processor that long says so when it runs again, with what it waited there: blocked for what it had asked for (a lock, storage) queued ready to run, with no processor and the calls that led there (offs… |
 
