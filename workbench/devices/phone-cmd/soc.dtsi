@@ -83,6 +83,7 @@
 		epss = <0x18591000>;            // cpufreq-hw: one block of registers a group of cores
 		epss-domain-size = <0x1000>;
 		domain-cores = <4 3 1>;         // the cores of each group, in the cores' order (qcom,freq-domain): small, big, prime
+		domain-per-mhz = <1024 2253 2386>; // what a core of each group does in a MHz (capacity-dmips-mhz)
 	};
 
 	// What the loader tells the kernel of the machine (arch/arm64/boot/src/platform.h, struct platform).

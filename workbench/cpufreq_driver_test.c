@@ -113,21 +113,7 @@ void hakios_tl(const char *format __unused, ...) {}
  * The scheduler's side of a performance controller (osfmk/arm/machine_routines.h): the callbacks registered go over
  * one thread group there is, and what that group was last told is kept.
  */
-typedef enum { PERFCONTROL_CLASS_IDLE = 1, PERFCONTROL_CLASS_KERNEL, PERFCONTROL_CLASS_REALTIME, PERFCONTROL_CLASS_BACKGROUND,
-	PERFCONTROL_CLASS_UTILITY, PERFCONTROL_CLASS_NONUI, PERFCONTROL_CLASS_USER_INITIATED, PERFCONTROL_CLASS_UI,
-	PERFCONTROL_CLASS_ABOVEUI, PERFCONTROL_CLASS_MAX } perfcontrol_class_t;
-typedef struct thread_group_data { uint64_t thread_group_id; void *thread_group_data; uint32_t thread_group_size, thread_group_flags; } *thread_group_data_t;
-#define SCHED_PERFCONTROL_CALLBACKS_VERSION_7 7
-#define SCHED_PERFCONTROL_PREFERRED_CLUSTER_OVERRIDE_NONE UINT32_MAX
-#define SCHED_PERFCONTROL_PREFERRED_CLUSTER_MIGRATE_RUNNING 1
-#define SCHED_PERFCONTROL_PREFERRED_CLUSTER_MIGRATE_RUNNABLE 2
-/* a frame's work told (osfmk/arm/machine_routines.h) */
-typedef void *perfcontrol_state_t;
-typedef enum { WORK_INTERVAL_START, WORK_INTERVAL_UPDATE, WORK_INTERVAL_FINISH } work_interval_ctl_t;
-typedef struct perfcontrol_work_interval_instance { work_interval_ctl_t ctl; uint32_t create_flags; uint64_t complexity, thread_id,
-	work_interval_id, instance_id, start, finish, deadline, thread_group_id; void *thread_group_data; } *perfcontrol_work_interval_instance_t;
-struct sched_perfcontrol_callbacks { unsigned long version; void (*thread_group_init)(thread_group_data_t);
-	void (*work_interval_ctl)(perfcontrol_state_t, perfcontrol_work_interval_instance_t); };
+#include "perfcontrol_model.h"
 static void (*frames_told)(perfcontrol_state_t, perfcontrol_work_interval_instance_t);
 static int fake_cpu;                    /* the processor a frame's work ends on */
 static int cpu_number(void) { return fake_cpu; }
@@ -152,14 +138,44 @@ sched_perfcontrol_register_callbacks(struct sched_perfcontrol_callbacks *callbac
 {
 	struct thread_group_data data = { .thread_group_id = 1, .thread_group_data = a_group };
 
-	if (callbacks->version != 7 || size_of_state != 0 || callbacks->work_interval_ctl == NULL) {
+	if (callbacks->version != 7 || size_of_state != 16 || callbacks->work_interval_ctl == NULL || callbacks->csw == NULL ||
+	    callbacks->state_update == NULL || callbacks->thread_group_deinit == NULL) {
 		abort();
 	}
 	frames_told = callbacks->work_interval_ctl;
-	if (callbacks->thread_group_init != NULL) {     /* (the governor starts before the classes are placed) */
-		callbacks->thread_group_init(&data);
-	}
+	callbacks->thread_group_init(&data);
 }
+
+/* the apps' loads (board/app_load.c, app_load_test.c): what the driver tells it of the cores and their speeds */
+#include "board/app_load.h"
+static struct {
+	unsigned starts, groups_told;
+	int8_t group_of[32];
+	uint32_t khz[4], top_khz[4];
+	uint16_t per_mhz[4];
+} loads;
+const uint32_t hakios_app_load_state_size = 16;
+
+void
+hakios_app_load_start(const int8_t *group_of, uint32_t cpus, const uint32_t *khz, const uint32_t *top_khz, const uint16_t *per_mhz,
+    uint32_t groups)
+{
+	if (cpus != 32 || groups != 4) {
+		abort();
+	}
+	loads.starts++;
+	memcpy(loads.group_of, group_of, sizeof(loads.group_of));
+	memcpy(loads.khz, khz, sizeof(loads.khz));
+	memcpy(loads.top_khz, top_khz, sizeof(loads.top_khz));
+	memcpy(loads.per_mhz, per_mhz, sizeof(loads.per_mhz));
+}
+void hakios_app_load_speed(uint32_t group, uint32_t khz) { loads.khz[group] = khz; }
+void hakios_app_load_group_new(thread_group_data_t group) { loads.groups_told += group->thread_group_data == a_group; }
+void hakios_app_load_group_gone(thread_group_data_t group) {}
+void hakios_app_load_switch(perfcontrol_event event, uint32_t cpu, uint64_t now, uint32_t flags, struct perfcontrol_thread_data *off,
+    struct perfcontrol_thread_data *on, struct perfcontrol_cpu_counters *counters, uint64_t *timeout) {}
+void hakios_app_load_update(perfcontrol_event event, uint32_t cpu, uint64_t now, uint32_t flags, struct perfcontrol_thread_data *thread,
+    uint64_t *timeout) {}
 
 /*
  * (cpu_gov=0 in every scenario that raises the clocks: the governor board/cpufreq.c starts after them looks at the
@@ -428,6 +444,27 @@ governor_starts(void)
 	    "only: %u %u %u mV", gov[1].mv[0], gov[1].mv[8], gov[1].mv[9]);
 }
 
+/* the apps' loads are told which cores each group has, how fast they are and can be, what a MHz of each is worth, and each new speed */
+static void
+governor_tells_the_loads(void)
+{
+	governed();
+	CHECK(loads.starts == 1 && loads.groups_told == 1 && told_times == 0, "started %u times, %u groups, %u placed", loads.starts,
+	    loads.groups_told, told_times);
+	CHECK(loads.group_of[0] == 0 && loads.group_of[3] == 0 && loads.group_of[4] == 1 && loads.group_of[6] == 1 && loads.group_of[7] == 2 &&
+	    loads.group_of[8] == -1, "the processors' groups");
+	CHECK(loads.top_khz[1] == 2400000 && loads.khz[1] == 2400000 && loads.top_khz[2] == 2707200 && loads.top_khz[3] == 0,
+	    "the tops: %u %u %u, now %u", loads.top_khz[1], loads.top_khz[2], loads.top_khz[3], loads.khz[1]);
+	CHECK(loads.per_mhz[0] == 1024 && loads.per_mhz[1] == 2253 && loads.per_mhz[2] == 2386 && loads.per_mhz[3] == 0, "a MHz: %u %u %u",
+	    loads.per_mhz[0], loads.per_mhz[1], loads.per_mhz[2]);
+	for (int i = 0; i < 4; i++) {
+		look(10);
+	}
+	CHECK(loads.khz[1] == gov[1].khz[gov[1].row] && loads.khz[1] == 300000, "down: %u", loads.khz[1]);
+	look(100);
+	CHECK(loads.khz[1] == gov[1].khz[gov[1].row] && loads.khz[1] > 300000, "and up: %u", loads.khz[1]);
+}
+
 /* a row register that reads past the table (a domain not enabled, a value with other bits): the governor's row is the top, and its
  * looks are counted inside the table -- the row was an index into khz[] and looks_at[] as it was read */
 static void
@@ -633,6 +670,7 @@ governor_leaves_a_shared_group(void)
 	gov_start();
 	CHECK(gov[0].base != 0 && gov[1].base == 0 && gov[2].base == 0, "only the small group, all of whose cores are ours");
 	look(0);
+	CHECK(loads.starts == 1 && loads.group_of[0] == 0 && loads.group_of[4] == -1, "what runs on a core of the other group is not known");
 }
 
 /* thermal=2 holds the rows back itself, and cpu_gov=0 asks for none: no governor */
@@ -644,7 +682,7 @@ governor_not_with_thermal(void)
 	hakios_cpufreq_init();
 	boot_args = "thermal=2";
 	gov_start();
-	CHECK(!gov_on && gov[1].base == 0, "a group governed");
+	CHECK(!gov_on && gov[1].base == 0 && loads.starts == 0, "a group governed");
 }
 
 /*
@@ -822,7 +860,7 @@ main(int argc, char **argv)
 	static const struct { const char *name; void (*run)(void); } scenarios[] = {
 		{ "every_group", every_group }, { "one_core", one_core }, { "some_cores", some_cores }, { "another_soc", another_soc },
 		{ "not_in_charge", not_in_charge }, { "core_counts_said", core_counts_said }, { "odd_tables", odd_tables }, { "off_by_default", off_by_default }, { "not_listed", not_listed },
-		{ "unknown_board", unknown_board }, { "governor_starts", governor_starts }, { "governor_row_past_the_table", governor_row_past_the_table },
+		{ "unknown_board", unknown_board }, { "governor_starts", governor_starts }, { "governor_tells_the_loads", governor_tells_the_loads }, { "governor_row_past_the_table", governor_row_past_the_table },
 		{ "governor_goes_down_slowly", governor_goes_down_slowly }, { "governor_goes_up_at_once", governor_goes_up_at_once },
 		{ "governor_goes_by_the_frames", governor_goes_by_the_frames },
 		{ "governor_quiesced", governor_quiesced }, { "governor_leaves_a_shared_group", governor_leaves_a_shared_group },

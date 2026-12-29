@@ -142,7 +142,7 @@ SOC_SCHEMA = {
     'scmi_perf': {'shmem': (int, True), 'mailbox': (int, True), 'doorbell': (int, True)},
     'virtio': {'mmio': (int, True), 'transports': (int, True)},
     'cpufreq': {'block': (CPUFREQ_BLOCKS, False), 'epss': (int, True), 'epss_domain_size': (int, True),
-                'domains': ([int], False), 'domain_cores': ([int], True), 'l3': (int, False), 'l3_vote': (int, False)},
+                'domains': ([int], False), 'domain_cores': ([int], True), 'domain_per_mhz': ([int], False), 'l3': (int, False), 'l3_vote': (int, False)},
     # the cores' idle states (PSCI CPU_SUSPEND parameters of the device tree's idle-states): a core's power-down and its
     # least residency in us (small cores, others); the cluster's l3-off and llcc-off, each parameter and least residency
     'cpu_idle': {'core': (int, True), 'core_residency_us': ([int], True), 'l3': ([int], False), 'llcc': ([int], False)},
@@ -1326,6 +1326,11 @@ def load(problems=None):
             if block in CPUFREQ_EXTENT and isinstance(size, int) and size < CPUFREQ_EXTENT[block]:
                 problems.add(rel, f'soc.dtsi [cpufreq]: epss_domain_size {size:#x} is smaller than '
                                   f'a group\'s registers of the {block.upper()} layout reach ({CPUFREQ_EXTENT[block]:#x})')
+            per_mhz = cpufreq.get('domain_per_mhz')
+            if isinstance(per_mhz, list) and (len(per_mhz) != len(groups) or
+                                              any(not isinstance(n, int) or not 1 <= n <= 0xffff for n in per_mhz)):
+                problems.add(rel, f'soc.dtsi [cpufreq]: domain_per_mhz has one value for each of the {len(groups)} groups of '
+                                  f'cores, 1 to 65535 (the live tree\'s capacity-dmips-mhz)')
             domains = cpufreq.get('domains')
             if not isinstance(domains, list) or not all(isinstance(a, int) for a in domains) or \
                     not isinstance(cpufreq.get('epss'), int):
@@ -1516,6 +1521,8 @@ def table_text(socs, boards):
             out += ['\t\t.cpufreq = {',
                     f'\t\t\t.epss = {cpufreq["epss"]:#010x}, .epss_domain_size = {cpufreq["epss_domain_size"]:#x},',
                     f'\t\t\t.domain_cores = {{ {groups} }},']
+            if cpufreq.get('domain_per_mhz'):
+                out.append('\t\t\t.domain_per_mhz = { ' + ', '.join(str(n) for n in cpufreq['domain_per_mhz']) + ' },')
             if cpufreq.get('domains'):
                 out.append('\t\t\t.domains = { ' + ', '.join(f'{a:#010x}' for a in cpufreq['domains']) + ' },')
             if cpufreq.get('block', 'epss') != 'epss':
@@ -2056,7 +2063,7 @@ def show_text(data, depth=0):
     return '\n'.join(line for line in out if line) + '\n'
 
 
-COUNTS = ('cores', 'core_shift', 'ee', 'bus', 'timeout_scale', 'domain_cores')     # numbers a person counts in
+COUNTS = ('cores', 'core_shift', 'ee', 'bus', 'timeout_scale', 'domain_cores', 'domain_per_mhz')     # numbers a person counts in
 
 
 def soc_number(key, value):

@@ -112,6 +112,7 @@ bool thread_call_cancel(thread_call_t call);
 #define os_atomic_cmpxchg(pointer, old, new, order)     __sync_bool_compare_and_swap((pointer), (old), (new))
 #define os_atomic_load(pointer, order)          __atomic_load_n((pointer), __ATOMIC_SEQ_CST)
 #define os_atomic_store(pointer, value, order)  __atomic_store_n((pointer), (value), __ATOMIC_SEQ_CST)
+#define os_atomic_thread_fence(order)           __atomic_thread_fence(__ATOMIC_SEQ_CST)
 typedef int boolean_t;
 #ifndef TRUE
 #define TRUE                            1

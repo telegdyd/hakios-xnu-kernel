@@ -31,6 +31,7 @@
 #include <vm/vm_kern_xnu.h>  /* xnu-12377: the KMA flags and kmem_alloc moved to the internal header */
 
 #include "kernel.h"
+#include "app_load.h"
 #include "board.h"
 #include "cpufreq_hw.h"
 #include "kconfig.h"
@@ -522,10 +523,25 @@ qos_place_group(thread_group_data_t data)
 	    SCHED_PERFCONTROL_PREFERRED_CLUSTER_MIGRATE_RUNNING | SCHED_PERFCONTROL_PREFERRED_CLUSTER_MIGRATE_RUNNABLE);
 }
 
+/* a thread group there is, or a new one: its app's load kept (board/app_load.c), and its cores set once there is a choice */
+static bool qos_placing;
+static void
+perf_group_new(thread_group_data_t data)
+{
+	hakios_app_load_group_new(data);
+	if (qos_placing) {
+		qos_place_group(data);
+	}
+}
+
 static void gov_frame_work(perfcontrol_state_t state, perfcontrol_work_interval_instance_t frame);
 static struct sched_perfcontrol_callbacks perf_callbacks = {
 	.version = SCHED_PERFCONTROL_CALLBACKS_VERSION_7,
 	.work_interval_ctl = gov_frame_work,
+	.thread_group_init = perf_group_new,
+	.thread_group_deinit = hakios_app_load_group_gone,
+	.csw = hakios_app_load_switch,
+	.state_update = hakios_app_load_update,
 };
 
 /* Every thread group there is, and each made from now on (the registration goes over the ones there are) */
@@ -533,8 +549,8 @@ static void
 qos_place_set(uint32_t how)
 {
 	os_atomic_store(&qos_placed, how, relaxed);
-	perf_callbacks.thread_group_init = qos_place_group;
-	sched_perfcontrol_register_callbacks(&perf_callbacks, 0);
+	qos_placing = true;
+	sched_perfcontrol_register_callbacks(&perf_callbacks, hakios_app_load_state_size);
 }
 
 /*
@@ -686,6 +702,7 @@ gov_set(struct gov_group *g, uint32_t row)
 	if (row != g->row) {
 		wr(g->base + layout->perf_state, row);
 		g->row = row;
+		hakios_app_load_speed((uint32_t)(g - gov), g->khz[row]);
 	}
 }
 
@@ -719,7 +736,8 @@ gov_start(void)
 {
 	const ml_topology_info_t *topology = ml_get_topology_info();
 	const struct hakios_board *board = hakios_board();
-	uint32_t on = 1, thermal = 1, had[CPUFREQ_GROUPS] = { 0 };
+	uint32_t on = 1, thermal = 1, had[CPUFREQ_GROUPS] = { 0 }, khz[CPUFREQ_GROUPS] = { 0 }, top_khz_of[CPUFREQ_GROUPS] = { 0 };
+	int8_t group_of[32];
 
 	PE_parse_boot_argn("cpu_gov", &on, sizeof(on));
 	PE_parse_boot_argn("thermal", &thermal, sizeof(thermal));
@@ -789,12 +807,24 @@ gov_start(void)
 		gov_hint_row(g);
 		/* (an index into khz[] and looks_at[]: never past the table, whatever the register reads; Linux bounds it too) */
 		g->load_row = g->row = MIN(rd(g->base + layout->perf_state), g->top);
-		if (!gov_on) {
-			gov_on = true;
-			sched_perfcontrol_register_callbacks(&perf_callbacks, 0);       /* (the frames' work told) */
-		}
+		gov_on = true;
+		khz[d] = g->khz[g->row];
+		top_khz_of[d] = g->khz[g->top];
 		tell("cpufreq: group %u (cores %#x) by its load: %u rows, %u to %u MHz; %u MHz at least while the interface moves\n", d,
 		    g->cores, g->rows, g->khz[0] / 1000, g->khz[g->top] / 1000, g->khz[g->hint_row] / 1000);
+	}
+	if (gov_on) {
+		for (unsigned int i = 0; i < 32; i++) {
+			group_of[i] = -1;
+			for (uint32_t d = 0; d < CPUFREQ_GROUPS; d++) {
+				if (gov[d].base != 0 && (gov[d].cores >> i & 1) != 0) {
+					group_of[i] = (int8_t)d;
+				}
+			}
+		}
+		hakios_app_load_start(group_of, 32, khz, top_khz_of, board->cpufreq.domain_per_mhz, CPUFREQ_GROUPS);
+		/* (from here on the scheduler tells of each switch, and the window server's frames' work) */
+		sched_perfcontrol_register_callbacks(&perf_callbacks, hakios_app_load_state_size);
 	}
 }
 

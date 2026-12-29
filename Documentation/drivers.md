@@ -71,6 +71,7 @@ global surfaces.
 | File | Part | Feature / boot argument | Portability |
 | --- | --- | --- | --- |
 | `bsd/dev/board/cpufreq.c` | CPU frequency through EPSS (SM8350 and later) or the OSM's firmware before it (SDM845 to SM8250). | `cpufreq-epss` / `cpufreq=1` | data (`cpufreq { }`) |
+| `bsd/dev/board/app_load.c`, `board/app_load_core.h` | What each app's threads ask of the cores, kept at every switch of a thread as a performance controller's (`kern.hakios.app_load`); nothing goes by it yet. | on by itself with `cpufreq=1`; `app_load=0` not | data (`cpufreq { }` `domain-per-mhz`) |
 | `bsd/dev/board/bcl.c`, `board/bcl_core.h` | Fast cores left unused and the GPU slower while the battery cannot give more, by the PMICs' own monitors of its voltage and current (`kern.hakios.bcl`). | `bcl-pmic5` / on by itself; `bcl=0` not | data (`bcl { }`, `spmi { }`) |
 | `bsd/dev/board/llcc.c` | The SM8450's system cache switched on for the processors, and a count of what goes between it and the memory (`kern.hakios.mem_traffic`). | on by itself on an SM8450; `llcc=0` not | in the driver, as Linux's table |
 | `bsd/dev/board/scmi_perf.c` | CPU performance levels and limits through SCMI. | `cpufreq-scmi` / `scmi-perf=1` | data (`scmi-perf { }`) |
@@ -231,6 +232,7 @@ says what each test covers and what it leaves out.
 | `board/thermal.c` | `thermal_driver_test.c` | two TSENS controllers, three frequency domains |
 | `board/bcl.c` | `bcl_driver_test.c` | the PMIC arbiter, two monitors and their interrupts |
 | `board/cpufreq.c` | `cpufreq_driver_test.c` | the frequency block's tables |
+| `board/app_load.c` | `app_load_test.c` | the scheduler's switches, a clock of the test's own |
 | `board/llcc.c` | `llcc_driver_test.c` | the slices' table, and no access to the modem's pages |
 | `board/ddr.c` | `ddr_driver_test.c` | RPMh's slot set, a command database |
 | `board/soc_sleep.c` | `soc_sleep_test.c` | APSS RSC TCS 0/3/4/5/6, cmd-db, GCC branches, and collapse GDSCs |
