@@ -2219,6 +2219,7 @@ HM_REFUSES_OUT_LOUD
 	dispatch_queue_t _completionQueue;       /* only where Apple's own ivar is missing */
 	dispatch_queue_t _deferred;              /* commits held for an event, in commit order; made on the first one */
 	long _deferring;                         /* commits on _deferred not yet made (atomic) */
+	dispatch_queue_t _telling;               /* the scheduled handlers, in commit order; made on the first one */
 }
 - (instancetype)initWithHakiosDevice:(ArcturusDevice *)device descriptor:(id)descriptor;
 - (arcturus_engine_queue *)hakiosQueue;
@@ -2226,6 +2227,7 @@ HM_REFUSES_OUT_LOUD
 - (dispatch_queue_t)hakiosCompletionQueue;
 - (BOOL)hakiosDeferring;
 - (void)hakiosDefer:(dispatch_block_t)commit;
+- (dispatch_queue_t)hakiosTelling;
 @end
 
 @interface ArcturusCommandBuffer : _MTLCommandBuffer {
@@ -8041,6 +8043,9 @@ HM_REFUSES_OUT_LOUD
 	if (_deferred != NULL) {
 		dispatch_release(_deferred);   /* every block on it holds a command buffer, which holds this queue: none is left */
 	}
+	if (_telling != NULL) {
+		dispatch_release(_telling);    /* (as _deferred) */
+	}
 	[super dealloc];
 }
 
@@ -8158,6 +8163,20 @@ HM_REFUSES_OUT_LOUD
 		commit();
 		__atomic_sub_fetch(&_deferring, 1, __ATOMIC_ACQ_REL);
 	});
+}
+
+/* Where -hakiosDeliverScheduled waits for a commit to reach the kernel: one queue, so that a command buffer's scheduled
+ * handlers run after those of the buffers committed before it. Two pictures presented by theirs
+ * (-presentDrawable:) are shown in the order they were drawn in. */
+- (dispatch_queue_t)hakiosTelling
+{
+	@synchronized (self) {
+		if (_telling == NULL) {
+			_telling = dispatch_queue_create("hakios.metal.scheduled",
+				dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
+		}
+	}
+	return _telling;
 }
 
 @end
@@ -10322,9 +10341,9 @@ hm_completed(arcturus_engine_cb *cb, void *context)
 		return;
 	}
 	/* (once the commit has reached the kernel, as -waitUntilScheduled waits for: off this thread, which a deferred
-	 * recording leaves free to go on, and in order with whatever the handlers tell) */
+	 * recording leaves free to go on, and in commit order: -hakiosTelling) */
 	[self retain];
-	dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
+	dispatch_async([_queue hakiosTelling], ^{
 		arcturus_engine_cb_wait_scheduled(_cb);
 		[self hakiosScheduledNow];
 		[self release];
@@ -10499,12 +10518,18 @@ hm_note_handler(const char *kind, id handler)
 
 /* --- presenting --- */
 
-/* Metal's definition is a scheduled handler that sends the drawable -present (MTLCommandBuffer.h): its display then
- * waits for the GPU's work on the surface before it shows it. Nothing here waits so: the compositor and the display
- * read the surface as soon as it is presented, and a drawable presented when its buffer was merely scheduled was
- * shown half resolved -- sokol's clear sample, a band of black rows in some frames. So it is presented when the
- * buffer has COMPLETED, which is what Metal's display waits for anyway; the drawable is kept until then */
-- (void)presentDrawable:(id)drawable
+/*
+ * As Metal has it (-[_MTLCommandBuffer presentDrawable:]): a scheduled handler that sends the drawable its -present, unless
+ * the buffer has failed. The picture is then in its layer's queue while the GPU still draws it, and whoever shows it comes
+ * after that work: the window server's own drawing by the one ring all of it goes through, the display's driver by the
+ * surface's last submission (MiniIOSurfaceDrawn), a processor by the surface's lock.
+ *
+ * It was presented when the buffer had COMPLETED before, from the time when "scheduled" was said before the kernel had
+ * the work (-waitUntilScheduled) and a picture was shown half resolved. That was as late as the GPU was done: a game at 60
+ * pictures a second had each one some 2 ms after the refresh it was for, and the window server took it at the next refresh
+ * or the one after it, by turns: pictures that stood for one, two and three refreshes of the 120 Hz panel.
+ */
+- (void)hakiosPresent:(id)drawable by:(void (^)(id<MTLDrawable> drawable))present
 {
 	if (drawable == nil) {
 		return;
@@ -10513,25 +10538,44 @@ hm_note_handler(const char *kind, id handler)
 		hm_print("refused: -presentDrawable: of a %s, which does not answer -present; nothing is presented\n", class_getName(object_getClass(drawable)));
 		return;
 	}
-	[drawable retain];
-	[self addCompletedHandler:^(id<MTLCommandBuffer> cb) {
-		(void)cb;
-		[drawable present];
-		[drawable release];
+	[self addScheduledHandler:^(id<MTLCommandBuffer> cb) {       /* (the block, copied, retains the drawable) */
+		if ([cb error] == nil) {
+			present(drawable);
+		}
 		hm_fps_note(YES, 0, 0, NULL);
 	}];
 }
 
-- (void)presentDrawable:(id)drawable atTime:(CFTimeInterval)time
+- (void)presentDrawable:(id)drawable
 {
-	(void)time;
-	[self presentDrawable:drawable];
+	[self hakiosPresent:drawable by:^(id<MTLDrawable> d) { [d present]; }];
 }
 
+- (void)presentDrawable:(id)drawable atTime:(CFTimeInterval)time
+{
+	[self hakiosPresent:drawable by:^(id<MTLDrawable> d) { [d presentAtTime:time]; }];
+}
+
+/* (a game that draws 30 pictures a second says so here: each stays for 1/30 s at least) */
 - (void)presentDrawable:(id)drawable afterMinimumDuration:(CFTimeInterval)duration
 {
-	(void)duration;
-	[self presentDrawable:drawable];
+	[self hakiosPresent:drawable by:^(id<MTLDrawable> d) { [d presentAfterMinimumDuration:duration]; }];
+}
+
+/* (Metal's own, which the base class makes of the above in a program whose presents are remapped; its body there wants a
+ * handler this class does not have) */
+- (void)presentDrawable:(id)drawable options:(NSDictionary *)options
+{
+	const SEL with = sel_getUid("presentWithOptions:");
+
+	options = [[options copy] autorelease];
+	[self hakiosPresent:drawable by:^(id<MTLDrawable> d) {
+		if ([d respondsToSelector:with]) {
+			((void (*)(id, SEL, id))objc_msgSend)(d, with, options);
+		} else {
+			[d present];
+		}
+	}];
 }
 
 /* MTLEvent orders work across command buffers and queues (ArcturusEvent): a signal is applied when this buffer
