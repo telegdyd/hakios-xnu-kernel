@@ -553,8 +553,8 @@ governor_goes_up_at_once(void)
 	CHECK(epss.wanted[1] == 8, "still: the top: %u", epss.wanted[1]);
 }
 
-/* with the display off: one piece of work handed from thread to thread, a part of it on each small core, is as fast as on one
- * core alone, up to the efficiency row; with the display on the busiest core says it, as ever */
+/* with the display off: one piece of work handed from thread to thread, a part of it on each small core, has the efficiency row
+ * once it lasts; a burst does not, and with the display on the busiest core says it, as ever */
 static void
 governor_work_handed_on(void)
 {
@@ -573,15 +573,31 @@ governor_work_handed_on(void)
 	}
 	CHECK(epss.wanted[0] == 0, "the display on: by the busiest core: %u", epss.wanted[0]);
 	fake_screen_off = true;
-	for (int i = 0; i < 8; i++) {
+	for (int i = 0; i < 12; i++) {
+		for (unsigned c = 0; c < 4; c++) {
+			busy_of[c] = i % 4 == 3 ? 5 : 30;
+		}
+		look(0);
+		CHECK(epss.wanted[0] == 0, "the display off, a burst: the lowest: %u at look %d", epss.wanted[0], i);
+	}
+	for (unsigned c = 0; c < 4; c++) {
+		busy_of[c] = 30;
+	}
+	for (int i = 0; i < 3; i++) {
 		look(30);
 	}
-	CHECK(epss.wanted[0] == gov[0].eff_row, "the display off: row %u, not %u", gov[0].eff_row, epss.wanted[0]);
-	CHECK(epss.wanted[1] == 0, "the fast cores by their busiest: %u", epss.wanted[1]);
-	for (unsigned i = 0; i < 4; i++) {
-		busy_of[i] = 5;
+	CHECK(epss.wanted[0] == 0, "three full looks: not yet: %u", epss.wanted[0]);
+	look(30);
+	CHECK(epss.wanted[0] == gov[0].eff_row, "four: row %u, not %u", gov[0].eff_row, epss.wanted[0]);
+	for (int i = 0; i < 20; i++) {
+		look(30);
 	}
-	for (int i = 0; i < 8; i++) {
+	CHECK(epss.wanted[0] == gov[0].eff_row, "and it stays: row %u, not %u", gov[0].eff_row, epss.wanted[0]);
+	CHECK(epss.wanted[1] == 0, "the fast cores by their busiest: %u", epss.wanted[1]);
+	for (unsigned c = 0; c < 4; c++) {
+		busy_of[c] = 15;
+	}
+	for (int i = 0; i < 4; i++) {
 		look(0);
 	}
 	CHECK(epss.wanted[0] == 0, "a little on each core: the lowest again: %u", epss.wanted[0]);
