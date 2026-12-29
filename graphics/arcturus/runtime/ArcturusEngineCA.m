@@ -1541,22 +1541,86 @@ hm_refl_descriptor(MTLDataType type)
 - (NSUInteger)threadgroupMemoryDataSize { return _dataSize; }
 @end
 
+/*
+ * The same binding as Metal had it before iOS 16: an MTLArgument, which programs built since still ask for
+ * (-vertexArguments, -fragmentArguments, -arguments) and look their textures, samplers and constants up in by name. Beach
+ * Buggy Racing quits when its shader has no sampler of the name it wants. What the binding is not -- a buffer's
+ * alignment asked of a texture -- is 0, as there.
+ */
+@interface HakiosReflArgument : MTLArgument {
+@public
+	HakiosReflBinding *_binding;
+}
+@end
+
+@implementation HakiosReflArgument
+- (void)dealloc { [_binding release]; [super dealloc]; }
+- (NSString *)name { return [_binding name]; }
+- (MTLArgumentType)type { return (MTLArgumentType)[_binding type]; }   /* (the four kinds an argument can be have the same numbers) */
+- (MTLArgumentAccess)access { return [_binding access]; }
+- (NSUInteger)index { return [_binding index]; }
+- (BOOL)isActive { return [_binding isUsed]; }
+- (HakiosReflBufferBinding *)hakiosBuffer { return [_binding type] == MTLBindingTypeBuffer ? (HakiosReflBufferBinding *)_binding : nil; }
+- (NSUInteger)bufferAlignment { return [[self hakiosBuffer] bufferAlignment]; }
+- (NSUInteger)bufferDataSize { return [[self hakiosBuffer] bufferDataSize]; }
+- (MTLDataType)bufferDataType { return [[self hakiosBuffer] bufferDataType]; }
+- (MTLStructType *)bufferStructType { return [[self hakiosBuffer] bufferStructType]; }
+- (MTLPointerType *)bufferPointerType { return [[self hakiosBuffer] bufferPointerType]; }
+- (HakiosReflThreadgroupBinding *)hakiosThreadgroup
+{
+	return [_binding type] == MTLBindingTypeThreadgroupMemory ? (HakiosReflThreadgroupBinding *)_binding : nil;
+}
+- (NSUInteger)threadgroupMemoryAlignment { return [[self hakiosThreadgroup] threadgroupMemoryAlignment]; }
+- (NSUInteger)threadgroupMemoryDataSize { return [[self hakiosThreadgroup] threadgroupMemoryDataSize]; }
+- (HakiosReflTextureBinding *)hakiosTexture { return [_binding type] == MTLBindingTypeTexture ? (HakiosReflTextureBinding *)_binding : nil; }
+- (MTLTextureType)textureType { return [[self hakiosTexture] textureType]; }
+- (MTLDataType)textureDataType { return [[self hakiosTexture] textureDataType]; }
+- (BOOL)isDepthTexture { return [[self hakiosTexture] isDepthTexture]; }
+- (NSUInteger)arrayLength { return [[self hakiosTexture] arrayLength]; }
+- (NSString *)description { return [_binding description]; }
+@end
+
+/* a stage's bindings as arguments, made when first asked for and kept in *KEPT */
+static NSArray *
+hm_refl_arguments(id reflection, NSArray *bindings, NSArray **kept)
+{
+	@synchronized (reflection) {
+		if (*kept == nil) {
+			NSMutableArray *arguments = [[NSMutableArray alloc] init];
+
+			for (HakiosReflBinding *b in bindings) {
+				HakiosReflArgument *a = [[HakiosReflArgument alloc] init];
+
+				if ([b type] > MTLBindingTypeSampler) {   /* (a kind MTLArgument has not) */
+					[a release];
+					continue;
+				}
+				a->_binding = [b retain];
+				[arguments addObject:a];
+				[a release];
+			}
+			*kept = arguments;
+		}
+		return *kept;
+	}
+}
+
 @interface HakiosReflRender : MTLRenderPipelineReflection {
 @public
-	NSArray *_vertex, *_fragment;
+	NSArray *_vertex, *_fragment, *_vertexArguments, *_fragmentArguments;
 	BOOL _sizesPoints;
 }
 @end
 
 @implementation HakiosReflRender
-- (void)dealloc { [_vertex release]; [_fragment release]; [super dealloc]; }
+- (void)dealloc { [_vertex release]; [_fragment release]; [_vertexArguments release]; [_fragmentArguments release]; [super dealloc]; }
 - (NSArray *)vertexBindings { return _vertex; }
 - (NSArray *)fragmentBindings { return _fragment; }
 - (NSArray *)tileBindings { return @[]; }
 - (NSArray *)objectBindings { return @[]; }
 - (NSArray *)meshBindings { return @[]; }
-- (NSArray *)vertexArguments { return @[]; }
-- (NSArray *)fragmentArguments { return @[]; }
+- (NSArray *)vertexArguments { return hm_refl_arguments(self, _vertex, &_vertexArguments); }
+- (NSArray *)fragmentArguments { return hm_refl_arguments(self, _fragment, &_fragmentArguments); }
 - (NSArray *)tileArguments { return @[]; }
 /* what an Apple compiler noted of the shaders. OpenGL ES's renderer goes by four bits of it: bit 7, that the vertex shader
  * writes a point size, without which it draws no points (gldRenderVertexArray), and three for the statistics it keeps */
@@ -1565,14 +1629,14 @@ hm_refl_descriptor(MTLDataType type)
 
 @interface HakiosReflCompute : MTLComputePipelineReflection {
 @public
-	NSArray *_bindings;
+	NSArray *_bindings, *_arguments;
 }
 @end
 
 @implementation HakiosReflCompute
-- (void)dealloc { [_bindings release]; [super dealloc]; }
+- (void)dealloc { [_bindings release]; [_arguments release]; [super dealloc]; }
 - (NSArray *)bindings { return _bindings; }
-- (NSArray *)arguments { return @[]; }
+- (NSArray *)arguments { return hm_refl_arguments(self, _bindings, &_arguments); }
 @end
 
 /* a number's MTLDataType from its MSL name ("float4x4", "packed_half3", "uchar"); None for anything else */
