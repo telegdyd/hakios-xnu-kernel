@@ -711,6 +711,45 @@ asks_sooner_if_it_draws(void)
 	CHECK(asked[7].times == times, "a frame with a time of its own: %u", asked[7].times - times);
 }
 
+/* threads that take turns on a small core and a medium one: none is heavy by itself, the medium core is full */
+static void
+fills_a_core(void)
+{
+	struct thread *t[3];
+
+	phone();
+	for (uint32_t i = 0; i < 3; i++) {
+		t[i] = thread(i, &apps_of[i]);
+	}
+	for (uint32_t i = 0; i < 60; i++) {
+		run(5, t[i % 3], 0);
+		run(1, t[(i + 1) % 3], 0);
+		later(10 * MS);
+	}
+	run(5, t[0], 0);
+	CHECK(!hakios_app_load_is_heavy(t[0]->state) && !hakios_app_load_is_heavy(t[1]->state) && !hakios_app_load_is_heavy(t[2]->state),
+	    "of the threads: %u %u %u of %u", load_of(t[0])->mean, load_of(t[1])->mean, load_of(t[2])->mean, app_load_heavy);
+	CHECK(hakios_app_load_fills(5), "the medium core: %u of %u", app_load_cpus[5].own.mean, app_load_heavy);
+	CHECK(!hakios_app_load_fills(1) && !hakios_app_load_fills(7) && !hakios_app_load_fills(99), "the small one, one that is idle, and none");
+	app_load_on = 0;
+	CHECK(!hakios_app_load_fills(5), "nothing is known without the loads");
+	app_load_on = 1;
+	run(5, NULL, 0);
+	CHECK(!hakios_app_load_fills(5), "it is idle");
+	run(5, t[0], 0);
+	later(MS);
+	run(5, t[1], 0);
+	CHECK(hakios_app_load_fills(5), "after a moment of that");
+	run(5, NULL, 0);
+	for (uint32_t i = 0; i < 40; i++) {
+		works(5, t[i % 3], 4, 8, 1);
+	}
+	run(5, t[0], 0);
+	later(MS);
+	run(5, t[1], 0);
+	CHECK(!hakios_app_load_fills(5), "half of its time: %u of %u", app_load_cpus[5].own.mean, app_load_heavy);
+}
+
 /* short runs do not each set a timer, and the one there is goes by when the thread that runs then began */
 static void
 one_timer_for_many(void)
@@ -982,7 +1021,7 @@ main(int argc, char **argv)
 		{ "another_group_while_it_runs", another_group_while_it_runs }, { "groups_come_and_go", groups_come_and_go },
 		{ "switched_off", switched_off }, { "not_started", not_started }, { "report", report }, { "read_while_written", read_while_written },
 		{ "asks_when_asked_to", asks_when_asked_to }, { "asks_for_its_app", asks_for_its_app },
-		{ "shared_groups_are_apart", shared_groups_are_apart }, { "asks_again", asks_again }, { "asks_sooner_if_it_draws", asks_sooner_if_it_draws }, { "one_timer_for_many", one_timer_for_many },
+		{ "shared_groups_are_apart", shared_groups_are_apart }, { "asks_again", asks_again }, { "asks_sooner_if_it_draws", asks_sooner_if_it_draws }, { "fills_a_core", fills_a_core }, { "one_timer_for_many", one_timer_for_many },
 		{ "a_slice_asks_no_less", a_slice_asks_no_less }, { "frames_have_their_own", frames_have_their_own }, { "heavy_threads", heavy_threads },
 		{ "frames_have_their_time", frames_have_their_time }, { "frames_leave_nothing", frames_leave_nothing }, { "stalls_are_no_work", stalls_are_no_work },
 	};

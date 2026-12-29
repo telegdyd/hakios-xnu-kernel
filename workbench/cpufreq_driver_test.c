@@ -160,6 +160,8 @@ const uint32_t hakios_app_load_state_size = 32;
 static bool loads_known = true, loads_ask;
 static uint32_t runs_heavy = 99;                /* the processor where a heavy thread runs */
 bool hakios_app_load_runs_heavy(uint32_t cpu) { return cpu == runs_heavy; }
+static uint32_t is_full = 99;                   /* ... and one that many fill */
+bool hakios_app_load_fills(uint32_t cpu) { return cpu == is_full; }
 bool hakios_app_load_ask(bool on) { return loads_ask = on && loads_known; }
 void hakios_app_load_timer(uint64_t now, uint32_t flags, uint32_t cpu, uint64_t *timeout) {}
 /* (a frame's work, by the test) */
@@ -1067,6 +1069,14 @@ by_app_memory_holds(void)
 	CHECK(gov_memory_look(2) == GOV_FRAME_MEMORY_KHZ, "the core at its top for a moment: %u", gov_memory_look(2));
 	runs_heavy = 7;
 	CHECK(gov_memory_look(2) == top, "heavy work");
+	runs_heavy = 99;
+	for (uint32_t i = 0; i < 2 * gov_memory_looks; i++) {
+		(void)gov_memory_look(2);
+	}
+	CHECK(gov_memory_look(2) == GOV_FRAME_MEMORY_KHZ, "none of it any more: %u", gov_memory_look(2));
+	is_full = 7;
+	CHECK(gov_memory_look(2) == top, "the work of many");
+	is_full = 99;
 	runs_heavy = 99;
 	(void)gov_memory_look(2);
 	hakios_cpufreq_touch_hint();

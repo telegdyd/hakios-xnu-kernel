@@ -1340,8 +1340,9 @@ gov_frame_work(perfcontrol_state_t state, perfcontrol_work_interval_instance_t f
 }
 
 /*
- * With gov_by_app the memory has its top speed for work that fills a fast core over time (hakios_app_load_runs_heavy()), and for a finger's
- * first moment. A thread or a frame that runs at the core's top for a millisecond or two does not wait for the memory's last third: a
+ * With gov_by_app the memory has its top speed for work that fills a fast core over time, one thread's or many threads' by turns
+ * (hakios_app_load_runs_heavy(), _fills(): eight busy threads take turns on the small cores as well, and by its own mean none was heavy;
+ * Geekbench's multi-core tests had 2092 MHz of 3196 and a tenth less), and for a finger's first moment. A thread or a frame that runs at the core's top for a millisecond or two does not wait for the memory's last third: a
  * film's late frames alone held it there 80 % of the time, at 4 % more from the battery.
  */
 static bool
@@ -1351,7 +1352,7 @@ gov_memory_may_top(const struct gov_group *g, uint64_t now)
 		return true;
 	}
 	for (uint32_t cpu = 0; cpu < 32; cpu++) {
-		if ((g->cores >> cpu & 1) != 0 && hakios_app_load_runs_heavy(cpu)) {
+		if ((g->cores >> cpu & 1) != 0 && (hakios_app_load_runs_heavy(cpu) || hakios_app_load_fills(cpu))) {
 			return true;
 		}
 	}

@@ -29,6 +29,8 @@ extern const uint32_t hakios_app_load_state_size;
  */
 bool hakios_app_load_is_heavy(const void *state);
 bool hakios_app_load_runs_heavy(uint32_t cpu);
+/* For the memory (cpufreq.c): processor CPU itself has had as much to do over time, whoever ran there */
+bool hakios_app_load_fills(uint32_t cpu);
 
 /*
  * The speeds by what runs (cpufreq.c, gov_by_app): from hakios_app_load_ask(true) on each thread that gets a core asks for the

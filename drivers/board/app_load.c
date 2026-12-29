@@ -68,6 +68,8 @@ static struct app_load_cpu {
 	uint64_t gave;                          /* its group's app_load_speeds[].gave at that time */
 	int8_t group;                           /* of cores; -1: not known */
 	_Atomic uint32_t heavy;                 /* 1: hakios_app_load_is_heavy(), of what runs there; read by the others, as a hint */
+	struct app_load_thread own;             /* the load of all that ran there, one after the other */
+	_Atomic uint32_t full;                  /* 1: its mean is a heavy thread's (hakios_app_load_fills()), and it is not idle */
 	uint64_t calls, took;                   /* what the callbacks themselves cost */
 	uint32_t asks;                          /* what the thread has asked for, as the core's row gives it; 0: nothing */
 	int how;                                /* APP_LOAD_ASK_* */
@@ -299,6 +301,8 @@ app_load_charge(struct app_load_cpu *c, struct app_load_thread *t, uint64_t now)
 	t->did += did;
 	app_load_ran(t, c->since, now, (uint32_t)MIN((gov_stalls >= 2 ? did : gave) / ticks, APP_LOAD_FULL), app_load_half, app_load_peak_half);
 	os_atomic_store(&c->heavy, t->mean >= app_load_heavy, relaxed);
+	app_load_ran(&c->own, c->since, now, (uint32_t)MIN(gave / ticks, APP_LOAD_FULL), app_load_half, app_load_peak_half);
+	os_atomic_store(&c->full, c->own.mean >= app_load_heavy, relaxed);
 	c->since = now;
 	if (a == NULL) {
 		return;
@@ -507,6 +511,8 @@ hakios_app_load_switch(perfcontrol_event event, uint32_t cpu, uint64_t now, uint
 	os_atomic_store(&c->heavy, 0, relaxed);
 	if (event != IDLE) {
 		app_load_begin(c, on, now);
+	} else {
+		os_atomic_store(&c->full, 0, relaxed);
 	}
 	if (app_load_asking) {
 		if (event != IDLE) {
@@ -561,6 +567,12 @@ bool
 hakios_app_load_runs_heavy(uint32_t cpu)
 {
 	return cpu < APP_LOAD_CPUS && app_load_on != 0 && os_atomic_load(&app_load_cpus[cpu].heavy, relaxed) != 0;
+}
+
+bool
+hakios_app_load_fills(uint32_t cpu)
+{
+	return cpu < APP_LOAD_CPUS && app_load_on != 0 && os_atomic_load(&app_load_cpus[cpu].full, relaxed) != 0;
 }
 
 struct hakios_app_load_work
