@@ -738,6 +738,42 @@ frames_have_their_own(void)
 	CHECK(interrupts, "interrupts left off");
 }
 
+/* who needs the fastest core: a thread that fills a medium one at its top, for as long as its peak says so; not one that waits */
+static void
+heavy_threads(void)
+{
+	struct thread *t, *u, *v;
+
+	phone();
+	t = thread(0, &apps_of[1]);
+	CHECK(!hakios_app_load_is_heavy(t->state), "a new one");
+	run(5, t, 0);
+	later(10 * MS);
+	run(5, NULL, 0);
+	CHECK(!hakios_app_load_is_heavy(t->state), "after 10 ms of work");
+	run(5, t, 0);
+	later(30 * MS);
+	run(5, NULL, 0);
+	CHECK(hakios_app_load_is_heavy(t->state), "after 40: %u of %u", load_of(t)->peak, app_load_heavy);
+	run(7, t, 0);
+	later(100 * MS);
+	run(7, NULL, 0);
+	CHECK(hakios_app_load_is_heavy(t->state), "and on the fastest");
+	app_load_on = 0;
+	CHECK(!hakios_app_load_is_heavy(t->state), "nothing is known without the loads");
+	app_load_on = 1;
+	works(7, t, 1, 8, 12);
+	CHECK(!hakios_app_load_is_heavy(t->state), "no more, 0.1 s after its work was light: %u of %u", load_of(t)->peak, app_load_heavy);
+	u = thread(1, &apps_of[1]);
+	works(5, u, 6, 8, 50);
+	CHECK(!hakios_app_load_is_heavy(u->state), "three quarters of a medium core: %u of %u", load_of(u)->peak, app_load_heavy);
+	v = thread(2, &apps_of[2]);
+	run(1, v, 0);
+	later(500 * MS);
+	run(1, NULL, 0);
+	CHECK(!hakios_app_load_is_heavy(v->state), "all of a small one");
+}
+
 int
 main(int argc, char **argv)
 {
@@ -748,7 +784,7 @@ main(int argc, char **argv)
 		{ "switched_off", switched_off }, { "not_started", not_started }, { "report", report }, { "read_while_written", read_while_written },
 		{ "asks_when_asked_to", asks_when_asked_to }, { "asks_for_its_app", asks_for_its_app },
 		{ "shared_groups_are_apart", shared_groups_are_apart }, { "asks_again", asks_again }, { "one_timer_for_many", one_timer_for_many },
-		{ "a_slice_asks_no_less", a_slice_asks_no_less }, { "frames_have_their_own", frames_have_their_own },
+		{ "a_slice_asks_no_less", a_slice_asks_no_less }, { "frames_have_their_own", frames_have_their_own }, { "heavy_threads", heavy_threads },
 	};
 
 	if (argc < 2) {

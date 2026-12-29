@@ -23,6 +23,9 @@ void hakios_app_load_update(perfcontrol_event event, uint32_t cpu, uint64_t now,
     uint64_t *timeout);
 extern const uint32_t hakios_app_load_state_size;
 
+/* for the scheduler (osfmk/kern/sched_prim.c, prime_share): a thread (STATE: its own) that needs more than any but the fastest core gives */
+bool hakios_app_load_is_heavy(const void *state);
+
 /*
  * The speeds by what runs (cpufreq.c, gov_by_app): from hakios_app_load_ask(true) on each thread that gets a core asks for the
  * speed it needs there. False if nothing is known of the apps (app_load=0).

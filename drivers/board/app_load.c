@@ -83,6 +83,7 @@ static struct app_load_speed {
 } __attribute__((aligned(128))) app_load_speeds[APP_LOAD_GROUPS];
 
 static uint64_t app_load_best, app_load_half, app_load_peak_half, app_load_ms;
+static uint32_t app_load_heavy = UINT32_MAX;    /* hakios_app_load_is_heavy() */
 static int app_load_small = -1;                 /* the group of small cores: at its top less than half of the fastest */
 static bool app_load_started, app_load_asking;
 static uint32_t app_load_on = 1;
@@ -158,6 +159,13 @@ hakios_app_load_start(const int8_t *group_of, uint32_t cpus, const uint32_t *khz
 	}
 	for (uint32_t cpu = 0; cpu < APP_LOAD_CPUS; cpu++) {
 		app_load_cpus[cpu].group = cpu < cpus && group_of[cpu] < (int)groups ? group_of[cpu] : -1;
+	}
+	/* (7/8 of the most the next kind of core does: as much as a thread shows there that works all the time, after three half-lives) */
+	for (uint32_t g = 0, next = 0; g < groups; g++) {
+		const uint32_t most = top_khz[g] != 0 ? app_load_capacity(top_khz[g], app_load_speeds[g].per_mhz, app_load_best) : 0;
+
+		next = most < APP_LOAD_FULL ? MAX(next, most) : next;
+		app_load_heavy = next != 0 ? next / 8 * 7 : UINT32_MAX;
 	}
 	APP_LOAD_OTHERS->apart = 1;
 	app_load_started = true;
@@ -428,6 +436,12 @@ hakios_app_load_update(perfcontrol_event event __unused, uint32_t cpu, uint64_t 
 	if (app_load_asking && (wants = app_load_wants(c, (struct app_load_thread *)thread->perfctl_state, now)) > c->asks) {
 		c->asks = hakios_cpufreq_ask((uint32_t)c->group, cpu, wants);
 	}
+}
+
+bool
+hakios_app_load_is_heavy(const void *state)
+{
+	return app_load_on != 0 && ((const struct app_load_thread *)state)->peak >= app_load_heavy;
 }
 
 uint64_t
