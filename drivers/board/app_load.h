@@ -40,9 +40,12 @@ enum { APP_LOAD_ASK_HELD, APP_LOAD_ASK_LOOSE, APP_LOAD_ASK_FRAME };
 uint32_t hakios_cpufreq_ask(uint32_t group, uint32_t cpu, uint32_t asks, int how);
 void hakios_app_load_timer(uint64_t now, uint32_t flags, uint32_t cpu, uint64_t *timeout);
 /*
- * The running thread (STATE: its own) begins a frame's work (AT_IT), or is done with it: all its work so far, in ticks x capacity.
- * NEED: the speed this frame needs, of APP_LOAD_FULL, which it has while it is at it (0: not known, by its load).
+ * The running thread (STATE: its own) begins a frame's work (AT_IT), or is done with it. All its work so far, in ticks x capacity, and
+ * the ticks it stood still for the memory meanwhile, which are not in it (0 where the cores do not tell).
+ * NEED: the speed this frame needs, of APP_LOAD_FULL, which it has while it is at it (0: not known, by its load); UNTIL: when it is to
+ * be done with it, and asks for more if it is not (0: as any thread).
  */
-uint64_t hakios_app_load_frame(perfcontrol_state_t state, bool at_it, uint32_t need);
+struct hakios_app_load_work { uint64_t did, stalled; };
+struct hakios_app_load_work hakios_app_load_frame(perfcontrol_state_t state, bool at_it, uint32_t need, uint64_t until);
 
 #endif /* HAKIOS_BOARD_APP_LOAD_H */

@@ -624,6 +624,7 @@ struct hakios_board {
 		uint8_t domain_cores[HAKIOS_CPU_GROUPS]; /* how many cores each group has, in the cores' order; 0: no more */
 		uint16_t domain_per_mhz[HAKIOS_CPU_GROUPS]; /* what a core of each group does in a MHz, against the others' (the live
 		                                         * tree's capacity-dmips-mhz); 0: not given, all alike (board/app_load.c) */
+		bool performance_monitors;              /* the firmware lets the kernel use the cores' performance monitors (PMUv3) */
 		uint8_t block;                          /* the registers' layout: HAKIOS_CPUFREQ_* (board/cpufreq_hw.h) */
 		uint32_t l3, l3_vote;                   /* the L3 cache's clock block (its table at +0x100) and the register its
 		                                         * row is asked at; 0: not named */

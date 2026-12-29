@@ -41,6 +41,12 @@ cpu_set_perfcontrol_timer(uint64_t now, uint64_t ticks)
 	timers_set++;
 }
 static uint64_t test_time(void) { return *(volatile uint64_t *)&test_clock; }
+/* the cores' own counts: a cycle a nanosecond, and those of them that a core stood still, by the test */
+static uint64_t core_stalls;
+#define APP_LOAD_CYCLES() ((uint32_t)test_time())
+#define APP_LOAD_STALLS() ((uint32_t)core_stalls)
+static bool app_load_has_counters(void) { return true; }
+static void app_load_counters_on(void) { }
 #pragma GCC diagnostic ignored "-Wformat"
 #define mach_absolute_time test_time
 #include "board/board.c"
@@ -487,7 +493,7 @@ report(void)
 	second = strstr(text, "11 0 com.apple.backboardd ran 0 4000 0 0 work 3147 need ");
 	third = strstr(text, "14 0 - ran 400 0 0 0 work 10");
 	CHECK(first != NULL && second > first && third > second, "%s", text);
-	CHECK(strstr(text, "switches 4 waited 300 most 300\n") != NULL && strstr(text, "a game") == NULL, "%s", text);
+	CHECK(strstr(text, "switches 4 waited 300 most 300 stalled 0\n") != NULL && strstr(text, "a game") == NULL, "%s", text);
 	CHECK(strncmp(text, "4 groups; at 1008000 us; 24 switches told, ", 43) == 0, "%s", text);
 }
 
@@ -722,7 +728,7 @@ frames_have_their_own(void)
 	fake_cpu = 7;
 	run(7, draws, 0);
 	later(MS);
-	before = hakios_app_load_frame(draws->state, true, APP_LOAD_FULL / 3);
+	before = hakios_app_load_frame(draws->state, true, APP_LOAD_FULL / 3, 0).did;
 	CHECK(asked[7].asks == APP_LOAD_FULL / 3 && asked[7].how == APP_LOAD_ASK_FRAME, "at a frame's work: %u", asked[7].asks);
 	later(2 * MS);
 	hakios_app_load_speed(2, tops[2] / 2);
@@ -734,7 +740,7 @@ frames_have_their_own(void)
 	run(5, NULL, 0);
 	run(7, draws, 0);
 	CHECK(asked[7].asks == APP_LOAD_FULL / 3 && asked[7].how == APP_LOAD_ASK_LOOSE, "back at it: %u", asked[7].asks);
-	work = hakios_app_load_frame(draws->state, false, APP_LOAD_FULL / 4) - before;
+	work = hakios_app_load_frame(draws->state, false, APP_LOAD_FULL / 4, 0).did - before;
 	CHECK(NEAR(work, 3ull * MS * APP_LOAD_FULL, 3ull * MS * APP_LOAD_FULL / 1000), "2 ms at the top and 2 at half of it: %llu ms",
 	    (unsigned long long)(work / MS >> 20));
 	CHECK(asked[7].asks > APP_LOAD_FULL / 3 && asked[7].how == APP_LOAD_ASK_LOOSE, "done: its load's: %u", asked[7].asks);
@@ -742,14 +748,86 @@ frames_have_their_own(void)
 	run(7, draws, 0);
 	CHECK(asked[7].how == APP_LOAD_ASK_LOOSE, "and nothing of it is held for others");
 	gov_again_us = 1000;
-	(void)hakios_app_load_frame(draws->state, true, APP_LOAD_FULL / 4);
+	(void)hakios_app_load_frame(draws->state, true, APP_LOAD_FULL / 4, 0);
 	later(MS + MS / 2);
 	CHECK(asked[7].asks > APP_LOAD_FULL / 4 && asked[7].how == APP_LOAD_ASK_LOOSE, "nor when it takes longer: %u", asked[7].asks);
-	(void)hakios_app_load_frame(draws->state, true, 0);
+	(void)hakios_app_load_frame(draws->state, true, 0, 0);
 	CHECK(asked[7].asks > APP_LOAD_FULL / 4 && asked[7].how == APP_LOAD_ASK_LOOSE, "a frame of which nothing is known: %u", asked[7].asks);
 	run(5, other, 0);
 	CHECK(asked[5].how == APP_LOAD_ASK_HELD, "another thread's is");
 	CHECK(interrupts, "interrupts left off");
+}
+
+/* a frame asks for more once it should have been done, not before; whoever has the core after it does as ever */
+static void
+frames_have_their_time(void)
+{
+	struct thread *draws, *other;
+	unsigned times;
+
+	phone();
+	hakios_app_load_ask(true);
+	draws = thread(0, &apps_of[0]);
+	other = thread(1, &apps_of[1]);
+	fake_cpu = 7;
+	run(7, draws, 0);
+	(void)hakios_app_load_frame(draws->state, true, APP_LOAD_FULL / 4, test_clock + 20 * MS);
+	times = asked[7].times;
+	later(3 * MS);
+	run(7, NULL, 0);
+	later(MS);
+	run(7, draws, 0);                       /* (it waited for something, and goes on) */
+	times = asked[7].times;
+	later(15 * MS);
+	CHECK(asked[7].times == times && asked[7].asks == APP_LOAD_FULL / 4, "more after 19 of its 20 ms: %u", asked[7].asks);
+	later(2 * MS);
+	CHECK(asked[7].asks > APP_LOAD_FULL / 4, "not after 21: %u", asked[7].asks);
+	run(7, NULL, 0);
+	run(7, draws, 0);
+	(void)hakios_app_load_frame(draws->state, true, APP_LOAD_FULL / 4, test_clock + 20 * MS);
+	run(7, other, 0);
+	times = asked[7].times;
+	later(3 * MS);
+	CHECK(asked[7].times > times, "the next thread waits for the frame's time");
+	run(7, draws, 0);
+	(void)hakios_app_load_frame(draws->state, false, 0, 0);
+	times = asked[7].times;
+	later(3 * MS);
+	CHECK(asked[7].times > times, "and so does the thread itself, done with it");
+}
+
+/* the time a core stands still for the memory: apart from the work, and from the load where that is wanted */
+static void
+stalls_are_no_work(void)
+{
+	struct thread *t[3];
+	struct hakios_app_load_work did[3];
+	uint32_t peak[3];
+
+	phone();
+	for (uint32_t how = 0; how < 3; how++) {
+		t[how] = thread((int)how, &apps_of[how]);
+		app_load_counting = true;
+		gov_stalls = how;
+		run(7, t[how], 0);
+		later(4 * MS);
+		core_stalls += 3 * MS;
+		run(7, NULL, 0);
+		later(4 * MS);
+		core_stalls += 4 * MS;               /* (nobody's) */
+		run(7, t[how], 0);
+		later(4 * MS);
+		core_stalls += 3 * MS;
+		run(7, NULL, 0);
+		did[how] = (struct hakios_app_load_work){ load_of(t[how])->did, load_of(t[how])->stalled };
+		peak[how] = load_of(t[how])->peak;
+	}
+	CHECK(did[0].stalled == 0 && NEAR(did[0].did >> 20, 8ull * MS, MS / 100), "not looked at: %llu", (unsigned long long)did[0].did >> 20);
+	CHECK(NEAR(did[1].stalled, 6ull * MS, MS / 100) && NEAR(did[1].did >> 20, 2ull * MS, MS / 100), "6 of 8 ms: %llu, and %llu of work",
+	    (unsigned long long)did[1].stalled, (unsigned long long)did[1].did >> 20);
+	CHECK(peak[1] == peak[0], "the load as it was: %u, %u", peak[1], peak[0]);
+	CHECK(did[2].did == did[1].did && NEAR(peak[2], peak[0] / 4, peak[0] / 100), "a quarter of the load too: %u of %u", peak[2], peak[0]);
+	CHECK(NEAR(os_atomic_load(&app_load_of(apps_of[1].data)->stalled, relaxed), 6ull * MS, MS / 100), "the app's");
 }
 
 /* who needs the fastest core: a thread that fills a medium one at its top, for as long as its peak says so; not one that waits */
@@ -799,6 +877,7 @@ main(int argc, char **argv)
 		{ "asks_when_asked_to", asks_when_asked_to }, { "asks_for_its_app", asks_for_its_app },
 		{ "shared_groups_are_apart", shared_groups_are_apart }, { "asks_again", asks_again }, { "one_timer_for_many", one_timer_for_many },
 		{ "a_slice_asks_no_less", a_slice_asks_no_less }, { "frames_have_their_own", frames_have_their_own }, { "heavy_threads", heavy_threads },
+		{ "frames_have_their_time", frames_have_their_time }, { "stalls_are_no_work", stalls_are_no_work },
 	};
 
 	if (argc < 2) {

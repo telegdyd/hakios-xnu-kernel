@@ -142,7 +142,8 @@ SOC_SCHEMA = {
     'scmi_perf': {'shmem': (int, True), 'mailbox': (int, True), 'doorbell': (int, True)},
     'virtio': {'mmio': (int, True), 'transports': (int, True)},
     'cpufreq': {'block': (CPUFREQ_BLOCKS, False), 'epss': (int, True), 'epss_domain_size': (int, True),
-                'domains': ([int], False), 'domain_cores': ([int], True), 'domain_per_mhz': ([int], False), 'l3': (int, False), 'l3_vote': (int, False)},
+                'domains': ([int], False), 'domain_cores': ([int], True), 'domain_per_mhz': ([int], False), 'performance_monitors': (bool, False),
+                'l3': (int, False), 'l3_vote': (int, False)},
     # the cores' idle states (PSCI CPU_SUSPEND parameters of the device tree's idle-states): a core's power-down and its
     # least residency in us (small cores, others); the cluster's l3-off and llcc-off, each parameter and least residency
     'cpu_idle': {'core': (int, True), 'core_residency_us': ([int], True), 'l3': ([int], False), 'llcc': ([int], False)},
@@ -1523,6 +1524,8 @@ def table_text(socs, boards):
                     f'\t\t\t.domain_cores = {{ {groups} }},']
             if cpufreq.get('domain_per_mhz'):
                 out.append('\t\t\t.domain_per_mhz = { ' + ', '.join(str(n) for n in cpufreq['domain_per_mhz']) + ' },')
+            if cpufreq.get('performance_monitors'):
+                out.append('\t\t\t.performance_monitors = true,')
             if cpufreq.get('domains'):
                 out.append('\t\t\t.domains = { ' + ', '.join(f'{a:#010x}' for a in cpufreq['domains']) + ' },')
             if cpufreq.get('block', 'epss') != 'epss':

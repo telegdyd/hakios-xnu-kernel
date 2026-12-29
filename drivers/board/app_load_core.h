@@ -29,7 +29,8 @@ struct app_load_thread {
 	uint64_t at;                    /* the time the load is worked out to, in ticks of the clock */
 	uint32_t load;
 	uint32_t peak;                  /* the most it was, fading */
-	uint64_t did;                   /* its work since it was made: ticks x capacity */
+	uint64_t did;                   /* its work since it was made: ticks x capacity, without ... */
+	uint64_t stalled;               /* ... the ticks its core stood still for the memory meanwhile, which no clock shortens */
 	uint32_t frame;                 /* APP_LOAD_FRAME_*: whether it tells the kernel when it is at a frame's work */
 };
 

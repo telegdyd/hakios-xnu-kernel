@@ -162,15 +162,16 @@ bool hakios_app_load_ask(bool on) { return loads_ask = on && loads_known; }
 void hakios_app_load_timer(uint64_t now, uint32_t flags, uint32_t cpu, uint64_t *timeout) {}
 /* (a frame's work, by the test) */
 #define NEAR(a, b, by) ((a) < (b) + (by) && (b) < (a) + (by))
-static uint64_t frame_work;
+static uint64_t frame_work, frame_stalls, frame_until;
 static uint32_t frame_need;
 static bool frame_open;
-uint64_t
-hakios_app_load_frame(perfcontrol_state_t state, bool at_it, uint32_t need)
+struct hakios_app_load_work
+hakios_app_load_frame(perfcontrol_state_t state, bool at_it, uint32_t need, uint64_t until)
 {
+	frame_until = until;
 	frame_need = need;
 	frame_open = at_it;
-	return frame_work;
+	return (struct hakios_app_load_work){ frame_work, frame_stalls };
 }
 
 void
@@ -847,6 +848,27 @@ by_app_frames(void)
 	}
 }
 
+/* what a frame waits for the memory takes from its time, and is no work; believed for half of its time at most */
+static void
+by_app_frames_that_wait(void)
+{
+	by_app();
+	a_frame(7, 8, 2);
+	frame_stalls += 2 * NSEC_PER_MSEC;
+	frame_done(7);
+	a_frame(7, 8, 2);
+	CHECK(frame_until == test_clock - NSEC_PER_MSEC + 56 * NSEC_PER_MSEC / 10, "to be done after 5.6 ms");
+	CHECK(NEAR(frame_need, APP_LOAD_FULL / 100 * 55, APP_LOAD_FULL / 100), "2 ms of work and 2 of waiting in 5.6: %u of 1000",
+	    (unsigned)(frame_need * 1000ull >> 20));
+	frame_stalls += 9 * NSEC_PER_MSEC;
+	frame_done(7);
+	CHECK(frame_until == 0, "done");
+	a_frame(7, 8, 2);
+	CHECK(NEAR(frame_need, APP_LOAD_FULL / 100 * 71, APP_LOAD_FULL / 100), "2 ms of work in half of 5.6: %u of 1000",
+	    (unsigned)(frame_need * 1000ull >> 20));
+	frame_done(7);
+}
+
 /* a frame that needs little takes nothing from the others of its group, nor from a finger that has just landed */
 static void
 by_app_frames_and_others(void)
@@ -1190,7 +1212,7 @@ main(int argc, char **argv)
 		{ "governor_goes_by_the_frames", governor_goes_by_the_frames },
 		{ "by_app_rows", by_app_rows }, { "by_app_up_and_down", by_app_up_and_down }, { "by_app_under_the_cap", by_app_under_the_cap },
 		{ "by_app_touched", by_app_touched }, { "by_app_frames", by_app_frames },
-		{ "by_app_frames_and_others", by_app_frames_and_others }, { "by_app_on_and_off", by_app_on_and_off },
+		{ "by_app_frames_and_others", by_app_frames_and_others }, { "by_app_frames_that_wait", by_app_frames_that_wait }, { "by_app_on_and_off", by_app_on_and_off },
 		{ "by_app_no_ask_is_lost", by_app_no_ask_is_lost }, { "rows_are_timed", rows_are_timed },
 		{ "governor_quiesced", governor_quiesced }, { "governor_leaves_a_shared_group", governor_leaves_a_shared_group },
 		{ "governor_not_with_thermal", governor_not_with_thermal }, { "small_cores_parked", small_cores_parked },

@@ -1137,8 +1137,25 @@ hakios_cpufreq_frame_shown(uint32_t gap_us, uint32_t period_us)
 static uint32_t gov_frame_need;                 /* the speed the frames need, in thousandths of the top */
 static uint64_t gov_frame_open;                 /* mach_absolute_time() at the start of the frame being worked on (0: none) */
 static uint64_t gov_frames, gov_frames_late, gov_frame_us, gov_frame_wait_us, gov_frame_had_us;
-static uint64_t gov_frame_did;                  /* for gov_by_app: a frame's work lately, in ticks x capacity (board/app_load.c) */
+static struct hakios_app_load_work gov_frame_did; /* for gov_by_app: a frame's work lately, and its waiting for the memory (app_load.h) */
 static uint32_t gov_frame_asks;                 /* and the speed the last one asked for, of APP_LOAD_FULL */
+
+/* up with a heavier frame at once, an eighth of the way down with each lighter one, as gov_frame_need */
+static inline uint64_t
+gov_frame_follow(uint64_t was, uint64_t is)
+{
+	return is >= was ? is : was - (was - is + 7) / 8;
+}
+
+/*
+ * What a frame that begins now and has LEFT ticks asks for, to be done in them: its work in the time that remains beside its waiting for the
+ * memory, which no clock shortens. That is an estimate from the frames before: it is believed for half of LEFT at most.
+ */
+static uint32_t
+gov_frame_speed(uint64_t left)
+{
+	return (uint32_t)MIN(gov_frame_did.did / (left - MIN(gov_frame_did.stalled, left / 2)), APP_LOAD_FULL);
+}
 
 /* the row of G a frame's work has: its load's and no less than the frames' need while one is worked on */
 static uint32_t
@@ -1174,7 +1191,9 @@ gov_frame_rows(void)
 static void
 gov_frame_work(perfcontrol_state_t state, perfcontrol_work_interval_instance_t frame)
 {
-	static uint64_t number, began, ran, did;
+	static uint64_t number, began, ran;
+	static struct hakios_app_load_work before;
+	struct hakios_app_load_work did;
 	const uint64_t now = mach_absolute_time(), runs = thread_get_runtime_self();
 	const uint32_t cpu = (uint32_t)cpu_number();
 	uint64_t took, used, had = 0;
@@ -1184,13 +1203,11 @@ gov_frame_work(perfcontrol_state_t state, perfcontrol_work_interval_instance_t f
 		began = now;
 		ran = runs;
 		os_atomic_store(&gov_frame_open, now, relaxed);
-		gov_frame_asks = 0;
-		if (frame->deadline > now) {
-			/* (done after GOV_FRAME_AIM of the time it has, a millisecond at least) */
-			gov_frame_asks = (uint32_t)MIN(gov_frame_did * 100 / (MAX(frame->deadline - now, gov_hint_span / GOV_HINT_MS) *
-			    GOV_FRAME_AIM), APP_LOAD_FULL);
-		}
-		did = hakios_app_load_frame(state, true, gov_frame_asks);
+		/* (done after GOV_FRAME_AIM of the time it has, a millisecond at least) */
+		const uint64_t left = frame->deadline > now ? MAX(frame->deadline - now, gov_hint_span / GOV_HINT_MS) * GOV_FRAME_AIM / 100 : 0;
+
+		gov_frame_asks = left != 0 ? gov_frame_speed(left) : 0;
+		before = hakios_app_load_frame(state, true, gov_frame_asks, left != 0 ? now + left : 0);
 		gov_frame_rows();
 	}
 	if (frame->ctl != WORK_INTERVAL_FINISH || frame->instance_id != number) {
@@ -1215,9 +1232,9 @@ gov_frame_work(perfcontrol_state_t state, perfcontrol_work_interval_instance_t f
 			os_atomic_store(&gov_frame_need, need >= was ? need : was - (was - need + 7) / 8, relaxed);
 		}
 	}
-	did = hakios_app_load_frame(state, false, 0) - did;
-	/* (up with a heavier frame at once, an eighth of the way down with each lighter one, as above) */
-	gov_frame_did = did >= gov_frame_did ? did : gov_frame_did - (gov_frame_did - did + 7) / 8;
+	did = hakios_app_load_frame(state, false, 0, 0);
+	gov_frame_did.did = gov_frame_follow(gov_frame_did.did, did.did - before.did);
+	gov_frame_did.stalled = gov_frame_follow(gov_frame_did.stalled, did.stalled - before.stalled);
 	os_atomic_store(&gov_frame_open, 0, relaxed);
 	gov_frame_rows();
 	if (frame->deadline != 0) {
@@ -1393,6 +1410,15 @@ cpupower_ds(uint64_t abs)
 	return ns / (NSEC_PER_SEC / 10);
 }
 
+static uint64_t
+gov_us(uint64_t ticks)
+{
+	uint64_t ns;
+
+	absolutetime_to_nanoseconds(ticks, &ns);
+	return ns / NSEC_PER_USEC;
+}
+
 static int
 cpupower_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
 {
@@ -1402,10 +1428,11 @@ cpupower_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused 
 
 	lck_mtx_lock(&cpufreq_lock);
 	at = (size_t)snprintf(text, sizeof(text),
-	    "screen on %llu.%llu s (moving %llu.%llu s, touch_boosts %u), off %llu.%llu s; by app %u, up %llu down %llu, frames ask %llu of 1000",
+	    "screen on %llu.%llu s (moving %llu.%llu s, touch_boosts %u), off %llu.%llu s; by app %u, up %llu down %llu, frames ask %llu of 1000 "
+	    "for %llu us of work and %llu of stalls",
 	    cpupower_ds(cpw_on) / 10, cpupower_ds(cpw_on) % 10, cpupower_ds(cpw_moving) / 10, cpupower_ds(cpw_moving) % 10,
 	    cpw_touch_boosts, cpupower_ds(cpw_off) / 10, cpupower_ds(cpw_off) % 10, gov_app_live, os_atomic_load(&gov_app_raises, relaxed),
-	    gov_app_lowers, gov_frame_asks * 1000ull >> 20);
+	    gov_app_lowers, gov_frame_asks * 1000ull >> 20, gov_us(gov_frame_did.did >> 20), gov_us(gov_frame_did.stalled));
 	if (psci_smp_screen_off_stats != NULL && at < sizeof(text) - 96) {
 		uint64_t lvl_abs[4] = { 0 };
 		uint32_t lvls = 0, chg = 0;
