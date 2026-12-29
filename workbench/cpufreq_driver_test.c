@@ -805,7 +805,7 @@ frame_done(uint32_t cpu)
 	hakios_cpufreq_ask(cpu == 7 ? 2 : 1, cpu, 0, APP_LOAD_ASK_LOOSE);
 }
 
-/* each frame has the speed that its own time asks for: what the ones before did, in 70 % of what is left when it begins */
+/* each frame has the speed that its own time asks for: what the ones before did, in what is left when it begins */
 static void
 by_app_frames(void)
 {
@@ -817,7 +817,8 @@ by_app_frames(void)
 	frame_done(7);
 	CHECK(!frame_open, "done");
 	a_frame(7, 8, 2);
-	CHECK(NEAR(frame_need, APP_LOAD_FULL / 100 * 36, APP_LOAD_FULL / 100), "2 ms in 70 %% of 8: %u of 1000", (unsigned)(frame_need * 1000ull >> 20));
+	CHECK(NEAR(frame_need, APP_LOAD_FULL / 4, APP_LOAD_FULL / 100), "2 ms in 8: %u of 1000", (unsigned)(frame_need * 1000ull >> 20));
+	CHECK(frame_until == test_clock - NSEC_PER_MSEC + 68 * NSEC_PER_MSEC / 10, "the top after 85 %% of them");
 	least = epss.wanted[2];
 	CHECK(least == gov_app_row(&gov[2], frame_need), "at once: %u", least);
 	frame_done(7);
@@ -825,7 +826,7 @@ by_app_frames(void)
 	for (int i = 0; i < 6; i++) {
 		a_frame(7, 3, 2);
 		most = epss.wanted[2];
-		CHECK(frame_need > APP_LOAD_FULL / 100 * 90 && most == gov[2].top, "2 ms in 70 %% of 3: %u, row %u", frame_need, most);
+		CHECK(NEAR(frame_need, APP_LOAD_FULL / 3 * 2, APP_LOAD_FULL / 100) && most > least, "2 ms in 3: %u, row %u", frame_need, most);
 		frame_done(7);
 		look(0);
 		CHECK(epss.wanted[2] == 0, "nothing of it is held: %u", epss.wanted[2]);
@@ -840,7 +841,7 @@ by_app_frames(void)
 		frame_done(7);
 	}
 	a_frame(7, 8, 0);
-	CHECK(frame_need < APP_LOAD_FULL / 100 * 29 && frame_need > APP_LOAD_FULL / 100 * 26, "two with nothing to do: %u", frame_need);
+	CHECK(NEAR(frame_need, APP_LOAD_FULL / 4, APP_LOAD_FULL / 100), "two with nothing to do: the heavier ones count: %u", frame_need);
 	frame_done(7);
 	{
 		struct perfcontrol_work_interval_instance f = { .ctl = WORK_INTERVAL_START, .instance_id = 9999, .deadline = 0 };
@@ -857,21 +858,20 @@ by_app_frames_of_apps(void)
 {
 	struct perfcontrol_work_interval_instance theirs = { .ctl = WORK_INTERVAL_START, .create_flags = WORK_INTERVAL_TYPE_CA_CLIENT,
 		.instance_id = 7777 };
-	struct hakios_app_load_work typical;
-	uint32_t need;
+	uint32_t need, known;
 
 	by_app();
 	a_frame(7, 8, 2);
 	frame_done(7);
 	a_frame(7, 8, 2);
 	need = frame_need;
-	typical = gov_frame_did;
+	known = gov_frames_known;
 	theirs.deadline = test_clock + NSEC_PER_MSEC;
 	frames_told(NULL, &theirs);
 	CHECK(frame_open && frame_need == need, "the window server's is as it was: %u, %u", frame_need, need);
 	theirs.ctl = WORK_INTERVAL_FINISH;
 	frames_told(NULL, &theirs);
-	CHECK(frame_open && gov_frame_did.did == typical.did, "theirs is done, not that");
+	CHECK(frame_open && gov_frames_known == known, "theirs is done, not that");
 	frame_done(7);
 	CHECK(!frame_open && gov_frames_apps == 1, "that is told as it ends; theirs: %llu", (unsigned long long)gov_frames_apps);
 }
@@ -913,8 +913,7 @@ by_app_frames_that_wait(void)
 	frame_stalls += 2 * NSEC_PER_MSEC;
 	frame_done(7);
 	a_frame(7, 8, 2);
-	CHECK(frame_until == test_clock - NSEC_PER_MSEC + 56 * NSEC_PER_MSEC / 10, "to be done after 5.6 ms");
-	CHECK(NEAR(frame_need, APP_LOAD_FULL / 100 * 55, APP_LOAD_FULL / 100), "2 ms of work and 2 of waiting in 5.6: %u of 1000",
+	CHECK(NEAR(frame_need, APP_LOAD_FULL / 3, APP_LOAD_FULL / 100), "2 ms of work and 2 of waiting in 8: %u of 1000",
 	    (unsigned)(frame_need * 1000ull >> 20));
 	for (int i = 0; i < 60; i++) {
 		frame_stalls += 9 * NSEC_PER_MSEC;
@@ -922,67 +921,83 @@ by_app_frames_that_wait(void)
 		CHECK(frame_until == 0, "done");
 		a_frame(7, 8, 2);
 	}
-	CHECK(NEAR(frame_need, APP_LOAD_FULL / 100 * 71, APP_LOAD_FULL / 100), "all wait for longer than there is: 2 ms of work in half of 5.6: %u of 1000",
+	CHECK(NEAR(frame_need, APP_LOAD_FULL / 2, APP_LOAD_FULL / 100), "all wait for longer than there is: 2 ms of work in half of 8: %u of 1000",
 	    (unsigned)(frame_need * 1000ull >> 20));
 	frame_done(7);
 }
 
-/* a film of 30 pictures a second on a panel of 120: 4 ms of work in every fourth frame, next to none in the others */
+/* a frame of the window server's with DID tenths of a millisecond of work, 6 ms before its time is up; the speed it asked for, of 1000 */
+static uint32_t
+a_frame_of(uint32_t did)
+{
+	a_frame(7, 6, 0);
+	const uint32_t need = frame_need;
+
+	frame_work += did * (NSEC_PER_MSEC / 10) * APP_LOAD_FULL;
+	frame_done(7);
+	return (uint32_t)(need * 1000ull >> 20);
+}
+
+/* a film of 30 pictures a second on a panel of 120: 4 ms of work in every fourth frame, next to none in the others: each has the picture's */
 static void
 by_app_film(void)
 {
-	uint64_t plan;
-	uint32_t need;
-
 	by_app();
-	for (int i = 0; i < 200; i++) {
-		const bool picture = i % 4 == 3;
+	for (int i = 0; i < 400; i++) {
+		const uint32_t need = a_frame_of(i % 4 == 3 ? 40 : 3);
 
-		a_frame(7, 6, 0);
-		plan = frame_until - (test_clock - NSEC_PER_MSEC);
-		need = frame_need;
-		/* (what it does in its plan, and at the top until its time is up) */
-		if (i > 4 && picture) {
-			CHECK((need * plan >> 20) + 6 * NSEC_PER_MSEC - plan >= 39 * NSEC_PER_MSEC / 10, "picture %d in time: %u for %llu us", i / 4, need,
-			    (unsigned long long)plan / NSEC_PER_USEC);
-		} else if (i > 4) {
-			CHECK(need < APP_LOAD_FULL / 2, "a light one is not hurried: %u", need);
+		if (i > 60) {
+			CHECK(need >= 666 && need < 670, "4 ms in 6, frame %d: %u", i, need);
 		}
-		frame_work += (picture ? 40 : 3) * (NSEC_PER_MSEC / 10) * APP_LOAD_FULL;
-		frame_done(7);
 	}
 }
 
-/* the plan is a typical frame's, and leaves a heavy one the time it needs: each at the top from the plan's end on is in time */
+/* the heaviest that 15 in 16 of the last 128 stayed within: a few do not speed up the others, many do, and they are forgotten */
 static void
 by_app_heavy_frames(void)
 {
+	uint32_t need = 0, times = 0;
 	uint64_t plan;
-	uint32_t need;
 
 	by_app();
-	for (int i = 0; i < 40; i++) {
-		a_frame(7, 8, i == 38 ? 5 : 2);
-		frame_done(7);
+	(void)a_frame_of(20);
+	CHECK(a_frame_of(50) == 333, "one is known, 2 ms");
+	CHECK(a_frame_of(20) == 833, "two: the heavier");
+	for (int i = 0; i < 200; i++) {
+		(void)a_frame_of(20);
 	}
-	/* (one of 5 and one of 2 after it: typical 2.33, heavy 4.98) */
-	a_frame(7, 8, 2);
-	plan = frame_until - (test_clock - NSEC_PER_MSEC);
-	CHECK(NEAR(plan, 5351 * NSEC_PER_USEC, 50 * NSEC_PER_USEC), "the heavy one's 2.6 ms more are left: %llu us", (unsigned long long)plan / NSEC_PER_USEC);
-	CHECK(frame_need < APP_LOAD_FULL / 100 * 45, "and the speed is a typical one's: %u of 1000", (unsigned)(frame_need * 1000ull >> 20));
-	frame_done(7);
+	for (int i = 0; i < 8; i++) {
+		(void)a_frame_of(50);
+	}
+	CHECK(a_frame_of(20) == 333, "8 heavy ones of 128");
+	(void)a_frame_of(50);
+	CHECK(a_frame_of(20) == 833, "9 of them");
+	for (; times < 300 && need != 333; times++) {
+		need = a_frame_of(20);
+	}
+	CHECK(times == 119, "until the first of them is 128 frames old: %u more", times);
+	/* any numbers: the ninth of the last 128, as counted slowly */
+	for (uint32_t i = 0, x = 1; i < 2000; i++) {
+		static uint32_t did[2000];
+		uint32_t over = 0, as_much = 0;
+
+		x = x * 1103515245 + 12345;
+		did[i] = x >> 16 & 63;
+		(void)a_frame_of(did[i]);
+		for (uint32_t k = i < 128 ? 0 : i - 127; i >= 128 && k <= i; k++) {
+			over += did[k] * (NSEC_PER_MSEC / 10) > gov_frame_heavy;
+			as_much += did[k] * (NSEC_PER_MSEC / 10) >= gov_frame_heavy;
+		}
+		CHECK(i < 128 || (over <= 8 && as_much >= 9), "frame %u: %u of the last 128 over it, %u with it", i, over, as_much);
+	}
+	/* and at the speed asked for such a one is done in its time */
 	for (uint32_t left = 1; left <= 33; left++) {
 		for (uint32_t heavy = 1; heavy <= left; heavy++) {
-			for (uint32_t typical = 1; typical <= heavy; typical++) {
-				gov_frame_did = (struct hakios_app_load_work){ typical * NSEC_PER_MSEC * APP_LOAD_FULL, 0 };
-				gov_frame_most = (struct hakios_app_load_work){ heavy * NSEC_PER_MSEC * APP_LOAD_FULL, 0 };
-				need = gov_frame_speed(left * NSEC_PER_MSEC, &plan);
-				if (plan > left * NSEC_PER_MSEC * 7 / 10 ||
-				    (need * plan >> 20) + left * NSEC_PER_MSEC - plan + NSEC_PER_USEC < heavy * NSEC_PER_MSEC) {
-					CHECK(false, "%u ms left, typical %u, heavy %u: %u for %llu", left, typical, heavy, need, (unsigned long long)plan);
-					return;
-				}
-			}
+			gov_frame_heavy = heavy * NSEC_PER_MSEC;
+			gov_frame_stalled = 0;
+			need = gov_frame_speed(left * NSEC_PER_MSEC, &plan);
+			CHECK((need * (uint64_t)left * NSEC_PER_MSEC >> 20) + NSEC_PER_USEC >= heavy * NSEC_PER_MSEC && plan == left * NSEC_PER_MSEC * 85 / 100,
+			    "%u ms of work in %u: %u, the top after %llu", heavy, left, need, (unsigned long long)plan);
 		}
 	}
 }
@@ -1024,32 +1039,29 @@ by_app_memory_holds(void)
 	look(0);
 	low = gov_memory_look(2);
 	CHECK(low == gov[2].khz[0], "nothing runs: %u", low);
-	gov[2].load_row = gov[2].top;
+	gov[2].held_row = gov[2].top;
 	top = gov_memory_look(2);
 	CHECK(top == gov[2].khz[gov[2].top], "at once: %u", top);
 	for (uint32_t i = 1; i < gov_memory_looks; i++) {
-		gov[2].load_row = i == 2 ? 5 : 0;
+		gov[2].held_row = i == 2 ? 5 : 0;
 		CHECK(gov_memory_look(2) == top, "held at look %u", i);
 	}
-	gov[2].load_row = 0;
+	gov[2].held_row = 0;
 	some = gov_memory_look(2);
 	CHECK(some == gov[2].khz[5], "the most of them: %u", some);
 	for (uint32_t i = 0; i < 10 * gov_memory_looks; i++) {
-		gov[2].load_row = i % gov_memory_looks == 0 ? 5 : 0;
+		gov[2].held_row = i % gov_memory_looks == 0 ? 5 : 0;
 		CHECK(gov_memory_look(2) == some, "wanted now and then: it stays");
 	}
-	gov[2].load_row = 0;
+	gov[2].held_row = 0;
 	for (uint32_t i = 0; i < 2 * gov_memory_looks; i++) {
 		(void)gov_memory_look(2);
 	}
 	CHECK(gov_memory_look(2) == low, "and down");
 	/* its top speed is for what is heavy over time, on a core of the group */
-	gov[2].load_row = gov[2].top;
+	gov[2].held_row = gov[2].top;
 	runs_heavy = 5;
 	CHECK(gov_memory_look(2) == GOV_FRAME_MEMORY_KHZ, "the core at its top for a moment: %u", gov_memory_look(2));
-	gov_memory_top = 1;
-	CHECK(gov_memory_look(2) == top, "as asked");
-	gov_memory_top = 0;
 	runs_heavy = 7;
 	CHECK(gov_memory_look(2) == top, "heavy work");
 	runs_heavy = 99;
