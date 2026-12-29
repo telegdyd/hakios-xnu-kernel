@@ -158,6 +158,8 @@ static struct {
 } loads;
 const uint32_t hakios_app_load_state_size = 32;
 static bool loads_known = true, loads_ask;
+static uint32_t runs_heavy = 99;                /* the processor where a heavy thread runs */
+bool hakios_app_load_runs_heavy(uint32_t cpu) { return cpu == runs_heavy; }
 bool hakios_app_load_ask(bool on) { return loads_ask = on && loads_known; }
 void hakios_app_load_timer(uint64_t now, uint32_t flags, uint32_t cpu, uint64_t *timeout) {}
 /* (a frame's work, by the test) */
@@ -874,6 +876,34 @@ by_app_frames_of_apps(void)
 	CHECK(!frame_open && gov_frames_apps == 1, "that is told as it ends; theirs: %llu", (unsigned long long)gov_frames_apps);
 }
 
+/* of the late frames, the ones that the top speed would have had in time: not those with more work than time, or that waited for others */
+static void
+late_for_the_speed(void)
+{
+	static const struct { uint32_t had, took, did, waited; bool late, slow; } frames[] = {
+		{ 4, 3, 2, 0, false, false }, { 4, 5, 2, 0, true, true }, { 4, 6, 5, 0, true, false }, { 4, 5, 2, 3, true, false },
+		{ 4, 5, 3, 1, true, true },
+	};
+
+	governed();
+	fake_cpu = 4;
+	test_clock = NSEC_PER_SEC;
+	for (uint32_t i = 0; i < sizeof(frames) / sizeof(frames[0]); i++) {
+		const uint64_t late = gov_frames_late, slow = gov_frames_slow;
+		struct perfcontrol_work_interval_instance f = { .ctl = WORK_INTERVAL_START, .instance_id = 5000 + i,
+			.deadline = test_clock + frames[i].had * NSEC_PER_MSEC };
+
+		frames_told(NULL, &f);
+		test_clock += frames[i].took * NSEC_PER_MSEC;
+		frame_work += frames[i].did * NSEC_PER_MSEC * APP_LOAD_FULL;
+		fake_waited += frames[i].waited * NSEC_PER_MSEC;
+		f.ctl = WORK_INTERVAL_FINISH;
+		frames_told(NULL, &f);
+		CHECK(gov_frames_late - late == frames[i].late && gov_frames_slow - slow == frames[i].slow, "frame %u: %llu late, %llu for the speed", i,
+		    (unsigned long long)(gov_frames_late - late), (unsigned long long)(gov_frames_slow - slow));
+	}
+}
+
 /* what a frame waits for the memory takes from its time, and is no work; believed for half of its time at most */
 static void
 by_app_frames_that_wait(void)
@@ -964,6 +994,7 @@ by_app_memory_holds(void)
 	uint32_t top, low, some;
 
 	by_app();
+	runs_heavy = 7;
 	look(0);
 	low = gov_memory_look(2);
 	CHECK(low == gov[2].khz[0], "nothing runs: %u", low);
@@ -986,6 +1017,19 @@ by_app_memory_holds(void)
 		(void)gov_memory_look(2);
 	}
 	CHECK(gov_memory_look(2) == low, "and down");
+	/* its top speed is for what is heavy over time, on a core of the group */
+	gov[2].load_row = gov[2].top;
+	runs_heavy = 5;
+	CHECK(gov_memory_look(2) == GOV_FRAME_MEMORY_KHZ, "the core at its top for a moment: %u", gov_memory_look(2));
+	gov_memory_top = 1;
+	CHECK(gov_memory_look(2) == top, "as asked");
+	gov_memory_top = 0;
+	runs_heavy = 7;
+	CHECK(gov_memory_look(2) == top, "heavy work");
+	runs_heavy = 99;
+	(void)gov_memory_look(2);
+	hakios_cpufreq_touch_hint();
+	CHECK(gov_memory_look(2) == top, "a finger's first moment");
 	gov_app_live = false;
 	gov[2].load_row = gov[2].top;
 	(void)gov_memory_look(2);
@@ -1336,7 +1380,7 @@ main(int argc, char **argv)
 		{ "governor_goes_by_the_frames", governor_goes_by_the_frames },
 		{ "by_app_rows", by_app_rows }, { "by_app_up_and_down", by_app_up_and_down }, { "by_app_under_the_cap", by_app_under_the_cap },
 		{ "by_app_touched", by_app_touched }, { "by_app_frames", by_app_frames },
-		{ "by_app_frames_and_others", by_app_frames_and_others }, { "by_app_frames_that_wait", by_app_frames_that_wait }, { "by_app_frames_of_apps", by_app_frames_of_apps },
+		{ "by_app_frames_and_others", by_app_frames_and_others }, { "late_for_the_speed", late_for_the_speed }, { "by_app_frames_that_wait", by_app_frames_that_wait }, { "by_app_frames_of_apps", by_app_frames_of_apps },
 		{ "by_app_heavy_frames", by_app_heavy_frames }, { "by_app_memory", by_app_memory },
 		{ "by_app_memory_holds", by_app_memory_holds }, { "by_app_on_and_off", by_app_on_and_off },
 		{ "by_app_no_ask_is_lost", by_app_no_ask_is_lost }, { "rows_are_timed", rows_are_timed },

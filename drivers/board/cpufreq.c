@@ -1139,6 +1139,7 @@ static uint32_t gov_frame_need;                 /* the speed the frames need, in
 static uint64_t gov_frame_open;                 /* mach_absolute_time() at the start of the frame being worked on (0: none) */
 static uint64_t gov_frames, gov_frames_late, gov_frame_us, gov_frame_wait_us, gov_frame_had_us;
 static uint64_t gov_frames_apps;                /* that apps told of, of their own */
+static uint64_t gov_frames_slow;                /* late, and at the top speed it would have been in time */
 /* for gov_by_app: a frame's work lately and its waiting for the memory (app_load.h), of a typical one and of a heavy one */
 static struct hakios_app_load_work gov_frame_did, gov_frame_most;
 static uint64_t gov_frame_began;                /* mach_absolute_time() at the start of the last one */
@@ -1208,6 +1209,15 @@ gov_frame_rows(void)
 	lck_mtx_unlock(&cpufreq_lock);
 }
 
+static uint64_t
+gov_us(uint64_t ticks)
+{
+	uint64_t ns;
+
+	absolutetime_to_nanoseconds(ticks, &ns);
+	return ns / NSEC_PER_USEC;
+}
+
 static void
 gov_frame_work(perfcontrol_state_t state, perfcontrol_work_interval_instance_t frame)
 {
@@ -1272,10 +1282,34 @@ gov_frame_work(perfcontrol_state_t state, perfcontrol_work_interval_instance_t f
 	if (frame->deadline != 0) {
 		os_atomic_inc(&gov_frames, relaxed);
 		os_atomic_add(&gov_frames_late, took > had, relaxed);
+		os_atomic_add(&gov_frames_slow, took > had && gov_us((did.did >> 20) + did.stalled) + took - used <= had, relaxed);
 		os_atomic_add(&gov_frame_us, used, relaxed);
 		os_atomic_add(&gov_frame_wait_us, took - used, relaxed);
 		os_atomic_add(&gov_frame_had_us, had, relaxed);
 	}
+}
+
+/*
+ * With gov_by_app the memory has its top speed for work that fills a fast core over time (hakios_app_load_runs_heavy()), and for a finger's
+ * first moment. A thread or a frame that runs at the core's top for a millisecond or two does not wait for the memory's last third: a
+ * film's late frames alone held it there 80 % of the time, at 4 % more from the battery.
+ */
+static uint32_t gov_memory_top;
+SYSCTL_UINT(_kern_hakios, OID_AUTO, gov_memory_top, CTLFLAG_RW | CTLFLAG_LOCKED, &gov_memory_top, 0,
+    "with gov_by_app: 1: the memory's top speed for anything at the cores' top; 0: for what is heavy over time");
+
+static bool
+gov_memory_may_top(const struct gov_group *g, uint64_t now)
+{
+	if (gov_memory_top != 0 || gov_touch_begins(now)) {
+		return true;
+	}
+	for (uint32_t cpu = 0; cpu < 32; cpu++) {
+		if ((g->cores >> cpu & 1) != 0 && hakios_app_load_runs_heavy(cpu)) {
+			return true;
+		}
+	}
+	return false;
 }
 
 /* the speed of group D as the memory follows it (under the lock): its load's, and while frames are shown the one they need */
@@ -1288,9 +1322,12 @@ gov_memory_khz(uint32_t d)
 
 	if (gov_app_live) {
 		/* (at the looks it would be at the frames' speed by chance: with it low as one began, a film's took a fifth longer) */
-		const uint64_t began = os_atomic_load(&gov_frame_began, relaxed);
+		const uint64_t began = os_atomic_load(&gov_frame_began, relaxed), now = mach_absolute_time();
 
-		if ((int)d != gov_small_group && began != 0 && mach_absolute_time() - began < gov_hint_span) {
+		if ((int)d != gov_small_group && !gov_memory_may_top(g, now)) {
+			khz = MIN(khz, GOV_FRAME_MEMORY_KHZ);
+		}
+		if ((int)d != gov_small_group && began != 0 && now - began < gov_hint_span) {
 			khz = MAX(khz, MIN(g->khz[gov_app_row(g, gov_frame_pace)], GOV_FRAME_MEMORY_KHZ));
 		}
 		return khz;
@@ -1336,12 +1373,13 @@ static int
 frame_work_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
 {
 	const uint64_t frames = os_atomic_load(&gov_frames, relaxed), n = MAX(frames, 1);
-	char text[200];
+	char text[260];
 
 	snprintf(text, sizeof(text), "%llu frames, %llu late; %llu us of work and %llu of waiting in %llu, the mean; speed needed now "
-	    "%u of 1000; apps told of %llu of theirs", frames, os_atomic_load(&gov_frames_late, relaxed), os_atomic_load(&gov_frame_us, relaxed) / n,
+	    "%u of 1000; apps told of %llu of theirs; %llu late for the speed", frames, os_atomic_load(&gov_frames_late, relaxed), os_atomic_load(&gov_frame_us, relaxed) / n,
 	    os_atomic_load(&gov_frame_wait_us, relaxed) / n, os_atomic_load(&gov_frame_had_us, relaxed) / n,
-	    os_atomic_load(&gov_frame_need, relaxed), os_atomic_load(&gov_frames_apps, relaxed));
+	    os_atomic_load(&gov_frame_need, relaxed), os_atomic_load(&gov_frames_apps, relaxed),
+	    os_atomic_load(&gov_frames_slow, relaxed));
 	return SYSCTL_OUT(req, text, strlen(text) + 1);
 }
 SYSCTL_PROC(_kern_hakios, OID_AUTO, frame_work, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0, frame_work_sysctl, "A",
@@ -1479,15 +1517,6 @@ cpupower_ds(uint64_t abs)
 
 	absolutetime_to_nanoseconds(abs, &ns);
 	return ns / (NSEC_PER_SEC / 10);
-}
-
-static uint64_t
-gov_us(uint64_t ticks)
-{
-	uint64_t ns;
-
-	absolutetime_to_nanoseconds(ticks, &ns);
-	return ns / NSEC_PER_USEC;
 }
 
 static int
