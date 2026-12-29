@@ -6059,19 +6059,33 @@ stream_frames(struct sensor_path *p, struct hakios_smmu_context *ctx, struct ife
 			events = frames_passed(&due_ns, now, period_ns, events, *frames != 0 && even_frames >= 3);
 			lost = events - 1;
 			done_sequence = stream_sequence + events;
-			next = __atomic_load_n(&stream_irq.armed, __ATOMIC_ACQUIRE);
-			if (next < 0) {
-				next = stream_pick(writing);
-				if (next >= 0) {
-					stream_slot[next].state = SLOT_WRITING;
-					stream_slot_prepare((unsigned)next);
-					/* (given now if the next frame has begun already) */
-					const boolean_t enabled = ml_set_interrupts_enabled(FALSE);
-					lck_spin_lock(&stream_irq_lock);
-					__atomic_store_n(&stream_irq.armed, next, __ATOMIC_RELEASE);
-					stream_irq_give();
-					lck_spin_unlock(&stream_irq_lock);
-					(void)ml_set_interrupts_enabled(enabled);
+			/*
+			 * One slot given for the frame to come and one armed for the one after it: this thread has the length of a frame
+			 * for its part then. Where it was late once, the one armed here was given at once, and with none behind it only
+			 * the pause between two frames was left from then on, for as long as the camera ran: 0.45 ms at 240 a second,
+			 * and 4 to 13 frames in 100 lost on a phone whose processors were held back. So another one, till one stays.
+			 */
+			next = -1;
+			for (unsigned ahead = 0; ahead < 2; ahead++) {
+				int slot = __atomic_load_n(&stream_irq.armed, __ATOMIC_ACQUIRE);
+
+				if (slot < 0) {
+					slot = stream_pick(writing);
+					if (slot >= 0) {
+						stream_slot[slot].state = SLOT_WRITING;
+						stream_slot_prepare((unsigned)slot);
+						/* (given now if the next frame has begun already) */
+						const boolean_t enabled = ml_set_interrupts_enabled(FALSE);
+						lck_spin_lock(&stream_irq_lock);
+						__atomic_store_n(&stream_irq.armed, slot, __ATOMIC_RELEASE);
+						stream_irq_give();
+						lck_spin_unlock(&stream_irq_lock);
+						(void)ml_set_interrupts_enabled(enabled);
+					}
+				}
+				next = ahead == 0 ? slot : next;
+				if (slot < 0 || __atomic_load_n(&stream_irq.armed, __ATOMIC_ACQUIRE) >= 0) {
+					break;
 				}
 			}
 		} else {
