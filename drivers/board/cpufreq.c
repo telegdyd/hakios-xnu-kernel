@@ -1153,11 +1153,21 @@ gov_frame_typical(uint64_t was, uint64_t is)
 	return was == 0 ? is : is >= was ? was + (is - was) / 8 : was - (was - is) / 8;
 }
 
+static uint32_t gov_heavy_frames = 8;
+SYSCTL_UINT(_kern_hakios, OID_AUTO, gov_heavy_frames, CTLFLAG_RW | CTLFLAG_LOCKED, &gov_heavy_frames, 0,
+    "with gov_by_app: a heavy frame is forgotten by one part in so many with each lighter one");
+
 static inline uint64_t
 gov_frame_heavy(uint64_t was, uint64_t is)
 {
-	return is >= was ? is : was - (was - is) / 8;
+	return is >= was ? is : was - (was - is) / MAX(gov_heavy_frames, 1u);
 }
+
+/* the last frames, one by one (kern.hakios.frame_list): in us the time each had, its plan, what it took, its work, stalls and waiting; the speed
+ * it asked for in thousandths, the core it ended on */
+#define GOV_FRAMES_KEPT         128
+static struct { uint32_t had, plan, took, work, stalled, waited; uint16_t asks, cpu; } gov_frame_list[GOV_FRAMES_KEPT];
+static uint32_t gov_frame_listed;
 
 /*
  * What a frame that begins now and has LEFT ticks asks for: the speed that a typical one is done with in *PLAN ticks. If it is not done
@@ -1223,6 +1233,7 @@ gov_frame_work(perfcontrol_state_t state, perfcontrol_work_interval_instance_t f
 {
 	static uint64_t number, began, ran;
 	static struct hakios_app_load_work before;
+	static uint64_t planned;
 	struct hakios_app_load_work did;
 	const uint64_t now = mach_absolute_time(), runs = thread_get_runtime_self();
 	const uint32_t cpu = (uint32_t)cpu_number();
@@ -1243,6 +1254,7 @@ gov_frame_work(perfcontrol_state_t state, perfcontrol_work_interval_instance_t f
 
 		/* (a millisecond at least: begun with less, that was not the work's) */
 		gov_frame_asks = known ? gov_frame_speed(MAX(frame->deadline - now, gov_hint_span / GOV_HINT_MS), &plan) : 0;
+		planned = plan;
 		gov_frame_pace = (uint32_t)gov_frame_heavy(gov_frame_pace, gov_frame_asks);
 		os_atomic_store(&gov_frame_began, now, relaxed);
 		before = hakios_app_load_frame(state, true, gov_frame_asks, known ? now + plan : 0);
@@ -1273,6 +1285,9 @@ gov_frame_work(perfcontrol_state_t state, perfcontrol_work_interval_instance_t f
 	did = hakios_app_load_frame(state, false, 0, 0);
 	did.did -= before.did;
 	did.stalled -= before.stalled;
+	typeof(gov_frame_list[0]) *kept = &gov_frame_list[gov_frame_listed++ % GOV_FRAMES_KEPT];
+	*kept = (typeof(*kept)){ (uint32_t)had, (uint32_t)gov_us(planned), (uint32_t)took, (uint32_t)gov_us(did.did >> 20), (uint32_t)gov_us(did.stalled),
+		(uint32_t)(took - used), (uint16_t)(gov_frame_asks * 1000ull >> 20), (uint16_t)cpu };
 	gov_frame_most.did = gov_frame_heavy(gov_frame_most.did, did.did);
 	gov_frame_most.stalled = gov_frame_heavy(gov_frame_most.stalled, did.stalled);
 	gov_frame_did.did = gov_frame_typical(gov_frame_did.did, did.did);
@@ -1338,6 +1353,24 @@ gov_memory_khz(uint32_t d)
 	}
 	return khz;
 }
+
+static int
+frame_list_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+{
+	const uint32_t next = gov_frame_listed;
+	char line[96];
+	int error = 0;
+
+	for (uint32_t i = 0; i < GOV_FRAMES_KEPT && error == 0; i++) {
+		const typeof(gov_frame_list[0]) k = gov_frame_list[(next + i) % GOV_FRAMES_KEPT];
+
+		snprintf(line, sizeof(line), "%u %u %u %u %u %u %u %u\n", k.had, k.plan, k.took, k.work, k.stalled, k.waited, k.asks, k.cpu);
+		error = SYSCTL_OUT(req, line, strlen(line));
+	}
+	return error != 0 ? error : SYSCTL_OUT(req, "", 1);
+}
+SYSCTL_PROC(_kern_hakios, OID_AUTO, frame_list, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0, frame_list_sysctl, "A",
+    "the window server's last frames, a line each: us had, planned, taken, of work, stalled, waited; speed asked for, the core");
 
 /*
  * ... at a look (once in each): up at once, down to the most that any look wanted when gov_memory_looks of them wanted less. With
