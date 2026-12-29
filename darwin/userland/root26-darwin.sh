@@ -70,7 +70,8 @@ pac_strip "$OBJ/screencap"
 $DYN -framework Foundation -framework Metal -lobjc -o "$OBJ/metal_caps" "$RN/../components/metal/src/metal_caps.m"
 pac_strip "$OBJ/metal_caps"
 # OpenGL ES 1.1, 2.0 and 3.0 as an app gets them, drawn off the screen and read back (components/metal/src/gles_test.m)
-$DYN -Wno-deprecated-declarations -framework Foundation -framework OpenGLES -lobjc -o "$OBJ/gles_test" "$RN/../components/metal/src/gles_test.m"
+$DYN -Wno-deprecated-declarations -framework Foundation -framework OpenGLES -framework QuartzCore -framework CoreGraphics -lobjc \
+  -o "$OBJ/gles_test" "$RN/../components/metal/src/gles_test.m"
 pac_strip "$OBJ/gles_test"
 # the command runner on the USB Ethernet link (usb_net=1: TCP 5143 of en2; the job list starts it; the client is the
 # OnePlus 10 Pro package's tools/sweet-sh.py). SWEETD=0: not in the image

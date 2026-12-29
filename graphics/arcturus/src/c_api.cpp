@@ -1558,6 +1558,43 @@ int arcturus_engine_function_control_bytes_cached(const void* fsBitcode, size_t 
     return 0;
 }
 
+// BASE's vertex stage linked with another FS, and the pipeline's own state, which BASE was given after it was linked
+static arcturus_engine_program* withFragment(arcturus_engine_program* base, std::shared_ptr<const CompiledStage> fs) {
+    std::string why;
+    const Program& was = base->program->program;
+    std::unique_ptr<CompiledProgram> p = linkProgram(base->program->vs, std::move(fs), PixelFormat(base->color), &why);
+    if (p == nullptr) {
+        failed(why);
+        return nullptr;
+    }
+    p->program.vertexDescriptor = was.vertexDescriptor;
+    p->program.blend = was.blend;
+    for (uint32_t i = 0; i + 1 < kMaxColorOutputs; i++) p->program.moreBlend[i] = was.moreBlend[i];
+    p->program.samples = was.samples;
+    p->program.alphaTest = was.alphaTest;
+    p->program.alphaFunc = was.alphaFunc;
+    p->program.depthFromMinusOne = was.depthFromMinusOne;
+    auto* r = new arcturus_engine_program;
+    r->program = std::move(p);
+    r->color = base->color;
+    return r;
+}
+
+int arcturus_engine_program_reads_rows(const arcturus_engine_program* p) { return p->program->fs->readsRows; }
+
+arcturus_engine_program* arcturus_engine_program_turned(arcturus_engine_program* base, const void* fsBitcode, size_t fsSize,
+                                                   const arcturus_engine_constant* fsConstants, unsigned fsCount, unsigned rows) {
+    std::string why;
+    TurnedScope turned(rows);
+    std::shared_ptr<const CompiledStage> fs = compileStageShared(fsBitcode, fsSize, &why, constantsOf(fsConstants, fsCount), base->program->program.fsIboBase,
+                                                                 nullptr, base->program->vs->chipId, base->program->program.samples);
+    if (fs == nullptr) {
+        failed(why);
+        return nullptr;
+    }
+    return withFragment(base, std::move(fs));
+}
+
 // BASE with the fragment stage made from FSBITCODE for KNOWN: compiled (or from the cache), or only from the cache
 static arcturus_engine_program* specializeFor(arcturus_engine_program* base, const void* fsBitcode, size_t fsSize, const arcturus_engine_constant* fsConstants,
                                            unsigned fsCount, unsigned binding, const void* bytes, const uint8_t* fold, size_t length, bool cachedOnly) {
@@ -1580,20 +1617,7 @@ static arcturus_engine_program* specializeFor(arcturus_engine_program* base, con
         if (!cachedOnly) failed(why);
         return nullptr;
     }
-    std::unique_ptr<CompiledProgram> p = linkProgram(base->program->vs, std::move(fs), PixelFormat(base->color), &why);
-    if (p == nullptr) {
-        failed(why);
-        return nullptr;
-    }
-    // the pipeline's own state, which the base was given after it was linked
-    p->program.vertexDescriptor = was.vertexDescriptor;
-    p->program.blend = was.blend;
-    for (uint32_t i = 0; i + 1 < kMaxColorOutputs; i++) p->program.moreBlend[i] = was.moreBlend[i];
-    p->program.samples = was.samples;
-    auto* r = new arcturus_engine_program;
-    r->program = std::move(p);
-    r->color = base->color;
-    return r;
+    return withFragment(base, std::move(fs));
 }
 
 const char* arcturus_engine_compiler_build(void) { return compilerBuild(); }
@@ -1924,6 +1948,15 @@ int drawCommon(arcturus_engine_cb* cb, arcturus_engine_program* p, const struct 
         d.provokingLast = pass->provoking_last != 0;
         d.alphaReference = pass->alpha_reference;
         d.pointCoordTurns = pass->point_coord_turns != 0;
+        const uint32_t rows = pass->turned_rows, compiled = p->program->fs->turnedRows;
+        if (p->program->fs->readsRows && compiled != rows) {
+            const std::string why = p->program->name + " reads which way its target's rows run and was compiled for " + std::to_string(compiled) +
+                                    " turned ones, not " + std::to_string(rows);
+            failed(why);
+            cb->cb->refuse(why);
+            return -1;
+        }
+        if (rows != 0) turnRows(d, rows);
         if (pass->stencil_state_set) {
             auto face = [](const arcturus_engine_render_pass::arcturus_engine_stencil_face& f) {
                 return StencilFace{f.compare, f.stencil_fail, f.depth_fail, f.pass, f.read_mask, f.write_mask};

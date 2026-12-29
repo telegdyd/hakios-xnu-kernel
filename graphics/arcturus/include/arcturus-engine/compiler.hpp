@@ -116,6 +116,8 @@ struct CompiledStage {
     uint32_t iboBase = 0;                    // compileStage's IBO_BASE, as it took effect (0 for a stage with no device buffers or images)
     bool writesMemory = true;                // the NIR stores to or does atomics on a device buffer (or global memory); false only when it was looked at and does not
     bool hasArgBuffers = false;              // any resource has argbufSet != ~0u
+    bool readsRows = false;                  // a fragment stage that can tell which way its target's rows run (turnRows)
+    uint32_t turnedRows = 0;                 // TurnedScope's, for such a stage
     std::string name;
     std::string listing;
 };
@@ -219,6 +221,20 @@ bool knownBufferControlBytesCached(const void* bitcode, size_t size, const Funct
 // The name a stage compiled from these is filed under in the cache ("" with no cache configured): for the tests
 std::string stageCacheFileName(const void* bitcode, size_t size, const FunctionConstants& constants, uint32_t iboBase, const KnownBuffer* known,
                                uint32_t chipId = kChipA635.id, uint32_t fbSamples = 1);
+// A fragment stage for a target of ROWS rows laid out the other way up from what it thinks (arcturus_engine.h: turned_rows),
+// for the compiles on this thread while a TurnedScope lives: its [[position]]'s y counts from the other end, its
+// derivatives down the picture are of the other sign. Of a stage that reads neither (CompiledStage::readsRows false),
+// and with ROWS 0, the stage as it is. Part of the cache name, as a LinkedScope's functions are.
+class TurnedScope {
+public:
+    explicit TurnedScope(uint32_t rows);
+    ~TurnedScope();
+    TurnedScope(const TurnedScope&) = delete;
+    TurnedScope& operator=(const TurnedScope&) = delete;
+
+private:
+    uint32_t saved_;
+};
 // The visible functions a pipeline links (MTLLinkedFunctions), for the compiles on this thread while a LinkedScope
 // lives: a call of a function a stage only declares, named NAME by its air.visible_function_references, is a call of
 // the linked function called NAME (the front end's air_to_nir_options::linked). Part of a compiled stage's cache name:

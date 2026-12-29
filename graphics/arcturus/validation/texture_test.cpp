@@ -1070,6 +1070,45 @@ TEST(an_etc2_texture_is_laid_out_in_blocks_of_its_size) {
     CHECK(Texture::make(r.gpu, d, &why) == nullptr);
 }
 
+// A cube of blocks, Beach Buggy Racing's sky (ETC2_RGB8, 64 x 64): each face the 2D chain in blocks, the faces that chain
+// apart. 16 blocks of 8 bytes across are 128 bytes, a pitch of 512; the 16 rows of level 0 are 8192 bytes, level 1 follows.
+// What is written into a face's middle block is found there, read back, and counted in the caller's rows of blocks
+TEST(a_cube_of_a_block_format_is_written_in_blocks) {
+    Rig r;
+    TextureDesc d;
+    d.type = TextureType::kCube;
+    d.format = PixelFormat::kETC2_RGB8;
+    d.width = d.height = 64;
+    d.depth = 6;
+    d.mipLevels = 7;
+    d.usage = kTextureUsageRead;
+    std::string why;
+    auto t = Texture::make(r.gpu, d, &why);
+    CHECK(t != nullptr);
+    if (t == nullptr) {
+        std::printf("       %s\n", why.c_str());
+        return;
+    }
+    CHECK_EQ(t->level(0).pitch, 512u);
+    CHECK_EQ(t->level(1).offset, 16u * 512u);
+    uint8_t in[4 * 8 * 2], out[sizeof(in)] = {};
+    for (size_t i = 0; i < sizeof(in); i++) in[i] = uint8_t(i + 1);
+    CHECK(t->replaceSlices(0, 8, 4, 3, 16, 8, 1, in, 32, 0, &why));   // 4 x 2 blocks at block (2, 1) of face 3
+    const auto* at = static_cast<const uint8_t*>(t->contents()) + 3 * t->sliceBytes() + 1 * 512 + 2 * 8;
+    CHECK(memcmp(at, in, 32) == 0);
+    CHECK(memcmp(at + 512, in + 32, 32) == 0);
+    CHECK_EQ(at[1024], 0u);
+    CHECK(t->readSlices(0, 8, 4, 3, 16, 8, 1, out, 32, 0, &why));
+    CHECK(memcmp(in, out, sizeof(in)) == 0);
+    CHECK(t->replaceSlices(6, 0, 0, 5, 1, 1, 1, in, 8, 0, &why));     // the last level: a texel, a block
+    CHECK(!t->replaceSlices(0, 2, 0, 0, 4, 4, 1, in, 8, 0, &why));    // half a block in
+    uint64_t bytes = 0;
+    CHECK(t->sourceBytes(64, 64, 2, 128, 2048, &bytes));
+    CHECK_EQ(bytes, 4096u);
+    d.usage = kTextureUsageRead | kTextureUsageRenderTarget;
+    CHECK(Texture::make(r.gpu, d, &why) == nullptr);
+}
+
 // Arrays and cubes with mip levels, as fdl6 lays them (layer_first): each layer the 2D chain of its levels, the layers
 // that chain's size apart, 4096-aligned -- so level L of layer z is z layers and L's own offset in. Resident Evil 4
 // makes a 5-level cube (its reflection probe, RG11B10Float) and views of each level as a cube, and 2-level arrays of 64

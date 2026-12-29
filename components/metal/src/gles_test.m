@@ -8,11 +8,14 @@
  * iOS has no OpenGL ES driver any more: GLEngine draws through Metal with Apple's AppleMetalGLRenderer.bundle, which the
  * graphics service names (IOGLESBundleName, MiniIOMobileFramebuffer.cpp), and so through graphics/arcturus. Each scene
  * draws into a 64 x 64 texture and compares single pixels with what the specification says they are; rows count from the
- * bottom, as OpenGL's do, so that a picture upside down fails. One line a scene, "GLES n scenes, n passed" at the end,
+ * bottom, as OpenGL's do, so that a picture upside down fails. Then those of ES 2.0 again as "screen-NAME", into a
+ * CAEAGLLayer's drawable, whose rows lie the other way up from a texture's. One line a scene, "GLES n scenes, n passed" at the end,
  * exit status 0 when all passed; a scene that is not done in 10 s ends the run with its stack.
  */
 #import <Foundation/Foundation.h>
 #import <OpenGLES/EAGL.h>
+#import <OpenGLES/EAGLDrawable.h>
+#import <QuartzCore/QuartzCore.h>
 #import <OpenGLES/ES1/gl.h>
 #import <OpenGLES/ES1/glext.h>
 #import <OpenGLES/ES3/gl.h>
@@ -421,6 +424,67 @@ scene_lines(void)
 	expect(32, 36, 0, 0, 0, 0, 0, "above it");
 }
 
+/* the two primitives Metal does not have in public: a fan about its first corner, a line back to where it began */
+static void
+scene_fans(void)
+{
+	static const GLfloat round[] = { -1, -1, 1, -1, 1, 0, -1, 0 };
+	static const GLfloat loop[] = { -0.484375f, 0.265625f, 0.515625f, 0.265625f, 0.515625f, 0.765625f, -0.484375f, 0.765625f };
+	GLuint p = program(FLAT_VERTEX, FLAT_FRAGMENT);
+
+	colour(p, 1, 0, 0, 1);
+	glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, round);
+	glEnableVertexAttribArray(0);
+	glDrawArrays(GL_TRIANGLE_FAN, 0, 4);
+	expect(56, 4, 255, 0, 0, 255, 0, "a fan's first triangle");
+	expect(8, 28, 255, 0, 0, 255, 0, "its second");
+	expect(8, 36, 0, 0, 0, 0, 0, "above the fan");
+	colour(p, 0, 1, 0, 1);
+	glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, loop);
+	glDrawArrays(GL_LINE_LOOP, 0, 4);
+	expect(32, 40, 0, 255, 0, 255, 0, "a loop's first line");
+	expect(16, 48, 0, 255, 0, 255, 0, "the line that closes it");
+	expect(32, 48, 0, 0, 0, 0, 0, "inside the loop");
+}
+
+/* derivatives across and up the picture, both of which grow with OpenGL's coordinates */
+static void
+scene_derivatives(void)
+{
+	program(FLAT_VERTEX, "#extension GL_OES_standard_derivatives : enable\nprecision highp float; "
+	    "void main() { gl_FragColor = vec4(dFdx(gl_FragCoord.x) * 0.5, dFdy(gl_FragCoord.y) * 0.5, 0.0, 1.0); }");
+	quad(whole);
+	expect(8, 48, 128, 128, 0, 255, 1, "a step across and a step up");
+}
+
+/* four samples a pixel, resolved into the picture as Apple's extension does it: how a game smooths its edges */
+static void
+scene_samples(void)
+{
+	static const GLfloat step[] = { -1, -1, 1, -1, -1, 0.015625f, 1, 0.015625f };     /* to the middle of row 32 */
+	GLuint p, frame, colours;
+	GLint before;
+
+	glGetIntegerv(GL_FRAMEBUFFER_BINDING, &before);
+	glGenFramebuffers(1, &frame);
+	glBindFramebuffer(GL_FRAMEBUFFER, frame);
+	glGenRenderbuffers(1, &colours);
+	glBindRenderbuffer(GL_RENDERBUFFER, colours);
+	glRenderbufferStorageMultisampleAPPLE(GL_RENDERBUFFER, 4, GL_RGBA8_OES, SIZE, SIZE);
+	glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, colours);
+	glClear(GL_COLOR_BUFFER_BIT);
+	p = program(FLAT_VERTEX, FLAT_FRAGMENT);
+	colour(p, 1, 1, 0, 1);
+	quad(step);
+	glBindFramebuffer(GL_DRAW_FRAMEBUFFER_APPLE, (GLuint)before);
+	glBindFramebuffer(GL_READ_FRAMEBUFFER_APPLE, frame);
+	glResolveMultisampleFramebufferAPPLE();
+	glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)before);
+	expect(8, 8, 255, 255, 0, 255, 0, "the lower half, resolved");
+	expect(8, 56, 0, 0, 0, 0, 0, "the upper half");
+	expect(8, 32, 128, 128, 0, 128, 2, "the row the edge goes through");
+}
+
 /* indices and buffer objects; the buffer is written again between two draws of one frame, which must not change the first */
 static void
 scene_buffers(void)
@@ -604,7 +668,8 @@ static const struct scene {
 	{ "formats", 2, scene_formats }, { "mipmaps", 2, scene_mipmaps }, { "cube", 2, scene_cube }, { "blend", 2, scene_blend },
 	{ "discard", 2, scene_discard }, { "position", 2, scene_position }, { "culling", 2, scene_culling },
 	{ "scissor", 2, scene_scissor }, { "depth", 2, scene_depth }, { "stencil", 2, scene_stencil }, { "points", 2, scene_points },
-	{ "lines", 2, scene_lines }, { "buffers", 2, scene_buffers }, { "target", 2, scene_target }, { "glsl", 2, scene_glsl },
+	{ "lines", 2, scene_lines }, { "fans", 2, scene_fans }, { "derivatives", 2, scene_derivatives }, { "samples", 2, scene_samples },
+	{ "buffers", 2, scene_buffers }, { "target", 2, scene_target }, { "glsl", 2, scene_glsl },
 	{ "es1-fixed", 1, scene1_fixed }, { "es1-texture", 1, scene1_texture },
 	{ "es3-blocks", 3, scene3_blocks }, { "es3-textures", 3, scene3_textures },
 };
@@ -669,7 +734,7 @@ stuck(int number)
 	int n = backtrace(stack, 48);
 
 	(void)number;
-	printf("SCENE %-12s FAIL: not done after 10 s, in:\n", scene_name);
+	printf("SCENE %-18s FAIL: not done after 10 s, in:\n", scene_name);
 	fflush(stdout);
 	backtrace_symbols_fd(stack, n, STDOUT_FILENO);
 	_exit(2);
@@ -693,21 +758,25 @@ main(int argc, char **argv)
 			made = (void *)method_setImplementation(m, (IMP)dump_made);
 		}
 	}
-	for (unsigned i = 0; i < sizeof(scenes) / sizeof(scenes[0]); i++) {
-		const struct scene *s = &scenes[i];
+	const unsigned count = sizeof(scenes) / sizeof(scenes[0]);
+	for (unsigned i = 0; i < 2 * count; i++) {
+		const struct scene *s = &scenes[i % count];
+		const BOOL screen = i >= count;
 		GLuint frame, target, depth;
 		GLenum error;
+		char name[32];
 		int asked = argc < 2;
 
+		snprintf(name, sizeof(name), "%s%s", screen ? "screen-" : "", s->name);
 		for (int a = 1; a < argc; a++) {
-			asked |= strncmp(s->name, argv[a], strlen(argv[a])) == 0;
+			asked |= strncmp(name, argv[a], strlen(argv[a])) == 0;
 		}
-		if (!asked) {
+		if (!asked || (screen && s->api != 2)) {
 			continue;
 		}
 		ran++;
 		failures = 0;
-		scene_name = s->name;
+		scene_name = name;
 		alarm(10);
 		@autoreleasepool {
 			EAGLContext *context = [[EAGLContext alloc] initWithAPI:(EAGLRenderingAPI)s->api];
@@ -729,7 +798,22 @@ main(int argc, char **argv)
 					} else {
 						glGenFramebuffers(1, &frame);
 						glBindFramebuffer(GL_FRAMEBUFFER, frame);
-						glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, target, 0);
+						if (screen) {
+							/* (a layer in no window: its drawable is the same, and nobody shows it) */
+							CAEAGLLayer *layer = [CAEAGLLayer layer];
+
+							layer.bounds = CGRectMake(0, 0, SIZE, SIZE);
+							layer.drawableProperties = @{ kEAGLDrawablePropertyRetainedBacking: @YES,
+										      kEAGLDrawablePropertyColorFormat: kEAGLColorFormatRGBA8 };
+							glGenRenderbuffers(1, &target);
+							glBindRenderbuffer(GL_RENDERBUFFER, target);
+							if (![context renderbufferStorage:GL_RENDERBUFFER fromDrawable:layer]) {
+								fail("the layer gives no storage");
+							}
+							glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, target);
+						} else {
+							glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, target, 0);
+						}
 						glGenRenderbuffers(1, &depth);
 						glBindRenderbuffer(GL_RENDERBUFFER, depth);
 						glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8_OES, SIZE, SIZE);
@@ -758,7 +842,7 @@ main(int argc, char **argv)
 			[context release];
 		}
 		passed += failures == 0;
-		printf("SCENE %-12s %s%s%s\n", s->name, failures ? "FAIL" : "PASS", failures ? ": " : "", failures ? why : "");
+		printf("SCENE %-18s %s%s%s\n", name, failures ? "FAIL" : "PASS", failures ? ": " : "", failures ? why : "");
 	}
 	printf("GLES %u scenes, %u passed\n", ran, passed);
 	return ran != passed;

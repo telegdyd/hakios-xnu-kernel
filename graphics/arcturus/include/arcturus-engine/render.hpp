@@ -345,7 +345,8 @@ bool link(const Stage& vs, const Stage& fs, Linkage* out, std::string* why);
 // --- the pass and the draw --------------------------------------------------------------------------------------------
 enum class LoadAction : uint32_t { kDontCare = 0, kLoad = 1, kClear = 2 };     // MTLLoadAction's numbers
 enum class StoreAction : uint32_t { kDontCare = 0, kStore = 1 };               // MTLStoreAction's numbers
-enum class Primitive : uint32_t { kPoint = 0, kLine = 1, kLineStrip = 2, kTriangle = 3, kTriangleStrip = 4 };   // MTLPrimitiveType
+// MTLPrimitiveType, and past its public five the two that OpenGL ES's renderer draws by
+enum class Primitive : uint32_t { kPoint = 0, kLine = 1, kLineStrip = 2, kTriangle = 3, kTriangleStrip = 4, kLineLoop = 5, kTriangleFan = 6 };
 
 struct Viewport { double x, y, width, height, znear, zfar; };   // MTLViewport, Metal's top-left origin
 struct Scissor { uint32_t x, y, width, height; };               // MTLScissorRect
@@ -463,6 +464,17 @@ struct Draw {
     uint64_t visibilityOffset = 0;
     bool visibilityReset = false;
 };
+
+// D as it is drawn into a target of ROWS rows that lie the other way up from its picture (arcturus_engine.h: turned_rows):
+// a rectangle's far edge is its near one, a triangle runs the other way round. The fragment stage must be one compiled for
+// it (TurnedScope) if it can tell. A scissor outside the target is left for the draw to refuse
+inline void turnRows(Draw& d, uint32_t rows) {
+    d.viewport.y = double(rows) - d.viewport.y;
+    d.viewport.height = -d.viewport.height;
+    if (d.scissor.width != 0 && uint64_t(d.scissor.y) + d.scissor.height <= rows) d.scissor.y = rows - d.scissor.y - d.scissor.height;
+    d.winding ^= 1;
+    d.pointCoordTurns = !d.pointCoordTurns;
+}
 
 namespace render {
 

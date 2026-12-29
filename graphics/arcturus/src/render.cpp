@@ -2268,9 +2268,11 @@ bool emitGroupedDraw(pm4::Stream& stream, const Program& program, const ProgramM
     case Primitive::kTriangleStrip: prim = DI_PT_TRISTRIP; break;
     case Primitive::kLine: prim = DI_PT_LINELIST; break;
     case Primitive::kLineStrip: prim = DI_PT_LINESTRIP; break;
+    case Primitive::kLineLoop: prim = DI_PT_LINELOOP; break;
+    case Primitive::kTriangleFan: prim = DI_PT_TRIFAN; break;
     case Primitive::kPoint: prim = DI_PT_POINTLIST; break;
     default:
-        return refuse(why, "primitive " + n(uint32_t(draw.primitive)) + ": MTLPrimitiveType is Point (0), Line (1), LineStrip (2), Triangle (3) or TriangleStrip (4)");
+        return refuse(why, "primitive " + n(uint32_t(draw.primitive)) + ": MTLPrimitiveType is Point (0), Line (1), LineStrip (2), Triangle (3) or TriangleStrip (4), OpenGL's LineLoop (5) and TriangleFan (6)");
     }
     const bool indirect = draw.indirect != nullptr;
     if (indirect) {
@@ -3370,11 +3372,13 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
     // its LINE_MODE RECTANGULAR, turnip's for Vulkan's default lines (tu6_emit_rast)
     case Primitive::kLine: prim = DI_PT_LINELIST; break;
     case Primitive::kLineStrip: prim = DI_PT_LINESTRIP; break;
+    case Primitive::kLineLoop: prim = DI_PT_LINELOOP; break;
+    case Primitive::kTriangleFan: prim = DI_PT_TRIFAN; break;
     // a point is as large as the VS's [[point_size]] (linked after the position, PC_VS_OUT_CNTL.PSIZE), else the
     // GRAS_SU_POINT_SIZE of 1 the rasterizer state writes; Metal leaves a point with no size undefined
     case Primitive::kPoint: prim = DI_PT_POINTLIST; break;
     default:
-        return refuse(why, "primitive " + n(uint32_t(draw.primitive)) + ": MTLPrimitiveType is Point (0), Line (1), LineStrip (2), Triangle (3) or TriangleStrip (4)");
+        return refuse(why, "primitive " + n(uint32_t(draw.primitive)) + ": MTLPrimitiveType is Point (0), Line (1), LineStrip (2), Triangle (3) or TriangleStrip (4), OpenGL's LineLoop (5) and TriangleFan (6)");
     }
     const bool indirect = draw.indirect != nullptr;
     if (indirect) {
@@ -5284,7 +5288,9 @@ bool encodeBlit(pm4::Stream& stream, const Texture& src, uint32_t srcLevel, Blit
         return refuse(why, std::string("a copy ") + (src.compressed() ? "from" : "into") + " a compressed texture: of its own format, pixel for pixel, unturned, " +
                                "from and into level 0 is what is served");
     }
-    if (sf.fmt6 != df.fmt6 || sf.swap != df.swap) {
+    // (a resolve may reorder the channels: OpenGL ES's renderer resolves an app's RGBA8 samples onto the screen's BGRA8, and
+    // the engine reads each side in its own order. A copy moves the bytes, which Metal wants of one format)
+    if (sf.fmt6 != df.fmt6 || (sf.swap != df.swap && src.samples() == 1)) {
         return refuse(why, std::string("a copy from ") + sf.name + " to " + df.name + ": the two must be one pixel format (an sRGB pair is one)");
     }
     if (srcLevel >= src.levels() || dstLevel >= dst.levels()) {
@@ -5304,7 +5310,7 @@ bool encodeBlit(pm4::Stream& stream, const Texture& src, uint32_t srcLevel, Blit
     }
     const bool quarter = o.rotate2d == 1 || o.rotate2d == 3;
     const bool scaled = quarter ? (s.w != d.h || s.h != d.w) : (s.w != d.w || s.h != d.h);
-    if (o.rotate2d != 0 && (scaled || linear || src.samples() != 1)) {
+    if (o.rotate2d != 0 && (scaled || linear || (src.samples() != 1 && o.rotate2d != 5))) {   // (5: OpenGL ES's resolve onto the screen, upside down)
         return refuse(why, "a turned copy that scales, filters or resolves: " + n(s.w) + " x " + n(s.h) + " into " + n(d.w) + " x " + n(d.h) +
                                " by rotation " + n(o.rotate2d) + " is copied pixel for pixel or not at all");
     }

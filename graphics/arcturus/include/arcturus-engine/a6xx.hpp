@@ -381,6 +381,7 @@ enum pc_di_primtype : uint32_t {
     DI_PT_TRILIST = 4,         // adreno_pm4.xml.h:131
     DI_PT_TRIFAN = 5,          // adreno_pm4.xml.h:132
     DI_PT_TRISTRIP = 6,        // adreno_pm4.xml.h:133
+    DI_PT_LINELOOP = 7,        // adreno_pm4.xml.h:134
     DI_PT_RECTLIST = 8,        // adreno_pm4.xml.h:135
     DI_PT_POINTLIST = 9,       // adreno_pm4.xml.h:136
 };

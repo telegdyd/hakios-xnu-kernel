@@ -799,6 +799,26 @@ TEST(compiler_matches_the_stage_fixtures) {
         CHECK(good);
         if (!good) std::printf("%s\n", s->listing.c_str());
     }
+    // ...and for a target whose rows lie the other way up (TurnedScope): another stage where the position is read, which says
+    // so and for how many rows it is; the same one where nothing tells the rows apart
+    for (const char* name : {"tri_gl_fs", "tri_flat_fs"}) {
+        std::vector<uint8_t> bc = bitcodeOf(name);
+        std::string why;
+        auto plain = bc.empty() ? nullptr : compileStage(bc.data(), bc.size(), &why);
+        std::unique_ptr<CompiledStage> turned;
+        if (!bc.empty()) {
+            TurnedScope rows(64);
+            turned = compileStage(bc.data(), bc.size(), &why);
+        }
+        CHECK(plain != nullptr && turned != nullptr);
+        if (plain == nullptr || turned == nullptr) std::printf("       %s: %s\n", name, why.c_str());
+        if (plain == nullptr || turned == nullptr) continue;
+        const bool reads = name[4] == 'g';
+        CHECK_EQ(plain->readsRows, reads);
+        CHECK_EQ(plain->turnedRows, 0u);
+        CHECK_EQ(turned->turnedRows, reads ? 64u : 0u);
+        CHECK_EQ(plain->words != turned->words, reads);
+    }
     // a fragment stage's device buffers moved past the vertex stage's (compileStage's iboBase): compiled with base 1,
     // tri_dbuf_fs counts 2 SSBO slots and addresses the second; with base 0 one, and the first
     {

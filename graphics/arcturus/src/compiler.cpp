@@ -42,6 +42,7 @@ namespace arcturus::engine {
 namespace {
 thread_local std::vector<LinkedFunction> tLinked;   // LinkedScope's
 thread_local CompileTiming tTiming;                 // takeCompileTiming's
+thread_local uint32_t tTurnedRows = 0;              // TurnedScope's
 }
 
 CompileTiming takeCompileTiming() {
@@ -52,6 +53,8 @@ CompileTiming takeCompileTiming() {
 
 LinkedScope::LinkedScope(std::vector<LinkedFunction> functions) : saved_(std::move(tLinked)) { tLinked = std::move(functions); }
 LinkedScope::~LinkedScope() { tLinked = std::move(saved_); }
+TurnedScope::TurnedScope(uint32_t rows) : saved_(tTurnedRows) { tTurnedRows = rows; }
+TurnedScope::~TurnedScope() { tTurnedRows = saved_; }
 thread_local const KernelStageInput* tStageIn = nullptr;   // StageInScope's
 
 #ifdef ARCTURUS_ENGINE_MESA
@@ -388,6 +391,7 @@ struct Translation {
     uint32_t fbSamples = 1;               // the samples of the targets those slots read (compileStage's FB_SAMPLES)
     uint8_t uboBuffer[32] = {};           // packUbos: Kernel::uboBuffer
     bool buffersAsTextures = false;       // readOnlyBuffers: Kernel::bindlessTex
+    bool readsRows = false;               // turnRows: CompiledStage::readsRows
     Translation() = default;
     Translation(const Translation&) = delete;
     Translation& operator=(const Translation&) = delete;
@@ -1025,6 +1029,49 @@ bool lowerPointCoord(nir_builder* b, nir_intrinsic_instr* intr, void*) {
     return true;
 }
 
+// Whatever tells a fragment stage which way its target's rows run, noted in DATA's READS, and with ROWS turned: the
+// target holds its picture the other way up, so row y of memory is row ROWS - y of what the stage draws (TurnedScope).
+// Run before lowerFbRead, whose own reads of the position are of the memory's rows. ([[point_coord]] is the hardware's,
+// turned by Draw::pointCoordTurns, and the facing by the draw's winding.)
+struct TurnRows {
+    uint32_t rows;
+    bool reads;
+};
+bool turnRows(nir_builder* b, nir_intrinsic_instr* intr, void* data) {
+    auto* t = static_cast<TurnRows*>(data);
+    nir_def* turned = nullptr;
+    switch (intr->intrinsic) {
+    case nir_intrinsic_load_frag_coord:
+    case nir_intrinsic_load_sample_pos: {
+        t->reads = true;
+        if (t->rows == 0) return false;
+        b->cursor = nir_after_instr(&intr->instr);
+        const float whole = intr->intrinsic == nir_intrinsic_load_frag_coord ? float(t->rows) : 1.0f;
+        turned = nir_vector_insert_imm(b, &intr->def, nir_fsub(b, nir_imm_floatN_t(b, whole, intr->def.bit_size), nir_channel(b, &intr->def, 1)), 1);
+        break;
+    }
+    case nir_intrinsic_ddy: case nir_intrinsic_ddy_fine: case nir_intrinsic_ddy_coarse:
+        t->reads = true;
+        if (t->rows == 0) return false;
+        b->cursor = nir_after_instr(&intr->instr);
+        turned = nir_fneg(b, &intr->def);
+        break;
+    case nir_intrinsic_load_barycentric_at_offset:
+    case nir_intrinsic_interp_deref_at_offset: {
+        nir_src* offset = &intr->src[intr->intrinsic == nir_intrinsic_interp_deref_at_offset ? 1 : 0];
+        t->reads = true;
+        if (t->rows == 0) return false;
+        b->cursor = nir_before_instr(&intr->instr);
+        nir_src_rewrite(offset, nir_vector_insert_imm(b, offset->ssa, nir_fneg(b, nir_channel(b, offset->ssa, 1)), 1));
+        return true;
+    }
+    default:
+        return false;
+    }
+    nir_def_rewrite_uses_after(&intr->def, turned, turned->parent_instr);
+    return true;
+}
+
 // uclz (count leading zeros) has no ir3 translation: ir3 reports "Unhandled ALU op: uclz" and ends the process --
 // Resident Evil 4's CubemapFilterCS, from AIR's air.clz. As 31 - ufind_msb(x), which ir3 has: ufind_msb of 0 is -1, so
 // zero gives 32 with no select. A narrower operand is counted in 32 bits and the difference taken off; a 64-bit one
@@ -1435,6 +1482,9 @@ bool compileVariant(Translation& t, PassOrder order, std::string* why) {
     // front end emits the intrinsic itself, hence lowerPointCoord); the link gives that input its replacement.
     if (nir->info.stage == MESA_SHADER_FRAGMENT) {
         nir_shader_intrinsics_pass(nir, lowerPointCoord, nir_metadata_control_flow, nullptr);
+        TurnRows turn{tTurnedRows, false};
+        nir_shader_intrinsics_pass(nir, turnRows, nir_metadata_control_flow, &turn);
+        t.readsRows = turn.reads;
     }
     if (order == PassOrder::kCompute) {
         nir_lower_io(nir, nir_variable_mode(nir_var_shader_in | nir_var_shader_out), ir3_glsl_type_size,
@@ -2003,6 +2053,11 @@ std::string stageKey(const void* bitcode, size_t size, const FunctionConstants& 
         mix(tag, sizeof(tag));
         mix(&fbSamples, sizeof(fbSamples));
     }
+    if (tTurnedRows != 0) {
+        static const char tag[] = "turnedRows";
+        mix(tag, sizeof(tag));
+        mix(&tTurnedRows, sizeof(tTurnedRows));
+    }
     for (const LinkedFunction& l : tLinked) {
         mix(l.name.data(), l.name.size() + 1);
         mix(l.bitcode.data(), l.bitcode.size());
@@ -2137,6 +2192,8 @@ void stageCacheSave(const std::string& path, const CompiledStage& s) {
     cacheSamplers(w, s.inlineSamplers);
     w.u32(s.iboBase);
     w.u32(s.writesMemory ? 1 : 0);
+    w.u32(s.readsRows ? 1 : 0);
+    w.u32(s.turnedRows);
     w.str(s.name);
     w.str(s.listing);
     cacheFileWrite(path, w);
@@ -2172,6 +2229,8 @@ std::unique_ptr<CompiledStage> stageCacheLoad(const std::string& path, bool trus
     cachedSamplers(r, &s->inlineSamplers);
     s->iboBase = r.u32();
     s->writesMemory = r.u32() != 0;
+    s->readsRows = r.u32() != 0;
+    s->turnedRows = r.u32();
     s->name = r.str();
     s->listing = r.str();
     if (!r.ok || r.p != r.end) return nullptr;
@@ -2760,6 +2819,8 @@ std::unique_ptr<CompiledStage> compileStageOnce(const void* bitcode, size_t size
     phase("walks before lowering");
     if (!compileVariant(t, PassOrder::kGraphics, why)) return nullptr;
     phase("compileVariant (NIR, ir3)");
+    out->readsRows = t.readsRows;
+    out->turnedRows = t.readsRows ? tTurnedRows : 0;
     KernelHome home{out->stage.k, out->words, out->immediates, out->resources, out->name, out->listing};
     if (!fillKernel(t, home, highestSampler, why)) return nullptr;
     if (!fillStage(t, classes, out->stage, why)) return nullptr;

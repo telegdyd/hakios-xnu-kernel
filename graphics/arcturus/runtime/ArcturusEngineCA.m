@@ -2194,6 +2194,7 @@ HM_REFUSES_OUT_LOUD
 	BOOL _pathZeroes;        /* path_blit, path_clear: it writes the mask, unblended: 0 wherever it draws */
 	unsigned _colorWrites;   /* the colour attachments it writes (arcturus_engine_program_color_writes) */
 	BOOL _isLumaBoost;       /* cached check for "+luma_boost_l" in the program's name */
+	NSMutableDictionary *_turned;   /* -hakiosTurned:'s programs by their rows */
 }
 - (instancetype)initWithHakiosDevice:(ArcturusDevice *)device program:(arcturus_engine_program *)program
 			  descriptor:(MTLRenderPipelineDescriptor *)descriptor;
@@ -2205,6 +2206,8 @@ HM_REFUSES_OUT_LOUD
 - (unsigned)hakiosColorWrites;
 - (BOOL)hakiosIsLumaBoost;
 - (void)hakiosKeepFragment:(NSData *)air constants:(const arcturus_engine_constant *)constants count:(unsigned)count;
+- (void)hakiosKeepRows:(NSData *)air constants:(const arcturus_engine_constant *)constants count:(unsigned)count;
+- (arcturus_engine_program *)hakiosTurned:(unsigned)rows;
 - (arcturus_engine_program *)hakiosProgramFor:(arcturus_engine_buffer *const *)buffers offsets:(const uint64_t *)offsets count:(unsigned)count;
 @end
 
@@ -2374,6 +2377,7 @@ hm_binds_give(union hm_binds *b)
 	ArcturusTexture *_colorTexture;          /* colour attachment 0, retained until the encoder goes */
 	ArcturusTexture *_resolveFrom[8], *_resolveTo[8];   /* each colour attachment's samples and its resolveTexture, retained */
 	unsigned _resolveLevel[8];
+	BOOL _resolveTurned[8];                     /* ...into rows the other way up (-setColorResolveTexture:...yInvert:) */
 	BOOL _resolving[8];                         /* the store action resolves (2, 3, or Unknown with a resolveTexture): at -endEncoding */
 	struct arcturus_engine_render_pass _pass;      /* its hakios texture, load and store actions, clear colour */
 	ArcturusRenderPipelineState *_pipeline;
@@ -5190,12 +5194,14 @@ hm_linked_of(MTLRenderPipelineDescriptor *d, NSString *label, arcturus_engine_li
 			arcturus_engine_program_set_alpha_test(program, 1, (unsigned)((NSUInteger (*)(id, SEL))objc_msgSend)(descriptor, func));
 		}
 	}
+	BOOL openGL = NO;
 	{
 		/* a pipeline of OpenGL's shaders: their depth runs from -1 to 1 */
 		static SEL enabled;
 
 		if (enabled == NULL) enabled = sel_getUid("openGLModeEnabled");
 		if ([descriptor respondsToSelector:enabled] && ((BOOL (*)(id, SEL))objc_msgSend)(descriptor, enabled)) {
+			openGL = YES;
 			arcturus_engine_program_set_depth_from_minus_one(program, 1);
 		}
 	}
@@ -5284,6 +5290,9 @@ hm_linked_of(MTLRenderPipelineDescriptor *d, NSString *label, arcturus_engine_li
 		unsigned count = fs != nil ? hm_function_constants(fs, fc, 64) : 0;
 
 		if (state != nil && fsAir != nil) [state hakiosKeepFragment:fsAir constants:fc count:count];
+		if (state != nil && fsAir != nil && openGL && arcturus_engine_program_reads_rows(program)) {
+			[state hakiosKeepRows:fsAir constants:fc count:count];
+		}
 		return state;
 	}
 }
@@ -8690,8 +8699,7 @@ hm_read_render_pass(MTLRenderPassDescriptor *d, struct arcturus_engine_render_pa
 	stencil = [[d stencilAttachment] texture];
 	{
 		/* (private properties of the descriptor, set by OpenGL ES's renderer: gl_PointCoord counts from GL's top, which is
-		 * a texture's last row; an attachment's yInvert says it is laid out as the screen is, and the renderer's viewport
-		 * is turned to match by itself) */
+		 * a texture's last row; an attachment's yInvert says its rows lie the other way up, as the screen's do) */
 		static SEL turns, invert;
 
 		if (turns == NULL) {
@@ -8699,9 +8707,18 @@ hm_read_render_pass(MTLRenderPassDescriptor *d, struct arcturus_engine_render_pa
 			turns = sel_getUid("pointCoordYFlipEnabled");
 		}
 		pass->point_coord_turns = [d respondsToSelector:turns] && ((BOOL (*)(id, SEL))objc_msgSend)(d, turns);
-		if (pass->point_coord_turns && [c0 respondsToSelector:invert] && ((BOOL (*)(id, SEL))objc_msgSend)(c0, invert)) {
-			HM_ONCE("OpenGL ES draws into a target of the screen's row order (yInvert, %lux%lu)\n", (unsigned long)[t0 width],
-				(unsigned long)[t0 height]);
+		if (pass->point_coord_turns && [c0 respondsToSelector:invert]) {
+			const BOOL turned = t0 != nil && ((BOOL (*)(id, SEL))objc_msgSend)(c0, invert);
+
+			for (NSUInteger i = 0; i < 8; i++) {
+				MTLRenderPassColorAttachmentDescriptor *c = [[d colorAttachments] objectAtIndexedSubscript:i];
+
+				if ([c texture] != nil && ((BOOL (*)(id, SEL))objc_msgSend)(c, invert) != turned) {
+					snprintf(why, size, "colour attachment %lu's rows lie the other way up from attachment 0's (yInvert)", (unsigned long)i);
+					return NO;
+				}
+			}
+			if (turned) pass->turned_rows = (unsigned)MAX([t0 height] >> [c0 level], 1);
 		}
 	}
 	if (stencil != nil && ![stencil isKindOfClass:[ArcturusTexture class]]) {
@@ -11616,6 +11633,8 @@ HM_REFUSES_OUT_LOUD
 		if ([v isKindOfClass:[NSValue class]]) arcturus_engine_program_free((arcturus_engine_program *)[v pointerValue]);
 	}
 	[_specialised release];
+	for (NSValue *v in [_turned objectEnumerator]) arcturus_engine_program_free((arcturus_engine_program *)[v pointerValue]);
+	[_turned release];
 	[_fsAir release];
 	if (_program != NULL) {
 		arcturus_engine_program_free(_program);   /* a draw in flight keeps its own reference */
@@ -11688,6 +11707,34 @@ hm_spec_words(void)
 	_fsConstantCount = count < 64 ? count : 64;
 	memcpy(_fsConstants, constants, _fsConstantCount * sizeof(*constants));
 	_specialised = [[NSMutableDictionary alloc] init];
+}
+
+/* An OpenGL ES pipeline whose fragment function reads its position or a derivative: what its programs for the screen's rows,
+ * which lie the other way up, are compiled from */
+- (void)hakiosKeepRows:(NSData *)air constants:(const arcturus_engine_constant *)constants count:(unsigned)count
+{
+	[air retain];
+	[_fsAir release];
+	_fsAir = air;
+	_fsConstantCount = count < 64 ? count : 64;
+	memcpy(_fsConstants, constants, _fsConstantCount * sizeof(*constants));
+	_turned = [[NSMutableDictionary alloc] init];
+}
+
+/* the program for a target of ROWS turned rows (arcturus_engine_render_pass's turned_rows; 0: not turned): the pipeline's own
+ * where its fragment function cannot tell, else one compiled at its first draw. NULL with arcturus_engine_error() */
+- (arcturus_engine_program *)hakiosTurned:(unsigned)rows
+{
+	if (rows == 0 || _turned == nil) return _program;
+	@synchronized(self) {
+		arcturus_engine_program *p = (arcturus_engine_program *)[[_turned objectForKey:@(rows)] pointerValue];
+
+		if (p == NULL) {
+			p = arcturus_engine_program_turned(_program, [_fsAir bytes], [_fsAir length], _fsConstants, _fsConstantCount, rows);
+			if (p != NULL) [_turned setObject:[NSValue valueWithPointer:p] forKey:@(rows)];
+		}
+		return p;
+	}
 }
 
 /* the program for a draw whose fragment buffers are BUFFERS: the one compiled for what the deciding buffer holds, or
@@ -12523,14 +12570,15 @@ hm_spec_sync(void)
 	[_resolveTo[index] release];
 	_resolveTo[index] = texture;
 	_resolveLevel[index] = (unsigned)level;
+	_resolveTurned[index] = NO;
 	_pass.resolve[index] = NULL;
 }
 
 - (void)setColorResolveTexture:(id)texture slice:(NSUInteger)slice depthPlane:(NSUInteger)depthPlane level:(NSUInteger)level
 			yInvert:(BOOL)yInvert atIndex:(NSUInteger)index
 {
-	if (yInvert) HM_ONCE("a resolve into a target of the screen's row order (yInvert)\n");
 	[self setColorResolveTexture:texture slice:slice depthPlane:depthPlane level:level atIndex:index];
+	if (index < 8) _resolveTurned[index] = yInvert;
 }
 
 /* a draw has just cleared the whole attachment: a hint for a GPU that keeps depth and stencil compressed */
@@ -13090,7 +13138,15 @@ hm_trace_draw(const void *which, const char *program, const struct arcturus_engi
 		arcturus_engine_cb_set_vertex_textures(cb, _vsTexRaw, _vsHighestTexture, _vsSampRaw, _vsHighestSampler);
 		_vsTexDirty = NO;
 	}
-	arcturus_engine_program *program = [_pipeline hakiosProgramFor:_fsRaw offsets:_fsOffsets count:_fsHighest];
+	arcturus_engine_program *program = _pass.turned_rows != 0 ? [_pipeline hakiosTurned:_pass.turned_rows] :
+						[_pipeline hakiosProgramFor:_fsRaw offsets:_fsOffsets count:_fsHighest];
+
+	if (program == NULL) {
+		hm_print("refused: %s for a target of %u turned rows: %s; the draw is failed\n", arcturus_engine_program_name([_pipeline hakiosProgram]),
+			 _pass.turned_rows, arcturus_engine_error());
+		arcturus_engine_cb_refuse(cb, arcturus_engine_error());
+		return;
+	}
 
 	hm_dump_config(arcturus_engine_program_name(program), _fsRaw, _fsOffsets, _fsHighest);
 	hm_geom(arcturus_engine_program_name(program), _vsRaw, _vsOffsets, _vsHighest, (unsigned)count, (unsigned)instances, (unsigned)baseInstance, &_pass);
@@ -13369,9 +13425,14 @@ hm_trace_draw(const void *which, const char *program, const struct arcturus_engi
 		if (!_resolving[i] || arcturus_engine_cb_error([self hakiosCb])[0] != '\0') {
 			continue;
 		}
-		if (arcturus_engine_cb_blit([self hakiosCb], [_resolveFrom[i] hakiosTexture], 0, 0, 0, (unsigned)[_resolveFrom[i] width],
-					 (unsigned)[_resolveFrom[i] height], [_resolveTo[i] hakiosTexture], _resolveLevel[i], 0, 0,
-					 (unsigned)[_resolveFrom[i] width], (unsigned)[_resolveFrom[i] height], 0) != 0) {
+		if (_resolveTurned[i] && _resolveLevel[i] != 0) {
+			arcturus_engine_cb_refuse([self hakiosCb], "a resolve into turned rows of a mip level");
+			continue;
+		}
+		if ((_resolveTurned[i] ? arcturus_engine_cb_blit_rotated([self hakiosCb], [_resolveFrom[i] hakiosTexture], [_resolveTo[i] hakiosTexture], 5) :
+		     arcturus_engine_cb_blit([self hakiosCb], [_resolveFrom[i] hakiosTexture], 0, 0, 0, (unsigned)[_resolveFrom[i] width],
+					  (unsigned)[_resolveFrom[i] height], [_resolveTo[i] hakiosTexture], _resolveLevel[i], 0, 0,
+					  (unsigned)[_resolveFrom[i] width], (unsigned)[_resolveFrom[i] height], 0)) != 0) {
 			hm_print("refused: the resolve of colour attachment %u: %s\n", i, arcturus_engine_error());
 			arcturus_engine_cb_refuse([self hakiosCb], arcturus_engine_error());
 		}

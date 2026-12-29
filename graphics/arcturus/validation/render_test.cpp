@@ -648,7 +648,7 @@ TEST(render_refuses_what_the_first_draw_does_not_serve_by_name) {
         Program p = handProgram();
         Draw x = d;
         x.primitive = Primitive(7);
-        refused(r, p, pass, x, "primitive 7: MTLPrimitiveType is Point (0), Line (1), LineStrip (2), Triangle (3) or TriangleStrip (4)");
+        refused(r, p, pass, x, "primitive 7: MTLPrimitiveType is Point (0), Line (1), LineStrip (2), Triangle (3) or TriangleStrip (4), OpenGL's LineLoop (5) and TriangleFan (6)");
         x = d;
         x.vertexCount = 0;
         refused(r, p, pass, x, "a draw of 0 vertices");
@@ -1216,6 +1216,24 @@ TEST(render_options_switch_each_group_and_each_alternative) {
         CHECK(s.ok);
         CHECK_EQ(s.reg(REG_A6XX_GRAS_SC_SCREEN_SCISSOR_TL), 0x00040008u);
         CHECK_EQ(s.reg(REG_A6XX_GRAS_SC_SCREEN_SCISSOR_TL + 1), 0x00230017u);
+        // the same two into rows that lie the other way up: the viewport's scale turned about the same middle, the scissor
+        // as far from the other end (64 - 4 - 32 = 28), the other winding -- and turned twice, as it was
+        half.viewport = Viewport{0, 8, 32, 40, 0, 1};
+        half.scissor = sc.scissor;
+        Draw back = half;
+        turnRows(half, 64);
+        Encoded u(r, p, pass, half);
+        CHECK(u.ok);
+        vp = u.findReg(REG_A6XX_GRAS_CL_VPORT_XOFFSET);
+        CHECK_EQ(u.stream.words()[vp + 2], 0x42100000u);   // y offset 36: 64 - (8 + 20)
+        CHECK_EQ(u.stream.words()[vp + 3], 0x41a00000u);   // y scale +20
+        CHECK_EQ(u.reg(REG_A6XX_GRAS_SC_SCREEN_SCISSOR_TL), 0x001c0008u);
+        CHECK_EQ(u.reg(REG_A6XX_GRAS_SC_SCREEN_SCISSOR_TL + 1), 0x003b0017u);
+        CHECK_EQ(u.reg(REG_A6XX_GRAS_SU_CNTL) & A6XX_GRAS_SU_CNTL_FRONT_CW, 0u);
+        CHECK(half.pointCoordTurns);
+        turnRows(half, 64);
+        CHECK(half.viewport.y == back.viewport.y && half.viewport.height == back.viewport.height && half.scissor.y == back.scissor.y &&
+              half.winding == back.winding && !half.pointCoordTurns);
         Draw from3 = d;
         from3.vertexStart = 3;
         Encoded f(r, p, pass, from3);
@@ -1508,7 +1526,7 @@ TEST(the_fake_refuses_a_draw_packet_that_is_not_the_three_word_triangle_form) {
     {
         Twin w;
         w.words[w.e.find(CP_DRAW_INDX_OFFSET) + 1] = drawIndxOffset0(DI_PT_POINTLIST, DI_SRC_SEL_AUTO_INDEX, IGNORE_VISIBILITY);
-        CHECK(has(w.fault(), "a draw of primitive type 9: triangle lists (4) and strips (6) and line lists (2) and strips (3) are what this GPU model runs"));
+        CHECK(has(w.fault(), "a draw of primitive type 9: triangle lists (4), fans (5) and strips (6) and line lists (2), strips (3) and loops (7) are what this GPU model runs"));
     }
     {
         Twin w;
@@ -2480,14 +2498,16 @@ TEST(a_stage_that_wants_private_memory_gets_the_queues) {
     CHECK_EQ(again.perFiber, 1024u);
 }
 
-// Lines: Metal's Line and LineStrip are the hardware's line list and strip, one pixel wide (LINEHALFWIDTH 2 quarters)
+// Lines: Metal's Line and LineStrip are the hardware's line list and strip, one pixel wide (LINEHALFWIDTH 2 quarters);
+// OpenGL's loops and fans are the hardware's too
 TEST(lines_are_drawn_as_the_hardwares_line_list_and_strip) {
     using namespace a6xx;
     Rig r;
     auto t = target(r);
     RenderPass pass;
     pass.color0 = t.get();
-    for (auto [prim, want] : {std::pair<Primitive, uint32_t>{Primitive::kLine, DI_PT_LINELIST}, {Primitive::kLineStrip, DI_PT_LINESTRIP}}) {
+    for (auto [prim, want] : {std::pair<Primitive, uint32_t>{Primitive::kLine, DI_PT_LINELIST}, {Primitive::kLineStrip, DI_PT_LINESTRIP}, {Primitive::kLineLoop, DI_PT_LINELOOP},
+                               {Primitive::kTriangleFan, DI_PT_TRIFAN}}) {
         Draw d = wholeDraw(2);
         d.primitive = prim;
         Encoded e(r, flatProgram(), pass, d);
@@ -5933,6 +5953,14 @@ TEST(a_multisample_texture_is_cleared_whole_and_resolved_to_the_mean) {
     CHECK(memcmp(got, want, 4) == 0);
     if (memcmp(got, want, 4) != 0) std::printf("       resolved to %02x %02x %02x %02x\n", got[0], got[1], got[2], got[3]);
     CHECK(memcmp(got - 4, "\x40\x80\xbf\xff", 4) == 0);
+    // ...and into a texture of the other channel order, the screen's for OpenGL ES: the same colours
+    auto bgra = target(r, 64, 64, kTextureUsageRenderTarget | kTextureUsageRead, PixelFormat::kBGRA8Unorm);
+    cb = r.queue->commandBuffer();
+    CHECK(cb->blit(*ms, 0, render::BlitRect{0, 0, 64, 64}, *bgra, 0, render::BlitRect{0, 0, 64, 64}, false));
+    cb->commit();
+    cb->waitUntilCompleted();
+    CHECK(cb->status() == CommandBuffer::kCompleted);
+    CHECK(memcmp(static_cast<const uint8_t*>(bgra->buffer()->contents()) + 5 * bgra->bytesPerRow() + 2 * 4, "\xbf\x80\x40\xff", 4) == 0);
     // a copy into a multisample texture, and a scaled resolve, are refused
     cb = r.queue->commandBuffer();
     CHECK(!cb->blit(*out, 0, render::BlitRect{0, 0, 64, 64}, *ms, 0, render::BlitRect{0, 0, 64, 64}, false));

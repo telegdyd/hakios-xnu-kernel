@@ -395,7 +395,12 @@ arcturus_engine_program *arcturus_engine_program_new_samples_for_device(arcturus
  * descriptor and sample count come with it. NULL with the reason. */
 arcturus_engine_program *arcturus_engine_program_specialize(arcturus_engine_program *base, const void *fs_bitcode, size_t fs_size,
     const arcturus_engine_constant *fs_constants, unsigned fs_count, unsigned binding, const void *bytes, size_t length);
-/* ...the same, but only the bytes FOLD marks (LENGTH of them, non-zero: known) compiled as their values; the others are
+/* BASE again with its fragment stage compiled for a target of ROWS turned rows (arcturus_engine_render_pass's turned_rows),
+ * the pipeline's state with it; only a program that reads its rows needs one. NULL with the reason. */
+arcturus_engine_program *arcturus_engine_program_turned(arcturus_engine_program *base, const void *fs_bitcode, size_t fs_size,
+    const arcturus_engine_constant *fs_constants, unsigned fs_count, unsigned rows);
+int arcturus_engine_program_reads_rows(const arcturus_engine_program *program);
+/* (arcturus_engine_program_specialize) the same, but only the bytes FOLD marks (LENGTH of them, non-zero: known) compiled as their values; the others are
  * read from the draw's buffer as in BASE. Draws whose buffer holds the same marked bytes may use it, whatever the
  * others hold. FOLD NULL: every byte, as arcturus_engine_program_specialize. */
 arcturus_engine_program *arcturus_engine_program_specialize_part(arcturus_engine_program *base, const void *fs_bitcode, size_t fs_size,
@@ -546,10 +551,15 @@ struct arcturus_engine_render_pass {
 	float alpha_reference;
 	/* the point's coordinate turns with a viewport of negative height (the pass descriptor's pointCoordYFlipEnabled) */
 	int point_coord_turns;
+	/* not 0: the targets' rows, ROWS of them, lie the other way up from the picture the draws are of, as the screen's do
+	 * for OpenGL ES, whose own rows count from the bottom (an attachment's private yInvert: Apple's GPU turns the rows as
+	 * it stores them). This one has the draws turn: viewport, scissor, winding and point coordinate here, and a fragment
+	 * function that reads its position or a derivative by a program of its own (arcturus_engine_program_turned) */
+	unsigned turned_rows;
 };
 
 /* One draw: PROGRAM over VERTEX_COUNT vertices from VERTEX_START, PRIMITIVE an MTLPrimitiveType (Point 0, Line 1,
- * LineStrip 2, Triangle 3, TriangleStrip 4; 3 and 4 are served), INSTANCE_COUNT (1 or more), into PASS's
+ * LineStrip 2, Triangle 3, TriangleStrip 4, OpenGL's LineLoop 5 and TriangleFan 6), INSTANCE_COUNT (1 or more), into PASS's
  * attachment through VIEWPORT and SCISSOR (NULL: the whole attachment), with the two stages' [[buffer(n)]] tables (step
  * one: counts of 0 only). -1 with the reason when the program, the pass and the draw do not fit together; everything
  * stays alive until the command buffer completes. Each call is one complete pass (begin, state, draw, end). */
