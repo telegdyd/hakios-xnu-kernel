@@ -3825,7 +3825,7 @@ int FakeGpu::call(uint32_t request, void* data, size_t size) {
     case kHakiosUserMemory: {
         if (size != sizeof(HakiosUserMemory)) return EINVAL;
         auto* u = static_cast<HakiosUserMemory*>(data);
-        if (u->address % 4096 != 0 || u->size % 4096 != 0 || u->size == 0) return EINVAL;
+        if (u->address % 0x4000 != 0 || u->size % 0x4000 != 0 || u->size == 0) return EINVAL;   // (Darwin's pages, as userBuffer)
         Buffer b{nextIova_, std::vector<uint8_t>(u->size)};
         nextIova_ += (u->size + 0xffff) & ~0xffffull;
         u->handle = nextHandle_++;

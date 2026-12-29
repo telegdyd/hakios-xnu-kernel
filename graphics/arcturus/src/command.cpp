@@ -512,7 +512,7 @@ std::shared_ptr<Buffer> hostBuffer(Gpu& gpu, void* address, uint64_t length, std
     std::unique_ptr<Bo> bo = gpu.hostBo(address, length, &error);
     if (bo == nullptr) {
         *why = "the driver gave no buffer for " + std::to_string(length) + " bytes of the caller's own: " +
-               (error == EINVAL ? std::string("not whole pages") : std::string(strerror(error)));
+               (error == EINVAL ? std::string("not multiples of 4096") : std::string(strerror(error)));
         return nullptr;
     }
     auto b = std::make_shared<Buffer>(std::move(bo), length);

@@ -132,19 +132,20 @@ TEST(a_command_buffer_longer_than_one_indirect_buffer_runs_whole) {
 }
 
 TEST(a_callers_own_memory_is_read_and_written_in_place) {
-    alignas(4096) static uint8_t mine[3 * 4096];
+    alignas(0x4000) static uint8_t mine[0x4000];      // (one page of a program's; the buffer is its first three quarters)
+    const size_t kMine = 3 * 4096;
     Rig r;
     std::string why;
     std::atomic<int> gone{0};
-    CHECK(hostBuffer(*r.gpu, mine + 16, 4096, [&] { gone++; }, &why) == nullptr);   // not from a page's start
-    CHECK(hostBuffer(*r.gpu, mine, 4000, [&] { gone++; }, &why) == nullptr);        // not whole pages
+    CHECK(hostBuffer(*r.gpu, mine + 16, 4096, [&] { gone++; }, &why) == nullptr);   // not from a multiple of 4096
+    CHECK(hostBuffer(*r.gpu, mine, 4000, [&] { gone++; }, &why) == nullptr);        // not a multiple of 4096
     CHECK_EQ(gone.load(), 0);
-    auto h = hostBuffer(*r.gpu, mine, sizeof(mine), [&] { gone++; }, &why);
-    auto b = buffer(r, sizeof(mine));
+    auto h = hostBuffer(*r.gpu, mine, kMine, [&] { gone++; }, &why);
+    auto b = buffer(r, kMine);
     CHECK(h != nullptr);
     CHECK(h->contents() == mine);
     // what the caller writes after the buffer was made is what the GPU reads...
-    for (size_t i = 0; i < sizeof(mine); i++) mine[i] = uint8_t(i * 7);
+    for (size_t i = 0; i < kMine; i++) mine[i] = uint8_t(i * 7);
     auto cb = r.queue->commandBuffer();
     CHECK(cb->copy(*h, 0, *b, 4096, 4096));
     CHECK(cb->fill(*h, 8192, 4096, 0x5a));
@@ -156,10 +157,42 @@ TEST(a_callers_own_memory_is_read_and_written_in_place) {
     CHECK(memcmp(static_cast<uint8_t*>(b->contents()) + 4096, mine, 4096) == 0);
     // ...and what the GPU writes is in the caller's memory
     bool filled = true;
-    for (size_t i = 8192; i < sizeof(mine); i++) filled = filled && mine[i] == 0x5a;
+    for (size_t i = 8192; i < kMine; i++) filled = filled && mine[i] == 0x5a;
     CHECK(filled && mine[8191] == uint8_t(8191 * 7));
     cb.reset();
     CHECK_EQ(gone.load(), 1);
+}
+
+// Espresso's buffers: 4096 bytes and their multiples, from anywhere in a 16 KB page. Only those bytes are the buffer's, and
+// what lies beside them in the page is left alone.
+TEST(host_memory_inside_a_page_is_shared) {
+    alignas(0x4000) static uint8_t page[2 * 0x4000];
+    Rig r;
+    std::string why;
+    for (auto [at, length] : {std::pair<size_t, size_t>{0, 4096}, {3 * 4096, 4096}, {2 * 4096, 4 * 4096}}) {
+        memset(page, 0x11, sizeof(page));
+        auto h = hostBuffer(*r.gpu, page + at, length, nullptr, &why);
+        CHECK(h != nullptr);
+        CHECK(h->contents() == page + at);
+        CHECK_EQ(h->length(), uint64_t(length));
+        CHECK_EQ(h->gpuAddress() % 0x4000, uint64_t(at));
+        auto b = buffer(r, length);
+        memset(page + at, 0x22, length);
+        auto cb = r.queue->commandBuffer();
+        CHECK(cb->copy(*h, 0, *b, 0, length));
+        CHECK(cb->fill(*h, 0, length, 0x5a));
+        cb->commit();
+        cb->waitUntilCompleted();
+        bool read = true, written = true, beside = true;
+        for (size_t i = 0; i < length; i++) read = read && static_cast<uint8_t*>(b->contents())[i] == 0x22;
+        for (size_t i = 0; i < sizeof(page); i++) {
+            if (i >= at && i < at + length) written = written && page[i] == 0x5a;
+            else beside = beside && page[i] == 0x11;
+        }
+        CHECK(read);
+        CHECK(written);
+        CHECK(beside);
+    }
 }
 
 TEST(copy_then_fill_in_one_buffer_keeps_order) {

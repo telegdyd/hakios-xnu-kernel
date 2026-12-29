@@ -83,7 +83,7 @@ arcturus_engine_buffer *arcturus_engine_buffer_new_as_is(arcturus_engine_device 
 /* -newBufferWithIOSurface: -- a buffer that is IOSurface SURFACE_ID's memory, every plane of it (the kernel's surface buffer,
  * as arcturus_engine_texture_new_iosurface has it). NULL with the reason. */
 arcturus_engine_buffer *arcturus_engine_buffer_new_iosurface(arcturus_engine_device *device, unsigned surface_id);
-/* -newBufferWithBytesNoCopy: -- LENGTH bytes of the caller's own memory at ADDRESS (whole pages from a page's start), read and
+/* -newBufferWithBytesNoCopy: -- LENGTH bytes of the caller's own memory at ADDRESS (both multiples of 4096), read and
  * written by the GPU where they are. GONE, unless NULL, is called with CONTEXT once nothing uses them, the GPU included, on any
  * thread. NULL with the reason, and GONE not called. */
 arcturus_engine_buffer *arcturus_engine_buffer_new_host(arcturus_engine_device *device, void *address, uint64_t length,

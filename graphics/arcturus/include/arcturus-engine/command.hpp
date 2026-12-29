@@ -89,9 +89,9 @@ private:
     std::function<void()> gone_;
 };
 
-// LENGTH bytes of the caller's own memory at ADDRESS, whole pages from a page's start, as a buffer the GPU reads and
-// writes in place (Metal's -newBufferWithBytesNoCopy:). GONE is called once nothing uses it any more, the GPU included;
-// not when nullptr is returned.
+// LENGTH bytes of the caller's own memory at ADDRESS, both multiples of 4096, as a buffer the GPU reads and writes in place
+// (Metal's -newBufferWithBytesNoCopy:). GONE is called once nothing uses it any more, the GPU included; not when nullptr is
+// returned.
 std::shared_ptr<Buffer> hostBuffer(Gpu& gpu, void* address, uint64_t length, std::function<void()> gone, std::string* why);
 // a texture's memory: what is in it is undefined, as Metal has it (a buffer the Gpu kept may be given again as it was)
 std::shared_ptr<Buffer> newBuffer(Gpu& gpu, uint64_t length, std::string* why, uint64_t minBacking = 0);

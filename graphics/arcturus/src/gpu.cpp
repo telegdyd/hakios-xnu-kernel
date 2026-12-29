@@ -199,7 +199,13 @@ std::unique_ptr<Bo> Gpu::surfaceBo(uint32_t surfaceId, SurfaceInfo* out, int* er
 }
 
 std::unique_ptr<Bo> Gpu::hostBo(void* address, uint64_t size, int* error) {
-    HakiosUserMemory u{uint64_t(uintptr_t(address)), size, 0, 0};
+    // the kernel wires whole pages of the program (kPage): those the bytes lie in, and the buffer starts INTO them
+    const uint64_t into = uint64_t(uintptr_t(address)) & (kPage - 1);
+    if (uint64_t(uintptr_t(address)) % kHostUnit != 0 || size % kHostUnit != 0 || size == 0) {
+        *error = EINVAL;
+        return nullptr;
+    }
+    HakiosUserMemory u{uint64_t(uintptr_t(address)) - into, (into + size + kPage - 1) & ~(kPage - 1), 0, 0};
     if ((*error = t_->call(kHakiosUserMemory, &u, sizeof(u))) != 0) {
         return nullptr;
     }
@@ -211,7 +217,7 @@ std::unique_ptr<Bo> Gpu::hostBo(void* address, uint64_t size, int* error) {
         t_->call(kGemClose, &c, sizeof(c));
         return nullptr;
     }
-    std::unique_ptr<Bo> bo(new Bo(*this, u.handle, size, info.value, address));
+    std::unique_ptr<Bo> bo(new Bo(*this, u.handle, size, info.value + into, address));
     bo->host_ = true;
     return bo;
 }

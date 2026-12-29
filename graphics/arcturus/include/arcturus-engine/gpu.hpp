@@ -232,9 +232,11 @@ public:
     // (command.cpp: surfaceBuffer). nullptr with *error: ENOENT no such surface, ENOTSUP a surface around a program's
     // own memory, ENOMEM.
     std::unique_ptr<Bo> surfaceBo(uint32_t surfaceId, SurfaceInfo* info, int* error);
-    // SIZE bytes of the caller's own memory at ADDRESS (both whole pages) as a buffer: the same bytes, wired while the Bo
-    // lives. The kernel pushes them out of the cache with every submission that names them; what the GPU writes is for the
-    // processor after seenByProcessor(). nullptr with *error (EINVAL: not whole pages, ENOMEM, EIO: cannot be wired).
+    // SIZE bytes of the caller's own memory at ADDRESS (both multiples of kHostUnit) as a buffer: the same bytes, wired while
+    // the Bo lives with the rest of the 16 KB pages they lie in. The kernel pushes them out of the cache with every
+    // submission that names them; what the GPU writes is for the processor after seenByProcessor(). nullptr with *error
+    // (EINVAL: no such multiples, ENOMEM, EIO: cannot be wired).
+    static constexpr uint64_t kHostUnit = 4096;
     std::unique_ptr<Bo> hostBo(void* address, uint64_t size, int* error);
     // the last submission of any program that wrote the surface's pixels: 0 for none, or where the driver cannot say
     uint32_t surfaceWritten(uint32_t surfaceId);

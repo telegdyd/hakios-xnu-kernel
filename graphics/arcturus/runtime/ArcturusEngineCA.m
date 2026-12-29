@@ -4296,15 +4296,14 @@ hm_no_copy_gone(void *context)
 
 /* An application's own pages, wired and read and written by the GPU where they are (BoardGPU.cpp, userBuffer): Espresso's
  * networks give their inputs and take their results through such buffers, and with a copy in place of the sharing every
- * network came out as zeros. Bytes that are no whole pages (Metal asks for them, and QuartzCore's
+ * network came out as zeros. Espresso's are multiples of 4096 bytes, not of a program's 16 KB page: a small result is 4096
+ * bytes, and routined's visit network, whose answer that is, gave zeros until these were shared too. Other bytes (QuartzCore's
  * CA::OGL::MetalContext::copy_image_to_texture hands an image as it lies) are copied into GPU memory as the buffer is made:
  * enough for a caller that wrote them before and reads nothing back. */
 - (id)newBufferWithBytesNoCopy:(void *)bytes length:(NSUInteger)length options:(MTLResourceOptions)options
 		   deallocator:(void (^)(void *, NSUInteger))deallocator
 {
-	const NSUInteger page = (NSUInteger)getpagesize();
-
-	if (bytes != NULL && length != 0 && ((uintptr_t)bytes | length) % page == 0) {
+	if (bytes != NULL && length != 0 && ((uintptr_t)bytes | length) % 4096 == 0) {
 		struct hm_no_copy *n = NULL;
 
 		if (deallocator != nil && (n = calloc(1, sizeof(*n))) != NULL) {
@@ -4327,7 +4326,7 @@ hm_no_copy_gone(void *context)
 	}
 	ArcturusBuffer *buffer = [self newBufferWithBytes:bytes length:length options:options];
 
-	HM_ONCE("a no-copy buffer was asked for of bytes that are no whole pages; they are copied into GPU memory, so neither "
+	HM_ONCE("a no-copy buffer was asked for of bytes that are no multiples of 4096; they are copied into GPU memory, so neither "
 		"side sees the other's later writes\n");
 	if (buffer != nil && deallocator != nil) {
 		[buffer hakiosSetDeallocator:deallocator bytes:bytes length:length];
