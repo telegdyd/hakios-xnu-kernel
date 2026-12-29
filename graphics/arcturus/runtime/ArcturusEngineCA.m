@@ -10525,9 +10525,9 @@ hm_note_handler(const char *kind, id handler)
  * surface's last submission (MiniIOSurfaceDrawn), a processor by the surface's lock.
  *
  * It was presented when the buffer had COMPLETED before, from the time when "scheduled" was said before the kernel had
- * the work (-waitUntilScheduled) and a picture was shown half resolved. That was as late as the GPU was done: a game at 60
- * pictures a second had each one some 2 ms after the refresh it was for, and the window server took it at the next refresh
- * or the one after it, by turns: pictures that stood for one, two and three refreshes of the 120 Hz panel.
+ * the work (-waitUntilScheduled) and a picture was shown half resolved. That was as uneven as the GPU was done: a game's
+ * presents, 16.7 ms apart, came 10 to 22 ms apart (now 15.5 to 18), and its pictures stood for one, two and three
+ * refreshes of the 120 Hz panel.
  */
 - (void)hakiosPresent:(id)drawable by:(void (^)(id<MTLDrawable> drawable))present
 {
