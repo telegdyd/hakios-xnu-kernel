@@ -673,6 +673,7 @@ static struct gov_group {
 	uint64_t row_since;             /* ... counted up to here */
 	_Atomic uint32_t held;          /* 1: its row is being set (gov_hold()) */
 	uint32_t memory_khz, memory_most, memory_downs; /* gov_memory_look() */
+	uint32_t held_row;              /* what threads that are no frame's asked for in the last two looks */
 	/* gov_by_app (below) */
 	uint32_t gives[GOV_ROWS];       /* what a core gives at each row, of APP_LOAD_FULL */
 	uint8_t row_of[GOV_STEPS + 1];  /* the lowest row that gives so many GOV_STEPS'ths of it */
@@ -889,6 +890,7 @@ gov_app_look(struct gov_group *g, bool onset)
 	const uint32_t asked = os_atomic_xchg(&g->asked, 0, relaxed);
 	uint32_t most = MAX(MAX(asked, g->asked_before), gov_app_running(g)), row = most != 0 ? most - 1 : 0;
 
+	g->held_row = MAX(asked, g->asked_before) != 0 ? MAX(asked, g->asked_before) - 1 : 0;
 	g->asked_before = asked;
 	if (onset && (int)(g - gov) != gov_small_group) {
 		row = MAX(row, g->hint_row);
@@ -1144,23 +1146,34 @@ static uint64_t gov_frames_slow;                /* late, and at the top speed it
 static struct hakios_app_load_work gov_frame_did, gov_frame_most;
 static uint64_t gov_frame_began;                /* mach_absolute_time() at the start of the last one */
 static uint32_t gov_frame_pace;                 /* the most the last ones asked for, an eighth less with each: the memory's (gov_memory_khz()) */
+static uint32_t gov_memory_top;                 /* gov_memory_may_top() */
 static uint32_t gov_frame_asks;                 /* and the speed the last one asked for, of APP_LOAD_FULL */
 
-/* a typical frame: an eighth of the way to each one; a heavy one: up at once, and an eighth of the way down with each lighter one */
+/*
+ * A typical frame: an eighth of the way to each one. A heavy one: up at once, and down by a 128th of the way with each lighter one: half of
+ * it in 0.7 s at 120 a second. A film of 30 pictures a second has work in every fourth frame, 4 ms, and 0.3 in the three between; forgotten by
+ * an eighth with each of those, every fifth to eighth of all frames was late for it.
+ */
 static inline uint64_t
 gov_frame_typical(uint64_t was, uint64_t is)
 {
 	return was == 0 ? is : is >= was ? was + (is - was) / 8 : was - (was - is) / 8;
 }
 
-static uint32_t gov_heavy_frames = 8;
+static uint32_t gov_heavy_frames = 128;
 SYSCTL_UINT(_kern_hakios, OID_AUTO, gov_heavy_frames, CTLFLAG_RW | CTLFLAG_LOCKED, &gov_heavy_frames, 0,
     "with gov_by_app: a heavy frame is forgotten by one part in so many with each lighter one");
 
 static inline uint64_t
+gov_frame_most_of(uint64_t was, uint64_t is, uint32_t frames)
+{
+	return is >= was ? is : was - (was - is) / MAX(frames, 1u);
+}
+
+static inline uint64_t
 gov_frame_heavy(uint64_t was, uint64_t is)
 {
-	return is >= was ? is : was - (was - is) / MAX(gov_heavy_frames, 1u);
+	return gov_frame_most_of(was, is, gov_heavy_frames);
 }
 
 /* the last frames, one by one (kern.hakios.frame_list): in us the time each had, its plan, what it took, its work, stalls and waiting; the speed
@@ -1255,7 +1268,7 @@ gov_frame_work(perfcontrol_state_t state, perfcontrol_work_interval_instance_t f
 		/* (a millisecond at least: begun with less, that was not the work's) */
 		gov_frame_asks = known ? gov_frame_speed(MAX(frame->deadline - now, gov_hint_span / GOV_HINT_MS), &plan) : 0;
 		planned = plan;
-		gov_frame_pace = (uint32_t)gov_frame_heavy(gov_frame_pace, gov_frame_asks);
+		gov_frame_pace = (uint32_t)gov_frame_most_of(gov_frame_pace, gov_frame_asks, gov_memory_top == 2 ? 8 : gov_heavy_frames);
 		os_atomic_store(&gov_frame_began, now, relaxed);
 		before = hakios_app_load_frame(state, true, gov_frame_asks, known ? now + plan : 0);
 		gov_frame_rows();
@@ -1309,14 +1322,13 @@ gov_frame_work(perfcontrol_state_t state, perfcontrol_work_interval_instance_t f
  * first moment. A thread or a frame that runs at the core's top for a millisecond or two does not wait for the memory's last third: a
  * film's late frames alone held it there 80 % of the time, at 4 % more from the battery.
  */
-static uint32_t gov_memory_top;
 SYSCTL_UINT(_kern_hakios, OID_AUTO, gov_memory_top, CTLFLAG_RW | CTLFLAG_LOCKED, &gov_memory_top, 0,
-    "with gov_by_app: 1: the memory's top speed for anything at the cores' top; 0: for what is heavy over time");
+    "with gov_by_app: 1: the memory's top speed for anything at the cores' top; 0: for what is heavy over time; 2: nor any more for a late frame");
 
 static bool
 gov_memory_may_top(const struct gov_group *g, uint64_t now)
 {
-	if (gov_memory_top != 0 || gov_touch_begins(now)) {
+	if (gov_memory_top == 1 || gov_touch_begins(now)) {
 		return true;
 	}
 	for (uint32_t cpu = 0; cpu < 32; cpu++) {
@@ -1339,6 +1351,10 @@ gov_memory_khz(uint32_t d)
 		/* (at the looks it would be at the frames' speed by chance: with it low as one began, a film's took a fifth longer) */
 		const uint64_t began = os_atomic_load(&gov_frame_began, relaxed), now = mach_absolute_time();
 
+		/* (2: nor does a frame that is late, at the core's top for what is left of it: what the other threads want, and the frames' plans) */
+		if (gov_memory_top == 2 && (int)d != gov_small_group && !gov_touch_begins(now)) {
+			khz = g->khz[MIN(g->held_row, g->cap_row)];
+		}
 		if ((int)d != gov_small_group && !gov_memory_may_top(g, now)) {
 			khz = MIN(khz, GOV_FRAME_MEMORY_KHZ);
 		}

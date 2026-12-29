@@ -927,6 +927,32 @@ by_app_frames_that_wait(void)
 	frame_done(7);
 }
 
+/* a film of 30 pictures a second on a panel of 120: 4 ms of work in every fourth frame, next to none in the others */
+static void
+by_app_film(void)
+{
+	uint64_t plan;
+	uint32_t need;
+
+	by_app();
+	for (int i = 0; i < 200; i++) {
+		const bool picture = i % 4 == 3;
+
+		a_frame(7, 6, 0);
+		plan = frame_until - (test_clock - NSEC_PER_MSEC);
+		need = frame_need;
+		/* (what it does in its plan, and at the top until its time is up) */
+		if (i > 4 && picture) {
+			CHECK((need * plan >> 20) + 6 * NSEC_PER_MSEC - plan >= 39 * NSEC_PER_MSEC / 10, "picture %d in time: %u for %llu us", i / 4, need,
+			    (unsigned long long)plan / NSEC_PER_USEC);
+		} else if (i > 4) {
+			CHECK(need < APP_LOAD_FULL / 2, "a light one is not hurried: %u", need);
+		}
+		frame_work += (picture ? 40 : 3) * (NSEC_PER_MSEC / 10) * APP_LOAD_FULL;
+		frame_done(7);
+	}
+}
+
 /* the plan is a typical frame's, and leaves a heavy one the time it needs: each at the top from the plan's end on is in time */
 static void
 by_app_heavy_frames(void)
@@ -939,10 +965,10 @@ by_app_heavy_frames(void)
 		a_frame(7, 8, i == 38 ? 5 : 2);
 		frame_done(7);
 	}
-	/* (one of 5 and one of 2 after it: typical 2.33, heavy 4.625) */
+	/* (one of 5 and one of 2 after it: typical 2.33, heavy 4.98) */
 	a_frame(7, 8, 2);
 	plan = frame_until - (test_clock - NSEC_PER_MSEC);
-	CHECK(NEAR(plan, 5705 * NSEC_PER_USEC, 150 * NSEC_PER_USEC), "the heavy one's 2.3 ms more are left: %llu us", (unsigned long long)plan / NSEC_PER_USEC);
+	CHECK(NEAR(plan, 5351 * NSEC_PER_USEC, 50 * NSEC_PER_USEC), "the heavy one's 2.6 ms more are left: %llu us", (unsigned long long)plan / NSEC_PER_USEC);
 	CHECK(frame_need < APP_LOAD_FULL / 100 * 45, "and the speed is a typical one's: %u of 1000", (unsigned)(frame_need * 1000ull >> 20));
 	frame_done(7);
 	for (uint32_t left = 1; left <= 33; left++) {
@@ -1381,7 +1407,7 @@ main(int argc, char **argv)
 		{ "by_app_rows", by_app_rows }, { "by_app_up_and_down", by_app_up_and_down }, { "by_app_under_the_cap", by_app_under_the_cap },
 		{ "by_app_touched", by_app_touched }, { "by_app_frames", by_app_frames },
 		{ "by_app_frames_and_others", by_app_frames_and_others }, { "late_for_the_speed", late_for_the_speed }, { "by_app_frames_that_wait", by_app_frames_that_wait }, { "by_app_frames_of_apps", by_app_frames_of_apps },
-		{ "by_app_heavy_frames", by_app_heavy_frames }, { "by_app_memory", by_app_memory },
+		{ "by_app_heavy_frames", by_app_heavy_frames }, { "by_app_film", by_app_film }, { "by_app_memory", by_app_memory },
 		{ "by_app_memory_holds", by_app_memory_holds }, { "by_app_on_and_off", by_app_on_and_off },
 		{ "by_app_no_ask_is_lost", by_app_no_ask_is_lost }, { "rows_are_timed", rows_are_timed },
 		{ "governor_quiesced", governor_quiesced }, { "governor_leaves_a_shared_group", governor_leaves_a_shared_group },
