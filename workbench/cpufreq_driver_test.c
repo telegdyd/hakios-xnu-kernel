@@ -849,6 +849,31 @@ by_app_frames(void)
 	}
 }
 
+/* an app's own frame (UIKit tells of them) in the middle of the window server's changes nothing of that */
+static void
+by_app_frames_of_apps(void)
+{
+	struct perfcontrol_work_interval_instance theirs = { .ctl = WORK_INTERVAL_START, .create_flags = WORK_INTERVAL_TYPE_CA_CLIENT,
+		.instance_id = 7777 };
+	struct hakios_app_load_work typical;
+	uint32_t need;
+
+	by_app();
+	a_frame(7, 8, 2);
+	frame_done(7);
+	a_frame(7, 8, 2);
+	need = frame_need;
+	typical = gov_frame_did;
+	theirs.deadline = test_clock + NSEC_PER_MSEC;
+	frames_told(NULL, &theirs);
+	CHECK(frame_open && frame_need == need, "the window server's is as it was: %u, %u", frame_need, need);
+	theirs.ctl = WORK_INTERVAL_FINISH;
+	frames_told(NULL, &theirs);
+	CHECK(frame_open && gov_frame_did.did == typical.did, "theirs is done, not that");
+	frame_done(7);
+	CHECK(!frame_open && gov_frames_apps == 1, "that is told as it ends; theirs: %llu", (unsigned long long)gov_frames_apps);
+}
+
 /* what a frame waits for the memory takes from its time, and is no work; believed for half of its time at most */
 static void
 by_app_frames_that_wait(void)
@@ -1311,7 +1336,7 @@ main(int argc, char **argv)
 		{ "governor_goes_by_the_frames", governor_goes_by_the_frames },
 		{ "by_app_rows", by_app_rows }, { "by_app_up_and_down", by_app_up_and_down }, { "by_app_under_the_cap", by_app_under_the_cap },
 		{ "by_app_touched", by_app_touched }, { "by_app_frames", by_app_frames },
-		{ "by_app_frames_and_others", by_app_frames_and_others }, { "by_app_frames_that_wait", by_app_frames_that_wait },
+		{ "by_app_frames_and_others", by_app_frames_and_others }, { "by_app_frames_that_wait", by_app_frames_that_wait }, { "by_app_frames_of_apps", by_app_frames_of_apps },
 		{ "by_app_heavy_frames", by_app_heavy_frames }, { "by_app_memory", by_app_memory },
 		{ "by_app_memory_holds", by_app_memory_holds }, { "by_app_on_and_off", by_app_on_and_off },
 		{ "by_app_no_ask_is_lost", by_app_no_ask_is_lost }, { "rows_are_timed", rows_are_timed },
