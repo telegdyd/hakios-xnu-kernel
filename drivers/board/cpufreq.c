@@ -761,7 +761,9 @@ gov_set(struct gov_group *g, uint32_t row)
  * The clocks by what runs (gov_by_app=1, boot-arg and sysctl kern.hakios.gov_by_app), in place of the rules above that go by what
  * the screen does. Each thread that gets a core asks for the speed it needs there (board/app_load.c, "What a thread asks for"), and
  * its group of cores has it from that switch on. Down it goes at the looks, to the most that was asked for in the last one or two of
- * them or is asked for by what runs now: at 120 frames a second it stays at what a frame needs, at 30 it rests in between.
+ * them or is asked for by what runs now. The window server's drawing thread tells its frames: each has the speed that its own time
+ * left asks for, from its beginning on, and down it goes there as well (gov_app_settle()). A film's frames begin 8 ms before their
+ * time is up and 3 ms before it by turns: with the most of them kept for all, the fastest core stood at its top.
  *
  * What nobody has asked for yet is the work a finger starts: for the first GOV_ONSET_MS of a touch the fast cores have
  * gov_hint_pct of their top speed, as before; after that the apps have been seen at it. With the display off it is the old rule.
@@ -822,8 +824,36 @@ gov_app_raise(struct gov_group *g, uint32_t row)
 	gov_let_go(g, interrupts);
 }
 
+/* a finger has landed just now */
+static bool
+gov_touch_begins(uint64_t now)
+{
+	const uint64_t touch = os_atomic_load(&gov_touch_at, relaxed);
+
+	return touch != 0 && now - touch < gov_hint_span && now - os_atomic_load(&gov_touch_began, relaxed) < gov_onset_span;
+}
+
+/* down to what is asked for now, or was in the last one or two looks (held) */
+static void
+gov_app_settle(struct gov_group *g)
+{
+	const uint32_t held = MAX(os_atomic_load(&g->asked, relaxed), os_atomic_load(&g->asked_before, relaxed));
+	const boolean_t interrupts = gov_hold(g);
+	const uint32_t most = MAX(MAX(held, gov_app_running(g)), 1);
+
+	if (most - 1 < g->row) {
+		gov_set_held(g, most - 1);
+	}
+	gov_let_go(g, interrupts);
+	/* (as at a look) */
+	os_atomic_thread_fence(seq_cst);
+	if (gov_app_running(g) > g->row + 1) {
+		gov_app_raise(g, gov_app_running(g) - 1);
+	}
+}
+
 uint32_t
-hakios_cpufreq_ask(uint32_t group, uint32_t cpu, uint32_t asks)
+hakios_cpufreq_ask(uint32_t group, uint32_t cpu, uint32_t asks, int how)
 {
 	struct gov_group *g = &gov[MIN(group, CPUFREQ_GROUPS - 1)];
 	uint32_t row;
@@ -837,13 +867,16 @@ hakios_cpufreq_ask(uint32_t group, uint32_t cpu, uint32_t asks)
 	}
 	row = gov_app_row(g, asks);
 	os_atomic_store(&gov_cpu_asks[cpu], row + 1, relaxed);
-	if (row + 1 > os_atomic_load(&g->asked, relaxed)) {
+	if (how == APP_LOAD_ASK_HELD && row + 1 > os_atomic_load(&g->asked, relaxed)) {
 		os_atomic_max(&g->asked, row + 1, relaxed);
 	}
 	/* (a look that lowers it at this moment looks at the line above again after it has: one of the two sees the other's) */
 	os_atomic_thread_fence(seq_cst);
 	if (gov_app_live && row > os_atomic_load(&g->row, relaxed)) {
 		gov_app_raise(g, row);
+	} else if (how == APP_LOAD_ASK_FRAME && gov_app_live && row < os_atomic_load(&g->row, relaxed) &&
+	    !gov_touch_begins(mach_absolute_time())) {
+		gov_app_settle(g);
 	}
 	return g->gives[row];
 }
@@ -1104,7 +1137,8 @@ hakios_cpufreq_frame_shown(uint32_t gap_us, uint32_t period_us)
 static uint32_t gov_frame_need;                 /* the speed the frames need, in thousandths of the top */
 static uint64_t gov_frame_open;                 /* mach_absolute_time() at the start of the frame being worked on (0: none) */
 static uint64_t gov_frames, gov_frames_late, gov_frame_us, gov_frame_wait_us, gov_frame_had_us;
-static uint32_t gov_frame_asks;                 /* the same for gov_by_app, from the work itself: of APP_LOAD_FULL */
+static uint64_t gov_frame_did;                  /* for gov_by_app: a frame's work lately, in ticks x capacity (board/app_load.c) */
+static uint32_t gov_frame_asks;                 /* and the speed the last one asked for, of APP_LOAD_FULL */
 
 /* the row of G a frame's work has: its load's and no less than the frames' need while one is worked on */
 static uint32_t
@@ -1150,6 +1184,12 @@ gov_frame_work(perfcontrol_state_t state, perfcontrol_work_interval_instance_t f
 		began = now;
 		ran = runs;
 		os_atomic_store(&gov_frame_open, now, relaxed);
+		gov_frame_asks = 0;
+		if (frame->deadline > now) {
+			/* (done after GOV_FRAME_AIM of the time it has, a millisecond at least) */
+			gov_frame_asks = (uint32_t)MIN(gov_frame_did * 100 / (MAX(frame->deadline - now, gov_hint_span / GOV_HINT_MS) *
+			    GOV_FRAME_AIM), APP_LOAD_FULL);
+		}
 		did = hakios_app_load_frame(state, true, gov_frame_asks);
 		gov_frame_rows();
 	}
@@ -1175,14 +1215,9 @@ gov_frame_work(perfcontrol_state_t state, perfcontrol_work_interval_instance_t f
 			os_atomic_store(&gov_frame_need, need >= was ? need : was - (was - need + 7) / 8, relaxed);
 		}
 	}
-	did = hakios_app_load_frame(state, false, gov_frame_asks) - did;
-	if (frame->deadline > began) {
-		/* (GOV_FRAME_AIM of its time, a millisecond at least, and an eighth of the way down a frame, as above) */
-		const uint64_t time = MAX(frame->deadline - began, gov_hint_span / GOV_HINT_MS);
-		const uint32_t need = (uint32_t)MIN(did * 100 / (time * GOV_FRAME_AIM), APP_LOAD_FULL);
-
-		gov_frame_asks = need >= gov_frame_asks ? need : gov_frame_asks - (gov_frame_asks - need + 7) / 8;
-	}
+	did = hakios_app_load_frame(state, false, 0) - did;
+	/* (up with a heavier frame at once, an eighth of the way down with each lighter one, as above) */
+	gov_frame_did = did >= gov_frame_did ? did : gov_frame_did - (gov_frame_did - did + 7) / 8;
 	os_atomic_store(&gov_frame_open, 0, relaxed);
 	gov_frame_rows();
 	if (frame->deadline != 0) {
@@ -1243,8 +1278,7 @@ gov_look(const uint32_t *busy)
 
 	const uint32_t between = os_atomic_load(&gov_frame_need, relaxed) * MIN(gov_between_pct, 100u) / 100;
 
-	const uint64_t began = os_atomic_load(&gov_touch_began, relaxed);
-	const bool onset = touching && now - began < gov_onset_span;
+	const bool onset = gov_touch_begins(now);
 
 	gov_hinted += moving;
 	lck_mtx_lock(&cpufreq_lock);

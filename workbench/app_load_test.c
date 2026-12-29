@@ -68,14 +68,15 @@ static struct group apps_of[4] = { { 11, "com.apple.backboardd", { NULL } }, { 1
 static struct thread *on[8];                    /* what runs on each processor; NULL: idle */
 
 /* the clocks' side (board/cpufreq.c): what each processor asked for last; a row gives as much, the group's top at most */
-static struct { uint32_t group, asks; unsigned times; } asked[8];
+static struct { uint32_t group, asks; int how; unsigned times; } asked[8];
 uint32_t
-hakios_cpufreq_ask(uint32_t group, uint32_t cpu, uint32_t asks)
+hakios_cpufreq_ask(uint32_t group, uint32_t cpu, uint32_t asks, int how)
 {
 	const uint32_t top = group == 0 ? 268000 : group == 1 ? 825000 : APP_LOAD_FULL;
 
 	asked[cpu].group = group;
 	asked[cpu].asks = asks;
+	asked[cpu].how = how;
 	asked[cpu].times++;
 	return asks < top ? asks : top;
 }
@@ -624,6 +625,7 @@ asks_again(void)
 
 	phone();
 	hakios_app_load_ask(true);
+	gov_again_us = 4000;
 	t = thread(0, &apps_of[1]);
 	works(7, t, 1, 8, 20);
 	run(7, t, 0);
@@ -655,6 +657,7 @@ one_timer_for_many(void)
 
 	phone();
 	hakios_app_load_ask(true);
+	gov_again_us = 4000;
 	a = thread(0, &apps_of[1]);
 	b = thread(1, &apps_of[2]);
 	for (int i = 0; i < 100; i++) {
@@ -720,7 +723,7 @@ frames_have_their_own(void)
 	run(7, draws, 0);
 	later(MS);
 	before = hakios_app_load_frame(draws->state, true, APP_LOAD_FULL / 3);
-	CHECK(asked[7].asks == APP_LOAD_FULL / 3, "at a frame's work: %u", asked[7].asks);
+	CHECK(asked[7].asks == APP_LOAD_FULL / 3 && asked[7].how == APP_LOAD_ASK_FRAME, "at a frame's work: %u", asked[7].asks);
 	later(2 * MS);
 	hakios_app_load_speed(2, tops[2] / 2);
 	later(2 * MS);
@@ -730,11 +733,22 @@ frames_have_their_own(void)
 	CHECK(asked[5].asks == 1, "another thread of the window server's: %u", asked[5].asks);
 	run(5, NULL, 0);
 	run(7, draws, 0);
-	CHECK(asked[7].asks == APP_LOAD_FULL / 3, "back at it: %u", asked[7].asks);
+	CHECK(asked[7].asks == APP_LOAD_FULL / 3 && asked[7].how == APP_LOAD_ASK_LOOSE, "back at it: %u", asked[7].asks);
 	work = hakios_app_load_frame(draws->state, false, APP_LOAD_FULL / 4) - before;
 	CHECK(NEAR(work, 3ull * MS * APP_LOAD_FULL, 3ull * MS * APP_LOAD_FULL / 1000), "2 ms at the top and 2 at half of it: %llu ms",
 	    (unsigned long long)(work / MS >> 20));
-	CHECK(asked[7].asks > APP_LOAD_FULL / 3, "done: its load's: %u", asked[7].asks);
+	CHECK(asked[7].asks > APP_LOAD_FULL / 3 && asked[7].how == APP_LOAD_ASK_LOOSE, "done: its load's: %u", asked[7].asks);
+	run(7, NULL, 0);
+	run(7, draws, 0);
+	CHECK(asked[7].how == APP_LOAD_ASK_LOOSE, "and nothing of it is held for others");
+	gov_again_us = 1000;
+	(void)hakios_app_load_frame(draws->state, true, APP_LOAD_FULL / 4);
+	later(MS + MS / 2);
+	CHECK(asked[7].asks > APP_LOAD_FULL / 4 && asked[7].how == APP_LOAD_ASK_LOOSE, "nor when it takes longer: %u", asked[7].asks);
+	(void)hakios_app_load_frame(draws->state, true, 0);
+	CHECK(asked[7].asks > APP_LOAD_FULL / 4 && asked[7].how == APP_LOAD_ASK_LOOSE, "a frame of which nothing is known: %u", asked[7].asks);
+	run(5, other, 0);
+	CHECK(asked[5].how == APP_LOAD_ASK_HELD, "another thread's is");
 	CHECK(interrupts, "interrupts left off");
 }
 

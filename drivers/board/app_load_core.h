@@ -21,13 +21,16 @@
 #define APP_LOAD_HALF_MS        8
 #define APP_LOAD_PEAK_HALF_MS   64
 
+/* a thread never told of a frame; it has, and is between two; it is at one */
+enum { APP_LOAD_FRAME_NONE, APP_LOAD_FRAME_TOLD, APP_LOAD_FRAME_OPEN };
+
 /* what is kept for each thread, in the 64 bytes XNU has for a performance controller there (struct perfcontrol_state); 0 at first */
 struct app_load_thread {
 	uint64_t at;                    /* the time the load is worked out to, in ticks of the clock */
 	uint32_t load;
 	uint32_t peak;                  /* the most it was, fading */
 	uint64_t did;                   /* its work since it was made: ticks x capacity */
-	uint32_t frame;                 /* 1: it is at a frame's work, and says itself when that is done */
+	uint32_t frame;                 /* APP_LOAD_FRAME_*: whether it tells the kernel when it is at a frame's work */
 };
 
 /* 2^-(ticks/half) in 2^32nds: a cubic that is right to 1 in 12,000, and at both of its ends */

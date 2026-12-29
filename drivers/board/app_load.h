@@ -31,12 +31,17 @@ bool hakios_app_load_is_heavy(const void *state);
  * speed it needs there. False if nothing is known of the apps (app_load=0).
  */
 bool hakios_app_load_ask(bool on);
-/* ... which cpufreq.c is told by: ASKS of APP_LOAD_FULL (0: the processor is idle). What the row that has it gives. Interrupts off. */
-uint32_t hakios_cpufreq_ask(uint32_t group, uint32_t cpu, uint32_t asks);
+/*
+ * ... which cpufreq.c is told by: ASKS of APP_LOAD_FULL (0: the processor is idle). What the row that has it gives. Interrupts off.
+ * HELD: the group keeps the speed over the next two looks, for what comes next. LOOSE: as long as this runs, and until a look.
+ * FRAME: that, and when nobody else needs more the group goes down to it now.
+ */
+enum { APP_LOAD_ASK_HELD, APP_LOAD_ASK_LOOSE, APP_LOAD_ASK_FRAME };
+uint32_t hakios_cpufreq_ask(uint32_t group, uint32_t cpu, uint32_t asks, int how);
 void hakios_app_load_timer(uint64_t now, uint32_t flags, uint32_t cpu, uint64_t *timeout);
 /*
  * The running thread (STATE: its own) begins a frame's work (AT_IT), or is done with it: all its work so far, in ticks x capacity.
- * NEED: the speed its frames need, of APP_LOAD_FULL, which it has while it is at one.
+ * NEED: the speed this frame needs, of APP_LOAD_FULL, which it has while it is at it (0: not known, by its load).
  */
 uint64_t hakios_app_load_frame(perfcontrol_state_t state, bool at_it, uint32_t need);
 

@@ -67,6 +67,7 @@ static struct app_load_cpu {
 	int8_t group;                           /* of cores; -1: not known */
 	uint64_t calls, took;                   /* what the callbacks themselves cost */
 	uint32_t asks;                          /* what the thread has asked for, as the core's row gives it; 0: nothing */
+	int how;                                /* APP_LOAD_ASK_* */
 	uint64_t again, timer;                  /* when it asks for more if it still runs, and when the processor's timer goes; 0: not */
 } __attribute__((aligned(128))) app_load_cpus[APP_LOAD_CPUS];
 
@@ -282,11 +283,12 @@ app_load_begin(struct app_load_cpu *c, const struct perfcontrol_thread_data *thr
  * its threads has the speed of its heaviest -- but not on the small cores, where what goes there is not what anyone waits for,
  * nor when the app's threads have nothing to do with each other: the kernel's, and those of the window server, whose drawing
  * thread says itself what its frames need.
- * What an app needed is no promise: one that still runs GOV_AGAIN_US later, half a frame of the panel's 120 a second, asks for
- * half as much again, and so on up to the top. A frame twice as heavy as the ones before is late by that much less.
+ * What an app needed is no promise: one that still runs GOV_AGAIN_US later, a quarter of a frame of the panel's 120 a second, asks
+ * for half as much again, and so on up to the top: with half a frame the home pages lost 3 frames a second to single heavy ones.
+ * What a thread asks for that tells its frames is not held for others (APP_LOAD_ASK_LOOSE): the next frame asks for itself.
  */
 #define GOV_ROOM                150             /* % */
-#define GOV_AGAIN_US            4000
+#define GOV_AGAIN_US            2000
 extern void cpu_set_perfcontrol_timer(uint64_t now, uint64_t timeout_ticks);     /* osfmk/arm/cpu_common.c */
 static uint32_t gov_room = GOV_ROOM, gov_again_us = GOV_AGAIN_US;
 static uint64_t app_load_again;                 /* gov_again_us in ticks (app_load_ms / 1000 x it) */
@@ -310,8 +312,8 @@ app_load_wants(const struct app_load_cpu *c, const struct app_load_thread *t, ui
 {
 	uint32_t need;
 
-	if (t->frame) {
-		return MAX(app_load_frame_need, 1u);
+	if (t->frame == APP_LOAD_FRAME_OPEN && app_load_frame_need != 0) {
+		return app_load_frame_need;
 	}
 	need = t->at != 0 && now > t->at ? app_load_faded(t->peak, now - t->at, app_load_peak_half) : t->peak;
 	if (c->app != NULL && !c->app->apart && c->group != app_load_small) {
@@ -322,9 +324,10 @@ app_load_wants(const struct app_load_cpu *c, const struct app_load_thread *t, ui
 
 /* the thread on processor CPU asks for ASKS; how long until it asks again, 0 if the timer is to be left as it is */
 static uint64_t
-app_load_ask(struct app_load_cpu *c, uint32_t cpu, uint32_t asks, uint64_t now)
+app_load_ask(struct app_load_cpu *c, uint32_t cpu, uint32_t asks, int how, uint64_t now)
 {
-	c->asks = hakios_cpufreq_ask((uint32_t)c->group, cpu, asks);
+	c->how = how;
+	c->asks = hakios_cpufreq_ask((uint32_t)c->group, cpu, asks, how);
 	app_load_again = app_load_ms * gov_again_us / 1000;
 	c->again = app_load_again != 0 ? now + app_load_again : 0;
 	/* (one timer for many short runs: it finds when the thread that runs then began) */
@@ -355,7 +358,7 @@ hakios_app_load_timer(uint64_t now, uint32_t flags __unused, uint32_t cpu, uint6
 		return;
 	}
 	had = c->asks;
-	c->asks = hakios_cpufreq_ask((uint32_t)c->group, cpu, MIN(had + had / 2, APP_LOAD_FULL));
+	c->asks = hakios_cpufreq_ask((uint32_t)c->group, cpu, MIN(had + had / 2, APP_LOAD_FULL), c->how == APP_LOAD_ASK_HELD ? c->how : APP_LOAD_ASK_LOOSE);
 	c->again = 0;
 	if (c->asks > had) {
 		os_atomic_inc(&app_load_agains, relaxed);
@@ -407,11 +410,13 @@ hakios_app_load_switch(perfcontrol_event event, uint32_t cpu, uint64_t now, uint
 	}
 	if (app_load_asking) {
 		if (event != IDLE) {
-			const uint64_t again = app_load_ask(c, cpu, app_load_wants(c, (struct app_load_thread *)on->perfctl_state, now), now);
+			const struct app_load_thread *t = (const struct app_load_thread *)on->perfctl_state;
+			const uint64_t again = app_load_ask(c, cpu, app_load_wants(c, t, now),
+			    t->frame == APP_LOAD_FRAME_NONE ? APP_LOAD_ASK_HELD : APP_LOAD_ASK_LOOSE, now);
 
 			*timeout = again != 0 ? again : *timeout;
 		} else {
-			c->asks = hakios_cpufreq_ask((uint32_t)c->group, cpu, 0);
+			c->asks = hakios_cpufreq_ask((uint32_t)c->group, cpu, 0, APP_LOAD_ASK_LOOSE);
 			c->again = 0;
 		}
 	}
@@ -434,7 +439,7 @@ hakios_app_load_update(perfcontrol_event event __unused, uint32_t cpu, uint64_t 
 	c->app = app_load_of(thread->thread_group_data);
 	/* (no less than it has: it asked for more because it was not done) */
 	if (app_load_asking && (wants = app_load_wants(c, (struct app_load_thread *)thread->perfctl_state, now)) > c->asks) {
-		c->asks = hakios_cpufreq_ask((uint32_t)c->group, cpu, wants);
+		c->asks = hakios_cpufreq_ask((uint32_t)c->group, cpu, wants, c->how == APP_LOAD_ASK_HELD ? c->how : APP_LOAD_ASK_LOOSE);
 	}
 }
 
@@ -454,14 +459,15 @@ hakios_app_load_frame(perfcontrol_state_t state, bool at_it, uint32_t need)
 	struct app_load_cpu *c = app_load_here(cpu);
 
 	app_load_frame_need = need;
-	t->frame = at_it;
+	t->frame = at_it ? APP_LOAD_FRAME_OPEN : APP_LOAD_FRAME_TOLD;
 	if (c != NULL && c->thread != 0) {
 		app_load_charge(c, t, now);
 		if (c->app != NULL && c->app != APP_LOAD_OTHERS) {
 			c->app->apart = 1;
 		}
 		if (app_load_asking) {
-			const uint64_t again = app_load_ask(c, cpu, app_load_wants(c, t, now), now);
+			const uint64_t again = app_load_ask(c, cpu, app_load_wants(c, t, now),
+			    at_it && need != 0 ? APP_LOAD_ASK_FRAME : APP_LOAD_ASK_LOOSE, now);
 
 			if (again != 0) {
 				cpu_set_perfcontrol_timer(now, again);
