@@ -7,7 +7,8 @@
  * still a picture's age and more behind, and heated the phone until Portrait stuttered. AppleCVAPhoto then finds the edge
  * itself, hair by hair, by the picture's colours.
  *
- * So it is people that have a portrait, and pets or things do not, as on the iPhone SE and XR.
+ * Where it finds nobody, what else is in front is looked for now and then: an animal or a thing, by what Photos lifts a subject
+ * out of a picture with (VNGenerateForegroundInstanceMaskRequest). That takes far longer, and people go first.
  *
  * The network is given a picture of our own, as small as it wants and upright: Vision and what it draws with hold on to each
  * picture they are handed, and the camera's, of 2.5 MB with a copy of 7 for the GPU, filled the memory in a minute.
@@ -39,7 +40,13 @@
  */
 #define LOOK_MOVING     250
 #define LOOK_STILL      500
+/* for things, from the end of one look to the next: each takes a third of a second, and the viewfinder some pictures */
+#define LOOK_THINGS     1500
+#define LOOK_THINGS_STILL 6000
 #define UNLIKE          16
+/* Dots of a picture along and down each of a small one's, whose mean it is */
+#define DOTS            2
+#define THINGS_TIMES    2       /* things are looked for in a picture so many times as large as people are */
 
 @interface NSObject (hakios_vision)
 - (id)initWithCVPixelBuffer:(CVPixelBufferRef)picture orientation:(uint32_t)orientation options:(NSDictionary *)options;
@@ -48,6 +55,7 @@
 - (void)setOutputPixelFormat:(OSType)format;
 - (NSArray *)results;
 - (CVPixelBufferRef)pixelBuffer;
+- (CVPixelBufferRef)instanceMask;
 @end
 
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
@@ -56,6 +64,8 @@ static uint8_t key[HIGH][WIDE];
 static uint32_t key_wide, key_high;
 static int key_turn;
 static bool key_new, key_somebody;
+static bool key_thing;                  /* it is no person's, but of what else is in front */
+static bool key_old;                    /* what it has is not where it was, or not as it was */
 static struct follow_picture key_picture, looked_at;
 static uint64_t looked;                 /* when it was given that one */
 /* (under the lock) the mask as it is in the newest picture, as it stands upright, and by how much the picture was turned for it */
@@ -67,13 +77,14 @@ static float subject[4];                /* the focus's window on them, in the ma
 static unsigned session;                /* one more each time Portrait is over: what was asked for before counts no more */
 static unsigned number;                 /* the mask's: one more with each, and when it counts no more */
 
-/* Their head and shoulders: the upper third of the mask's weight, SUM / 3. Under the lock. */
+/* Their head and shoulders: the upper third of the mask's weight, SUM / 3; of a thing, all of it. Under the lock. */
 static void
 find_subject(uint64_t sum, bool afresh)
 {
 	uint64_t above = 0, along = 0, down = 0;
 
-	for (uint32_t y = 0; y < mask_high && above < sum / 3; y++) {
+	sum = key_thing ? sum : sum / 3;
+	for (uint32_t y = 0; y < mask_high && above < sum; y++) {
 		for (uint32_t x = 0; x < mask_wide; x++) {
 			above += mask[y][x];
 			along += (uint64_t)mask[y][x] * x;
@@ -92,37 +103,116 @@ find_subject(uint64_t sum, bool afresh)
 	}
 }
 
-static void
-seen(CVPixelBufferRef made, int turn, unsigned asked)
+/*
+ * Is what the mask PERSON has, SUM in all, but a piece of the thing in THING? The network for people takes a fold of cloth for
+ * somebody now and then: all of it is in the thing, and less than half as large. `which': the thing's number in THING; 0: THING is
+ * its mask.
+ */
+static bool
+piece_of(uint8_t person[HIGH][WIDE], uint64_t sum, uint8_t thing[HIGH][WIDE], uint8_t which, uint32_t wide, uint32_t high)
 {
+	uint64_t on = 0, all = 0;
+
+	for (uint32_t y = 0; y < high; y++) {
+		for (uint32_t x = 0; x < wide; x++) {
+			const bool there = which != 0 ? thing[y][x] == which : thing[y][x] >= 128;
+
+			on += there ? person[y][x] : 0;
+			all += there ? 255 : 0;
+		}
+	}
+	return on > sum * 4 / 5 && sum < all / 2;
+}
+
+enum { NOBODY, SOMEBODY_NEW, SOMEBODY };
+/*
+ * MADE, the mask of the picture looked at, is the one to go by, and who it has. One without anybody leaves that of a thing be,
+ * until things are looked for again. `thing': it is one of things: a number for each, 0 for what is behind them; NULL: none.
+ */
+static int
+seen(CVPixelBufferRef made, int turn, unsigned asked, bool thing)
+{
+	static uint8_t is[HIGH][WIDE], which[HIGH][WIDE];
+	uint32_t wide = turn % 2 == 0 ? 256 : 192, high = turn % 2 == 0 ? 192 : 256;
 	uint64_t sum = 0;
 
-	if (made == NULL || CVPixelBufferGetPixelFormatType(made) != kCVPixelFormatType_OneComponent8 ||
-	    CVPixelBufferLockBaseAddress(made, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) {
-		return;
-	}
-	const uint32_t wide = (uint32_t)MIN(CVPixelBufferGetWidth(made), WIDE), high = (uint32_t)MIN(CVPixelBufferGetHeight(made), HIGH);
-	const uint8_t *from = CVPixelBufferGetBaseAddress(made);
-	const size_t stride = CVPixelBufferGetBytesPerRow(made);
+	memset(is, 0, sizeof(is));
+	memset(which, 0, sizeof(which));
+	if (made != NULL) {
+		if (CVPixelBufferGetPixelFormatType(made) != kCVPixelFormatType_OneComponent8 ||
+		    CVPixelBufferLockBaseAddress(made, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) {
+			return SOMEBODY;
+		}
+		const uint8_t *from = CVPixelBufferGetBaseAddress(made);
+		const size_t stride = CVPixelBufferGetBytesPerRow(made), w = CVPixelBufferGetWidth(made), h = CVPixelBufferGetHeight(made);
 
-	pthread_mutex_lock(&lock);
-	if (asked == session) {
+		if (!thing) {
+			wide = (uint32_t)MIN(w, WIDE);
+			high = (uint32_t)MIN(h, HIGH);
+		}
 		for (uint32_t y = 0; y < high; y++) {
-			memcpy(key[y], from + y * stride, wide);
+			if (!thing) {
+				memcpy(is[y], from + y * stride, wide);
+			}
 			for (uint32_t x = 0; x < wide; x++) {
-				sum += key[y][x];
+				if (thing) {
+					uint32_t of = 0;
+
+					for (uint32_t k = 0; k < DOTS * DOTS; k++) {
+						const uint8_t one = from[(size_t)((y + (k / DOTS + 0.5f) / DOTS) / high * h) * stride +
+						    (size_t)((x + (k % DOTS + 0.5f) / DOTS) / wide * w)];
+
+						of += one != 0;
+						which[y][x] = one != 0 ? one : which[y][x];
+					}
+					is[y][x] = (uint8_t)(of * 255 / (DOTS * DOTS));
+				}
+				sum += is[y][x];
 			}
 		}
+		CVPixelBufferUnlockBaseAddress(made, kCVPixelBufferLock_ReadOnly);
+	}
+	/* (a hundredth of the picture at least: less is a hand at the edge, or nothing) */
+	bool there = sum > (uint64_t)wide * high * 255 / 100;
+
+	pthread_mutex_lock(&lock);
+	const bool person = key_somebody && !key_thing;
+	bool take = asked == session;
+
+	if (take && !thing) {
+		if (key_thing && key_turn == turn && somebody && there && piece_of(is, sum, mask, 0, wide, high)) {
+			there = false;
+		}
+		take = there || !key_thing;
+	} else if (take && person) {
+		/* (somebody new, looked at again: theirs stays unless it is a piece of a thing) */
+		uint64_t theirs = 0, on[256] = { 0 };
+		uint8_t most = 1;
+
+		for (uint32_t y = 0; y < high; y++) {
+			for (uint32_t x = 0; x < wide; x++) {
+				theirs += key[y][x];
+				on[which[y][x]] += key[y][x];
+			}
+		}
+		for (unsigned i = 2; i < 256; i++) {
+			most = on[i] > on[most] ? (uint8_t)i : most;
+		}
+		take = there && key_turn == turn && piece_of(key, theirs, which, most, wide, high);
+	}
+	if (take) {
+		memcpy(key, is, sizeof(key));
 		key_wide = wide;
 		key_high = high;
 		key_turn = turn;
 		key_picture = looked_at;
 		key_new = true;
-		/* (a hundredth of the picture at least: less is a hand at the edge, or nothing) */
-		key_somebody = sum > (uint64_t)wide * high * 255 / 100;
+		key_somebody = there;
+		key_thing = there && thing;
+		key_old = false;
 	}
 	pthread_mutex_unlock(&lock);
-	CVPixelBufferUnlockBaseAddress(made, kCVPixelBufferLock_ReadOnly);
+	return !there ? NOBODY : person ? SOMEBODY : SOMEBODY_NEW;
 }
 
 /* The last mask, to where who it has is in the picture NOW; how long after one look the next is due, in ms. Under the lock. */
@@ -170,19 +260,19 @@ follow(const struct follow_picture *now, int turn)
 		number++;
 		key_new = false;
 	}
-	return moved.unlike > UNLIKE ? 0 : moved.most > 0 ? LOOK_MOVING : LOOK_STILL;
+	key_old = key_old || moved.unlike > UNLIKE || moved.most > 0;
+	/* (a thing is not looked for at once: it takes too long for that) */
+	return moved.unlike > UNLIKE && !key_thing ? 0 : moved.unlike > UNLIKE || moved.most > 0 ? LOOK_MOVING : LOOK_STILL;
 }
 
-/* Dots of the picture along and down each of the small one's, whose mean it is */
-#define DOTS    2
-
-/* PICTURE ('420f') turned to stand upright, as large as the network's: 192 along and 256 down, or the other way */
+/* PICTURE ('420f') turned to stand upright, `times' as large as the network's: 192 along and 256 down, or the other way */
 static CVPixelBufferRef
-small_upright(CVPixelBufferRef picture, int turn)
+small_upright(CVPixelBufferRef picture, int turn, uint32_t times)
 {
-	static CVPixelBufferRef made[2];                /* upright, lying */
+	static CVPixelBufferRef sizes[2][2];            /* upright, lying */
+	CVPixelBufferRef *made = sizes[times > 1];
 	const bool along = turn % 2 == 0;
-	const uint32_t wide = along ? 256 : 192, high = along ? 192 : 256;
+	const uint32_t wide = (along ? 256 : 192) * times, high = (along ? 192 : 256) * times;
 	const float w = CVPixelBufferGetWidth(picture), h = CVPixelBufferGetHeight(picture);
 
 	if (CVPixelBufferGetPixelFormatType(picture) != kCVPixelFormatType_420YpCbCr8BiPlanarFullRange) {
@@ -236,6 +326,43 @@ small_upright(CVPixelBufferRef picture, int turn)
 	return made[along];
 }
 
+/* Is there a thing in front in PICTURE? False: they have been looked for just now. */
+static bool
+look_for_things(Class handler, CVPixelBufferRef picture, int turn, unsigned asked)
+{
+	static uint64_t last;
+	static unsigned last_session, count;
+	const uint64_t from = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+
+	pthread_mutex_lock(&lock);
+	const uint64_t wait = key_thing && !key_old ? LOOK_THINGS_STILL : LOOK_THINGS;
+	pthread_mutex_unlock(&lock);
+	if (last_session == asked && from - last < wait * NSEC_PER_MSEC) {
+		return false;
+	}
+	last_session = asked;
+	CVPixelBufferRef upright = small_upright(picture, turn, THINGS_TIMES);
+	id request = [[NSClassFromString(@"VNGenerateForegroundInstanceMaskRequest") new] autorelease];
+	id one = upright != NULL ? [[[handler alloc] initWithCVPixelBuffer:upright orientation:1 options:@{}] autorelease] : nil;
+	NSError *error = nil;
+
+	if (request != nil && one != nil && [one performRequests:@[ request ] error:&error]) {
+		id result = [[request results] firstObject];
+		const bool there = seen(result != nil ? [result instanceMask] : NULL, turn, asked, true) != NOBODY;
+
+		last = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+		if (count++ % 20 == 0) {
+			hakios_camera_say("depth: things were looked for, in %.0f ms: %s", (last - from) / 1e6, there ? "there is one" : "none");
+		}
+	} else {
+		last = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+		if (count++ % 20 == 0) {
+			hakios_camera_say("depth: things cannot be looked for: %s", error != nil ? error.description.UTF8String : "Vision has no lifting");
+		}
+	}
+	return true;
+}
+
 static void
 look(CVPixelBufferRef picture, int turn, unsigned asked)
 {
@@ -257,14 +384,15 @@ look(CVPixelBufferRef picture, int turn, unsigned asked)
 			request_session = asked;
 		}
 		const uint64_t from = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-		CVPixelBufferRef upright = small_upright(picture, turn);
+		CVPixelBufferRef upright = small_upright(picture, turn, 1);
 		id one = upright != NULL ? [[handler alloc] initWithCVPixelBuffer:upright orientation:1 options:@{}] : nil;
 		NSError *error = nil;
 		const bool done = request != nil && one != nil && [one performRequests:@[ request ] error:&error];
 
-		if (done) {
-			seen([[[request results] firstObject] pixelBuffer], turn, asked);
-		}
+		static bool unsure;             /* somebody new is there: are they a piece of a thing? */
+		const int who = done ? seen([[[request results] firstObject] pixelBuffer], turn, asked, false) : SOMEBODY;
+
+		unsure = who == SOMEBODY_NEW || (unsure && who == SOMEBODY);
 		static unsigned count, failed;
 		static uint64_t took;
 		count++;
@@ -280,6 +408,9 @@ look(CVPixelBufferRef picture, int turn, unsigned asked)
 			took = 0;
 		}
 		[one release];
+		if ((who == NOBODY || unsure) && look_for_things(handler, picture, turn, asked)) {
+			unsure = false;
+		}
 	}
 }
 
@@ -460,7 +591,7 @@ hakios_depth_over(void)
 	pthread_mutex_lock(&lock);
 	session++;
 	number++;
-	somebody = key_somebody = key_new = false;
+	somebody = key_somebody = key_thing = key_new = false;
 	key_wide = 0;
 	pthread_mutex_unlock(&lock);
 }
