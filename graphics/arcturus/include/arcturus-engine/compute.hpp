@@ -107,7 +107,22 @@ static_assert(kTableIbosAt + kMaxIbos * 64 <= kTableTexConstAt && kTableTexConst
 // What the dispatch stream is made of, each part switchable. The defaults are the whole sequence; a part switched off
 // is for finding, on the phone, which part a hang needs (arcturus-engine-probe --bisect runs end_only under each), since
 // the fake GPU cannot tell: on 28 October every dispatch, end_only included, left the HLSQ busy and the SP idle.
+// A part of a grid that its threadgroups do not divide (dispatchThreads:threadsPerThreadgroup:, Metal's smaller threadgroups
+// at the grid's ends): the whole ones, or the ones cut short along one axis or more, each a dispatch of its own with one
+// threadgroup size. The kernel is told of the whole grid by its driver params (compiler.cpp: placeInPieces).
+struct Piece {
+    uint32_t groups[3] = {0, 0, 0}, local[3] = {0, 0, 0};
+    uint32_t first[3] = {0, 0, 0};   // its first thread: 0, or on an axis it ends, that of the grid's last threadgroup
+    uint32_t count[3] = {0, 0, 0};   // the grid's threadgroups, those cut short among them
+    uint32_t less[3] = {0, 0, 0};    // the threads the grid has less than COUNT times LOCAL, where FIRST is 0
+};
+// GRID threads in threadgroups of SIZE threads: one piece when they divide it, up to eight when not; none when a number is 0
+// or SIZE more than a threadgroup may have
+std::vector<Piece> piecesOf(const uint32_t grid[3], const uint32_t size[3]);
+
 struct Options {
+    // the part of the dispatch's grid this is, GROUPS and LOCAL its own; nullptr: all of it
+    const Piece* piece = nullptr;
     bool prelude = true;        // SP_MODE_CONTROL, SP_PERFCTR_ENABLE, SP_FLOAT_CNTL, as computerator opens with
     bool invalidateCmd = true;  // HLSQ_INVALIDATE_CMD before the program
     bool hlsqCopies = true;     // the gen4 (has_lpac) copies: HLSQ_CS_CTRL_REG1, SP_CS_CNTL_0/1

@@ -11516,18 +11516,19 @@ hm_rows_texture(ArcturusBlitCommandEncoder *self, arcturus_engine_cb *cb, arctur
 
 - (void)dispatchThreadgroups:(MTLSize)groups threadsPerThreadgroup:(MTLSize)threads
 {
-	[self hakiosDispatch:groups indirect:nil offset:0 threads:threads];
+	[self hakiosDispatch:groups inThreads:NO indirect:nil offset:0 threads:threads];
 }
 
-/* both dispatches: GROUPS, or (ARGS not nil) the counts three words at OFFSET of ARGS, read by the GPU as it runs */
-- (void)hakiosDispatch:(MTLSize)groups indirect:(id)args offset:(NSUInteger)offset threads:(MTLSize)threads
+/* the dispatches: GRID threadgroups, or threads (IN_THREADS), or (ARGS not nil) the counts of threadgroups three words at OFFSET
+ * of ARGS, read by the GPU as it runs */
+- (void)hakiosDispatch:(MTLSize)grid inThreads:(BOOL)inThreads indirect:(id)args offset:(NSUInteger)offset threads:(MTLSize)threads
 {
 	arcturus_engine_cb *cb = [_commandBuffer hakiosCommandBuffer];
 	arcturus_engine_buffer *buffers[HM_MAX_BUFFERS];
 	uint64_t offsets[HM_MAX_BUFFERS];
 	arcturus_engine_texture *textures[HM_MAX_TEXTURES];
 	arcturus_engine_sampler *samplers[HM_MAX_SAMPLERS];
-	const unsigned g[3] = { (unsigned)groups.width, (unsigned)groups.height, (unsigned)groups.depth };
+	const unsigned g[3] = { (unsigned)grid.width, (unsigned)grid.height, (unsigned)grid.depth };
 	const unsigned t[3] = { (unsigned)threads.width, (unsigned)threads.height, (unsigned)threads.depth };
 
 	if (_pipeline == nil) {
@@ -11567,50 +11568,28 @@ hm_rows_texture(ArcturusBlitCommandEncoder *self, arcturus_engine_cb *cb, arctur
 	}
 	if (args != nil ? arcturus_engine_cb_dispatch_indirect(cb, [_pipeline hakiosKernel], [(ArcturusBuffer *)args hakiosBuffer], (uint64_t)offset, t,
 							    buffers, offsets, _highest, textures, _highestTexture, samplers, _highestSampler) != 0
-			: arcturus_engine_cb_dispatch2(cb, [_pipeline hakiosKernel], g, t, buffers, offsets, _highest, textures, _highestTexture,
-						    samplers, _highestSampler) != 0) {
-		hm_print("refused: a dispatch of %s over %ux%ux%u groups of %ux%ux%u with %u buffer, %u texture and %u sampler slots: %s\n",
-			 arcturus_engine_kernel_name([_pipeline hakiosKernel]), g[0], g[1], g[2], t[0], t[1], t[2], _highest, _highestTexture,
-			 _highestSampler, arcturus_engine_error());
+			: (inThreads ? arcturus_engine_cb_dispatch_threads : arcturus_engine_cb_dispatch2)(cb, [_pipeline hakiosKernel], g, t, buffers, offsets,
+							    _highest, textures, _highestTexture, samplers, _highestSampler) != 0) {
+		hm_print("refused: a dispatch of %s over %ux%ux%u %s of %ux%ux%u with %u buffer, %u texture and %u sampler slots: %s\n",
+			 arcturus_engine_kernel_name([_pipeline hakiosKernel]), g[0], g[1], g[2], inThreads ? "threads in groups" : "groups", t[0], t[1], t[2],
+			 _highest, _highestTexture, _highestSampler, arcturus_engine_error());
 		arcturus_engine_cb_refuse(cb, arcturus_engine_error());
 	}
 }
 
 /* Metal counts threads here and threadgroups above. Where a grid does not divide evenly, Metal has smaller threadgroups at its
- * edges, which arcturus-engine has not; but along an axis on which the kernel knows its place in the grid and nothing of its
- * threadgroup, the grid may be cut into any that do divide it (arcturus-engine then picks: compute::regroup). CoreImage's
- * kernels are all so, Portrait's photograph among them: 504x378 threads in groups of 32x32. Any other is refused, not
- * rounded up, which would run threads the application did not ask for. */
+ * ends: arcturus-engine cuts it anew along an axis on which the kernel cannot tell (compute::regroup), and else runs it in
+ * pieces, the whole threadgroups and the smaller ones (compute::piecesOf). */
 - (void)dispatchThreads:(MTLSize)threads threadsPerThreadgroup:(MTLSize)size
 {
-	const unsigned axes = _pipeline != nil ? arcturus_engine_kernel_free_axes([_pipeline hakiosKernel]) : 0;
-	NSUInteger grid[3] = { threads.width, threads.height, threads.depth }, local[3] = { size.width, size.height, size.depth };
-
-	for (int i = 0; i < 3; i++) {
-		if (grid[i] == 0) {
-			return;         /* (nothing asked for) */
-		}
-		if (local[i] != 0 && grid[i] % local[i] != 0 && (axes >> i & 1)) {
-			local[i] = 1;
-		}
-		if (local[i] == 0 || grid[i] % local[i] != 0) {
-			hm_print("refused: %lux%lux%lu threads do not divide into groups of %lux%lux%lu, and the kernel's free axes are %u; the "
-				 "command buffer is failed\n",
-				 (unsigned long)threads.width, (unsigned long)threads.height, (unsigned long)threads.depth,
-				 (unsigned long)size.width, (unsigned long)size.height, (unsigned long)size.depth, axes);
-			arcturus_engine_cb_refuse([_commandBuffer hakiosCommandBuffer], "a thread grid that does not divide into its threadgroups");
-			return;
-		}
-	}
-	[self dispatchThreadgroups:MTLSizeMake(grid[0] / local[0], grid[1] / local[1], grid[2] / local[2])
-	     threadsPerThreadgroup:MTLSizeMake(local[0], local[1], local[2])];
+	[self hakiosDispatch:threads inThreads:YES indirect:nil offset:0 threads:size];
 }
 
 /* An indirect dispatch reads its grid out of GPU memory as it runs (CP_EXEC_CS_INDIRECT): an earlier dispatch may
  * write it, so nothing here reads it; the core copies it where the kernel's own grid constants load from */
 - (void)dispatchThreadgroupsWithIndirectBuffer:(id)buffer indirectBufferOffset:(NSUInteger)offset threadsPerThreadgroup:(MTLSize)size
 {
-	[self hakiosDispatch:MTLSizeMake(0, 0, 0) indirect:buffer offset:offset threads:size];
+	[self hakiosDispatch:MTLSizeMake(0, 0, 0) inThreads:NO indirect:buffer offset:offset threads:size];
 }
 
 /*

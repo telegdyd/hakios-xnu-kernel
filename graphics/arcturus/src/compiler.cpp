@@ -1440,6 +1440,53 @@ uint32_t freeAxesOf(nir_shader* original) {
     return free;
 }
 
+// The kernel's place in a grid that is run in pieces (compute.hpp: Piece), each a dispatch that counts its threadgroups from 0:
+// the thread's and the threadgroup's place and the grid's size, made with the piece's first thread (base_group in ir3's driver
+// params, which is no group's number here) and the threads the grid lacks to be COUNT threadgroups (work_dim, ten bits an
+// axis). All zero but in a piece, and only then different from what they are without this. On an axis a piece ends, FIRST is
+// where the last threadgroup begins, so that one's number is the count less one. (A grid's size is count times size in the
+// front end's NIR, and in a kernel that multiplies the two itself: that gets the grid's size too.)
+bool placeInPieces(nir_builder* b, nir_instr* instr, void*) {
+    auto loads = [](const nir_alu_src& s, nir_intrinsic_op op) {
+        const nir_instr* parent = s.src.ssa->parent_instr;
+        return parent->type == nir_instr_type_intrinsic && nir_instr_as_intrinsic(parent)->intrinsic == op;
+    };
+    b->cursor = nir_after_instr(instr);
+    if (instr->type == nir_instr_type_alu) {
+        nir_alu_instr* alu = nir_instr_as_alu(instr);
+        if (alu->op != nir_op_imul || alu->def.bit_size != 32) return false;
+        const bool ordered = loads(alu->src[0], nir_intrinsic_load_num_workgroups) && loads(alu->src[1], nir_intrinsic_load_workgroup_size);
+        if (!ordered && !(loads(alu->src[1], nir_intrinsic_load_num_workgroups) && loads(alu->src[0], nir_intrinsic_load_workgroup_size))) return false;
+        nir_def *first = nir_load_base_workgroup_id(b, 32), *less = nir_load_work_dim(b), *size = nir_load_workgroup_size(b), *made[NIR_MAX_VEC_COMPONENTS];
+        for (unsigned c = 0; c < alu->def.num_components; c++) {
+            const unsigned axis = alu->src[0].swizzle[c];
+            if (axis != alu->src[1].swizzle[c]) return false;
+            nir_def* at = nir_channel(b, first, axis);
+            made[c] = nir_bcsel(b, nir_ine_imm(b, at, 0), nir_iadd(b, at, nir_channel(b, size, axis)),
+                                nir_isub(b, nir_channel(b, &alu->def, c), nir_iand_imm(b, nir_ushr_imm(b, less, 10 * axis), 1023)));
+        }
+        nir_def* grid = nir_vec(b, made, alu->def.num_components);
+        nir_def_rewrite_uses_after(&alu->def, grid, grid->parent_instr);
+        return true;
+    }
+    if (instr->type != nir_instr_type_intrinsic) return false;
+    nir_intrinsic_instr* intr = nir_instr_as_intrinsic(instr);
+    if (intr->intrinsic == nir_intrinsic_load_global_invocation_id) {
+        const unsigned bits = intr->def.bit_size;
+        nir_def* group = nir_imul(b, nir_load_workgroup_id(b), nir_load_workgroup_size(b));
+        nir_def* place = nir_iadd(b, nir_iadd(b, group, nir_load_base_workgroup_id(b, 32)), nir_load_local_invocation_id(b));
+        nir_def_replace(&intr->def, nir_u2uN(b, place, bits));
+        return true;
+    }
+    if (intr->intrinsic == nir_intrinsic_load_workgroup_id) {
+        nir_def* last = nir_bcsel(b, nir_ine_imm(b, nir_load_base_workgroup_id(b, 32), 0), nir_iadd_imm(b, nir_load_num_workgroups(b), -1), nir_imm_zero(b, 3, 32));
+        nir_def* number = nir_iadd(b, &intr->def, last);
+        nir_def_rewrite_uses_after(&intr->def, number, number->parent_instr);
+        return true;
+    }
+    return false;
+}
+
 // The device buffers of a kernel that writes none, by any way: nothing changes under it, so ir3 may read them as a texture
 // (isam), through the texture unit's own cache, where an ldib goes to the GPU's one second-level cache each time. A neural
 // network's convolution, whose threads all read the same weights, spent most of its time on those. (A texture made over the
@@ -1929,6 +1976,8 @@ std::unique_ptr<CompiledKernel> compileAirOnce(const void* bitcode, size_t size,
     if (!inlineSamplersOf(t, &out->inlineSamplers, why)) return nullptr;
     out->usesSimdGroup = usesSubgroup(t.nir);
     out->freeAxes = freeAxesOf(t.nir);   // (by what is left of the kernel, its constants known: not by what it declares)
+    // (along free axes a grid is always cut into threadgroups that divide it: arcturus_engine_cb_dispatch_threads)
+    if (out->freeAxes != 7) nir_shader_instructions_pass(t.nir, placeInPieces, nir_metadata_control_flow, nullptr);
     if (!compileVariant(t, PassOrder::kCompute, why)) return nullptr;
     KernelHome home{out->kernel, out->words, out->immediates, out->resources, out->name, out->listing};
     if (!fillKernel(t, home, highestSampler, why)) return nullptr;

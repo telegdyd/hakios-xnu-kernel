@@ -1380,6 +1380,46 @@ int arcturus_engine_cb_dispatch2(arcturus_engine_cb* cb, arcturus_engine_kernel*
                         [&](const Bindings& b) { return cb->cb->dispatch(k->kernel->kernel, g, t, b); });
 }
 
+int arcturus_engine_cb_dispatch_threads(arcturus_engine_cb* cb, arcturus_engine_kernel* k, const unsigned grid[3], const unsigned threads[3],
+                                     arcturus_engine_buffer* const* buffers, const uint64_t* offsets, unsigned count,
+                                     arcturus_engine_texture* const* textures, unsigned textureCount,
+                                     arcturus_engine_sampler* const* samplers, unsigned samplerCount) {
+    if (grid[0] == 0 || grid[1] == 0 || grid[2] == 0) return 0;
+    const uint32_t axes = k->kernel->freeAxes, all[3] = {grid[0], grid[1], grid[2]};
+    uint32_t t[3] = {threads[0], threads[1], threads[2]}, groups[3] = {0, 0, 0};
+    bool divides = true;
+    for (int i = 0; i < 3; i++) {
+        if (t[i] == 0) break;
+        // (along an axis whose threadgroups the kernel cannot tell, any that divide it: compute::regroup finds better ones)
+        if (all[i] % t[i] != 0 && (axes >> i & 1) != 0) t[i] = 1;
+        divides = divides && all[i] % t[i] == 0;
+        groups[i] = all[i] / t[i];
+    }
+    if (t[0] != 0 && t[1] != 0 && t[2] != 0 && divides) {
+        return arcturus_engine_cb_dispatch2(cb, k, groups, t, buffers, offsets, count, textures, textureCount, samplers, samplerCount);
+    }
+    syncAll(cb);
+    const std::vector<compute::Piece> pieces = compute::piecesOf(all, t);
+    if (pieces.empty() || !k->kernel->kernel.localSizeVariable) {
+        const std::string why = k->kernel->name + ": " + std::to_string(all[0]) + "x" + std::to_string(all[1]) + "x" + std::to_string(all[2]) +
+                                " threads in threadgroups of " + std::to_string(t[0]) + "x" + std::to_string(t[1]) + "x" + std::to_string(t[2]) +
+                                (pieces.empty() ? ", which no threadgroup can have" : ", and its threadgroup size is fixed");
+        failed(why);
+        cb->cb->refuse(why);
+        return -1;
+    }
+    return dispatchWith(cb, k, t, buffers, offsets, count, textures, textureCount, samplers, samplerCount, [&](const Bindings& b) {
+        for (const compute::Piece& p : pieces) {
+            uint32_t g[3] = {p.groups[0], p.groups[1], p.groups[2]}, own[3] = {p.local[0], p.local[1], p.local[2]};
+            if (axes != 0) compute::regroup(g, own, axes);
+            compute::Options o;
+            o.piece = &p;
+            if (!cb->cb->dispatch(k->kernel->kernel, g, own, b, nullptr, o)) return false;
+        }
+        return true;
+    });
+}
+
 int arcturus_engine_cb_dispatch_indirect(arcturus_engine_cb* cb, arcturus_engine_kernel* k, arcturus_engine_buffer* args, uint64_t argsOffset, const unsigned threads[3],
                                       arcturus_engine_buffer* const* buffers, const uint64_t* offsets, unsigned count,
                                       arcturus_engine_texture* const* textures, unsigned textureCount,

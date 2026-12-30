@@ -71,10 +71,14 @@ std::vector<uint8_t> bitcodeOf(const char* name) {
 }
 
 // every field of a Kernel A compiled here against its fixture B, the words included (NAME for the messages)
-void compareKernelFields(const char* name, const Kernel& a, const Kernel& b, bool fragment = false) {
-    CHECK_EQ(a.numWords, b.numWords);
-    CHECK(memcmp(a.words, b.words, 4 * std::min(a.numWords, b.numWords)) == 0);
-    CHECK_EQ(a.instrlen, b.instrlen);
+// but for a kernel that can tell which threadgroup it is in (PLACED): the fixture writer makes its place without the pieces
+// a grid may be run in (compiler.cpp: placeInPieces)
+void compareKernelFields(const char* name, const Kernel& a, const Kernel& b, bool fragment = false, bool placed = false) {
+    if (!placed) {
+        CHECK_EQ(a.numWords, b.numWords);
+        CHECK(memcmp(a.words, b.words, 4 * std::min(a.numWords, b.numWords)) == 0);
+        CHECK_EQ(a.instrlen, b.instrlen);
+    }
     CHECK_EQ(a.constlen, b.constlen);
     CHECK_EQ(a.maxReg, b.maxReg);
     CHECK_EQ(a.maxHalfReg, b.maxHalfReg);
@@ -146,7 +150,7 @@ std::unique_ptr<CompiledKernel> compareWithFixture(const char* name, const Kerne
     }
     const Kernel& a = k->kernel;
     CHECK_EQ(k->chipId, chipId);
-    compareKernelFields(name, a, b);
+    compareKernelFields(name, a, b, false, k->freeAxes != 7);
     // the resources the front end reported (what was declared) against what the fixture says the code does with them:
     // a declared texture is the slot's sampled kind, a declared image its image kind, a declared sampler a bit of the mask
     for (const Resource& r : k->resources) {
@@ -2280,7 +2284,7 @@ TEST(a_kernel_that_writes_no_buffer_reads_its_own_through_the_texture_cache) {
 // them leaves an axis free, anything else does not (place_by_hand: x and y so, z by its place alone)
 TEST(a_kernel_that_makes_its_place_in_the_grid_by_hand_has_free_axes) {
     if (!hasCompiler()) return;
-    for (auto& [name, axes] : {std::pair<const char*, uint32_t>{"place_by_hand", 3}, {"fill_id", 7}, {"width_id", 0}, {"tg_arg", 0}}) {
+    for (auto& [name, axes] : {std::pair<const char*, uint32_t>{"place_by_hand", 3}, {"fill_id", 7}, {"width_id", 0}, {"tg_arg", 0}, {"edge_id", 4}}) {
         std::vector<uint8_t> bc = bitcodeOf(name);
         CHECK(!bc.empty());
         if (bc.empty()) continue;
@@ -2293,6 +2297,44 @@ TEST(a_kernel_that_makes_its_place_in_the_grid_by_hand_has_free_axes) {
         }
         CHECK_EQ(k->freeAxes, axes);
     }
+}
+
+// a grid of threads its threadgroups do not divide, through the C interface: run in pieces for a kernel that can tell, cut anew
+// for one that cannot; a threadgroup no kernel can have is refused by name
+TEST(threads_dispatched_in_threadgroups_that_do_not_divide_them) {
+    if (!hasCompiler()) return;
+    arcturus_engine_device* d = arcturus_engine_open_fake();
+    arcturus_engine_queue* q = arcturus_engine_queue_new(d);
+    arcturus_engine_buffer* out = arcturus_engine_buffer_new(d, 13 * 21 * 32);
+    arcturus_engine_buffer* some = arcturus_engine_buffer_new(d, 64);
+    arcturus_engine_buffer* bound[2] = {out, some};
+    for (const char* name : {"edge_id", "fill_id"}) {
+        std::vector<uint8_t> bc = bitcodeOf(name);
+        CHECK(!bc.empty());
+        if (bc.empty()) continue;
+        arcturus_engine_kernel* k = arcturus_engine_kernel_compile_bitcode(bc.data(), bc.size());
+        CHECK(k != nullptr);
+        if (k == nullptr) continue;
+        const unsigned grid[3] = {13, 21, 1}, size[3] = {8, 8, 1}, none[3] = {0, 21, 1}, large[3] = {64, 64, 1}, nothing[3] = {8, 0, 1};
+        arcturus_engine_cb* cb = arcturus_engine_cb_new(q);
+        CHECK_EQ(arcturus_engine_cb_dispatch_threads(cb, k, grid, size, bound, nullptr, 2, nullptr, 0, nullptr, 0), 0);
+        CHECK_EQ(arcturus_engine_cb_dispatch_threads(cb, k, none, size, bound, nullptr, 2, nullptr, 0, nullptr, 0), 0);
+        arcturus_engine_cb_commit(cb, nullptr, nullptr);
+        arcturus_engine_cb_wait(cb);
+        CHECK(arcturus_engine_cb_status(cb) == ARCTURUS_ENGINE_COMPLETED);
+        CHECK(arcturus_engine_cb_error(cb)[0] == 0);
+        arcturus_engine_cb_free(cb);
+        for (const unsigned* bad : {large, nothing}) {
+            cb = arcturus_engine_cb_new(q);
+            CHECK_EQ(arcturus_engine_cb_dispatch_threads(cb, k, grid, bad, bound, nullptr, 2, nullptr, 0, nullptr, 0), bad == large && name[0] == 'f' ? 0 : -1);
+            arcturus_engine_cb_free(cb);
+        }
+        arcturus_engine_kernel_free(k);
+    }
+    arcturus_engine_buffer_free(some);
+    arcturus_engine_buffer_free(out);
+    arcturus_engine_queue_free(q);
+    arcturus_engine_close(d);
 }
 
 // a small local array of half vectors, summed into and written from by a loop's index, is kept in registers: no private memory

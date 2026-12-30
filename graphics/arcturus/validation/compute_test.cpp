@@ -1461,6 +1461,69 @@ TEST(a_grid_is_cut_into_compact_threadgroups) {
     CHECK(!compute::regroup(all, own, 0));
 }
 
+// a grid of threads its threadgroups do not divide: whole threadgroups and those cut short at the ends, each thread in one
+// piece, the grid's last threadgroups at their own place; and the driver params that tell a piece's kernel so
+TEST(a_grid_its_threadgroups_do_not_divide_is_run_in_pieces) {
+    struct { uint32_t grid[3], size[3]; size_t pieces; } cases[] = {
+        {{752, 564, 1}, {8, 8, 1}, 2},      // AppleCVA's compositeLightmap, of Portrait's lights
+        {{64, 64, 1}, {8, 8, 1}, 1},
+        {{13, 21, 5}, {8, 8, 2}, 8},
+        {{5, 3, 1}, {8, 8, 1}, 1},          // a grid smaller than one threadgroup: one, cut short
+        {{1000, 1, 1}, {64, 1, 1}, 2},
+        {{0, 4, 1}, {8, 8, 1}, 0},
+        {{64, 64, 1}, {64, 32, 1}, 0},      // more threads than a threadgroup has
+    };
+    for (auto& c : cases) {
+        const std::vector<compute::Piece> pieces = compute::piecesOf(c.grid, c.size);
+        CHECK_EQ(pieces.size(), c.pieces);
+        uint64_t threads = 0;
+        for (const compute::Piece& p : pieces) {
+            uint64_t own = 1;
+            for (int i = 0; i < 3; i++) {
+                own *= uint64_t(p.groups[i]) * p.local[i];
+                CHECK(p.first[i] + p.groups[i] * p.local[i] <= c.grid[i]);
+                CHECK_EQ(p.count[i], (c.grid[i] + c.size[i] - 1) / c.size[i]);
+                // what the kernel makes of them (compiler.cpp: placeInPieces): the grid's size, and its threadgroup's number
+                CHECK_EQ(p.first[i] != 0 ? p.first[i] + p.local[i] : p.count[i] * p.local[i] - p.less[i], c.grid[i]);
+                if (p.first[i] != 0) CHECK_EQ(p.first[i], (p.count[i] - 1) * c.size[i]);
+                CHECK(p.less[i] < 1024);
+            }
+            threads += own;
+        }
+        if (!pieces.empty()) CHECK_EQ(threads, uint64_t(c.grid[0]) * c.grid[1] * c.grid[2]);
+    }
+    Rig r;
+    auto out = buffer(r, 4096, 0xcccccccc);
+    auto k = buffer(r, 64, 0x5678);
+    const uint32_t grid[3] = {13, 21, 1}, size[3] = {8, 8, 1};
+    const std::vector<compute::Piece> pieces = compute::piecesOf(grid, size);
+    CHECK_EQ(pieces.size(), size_t(4));
+    auto cb = r.queue->commandBuffer();
+    for (const compute::Piece& p : pieces) {
+        compute::Options o;
+        o.piece = &p;
+        CHECK(cb->dispatch(kernels::fill_id_air, p.groups, p.local, {Binding{out.get(), 0}, Binding{k.get(), 0}}, nullptr, o));
+    }
+    CHECK(cb->error().empty());
+    cb->commit();
+    cb->waitUntilCompleted();
+    CHECK(cb->status() == CommandBuffer::kCompleted);
+    const FakeGpu::Stats s = r.fake->stats();
+    CHECK_EQ(s.faults, 0u);
+    CHECK_EQ(s.dispatches, 4u);
+    // the last: the corner of 5 x 5 threads behind 1 x 2 whole threadgroups
+    const uint32_t corner[11] = {2, 3, 1, 0, 8, 16, 0, 64, 5, 5, 1};
+    bool found = false;
+    for (const auto& l : s.lastDispatch.consts) {
+        if (l.dstOffVec4 != 0 || l.units != 4 || !l.direct) continue;
+        found = true;
+        for (int i = 0; i < 11; i++) {
+            if (i != 7) CHECK_EQ(l.words[size_t(i)], corner[i]);
+        }
+    }
+    CHECK(found);
+}
+
 // kernels for long: handed over in pieces, each one the state of its own, in order, before what is committed behind them
 TEST(a_long_row_of_dispatches_is_handed_over_in_pieces) {
     Rig r;

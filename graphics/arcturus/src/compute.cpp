@@ -383,12 +383,13 @@ bool encodeAny(pm4::Stream& stream, const Kernel& k, const uint32_t groups[3], u
             imm[size_t(at) + 1] = uint32_t(address >> 32);
         }
     }
+    const uint32_t* counts = o.piece != nullptr ? o.piece->count : groups;
     if (k.numwgConstRegid != kNoConstRegid) {
         int64_t at = int64_t(k.numwgConstRegid) - int64_t(k.immediatesOffsetVec4) * 4;
         if (at < 0 || uint64_t(at) + 2 >= imm.size()) {
             return refuse(why, std::string(k.name) + ": the work group count's slot is outside its constants");
         }
-        for (int i = 0; i < 3; i++) imm[size_t(at) + i] = groups[i];
+        for (int i = 0; i < 3; i++) imm[size_t(at) + i] = counts[i];
         if (indirect != 0 && k.numwgConstRegid % 4 != 0) {
             // the counts reach the slot by a vec4 load of the copy (below), so the slot has to be a vec4's start
             return refuse(why, std::string(k.name) + ": its work group count is at c" + n(k.numwgConstRegid / 4) + "." + "xyzw"[k.numwgConstRegid % 4] +
@@ -400,8 +401,13 @@ bool encodeAny(pm4::Stream& stream, const Kernel& k, const uint32_t groups[3], u
         return refuse(why, std::string(k.name) + ": " + n(immUnits) + " vec4 of constants at " + n(k.immediatesOffsetVec4) + " run past its constlen of " + n(k.constlen));
     }
     // struct ir3_driver_params_cs (Mesa ir3_shader.h), as Gallium's ir3_build_driver_params_cs fills it: a kernel whose
-    // threadgroup size is a dispatch argument reads it from here, and reads garbage if this is left out
-    uint32_t params[16] = {groups[0], groups[1], groups[2], 3, 0, 0, 0, subgroup, local[0], local[1], local[2], log2u(subgroup), 0, 0, 0, 0};
+    // threadgroup size is a dispatch argument reads it from here, and reads garbage if this is left out. work_dim, which no
+    // Metal kernel can ask for, and base_group say which piece of its grid a dispatch is (compiler.cpp: placeInPieces)
+    uint32_t params[16] = {counts[0], counts[1], counts[2], 0, 0, 0, 0, subgroup, local[0], local[1], local[2], log2u(subgroup), 0, 0, 0, 0};
+    if (o.piece != nullptr) {
+        params[3] = o.piece->less[0] | o.piece->less[1] << 10 | o.piece->less[2] << 20;
+        for (int i = 0; i < 3; i++) params[4 + i] = o.piece->first[i];
+    }
     if (k.driverParamsOffsetVec4 >= 0 && uint32_t(k.driverParamsOffsetVec4) + 4 > k.constlen) {
         return refuse(why, std::string(k.name) + ": its driver params at vec4 " + n(uint32_t(k.driverParamsOffsetVec4)) + " run past its constlen of " + n(k.constlen));
     }
@@ -739,6 +745,30 @@ double groupingCost(const uint64_t grid[3], const uint32_t local[3]) {
     return groups * ((size + 63) / 64) * (0.5 + 0.5 * std::max(1.0, lines * 64.0 / fibers / 8) * fibers / 64);
 }
 }  // namespace
+
+std::vector<Piece> piecesOf(const uint32_t grid[3], const uint32_t size[3]) {
+    std::vector<Piece> pieces;
+    if (uint64_t(size[0]) * size[1] * size[2] > kMaxLocalThreads) return pieces;
+    for (int i = 0; i < 3; i++) {
+        if (grid[i] == 0 || size[i] == 0 || size[i] > kMaxLocalThreads) return pieces;
+    }
+    for (uint32_t ends = 0; ends < 8; ends++) {   // (bit i: the threadgroups cut short along axis i)
+        Piece p;
+        bool any = true;
+        for (int i = 0; i < 3; i++) {
+            const uint32_t whole = grid[i] / size[i], rest = grid[i] % size[i];
+            const bool end = (ends >> i & 1) != 0;
+            p.groups[i] = end ? 1 : whole;
+            p.local[i] = end ? rest : size[i];
+            p.first[i] = end ? whole * size[i] : 0;
+            p.count[i] = whole + (rest != 0 ? 1 : 0);
+            p.less[i] = end || rest == 0 ? 0 : size[i] - rest;
+            any = any && p.groups[i] != 0 && p.local[i] != 0;
+        }
+        if (any) pieces.push_back(p);
+    }
+    return pieces;
+}
 
 bool regroup(uint32_t groups[3], uint32_t threads[3], uint32_t axes) {
     uint64_t grid[3];
