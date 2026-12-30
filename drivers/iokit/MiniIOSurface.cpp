@@ -885,6 +885,16 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 		    : alignUp((uint64_t) ((width + ew - 1) / ew) * bpe, MINISURF_ROW_ALIGN);
 	}
 	/*
+	 * Rows the GPU takes as they lie, for a picture of its maker's own row length too (it reads the length back from the
+	 * surface). CoreImage makes its intermediates of rows of 32 bytes' multiples, an iPhone's GPU's; over those a texture is
+	 * a copy the processor makes as the pass is recorded, so a step of a filter that read what the one before it drew, in
+	 * the same command buffer, read nothing: its convolutions, and Portrait's lights with them, came out black in parts.
+	 */
+	const uint32_t rowAsked = bpr;
+	if (wrapped == NULL && planeCount == 0 && eh == 1 && height > 1 && offset == 0 && bpr <= MINISURF_MAX_BYTES_PER_ROW) {
+		bpr = alignUp(bpr, MINISURF_ROW_ALIGN);
+	}
+	/*
 	 * A surface around its maker's memory gets a copy of that memory (`snapshot`, below) with four
 	 * rows to spare after it, and the GPU's side sizes its own copy of one the same way (BoardGPU.cpp
 	 * clientSurfaceBuffer): rows of the maker's bytesPerRow, which nothing above ties to the memory
@@ -916,7 +926,7 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 	alloc = dictNumber(props, "IOSurfaceAllocSize", 0);
 	if (alloc < needed) {
 		/* (a surface around the owner's memory has the owner's size: a mask's last row is only as long as it is wide) */
-		if (alloc != 0 && wrapped == NULL) {
+		if (alloc != 0 && wrapped == NULL && bpr == rowAsked) {
 			IOLog("MiniIOSurface: alloc size %u too small for %ux%u '%.4s', using %llu\n", alloc, width, height,
 			    (const char *) &format, needed);
 		}
@@ -2137,6 +2147,7 @@ IOSurfaceRootUserClient::methodCreate(IOExternalMethodArguments * args)
 		OSSafeReleaseNULL(obj);
 		return kIOReturnBadArgument;
 	}
+	const uint32_t rowAsked = dictNumber(props, "IOSurfaceBytesPerRow", 0);
 	uint64_t made_at = mach_absolute_time();
 	s = surfaceCreate(props, &ret);
 	made_at = mach_absolute_time() - made_at;
@@ -2197,10 +2208,10 @@ IOSurfaceRootUserClient::methodCreate(IOExternalMethodArguments * args)
 
 		gSurfaceTraced++;
 		proc_selfname(procname, sizeof(procname));
-		traceLine("MiniIOSurface: %s[%d] created surface %u: %ux%u '%c%c%c%c', %u bytes per row, %u planes, %u bytes\n",
+		traceLine("MiniIOSurface: %s[%d] created surface %u: %ux%u '%c%c%c%c', %u bytes per row (%u asked for), %u planes, %u bytes\n",
 		    procname, proc_selfpid(), s->sid, s->info.width, s->info.height, (int) (s->info.pixelFormat >> 24 & 0xff),
 		    (int) (s->info.pixelFormat >> 16 & 0xff), (int) (s->info.pixelFormat >> 8 & 0xff),
-		    (int) (s->info.pixelFormat & 0xff), s->info.bytesPerRow, s->info.planeCount, s->info.allocSize);
+		    (int) (s->info.pixelFormat & 0xff), s->info.bytesPerRow, rowAsked, s->info.planeCount, s->info.allocSize);
 	}
 
 	uint64_t mapped_at = mach_absolute_time();
