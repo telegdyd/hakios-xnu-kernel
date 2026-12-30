@@ -1246,7 +1246,9 @@ a6xx::TexConst Texture::storageDescriptor(uint32_t level) const {
 bool Texture::isShaped(const KernelTexture& t) const {
     switch (desc_.type) {
     case TextureType::k1D: return t.dim == kTexDim1D && !t.isArray;
-    case TextureType::k2D: return t.dim == kTexDim2D && !t.isArray;
+    // (as an array it is one of one layer: its descriptors say DEPTH 1. MPS gives plain textures to kernels that declare
+    // arrays: mps_stgf_applyCoefficientsSampling3, the last step of CMCapture's matting)
+    case TextureType::k2D: return t.dim == kTexDim2D;
     case TextureType::k2DArray: return t.dim == kTexDim2D && t.isArray;
     case TextureType::k3D: return t.dim == kTexDim3D;
     case TextureType::kCube: return t.dim == kTexDimCube && !t.isArray;

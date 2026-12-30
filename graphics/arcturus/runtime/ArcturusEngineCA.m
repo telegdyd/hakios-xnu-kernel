@@ -3997,6 +3997,10 @@ hm_shared_cache_parent(const char *dir)
 - (BOOL)areRasterOrderGroupsSupported { return NO; }
 - (BOOL)supportsRasterOrderGroups { return NO; }
 
+/* Metal derives this from Apple4 as well, and a kernel here loads and stores one image in every format there is. MPS asks
+ * it for the form of its kernels: with none it gave its guided filter's sampling kernel two textures for the one it has. */
+- (MTLReadWriteTextureTier)readWriteTextureSupport { return MTLReadWriteTextureTier2; }
+
 /*
  * Argument buffers: the base class answers Tier1 from the profile's limits. What is served here is more than that --
  * a draw or dispatch reads the buffer's words when it is recorded and binds the textures, samplers and buffers they name
@@ -6567,7 +6571,8 @@ hm_refuse_sampler(NSString *why)
  * layout here starts on a page. */
 - (MTLSizeAndAlign)heapTextureSizeAndAlignWithDescriptor:(MTLTextureDescriptor *)descriptor
 {
-	MTLTextureUsage usage = [descriptor usage] & ~(MTLTextureUsage)MTLTextureUsagePixelFormatView;
+	/* (without the hints creation drops: views to be made of it, and the window server's 0x10000) */
+	MTLTextureUsage usage = [descriptor usage] & (MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget);
 	const MTLTextureType type = [descriptor textureType];
 	const BOOL depth = [descriptor pixelFormat] == MTLPixelFormatDepth16Unorm || [descriptor pixelFormat] == MTLPixelFormatDepth32Float ||
 			   [descriptor pixelFormat] == MTLPixelFormatDepth32Float_Stencil8 || [descriptor pixelFormat] == MTLPixelFormatStencil8;

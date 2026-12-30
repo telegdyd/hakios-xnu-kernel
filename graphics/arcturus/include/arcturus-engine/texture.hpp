@@ -416,6 +416,7 @@ public:
     a6xx::TexConst storageDescriptor(uint32_t level) const;
     // whether a shader that addresses a texture as T (its dim and array form) addresses this one as what it is: the
     // TP reads the descriptor's TYPE and DEPTH, not the instruction's dimension, so any other pairing reads wrong texels
+    // (a 2D one is an array of one layer too)
     bool isShaped(const KernelTexture& t) const;
 
 private:

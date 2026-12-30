@@ -657,8 +657,6 @@ TEST(a_texture_dispatch_that_does_not_fit_is_refused_before_anything_reaches_the
         k.textures[0].dim = kTexDim3D;
         CHECK(has(refused(r, k, bind({}, {u32.get()})), "tex_fill addresses texture 0 as 3D image; texture 0 is of type 2"));
         k.textures[0].dim = kTexDim2D;
-        k.textures[0].isArray = 1;
-        CHECK(has(refused(r, k, bind({}, {u32.get()})), "tex_fill addresses texture 0 as 2D array image; texture 0 is of type 2"));
         k = texFillLike();
         // read_write through a texture made write-only: served, as Apple's driver serves it (only Metal's validation
         // layer holds a kernel to the usage)
@@ -897,7 +895,7 @@ TEST(an_image_kernel_stores_into_a_2d_array_or_a_3d_texture_through_a_layered_de
         const Kernel* k;
         const Texture* t;
         uint32_t type, depth;
-    } cases[] = {{&arrK, arr.get(), A6XX_TEX_2D, 4}, {&volK, vol.get(), A6XX_TEX_3D, 3}};
+    } cases[] = {{&arrK, arr.get(), A6XX_TEX_2D, 4}, {&volK, vol.get(), A6XX_TEX_3D, 3}, {&arrK, flat.get(), A6XX_TEX_2D, 1}};
     for (const auto& c : cases) {
         FakeGpu::Stats s = dispatched(r, *c.k, bind({}, {c.t}));
         CHECK_EQ(s.lastDispatch.ibo.size(), size_t(1));
@@ -905,13 +903,14 @@ TEST(an_image_kernel_stores_into_a_2d_array_or_a_3d_texture_through_a_layered_de
         const TexConst& d = s.lastDispatch.ibo[0];
         CHECK_EQ(fieldOf(d.dword[2], A6XX_TEX_CONST_2_TYPE__MASK, A6XX_TEX_CONST_2_TYPE__SHIFT), c.type);
         CHECK_EQ(fieldOf(d.dword[5], A6XX_TEX_CONST_5_DEPTH__MASK, A6XX_TEX_CONST_5_DEPTH__SHIFT), c.depth);
+        if (c.depth == 1) continue;   // (one layer: nothing lies a layer apart)
         CHECK_EQ(uint64_t(fieldOf(d.dword[3], A6XX_TEX_CONST_3_ARRAY_PITCH__MASK, A6XX_TEX_CONST_3_ARRAY_PITCH__SHIFT)) << A6XX_TEX_CONST_3_ARRAY_PITCH__SCALE,
                  c.t->sliceBytes());
         CHECK(c.t->sliceBytes() >= uint64_t(c.t->bytesPerRow()) * 8);
     }
-    // the twins: each kernel over the other shapes, and a plain 2D texture under either, is refused -- a layered store
-    // through a one-layer descriptor would land every layer on the first
-    CHECK(has(refused(r, arrK, bind({}, {flat.get()})), "tex_fill addresses texture 0 as 2D array image; texture 0 is of type 2"));
+    // (a plain 2D texture is an array of one layer: the last case.) The twins: each kernel over the other shapes, and a
+    // plain 2D texture under the 3D one, is refused
+    CHECK(has(refused(r, volK, bind({}, {flat.get()})), "tex_fill addresses texture 0 as 3D image; texture 0 is of type 2"));
     CHECK(has(refused(r, arrK, bind({}, {vol.get()})), "tex_fill addresses texture 0 as 2D array image; texture 0 is of type 7"));
     CHECK(has(refused(r, volK, bind({}, {arr.get()})), "tex_fill addresses texture 0 as 3D image; texture 0 is of type 3"));
     CHECK(has(refused(r, texFillLike(), bind({}, {arr.get()})), "tex_fill addresses texture 0 as 2D image; texture 0 is of type 3"));
