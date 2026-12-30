@@ -514,10 +514,15 @@ const Sampler* samplerById(uint64_t id) {
     return it != gSamplers.end() ? &it->second : nullptr;   // (an unordered_map's elements stay where they are)
 }
 
-std::shared_ptr<Texture> Texture::make(Gpu& gpu, const TextureDesc& desc, std::string* why) {
+std::shared_ptr<Texture> Texture::make(Gpu& gpu, const TextureDesc& desc, std::string* why, std::shared_ptr<Buffer> memory) {
     const FormatInfo* info = nullptr;
     uint64_t pitch = 0, bytes = 0;
     if (!plan(desc, &info, &pitch, &bytes, why)) {
+        return nullptr;
+    }
+    if (memory != nullptr && (desc.compressed || memory->length() < bytes)) {
+        refuse(why, desc.compressed ? std::string("a compressed texture in memory another had: its flag buffer is its own")
+                                    : "a texture of " + std::to_string(bytes) + " bytes in " + std::to_string(memory->length()) + " bytes of memory");
         return nullptr;
     }
     if (desc.compressed) {
@@ -569,7 +574,7 @@ std::shared_ptr<Texture> Texture::make(Gpu& gpu, const TextureDesc& desc, std::s
         return nullptr;
 #endif
     }
-    std::shared_ptr<Buffer> buffer = newBuffer(gpu, bytes, why);
+    std::shared_ptr<Buffer> buffer = memory != nullptr ? std::move(memory) : newBuffer(gpu, bytes, why);
     if (buffer == nullptr) {
         return nullptr;
     }

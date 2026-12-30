@@ -659,6 +659,30 @@ TEST(c_api_texture_replace_and_read_convert_the_stride) {
     arcturus_engine_close(d);
 }
 
+TEST(c_api_textures_lie_in_one_memory_a_heaps_way) {
+    arcturus_engine_device* d = arcturus_engine_open_fake();
+    arcturus_engine_texture* first = arcturus_engine_texture_new_layered(d, 3, 70, 64, 32, 2, 1, 3);
+    arcturus_engine_buffer* memory = arcturus_engine_texture_memory(first);
+    CHECK(memory != nullptr);
+    CHECK_EQ(arcturus_engine_buffer_length(memory), arcturus_engine_texture_allocated_bytes(first));
+    arcturus_engine_texture* second = arcturus_engine_texture_new_in(d, memory, 2, 70, 64, 32, 1, 1, 3);
+    CHECK(second != nullptr);
+    std::vector<uint32_t> in(64 * 32), out(64 * 32);
+    for (size_t i = 0; i < in.size(); i++) in[i] = uint32_t(i) * 0x01020304u;
+    CHECK_EQ(arcturus_engine_texture_replace(second, 0, 0, 64, 32, in.data(), 256), 0);
+    // what one is given is what the other, which starts where it does, reads; and the memory lasts as long as either
+    arcturus_engine_buffer_free(memory);
+    arcturus_engine_texture_free(second);
+    CHECK_EQ(arcturus_engine_texture_read_3d(first, 0, 0, 0, 0, 64, 32, 1, out.data(), 256, 0), 0);
+    CHECK(in == out);
+    memory = arcturus_engine_texture_memory(first);
+    CHECK(arcturus_engine_texture_new_in(d, memory, 3, 70, 64, 32, 3, 1, 3) == nullptr);   // a layer more than there is room for
+    CHECK(std::string(arcturus_engine_error()).find("bytes of memory") != std::string::npos);
+    arcturus_engine_buffer_free(memory);
+    arcturus_engine_texture_free(first);
+    arcturus_engine_close(d);
+}
+
 TEST(c_api_texture_dispatch) {
     std::vector<uint8_t> bc = readFile("out/host/kernels/tex_copy.bc");
     if (!arcturus_engine_has_compiler()) {

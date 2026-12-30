@@ -621,6 +621,34 @@ arcturus_engine_texture* arcturus_engine_texture_new_layered(arcturus_engine_dev
     return r;
 }
 
+arcturus_engine_buffer* arcturus_engine_texture_memory(arcturus_engine_texture* t) {
+    if (arcturus_engine_texture_origin(t) != 0) return nullptr;
+    auto* r = new arcturus_engine_buffer;
+    r->buffer = t->texture->buffer();
+    return r;
+}
+
+arcturus_engine_texture* arcturus_engine_texture_new_in(arcturus_engine_device* d, arcturus_engine_buffer* memory, unsigned type, unsigned pixelFormat,
+                                                  unsigned width, unsigned height, unsigned layers, unsigned levels, unsigned usage) {
+    TextureDesc desc;
+    desc.type = TextureType(type);
+    desc.format = PixelFormat(pixelFormat);
+    desc.width = width;
+    desc.height = height;
+    desc.depth = layers;
+    desc.mipLevels = levels;
+    desc.usage = usage;
+    std::string why;
+    std::shared_ptr<Texture> t = Texture::make(*d->gpu, desc, &why, memory->buffer);
+    if (t == nullptr) {
+        failed(why);
+        return nullptr;
+    }
+    auto* r = new arcturus_engine_texture;
+    r->texture = std::move(t);
+    return r;
+}
+
 arcturus_engine_texture* arcturus_engine_texture_new_cube(arcturus_engine_device* d, unsigned pixelFormat, unsigned size, unsigned usage) {
     TextureDesc desc;
     desc.type = TextureType::kCube;

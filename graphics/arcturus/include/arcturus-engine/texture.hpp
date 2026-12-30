@@ -284,7 +284,9 @@ class Texture {
 public:
     // nullptr with *why: a type, format or usage not served, a width or height outside 1..32767 (TEX_CONST_1's fields
     // are 15 bits), or no memory. The memory is a Buffer of textureBytes() bytes, so CommandBuffer::use()/keep() apply.
-    static std::shared_ptr<Texture> make(Gpu& gpu, const TextureDesc& desc, std::string* why);
+    // MEMORY, when given, is what it is laid in instead (a heap's, that an earlier texture has let go of): textureBytes() of
+    // it at least, or a refusal, as a compressed one is. What two textures of one memory do is kept in order by the Bo's hazards.
+    static std::shared_ptr<Texture> make(Gpu& gpu, const TextureDesc& desc, std::string* why, std::shared_ptr<Buffer> memory = nullptr);
     // what make would lay DESC out as, allocating nothing: its format, pitch and bytes (the memory make asks for), or
     // false with make's own refusal. -heapTextureSizeAndAlignWithDescriptor: answers with these bytes so that a heap
     // sized from it holds the texture make then gives

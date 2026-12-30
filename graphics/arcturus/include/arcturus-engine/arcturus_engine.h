@@ -171,6 +171,12 @@ unsigned arcturus_engine_kernel_imageblock_data_size(arcturus_engine_kernel *ker
  * buffer the command buffers keep alive while they use it) */
 arcturus_engine_texture *arcturus_engine_texture_new(arcturus_engine_device *device, unsigned type, unsigned pixel_format,
     unsigned width, unsigned height, unsigned usage);
+/* a texture's memory as a buffer, the caller's to free; NULL for a compressed one, a surface's or a buffer's rows */
+arcturus_engine_buffer *arcturus_engine_texture_memory(arcturus_engine_texture *texture);
+/* a texture laid in MEMORY from its first byte, as arcturus_engine_texture_new_layered lays one of its own (LAYERS 1 for a type
+ * without layers): a heap's texture, where one that was made aliasable has been. NULL with the reason, too little memory among them */
+arcturus_engine_texture *arcturus_engine_texture_new_in(arcturus_engine_device *device, arcturus_engine_buffer *memory, unsigned type,
+    unsigned pixel_format, unsigned width, unsigned height, unsigned layers, unsigned levels, unsigned usage);
 /* a 2D, one-level RGBA8Unorm (70), BGRA8Unorm (80), RGBA16Float (115) or XR (550 to 555, stored as RGBA16Float) texture
  * the GPU reads compressed (UBWC). With ShaderRead usage alone, what replace and read see are its rows, copied in by the
  * GPU before a draw or a dispatch samples it after they changed. With RenderTarget usage too, it is a render target the
