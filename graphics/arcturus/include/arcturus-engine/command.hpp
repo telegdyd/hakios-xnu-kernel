@@ -126,6 +126,8 @@ public:
     // a commit put off (it waits for an event first): what it uses is in use from here on all the same (Bo::claim)
     void held() { claimUses(); }
     void waitUntilCompleted();
+    // until the kernel has all of it, a committed one's last piece too: what is committed after that, to any queue, runs after it
+    void waitUntilScheduled();
     // how long the GPU had it: from commit to the fence, in nanoseconds (Metal's GPUStartTime..GPUEndTime, roughly)
     int64_t gpuNanoseconds() const { return completedAt_ - committedAt_; }
 

@@ -1496,4 +1496,10 @@ TEST(a_long_row_of_dispatches_is_handed_over_in_pieces) {
     CHECK_EQ(order.size(), size_t(5));
     for (int i = 0; i < int(order.size()); i++) CHECK_EQ(order[i], i);
     CHECK(allWords(*out, 0xcccccccc));
+    // (another queue goes on once it is scheduled: the kernel has its last piece by then)
+    auto cb = run(10, 5);
+    cb->waitUntilScheduled();
+    CHECK(cb->status() >= CommandBuffer::kScheduled);
+    CHECK_EQ(r.fake->stats().submits - after.submits, 4u);
+    cb->waitUntilCompleted();
 }

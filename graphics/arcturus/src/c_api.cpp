@@ -2286,7 +2286,8 @@ int arcturus_engine_queue_fence_passed(arcturus_engine_queue* q, uint32_t fence)
 }
 
 void arcturus_engine_cb_wait_scheduled(arcturus_engine_cb* cb) {
-    syncOne(cb);   // the posted commit has run: CommandQueue::submit has handed the buffer to the kernel (or it failed)
+    syncOne(cb);   // the posted commit has run: the buffer is the kernel's, or its queue's to hand over in pieces (or it failed)
+    cb->cb->waitUntilScheduled();
 }
 
 enum arcturus_engine_status arcturus_engine_cb_status(arcturus_engine_cb* cb) {

@@ -807,6 +807,11 @@ void CommandBuffer::waitUntilCompleted() {
     done_.wait(g, [this] { return finished_ || status_ <= kEnqueued; });
 }
 
+void CommandBuffer::waitUntilScheduled() {
+    std::unique_lock<std::mutex> g(lock_);
+    done_.wait(g, [this] { return status_ != kCommitted; });
+}
+
 
 std::string CommandBuffer::drawnNames() const {
     std::string out;
@@ -1591,7 +1596,11 @@ void CommandQueue::hand(std::shared_ptr<CommandBuffer> cb) {
         return;
     }
     cb->unclaimUses(cb->fence_);
-    cb->status_ = CommandBuffer::kScheduled;
+    {
+        std::lock_guard<std::mutex> s(cb->lock_);
+        cb->status_ = CommandBuffer::kScheduled;
+    }
+    cb->done_.notify_all();
     inFlight_.push_back(std::move(cb));
     changed_.notify_all();
 }

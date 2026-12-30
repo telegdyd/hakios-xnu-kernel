@@ -773,7 +773,8 @@ void arcturus_engine_cb_fail(arcturus_engine_cb *cb, const char *why);
 void arcturus_engine_cb_commit(arcturus_engine_cb *cb, void (*callback)(arcturus_engine_cb *cb, void *context), void *context);
 void arcturus_engine_cb_wait(arcturus_engine_cb *cb);
 /* until the commit has reached the kernel (Metal's waitUntilScheduled): with deferred recording arcturus_engine_cb_commit
- * only posts it to the queue's recording thread, and the GPU has nothing of it when that call returns */
+ * only posts it to the queue's recording thread, and the GPU has nothing of it when that call returns; and one that takes
+ * long goes there in pieces, with other queues' work between them */
 void arcturus_engine_cb_wait_scheduled(arcturus_engine_cb *cb);
 /* (metal_canary) the submission number a committed buffer was given, 0 before; whether QUEUE's submission FENCE has
  * been passed by the GPU, now, without waiting */
