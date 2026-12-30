@@ -523,6 +523,40 @@ quality_prioritization(id self, SEL selector)
 }
 
 /*
+ * A Portrait photograph taken with the blur in the viewfinder is of both rear lenses on an iPhone 11: its depth is found from what
+ * the two saw. Here the depth comes with the main lens's picture (camera_depth.m) and the other lens is not asked for one, so
+ * such a photograph waited for its three pictures for ever, and none was taken after it. It is of the main lens alone.
+ */
+#define CAPTURE_WITH_DEPTH      0x800ULL
+typedef id (*of_streams_fn)(id, SEL, long long, int, unsigned long long, unsigned long long, id, BOOL, BOOL, id);
+static of_streams_fn original_of_streams;
+
+static id
+of_streams(id self, SEL selector, long long number, int type, unsigned long long flags, unsigned long long scene, id statistics,
+    BOOL original, BOOL raw, id streams)
+{
+	CFArrayRef all = (CFArrayRef)streams;
+	const void *main_lens = NULL;
+
+	for (CFIndex i = 0; (flags & CAPTURE_WITH_DEPTH) != 0 && all != NULL && CFArrayGetCount(all) > 1 && i < CFArrayGetCount(all); i++) {
+		const id one = (id)CFArrayGetValueAtIndex(all, i);
+		CFStringRef port = (CFStringRef)((id (*)(id, SEL))objc_msgSend)(one, sel_registerName("portType"));
+
+		if (port != NULL && CFEqual(port, CFSTR("PortTypeBack"))) {
+			main_lens = one;
+		}
+	}
+	CFArrayRef alone = main_lens != NULL ? CFArrayCreate(NULL, &main_lens, 1, &kCFTypeArrayCallBacks) : NULL;
+	const id made = original_of_streams(self, selector, number, type, flags, scene, statistics, original, raw,
+	    alone != NULL ? (id)alone : streams);
+
+	if (alone != NULL) {
+		CFRelease(alone);
+	}
+	return made;
+}
+
+/*
  * How many frames a photograph is made of: 5 in good light, for processors that make them one. The device gives 3 pictures of
  * each (camera_device.c, STILL_PICTURES), so with more to come a photograph never ended, and one asked for before it had was
  * never taken.
@@ -2384,6 +2418,8 @@ camera_init(void)
 	if (replace("BWStillImageCaptureStreamSettings", "expectedFrameCaptureCount", "i@:", (IMP)frame_count, &was)) {
 		original_frame_count = (int_getter)was;
 	}
+	replace("BWStillImageCaptureSettings", "initWithSettingsID:captureType:captureFlags:sceneFlags:frameStatisticsByPortType:"
+	    "deliverOriginalImage:deliverSushiRaw:captureStreamSettings:", "@@:qiQQ@BB@", (IMP)of_streams, (IMP *)&original_of_streams);
 	replace("FigCaptureSourceAttributes", "previewQualityAdjustedPhotoFilterRenderingSupported", "B@:", (IMP)no_bool, NULL);
 	replace("BWStillImageFrameCoordinatorNode", "renderSampleBuffer:forInput:", "v@:^{}@", (IMP)frame_coord_render, NULL);
 	if (hakios_camera_has_large()) {
