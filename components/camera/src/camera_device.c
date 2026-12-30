@@ -710,6 +710,7 @@ struct stream {
 	int32_t         focus_command, manual_focus_command;
 	bool            lock_after_focus;
 	float           af_window[4];   /* AFWindowParams: where to focus, as fractions of the frame (x0, y0, x1, y1) */
+	bool            af_strict;      /* RegionStrictness: there and nowhere else, a tap; else on a face, if there is one */
 	float           person_distance;        /* whoever is in Portrait's picture, in metres (person_at()) */
 	CFDictionaryRef depth_data;             /* the last depth_attach() made, of the mask and the distance it was made of */
 	unsigned        depth_number;
@@ -760,6 +761,20 @@ command_number(CFTypeRef command, const char *name)
 		CFRelease(key);
 	}
 	return number;
+}
+
+/* Is it a dictionary that has VALUE under NAME? */
+static bool
+command_says(CFTypeRef command, const char *name, CFStringRef value)
+{
+	if (command == NULL || CFGetTypeID(command) != CFDictionaryGetTypeID()) {
+		return false;
+	}
+	CFStringRef key = CFStringCreateWithCString(NULL, name, kCFStringEncodingUTF8);
+	CFTypeRef is = CFDictionaryGetValue(command, key);
+
+	CFRelease(key);
+	return is != NULL && CFEqual(is, value);
 }
 
 bool hakios_camera_no_border;           /* the wide camera's zoom comes without the graph's border (inject_capture.c) */
@@ -1426,6 +1441,7 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 		    key_is(key, "PeakTrackingFocusNow")) {
 			s->focus_command = command_number(value, "CommandID");
 			s->lock_after_focus = command_number(value, "LockAfterFocus") != 0;
+			s->af_strict = command_says(value, "RegionStrictness", CFSTR("Strict"));
 			s->af_locked = false;
 			if (value != kCFBooleanFalse) {
 				s->af_now = true;
@@ -2920,8 +2936,8 @@ depth_attach(struct stream *s, CVPixelBufferRef pb, bool moving)
 }
 
 /*
- * Where to focus, of the frame: where iOS says; and in Portrait on who is seen, as long as nobody has tapped elsewhere (until
- * then it says the middle), as an iPhone does by the faces its ISP finds.
+ * Where to focus, of the frame: where iOS says; and in Portrait on who is seen, as long as nobody has tapped (until then it asks
+ * for the middle, or a face), as an iPhone does by the faces its ISP finds.
  */
 static void
 focus_window(const struct stream *s, float window[4])
@@ -2935,7 +2951,7 @@ focus_window(const struct stream *s, float window[4])
 	}
 	/* (the picture is the frame's middle) */
 	const float cut = fmaxf(1, s->out[0].cut);
-	if (fabsf(w[0] + w[2] - 1) > 0.02f || fabsf(w[1] + w[3] - 1) > 0.02f || !hakios_depth_subject(who)) {
+	if (s->af_strict || !hakios_depth_subject(who)) {
 		for (int i = 0; i < 4; i++) {
 			who[i] = fminf(1, fmaxf(0, 0.5f + (w[i] - 0.5f) * cut));
 		}
@@ -5678,6 +5694,7 @@ worker(void *context)
 				s->af_window[1] = fminf(0.75f, fmaxf(0, y - 0.125f));
 				s->af_window[2] = s->af_window[0] + 0.187f;
 				s->af_window[3] = s->af_window[1] + 0.25f;
+				s->af_strict = true;
 				s->af_now = true;
 				s->af_locked = s->ae_locked = false;
 				s->ae_spot = true;

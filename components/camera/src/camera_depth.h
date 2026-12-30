@@ -27,8 +27,8 @@ unsigned hakios_depth_number(void);
 bool hakios_depth_subject(float where[4]);
 
 /*
- * A focus window of the picture that has somebody in part of it, made smaller to lie on them: half on them and half on what is
- * behind, its depth would be neither's, and nothing out of focus.
+ * A focus window of the picture that has somebody in part of it, made smaller to lie on them, or on what is behind them,
+ * whichever is in its middle: half on the one and half on the other, its depth would be neither's, and nothing out of focus.
  */
 void hakios_depth_narrow(float window[4]);
 

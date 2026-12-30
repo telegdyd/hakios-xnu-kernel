@@ -392,6 +392,34 @@ hakios_depth_subject(float where[4])
 	return there;
 }
 
+/*
+ * How much of window U of the mask is them, or with `them' false what is behind them, 0 to 1; and where of the mask that part
+ * has its middle. Under the lock.
+ */
+static float
+part_of(const float u[4], bool them, float middle[2])
+{
+	const int x0 = MAX(0, (int)(u[0] * mask_wide)), x1 = MIN((int)mask_wide, (int)ceilf(u[2] * mask_wide));
+	const int y0 = MAX(0, (int)(u[1] * mask_high)), y1 = MIN((int)mask_high, (int)ceilf(u[3] * mask_high));
+	uint64_t all = 0, along = 0, down = 0;
+
+	for (int y = y0; y < y1; y++) {
+		for (int x = x0; x < x1; x++) {
+			const uint32_t of = them ? mask[y][x] : 255 - mask[y][x];
+
+			all += of;
+			along += (uint64_t)of * x;
+			down += (uint64_t)of * y;
+		}
+	}
+	if (all == 0) {
+		return 0;
+	}
+	middle[0] = (along / (float)all + 0.5f) / mask_wide;
+	middle[1] = (down / (float)all + 0.5f) / mask_high;
+	return all / (255.0f * (x1 - x0) * (y1 - y0));
+}
+
 void
 hakios_depth_narrow(float window[4])
 {
@@ -402,24 +430,22 @@ hakios_depth_narrow(float window[4])
 	const float upright[4][4] = { { w[0], w[1], w[2], w[3] }, { 1 - w[3], w[0], 1 - w[1], w[2] }, { 1 - w[2], 1 - w[3], 1 - w[0], 1 - w[1] },
 				      { w[1], 1 - w[2], w[3], 1 - w[0] } };
 	const float *u = upright[mask_turn & 3];
-	const int x0 = MAX(0, (int)(u[0] * mask_wide)), x1 = MIN((int)mask_wide, (int)ceilf(u[2] * mask_wide));
-	const int y0 = MAX(0, (int)(u[1] * mask_high)), y1 = MIN((int)mask_high, (int)ceilf(u[3] * mask_high));
-	uint64_t all = 0, along = 0, down = 0;
+	/* what was tapped is what the window has in its middle */
+	float at[2] = { (u[0] + u[2]) / 2, (u[1] + u[3]) / 2 }, middle[2] = { at[0], at[1] };
+	const bool them = somebody && mask[MAX(0, MIN((int)mask_high - 1, (int)(at[1] * mask_high)))]
+					  [MAX(0, MIN((int)mask_wide - 1, (int)(at[0] * mask_wide)))] >= 128;
 
-	for (int y = y0; somebody && y < y1; y++) {
-		for (int x = x0; x < x1; x++) {
-			all += mask[y][x];
-			along += (uint64_t)mask[y][x] * x;
-			down += (uint64_t)mask[y][x] * y;
+	if (somebody && part_of(u, them, middle) < 0.98f) {
+		/* a third of the window there; and where their outline goes through that too, half of the third, on the side tapped */
+		float wide = (u[2] - u[0]) / 6, high = (u[3] - u[1]) / 6;
+		const float third[4] = { at[0] - wide, at[1] - high, at[0] + wide, at[1] + high };
+
+		if (part_of(third, them, middle) < 0.98f) {
+			memcpy(at, middle, sizeof(at));
+			wide /= 2;
+			high /= 2;
 		}
-	}
-	const float part = x1 > x0 && y1 > y0 ? all / (255.0f * (x1 - x0) * (y1 - y0)) : 0;
-
-	if (part > 0.2f && part < 0.98f) {
-		/* a third of the window, about the middle of what of them is in it */
-		const float x = (along / (float)all + 0.5f) / mask_wide, y = (down / (float)all + 0.5f) / mask_high;
-		const float wide = (u[2] - u[0]) / 6, high = (u[3] - u[1]) / 6;
-		const float s[4] = { fmaxf(0, x - wide), fmaxf(0, y - high), fminf(1, x + wide), fminf(1, y + high) };
+		const float s[4] = { fmaxf(0, at[0] - wide), fmaxf(0, at[1] - high), fminf(1, at[0] + wide), fminf(1, at[1] + high) };
 		const float turned[4][4] = { { s[0], s[1], s[2], s[3] }, { s[1], 1 - s[2], s[3], 1 - s[0] },
 					     { 1 - s[2], 1 - s[3], 1 - s[0], 1 - s[1] }, { 1 - s[3], s[0], 1 - s[1], s[2] } };
 
