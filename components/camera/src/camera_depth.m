@@ -482,11 +482,47 @@ hakios_depth_see(CVPixelBufferRef picture, int turn)
 	});
 }
 
+/* Where a picture's first dot is in the mask, and what the way to its right edge and down to its last line add (lock held) */
+struct lies {
+	bool there;
+	float x0, y0, right_x, right_y, down_x, down_y;
+};
+
+static struct lies
+mask_lies(void)
+{
+	const bool there = somebody && mask_wide > 1 && mask_high > 1;
+	const float w = there ? mask_wide - 1.001f : 0, h = there ? mask_high - 1.001f : 0;
+
+	return (struct lies) {
+		.there = there,
+		.x0 = mask_turn == 1 || mask_turn == 2 ? w : 0, .y0 = mask_turn == 2 || mask_turn == 3 ? h : 0,
+		.right_x = mask_turn == 0 ? w : mask_turn == 2 ? -w : 0, .right_y = mask_turn == 1 ? h : mask_turn == 3 ? -h : 0,
+		.down_x = mask_turn == 1 ? -w : mask_turn == 3 ? w : 0, .down_y = mask_turn == 0 ? h : mask_turn == 2 ? -h : 0,
+	};
+}
+
+/* The mask along line Y of a picture of WIDTH by HEIGHT, 0 to 255 (lock held) */
+static void
+mask_line(const struct lies *l, size_t y, size_t width, size_t height, float line[])
+{
+	const float v = (y + 0.5f) / height;
+
+	for (size_t x = 0; x < width; x++) {
+		const float u = (x + 0.5f) / width, mx = l->x0 + l->right_x * u + l->down_x * v, my = l->y0 + l->right_y * u + l->down_y * v;
+		const uint32_t ix = (uint32_t)mx, iy = (uint32_t)my;
+		const float fx = mx - ix, fy = my - iy;
+
+		line[x] = (mask[iy][ix] * (1 - fx) + mask[iy][ix + 1] * fx) * (1 - fy) + (mask[iy + 1][ix] * (1 - fx) + mask[iy + 1][ix + 1] * fx) * fy;
+	}
+}
+
 bool
 hakios_depth_fill(CVPixelBufferRef map, float distance)
 {
 	const float near = fminf(NEAREST, 1 / fmaxf(0.1f, distance) / (float)HAKIOS_DEPTH_UNIT), far = near / 10;
 	const size_t width = CVPixelBufferGetWidth(map), height = CVPixelBufferGetHeight(map);
+	float is[width];
 
 	if (CVPixelBufferLockBaseAddress(map, 0) != kCVReturnSuccess) {
 		return false;
@@ -495,34 +531,47 @@ hakios_depth_fill(CVPixelBufferRef map, float distance)
 	const size_t stride = CVPixelBufferGetBytesPerRow(map);
 
 	pthread_mutex_lock(&lock);
-	const bool there = somebody && mask_wide > 1 && mask_high > 1;
-	/* where the map's first dot is in the mask, and what a dot to the right and one down add, in 1/256 of the mask's */
-	const float w = there ? mask_wide - 1.001f : 0, h = there ? mask_high - 1.001f : 0;
-	const float x0 = mask_turn == 1 || mask_turn == 2 ? w : 0, y0 = mask_turn == 2 || mask_turn == 3 ? h : 0;
-	const float right_x = mask_turn == 0 ? w : mask_turn == 2 ? -w : 0, right_y = mask_turn == 1 ? h : mask_turn == 3 ? -h : 0;
-	const float down_x = mask_turn == 1 ? -w : mask_turn == 3 ? w : 0, down_y = mask_turn == 0 ? h : mask_turn == 2 ? -h : 0;
+	const struct lies l = mask_lies();
 
+	memset(is, 0, sizeof(is));
 	for (size_t y = 0; y < height; y++) {
 		uint16_t *line = (uint16_t *)(void *)(to + y * stride);
-		const float v = (y + 0.5f) / height;
 
+		if (l.there) {
+			mask_line(&l, y, width, height, is);
+		}
 		for (size_t x = 0; x < width; x++) {
-			if (!there) {
-				line[x] = (uint16_t)far;
-				continue;
-			}
-			const float u = (x + 0.5f) / width, mx = x0 + right_x * u + down_x * v, my = y0 + right_y * u + down_y * v;
-			const uint32_t ix = (uint32_t)mx, iy = (uint32_t)my;
-			const float fx = mx - ix, fy = my - iy;
-			const float is = (mask[iy][ix] * (1 - fx) + mask[iy][ix + 1] * fx) * (1 - fy) +
-			    (mask[iy + 1][ix] * (1 - fx) + mask[iy + 1][ix + 1] * fx) * fy;
-
-			line[x] = (uint16_t)(far + (near - far) * is / 255);
+			line[x] = (uint16_t)(far + (near - far) * is[x] / 255);
 		}
 	}
 	pthread_mutex_unlock(&lock);
 	CVPixelBufferUnlockBaseAddress(map, 0);
-	return there;
+	return l.there;
+}
+
+bool
+hakios_depth_mask(CVPixelBufferRef to)
+{
+	const size_t width = CVPixelBufferGetWidth(to), height = CVPixelBufferGetHeight(to), stride = CVPixelBufferGetBytesPerRow(to);
+	float is[width];
+
+	if (CVPixelBufferLockBaseAddress(to, 0) != kCVReturnSuccess) {
+		return false;
+	}
+	uint8_t *at = CVPixelBufferGetBaseAddress(to);
+
+	pthread_mutex_lock(&lock);
+	const struct lies l = mask_lies();
+
+	for (size_t y = 0; l.there && y < height; y++) {
+		mask_line(&l, y, width, height, is);
+		for (size_t x = 0; x < width; x++) {
+			at[y * stride + x] = (uint8_t)(is[x] + 0.5f);
+		}
+	}
+	pthread_mutex_unlock(&lock);
+	CVPixelBufferUnlockBaseAddress(to, 0);
+	return l.there;
 }
 
 unsigned

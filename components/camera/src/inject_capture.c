@@ -1274,6 +1274,9 @@ rear_status(id self, SEL sel, void *sample_buffer, id statistics, uint64_t scene
 
 	if (effect != NULL && (*effect == 1 || *effect == 3)) {
 		*effect = hakios_depth_subject(who) ? 1 : 3;
+		if (stage != NULL) {
+			*stage = *effect == 1 ? 2 : 1;
+		}
 	}
 	return said;
 }
@@ -1302,6 +1305,67 @@ blur_prepare(id self, SEL sel, id parameters, id format, id media)
 		    (IMP *)&original_depth_turn);
 	});
 	return original_blur_prepare(self, sel, parameters, format, media);
+}
+
+/*
+ * Portrait's lights in the viewfinder. The blur's renderer lights by who is in the picture, which a network of CMCapture's own
+ * finds in every one of them ("StreamingPersonSegmentationMask"); without it the picture gets the light's colours and nothing
+ * else, not even the blur. Here it is known already, from the depth (camera_depth.m), and is hung on the picture. Natural
+ * Light, which has no parameters, does without.
+ */
+#define MASK_WIDE 512
+#define MASK_HIGH 384
+static CMSampleBufferRef
+seen_mask(void *sample_buffer)
+{
+	static CVPixelBufferPoolRef pool;
+	static CVPixelBufferRef last;
+	static unsigned number;
+	static bool there;
+	const unsigned now = hakios_depth_number();
+	CVPixelBufferRef made = NULL;
+
+	if (pool == NULL) {
+		const int32_t is[] = { kCVPixelFormatType_OneComponent8, MASK_WIDE, MASK_HIGH };
+		const CFStringRef names[] = { kCVPixelBufferPixelFormatTypeKey, kCVPixelBufferWidthKey, kCVPixelBufferHeightKey };
+		CFMutableDictionaryRef of = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+		CFDictionaryRef surface = CFDictionaryCreate(NULL, NULL, NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+
+		for (unsigned i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+			put_number(of, names[i], kCFNumberSInt32Type, &is[i]);
+		}
+		CFDictionarySetValue(of, kCVPixelBufferIOSurfacePropertiesKey, surface);
+		(void)CVPixelBufferPoolCreate(NULL, NULL, of, &pool);
+		CFRelease(surface);
+		CFRelease(of);
+	}
+	if ((last == NULL || now != number) && pool != NULL && CVPixelBufferPoolCreatePixelBuffer(NULL, pool, &made) == kCVReturnSuccess) {
+		there = hakios_depth_mask(made);
+		number = now;
+		CVPixelBufferRelease(last);
+		last = made;
+	}
+	return there && last != NULL ? as_media(sample_buffer, last) : NULL;
+}
+
+static void (*original_blur_render)(id, SEL, id, CVPixelBufferRef, void *, CVPixelBufferRef, id);
+static void
+blur_render(id self, SEL sel, id parameters, CVPixelBufferRef picture, void *sample_buffer, CVPixelBufferRef into, id done)
+{
+	CMSampleBufferRef mask = parameters != nil && sample_buffer != NULL ? seen_mask(sample_buffer) : NULL;
+
+	if (mask != NULL) {
+		CFTypeRef had = CMGetAttachment(sample_buffer, CFSTR("AttachedMedia"), NULL);
+		CFMutableDictionaryRef all = had != NULL && CFGetTypeID(had) == CFDictionaryGetTypeID() ?
+		    CFDictionaryCreateMutableCopy(NULL, 0, had) :
+		    CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+
+		CFDictionarySetValue(all, CFSTR("StreamingPersonSegmentationMask"), mask);
+		CMSetAttachment(sample_buffer, CFSTR("AttachedMedia"), all, kCMAttachmentMode_ShouldPropagate);
+		CFRelease(all);
+		CFRelease(mask);
+	}
+	original_blur_render(self, sel, parameters, picture, sample_buffer, into, done);
 }
 
 /*
@@ -1627,10 +1691,7 @@ without_unsupported(CFDictionaryRef dictionary)
 	bool has_iris_vis = CFDictionaryGetValue(dictionary, CFSTR("IrisVideoStabilizationSupported")) == kCFBooleanTrue;
 	bool has_overcap = CFDictionaryGetValue(dictionary, CFSTR("ConfigureForSpatialOverCaptureSupport")) == kCFBooleanTrue ||
 	    CFDictionaryGetValue(dictionary, CFSTR("SpatialOverCaptureSupported")) == kCFBooleanTrue;
-	/* (Portrait's lights: they want a face's shape from a network that is not there) */
-	bool has_lights = CFDictionaryGetValue(dictionary, CFSTR("StagePreviewRenderingSupported")) == kCFBooleanTrue ||
-	    CFDictionaryGetValue(dictionary, CFSTR("StudioAndContourPreviewRenderingSupported")) == kCFBooleanTrue;
-	if (!has_iris_vis && !has_overcap && !has_lights) {
+	if (!has_iris_vis && !has_overcap) {
 		return CFRetain(dictionary);
 	}
 	CFMutableDictionaryRef copy = CFDictionaryCreateMutableCopy(NULL, 0, dictionary);
@@ -1640,10 +1701,6 @@ without_unsupported(CFDictionaryRef dictionary)
 	if (has_overcap) {
 		CFDictionarySetValue(copy, CFSTR("ConfigureForSpatialOverCaptureSupport"), kCFBooleanFalse);
 		CFDictionarySetValue(copy, CFSTR("SpatialOverCaptureSupported"), kCFBooleanFalse);
-	}
-	if (has_lights) {
-		CFDictionarySetValue(copy, CFSTR("StagePreviewRenderingSupported"), kCFBooleanFalse);
-		CFDictionarySetValue(copy, CFSTR("StudioAndContourPreviewRenderingSupported"), kCFBooleanFalse);
 	}
 	if (!said) {
 		said = true;
@@ -2023,6 +2080,8 @@ front_depth(CFArrayRef devices, CFNumberRef from_camera)
 		say("hakios: cameracaptured: the front camera's formats are not as known: no Portrait with it\n");
 		return;
 	}
+	/* (Portrait's lights in the viewfinder) */
+	const CFStringRef lights[] = { CFSTR("StagePreviewRenderingSupported"), CFSTR("StudioAndContourPreviewRenderingSupported") };
 	const void *names[count], *formats[count];
 
 	CFDictionaryGetKeysAndValues(ours, names, formats);
@@ -2032,6 +2091,13 @@ front_depth(CFArrayRef devices, CFNumberRef from_camera)
 
 		CFTypeRef value = like != NULL ? CFDictionaryGetValue(like, CFSTR("SupportedDepthDataFormats")) : NULL;
 
+		for (unsigned k = 0; like != NULL && k < sizeof(lights) / sizeof(lights[0]); k++) {
+			CFTypeRef shows = CFDictionaryGetValue(like, lights[k]);
+
+			if (shows != NULL) {
+				CFDictionarySetValue((CFMutableDictionaryRef)formats[i], lights[k], shows);
+			}
+		}
 		if (value != NULL) {
 			CFDictionarySetValue((CFMutableDictionaryRef)formats[i], CFSTR("SupportedDepthDataFormats"), value);
 			made++;
@@ -2517,6 +2583,8 @@ camera_init(void)
 	    "B@:^{}@QBBii^i^i", (IMP)rear_status, (IMP *)&original_rear_status);
 	replace("BWStreamingCVAFilterRenderer", "prepareForRenderingWithParameters:inputVideoFormat:inputMediaPropertiesByAttachedMediaKey:",
 	    "i@:@@@", (IMP)blur_prepare, (IMP *)&original_blur_prepare);
+	replace("BWStreamingCVAFilterRenderer", "renderUsingParameters:inputPixelBuffer:inputSampleBuffer:processedPixelBuffer:completionHandler:",
+	    "v@:@^{}^{}^{}@?", (IMP)blur_render, (IMP *)&original_blur_render);
 	replace("FigCaptureSourceAttributes", "videoZoomFactorsForDepthDataDelivery", "@@:", (IMP)depth_zooms, (IMP *)&original_depth_zooms);
 	replace("BWMultiStreamCameraSourceNodeConfiguration", "setDepthType:", "v@:i", (IMP)node_depth_type,
 	    (IMP *)&original_node_depth_type);
@@ -2542,8 +2610,6 @@ camera_init(void)
 	replace("BWVISProcessorControllerConfiguration", "p3ToBT2020ConversionEnabled", "B@:", (IMP)no_bool, NULL);
 	replace("FigCaptureSourceVideoFormat", "isSpatialOverCaptureSupported", "B@:", (IMP)no_bool, NULL);
 	replace("FigCaptureSourceVideoFormat", "configureForSpatialOverCaptureSupport", "B@:", (IMP)no_bool, NULL);
-	replace("FigCaptureSourceVideoFormat", "isStagePreviewRenderingSupported", "B@:", (IMP)no_bool, NULL);
-	replace("FigCaptureSourceVideoFormat", "isStudioAndContourPreviewRenderingSupported", "B@:", (IMP)no_bool, NULL);
 	/* (the dictionary an object or a CFDictionaryRef in the method's types) */
 	if (replace("FigCaptureSourceVideoFormat", "initWithFigCaptureStreamFormatDictionary:", "@@:@", (IMP)format_init, &was) ||
 	    replace("FigCaptureSourceVideoFormat", "initWithFigCaptureStreamFormatDictionary:", "@@:^{}", (IMP)format_init, &was)) {

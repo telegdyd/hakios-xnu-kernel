@@ -17,7 +17,9 @@ void hakios_depth_see(CVPixelBufferRef picture, int turn);
  */
 bool hakios_depth_fill(CVPixelBufferRef map, float distance);
 #define HAKIOS_DEPTH_UNIT       (1.0 / 2048)
-/* One more each time what hakios_depth_fill() gives may be another: with the same number and distance it is the same */
+/* Into TO ('L008'), who or what is seen in the newest of them: 255 where they are. False: nobody is, TO is as it was. */
+bool hakios_depth_mask(CVPixelBufferRef to);
+/* One more each time what these two give may be another: with the same number (and distance) it is the same */
 unsigned hakios_depth_number(void);
 
 /*
