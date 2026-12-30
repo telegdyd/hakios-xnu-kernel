@@ -65,7 +65,10 @@ struct lx_radio {
     uint8_t answer_elements[ELEMENTS_MOST];
     struct { int start, amsdu, active; unsigned size, token, timeout, ssn; } ba[8];
     unsigned ba_asked;
-    struct work_struct ba_work;
+    struct work_struct ba_work, answers_work;
+    struct sk_buff *answers[4];
+    unsigned answers_n;
+    bool group_new;
 };
 enum { ANSWER_NONE, ANSWER_AUTHENTICATED, ANSWER_ASSOCIATED, ANSWER_REFUSED, ANSWER_GONE };
 static unsigned sent, downs, lost;
@@ -79,6 +82,7 @@ static void lx_os_wakeup(void *p) { (void)p; }
 static void lx_os_net_link(int up) { if (!up) downs++; }
 static void lx_os_station_lost(int e) { (void)e; lost++; }
 static void queue_work(void *q, struct work_struct *w) { (void)q; (void)w; }
+#define nitems(a) (sizeof(a)/sizeof((a)[0]))
 static struct sk_buff *dev_alloc_skb(unsigned n) { assert(n<=512); return calloc(1,sizeof(struct sk_buff)); }
 static void skb_reserve(struct sk_buff *s,unsigned n) { s->data=s->bytes+n; }
 static void *skb_put(struct sk_buff *s,unsigned n) { void *p=s->data+s->len; s->len+=n; assert(s->data+s->len<=s->bytes+512); return p; }
@@ -91,6 +95,11 @@ static void tx(struct ieee80211_hw *hw,struct ieee80211_tx_control *c,struct sk_
 """
 
 tests = r"""
+/* (the answers' work, without its doze: answers_station.py has that) */
+static void answers_go(struct lx_radio *r) {
+    for (unsigned i=0; i<r->answers_n; i++) frame_send(r,r->answers[i]);
+    r->answers_n=0;
+}
 static void request(uint8_t *f,unsigned pn) {
     memset(f,0,44); f[0]=0xd0; f[1]=0x40;
     memset(f+4,2,6); memset(f+10,4,12);
@@ -105,13 +114,15 @@ int main(void) {
     r.wpa.pmf=1; r.wpa.replay_known=1; r.reached=IEEE80211_STA_ASSOC; r.joined=1;
     uint8_t f[64]; request(f,1);
     management_received(&r,f,44,&rx);
+    assert(sent==0 && r.answers_n==1); /* not from the receive path: the chip may be going to rest */
+    answers_go(&r);
     assert(sent==1 && transmitted_length==36 && transmitted[0]==0xd0 && transmitted[1]==0x40);
     assert(transmitted[24]==1 && transmitted[27]==0x20 && transmitted[32]==8 && transmitted[33]==1);
     assert(transmitted[34]==0x12 && transmitted[35]==0x34 && transmitted_key==r.pairwise_key);
-    request(f,1); management_received(&r,f,44,&rx); assert(sent==1); /* replay */
-    request(f,2); f[10]=6; management_received(&r,f,44,&rx); assert(sent==1); /* wrong sender */
-    request(f,2); f[16]=6; management_received(&r,f,44,&rx); assert(sent==1); /* wrong BSSID */
-    request(f,2); f[4]=6; management_received(&r,f,44,&rx); assert(sent==1); /* wrong destination */
+    request(f,1); management_received(&r,f,44,&rx); assert(!r.answers_n); /* replay */
+    request(f,2); f[10]=6; management_received(&r,f,44,&rx); assert(!r.answers_n); /* wrong sender */
+    request(f,2); f[16]=6; management_received(&r,f,44,&rx); assert(!r.answers_n); /* wrong BSSID */
+    request(f,2); f[4]=6; management_received(&r,f,44,&rx); assert(sent==1 && !r.answers_n); /* wrong destination */
     request(f,2); f[0]=0xc0; f[1]=0; f[24]=3;
     management_received(&r,f,26,&rx); assert(r.joined && !downs); /* forged deauth */
     request(f,2); f[0]=0xa0; f[1]=0; f[24]=3;
@@ -159,7 +170,7 @@ with tempfile.TemporaryDirectory(prefix='hakios-pmf-station-') as tmp:
     tmp = Path(tmp)
     code = prefix + ''.join(function(s) for s in (
         'static struct sk_buff *\nframe_new(', 'static void\nframe_send(',
-        'static uint8_t *\nmanagement(', 'static void\nmanagement_received(')) + tests
+        'static uint8_t *\nmanagement(', 'static void\nanswer_later(', 'static void\nmanagement_received(')) + tests
     (tmp / 'test.c').write_text(code)
     subprocess.run([os.environ.get('CC', 'clang'), '-std=gnu11', '-O1', '-g',
                     '-Wall', '-Wextra', '-Werror', '-fsanitize=address,undefined',

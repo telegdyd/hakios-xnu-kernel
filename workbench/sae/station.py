@@ -105,7 +105,7 @@ with tempfile.TemporaryDirectory(prefix='hakios-sae-station-') as tmp:
         subprocess.run(['python3',str(root/'workbench/sae/reference.py'),'1'],stdout=out,check=True)
     code = prefix+''.join(function(s) for s in (
         'static struct sk_buff *\nframe_new(', 'static void\nframe_send(',
-        'static uint8_t *\nmanagement(', 'static void\nmanagement_received(',
+        'static uint8_t *\nmanagement(', 'static void\nanswer_later(', 'static void\nmanagement_received(',
         'static void\npersonal_elements(', 'static int\nsae_entropy(', 'static int\nsae_authenticate('))+tests
     (tmp/'test.c').write_text(code)
     subprocess.run([os.environ.get('CC','clang'),'-std=gnu11','-O1','-g','-Wall','-Wextra','-Werror',

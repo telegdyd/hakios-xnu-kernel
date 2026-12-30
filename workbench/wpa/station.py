@@ -58,7 +58,6 @@ struct lx_radio {
     int hw;
     void *vif, *sta;
     struct ieee80211_key_conf *group_key;
-    struct work_struct group_work;
     unsigned rekeys;
 };
 struct lx_target { uint8_t *elements; unsigned elements_length, capability; };
@@ -148,7 +147,7 @@ int main(void) {
         assert(error==0 && installed.cipher==WLAN_CIPHER_SUITE_CCMP && installed.len==16);
         assert(installed.flags==IEEE80211_KEY_FLAG_PAIRWISE && last_sta==radio.sta);
         key_drop(&radio,&pair,true); assert(pair==NULL);
-        group_rekey(&radio.group_work);
+        group_rekey(&radio);
         assert(radio.group_key && installed.len==(c==2 ? 32u:16u));
         assert(installed.cipher==(c==2 ? WLAN_CIPHER_SUITE_TKIP:WLAN_CIPHER_SUITE_CCMP));
         assert(installed.iv==8 && installed.icv==(c==2 ? 4u:8u));
@@ -156,17 +155,17 @@ int main(void) {
         assert(memcmp(installed.key,radio.wpa.group,installed.len)==0);
         int before=disables;
         int before_sets=sets;
-        group_rekey(&radio.group_work); assert(disables==before && sets==before_sets); /* identical key is never reinstalled */
+        group_rekey(&radio); assert(disables==before && sets==before_sets); /* identical key is never reinstalled */
         radio.wpa.group[0]^=1;
-        group_rekey(&radio.group_work); assert(disables==before && sets==before_sets+1); /* changed same-index replacement */
+        group_rekey(&radio); assert(disables==before && sets==before_sets+1); /* changed same-index replacement */
         radio.wpa.group_index=2;
-        group_rekey(&radio.group_work); assert(disables==before+1);
+        group_rekey(&radio); assert(disables==before+1);
         struct ieee80211_key_conf *old=radio.group_key;
         radio.wpa.group[0]^=2;
         driver_error=-EIO;
-        group_rekey(&radio.group_work); assert(radio.group_key==old && disables==before+1);
+        group_rekey(&radio); assert(radio.group_key==old && disables==before+1);
         driver_error=0; fail_alloc=1;
-        group_rekey(&radio.group_work); assert(radio.group_key==old && disables==before+1);
+        group_rekey(&radio); assert(radio.group_key==old && disables==before+1);
         fail_alloc=0;
         key_drop(&radio,&radio.group_key,false); assert(radio.group_key==NULL);
     }

@@ -14,3 +14,4 @@ ${CC:-cc} -std=gnu11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -
 "$B/test"
 python3 "$HERE/station.py"
 python3 "$HERE/pmf_station.py"
+python3 "$HERE/answers_station.py" | tail -1

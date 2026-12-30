@@ -128,7 +128,11 @@ struct lx_radio {
 	struct lx_wpa wpa;
 	volatile int handshake;			/* the last thing lx_wpa_message() said */
 	const char *handshake_why;
-	struct work_struct group_work;		/* a new group key, later on */
+	/* once joined: what the access point's frames ask of the chip, done with it held awake (answers_work_runs()) */
+	struct work_struct answers_work;
+	struct sk_buff *answers[4];
+	unsigned answers_n;
+	bool group_new;				/* a new group key among it */
 	/* block ack: the access point's requests to send us frames in aggregates, by traffic class (TID) */
 	struct work_struct ba_work;
 	volatile uint8_t ba_asked;		/* TIDs with a request (ADDBA or DELBA) not yet dealt with */
@@ -224,6 +228,8 @@ static struct {
 	struct cfg80211_pkt_pattern patterns[DOZE_PATTERNS_MAX];
 	uint8_t pattern_bytes[DOZE_PATTERNS_MAX][DOZE_PATTERN_LEN], pattern_masks[DOZE_PATTERNS_MAX][(DOZE_PATTERN_LEN + 7) / 8];
 } doze;
+static void doze_call_begin(const char *operation);
+static void doze_call_end(void);
 static const uint8_t no_network[ETH_ALEN];	/* the address of the network an interface has joined, while it has joined none */
 
 static struct lx_radio *
@@ -443,7 +449,9 @@ regd_tell_driver(struct work_struct *work)
 	lx_os_unlock();
 	if (tell) {
 		request.initiator = NL80211_REGDOM_SET_BY_DRIVER;
+		doze_call_begin("the radio's domain");
 		radio->wiphy->reg_notifier(radio->wiphy, &request);
+		doze_call_end();
 		lx_tell("lx: the driver is told of the domain \"%c%c\": it gives the firmware its channels\n", request.alpha2[0],
 		    request.alpha2[1]);
 	}
@@ -1014,19 +1022,41 @@ management(struct lx_radio *radio, uint8_t *frame, unsigned kind)
 }
 
 /*
+ * A frame the receive path has made for the access point: sent from the work queue with the chip held awake. The receive
+ * path runs while the chip is being put to rest too, and cannot wait for that to be over (the doze waits for it). What is
+ * given to a chip that rests has no answer, and its firmware crashes (2026-12-30: the group's new key, given to it just
+ * after a doze began). mac80211 stops its receive path and its work before a suspend; here the chip is woken instead.
+ */
+static void
+answer_later(struct lx_radio *radio, struct sk_buff *skb, bool group_new)
+{
+	lx_os_lock();
+	if (skb != NULL && radio->answers_n < nitems(radio->answers)) {
+		radio->answers[radio->answers_n++] = skb;
+		skb = NULL;
+	}
+	radio->group_new |= group_new;		/* (with its answer, which goes first) */
+	lx_os_unlock();
+	if (skb != NULL) {
+		dev_kfree_skb_any(skb);		/* (the access point asks again) */
+	}
+	queue_work(radio->work, &radio->answers_work);
+}
+
+/*
  * An Ethernet frame, through the driver's data path: the firmware makes 802.11 of it, and ciphers it once there is a key.
  * flags (board/lx.h): the traffic identifier the firmware queues it under (its WMM access class: dp_tx.c takes it from
  * skb->priority), and LX_TX_CSUM: the radio fills in the IPv4 header and TCP/UDP checksums (CHECKSUM_PARTIAL).
  */
-static bool
-ethernet_send(struct lx_radio *radio, const uint8_t *frame, unsigned length, unsigned flags)
+static struct sk_buff *
+ethernet_frame(struct lx_radio *radio, const uint8_t *frame, unsigned length, unsigned flags)
 {
 	struct sk_buff *skb;
 	uint8_t *bytes;
 
 	if (radio->vif == NULL || radio->sta == NULL || (skb = frame_new(radio, length, &bytes)) == NULL) {
 		radio->sent_lost++;
-		return (false);
+		return (NULL);
 	}
 	memcpy(bytes, frame, length);
 	skb->priority = LX_TX_TID(flags);
@@ -1040,8 +1070,18 @@ ethernet_send(struct lx_radio *radio, const uint8_t *frame, unsigned length, uns
 	IEEE80211_SKB_CB(skb)->flags |= IEEE80211_TX_CTL_HW_80211_ENCAP;
 	IEEE80211_SKB_CB(skb)->control.hw_key = radio->pairwise_key;
 	radio->sent++;
-	frame_send(radio, skb);
-	return (true);
+	return (skb);
+}
+
+static bool
+ethernet_send(struct lx_radio *radio, const uint8_t *frame, unsigned length, unsigned flags)
+{
+	struct sk_buff *skb = ethernet_frame(radio, frame, length, flags);
+
+	if (skb != NULL) {
+		frame_send(radio, skb);
+	}
+	return (skb != NULL);
 }
 
 /*
@@ -1078,13 +1118,18 @@ to_ethernet(struct sk_buff *skb, bool cipher_header_gone)
 	return (true);
 }
 
-/* A message of the handshake from the access point: answered at once; the keys are for join() to give to the driver. */
+/*
+ * A message of the handshake from the access point: answered at once, or once joined as answer_later() has it; the keys are
+ * for join() to give to the driver.
+ */
 static void
 handshake_message(struct lx_radio *radio, const uint8_t *frame, unsigned length)
 {
 	uint8_t reply[14 + LX_WPA_REPLY_MOST];
 	unsigned reply_length = 0;
 	const char *why = "";
+	bool joined = radio->joined;
+	struct sk_buff *skb = NULL;
 	int said;
 
 	radio->eapol++;
@@ -1099,14 +1144,21 @@ handshake_message(struct lx_radio *radio, const uint8_t *frame, unsigned length)
 		memcpy(reply + 6, radio->vif->addr, ETH_ALEN);
 		reply[12] = 0x88;
 		reply[13] = 0x8e;
-		ethernet_send(radio, reply, 14 + reply_length, 0);
+		skb = ethernet_frame(radio, reply, 14 + reply_length, 0);
+	}
+	if (skb != NULL && !joined) {
+		frame_send(radio, skb);		/* (the join holds the chip awake, and waits for this) */
 	}
 	printf("lx: the handshake: a message of %u bytes from the access point: %s%s\n", length - 14, said == LX_WPA_ANSWER ?
 	    "its first; answered with ours (message 2)" : said == LX_WPA_KEYS ? "its second, SIGNED WITH THE KEY WE HAVE TOO, and "
 	    "with the group's key; answered (message 4)" : said == LX_WPA_GROUP ? "a new key for the group; answered" :
 	    said == LX_WPA_BAD ? "NOT GOOD: " : "not one to answer", why);
-	if (said == LX_WPA_GROUP && radio->joined && radio->wpa.group_updated) {
-		queue_work(radio->work, &radio->group_work);
+	if (joined) {
+		bool group_new = said == LX_WPA_GROUP && radio->wpa.group_updated;
+
+		if (skb != NULL || group_new) {
+			answer_later(radio, skb, group_new);
+		}
 	}
 	if (said != LX_WPA_NOTHING) {
 		/*
@@ -1280,7 +1332,7 @@ management_received(struct lx_radio *radio, uint8_t *f, unsigned length, const s
 				body[0] = 8;
 				body[1] = 1;
 				memcpy(body + 2, f + 26, 2);
-				frame_send(radio, reply);
+				answer_later(radio, reply, false);
 			}
 		}
 		return;
@@ -1822,6 +1874,7 @@ ba_handle(struct work_struct *work)
 	struct lx_radio *radio = __containerof(work, struct lx_radio, ba_work);
 	struct ieee80211_hw *hw = &radio->hw;
 
+	doze_call_begin("block ack");		/* (as answer_later() has it) */
 	for (unsigned tid = 0; tid < 8; tid++) {
 		struct ieee80211_ampdu_params params = { .sta = radio->sta, .tid = (uint8_t)tid };
 		struct sk_buff *skb;
@@ -1879,6 +1932,7 @@ ba_handle(struct work_struct *work)
 		frame[8] = (uint8_t)(params.timeout >> 8);
 		frame_send(radio, skb);
 	}
+	doze_call_end();
 }
 
 /* ---- the station: joining a network -------------------------------------------------------------------- */
@@ -2336,9 +2390,8 @@ key_drop(struct lx_radio *radio, struct ieee80211_key_conf **conf, bool pairwise
 
 /* The access point has changed the group's key (it does every so often): the new one to the driver, the old one gone. */
 static void
-group_rekey(struct work_struct *work)
+group_rekey(struct lx_radio *radio)
 {
-	struct lx_radio *radio = __containerof(work, struct lx_radio, group_work);
 	struct ieee80211_key_conf *old = radio->group_key, *fresh;
 	int error = 0;
 
@@ -2367,6 +2420,32 @@ group_rekey(struct work_struct *work)
 	} else {
 		key_drop(radio, &old, false);
 	}
+}
+
+/* What the receive path left to do with the chip (answer_later()): its answers, then a new group key. */
+static void
+answers_work_runs(struct work_struct *work)
+{
+	struct lx_radio *radio = __containerof(work, struct lx_radio, answers_work);
+	struct sk_buff *answers[nitems(radio->answers)];
+	unsigned count;
+	bool key;
+
+	doze_call_begin("the access point's frame");
+	lx_os_lock();
+	count = radio->answers_n;
+	memcpy(answers, radio->answers, sizeof(answers));
+	radio->answers_n = 0;
+	key = radio->group_new;
+	radio->group_new = false;
+	lx_os_unlock();
+	for (unsigned i = 0; i < count; i++) {
+		frame_send(radio, answers[i]);
+	}
+	if (key) {
+		group_rekey(radio);
+	}
+	doze_call_end();
 }
 
 /* One step of the station's state as the driver is told of it (mac80211: drv_sta_state()). */
@@ -2416,8 +2495,12 @@ station_leave(struct lx_radio *radio)
 			lx_pause_ms(50);
 		}
 	}
-	cancel_work_sync(&radio->group_work);
+	cancel_work_sync(&radio->answers_work);
 	cancel_work_sync(&radio->ba_work);
+	while (radio->answers_n != 0) {
+		dev_kfree_skb_any(radio->answers[--radio->answers_n]);
+	}
+	radio->group_new = false;
 	radio->ba_asked = 0;
 	bzero(radio->ba, sizeof(radio->ba));		/* (the driver forgets the classes' queues with the station) */
 	key_drop(radio, &radio->group_key, false);
@@ -2648,7 +2731,7 @@ station_join(struct lx_radio *radio, const struct hakios_sta_join *what)
 		station_leave(radio);
 		lx_tell("lx: the network joined before is left\n");
 	}
-	INIT_WORK(&radio->group_work, group_rekey);
+	INIT_WORK(&radio->answers_work, answers_work_runs);
 	INIT_WORK(&radio->ba_work, ba_handle);
 	radio->ba_asked = 0;
 	bzero(radio->ba, sizeof(radio->ba));
