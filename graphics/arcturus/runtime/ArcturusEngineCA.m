@@ -546,9 +546,14 @@ _Static_assert(sizeof(struct MTLTargetDeviceArch) == 24 && __builtin_offsetof(st
 - (arcturus_engine_device *)hakiosDevice;
 @end
 
+@class ArcturusHeap;
+
 @interface ArcturusBuffer : _MTLResource {
 	ArcturusDevice *_device;
 	arcturus_engine_buffer *_buffer;
+	ArcturusHeap *_madeFrom;            /* the heap whose budget it is counted in (retained), nil for the device's own */
+	_Atomic(NSUInteger) _heapBytes;     /* ... with so many bytes, 0 once they are given back */
+	BOOL _aliasable;
 	/* a no-copy buffer's own pages and the block Metal promises to call when the buffer goes (see
 	 * -newBufferWithBytesNoCopy:...) */
 	void (^_deallocator)(void *, NSUInteger);
@@ -559,6 +564,7 @@ _Static_assert(sizeof(struct MTLTargetDeviceArch) == 24 && __builtin_offsetof(st
 - (instancetype)initWithHakiosDevice:(ArcturusDevice *)device memory:(arcturus_engine_buffer *)memory;
 - (void)hakiosSetDeallocator:(void (^)(void *, NSUInteger))deallocator bytes:(void *)bytes length:(NSUInteger)length;
 - (arcturus_engine_buffer *)hakiosBuffer;
+- (void)hakiosSetHeap:(ArcturusHeap *)heap bytes:(NSUInteger)bytes;
 - (void *)contents;
 @end
 
@@ -577,6 +583,9 @@ static unsigned hm_gmem_told;                         /* how often /private/var/
 @interface ArcturusTexture : _MTLResource {
 	ArcturusDevice *_device;
 	arcturus_engine_texture *_texture;
+	ArcturusHeap *_madeFrom;            /* as a buffer's */
+	_Atomic(NSUInteger) _heapBytes;
+	BOOL _aliasable;
 	MTLTextureUsage _usage;             /* what arcturus-engine was given: ShaderRead, ShaderWrite, or both */
 	MTLResourceOptions _askedOptions;   /* the descriptor's, for -unfilteredResourceOptions; what was GIVEN is shared memory */
 	BOOL _memoryless;                   /* asked for with MTLStorageModeMemoryless: nothing of it is kept past a pass */
@@ -613,6 +622,7 @@ static unsigned hm_gmem_told;                         /* how often /private/var/
 - (instancetype)initWithHakiosDevice:(ArcturusDevice *)device texture:(arcturus_engine_texture *)texture
 			  descriptor:(MTLTextureDescriptor *)descriptor usage:(MTLTextureUsage)usage;
 - (arcturus_engine_texture *)hakiosTexture;
+- (void)hakiosSetHeap:(ArcturusHeap *)heap bytes:(NSUInteger)bytes;
 - (void)hakiosSetIOSurface:(IOSurfaceRef)surface plane:(NSUInteger)plane;
 - (void)hakiosShadow:(IOSurfaceRef)surface;
 - (BOOL)hakiosIsShadow;
@@ -966,10 +976,12 @@ hm_layout_rows(ArcturusTextureLayout *l, unsigned bw, unsigned bh, unsigned byte
 @end
 
 /* A heap (MTLHeapTypeAutomatic): a budget of SIZE bytes that resources are made from. Every buffer and texture here is a
- * kernel allocation of its own, so one made from the heap is the device's own, counted against the budget (and not given
- * back when it goes: the budget only grows, so a heap refuses early rather than late);
- * what a heap adds on an Apple GPU -- resources aliasing one another's memory after -makeAliasable -- is the one part a
- * resource here cannot do (its -makeAliasable says so).
+ * kernel allocation of its own, so one made from the heap is the device's own, counted against the budget until it goes or
+ * is made aliasable, whichever is first. A resource made aliasable keeps its own memory for as long as it lives, and the
+ * next one from the heap has other memory: more than Apple's, the same contents, since nobody reads the old ones.
+ * What is given back must be counted: MPS keeps its heaps for its scratch memory, asks each in turn and makes one more when
+ * all refuse. While the budget only grew, every heap was full for good, and Portrait's blur asked for 38,000 buffers a
+ * second after two minutes instead of 3,400.
  * A placement heap (MTLHeapTypePlacement) is served the same way: a resource asked for at an offset is an allocation of
  * its own, checked only to fit the heap there, and nothing aliases -- more memory than Apple's, the same contents, since
  * aliasing is for reusing memory whose old contents nobody reads. CMCapture's FigMetalAllocator makes its textures so
@@ -978,9 +990,10 @@ hm_layout_rows(ArcturusTextureLayout *l, unsigned bw, unsigned bh, unsigned byte
 	id<MTLDevice> _device;
 	NSString *_label;
 	MTLHeapDescriptor *_descriptor;
-	NSUInteger _used;
+	_Atomic(NSUInteger) _used;          /* (a resource goes on whatever thread lets go of it last) */
 }
 - (instancetype)initWithDevice:(id)device descriptor:(MTLHeapDescriptor *)descriptor;
+- (void)hakiosGiveBack:(NSUInteger)bytes;
 @end
 
 /* An argument encoder (MTLArgumentEncoder) over the layout the AIR front end reads back (nir_air.h, air_argbuf): the
@@ -2059,40 +2072,61 @@ HM_REFUSES_OUT_LOUD
 - (MTLHeapType)type { return [_descriptor type]; }
 - (NSUInteger)protectionOptions { return 0; }   /* no protected memory on this port, as a texture answers */
 - (NSUInteger)size { return [_descriptor size]; }
-- (NSUInteger)usedSize { return _used; }
+- (NSUInteger)usedSize { return atomic_load(&_used); }
 - (NSUInteger)currentAllocatedSize { return [_descriptor size]; }
 - (NSUInteger)maxAvailableSizeWithAlignment:(NSUInteger)alignment
 {
+	const NSUInteger used = atomic_load(&_used);
+
 	(void)alignment;
-	return [_descriptor size] > _used ? [_descriptor size] - _used : 0;
+	return [_descriptor size] > used ? [_descriptor size] - used : 0;
 }
 - (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state { (void)state; return MTLPurgeableStateNonVolatile; }
 
-/* a resource from the budget: the device's own allocation, refused (nil) when it would overrun the heap, as Metal's is */
-- (id)hakiosCounted:(id)resource
+/* BYTES of the budget for a resource about to be made; NO when they would overrun the heap, whose answer is then nil, as
+ * Metal's is. (Asked before anything is made: MPS tries heap after heap.) */
+- (BOOL)hakiosTake:(NSUInteger)bytes
 {
-	NSUInteger size = resource != nil ? [(id<MTLResource>)resource allocatedSize] : 0;
+	NSUInteger used = atomic_load(&_used);
 
-	if (resource == nil) return nil;
-	if (_used + size > [_descriptor size]) {
-		[resource release];
-		return nil;
-	}
-	_used += size;
-	return resource;
+	do {
+		if (bytes > [_descriptor size] || used > [_descriptor size] - bytes) return NO;
+	} while (!atomic_compare_exchange_weak(&_used, &used, used + bytes));
+	return YES;
 }
+- (void)hakiosGiveBack:(NSUInteger)bytes { atomic_fetch_sub(&_used, bytes); }
 /* (what is in it is not said by Metal: MPS has its scratch memory here, one buffer for each step, and having it zeroed was a
  * sixth of what Portrait's blur took of the processor) */
 - (id)newBufferWithLength:(NSUInteger)length options:(MTLResourceOptions)options
 {
-	arcturus_engine_buffer *memory = arcturus_engine_buffer_new_as_is([(ArcturusDevice *)_device hakiosDevice], length);
+	arcturus_engine_buffer *memory;
+	ArcturusBuffer *buffer;
 
 	(void)options;
-	return memory == NULL ? nil : [self hakiosCounted:[[ArcturusBuffer alloc] initWithHakiosDevice:(ArcturusDevice *)_device memory:memory]];
+	if (![self hakiosTake:length]) return nil;
+	memory = arcturus_engine_buffer_new_as_is([(ArcturusDevice *)_device hakiosDevice], length);
+	buffer = memory == NULL ? nil : [[ArcturusBuffer alloc] initWithHakiosDevice:(ArcturusDevice *)_device memory:memory];
+	if (buffer == nil) {
+		[self hakiosGiveBack:length];
+		return nil;
+	}
+	[buffer hakiosSetHeap:self bytes:length];
+	return buffer;
 }
 - (id)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor
 {
-	return [self hakiosCounted:[_device newTextureWithDescriptor:descriptor]];
+	/* (the plan's bytes are those the texture will say it has: -allocatedSize) */
+	const NSUInteger bytes = [(ArcturusDevice *)_device heapTextureSizeAndAlignWithDescriptor:descriptor].size;
+	id texture;
+
+	if (![self hakiosTake:bytes]) return nil;
+	texture = [_device newTextureWithDescriptor:descriptor];
+	if (![texture isKindOfClass:[ArcturusTexture class]]) {
+		[self hakiosGiveBack:bytes];
+		return texture;
+	}
+	[(ArcturusTexture *)texture hakiosSetHeap:self bytes:bytes];
+	return texture;
 }
 /* a resource at an offset of a placement heap: its own allocation, refused (nil) only where it would not fit the heap there */
 - (id)hakiosPlaced:(id)resource offset:(NSUInteger)offset
@@ -6651,6 +6685,10 @@ HM_REFUSES_OUT_LOUD
 	if (_buffer != NULL) {
 		arcturus_engine_buffer_free(_buffer);   /* a command buffer still using it keeps its own reference */
 	}
+	if (_madeFrom != nil) {
+		[_madeFrom hakiosGiveBack:atomic_exchange(&_heapBytes, 0)];
+		[_madeFrom release];
+	}
 	if (_deallocator != nil) {
 		_deallocator(_callerBytes, _callerLength);
 		[_deallocator release];
@@ -6667,6 +6705,12 @@ HM_REFUSES_OUT_LOUD
 }
 
 - (arcturus_engine_buffer *)hakiosBuffer { return _buffer; }
+
+- (void)hakiosSetHeap:(ArcturusHeap *)heap bytes:(NSUInteger)bytes
+{
+	_madeFrom = [heap retain];
+	atomic_store(&_heapBytes, bytes);
+}
 
 - (void *)contents          { return arcturus_engine_buffer_contents(_buffer); }
 - (NSUInteger)length        { return (NSUInteger)arcturus_engine_buffer_length(_buffer); }
@@ -6692,11 +6736,16 @@ HM_REFUSES_OUT_LOUD
 - (MTLHazardTrackingMode)hazardTrackingMode { return MTLHazardTrackingModeDefault; }
 - (id)heap                                  { return nil; }   /* every buffer is its own allocation; nil is Metal's answer for that */
 - (NSUInteger)heapOffset                    { return 0; }
-- (BOOL)isAliasable                         { return NO; }
-/* a buffer is its own kernel allocation, as a texture is: there is nothing to alias within (a placement heap's included) */
+- (BOOL)isAliasable                         { return _aliasable; }
+/* its heap may give its bytes to the next one; its own memory stays its own (see ArcturusHeap) */
 - (void)makeAliasable
 {
-	HM_ONCE("a buffer was asked to become aliasable; every buffer here is its own allocation and none aliases another\n");
+	if (_madeFrom == nil) {
+		HM_ONCE("a buffer of no heap's budget was asked to become aliasable; it is its own allocation and none aliases it\n");
+		return;
+	}
+	_aliasable = YES;
+	[_madeFrom hakiosGiveBack:atomic_exchange(&_heapBytes, 0)];
 }
 
 /* the kernel holds the pages from allocation to release, so a buffer here is never volatile, whatever was asked */
@@ -6827,6 +6876,10 @@ HM_REFUSES_OUT_LOUD
 	} else if (_texture != NULL && (_parent == nil || _ownsView)) {
 		arcturus_engine_texture_free(_texture);   /* a command buffer still using it keeps its memory */
 	}
+	if (_madeFrom != nil) {
+		[_madeFrom hakiosGiveBack:atomic_exchange(&_heapBytes, 0)];
+		[_madeFrom release];
+	}
 	if (_iosurface != NULL) {
 		CFRelease(_iosurface);
 	}
@@ -6853,6 +6906,12 @@ HM_REFUSES_OUT_LOUD
 
 - (arcturus_engine_texture *)hakiosTexture { return _texture; }
 
+- (void)hakiosSetHeap:(ArcturusHeap *)heap bytes:(NSUInteger)bytes
+{
+	_madeFrom = [heap retain];
+	atomic_store(&_heapBytes, bytes);
+}
+
 - (void)hakiosSetDeallocator:(void (^)(void *, NSUInteger))deallocator bytes:(void *)bytes length:(NSUInteger)length
 {
 	_deallocator = Block_copy(deallocator);
@@ -6869,7 +6928,7 @@ HM_REFUSES_OUT_LOUD
 - (MTLHazardTrackingMode)hazardTrackingMode { return MTLHazardTrackingModeDefault; }
 - (id)heap                                  { return nil; }
 - (NSUInteger)heapOffset                    { return 0; }
-- (BOOL)isAliasable                         { return NO; }
+- (BOOL)isAliasable                         { return _aliasable; }
 
 /* the layout's own bytes, every level and slice of it (the core's plan, which -heapTextureSizeAndAlignWithDescriptor:
  * answers with too, so that a heap counts a texture as it sized it); a view's are its parent's memory */
@@ -6878,10 +6937,14 @@ HM_REFUSES_OUT_LOUD
 	return (NSUInteger)arcturus_engine_texture_allocated_bytes(_texture);
 }
 
-/* a texture is its own kernel allocation, as a buffer is; there is no heap to alias within */
-- (void)makeAliasable
+- (void)makeAliasable                            /* (as a buffer's) */
 {
-	HM_ONCE("a texture was asked to become aliasable; every texture here is its own allocation and none aliases another\n");
+	if (_madeFrom == nil) {
+		HM_ONCE("a texture of no heap's budget was asked to become aliasable; it is its own allocation and none aliases it\n");
+		return;
+	}
+	_aliasable = YES;
+	[_madeFrom hakiosGiveBack:atomic_exchange(&_heapBytes, 0)];
 }
 
 - (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state
