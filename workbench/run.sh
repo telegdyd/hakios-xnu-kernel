@@ -120,6 +120,8 @@ echo "== mhi (kernel/lx/src/lx_mhi.c against a fake MHI chip, under the sanitize
 "$HERE/mhi/run.sh" || failed=1
 echo "== lx_pci (kernel/lx/src/lx_pci.c against a fake endpoint, under the sanitizers)"
 "$HERE/lx_pci/run.sh" || failed=1
+echo "== lx_tx (kernel/lx/src/lx_tx.c: the frames the radio never answers for, under the sanitizers)"
+"$HERE/lx_tx/run.sh" || failed=1
 echo "== wpa, sae, owe (kernel/lx/src/lx_wpa.c, lx_sae*.c, lx_owe.c: the handshakes against Python's reference access points)"
 "$HERE/wpa/run.sh" || failed=1
 "$HERE/sae/run.sh" || failed=1

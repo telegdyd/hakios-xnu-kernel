@@ -525,6 +525,7 @@ F:	kernel/lx/src/lx_wpa.h
 F:	kernel/lx/src/lx_pci.c
 F:	kernel/lx/src/lx_mhi.c
 F:	kernel/lx/src/lx_sae.c
+F:	kernel/lx/src/lx_tx.c
 F:	kernel/lx/src/lx_owe.c
 F:	kernel/lx/src/lx_policy.h
 T:	workbench/wifi_driver_test.c
@@ -539,5 +540,6 @@ T:	workbench/qrtr/
 T:	workbench/wifi_pci/
 T:	workbench/mhi/
 T:	workbench/lx_pci/
+T:	workbench/lx_tx/
 D:	Documentation/drivers.md
 K:	wifi-wcn6750, wifi-qca6490; wifi=

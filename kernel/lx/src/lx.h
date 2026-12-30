@@ -18,6 +18,8 @@ void	lx_station_leave(void);		/* lx_80211.c: leave it, and the interface down */
 int	lx_station_send(const unsigned char *frame, unsigned long length, unsigned flags);	/* lx_80211.c: an Ethernet frame for the network (lx_transmit's flags) */
 int	lx_station_offer(void);	/* lx_80211.c: the station given to the kernel to ask (sys/board/sta.h); 0, or an errno */
 void	lx_station_withdraw(void);	/* lx_80211.c: ... and taken back */
+struct ath11k;
+unsigned	lx_tx_give_up(struct ath11k *ar);	/* lx_tx.c: before a doze, the frames the radio never answered for; how many */
 int lx_pci_runtime_power(bool on); /* station caller serialized; keeps the boundary registered */
 void lx_mhi_diagnostic(void);
 void lx_mhi_idle_start(void);

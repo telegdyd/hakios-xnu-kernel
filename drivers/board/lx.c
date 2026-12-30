@@ -246,6 +246,15 @@ lx_os_nanoseconds(void)
 	return nanoseconds;
 }
 
+unsigned long long
+lx_os_continuous_nanoseconds(void)
+{
+	uint64_t nanoseconds;
+
+	absolutetime_to_nanoseconds(mach_continuous_time(), &nanoseconds);
+	return nanoseconds;
+}
+
 void *
 lx_os_thread_self(void)
 {

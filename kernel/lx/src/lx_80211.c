@@ -3463,6 +3463,7 @@ doze_enter(struct lx_radio *radio)
 	}
 	unsigned asked = lx_mhi_suspend_calls();
 	mutex_lock(&radio->wiphy->mtx);
+	lx_tx_give_up(radio->hw.priv);		/* (the suspend waits for every frame's answer) */
 	lx_doze_in_call = true;
 	ret = radio->ops->suspend(&radio->hw, &doze.wowlan);
 	lx_doze_in_call = false;

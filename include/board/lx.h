@@ -66,6 +66,7 @@ void	 lx_os_panic(const char *text) __attribute__((noreturn));
 
 /* ---- time, threads, sleeping ---- */
 unsigned long long lx_os_nanoseconds(void);			/* since some moment; never goes back */
+unsigned long long lx_os_continuous_nanoseconds(void);		/* the same, but it goes on while the system sleeps */
 void	*lx_os_thread_self(void);				/* a value that tells the kernel's threads apart */
 /* a thread that runs function(argument) and ends when that returns: 0, or an errno */
 int	 lx_os_thread(const char *name, void (*function)(void *), void *argument);

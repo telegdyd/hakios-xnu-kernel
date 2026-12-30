@@ -5,8 +5,8 @@ The pinned upstream source remains untouched. Only a structure member's name
 changes; its declaration and accesses must agree in every translation unit.
 The monitor-status timer is serviced on existing PCI worker wakes. A country the host asked for is not
 intersected with the board data's domain (reg.c). WMI_WOW_ENABLE's
-flags come from lx_bus.c (the DRV sleep flag). A tx completion without a frame, and a frame without one, are said in full.
-Protocol
+flags come from lx_bus.c (the DRV sleep flag). A tx completion without a frame, and a frame without one, are said in full,
+and when a frame was given to the radio is kept with it (lx_tx.c). Protocol
 timers, including fragment expiry and connection loss, keep their deadlines.
 """
 from pathlib import Path
@@ -26,6 +26,10 @@ for path in source.iterdir():
         old = b'unsigned long jiffies;'
         assert data.count(old) == 1, 'ath11k timestamp declaration changed'
         data = data.replace(old, b'unsigned long timestamp_jiffies;')
+        # when a frame was given to the radio (lx_tx.c); ATH11K_SKB_CB() checks that it has room
+        old = b'\tu32 cipher;\n\tstruct ath11k *ar;\n\tstruct ieee80211_vif *vif;\n} __packed;\n'
+        assert data.count(old) == 1, 'ath11k frame record changed'
+        data = data.replace(old, old.replace(b'} __packed', b'\tu64 lx_given_ns;\n} __packed'))
     data = data.replace(b'->jiffies', b'->timestamp_jiffies')
     if path.name == 'dp_rx.c':
         old = b'timer_setup(&ar->ab->mon_reap_timer,\n\t\t\t    ath11k_dp_service_mon_ring, 0);'
@@ -73,6 +77,13 @@ for path in source.iterdir():
             b'\t\t\t\t    tx_ring->tx_status_tail, tx_ring->tx_status_head, status_ring->u.dst_ring.tp,\n'
             b'\t\t\t\t    status_ring->u.dst_ring.cached_hp, desc[0], desc[1], desc[2], desc[3], desc[4], desc[5],\n'
             b'\t\t\t\t    desc[6], desc[7]);\n'))
+        # when a frame is given to the radio: lx_tx.c gives up what is never answered for
+        old = b'\tskb_cb->vif = arvif->vif;\n\tskb_cb->ar = ar;\n\n\thal_ring_id'
+        assert data.count(old) == 1, 'ath11k transmit changed'
+        data = data.replace(old, old.replace(b'\n\n\thal', b'\n\tskb_cb->lx_given_ns = lx_os_continuous_nanoseconds();\n\n\thal'))
+        old = b'int ath11k_dp_tx(struct ath11k *ar, struct ath11k_vif *arvif,\n'
+        assert data.count(old) == 1, 'ath11k transmit changed'
+        data = data.replace(old, b'extern unsigned long long lx_os_continuous_nanoseconds(void);\n\n' + old)
     if path.name == 'mac.c':
         # and which frames a flush waited for in vain
         old = b'static int ath11k_mac_flush_tx_complete(struct ath11k *ar)\n{\n'
