@@ -12,6 +12,8 @@
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
+#include <sstream>
+#include <string>
 #include <vector>
 
 #include "arcturus-engine/compiler.hpp"
@@ -2353,4 +2355,37 @@ TEST(a_local_array_of_half_vectors_is_kept_in_registers) {
     CHECK_EQ(k->kernel.pvtmemSize, 0u);
     CHECK(k->listing.find("stp.") == std::string::npos);
     CHECK(k->listing.find("ldp.") == std::string::npos);
+}
+
+// the hardware looks a texture instruction's alias up by its number alone: a full and a half one of the same instruction, the level and
+// the slot past 15 here, may not have the same (a query of slot 22 answered for slot 0, tools/mesa/ir3-alias-numbers.patch)
+TEST(aliases_of_one_instruction_have_numbers_of_their_own) {
+    if (!hasCompiler()) return;
+    std::vector<uint8_t> bc = bitcodeOf("tex_high");
+    CHECK(!bc.empty());
+    if (bc.empty()) return;
+    std::string why;
+    auto k = compileAir(bc.data(), bc.size(), &why, {}, 0x07030001);
+    CHECK(k != nullptr);
+    if (k == nullptr) {
+        std::printf("       %s\n", why.c_str());
+        return;
+    }
+    uint32_t both = 0;   // the instructions with an alias of either kind
+    std::vector<std::string> full, half;
+    std::istringstream lines(k->listing);
+    for (std::string line; std::getline(lines, line);) {
+        const size_t at = line.find("alias.tex.b");
+        if (at != std::string::npos) {
+            const size_t from = line.find(' ', at) + 1, to = line.find(',', from);
+            const std::string reg = line.substr(from, to - from);
+            (reg[0] == 'h' ? half : full).push_back(reg[0] == 'h' ? reg.substr(1) : reg);
+            continue;
+        }
+        both += !full.empty() && !half.empty();
+        for (const std::string& f : full) CHECK(std::find(half.begin(), half.end(), f) == half.end());
+        full.clear(), half.clear();
+    }
+    CHECK(both >= 2);
+    if (both < 2) std::printf("%s\n", k->listing.c_str());
 }

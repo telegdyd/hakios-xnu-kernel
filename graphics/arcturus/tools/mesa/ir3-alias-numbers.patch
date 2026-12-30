@@ -1,0 +1,97 @@
+ir3: give an instruction's half and full alias registers numbers of their own.
+
+ir3_insert_alias_tex() counts the registers it hands out to an instruction's
+aliases per file, full and half, and starts both at 40. An instruction with an
+aliased full source and an aliased half one so gets r40.x and hr40.x:
+
+    alias.tex.b16.2 hr40.x, h(0x16)
+    alias.tex.b16.0 hr40.y, h(0x0)
+    alias.tex.b32.0 r40.x, (0x0)
+    getsize.3d.s2en.uniform (s32)(x)r1.x, r40.x, hr40.x
+
+The hardware looks an alias up by its number alone. Of the two entries one
+answers for both, and the instruction reads the level where the texture is
+named, or the texture where a coordinate is.
+
+A half source of a tex instruction is mostly its texture and sampler (s2en),
+which ir3 needs from slot 16 on. Turnip names them through descriptor sets (.b,
+.a1en); Metal has 31 texture slots, and 128 on newer GPUs.
+
+Measured on Adreno 730 with a texture at slot 3 and at slot 22, slot 0 holding
+another one (16x16, against 64x64):
+
+    at slot 22                          read              wanted
+    get_width(0), get_height(0)         16 16             64 64
+    get_width(1), get_height(1)         0 0 (slot 1's)    32 32
+    get_width(level of a buffer)        8 8               32 32
+    read(gid + (3, 2))                  slot 0's texel    slot 22's
+    sample((0.1, 0.05), level(1))       another texel     (3, 1), level 1
+
+and at slot 3, where the instruction names the texture itself, all of them
+right. AppleCVAPhoto's compositeLightmap asks is_null_texture() of slot 22, got
+the size of slot 0 for an answer and blended with a table nobody had bound:
+Portrait's High-Key Light Mono showed a black person in the viewfinder.
+
+So one set of numbers for both files. A register reused from the other file
+counts as well: an alias may not have the number of a register the instruction
+reads as it is.
+
+--- a/src/freedreno/ir3/ir3_alias.c
++++ b/src/freedreno/ir3/ir3_alias.c
+@@ -184,10 +184,11 @@
+    unsigned num_entries;
+ 
+    /* The registers currently allocated for the instruction. Note that this
+-    * includes both alias registers as well as GPRs that are reused.
++    * includes both alias registers as well as GPRs that are reused. Half and
++    * full registers share it: the hardware looks an alias up by its number
++    * alone, so r40.x and hr40.x of one instruction would be the same alias.
+     */
+-   reg_bitset full_alloc;
+-   reg_bitset half_alloc;
++   reg_bitset alloc;
+ };
+ 
+ static void
+@@ -203,8 +204,7 @@
+ static void
+ clear_table(struct alias_table_state *state)
+ {
+-   BITSET_ZERO(state->full_alloc);
+-   BITSET_ZERO(state->half_alloc);
++   BITSET_ZERO(state->alloc);
+    state->num_entries = 0;
+ }
+ 
+@@ -318,8 +318,7 @@
+ {
+    assert(first_src_n < instr->srcs_count);
+ 
+-   struct ir3_register *src0 = instr->srcs[first_src_n];
+-   assert(src0->flags & IR3_REG_FIRST_ALIAS);
++   assert(instr->srcs[first_src_n]->flags & IR3_REG_FIRST_ALIAS);
+ 
+    unsigned num_aliases = 0;
+ 
+@@ -329,8 +328,7 @@
+ 
+    assert(num_aliases > 0);
+ 
+-   reg_bitset *alloc_regs =
+-      (src0->flags & IR3_REG_HALF) ? &state->half_alloc : &state->full_alloc;
++   reg_bitset *alloc_regs = &state->alloc;
+ 
+    /* All the GPRs used by this alias group that aren't already allocated by
+     * previous alias groups.
+@@ -508,10 +506,7 @@
+     */
+    foreach_src (src, instr) {
+       if (can_alias_src(src) && !(src->flags & IR3_REG_ALIAS)) {
+-         reg_bitset *alloc_regs = (src->flags & IR3_REG_HALF)
+-                                     ? &state->half_alloc
+-                                     : &state->full_alloc;
+-         BITSET_SET(*alloc_regs, src->num);
++         BITSET_SET(state->alloc, src->num);
+       }
+    }
+ 

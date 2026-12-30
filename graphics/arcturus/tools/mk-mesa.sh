@@ -14,7 +14,8 @@
 #
 # Mesa's release archive is taken from $XNUDEPS/build/mesa when it is there, else fetched from
 # archive.mesa3d.org; either way it is checked against the hash below. The sources are unpacked and patched
-# again whenever a patch changes; the front end is synchronized by content on every run.
+# again whenever a patch changes (one added at the end of the list just goes on top); the front end is synchronized
+# by content on every run.
 # Needs rsync, meson, ninja, bison, flex, python3 with venv (Mako and PyYAML go into a
 # private environment), llvm-ar.
 set -euo pipefail
@@ -42,14 +43,23 @@ check_hash256() {
 # the patches of a build of the compiler; ir3-dump.patch is not one of them (it is the host's fixture writer,
 # applied by tools/kernels.mk to a copy of ir3_cmdline.c)
 PATCHES=(air-frontend.patch air-ir3.patch freedreno-darwin.patch darwin-sdk.patch ir3-round-default.patch
-	ir3-shift-split.patch ir3-ssbo-subdword.patch)
-STAMP=$(cd "$HERE/mesa" && cat "${PATCHES[@]}" | hash256 | cut -d' ' -f1)
-if [ ! -d mesa-$VERSION ] || [ "$(cat mesa-$VERSION/.hakios-patches 2>/dev/null)" != "$STAMP" ]; then
-	[ -f mesa-$VERSION.tar.xz ] || curl -sL --fail -o mesa-$VERSION.tar.xz https://archive.mesa3d.org/mesa-$VERSION.tar.xz
-	echo "$SHA256  mesa-$VERSION.tar.xz" | check_hash256
-	rm -rf mesa-$VERSION build-*
-	tar xJf mesa-$VERSION.tar.xz
-	for p in "${PATCHES[@]}"; do
+	ir3-shift-split.patch ir3-ssbo-subdword.patch ir3-alias-numbers.patch)
+# the stamp of the first N of them
+stamp() { (cd "$HERE/mesa" && cat "${PATCHES[@]:0:$1}" | hash256 | cut -d' ' -f1); }
+STAMP=$(stamp ${#PATCHES[@]})
+HAVE=$(cat mesa-$VERSION/.hakios-patches 2>/dev/null || true)
+if [ "$HAVE" != "$STAMP" ]; then
+	# patches added at the end of the list go onto the tree there is; any other change starts from the sources again
+	n=$((${#PATCHES[@]} - 1))
+	while [ $n -gt 0 ] && [ "$(stamp $n)" != "$HAVE" ]; do n=$((n - 1)); done
+	if [ $n = 0 ]; then
+		[ -f mesa-$VERSION.tar.xz ] || curl -sL --fail -o mesa-$VERSION.tar.xz https://archive.mesa3d.org/mesa-$VERSION.tar.xz
+		echo "$SHA256  mesa-$VERSION.tar.xz" | check_hash256
+		rm -rf mesa-$VERSION build-*
+		tar xJf mesa-$VERSION.tar.xz
+	fi
+	rm -f mesa-$VERSION/.hakios-patches   # (a tree half patched is none of these)
+	for p in "${PATCHES[@]:$n}"; do
 		patch -s --no-backup-if-mismatch -d mesa-$VERSION -p1 < "$HERE/mesa/$p"
 	done
 	echo "$STAMP" > mesa-$VERSION/.hakios-patches

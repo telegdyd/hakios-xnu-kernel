@@ -20,8 +20,16 @@ B=$XNUDEPS/build/mesa-host
 SRC=$B/mesa-$VERSION
 mkdir -p "$B"
 cd "$B"
-PATCHES=$(cd "$HERE/mesa" && cat air-*.patch ir3-round-default.patch ir3-shift-split.patch ir3-ssbo-subdword.patch | sha256sum | cut -d' ' -f1)
-if [ ! -d "$SRC" ] || [ "$(cat "$SRC/.hakios-patches" 2>/dev/null)" != "$PATCHES" ]; then
+PATCHES=(air-frontend.patch air-ir3.patch ir3-round-default.patch ir3-shift-split.patch ir3-ssbo-subdword.patch
+	ir3-alias-numbers.patch)
+# the stamp of the first N of them
+stamp() { (cd "$HERE/mesa" && cat "${PATCHES[@]:0:$1}" | sha256sum | cut -d' ' -f1); }
+STAMP=$(stamp ${#PATCHES[@]})
+HAVE=$(cat "$SRC/.hakios-patches" 2>/dev/null || true)
+# patches added at the end of the list go onto the tree there is; any other change starts from the sources again
+n=${#PATCHES[@]}
+while [ $n -gt 0 ] && [ "$(stamp $n)" != "$HAVE" ]; do n=$((n - 1)); done
+if [ $n = 0 ]; then
 	if [ ! -f mesa-$VERSION.tar.xz ]; then
 		# (the cross build may have it already)
 		if [ -f "$XNUDEPS/build/mesa/mesa-$VERSION.tar.xz" ]; then
@@ -33,9 +41,6 @@ if [ ! -d "$SRC" ] || [ "$(cat "$SRC/.hakios-patches" 2>/dev/null)" != "$PATCHES
 	echo "$SHA256  mesa-$VERSION.tar.xz" | sha256sum -c --quiet
 	rm -rf "$SRC" build
 	tar xJf mesa-$VERSION.tar.xz
-	for p in air-frontend.patch air-ir3.patch ir3-round-default.patch ir3-shift-split.patch ir3-ssbo-subdword.patch; do
-		patch -s --no-backup-if-mismatch -d "$SRC" -p1 < "$HERE/mesa/$p"
-	done
 	# glibc 2.43 and later declare C11's once_flag and call_once in <stdlib.h>, which clashes with Mesa 25.0's own
 	# definitions in src/c11/threads.h; only a build against glibc meets it (and only from 2.43: 2.41 with C23 on
 	# declares neither, and the definitions are Mesa's again there)
@@ -64,7 +69,13 @@ if [ ! -d "$SRC" ] || [ "$(cat "$SRC/.hakios-patches" 2>/dev/null)" != "$PATCHES
 		         "#endif\n" + s[i + len(old):])
 		    open(p, 'w').write(s)
 	PY
-	echo "$PATCHES" > "$SRC/.hakios-patches"
+fi
+if [ "$HAVE" != "$STAMP" ]; then
+	rm -f "$SRC/.hakios-patches"   # (a tree half patched is none of these)
+	for p in "${PATCHES[@]:$n}"; do
+		patch -s --no-backup-if-mismatch -d "$SRC" -p1 < "$HERE/mesa/$p"
+	done
+	echo "$STAMP" > "$SRC/.hakios-patches"
 fi
 # (every time: the link of a tree made by another checkout, or before this directory was moved, leads nowhere)
 rm -rf "$SRC/src/compiler/air"
