@@ -46,6 +46,9 @@
 #define HEARD_MOST      128
 #define CHANNELS_MOST   96
 #define SIGNAL_EVERY_MS 1000            /* how often the signal of the network joined is measured */
+#define RESTART_TRIES   3               /* a radio whose firmware died, switched on again: so often, 1 s apart */
+#define RESTARTS_MOST   5               /* ... and no more such restarts than this in RESTARTS_WITHIN_S: then it stays off */
+#define RESTARTS_WITHIN_S 600
 
 static LCK_GRP_DECLARE(sta_lock_group, "hakios-sta");
 static LCK_MTX_DECLARE(sta_lock, &sta_lock_group);
@@ -61,6 +64,9 @@ static bool sta_joined;                         /* a network is joined (as the e
 
 /* what has been asked for and not begun */
 static bool asked_power, asked_power_on, asked_scan, asked_join, asked_leave, asked_country;
+static bool asked_restart;                      /* the radio's firmware is gone: off and on again */
+static unsigned restarts;                       /* since restarts_until was set (the thread's) */
+static uint64_t restarts_until;
 static char asked_country_what[2];
 static char country_now[2];                     /* of the domain in force, as the station side last said (zero: none) */
 static unsigned country_done;                   /* country requests carried out (whoever asked waits for it to move) */
@@ -147,6 +153,69 @@ take_country(const struct hakios_sta_ops *ops, const char in_force[2], int error
 	return changed;
 }
 
+/* Something for the thread to do (sta_lock held). */
+static bool
+asked(void)
+{
+	return asked_restart || asked_power || asked_leave || asked_join || asked_scan || asked_country;
+}
+
+/*
+ * The radio off and on again after its firmware has died. Darwin sees the network lost (hakios_sta_lost(), from whoever
+ * asked for this) and joins again; that the radio was off in between is not told, as Apple's driver does not when it
+ * resets its chip: Wi-Fi was not switched off. Only a radio that does not come back, or keeps dying, is said to be off.
+ */
+static void
+restart_radio(const struct hakios_sta_ops *ops)
+{
+	uint64_t now = mach_absolute_time();
+	bool wanted = true;
+	int error = EIO;
+
+	if (now >= restarts_until) {
+		restarts = 0;
+		clock_interval_to_deadline(RESTARTS_WITHIN_S, NSEC_PER_SEC, &restarts_until);
+	}
+	restarts++;
+	for (unsigned tries = 0; tries < RESTART_TRIES && error != 0; tries++) {
+		lck_mtx_lock(&sta_lock);
+		if (tries != 0) {
+			uint64_t deadline;
+
+			clock_interval_to_deadline(1000, NSEC_PER_MSEC, &deadline);
+			lck_mtx_sleep_deadline(&sta_lock, LCK_SLEEP_DEFAULT, (event_t)&restarts, THREAD_UNINT, deadline);
+		}
+		sta_joined = false;
+		wanted = sta_on;                /* (switched off meanwhile: that request comes next, and it stays off) */
+		asked_restart = false;          /* (a firmware that dies as it starts is this try's failure) */
+		lck_mtx_unlock(&sta_lock);
+		(void)ops->power(false);
+		if (!wanted || restarts > RESTARTS_MOST) {
+			break;
+		}
+		error = ops->power(true);
+	}
+	if (!wanted) {
+		return;
+	}
+	hakios_wifi_tell("wifi: the radio is started again after its firmware's crash: %d (restart %u in %u minutes)\n", error, restarts,
+	    RESTARTS_WITHIN_S / 60);
+	if (error == 0) {
+		return;                         /* (a standing network is joined again: hakios_sta_lost()) */
+	}
+	(void)ops->power(false);
+	lck_mtx_lock(&sta_lock);
+	asked_restart = false;
+	if (!asked_power) {
+		sta_on = false;
+	}
+	asked_scan = asked_join = asked_leave = false;
+	rejoin_at = 0;
+	lck_mtx_unlock(&sta_lock);
+	hakios_wifi_tell("wifi: THE RADIO STAYS OFF: %s\n", restarts > RESTARTS_MOST ? "its firmware keeps crashing" : "it does not start");
+	hakios_apple80211_event(HAKIOS_STA_POWER, 0);
+}
+
 static void
 sta_runs(__unused void *parameter, __unused wait_result_t result)
 {
@@ -156,12 +225,12 @@ sta_runs(__unused void *parameter, __unused wait_result_t result)
 	for (;;) {
 		const struct hakios_sta_ops *ops;
 		bool power = false, power_on = false, leave = false, do_join = false, do_rejoin = false, do_scan = false;
-		bool country = false, sample = false;
+		bool country = false, sample = false, restart = false;
 		char code[2] = { 0 };
 		int error = 0;
 
 		lck_mtx_lock(&sta_lock);
-		while (sta_ops == NULL || !(asked_power || asked_leave || asked_join || asked_scan || asked_country)) {
+		while (sta_ops == NULL || !asked()) {
 			uint64_t deadline = 0, signal_at = 0;
 
 			if (rejoin_at != 0 && sta_ops != NULL && mach_absolute_time() >= rejoin_at) {
@@ -191,8 +260,7 @@ sta_runs(__unused void *parameter, __unused wait_result_t result)
 				continue;
 			}
 			if (lck_mtx_sleep_deadline(&sta_lock, LCK_SLEEP_DEFAULT, (event_t)&sta_ops, THREAD_UNINT, deadline) ==
-			    THREAD_TIMED_OUT && signal_at != 0 && sta_ops != NULL && sta_joined && !(asked_power || asked_leave ||
-			    asked_join || asked_scan || asked_country)) {
+			    THREAD_TIMED_OUT && signal_at != 0 && sta_ops != NULL && sta_joined && !asked()) {
 				sample = true;
 				break;
 			}
@@ -201,6 +269,9 @@ sta_runs(__unused void *parameter, __unused wait_result_t result)
 		/* one thing at a time, in the order that makes sense when several wait */
 		if (sample) {
 			/* (below) */
+		} else if (asked_restart) {     /* (nothing else can be done with the radio before) */
+			restart = true;
+			asked_restart = false;
 		} else if (asked_power) {
 			power = true;
 			power_on = asked_power_on;
@@ -226,14 +297,16 @@ sta_runs(__unused void *parameter, __unused wait_result_t result)
 			asked_scan = false;
 		}
 		sta_calls = true;
-		if (power) {
+		if (power || restart) {
 			sta_power_change = true;
 			while (sta_reads != 0)
 				lck_mtx_sleep(&sta_lock, LCK_SLEEP_DEFAULT, (event_t)&sta_calls, THREAD_UNINT);
 		}
 		lck_mtx_unlock(&sta_lock);
 
-		if (power) {
+		if (restart) {
+			restart_radio(ops);
+		} else if (power) {
 			struct hakios_sta_state *state = kalloc_data(sizeof(*state), Z_WAITOK | Z_ZERO);
 			bool was_joined = false;
 
@@ -434,7 +507,7 @@ hakios_sta_attach(const struct hakios_sta_ops *ops)
 		 * once the radio is on), and the next station is not to act on any of that. A rejoin of the station gone is
 		 * not tried by the next either.
 		 */
-		asked_power = asked_scan = asked_join = asked_leave = asked_country = false;
+		asked_restart = asked_power = asked_scan = asked_join = asked_leave = asked_country = false;
 		bzero(&asked_join_what, sizeof(asked_join_what));
 		rejoin_at = 0;
 		rejoining = false;
@@ -526,7 +599,7 @@ hakios_sta_busy(void)
 	bool busy;
 
 	lck_mtx_lock(&sta_lock);
-	busy = sta_ops != NULL && (sta_calls || asked_power || asked_leave || asked_join || asked_scan);
+	busy = sta_ops != NULL && (sta_calls || asked_restart || asked_power || asked_leave || asked_join || asked_scan);
 	lck_mtx_unlock(&sta_lock);
 	return busy;
 }
@@ -554,6 +627,23 @@ take_cancel_scan_locked(void))(void)
 		sta_reads++;
 	}
 	return cancel;
+}
+
+void
+hakios_sta_restart(void)
+{
+	void (*cancel)(void);
+
+	lck_mtx_lock(&sta_lock);
+	if (sta_ops == NULL || !sta_on) {
+		lck_mtx_unlock(&sta_lock);
+		return;                         /* (switched off, or being so: it is new when it is switched on) */
+	}
+	asked_restart = true;
+	cancel = take_cancel_scan_locked();
+	lck_mtx_unlock(&sta_lock);
+	thread_wakeup((event_t)&sta_ops);
+	call_cancel_scan(cancel);
 }
 
 int

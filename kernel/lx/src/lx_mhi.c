@@ -30,6 +30,8 @@
  *                device wake is let go for M3 and taken again with M0. Between them the caller may take the
  *                PCIe link down (C2's hakios_pcie_sleep); nothing here touches the BAR in PM_M3. RDDM is
  *                not supported and says so.
+ *   Crash        A SYS_ERR is acted on in every state the device can say it in, M2 too: the event may wait in the
+ *                ring through a doze. lx_radio_crashed() then has the radio switched off and on again.
  *
  * One controller at a time (one radio): the IPCR client keeps one set of state.
  */
@@ -257,7 +259,7 @@ struct mhi_priv {
 	volatile bool tr_busy, mission_done, watch_busy;
 	volatile int fail_err;
 	bool prepared, registered, irq0, irqs_on, sbl_seen, mission_seen;
-	bool rddm_told, syserr_told, bhi_fault;
+	bool syserr_told, bhi_fault;
 	int builtin_err;
 	u32 dev_wake, pending_pkts, watch_n, ready_timeout_ms;
 	bool wake_set, wake_hold;
@@ -1140,6 +1142,14 @@ fail_pm(struct mhi_priv *p, u32 pm, int err, const char *why)
 	wake_all(p);
 }
 
+/* A device that is to come back to M0 and does not, whatever it says or does not say: as good as crashed. Not under L. */
+static void
+gone(struct mhi_priv *p, const char *why)
+{
+	fail_pm(p, PM_SYS_ERR_FAIL, -ETIMEDOUT, why);
+	lx_radio_crashed(why);
+}
+
 /* ---- firmware choice and the PBL step: Linux mhi_fw_load_handler ---- */
 static int ready_transition(struct mhi_priv *p);
 
@@ -1617,7 +1627,7 @@ xfer_event(struct mhi_priv *p, struct mhi_chan *ch, const struct mhi_el *ev, str
 static void
 syserr(struct mhi_priv *p, const char *how, struct action *a)	/* under L */
 {
-	if (!(p->pm & (PM_POR | PM_M0))) {
+	if (!(p->pm & PM_EVENTS_OK)) {
 		return;
 	}
 	p->pm = PM_SYS_ERR_FAIL;
@@ -1708,12 +1718,9 @@ ctrl_event(struct mhi_priv *p, const struct mhi_el *ev, struct action *a)	/* und
 				p->pending |= T_MISSION;
 			}
 		} else if (code == MHI_EE_RDDM) {
+			/* (a crash as well. Not told as RDDM: ath11k answers that with a restart of its own, which counts on mac80211) */
 			p->ee = MHI_EE_RDDM;
-			if (!p->rddm_told) {
-				p->rddm_told = true;
-				a->kind = A_STATUS;
-				a->cb = MHI_CB_EE_RDDM;
-			}
+			syserr(p, "EE RDDM", a);
 		} else {
 			MHI_LOG("unhandled EE event %s", ee_name(code));
 		}
@@ -1746,11 +1753,34 @@ ctrl_event(struct mhi_priv *p, const struct mhi_el *ev, struct action *a)	/* und
 	}
 }
 
+/* What the chip keeps of its crash, said once: the registers can be read again now that it no longer rests. */
+static void
+crash_say(struct mhi_priv *p)
+{
+	static const u32 off[] = { BHI_EXECENV, BHI_ERRCODE, BHI_ERRDBG1, BHI_ERRDBG2, BHI_ERRDBG3 };
+	u32 v[5], st = ~0u, i;
+
+	(void)rd(p->c, p->c->regs, R_MHISTATUS, &st);
+	for (i = 0; i < 5; i++) {
+		if (!p->bhi || rd(p->c, p->bhi, off[i], &v[i])) {
+			v[i] = ~0u;
+		}
+	}
+	MHI_LOG("the crash: MHISTATUS %#x EXECENV %#x ERRCODE %#x ERRDBG %#x %#x %#x", st, v[0], v[1], v[2], v[3], v[4]);
+}
+
 static void
 run_action(struct mhi_priv *p, struct action *a)
 {
 	if (a->kind == A_STATUS) {
+		if (a->cb == MHI_CB_SYS_ERROR) {
+			crash_say(p);
+		}
 		p->c->status_cb(p->c, a->cb);
+		if (a->cb == MHI_CB_SYS_ERROR) {
+			wake_all(p);
+			lx_radio_crashed("MHI SYS_ERR");
+		}
 	} else if (a->kind == A_XFER) {
 		if (a->xfer) {
 			a->xfer(a->dev, &a->res);
@@ -2257,7 +2287,7 @@ mhi_async_power_up(struct mhi_controller *c)
 	p->pending = 0;
 	p->tr_busy = false;
 	p->mission_done = p->mission_seen = p->sbl_seen = false;
-	p->rddm_told = p->syserr_told = false;
+	p->syserr_told = false;
 	p->builtin_err = 0;
 	p->fail_err = 0;
 	p->watch_n = 0;
@@ -2529,6 +2559,9 @@ mhi_device_get_sync(struct mhi_device *d)
 		L(p);
 		wake_put_locked(p);
 		U(p);
+		if (r == -ETIMEDOUT) {
+			gone(p, "it does not leave M2");
+		}
 		return -EIO;
 	}
 	L(p);
@@ -3368,6 +3401,25 @@ device_in(struct mhi_priv *p, enum mhi_state st)
 	return rd_field(p->c, p->c->regs, R_MHISTATUS, MHISTATUS_MHISTATE_MASK, &s) == 0 && s == (u32)st;
 }
 
+/* The device back in M0, asked while waiting for that (not under L); one that has crashed meanwhile ends the wait. */
+static bool
+back_in_m0(struct mhi_priv *p)
+{
+	if (p->pm & PM_M0) {
+		return true;
+	}
+	if (device_in(p, MHI_STATE_SYS_ERR)) {
+		struct action a = { A_NONE };
+
+		L(p);
+		syserr(p, "MHISTATUS while waiting for M0", &a);
+		U(p);
+		run_action(p, &a);
+		return false;
+	}
+	return device_in(p, MHI_STATE_M0);
+}
+
 /*
  * Linux pm.c mhi_pm_suspend: busy with a client reference or a pending UL transfer; out of M2 first; then
  * M3 asked in MHICTRL and waited for (its state change event, or MHISTATUS). The permanent device wake of
@@ -3481,7 +3533,7 @@ fast_resume(struct mhi_priv *p)	/* under L, p->fast; returns unlocked */
 		p->dev_state = MHI_STATE_M2;
 		wake_get_locked(p);
 		U(p);
-		MHI_WAIT(p, (p->pm & PM_M0) != 0 || device_in(p, MHI_STATE_M0), p->c->timeout_ms, rc);
+		MHI_WAIT(p, back_in_m0(p), p->c->timeout_ms, rc);
 		L(p);
 		if (rc == 0 && !(p->pm & PM_M0)) m0_transition(p, "MHISTATUS after fast M3");
 		wake_put_locked(p);
@@ -3493,6 +3545,7 @@ fast_resume(struct mhi_priv *p)	/* under L, p->fast; returns unlocked */
 		p->m3_failures++;
 		U(p);
 		MHI_LOG("fast resume: M0 not reached: %d, pm %#x", rc, pm);
+		gone(p, "it does not come back from fast M3");
 		return -EIO;
 	}
 	U(p);
@@ -3620,7 +3673,7 @@ mhi_pm_resume_force(struct mhi_controller *c)
 	U(p);
 	/* (as long as Linux waits: the controller's timeout_ms, ath11k's 20 s; run65: a radio back from D3hot reached M0
 	 * after 2 s, and the driver going on without it crashed the firmware) */
-	MHI_WAIT(p, (p->pm & PM_M0) != 0 || device_in(p, MHI_STATE_M0), c->timeout_ms, rc);
+	MHI_WAIT(p, back_in_m0(p), c->timeout_ms, rc);
 	L(p);
 	if (rc == 0 && !(p->pm & PM_M0)) {
 		m0_transition(p, "MHISTATUS after M3");
@@ -3630,6 +3683,7 @@ mhi_pm_resume_force(struct mhi_controller *c)
 		p->m3_failures++;
 		U(p);
 		MHI_LOG("resume: M0 not reached: %d, pm %#x", rc, pm);
+		gone(p, "it does not come back from M3");
 		return -EIO;
 	}
 	U(p);

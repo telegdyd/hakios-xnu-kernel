@@ -80,6 +80,7 @@ bool hakios_wifi_radio_msi(unsigned long long *address __unused, uint32_t *data 
 const struct hakios_board *hakios_board(void) { return NULL; }
 void hakios_sta_attach(const struct hakios_sta_ops *ops __unused) { }
 void hakios_sta_lost(int error __unused) { }
+void hakios_sta_restart(void) { }
 vm_offset_t ml_io_map_unmappable(vm_offset_t phys __unused, vm_size_t size __unused, unsigned int flags __unused) { return 0; }
 void ml_io_unmap(vm_offset_t address __unused, vm_size_t size __unused) { }
 uint64_t kvtophys(vm_offset_t va) { return va; }

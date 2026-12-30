@@ -92,6 +92,8 @@ static unsigned doze_kicks, pcie_sleep_mode;
 static bool l1_held, l1_fail;
 static unsigned l1_restores;
 void lx_doze_kick(void) { doze_kicks++; }
+static unsigned crashes;
+void lx_radio_crashed(const char *how) { (void)how; crashes++; }
 bool lx_pci_net_pass(void) { return false; }
 void lx_doze_say_live(void) {}
 unsigned lx_os_doze_kick_mode(void) { return 2; }
@@ -340,6 +342,7 @@ static struct {
 	unsigned nwl;
 	unsigned resets, faults, ev_overrun, bhi_ok, bhie_ok, bhie_entries;
 	size_t bhie_total;
+	bool wake_ignored;		/* a chip that has died does not come to M0 */
 	unsigned er_db_writes[8], wake_last, wake_writes, chdb_writes[128];
 	u8 ul[256][9000];
 	unsigned ul_len[256], ul_n;
@@ -473,7 +476,7 @@ dev_write(u32 off, u32 val)
 		} else {
 			dv.wake_last = val;
 			dv.wake_writes++;
-			if (val && active_ctrl && (PRIV(active_ctrl)->pm & PM_M2)) {
+			if (val && active_ctrl && !dv.wake_ignored && (PRIV(active_ctrl)->pm & PM_M2)) {
 				*breg(R_MHISTATUS) = MHI_STATE_M0 << 8;
 				ev_push(0, 0, MHI_STATE_M0 << 24, PKT_STATE_CHANGE << 16);
 			}
@@ -1345,6 +1348,89 @@ test_refusals(void)
 	done(c);
 }
 
+static struct mhi_priv *
+resting(struct mhi_controller *c)	/* up, and the chip in M2 */
+{
+	struct mhi_priv *p = PRIV(c);
+
+	MUST(mhi_prepare_for_power_up(c) == 0);
+	MUST(mhi_sync_power_up(c) == 0);
+	pcie_sleep_mode = 1;
+	option_idle = 1;
+	lx_mhi_idle_start();
+	ev_push(0, 0, MHI_STATE_M1 << 24, PKT_STATE_CHANGE << 16);
+	(void)ev_handler(0, &p->ev[0]);
+	MUST(p->pm == PM_M2);
+	crashes = 0;
+	return p;
+}
+
+static void
+rested(struct mhi_controller *c)
+{
+	option_idle = 0;
+	pcie_sleep_mode = 0;
+	mhi_power_down(c, true);
+	mhi_unprepare_after_power_down(c);
+	done(c);
+}
+
+/* The firmware dies while the chip rests (2026-12-30: the event was read in M2, and nothing was done about it). */
+static void
+test_crash_at_rest(void)
+{
+	struct mhi_controller *c = fresh();
+	struct mhi_priv *p = resting(c);
+	u64 began;
+
+	/* read as it comes, in M2 */
+	ev_push(0, 0, (u32)MHI_STATE_SYS_ERR << 24, PKT_STATE_CHANGE << 16);
+	(void)ev_handler(0, &p->ev[0]);
+	CHECK(p->pm == PM_SYS_ERR_FAIL && status_cbs[MHI_CB_SYS_ERROR] == 1 && crashes == 1);
+	began = lx_os_nanoseconds();
+	CHECK(mhi_device_get_sync(c->mhi_dev) == -EIO && mhi_pm_suspend(c) == -EIO);
+	CHECK(lx_os_nanoseconds() - began < 1000000000ull);
+	rested(c);
+
+	/* waiting in the ring through a doze: the resume finds it, and does not wait its 20 s for M0 */
+	c = fresh();
+	p = resting(c);
+	CHECK(mhi_pm_suspend(c) == 0 && p->fast && p->fast_saved_pm == PM_M2);
+	dv.wake_ignored = true;
+	ev_push(0, 0, (u32)MHI_STATE_SYS_ERR << 24, PKT_STATE_CHANGE << 16);
+	began = lx_os_nanoseconds();
+	CHECK(mhi_pm_resume_force(c) != 0 && p->pm == PM_SYS_ERR_FAIL && crashes >= 1 && status_cbs[MHI_CB_SYS_ERROR] == 1);
+	CHECK(lx_os_nanoseconds() - began < 1000000000ull);
+	rested(c);
+
+	/* only in the register, with no event */
+	c = fresh();
+	p = resting(c);
+	CHECK(mhi_pm_suspend(c) == 0 && p->fast);
+	dv.wake_ignored = true;
+	*breg(R_MHISTATUS) = ((u32)MHI_STATE_SYS_ERR << 8) | MHISTATUS_SYSERR_MASK;
+	began = lx_os_nanoseconds();
+	CHECK(mhi_pm_resume_force(c) != 0 && p->pm == PM_SYS_ERR_FAIL && crashes >= 1);
+	CHECK(lx_os_nanoseconds() - began < 1000000000ull);
+	rested(c);
+
+	/* a chip that says nothing at all: gone once the time is up, and its power-down does not wait for it again */
+	c = fresh();
+	p = resting(c);
+	c->timeout_ms = 300;
+	CHECK(mhi_pm_suspend(c) == 0 && p->fast);
+	dv.wake_ignored = true;
+	CHECK(mhi_pm_resume_force(c) != 0 && p->pm == PM_SYS_ERR_FAIL && crashes == 1);
+	rested(c);
+
+	c = fresh();
+	p = resting(c);
+	c->timeout_ms = 300;
+	dv.wake_ignored = true;
+	CHECK(mhi_device_get_sync(c->mhi_dev) == -EIO && p->pm == PM_SYS_ERR_FAIL && crashes == 1);
+	rested(c);
+}
+
 static void
 test_fast_suspend(void)
 {
@@ -1601,12 +1687,13 @@ test_syserr_in_operation(void)
 	MUST(mhi_prepare_for_power_up(c) == 0);
 	MUST(mhi_sync_power_up(c) == 0);
 	/* the firmware dies: the controller tells ath11k once, and everything after says EIO */
+	crashes = 0;
 	ev_push(0, 0, (u32)MHI_STATE_SYS_ERR << 24, PKT_STATE_CHANGE << 16);
 	lx_mhi_poll(c);
-	CHECK(p->pm == PM_SYS_ERR_FAIL && status_cbs[MHI_CB_SYS_ERROR] == 1);
+	CHECK(p->pm == PM_SYS_ERR_FAIL && status_cbs[MHI_CB_SYS_ERROR] == 1 && crashes == 1);
 	ev_push(0, 0, (u32)MHI_STATE_SYS_ERR << 24, PKT_STATE_CHANGE << 16);
 	lx_mhi_poll(c);
-	CHECK(status_cbs[MHI_CB_SYS_ERROR] == 1);
+	CHECK(status_cbs[MHI_CB_SYS_ERROR] == 1 && crashes == 1);
 	CHECK(mhi_queue_buf(ipcr_dev(c), DMA_TO_DEVICE, &c, 8, MHI_EOT) == -EIO);
 	CHECK(mhi_device_get_sync(c->mhi_dev) == -EIO);
 	CHECK(mhi_download_rddm_image(c, false) == -EOPNOTSUPP);
@@ -1618,10 +1705,11 @@ test_syserr_in_operation(void)
 	MUST(mhi_sync_power_up(c) == 0);
 	ev_push(0, 0, MHI_EE_RDDM << 24, PKT_EE_EVENT << 16);
 	lx_mhi_poll(c);
-	CHECK(status_cbs[MHI_CB_EE_RDDM] == 1 && p->ee == MHI_EE_RDDM);
+	/* (as a crash: to RDDM itself ath11k would answer with a restart of its own) */
+	CHECK(status_cbs[MHI_CB_SYS_ERROR] == 2 && status_cbs[MHI_CB_EE_RDDM] == 0 && p->ee == MHI_EE_RDDM && crashes == 2);
 	ev_push(0, 0, MHI_EE_RDDM << 24, PKT_EE_EVENT << 16);
 	lx_mhi_poll(c);
-	CHECK(status_cbs[MHI_CB_EE_RDDM] == 1);
+	CHECK(status_cbs[MHI_CB_SYS_ERROR] == 2 && crashes == 2);
 	mhi_power_down(c, true);
 	mhi_unprepare_after_power_down(c);
 	done(c);
@@ -1781,6 +1869,7 @@ main(void)
 	printf("IPCR one packet each way and beyond, driver bind and unbind: ok\n");
 	test_link_refused();
 	test_syserr_in_operation();
+	test_crash_at_rest();
 	test_mission_by_event();
 	printf("the first command waits for the firmware's EE event: ok\n");
 	test_async_and_poll_only();

@@ -237,7 +237,8 @@ lx_bus_rx_errors(char *text, size_t size)
 /*
  * One of the firmware's settings changed while it runs, or its power record asked for (kern.hakios.wifi_param, for a test): kind 1 the
  * radio's (WMI_PDEV_PARAM_*), 2 each interface's (WMI_VDEV_PARAM_*), 3 its station power save's (WMI_STA_PS_PARAM_*), 4 the record of
- * how long the chip slept, which comes as an event (lx_wmi_event()). 0, or an errno.
+ * how long the chip slept, which comes as an event (lx_wmi_event()), 5 whether it may rest, 6 its firmware crashed on purpose, value ms later. 0, or
+ * an errno.
  */
 int lx_bus_wmi_param(unsigned kind, unsigned id, unsigned value);
 int
@@ -266,6 +267,7 @@ lx_bus_wmi_param(unsigned kind, unsigned id, unsigned value)
 		if (ret != 0) dev_kfree_skb(skb);
 		return ret;
 	}
+	if (kind == 6) return ath11k_wmi_force_fw_hang_cmd(ar, ATH11K_WMI_FW_HANG_ASSERT_TYPE, value);
 	if (kind == 1) return ath11k_wmi_pdev_set_param(ar, id, value, ar->pdev->pdev_id);
 	mutex_lock(&ar->conf_mutex);
 	list_for_each_entry(arvif, &ar->arvifs, list) {
@@ -1102,7 +1104,27 @@ static void driver_close(void)
 	lx_os_unlock();
 }
 
-/* Full off/on for Settings' POWER request. Keep the static station boundary:
+/*
+ * The chip's firmware is gone: it said so (MHI), or it did not come back from a doze. Under Linux ath11k would start it
+ * again and mac80211 rebuild what it knew (ath11k_core_reset(), ieee80211_restart_hw()); here the station thread switches
+ * the radio off and on as Settings does (hakios_sta_restart(), lx_pci_runtime_power()), and Darwin joins again. From now on
+ * the driver gives the chip nothing more (CRASH_FLUSH), so what is under way ends. Once for each time the driver is up;
+ * while it comes up or goes down it is nobody's to restart: whoever does that sees it fail.
+ */
+void
+lx_radio_crashed(const char *how)
+{
+	bool first;
+
+	lx_os_lock();
+	first = driver != NULL && !test_and_set_bit(ATH11K_FLAG_CRASH_FLUSH, &driver->dev_flags);
+	lx_os_unlock();
+	if (!first) return;
+	lx_tell("lx: THE RADIO'S FIRMWARE HAS CRASHED (%s): the radio is switched off and on again\n", how);
+	lx_station_crashed();
+}
+
+/* Full off/on for Settings' POWER request, and after a crash. Keep the static station boundary:
  * withdrawing it here would wait for this very callback to finish. State
  * readers are excluded by board/sta.c, and driver_close drains transmitters.
  * The boot chain retains its SMMU/pool ownership until normal teardown. */

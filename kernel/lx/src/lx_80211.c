@@ -213,7 +213,7 @@ static struct {
 	unsigned dozes, wakes, failed_suspend, failed_sleep, failed_wake, failed_resume, ps_changes;
 	unsigned not_ready, failed_undo;	/* MHI busy when a doze was due; a failed suspend's undo that failed too */
 	unsigned refused, refused_in_row;	/* the firmware said not now (a suspend failed before hif_suspend, undone) */
-	bool given_up;				/* a wake failed: no more dozes this boot */
+	bool given_up;				/* a wake failed: no more dozes with the radio as it is */
 	volatile bool for_sleep;		/* the system sleeps (lx_doze_for_sleep()): doze now, frames to send wait */
 	unsigned sleep_asks, sleep_dozed, sleep_queued;
 	unsigned lengths[DOZE_QUEUE], flags[DOZE_QUEUE];
@@ -700,7 +700,34 @@ linuxkpi_ieee80211_connection_loss(struct ieee80211_vif *vif)
 	}
 }
 
-/* (the driver's recovery after its firmware has died, which nothing here goes through) */
+/*
+ * The chip's firmware is gone (lx_radio_crashed()): the radio is asked to be switched off and on again, and the network is lost.
+ * In that order: the scan with which Darwin answers a loss is then done by the radio started again.
+ */
+void
+lx_station_crashed(void)
+{
+	struct lx_radio *radio;
+	bool joined;
+
+	lx_os_lock();
+	radio = the_radio;
+	joined = radio != NULL && radio->joined;
+	if (joined) {
+		radio->joined = false;
+		radio->last_error = ECONNRESET;
+		radio->loss = HAKIOS_STA_LOSS_BEACONS;
+		radio->loss_reason = 0;
+	}
+	lx_os_unlock();
+	lx_os_station_restart();		/* (from here on the radio may go: it is not looked at again) */
+	if (joined) {
+		lx_os_net_link(0);
+		lx_os_station_lost(ECONNRESET);
+	}
+}
+
+/* (the end of ath11k's own recovery, which nothing here goes through: lx_radio_crashed()) */
 void
 linuxkpi_ieee80211_restart_hw(struct ieee80211_hw *hw)
 {
@@ -3653,7 +3680,9 @@ doze_leave(struct lx_radio *radio)
 	}
 	if (error != 0) {
 		doze.failed_wake++;
+		ath11k_debug_mask = doze.saved_debug_mask;
 		lx_tell("lx: doze: THE LINK DID NOT COME BACK (%d)\n", error);
+		lx_radio_crashed("its link did not come back from a doze");
 		return;
 	}
 	unsigned reasons_before = doze.reason_n;
@@ -3670,8 +3699,9 @@ doze_leave(struct lx_radio *radio)
 	doze_seeing = false;
 	if (ret != 0) {
 		doze.failed_resume++;
-		doze.given_up = true;
-		lx_tell("lx: doze: the driver's resume said %d: no more dozes this boot, the radio stays awake\n", ret);
+		doze.given_up = true;		/* (until the radio has been started again: doze_afresh()) */
+		lx_tell("lx: doze: the driver's resume said %d\n", ret);
+		lx_radio_crashed("the driver's resume failed");
 	}
 	doze.last_wake_ns = lx_os_nanoseconds() - began;
 	doze_seen_say(doze.wakes + 1, dozed_ms, reasons_before);
@@ -3713,10 +3743,12 @@ doze_runs(void *argument)
 			if (joined && doze.state == 0 && lx_os_rx_filter_asked(&mode)) {
 				int lx_bus_rx_filter(unsigned mode);
 				int r;
+				doze.sending++;
 				lx_os_unlock();
 				r = lx_bus_rx_filter(mode);
 				lx_tell("lx: the firmware's receive data filter set to %u: %d\n", mode, r);
 				lx_os_lock();
+				doze.sending--;
 			}
 		}
 		{
@@ -3724,10 +3756,12 @@ doze_runs(void *argument)
 			if (radio != NULL && radio->vif != NULL && doze.state == 0 && lx_os_wmi_param_asked(&kind, &id, &value)) {
 				int lx_bus_wmi_param(unsigned kind, unsigned id, unsigned value);
 				int r;
+				doze.sending++;
 				lx_os_unlock();
 				r = lx_bus_wmi_param(kind, id, value);
 				lx_tell("lx: the firmware's setting (kind %u, %u) set to %u: %d\n", kind, id, value, r);
 				lx_os_lock();
+				doze.sending--;
 			}
 		}
 		if (doze.state != 2) doze_say();	/* (the counts fresh each pass; a write of wifi_doze refreshes them) */
@@ -3778,11 +3812,11 @@ doze_runs(void *argument)
 			doze.active_at = lx_os_nanoseconds();
 		}
 		if (joined && doze.calls == 0 && doze.sending == 0 && (bool)ps != doze.ps_applied) {
-			doze.calls++;	/* (the station's calls wait meanwhile) */
+			doze.sending++;	/* (a change of the radio's power waits for it: boundary_power()) */
 			lx_os_unlock();
 			doze_ps(radio, ps != 0);
 			lx_os_lock();
-			doze.calls--;
+			doze.sending--;
 		}
 		if (on && joined && lx_os_screen_off() && doze.calls == 0 && doze.sending == 0 &&
 		    (doze.queued == 0 || doze.for_sleep) && now >= doze.backoff_until &&
@@ -3939,13 +3973,36 @@ doze_start(void)
 
 /* ---- the station boundary: what the kernel asks through sys/board/sta.h --------------------------------- */
 
+/* A radio just started has none of what the doze gave the one before: its power save, a doze that failed. */
+static void
+doze_afresh(void)
+{
+	lx_os_lock();
+	doze.ps_applied = doze.ps_known = false;
+	doze.given_up = false;
+	doze.refused_in_row = 0;
+	doze.backoff_until = 0;
+	doze.lost_by = 0;
+	lx_os_unlock();
+}
+
+static int boundary_country(const char *asked, char *now);
+static char country_in_force[2];	/* the last country the firmware took, for the radio started after this one */
 static int boundary_power_awake(bool on);
 static int
 boundary_power(bool on)
 {
 	int error;
 	doze_call_begin("power change");
+	lx_os_lock();
+	while (doze.sending != 0) {		/* (the doze's thread with the radio that is about to go) */
+		(void)lx_os_sleep(&doze.sending, 5 * 1000000ull);
+	}
+	lx_os_unlock();
 	error = boundary_power_awake(on);
+	if (on && error == 0) {
+		doze_afresh();
+	}
 	doze_call_end();
 	return error;
 }
@@ -3967,6 +4024,11 @@ boundary_power_awake(bool on)
 		int error = station_up(radio);
 		if (error && lx_os_radio_model() == 1 && lx_os_option("wifi_pcie_off"))
 			(void)lx_pci_runtime_power(false);
+		if (error == 0 && country_in_force[0] != 0) {
+			char again[2] = { country_in_force[0], country_in_force[1] };
+
+			(void)boundary_country(again, NULL);	/* (a firmware just started is in the board data's) */
+		}
 		if (lx_os_radio_model() == 1) lx_os_runtime_state(error ? 5 : 4, error);
 		return error;
 	}
@@ -3978,7 +4040,6 @@ boundary_power_awake(bool on)
 	return (0);
 }
 
-static int boundary_country(const char *asked, char *now);
 static bool country_by_user;		/* wifid (or whoever) set a country: the beacons no longer choose it */
 
 /*
@@ -4458,6 +4519,9 @@ boundary_country(const char *asked, char *now)
 			    "its domain has come" : "NO DOMAIN of it has come", (lx_os_nanoseconds() - began) / 1000000ull);
 		} else {
 			error = 0;		/* (the radio is in it already) */
+		}
+		if (error == 0) {
+			memcpy(country_in_force, want, sizeof(country_in_force));
 		}
 	}
 	if (now != NULL) {

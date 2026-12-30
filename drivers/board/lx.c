@@ -884,7 +884,8 @@ SYSCTL_PROC(_kern_hakios, OID_AUTO, wifi_rx_filter, CTLTYPE_INT | CTLFLAG_RW | C
 /*
  * kern.hakios.wifi_param="KIND ID VALUE", for a test: one of the radio firmware's settings, by the doze's thread at its next pass with
  * the radio awake, so with the screen on (kernel/lx/src/lx_bus.c, lx_bus_wmi_param()): 1 the radio's, 2 the interface's, 3 its power
- * save's; "4 0 0" asks for the chip's own record of its sleep, said in the log; "5 0 0" and "5 0 1": the chip held awake, or let rest.
+ * save's; "4 0 0" asks for the chip's own record of its sleep, said in the log; "5 0 0" and "5 0 1": the chip held awake, or let rest; "6 0 MS"
+ * crashes its firmware MS milliseconds later, for the restart that follows.
  */
 static unsigned wifi_param[3], wifi_param_asked;
 static int
@@ -898,7 +899,7 @@ sysctl_wifi_param SYSCTL_HANDLER_ARGS
 	snprintf(text, sizeof(text), "%u %u %u", wifi_param[0], wifi_param[1], wifi_param[2]);
 	int error = sysctl_handle_string(oidp, text, sizeof(text), req);
 	if (error || !req->newptr) return error;
-	if (sscanf(text, "%u %u %u", &kind, &id, &value) != 3 || kind < 1 || kind > 5) return EINVAL;
+	if (sscanf(text, "%u %u %u", &kind, &id, &value) != 3 || kind < 1 || kind > 6) return EINVAL;
 	wifi_param[0] = kind;
 	wifi_param[1] = id;
 	wifi_param[2] = value;
@@ -908,7 +909,7 @@ sysctl_wifi_param SYSCTL_HANDLER_ARGS
 }
 SYSCTL_PROC(_kern_hakios, OID_AUTO, wifi_param, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, sysctl_wifi_param, "A",
     "diag: \"KIND ID VALUE\": a setting of the radio's firmware (1 pdev, 2 vdev, 3 station power save), 4 0 0: its record of its sleep,"
-    " 5 0 0 or 1: may the chip rest");
+    " 5 0 0 or 1: may the chip rest, 6 0 MS: crash its firmware in MS");
 bool lx_os_wmi_param_asked(unsigned *kind, unsigned *id, unsigned *value);
 bool
 lx_os_wmi_param_asked(unsigned *kind, unsigned *id, unsigned *value)
@@ -1393,6 +1394,12 @@ void
 lx_os_station_lost(int error)
 {
 	hakios_sta_lost(error);
+}
+
+void
+lx_os_station_restart(void)
+{
+	hakios_sta_restart();
 }
 
 /* ---- the driver ---------------------------------------------------------------------------------------- */

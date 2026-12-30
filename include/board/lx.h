@@ -144,6 +144,7 @@ unsigned long long lx_os_pci_msi_count(unsigned vector);	/* how many have arrive
 /* ---- the station: scanning and joining, for whoever asks the kernel (board/sta.h) ---- */
 void	 lx_os_station(const struct hakios_sta_ops *ops);	/* here it is, to be asked; NULL: no longer (returns when no call is under way) */
 void	 lx_os_station_lost(int error);				/* the network joined is gone by itself */
+void	 lx_os_station_restart(void);				/* the radio's firmware is gone: the radio off and on again */
 
 /*
  * ---- the names the object shows the kernel. lx_start(): bring the driver up on the radio and

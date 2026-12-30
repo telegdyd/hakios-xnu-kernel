@@ -457,6 +457,79 @@ off_while_joined(void)
 	CHECK(!had(HAKIOS_STA_LINK, 0), "no link to say gone");
 }
 
+/* the radio's firmware dies while a network is joined: the network lost, the radio off and on, and nothing said of its power */
+static void
+firmware_dies(void)
+{
+	struct hakios_sta_join home = network("home");
+	struct hakios_sta_scan what = { 0 };
+
+	hakios_sta_attach(&radio);
+	CHECK(hakios_sta_ask_join_standing(&home) == 0, "asked");
+	WAIT_FOR(had(HAKIOS_STA_LINK, 1), 3000);
+	events_n = 0;
+	calls[0] = 0;
+	hakios_sta_restart();
+	hakios_sta_lost(ECONNRESET);
+	CHECK(hakios_sta_ask_scan(&what) == 0 && hakios_sta_powered(), "Darwin looks for a network at once");
+	WAIT_FOR(had(HAKIOS_STA_SCAN_DONE, 0), 3000);
+	CHECK(strncmp(calls, "off on scan ", 12) == 0, "the radio is new before anything else: %s", calls);
+	CHECK(had(HAKIOS_STA_LINK, ECONNRESET), "the network lost");
+	CHECK(!had(HAKIOS_STA_POWER, 0) && !had(HAKIOS_STA_POWER, 1) && hakios_sta_powered(), "Wi-Fi was not switched off");
+	WAIT_FOR(had(HAKIOS_STA_LINK, 1), 4000);
+	CHECK(strstr(calls, "join:home ") != NULL, "and the standing network joined again: %s", calls);
+}
+
+/* ... and does not start again: three tries, then the radio is off and said to be, and can be switched on */
+static void
+firmware_stays_dead(void)
+{
+	hakios_sta_attach(&radio);
+	events_n = 0;
+	power_error = EIO;
+	hakios_sta_restart();
+	WAIT_FOR(had(HAKIOS_STA_POWER, 0), 6000);
+	CHECK(strcmp(calls, "off on off on off on off ") == 0, "three tries: %s", calls);
+	CHECK(had(HAKIOS_STA_POWER, 0) && !hakios_sta_powered(), "said to be off");
+	power_error = 0;
+	events_n = 0;
+	CHECK(hakios_sta_ask_power(true) == 0, "switched on by hand");
+	WAIT_FOR(had(HAKIOS_STA_POWER, 1), 3000);
+	CHECK(hakios_sta_powered() && had(HAKIOS_STA_POWER, 1), "on");
+}
+
+/* a firmware that dies again and again is not started for ever */
+static void
+firmware_keeps_dying(void)
+{
+	hakios_sta_attach(&radio);
+	events_n = 0;
+	for (int i = 0; i < 5; i++) {
+		calls[0] = 0;
+		hakios_sta_restart();
+		WAIT_FOR(called("off on ") && !hakios_sta_busy(), 3000);
+		CHECK(strcmp(calls, "off on ") == 0 && hakios_sta_powered(), "restart %d: %s", i, calls);
+	}
+	calls[0] = 0;
+	hakios_sta_restart();
+	WAIT_FOR(had(HAKIOS_STA_POWER, 0), 3000);
+	CHECK(!called("on ") && !hakios_sta_powered(), "the sixth: it stays off: %s", calls);
+}
+
+/* switched off, or being so: a dead firmware is nothing to act on */
+static void
+firmware_dies_switched_off(void)
+{
+	hakios_sta_restart();		/* (no radio at all) */
+	hakios_sta_attach(&radio);
+	events_n = 0;
+	CHECK(hakios_sta_ask_power(false) == 0, "off");
+	hakios_sta_restart();
+	WAIT_FOR(had(HAKIOS_STA_POWER, 0) && !hakios_sta_busy(), 3000);
+	usleep(100 * 1000);
+	CHECK(strcmp(calls, "off ") == 0 && !hakios_sta_powered(), "off, and left so: %s", calls);
+}
+
 /* the radio's driver refuses to switch: the power is said as it stays */
 static void
 power_refused(void)
@@ -618,6 +691,8 @@ main(int argc, char **argv)
 		{ "join_and_leave", join_and_leave }, { "standing_network", standing_network }, { "wrong_passphrase", wrong_passphrase },
 		{ "lost", lost }, { "lost_and_joined_again", lost_and_joined_again },
 		{ "lost_without_a_standing_network", lost_without_a_standing_network }, { "radio_goes", radio_goes }, { "off_while_joined", off_while_joined }, { "power_refused", power_refused },
+		{ "firmware_dies", firmware_dies }, { "firmware_stays_dead", firmware_stays_dead },
+		{ "firmware_keeps_dying", firmware_keeps_dying }, { "firmware_dies_switched_off", firmware_dies_switched_off },
 		{ "another_standing_network", another_standing_network }, { "goes_during_a_call", goes_during_a_call }, { "address", address },
 		{ "rejoin_survives_detach", rejoin_survives_detach }, { "standing_set_with_its_join", standing_set_with_its_join },
 		{ "scan_abort_and_preempt", scan_abort_and_preempt }, { "country_of_its_own", country_of_its_own },
