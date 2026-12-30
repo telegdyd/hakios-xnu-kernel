@@ -2876,7 +2876,7 @@ depth_attach(struct stream *s, CVPixelBufferRef pb, bool moving)
 	if (moving) {
 		hakios_depth_see(pb, hakios_motion_turn(s->camera->front));
 	}
-	/* (the last one again until the mask is another or the person has moved: the mask is a new one with every few pictures) */
+	/* (the last one again until the mask is another or the person has moved) */
 	const unsigned number = hakios_depth_number();
 
 	if (s->depth_data == NULL || s->depth_number != number || fabsf(s->depth_distance / s->person_distance - 1) > 0.01f) {
@@ -2904,6 +2904,7 @@ depth_attach(struct stream *s, CVPixelBufferRef pb, bool moving)
 		/* (for a photograph's: bravo_disparity_render(); the focal length in the picture's widths, a dot in millimetres) */
 		put(d, "hakios.focal-length", number_f(0.5 / tan(s->camera->fov * M_PI / 360)));
 		put(d, "hakios.pixel-size", number_f(s->camera->pixel_size / 1000));
+		put(d, "hakios.turn", number_f(hakios_motion_turn(s->camera->front)));
 		if (s->depth_data != NULL) {
 			CFRelease(s->depth_data);
 		}

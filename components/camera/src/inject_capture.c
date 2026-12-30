@@ -57,6 +57,7 @@
 #include <unistd.h>
 
 #include "camera_depth.h"
+#include "camera_matte.h"
 #include "camera_scaler.h"
 #include "camera_large.h"
 #include "camera_rot.h"
@@ -928,19 +929,98 @@ doser_render(id self, __unused SEL sel, void *sample_buffer, id input)
 	}
 }
 
-/* FROM (depth_attach()'s) into MAP, which is hung on the photograph as its depth; false when it cannot be */
+/* MAP (depth_into()'s) made as near and as far as it is, but where MATTE has its edge */
+static void
+depth_along(CVPixelBufferRef matte, CVPixelBufferRef map)
+{
+	const size_t wide = CVPixelBufferGetWidth(map), high = CVPixelBufferGetHeight(map), into = CVPixelBufferGetBytesPerRow(map);
+	const size_t w = CVPixelBufferGetWidth(matte), h = CVPixelBufferGetHeight(matte), row = CVPixelBufferGetBytesPerRow(matte);
+	const bool half = CVPixelBufferGetPixelFormatType(map) == kCVPixelFormatType_DisparityFloat16;
+
+	if (CVPixelBufferLockBaseAddress(matte, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) {
+		return;
+	}
+	if (CVPixelBufferLockBaseAddress(map, 0) != kCVReturnSuccess) {
+		CVPixelBufferUnlockBaseAddress(matte, kCVPixelBufferLock_ReadOnly);
+		return;
+	}
+	const uint8_t *is = CVPixelBufferGetBaseAddress(matte);
+	uint8_t *to = CVPixelBufferGetBaseAddress(map);
+	float far = INFINITY, near = -INFINITY;
+
+	for (size_t y = 0; y < high; y++) {
+		for (size_t x = 0; x < wide; x++) {
+			const float was = half ? ((const __fp16 *)(const void *)(to + y * into))[x] : ((const float *)(const void *)(to + y * into))[x];
+
+			far = fminf(far, was);
+			near = fmaxf(near, was);
+		}
+	}
+	for (size_t y = 0; y < high; y++) {
+		const size_t y0 = y * h / high, y1 = (y + 1) * h / high;
+
+		for (size_t x = 0; x < wide; x++) {
+			const size_t x0 = x * w / wide, x1 = (x + 1) * w / wide;
+			uint32_t sum = 0;
+
+			for (size_t j = y0; j < y1; j++) {
+				for (size_t i = x0; i < x1; i++) {
+					sum += is[j * row + i];
+				}
+			}
+			const float now = far + (near - far) * sum / (255.0f * (y1 - y0) * (x1 - x0));
+
+			if (half) {
+				((__fp16 *)(void *)(to + y * into))[x] = (__fp16)now;
+			} else {
+				((float *)(void *)(to + y * into))[x] = now;
+			}
+		}
+	}
+	CVPixelBufferUnlockBaseAddress(map, 0);
+	CVPixelBufferUnlockBaseAddress(matte, kCVPixelBufferLock_ReadOnly);
+}
+
+/* PICTURE as a sample of the photograph's time, for its attached media; NULL when it cannot be */
+static CMSampleBufferRef
+as_media(void *photograph, CVPixelBufferRef picture)
+{
+	CMVideoFormatDescriptionRef format = NULL;
+	CMSampleTimingInfo when = kCMTimingInfoInvalid;
+	CMSampleBufferRef media = NULL;
+
+	if (CMVideoFormatDescriptionCreateForImageBuffer(NULL, picture, &format) == 0 && CMSampleBufferGetSampleTimingInfo(photograph, 0, &when) == 0) {
+		(void)CMSampleBufferCreateReadyWithImageBuffer(NULL, picture, format, &when, &media);
+	}
+	if (format != NULL) {
+		CFRelease(format);
+	}
+	return media;
+}
+
+/*
+ * FROM (depth_attach()'s) into MAP, which is hung on the photograph as its depth; false when it cannot be. With it goes the
+ * matte, who the photograph is of (camera_matte.m), as CMCapture's own network's would: "PersonSegmentationMask".
+ */
 static bool
 hang_depth(void *sample_buffer, CFDictionaryRef from, CVPixelBufferRef map)
 {
 	CVImageBufferRef photograph = CMSampleBufferGetImageBuffer(sample_buffer);
-	CMVideoFormatDescriptionRef format = NULL;
-	CMSampleTimingInfo when = kCMTimingInfoInvalid;
-	CMSampleBufferRef depth = NULL;
+	CMSampleBufferRef depth = NULL, mask = NULL;
 	bool hung = false;
 
-	if (map != NULL && photograph != NULL && depth_into(from, map) && CMVideoFormatDescriptionCreateForImageBuffer(NULL, map, &format) == 0 &&
-	    CMSampleBufferGetSampleTimingInfo(sample_buffer, 0, &when) == 0 &&
-	    CMSampleBufferCreateReadyWithImageBuffer(NULL, map, format, &when, &depth) == 0) {
+	if (map != NULL && photograph != NULL && depth_into(from, map)) {
+		CVPixelBufferRef matte = hakios_matte_make(photograph, (CVPixelBufferRef)CFDictionaryGetValue(from, CFSTR("NormalizedDX")),
+		    (int)number_of(from, CFSTR("hakios.turn")));
+
+		if (matte != NULL) {
+			depth_along(matte, map);
+			mask = as_media(sample_buffer, matte);
+			CVPixelBufferRelease(matte);
+		}
+		depth = as_media(sample_buffer, map);
+	}
+	if (depth != NULL) {
 		CFTypeRef had = CMGetAttachment(sample_buffer, CFSTR("AttachedMedia"), NULL);
 		CFMutableDictionaryRef all = had != NULL && CFGetTypeID(had) == CFDictionaryGetTypeID() ?
 		    CFDictionaryCreateMutableCopy(NULL, 0, had) :
@@ -948,6 +1028,16 @@ hang_depth(void *sample_buffer, CFDictionaryRef from, CVPixelBufferRef map)
 		CFDictionaryRef about = depth_metadata(from, photograph);
 
 		CFDictionarySetValue(all, CFSTR("Depth"), depth);
+		if (mask != NULL) {
+			/* (without word of its version, 1.0, with it, the encoder leaves it out) */
+			const int32_t version = 0x10000;
+			CFMutableDictionaryRef which = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+
+			put_number(which, CFSTR("PortraitEffectsMatteVersion"), kCFNumberSInt32Type, &version);
+			CMSetAttachment(mask, CFSTR("PortraitEffectsMatteMetadata"), which, kCMAttachmentMode_ShouldPropagate);
+			CFRelease(which);
+			CFDictionarySetValue(all, CFSTR("PersonSegmentationMask"), mask);
+		}
 		CMSetAttachment(sample_buffer, CFSTR("AttachedMedia"), all, kCMAttachmentMode_ShouldPropagate);
 		CMSetAttachment(sample_buffer, CFSTR("DepthMetadata"), about, kCMAttachmentMode_ShouldPropagate);
 		CFRelease(about);
@@ -957,11 +1047,12 @@ hang_depth(void *sample_buffer, CFDictionaryRef from, CVPixelBufferRef map)
 	if (depth != NULL) {
 		CFRelease(depth);
 	}
-	if (format != NULL) {
-		CFRelease(format);
+	if (mask != NULL) {
+		CFRelease(mask);
 	}
 	if (hung) {
-		say("hakios: cameracaptured: a photograph's depth, %zux%zu\n", CVPixelBufferGetWidth(map), CVPixelBufferGetHeight(map));
+		say("hakios: cameracaptured: a photograph's depth, %zux%zu, %s\n", CVPixelBufferGetWidth(map), CVPixelBufferGetHeight(map),
+		    mask != NULL ? "and its matte" : "without a matte");
 	} else {
 		say("hakios: cameracaptured: a photograph's depth is not given on (map %d, format %#x)\n", map != NULL,
 		    map != NULL ? (unsigned)CVPixelBufferGetPixelFormatType(map) : 0);
