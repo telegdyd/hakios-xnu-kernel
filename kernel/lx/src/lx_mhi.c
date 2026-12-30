@@ -23,6 +23,9 @@
  *   Device wake  Held from the first M0 until power-down, like iOSPlus10's stage 1 and unlike Linux's
  *                idle M2: the device is never allowed into M1/M2 (ath11k comments that register
  *                reads in M2 hang the system).
+ *   Mission      SBL, mission mode and M0 are entered on the device's events alone, as in Linux. BHI_EXECENV says
+ *                AMSS some time before the firmware looks at doorbells: a first command rung on the register's
+ *                word was lost in 39 of 342 starts, and in none of the 124 where the event was there first.
  *   Suspend      mhi_pm_suspend (M3) and mhi_pm_resume_force (M3 -> M0), as Linux's pm.c: the permanent
  *                device wake is let go for M3 and taken again with M0. Between them the caller may take the
  *                PCIe link down (C2's hakios_pcie_sleep); nothing here touches the BAR in PM_M3. RDDM is
@@ -253,7 +256,7 @@ struct mhi_priv {
 	volatile u32 pending;
 	volatile bool tr_busy, mission_done, watch_busy;
 	volatile int fail_err;
-	bool prepared, registered, irq0, irqs_on, m0_requested, sbl_seen, mission_seen;
+	bool prepared, registered, irq0, irqs_on, sbl_seen, mission_seen;
 	bool rddm_told, syserr_told, bhi_fault;
 	int builtin_err;
 	u32 dev_wake, pending_pkts, watch_n, ready_timeout_ms;
@@ -330,10 +333,16 @@ static inline u32 lo32(u64 v) { return (u32)v; }
 static inline u32 hi32(u64 v) { return (u32)(v >> 32); }
 static inline u32 ctz32(u32 v) { return (u32)__builtin_ctz(v); }
 
+/* Between accesses to memory the radio shares. It is outside the processors' inner shareable domain, which is all that a
+ * C fence orders for. */
 static void
 fence(void)
 {
+#if defined(__aarch64__) || defined(__arm64__)
+	__asm__ volatile ("dmb sy" : : : "memory");
+#else
 	__atomic_thread_fence(__ATOMIC_SEQ_CST);
+#endif
 }
 
 static inline u64
@@ -1296,7 +1305,6 @@ ready_transition(struct mhi_priv *p)
 		fence();
 		er_db(p, e);
 	}
-	p->m0_requested = true;
 	set_mhi_state(p, MHI_STATE_M0);
 	U(p);
 	MHI_LOG("M0 requested");
@@ -1874,13 +1882,13 @@ ev_process(struct mhi_priv *p, struct mhi_event *e)
 	return count;
 }
 
-/* While powering up the device may show its EE and state in registers before (or without) an event:
- * the host looks (iOSPlus10 0261 did only this). After mission mode, SYSERR is looked for rarely. */
+/* A system error or a dead link, which may come without an event: looked for at every pass while powering up, rarely after
+ * mission mode. The EE and M0 are not taken from the registers: they say so before the device is ready for what follows. */
 static void
 watch(struct mhi_priv *p)
 {
 	struct mhi_controller *c = p->c;
-	u32 st, ee, pm;
+	u32 st, pm;
 	bool powering;
 
 	L(p);
@@ -1905,26 +1913,10 @@ watch(struct mhi_priv *p)
 			L(p);
 			if (((st & MHISTATUS_MHISTATE_MASK) >> 8) == MHI_STATE_SYS_ERR && (p->pm & (PM_POR | PM_M0))) {
 				syserr(p, "MHISTATUS", &a);
-			} else if (p->m0_requested && p->dev_state == MHI_STATE_READY &&
-			    ((st & MHISTATUS_MHISTATE_MASK) >> 8) == MHI_STATE_M0) {
-				m0_transition(p, "MHISTATUS");
 			}
 			U(p);
 		}
 		run_action(p, &a);
-	}
-	if (powering && rd(c, p->bhi, BHI_EXECENV, &ee) == 0 && ee <= MHI_EE_MAX_SUPPORTED) {
-		L(p);
-		if (ee == MHI_EE_SBL && !p->sbl_seen && p->ee != MHI_EE_SBL && (p->pm & PM_M0)) {
-			p->sbl_seen = true;
-			p->pending |= T_SBL;
-			MHI_LOG("EE SBL seen in BHI_EXECENV");
-		} else if ((ee == MHI_EE_AMSS || ee == MHI_EE_WFW) && !p->mission_seen && (p->pm & PM_M0)) {
-			p->mission_seen = true;
-			p->pending |= T_MISSION;
-			MHI_LOG("EE %s seen in BHI_EXECENV", ee_name(ee));
-		}
-		U(p);
 	}
 	L(p);
 	p->watch_busy = false;
@@ -2123,7 +2115,7 @@ ev_handler(int irq, void *arg)
 	return IRQ_HANDLED;
 }
 
-/* BHI_INTVEC: execution-environment and state changes seen in registers */
+/* BHI_INTVEC: a system error or a dead link, seen in registers (the EE and M0 come as events) */
 static irqreturn_t
 bhi_handler(int irq, void *arg)
 {
@@ -2264,7 +2256,7 @@ mhi_async_power_up(struct mhi_controller *c)
 	p->ee = MHI_EE_MAX;
 	p->pending = 0;
 	p->tr_busy = false;
-	p->mission_done = p->mission_seen = p->sbl_seen = p->m0_requested = false;
+	p->mission_done = p->mission_seen = p->sbl_seen = false;
 	p->rddm_told = p->syserr_told = false;
 	p->builtin_err = 0;
 	p->fail_err = 0;

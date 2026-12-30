@@ -332,6 +332,9 @@ static struct {
 	u32 cmd_rp, chan_rp[128], chan_wp[128];
 	bool chan_on[128];
 	u32 ev_idx[8];
+	/* The firmware says AMSS in BHI_EXECENV some ms before it looks at doorbells; its EE event says when it does. What is
+	 * rung in between is lost, as on the QCA6490. */
+	unsigned amss_event_after, amss_event_in, early_cmd;
 	/* what was seen */
 	struct wl wl[4096];
 	unsigned nwl;
@@ -395,6 +398,7 @@ dev_reset(void)
 	*breg(BHIE + BHIE_TXVECSTATUS_OFFS) = 0;
 	dv.pending_bhi = dv.pending_bhie = dv.pending_cmd = false;
 	dv.pending_ul = 0;
+	dv.amss_event_in = 0;
 	dv.cmd_rp = 0;
 	memset(dv.chan_rp, 0, sizeof(dv.chan_rp));
 	memset(dv.chan_wp, 0, sizeof(dv.chan_wp));
@@ -449,6 +453,8 @@ dev_write(u32 off, u32 val)
 		dv.pending_bhi = true;
 	} else if (off == BHIE + BHIE_TXVECDB_OFFS) {
 		dv.pending_bhie = true;
+	} else if (off == R_CRDB_LOWER && dv.amss_event_in) {
+		dv.early_cmd++;
 	} else if (off == R_CRDB_LOWER) {
 		dv.cmd_db = reg64(R_CRDB_LOWER, R_CRDB_LOWER + 4);
 		dv.pending_cmd = true;
@@ -556,8 +562,12 @@ dev_tick(unsigned ms)
 			dv.ee = MHI_EE_AMSS;
 			*breg(BHI + BHI_EXECENV) = MHI_EE_AMSS;
 			dv.stage = S_AMSS;
-			ev_push(0, 0, MHI_EE_AMSS << 24, PKT_EE_EVENT << 16);
+			dv.amss_event_in = dv.amss_event_after;
+			if (!dv.amss_event_in) ev_push(0, 0, MHI_EE_AMSS << 24, PKT_EE_EVENT << 16);
 		}
+	} else if (dv.amss_event_in) {
+		dv.amss_event_in = dv.amss_event_in > ms ? dv.amss_event_in - ms : 0;
+		if (!dv.amss_event_in) ev_push(0, 0, MHI_EE_AMSS << 24, PKT_EE_EVENT << 16);
 	}
 	if (dv.pending_cmd) {
 		u64 crcbap = reg64(R_CRCBAP_LOWER, R_CRCBAP_HIGHER);
@@ -1646,6 +1656,23 @@ test_async_and_poll_only(void)
 	done(c);
 }
 
+/* The first command waits for the firmware's own word (its EE event), however long BHI_EXECENV has said AMSS */
+static void
+test_mission_by_event(void)
+{
+	struct mhi_controller *c = fresh();
+	struct mhi_priv *p = PRIV(c);
+
+	dv.amss_event_after = 40;
+	MUST(mhi_prepare_for_power_up(c) == 0);
+	CHECK(mhi_sync_power_up(c) == 0);
+	CHECK(dv.early_cmd == 0 && dv.start_cmds[20] == 1 && dv.start_cmds[21] == 1);
+	CHECK(p->mission_done && qlink != NULL);
+	mhi_power_down(c, true);
+	mhi_unprepare_after_power_down(c);
+	done(c);
+}
+
 static void test_idle(void)
 {
 	struct mhi_controller *c = fresh();
@@ -1754,6 +1781,8 @@ main(void)
 	printf("IPCR one packet each way and beyond, driver bind and unbind: ok\n");
 	test_link_refused();
 	test_syserr_in_operation();
+	test_mission_by_event();
+	printf("the first command waits for the firmware's EE event: ok\n");
 	test_async_and_poll_only();
 	printf("mhi-test: %d checks, %d failed\n", checks, fails);
 	return fails ? 1 : 0;
