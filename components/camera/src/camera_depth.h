@@ -6,13 +6,13 @@
 #include <stdbool.h>
 
 /*
- * A picture the camera gives: it is looked at once the one before has been, on a thread of its own, and the caller goes on.
- * `turn': how it is to be turned to stand upright, clockwise, in quarters.
+ * A picture the camera gives, each of them: who was seen last is found in it, which takes some milliseconds. Now and then it is
+ * looked at anew, on a thread of its own, and the caller goes on. `turn': how it is to be turned to stand upright, clockwise, in quarters.
  */
 void hakios_depth_see(CVPixelBufferRef picture, int turn);
 
 /*
- * Into MAP ('11.5'), how near things were in the newest picture that has been looked at: 1 over their distance in metres, in
+ * Into MAP ('11.5'), how near things are in the newest of them: 1 over their distance in metres, in
  * HAKIOS_DEPTH_UNIT. `distance': the person's. False: nobody is seen, all of it is as far.
  */
 bool hakios_depth_fill(CVPixelBufferRef map, float distance);

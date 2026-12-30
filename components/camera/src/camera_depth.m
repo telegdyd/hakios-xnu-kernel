@@ -2,8 +2,10 @@
  * How near each part of the camera's picture is, for Portrait. An iPhone's ISP finds it from two lenses that see the same
  * thing, or from the dots its front camera throws. Here it is told from what is seen: a person is near, what is behind them is
  * far. Vision's network for that (VNGeneratePersonSegmentationRequest, the fast one: the picture at 192x256) runs on the GPU
- * for one picture after the other, each with the mask of the last to go by, which keeps it steady; a picture that comes
- * while it is at work goes by. AppleCVAPhoto then finds the edge itself, hair by hair, by the picture's colours.
+ * for some pictures a second, each with the mask of the last to go by, which keeps it steady; to every picture between them
+ * the mask is moved along (camera_follow.c). For one picture after the other it had three quarters of the GPU's time, was
+ * still a picture's age and more behind, and heated the phone until Portrait stuttered. AppleCVAPhoto then finds the edge
+ * itself, hair by hair, by the picture's colours.
  *
  * So it is people that have a portrait, and pets or things do not, as on the iPhone SE and XR.
  *
@@ -21,6 +23,7 @@
 #include <string.h>
 
 #include "camera_depth.h"
+#include "camera_follow.h"
 
 #define WIDE    256
 #define HIGH    256
@@ -30,6 +33,13 @@
  * ten times as far off as the person, whatever it is.
  */
 #define NEAREST 8000
+/*
+ * From one look at a picture to the next, in ms: while what is seen moves, or nobody is seen, who may come; and while it
+ * stands still. At once when it is no longer what it was (its light by so much another, of 255, where it was found).
+ */
+#define LOOK_MOVING     250
+#define LOOK_STILL      500
+#define UNLIKE          16
 
 @interface NSObject (hakios_vision)
 - (id)initWithCVPixelBuffer:(CVPixelBufferRef)picture orientation:(uint32_t)orientation options:(NSDictionary *)options;
@@ -41,7 +51,14 @@
 @end
 
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
-/* (under the lock) the newest mask, as it stands upright, and by how much the picture was turned for it */
+/* (under the lock) the network's last mask, the picture it is of, and that of the picture it looks at now */
+static uint8_t key[HIGH][WIDE];
+static uint32_t key_wide, key_high;
+static int key_turn;
+static bool key_new, key_somebody;
+static struct follow_picture key_picture, looked_at;
+static uint64_t looked;                 /* when it was given that one */
+/* (under the lock) the mask as it is in the newest picture, as it stands upright, and by how much the picture was turned for it */
 static uint8_t mask[HIGH][WIDE];
 static uint32_t mask_wide, mask_high;
 static int mask_turn;
@@ -91,24 +108,69 @@ seen(CVPixelBufferRef made, int turn, unsigned asked)
 	pthread_mutex_lock(&lock);
 	if (asked == session) {
 		for (uint32_t y = 0; y < high; y++) {
-			memcpy(mask[y], from + y * stride, wide);
+			memcpy(key[y], from + y * stride, wide);
 			for (uint32_t x = 0; x < wide; x++) {
-				sum += mask[y][x];
+				sum += key[y][x];
 			}
 		}
-		mask_wide = wide;
-		mask_high = high;
-		mask_turn = turn;
-		number++;
+		key_wide = wide;
+		key_high = high;
+		key_turn = turn;
+		key_picture = looked_at;
+		key_new = true;
 		/* (a hundredth of the picture at least: less is a hand at the edge, or nothing) */
-		const bool before = somebody;
-		somebody = sum > (uint64_t)wide * high * 255 / 100;
-		if (somebody) {
-			find_subject(sum, !before);
-		}
+		key_somebody = sum > (uint64_t)wide * high * 255 / 100;
 	}
 	pthread_mutex_unlock(&lock);
 	CVPixelBufferUnlockBaseAddress(made, kCVPixelBufferLock_ReadOnly);
+}
+
+/* The last mask, to where who it has is in the picture NOW; how long after one look the next is due, in ms. Under the lock. */
+static uint32_t
+follow(const struct follow_picture *now, int turn)
+{
+	static struct follow_moved moved;
+	const bool before = somebody;
+	const float moved_before = moved.most;
+
+	if (key_wide == 0) {
+		return 0;
+	}
+	if (!key_somebody || key_turn != turn) {
+		/* (turned: the last one stays, as it was turned, until there is one of the picture as it is now) */
+		if (key_new) {
+			number += somebody != key_somebody;
+			somebody = key_somebody;
+			key_new = false;
+		}
+		return key_turn != turn ? 0 : LOOK_MOVING;
+	}
+	follow_find(&moved, &key_picture, now, key[0], WIDE, key_wide, key_high);
+	if (key_new || moved.most > 0 || moved_before > 0) {
+		uint64_t sum = 0;
+
+		if (moved.most > 0) {
+			follow_move(&moved, key[0], mask[0], WIDE, key_wide, key_high);
+		} else {
+			memcpy(mask, key, sizeof(mask));
+		}
+		mask_wide = key_wide;
+		mask_high = key_high;
+		mask_turn = key_turn;
+		for (uint32_t y = 0; y < mask_high; y++) {
+			for (uint32_t x = 0; x < mask_wide; x++) {
+				sum += mask[y][x];
+			}
+		}
+		/* (moved all but out of the picture, it is still somebody until the network says otherwise) */
+		somebody = sum > 0;
+		if (somebody) {
+			find_subject(sum, !before);
+		}
+		number++;
+		key_new = false;
+	}
+	return moved.unlike > UNLIKE ? 0 : moved.most > 0 ? LOOK_MOVING : LOOK_STILL;
 }
 
 /* Dots of the picture along and down each of the small one's, whose mean it is */
@@ -231,12 +293,27 @@ hakios_depth_see(CVPixelBufferRef picture, int turn)
 		queue = dispatch_queue_create("com.hakios.camera.depth", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL,
 		    QOS_CLASS_USER_INITIATED, 0));
 	});
+	if (CVPixelBufferGetPixelFormatType(picture) != kCVPixelFormatType_420YpCbCr8BiPlanarFullRange ||
+	    CVPixelBufferLockBaseAddress(picture, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) {
+		return;
+	}
+	const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+	static struct follow_picture small;
+
 	pthread_mutex_lock(&lock);
-	const bool busy = at_work;
+	follow_see(&small, CVPixelBufferGetBaseAddressOfPlane(picture, 0), CVPixelBufferGetBytesPerRowOfPlane(picture, 0),
+	    (uint32_t)CVPixelBufferGetWidth(picture), (uint32_t)CVPixelBufferGetHeight(picture), turn);
+	const uint32_t after = follow(&small, turn);
 	const unsigned asked = session;
-	at_work = true;
+	const bool look_now = !at_work && now - looked >= after * NSEC_PER_MSEC;
+	if (look_now) {
+		at_work = true;
+		looked = now;
+		looked_at = small;
+	}
 	pthread_mutex_unlock(&lock);
-	if (busy) {
+	CVPixelBufferUnlockBaseAddress(picture, kCVPixelBufferLock_ReadOnly);
+	if (!look_now) {
 		return;
 	}
 	CVPixelBufferRetain(picture);
@@ -357,6 +434,7 @@ hakios_depth_over(void)
 	pthread_mutex_lock(&lock);
 	session++;
 	number++;
-	somebody = false;
+	somebody = key_somebody = key_new = false;
+	key_wide = 0;
 	pthread_mutex_unlock(&lock);
 }
