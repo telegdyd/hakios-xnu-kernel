@@ -410,8 +410,10 @@ hakios_smmu_faults(struct hakios_smmu_context *c)
 		unsigned fsr=0,lo=0,hi=0,syn=0,global=0;
 		int error=read32(c->cb+FSR,&fsr) || read32(c->cb+FAR,&lo) || read32(c->cb+FAR+4,&hi) ||
 		    read32(c->cb+FSYNR0,&syn) || read32(regs+0x48,&global);
-		say("smmu: %s context %u FSR %#x FAR %#llx FSYNR0 %#x SGFSR %#x read_error %d\n",
-		    c->who,c->bank,fsr,((uint64_t)hi<<32)|lo,syn,global,error);
+		/* (without a fault's bit in FSR, FAR and FSYNR0 are what the registers came up with, not an address of anybody's) */
+		say("smmu: %s context %u FSR %#x FAR %#llx FSYNR0 %#x SGFSR %#x read_error %d%s\n",
+		    c->who,c->bank,fsr,((uint64_t)hi<<32)|lo,syn,global,error,
+		    !error && !(fsr&FSR_ALL) && !global ? ": no fault" : "");
 		if (!error && c->sid==0x1801 && !(fsr&FSR_ALL) && !global)
 			say("sound: the SMMU has refused the DSP nothing (context %u: fsr %#x; sgfsr 0)\n",c->bank,fsr);
 		clean = !error && !(fsr & FSR_ALL) && !global;
