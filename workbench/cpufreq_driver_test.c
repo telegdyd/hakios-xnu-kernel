@@ -601,6 +601,17 @@ governor_work_handed_on(void)
 		look(0);
 	}
 	CHECK(epss.wanted[0] == 0, "a little on each core: the lowest again: %u", epss.wanted[0]);
+	const typeof(gov_off_list[0]) last = gov_off_list[(gov_off_listed - 1) % GOV_LOOKS_KEPT];
+	CHECK(last.busy[0] == 15 && last.busy[3] == 15 && last.full == 0 && last.khz == gov[0].khz[0], "the look is listed: %u %u, %u full, %u",
+	    last.busy[0], last.busy[3], last.full, last.khz);
+	gov_full_looks = 0;
+	for (unsigned c = 0; c < 4; c++) {
+		busy_of[c] = 30;
+	}
+	for (int i = 0; i < 8; i++) {
+		look(0);
+	}
+	CHECK(epss.wanted[0] == 0, "asked not to: by the busiest core: %u", epss.wanted[0]);
 }
 
 /* what the window server's thread ran: all the time but what it waited */

@@ -614,6 +614,7 @@ SYSCTL_UINT(_kern_hakios, OID_AUTO, qos_place, CTLFLAG_RW | CTLFLAG_LOCKED, &qos
 #define GOV_UP_BUSY             90
 #define GOV_DOWN_LOOKS          4
 #define GOV_FULL_LOOKS          4       /* with the display off: so many full looks in a row are work that lasts (2 to 4 s) */
+#define GOV_LOOKS_KEPT          64
 #define GOV_ROWS                40
 /*
  * And while the interface moves -- a finger on the screen, or a frame shown (the touch driver's
@@ -1449,6 +1450,53 @@ frame_work_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unuse
 SYSCTL_PROC(_kern_hakios, OID_AUTO, frame_work, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0, frame_work_sysctl, "A",
     "the frames' work as the window server tells it, since the boot, and the speed of the fast cores it asks for");
 
+/* (0: with the display off by the busiest small core alone, as with it on -- for an A/B in one boot) */
+static uint32_t gov_full_looks = GOV_FULL_LOOKS;
+SYSCTL_UINT(_kern_hakios, OID_AUTO, gov_full_looks, CTLFLAG_RW | CTLFLAG_LOCKED, &gov_full_looks, 0,
+    "with the display off: so many looks in a row with a core's worth of work on the small cores together, and they have their efficiency row; 0: never");
+
+static struct {
+	uint32_t ms, khz;
+	uint8_t level, full, busy[4];
+} gov_off_list[GOV_LOOKS_KEPT];         /* the last looks with the display off (under the lock) */
+static uint32_t gov_off_listed;
+
+static void
+gov_off_look(const struct gov_group *g, const uint32_t *busy)
+{
+	typeof(gov_off_list[0]) *k = &gov_off_list[gov_off_listed++ % GOV_LOOKS_KEPT];
+	uint64_t ns;
+
+	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+	k->ms = (uint32_t)(ns / NSEC_PER_MSEC);
+	k->khz = g->khz[g->row];
+	k->level = psci_smp_screen_off_level != NULL ? (uint8_t)psci_smp_screen_off_level() : 0;
+	k->full = (uint8_t)MIN(g->full_looks, 255u);
+	for (uint32_t cpu = 0, at = 0; cpu < 32 && at < 4; cpu++) {
+		if ((g->cores >> cpu & 1) != 0) {
+			k->busy[at++] = (uint8_t)busy[cpu];
+		}
+	}
+}
+
+static int
+off_looks_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+{
+	const uint32_t next = gov_off_listed;
+	char line[64];
+	int error = 0;
+
+	for (uint32_t i = 0; i < GOV_LOOKS_KEPT && error == 0; i++) {
+		const typeof(gov_off_list[0]) k = gov_off_list[(next + i) % GOV_LOOKS_KEPT];
+
+		snprintf(line, sizeof(line), "%u %u %u %u %u %u %u %u\n", k.ms, k.level, k.busy[0], k.busy[1], k.busy[2], k.busy[3], k.full, k.khz / 1000);
+		error = SYSCTL_OUT(req, line, strlen(line));
+	}
+	return error != 0 ? error : SYSCTL_OUT(req, "", 1);
+}
+SYSCTL_PROC(_kern_hakios, OID_AUTO, off_looks, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0, off_looks_sysctl, "A",
+    "the governor's last looks with the display off, a line each: ms, level, % busy of four small cores, full looks in a row, MHz");
+
 /* a look: BUSY the share of the last look each core was busy, in percent */
 static void
 gov_look(const uint32_t *busy)
@@ -1519,8 +1567,10 @@ gov_look(const uint32_t *busy)
 			 * for all of it, and dasd ends it after ten minutes. eff_row then, where a cycle still costs little more than at the
 			 * lowest; not for a burst, or the daemons' small work kept the cores there with nothing to do for long.
 			 */
-			g->full_looks = together >= GOV_UP_BUSY ? MIN(g->full_looks + 1, GOV_FULL_LOOKS) : 0;
-			if (g->full_looks >= GOV_FULL_LOOKS) {
+			const uint32_t enough = MIN(os_atomic_load(&gov_full_looks, relaxed), 255u);
+
+			g->full_looks = together >= GOV_UP_BUSY ? MIN(g->full_looks + 1, 255u) : 0;
+			if (enough != 0 && g->full_looks >= enough) {
 				want = MAX(want, g->eff_row);
 			}
 		}
@@ -1539,6 +1589,9 @@ gov_look(const uint32_t *busy)
 		}
 		gov_set(g, gov_frame_row(g));
 		g->looks_at[g->row]++;
+		if (screen_off && (int)d == gov_small_group) {
+			gov_off_look(g, busy);
+		}
 	}
 	lck_mtx_unlock(&cpufreq_lock);
 }
