@@ -39,6 +39,7 @@ enum class PixelFormat : uint32_t {
     kABGR4Unorm = 42,      // A in 0..3, B 4..7, G 8..11, R 12..15 (OpenGL ES's 4_4_4_4)
     kBGR5A1Unorm = 43,     // B in 0..4, G 5..9, R 10..14, A 15 (CoreAnimation backs some layers with it)
     kR8Unorm = 10,
+    kR8UnormSrgb = 11,     // CoreImage's masks between the steps of a filter (Portrait's lights)
     // the integer and signed-normalised colour formats, one to four channels: each one FMT6 to the TP, the RB and the
     // storage path alike (fd6_format_table.c's VTC rows), WZYX; an integer one is read as texture2d<uint> or <int>
     kR8Snorm = 12,
@@ -68,6 +69,7 @@ enum class PixelFormat : uint32_t {
     kR16Uint = 23,         // CoreAnimation's 1D gamma tables (3072 x 1, read alone)
     kR16Sint = 24,
     kRG8Unorm = 30,
+    kRG8UnormSrgb = 31,
     kRG16Float = 65,
     kR32Uint = 53,
     kR32Float = 55,

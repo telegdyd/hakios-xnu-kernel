@@ -85,6 +85,8 @@ TEST(texture_pitch_is_mesas_layout_rule) {
     CHECK(formatInfo(PixelFormat::kR8Unorm)->fmt6 == a6xx::FMT6_8_UNORM && formatInfo(PixelFormat::kRG8Unorm)->fmt6 == a6xx::FMT6_8_8_UNORM);
     CHECK(formatInfo(PixelFormat::kR32Float)->fmt6 == a6xx::FMT6_32_FLOAT && formatInfo(PixelFormat::kRGBA32Float)->fmt6 == a6xx::FMT6_32_32_32_32_FLOAT);
     CHECK(formatInfo(PixelFormat::kRGBA8UnormSrgb)->srgb && !formatInfo(PixelFormat::kRGBA8Unorm)->srgb);
+    CHECK(formatInfo(PixelFormat::kR8UnormSrgb)->srgb && formatInfo(PixelFormat::kR8UnormSrgb)->fmt6 == a6xx::FMT6_8_UNORM);
+    CHECK(formatInfo(PixelFormat::kRG8UnormSrgb)->srgb && formatInfo(PixelFormat::kRG8UnormSrgb)->fmt6 == a6xx::FMT6_8_8_UNORM);
     CHECK(formatInfo(PixelFormat::kBGRA8Unorm)->swap == a6xx::WXYZ && formatInfo(PixelFormat::kRGBA8Unorm)->swap == a6xx::WZYX);
     // a format outside them is nobody's
     CHECK(formatInfo(PixelFormat(240)) == nullptr);   // GBGR422
