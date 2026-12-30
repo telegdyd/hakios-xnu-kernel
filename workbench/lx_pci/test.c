@@ -50,13 +50,21 @@ int lx_os_pcie_cfg_write(unsigned rc,unsigned bdf,unsigned off,unsigned size,uns
  if (fail_enable_write && off==0x52 && (v & 1)) { fail_enable_write=false; return EIO; }
  return 0;
 }
+/* The order Linux's readl() and writel() promise and ath11k counts on: a write to the BAR (a doorbell) only after what was
+ * written to memory before it, a read of memory only after the read of the BAR before it. */
+static unsigned wmbs, rmbs, unordered;
+void fixture_wmb(void) { wmbs++; }
+void fixture_rmb(void) { rmbs++; }
 int lx_os_pcie_try_read32(const volatile void *va,unsigned *v)
 {
+ rmbs=0;
  if (raw_fault) return EIO;
  *v=*(volatile unsigned *)va; return 0;
 }
 int lx_os_pcie_try_write32(volatile void *va,unsigned v)
 {
+ if (!wmbs) unordered++;
+ wmbs=0;
  if (raw_fault) return EIO;
  *(volatile unsigned *)va=v; return 0;
 }
@@ -196,6 +204,7 @@ static void test_registration_and_mmio(void)
  struct pci_driver d={.id_table=ids,.probe=probe,.remove=remove_driver};
  assert(!lx_pci_register_driver(&d)); assert(endpoint.linked);
  lx_pci_write32(0x12345678,bar); assert(lx_pci_read32(bar)==0x12345678);
+ assert(rmbs); lx_pci_write32(0x12345678,bar); assert(!unordered);
  raw_fault=true; assert(lx_pci_read32(bar)==~0u); lx_pci_write32(0,bar); assert(bar[0]==0x12345678);
  assert(lx_pci_read32(bar+sizeof(bar)/sizeof(*bar))==~0u);
  run_poll(); lx_pci_unregister_driver(&d); assert(!endpoint.linked && !endpoint.vectors && unlinked);

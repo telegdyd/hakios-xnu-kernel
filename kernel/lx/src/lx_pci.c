@@ -134,6 +134,11 @@ static bool bar_trace(const char *what,const volatile void *va,u32 v)
  }
  return true;
 }
+/*
+ * The order of Linux's readl() and writel(), which ath11k counts on by name (hal.c, ath11k_hal_srng_access_end()): what was
+ * written to a ring is in memory before the doorbell is, and memory is read after the register that said it is there. The rings
+ * are write-combined memory, where nothing else keeps a doorbell from overtaking its descriptor.
+ */
 u32 lx_pci_read32(const volatile void *va)
 {
  unsigned v=~0u;
@@ -141,6 +146,7 @@ u32 lx_pci_read32(const volatile void *va)
   if (!lx_mhi_bar_access((unsigned)((uintptr_t)va-(uintptr_t)endpoint.link.bar0_va),false)) return v;
   bool traced=bar_trace("read ",va,0);
   if (lx_os_pcie_try_read32(va,&v)) lx_tell("pci: BAR read refused at %p\n",va);
+  rmb();
   if (traced) lx_tell("pci: BAR read gave %#x\n",v);
   return v;
  }
@@ -153,6 +159,7 @@ void lx_pci_write32(u32 v,volatile void *va)
  if (in_bar(va)) {
   if (!lx_mhi_bar_access((unsigned)((uintptr_t)va-(uintptr_t)endpoint.link.bar0_va),true)) return;
   bar_trace("write",va,v);
+  wmb();
   if (lx_os_pcie_try_write32(va,v)) lx_tell("pci: BAR write refused at %p\n",va);
  } else if (lx_os_radio_model() != 1) { (writel)(v,va); }
  else lx_tell("pci: out-of-range BAR write %p\n",va);

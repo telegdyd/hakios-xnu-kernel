@@ -48,6 +48,10 @@ static inline void *kzalloc(size_t n,int flags) { return calloc(1,n); }
 #define kfree(p) free(p)
 static inline u32 readl(const volatile void *p) { return *(const volatile u32 *)p; }
 static inline void writel(u32 v,volatile void *p) { *(volatile u32 *)p=v; }
+void fixture_wmb(void);
+void fixture_rmb(void);
+#define wmb() fixture_wmb()
+#define rmb() fixture_rmb()
 int lx_os_pcie_up(unsigned,struct hakios_pcie_link *);
 void lx_os_pcie_down(unsigned);
 int lx_os_pcie_cfg_read(unsigned,unsigned,unsigned,unsigned,unsigned *);
