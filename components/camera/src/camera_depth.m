@@ -43,6 +43,7 @@
 /* for things, from the end of one look to the next: each takes a third of a second, and the viewfinder some pictures */
 #define LOOK_THINGS     1500
 #define LOOK_THINGS_STILL 6000
+#define ELSEWHERE       4       /* what is so many dots (of 96 or 128) from where it was is no longer still; the noise of the dark is 2 */
 #define UNLIKE          16
 /* Dots of a picture along and down each of a small one's, whose mean it is */
 #define DOTS            2
@@ -66,6 +67,7 @@ static int key_turn;
 static bool key_new, key_somebody;
 static bool key_thing;                  /* it is no person's, but of what else is in front */
 static bool key_old;                    /* what it has is not where it was, or not as it was */
+static bool key_unsure;                 /* it is somebody new's, and things have not been looked for since */
 static struct follow_picture key_picture, looked_at;
 static uint64_t looked;                 /* when it was given that one */
 /* (under the lock) the mask as it is in the newest picture, as it stands upright, and by how much the picture was turned for it */
@@ -103,41 +105,67 @@ find_subject(uint64_t sum, bool afresh)
 	}
 }
 
-/*
- * Is what the mask PERSON has, SUM in all, but a piece of the thing in THING? The network for people takes a fold of cloth for
- * somebody now and then: all of it is in the thing, and less than half as large. `which': the thing's number in THING; 0: THING is
- * its mask.
- */
-static bool
-piece_of(uint8_t person[HIGH][WIDE], uint64_t sum, uint8_t thing[HIGH][WIDE], uint8_t which, uint32_t wide, uint32_t high)
+/* How much of the mask OF is where THING has the thing `which', or with 0 any; and into *all how much that thing has */
+static uint64_t
+lies_on(uint8_t of[HIGH][WIDE], uint8_t thing[HIGH][WIDE], uint8_t which, uint64_t *all)
 {
-	uint64_t on = 0, all = 0;
+	uint64_t on = 0;
 
-	for (uint32_t y = 0; y < high; y++) {
-		for (uint32_t x = 0; x < wide; x++) {
-			const bool there = which != 0 ? thing[y][x] == which : thing[y][x] >= 128;
-
-			on += there ? person[y][x] : 0;
-			all += there ? 255 : 0;
+	*all = 0;
+	for (uint32_t y = 0; y < HIGH; y++) {
+		for (uint32_t x = 0; x < WIDE; x++) {
+			if (which != 0 ? thing[y][x] == which : thing[y][x] != 0) {
+				on += of[y][x];
+				*all += 255;
+			}
 		}
 	}
-	return on > sum * 4 / 5 && sum < all / 2;
+	return on;
+}
+
+/*
+ * The network for people takes a fold of cloth or a dark thing for somebody now and then. Are they, SUM in all in the mask
+ * PERSON, by THINGS, a number for each thing in front? The lifting finds people as well as things: somebody is on what it has
+ * found, if it has found anything, and not a piece of it, less than half as large.
+ */
+static bool
+is_somebody(uint8_t person[HIGH][WIDE], uint64_t sum, uint8_t things[HIGH][WIDE])
+{
+	uint64_t on[256] = { 0 }, all;
+	uint8_t most = 1;
+
+	if (lies_on(person, things, 0, &all) < sum / 2) {
+		return all == 0;
+	}
+	for (uint32_t y = 0; y < HIGH; y++) {
+		for (uint32_t x = 0; x < WIDE; x++) {
+			on[things[y][x]] += person[y][x];
+		}
+	}
+	for (unsigned i = 2; i < 256; i++) {
+		most = on[i] > on[most] ? (uint8_t)i : most;
+	}
+	return !(lies_on(person, things, most, &all) > sum * 4 / 5 && sum < all / 2);
 }
 
 enum { NOBODY, SOMEBODY_NEW, SOMEBODY };
+static uint8_t person[HIGH][WIDE], no_person[HIGH][WIDE];       /* the last somebody new, and the last who was none */
+static uint64_t person_sum;
+
 /*
- * MADE, the mask of the picture looked at, is the one to go by, and who it has. One without anybody leaves that of a thing be,
- * until things are looked for again. `thing': it is one of things: a number for each, 0 for what is behind them; NULL: none.
+ * MADE, the mask of the picture looked at, and who it has. It is the one to go by from now on, but for this: where a thing is in
+ * front, it stays until it is looked for again, and somebody new is taken for one only then. `thing': MADE is one of things, a
+ * number for each, 0 for what is behind them; NULL: there are none.
  */
 static int
 seen(CVPixelBufferRef made, int turn, unsigned asked, bool thing)
 {
-	static uint8_t is[HIGH][WIDE], which[HIGH][WIDE];
+	static uint8_t is[HIGH][WIDE], things[HIGH][WIDE];
 	uint32_t wide = turn % 2 == 0 ? 256 : 192, high = turn % 2 == 0 ? 192 : 256;
-	uint64_t sum = 0;
+	uint64_t sum = 0, all;
 
 	memset(is, 0, sizeof(is));
-	memset(which, 0, sizeof(which));
+	memset(things, 0, sizeof(things));
 	if (made != NULL) {
 		if (CVPixelBufferGetPixelFormatType(made) != kCVPixelFormatType_OneComponent8 ||
 		    CVPixelBufferLockBaseAddress(made, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) {
@@ -163,7 +191,7 @@ seen(CVPixelBufferRef made, int turn, unsigned asked, bool thing)
 						    (size_t)((x + (k % DOTS + 0.5f) / DOTS) / wide * w)];
 
 						of += one != 0;
-						which[y][x] = one != 0 ? one : which[y][x];
+						things[y][x] = one != 0 ? one : things[y][x];
 					}
 					is[y][x] = (uint8_t)(of * 255 / (DOTS * DOTS));
 				}
@@ -174,32 +202,32 @@ seen(CVPixelBufferRef made, int turn, unsigned asked, bool thing)
 	}
 	/* (a hundredth of the picture at least: less is a hand at the edge, or nothing) */
 	bool there = sum > (uint64_t)wide * high * 255 / 100;
+	int who = there ? SOMEBODY : NOBODY;
 
 	pthread_mutex_lock(&lock);
-	const bool person = key_somebody && !key_thing;
-	bool take = asked == session;
+	bool take = asked == session, of_thing = thing;
 
 	if (take && !thing) {
-		if (key_thing && key_turn == turn && somebody && there && piece_of(is, sum, mask, 0, wide, high)) {
-			there = false;
-		}
-		take = there || !key_thing;
-	} else if (take && person) {
-		/* (somebody new, looked at again: theirs stays unless it is a piece of a thing) */
-		uint64_t theirs = 0, on[256] = { 0 };
-		uint8_t most = 1;
-
-		for (uint32_t y = 0; y < high; y++) {
-			for (uint32_t x = 0; x < wide; x++) {
-				theirs += key[y][x];
-				on[which[y][x]] += key[y][x];
+		take = !key_thing;
+		if (there && (key_thing || !key_somebody || key_unsure)) {
+			who = SOMEBODY_NEW;
+			memcpy(person, is, sizeof(person));
+			person_sum = sum;
+			if (key_thing && !key_old && lies_on(is, no_person, 0, &all) > sum * 2 / 3) {
+				who = NOBODY;
 			}
 		}
-		for (unsigned i = 2; i < 256; i++) {
-			most = on[i] > on[most] ? (uint8_t)i : most;
+	} else if (take && person_sum > 0) {
+		if (is_somebody(person, person_sum, things)) {
+			/* (theirs is the mask of the same picture) */
+			memcpy(is, person, sizeof(is));
+			there = true;
+			of_thing = false;
+		} else {
+			memcpy(no_person, person, sizeof(no_person));
 		}
-		take = there && key_turn == turn && piece_of(key, theirs, which, most, wide, high);
 	}
+	person_sum = thing || who != SOMEBODY_NEW ? 0 : person_sum;
 	if (take) {
 		memcpy(key, is, sizeof(key));
 		key_wide = wide;
@@ -208,11 +236,12 @@ seen(CVPixelBufferRef made, int turn, unsigned asked, bool thing)
 		key_picture = looked_at;
 		key_new = true;
 		key_somebody = there;
-		key_thing = there && thing;
+		key_thing = there && of_thing;
 		key_old = false;
+		key_unsure = !thing && who == SOMEBODY_NEW;
 	}
 	pthread_mutex_unlock(&lock);
-	return !there ? NOBODY : person ? SOMEBODY : SOMEBODY_NEW;
+	return who;
 }
 
 /* The last mask, to where who it has is in the picture NOW; how long after one look the next is due, in ms. Under the lock. */
@@ -260,7 +289,7 @@ follow(const struct follow_picture *now, int turn)
 		number++;
 		key_new = false;
 	}
-	key_old = key_old || moved.unlike > UNLIKE || moved.most > 0;
+	key_old = key_old || moved.unlike > UNLIKE || moved.most > ELSEWHERE;
 	/* (a thing is not looked for at once: it takes too long for that) */
 	return moved.unlike > UNLIKE && !key_thing ? 0 : moved.unlike > UNLIKE || moved.most > 0 ? LOOK_MOVING : LOOK_STILL;
 }
@@ -326,19 +355,19 @@ small_upright(CVPixelBufferRef picture, int turn, uint32_t times)
 	return made[along];
 }
 
-/* Is there a thing in front in PICTURE? False: they have been looked for just now. */
-static bool
-look_for_things(Class handler, CVPixelBufferRef picture, int turn, unsigned asked)
+/* Is there a thing in front in PICTURE? `person_new': somebody has been seen in it who was not there before; is it they? */
+static void
+look_for_things(Class handler, CVPixelBufferRef picture, int turn, unsigned asked, bool person_new)
 {
 	static uint64_t last;
 	static unsigned last_session, count;
 	const uint64_t from = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
 
 	pthread_mutex_lock(&lock);
-	const uint64_t wait = key_thing && !key_old ? LOOK_THINGS_STILL : LOOK_THINGS;
+	const uint64_t wait = key_thing && !key_old && !person_new ? LOOK_THINGS_STILL : LOOK_THINGS;
 	pthread_mutex_unlock(&lock);
 	if (last_session == asked && from - last < wait * NSEC_PER_MSEC) {
-		return false;
+		return;
 	}
 	last_session = asked;
 	CVPixelBufferRef upright = small_upright(picture, turn, THINGS_TIMES);
@@ -360,7 +389,6 @@ look_for_things(Class handler, CVPixelBufferRef picture, int turn, unsigned aske
 			hakios_camera_say("depth: things cannot be looked for: %s", error != nil ? error.description.UTF8String : "Vision has no lifting");
 		}
 	}
-	return true;
 }
 
 static void
@@ -389,10 +417,7 @@ look(CVPixelBufferRef picture, int turn, unsigned asked)
 		NSError *error = nil;
 		const bool done = request != nil && one != nil && [one performRequests:@[ request ] error:&error];
 
-		static bool unsure;             /* somebody new is there: are they a piece of a thing? */
 		const int who = done ? seen([[[request results] firstObject] pixelBuffer], turn, asked, false) : SOMEBODY;
-
-		unsure = who == SOMEBODY_NEW || (unsure && who == SOMEBODY);
 		static unsigned count, failed;
 		static uint64_t took;
 		count++;
@@ -408,8 +433,8 @@ look(CVPixelBufferRef picture, int turn, unsigned asked)
 			took = 0;
 		}
 		[one release];
-		if ((who == NOBODY || unsure) && look_for_things(handler, picture, turn, asked)) {
-			unsure = false;
+		if (who != SOMEBODY) {
+			look_for_things(handler, picture, turn, asked, who == SOMEBODY_NEW);
 		}
 	}
 }
@@ -591,7 +616,7 @@ hakios_depth_over(void)
 	pthread_mutex_lock(&lock);
 	session++;
 	number++;
-	somebody = key_somebody = key_thing = key_new = false;
+	somebody = key_somebody = key_thing = key_unsure = key_new = false;
 	key_wide = 0;
 	pthread_mutex_unlock(&lock);
 }
