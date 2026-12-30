@@ -2357,6 +2357,27 @@ TEST(a_local_array_of_half_vectors_is_kept_in_registers) {
     CHECK(k->listing.find("ldp.") == std::string::npos);
 }
 
+// small local arrays that come to more than registers hold of one array are arrays of their own, and none is private memory
+TEST(many_small_local_arrays_are_kept_in_registers) {
+    if (!hasCompiler()) return;
+    std::vector<uint8_t> bc = bitcodeOf("many_arrays");
+    CHECK(!bc.empty());
+    if (bc.empty()) return;
+    for (const bool kept : {false, true}) {
+        std::string why;
+        if (kept) setenv("ARCTURUS_ENGINE_KEEP_SCRATCH", "1", 1);
+        auto k = compileAir(bc.data(), bc.size(), &why, {}, 0x07030001);
+        unsetenv("ARCTURUS_ENGINE_KEEP_SCRATCH");
+        CHECK(k != nullptr);
+        if (k == nullptr) {
+            std::printf("       %s\n", why.c_str());
+            return;
+        }
+        CHECK_EQ(k->kernel.pvtmemSize != 0, kept);
+        CHECK_EQ(k->listing.find("ldp.") != std::string::npos, kept);
+    }
+}
+
 // the hardware looks a texture instruction's alias up by its number alone: a full and a half one of the same instruction, the level and
 // the slot past 15 here, may not have the same (a query of slot 22 answered for slot 0, tools/mesa/ir3-alias-numbers.patch)
 TEST(aliases_of_one_instruction_have_numbers_of_their_own) {

@@ -55,6 +55,12 @@ enum air_ptr_class {
     * on (air_to_nir.c, slot_at_zero).
     */
    AIR_PTR_SLOT,
+
+   /* A small local array kept as a function variable of its own, not as bytes
+    * of scratch (options->split_locals): .binding is its number in
+    * air_ctx.locals and .offset the byte offset into it. Only loads, stores and
+    * address arithmetic ever see one (local_is_plain). */
+   AIR_PTR_LOCAL,
 };
 
 struct air_ptr {
@@ -290,6 +296,11 @@ struct air_ctx {
    } *outputs;
 
    unsigned scratch_size;
+   struct {
+      nir_variable *var;      /* an array of its scalars */
+      unsigned bits;          /* one's size: 16 or 32 */
+   } *locals;
+   unsigned num_locals;
    unsigned shared_size;
    unsigned tg_param_plus1;   /* the [[threadgroup(0)]] argument's parameter + 1; 0 none */
 

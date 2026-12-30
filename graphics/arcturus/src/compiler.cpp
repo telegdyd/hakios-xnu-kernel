@@ -569,6 +569,8 @@ bool scratchToRegisters(nir_shader* nir) {
     return true;
 }
 
+constexpr unsigned kScratchInRegisters = 256;   // bytes
+
 // A small scratch (the front end's allocas: load_scratch and store_scratch at offsets it computed, the whole shader's
 // SCRATCH_SIZE) as a local array of dwords instead, which ir3 keeps in registers up to 256 bytes (ir3_nir.c's
 // nir_lower_vars_to_scratch threshold, 16 * 16) and reads at an index computed at run time by relative addressing --
@@ -581,7 +583,7 @@ bool scratchToRegisters(nir_shader* nir) {
 // upscaler sums four pixels in a half4[4], 6 of the 11 ms a frame of Portrait's blur took while that was private memory.
 // ARCTURUS_ENGINE_KEEP_SCRATCH=1: never (a bisect).
 bool scratchToLocal(nir_shader* nir) {
-    if (nir->scratch_size == 0 || nir->scratch_size > 256 || getenv("ARCTURUS_ENGINE_KEEP_SCRATCH") != nullptr) return false;
+    if (nir->scratch_size == 0 || nir->scratch_size > kScratchInRegisters || getenv("ARCTURUS_ENGINE_KEEP_SCRATCH") != nullptr) return false;
     nir_function_impl* entry = nir_shader_get_entrypoint(nir);
     if (entry == nullptr) return false;
     std::vector<nir_intrinsic_instr*> uses;
@@ -662,6 +664,41 @@ bool scratchToLocal(nir_shader* nir) {
     nir_metadata_preserve(entry, nir_metadata_control_flow);
     nir->scratch_size = 0;
     return true;
+}
+
+// The local arrays the front end kept apart (split_locals), when those still read or written at an index computed at run
+// time come to more than registers hold: the largest back into private memory, until the rest fit. After ir3's first
+// round, which unrolls the loops of a known length: an array only such a loop indexed is plain values by then.
+void localsPastRegisters(nir_shader* nir) {
+    std::vector<nir_variable*> indexed;
+    nir_foreach_function_impl(impl, nir) {
+        nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+                if (instr->type != nir_instr_type_intrinsic) continue;
+                nir_intrinsic_instr* in = nir_instr_as_intrinsic(instr);
+                if (in->intrinsic != nir_intrinsic_load_deref && in->intrinsic != nir_intrinsic_store_deref) continue;
+                nir_deref_instr* d = nir_src_as_deref(in->src[0]);
+                if (!nir_deref_mode_is(d, nir_var_function_temp) || !nir_deref_instr_has_indirect(d)) continue;
+                nir_variable* var = nir_deref_instr_get_variable(d);
+                if (var != nullptr && std::find(indexed.begin(), indexed.end(), var) == indexed.end()) indexed.push_back(var);
+            }
+        }
+    }
+    std::vector<unsigned> sizes;
+    for (const nir_variable* var : indexed) {
+        unsigned size = 0, align = 0;
+        glsl_get_natural_size_align_bytes(var->type, &size, &align);
+        sizes.push_back(size);
+    }
+    std::sort(sizes.begin(), sizes.end());
+    unsigned sum = 0;
+    for (size_t i = 0; i < sizes.size(); i++) {
+        sum += sizes[i];
+        if (sum <= kScratchInRegisters) continue;
+        // (every one of this size and more: the pass takes a size, not a list)
+        nir_lower_vars_to_scratch(nir, nir_var_function_temp, int(sizes[i]) - 1, glsl_get_natural_size_align_bytes, glsl_get_natural_size_align_bytes);
+        return;
+    }
 }
 
 // ARCTURUS_ENGINE_PHASES=1: each phase of a stage's compile timed, on standard error (where a specialisation's time goes)
@@ -746,6 +783,8 @@ bool translate(const void* bitcode, size_t size, Translation& t, std::string* wh
         for (const LinkedFunction& l : tLinked) linked.push_back(air_stitch_function{l.name.c_str(), l.bitcode.data(), l.bitcode.size()});
         options.linked = linked.empty() ? nullptr : linked.data();
         options.num_linked = unsigned(linked.size());
+        // (past what scratchToLocal keeps in registers as one array; a specialisation's go once its buffer is known, below)
+        options.split_locals = known == nullptr && getenv("ARCTURUS_ENGINE_KEEP_SCRATCH") == nullptr ? kScratchInRegisters : 0;
         const char* error = nullptr;
         t.nir = air_to_nir(mem, bitcode, size, nullptr, &options, ir3_get_compiler_options(theCompiler()), &t.info, &error);
         if (t.nir == nullptr) {
@@ -1551,6 +1590,7 @@ bool compileVariant(Translation& t, PassOrder order, std::string* why) {
     ir3_nir_lower_io_to_temporaries(nir);
     scratchToLocal(nir);
     ir3_finalize_nir(compiler, &nirOptions, nir);
+    localsPastRegisters(nir);
     phase("ir3_finalize_nir");
     if (!lowerFbRead(nir, t.fbTargets, t.fbSamples, why)) return false;
 

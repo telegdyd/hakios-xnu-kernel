@@ -973,6 +973,15 @@ ptr_offset(struct air_ctx *c, struct air_ptr ptr)
    return ptr.offset ? ptr.offset : nir_imm_int(&c->b, 0);
 }
 
+/* the element of a local array (AIR_PTR_LOCAL) that number I of a vector at byte OFF is */
+static nir_def *
+local_index(struct air_ctx *c, nir_def *off, unsigned bits, unsigned i)
+{
+   if (nir_src_is_const(nir_src_for_ssa(off)))
+      return nir_imm_int(&c->b, (int)(nir_src_as_uint(nir_src_for_ssa(off)) / (bits / 8) + i));
+   return nir_iadd_imm(&c->b, nir_ushr_imm(&c->b, off, bits == 16 ? 1 : 2), i);
+}
+
 nir_def *
 air_load_ptr(struct air_ctx *c, struct air_ptr ptr, const struct air_type *type, unsigned align)
 {
@@ -1005,6 +1014,16 @@ air_load_ptr(struct air_ctx *c, struct air_ptr ptr, const struct air_type *type,
    case AIR_PTR_SCRATCH:
       res = nir_load_scratch(&c->b, comps, bits, off, .align_mul = align);
       break;
+   case AIR_PTR_LOCAL: {
+      nir_def *parts[NIR_MAX_VEC_COMPONENTS];
+      if (bits != c->locals[ptr.binding].bits)
+         return air_error(c, "instruction: a local array of %u-bit numbers read as %u-bit ones",
+                          c->locals[ptr.binding].bits, bits), NULL;
+      for (unsigned i = 0; i < comps; i++)
+         parts[i] = nir_load_array_var(&c->b, c->locals[ptr.binding].var, local_index(c, off, bits, i));
+      res = nir_vec(&c->b, parts, comps);
+      break;
+   }
    case AIR_PTR_CONSTANT_DATA:
       res = nir_load_constant(&c->b, comps, bits, off, .base = 0, .range = c->nir->constant_data_size,
                               .align_mul = align);
@@ -1174,6 +1193,14 @@ air_store_ptr(struct air_ctx *c, struct air_ptr ptr, nir_def *value, unsigned al
    case AIR_PTR_SCRATCH:
       nir_store_scratch(&c->b, value, off, .align_mul = align,
                         .write_mask = BITFIELD_MASK(comps));
+      return true;
+   case AIR_PTR_LOCAL:
+      if (value->bit_size != c->locals[ptr.binding].bits)
+         return air_error(c, "instruction: a local array of %u-bit numbers written as %u-bit ones",
+                          c->locals[ptr.binding].bits, value->bit_size);
+      for (unsigned i = 0; i < comps; i++)
+         nir_store_array_var(&c->b, c->locals[ptr.binding].var, local_index(c, off, value->bit_size, i),
+                             nir_channel(&c->b, value, i), 1);
       return true;
    case AIR_PTR_UBO:
    case AIR_PTR_CONSTANT_DATA:
@@ -4530,6 +4557,93 @@ alloca_gets_pointer(struct air_ctx *c, const struct air_inst *a)
    return false;
 }
 
+/* Whether the local A of the function being translated is an array of numbers of one size, 16 or 32 bits (*BITS), that
+ * is only ever read, written and indexed: every value made from its address is an address into it, and goes nowhere but
+ * into a load or a store of such numbers (or llvm.lifetime.*). A choice between it and another place is read through
+ * only: a load of a choice loads both (load_through_choice), a store has no such form. */
+static bool
+local_is_plain(struct air_ctx *c, const struct air_inst *a, unsigned *bits)
+{
+   static const bool own = false, chosen = true;
+   const struct air_function *f = c->fn;
+   struct hash_table *from = _mesa_pointer_hash_table_create(c->mem_ctx);
+   bool plain = f != NULL, more = plain;
+
+   *bits = 0;
+   _mesa_hash_table_insert(from, &a->base, (void *)&own);
+   /* (again while it finds more: blocks are not in the order values are made in) */
+   while (more) {
+      more = false;
+      for (unsigned bi = 0; bi < f->num_blocks; bi++) {
+         const struct air_block *blk = &f->blocks[bi];
+         for (unsigned i = 0; i < blk->num_insts; i++) {
+            const struct air_inst *in = blk->insts[i];
+            const bool choice = in->op == AIR_OP_SELECT;
+            if ((in->op != AIR_OP_GEP && in->op != AIR_OP_CAST && !choice) || !in->base.type ||
+                in->base.type->kind != AIR_TYPE_POINTER || _mesa_hash_table_search(from, &in->base))
+               continue;
+            for (unsigned k = choice; k < (choice ? 3u : 1u) && k < in->num_operands; k++) {
+               struct hash_entry *e = _mesa_hash_table_search(from, in->operands[k]);
+               if (!e)
+                  continue;
+               _mesa_hash_table_insert(from, &in->base, choice ? (void *)&chosen : e->data);
+               more = true;
+               break;
+            }
+         }
+      }
+   }
+   for (unsigned bi = 0; plain && bi < f->num_blocks; bi++) {
+      const struct air_block *blk = &f->blocks[bi];
+      for (unsigned i = 0; plain && i < blk->num_insts; i++) {
+         const struct air_inst *in = blk->insts[i];
+         const struct air_type *t = NULL;
+         for (unsigned k = 0; plain && k < in->num_operands; k++) {
+            struct hash_entry *e = in->operands[k] ? _mesa_hash_table_search(from, in->operands[k]) : NULL;
+            if (!e)
+               continue;
+            if (in->op == AIR_OP_LOAD && k == 0) {
+               t = in->base.type;
+            } else if (in->op == AIR_OP_STORE && k == 1) {
+               t = in->operands[0]->type;
+               plain = e->data == &own;
+            } else if (in->op == AIR_OP_CALL) {
+               const char *name = in->operands[0] ? in->operands[0]->name : NULL;
+               plain = k > 0 && name && !strncmp(name, "llvm.lifetime.", 14);
+            } else {
+               plain = _mesa_hash_table_search(from, &in->base) != NULL;
+            }
+         }
+         if (plain && t) {
+            const struct air_type *e = t->kind == AIR_TYPE_VECTOR ? t->elem : t;
+            const unsigned size = e->kind == AIR_TYPE_POINTER || e->kind == AIR_TYPE_STRUCT ||
+                                  e->kind == AIR_TYPE_ARRAY || e->kind == AIR_TYPE_VECTOR ? 0 : air_type_bit_size(e);
+            plain = (size == 16 || size == 32) && (*bits == 0 || *bits == size) && !in->is_volatile &&
+                    (in->align == 0 || in->align >= size / 8);
+            *bits = size;
+         }
+      }
+   }
+   _mesa_hash_table_destroy(from, NULL);
+   return plain && *bits != 0;
+}
+
+/* The bytes of local arrays the function being translated has */
+static uint64_t
+locals_size(struct air_ctx *c)
+{
+   uint64_t size = 0;
+   for (unsigned bi = 0; c->fn && bi < c->fn->num_blocks; bi++) {
+      const struct air_block *blk = &c->fn->blocks[bi];
+      for (unsigned i = 0; i < blk->num_insts; i++) {
+         uint64_t count;
+         if (blk->insts[i]->op == AIR_OP_ALLOCA && air_const_uint(blk->insts[i]->operands[0], &count))
+            size += air_type_alloc_size(c->m, blk->insts[i]->aux_type) * count;
+      }
+   }
+   return size;
+}
+
 static bool
 translate_instruction(struct air_ctx *c, const struct air_inst *in)
 {
@@ -4843,6 +4957,26 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
       }
 
       uint64_t size = air_type_alloc_size(c->m, in->aux_type) * count;
+      /* A kernel of many small arrays (AppleCVAPhoto's compositeLightmap: twelve, of 8 to 32 bytes): each a variable of
+       * its own */
+      unsigned bits;
+      if (c->options && c->options->split_locals && locals_size(c) > c->options->split_locals &&
+          size > 0 && local_is_plain(c, in, &bits)) {
+         c->locals = reralloc_size(c->mem_ctx, c->locals, sizeof(*c->locals) * (c->num_locals + 1));
+         c->locals[c->num_locals].bits = bits;
+         c->locals[c->num_locals].var =
+            nir_local_variable_create(c->b.impl, glsl_array_type(bits == 16 ? glsl_uint16_t_type() : glsl_uint_type(),
+                                                                 DIV_ROUND_UP(size, bits / 8), 0), "local");
+         struct air_ptr lp = {
+            .class = AIR_PTR_LOCAL,
+            .binding = c->num_locals++,
+            .offset = nir_imm_int(&c->b, 0),
+            .pointee = in->aux_type,
+         };
+         air_set(c, &in->base, air_val_ptr(c, lp));
+         return true;
+      }
+
       unsigned align = MAX2(in->align, air_type_abi_align(c->m, in->aux_type));
       c->scratch_size = ALIGN_POT(c->scratch_size, MAX2(align, 1));
       struct air_ptr p = {

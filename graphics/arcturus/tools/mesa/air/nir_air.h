@@ -649,6 +649,15 @@ struct air_to_nir_options {
    const struct air_stitch_function *linked;
    unsigned num_linked;
 
+   /* The local arrays of a function that has more than this many bytes of them
+    * are function variables of their own where they can be, not one block of
+    * scratch (0: never). One block is one array to every pass after this, too
+    * large for registers as a whole and with an index somewhere in it known
+    * only at run time, although each array alone is small. Which of them are
+    * too many for registers is the caller's to say, once loops are unrolled.
+    */
+   unsigned split_locals;
+
    /* Read the entry point's interface -- its outputs, its inputs and every
     * member of its argument buffers, with the bindings allocated as a full
     * translation allocates them -- and stop there: *info is complete, the body
