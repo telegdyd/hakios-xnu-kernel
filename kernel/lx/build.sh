@@ -139,14 +139,13 @@ CFLAGS="-mkernel -mgeneral-regs-only -fno-builtin -fno-common -ffreestanding -fn
 DFLAGS="-Igen/ath11k -Isrc -include $W/include/lx_prelude.h -DCONFIG_ATH11K_AHB -DCONFIG_ATH11K_DEBUG
 	-DCONFIG_ATH_REG_DYNAMIC_USER_REG_HINTS -DCONFIG_PM -DKBUILD_MODNAME=\"ath11k\""
 # two headers are the kernel's: what it offers this object (kernel/lx/include/lx_os.h), and its QMI
-# helpers (kernel/lx/include/linux/soc/qcom/qmi.h)
-for h in lx qmi; do
-	[ -f "$XNU_SRC/bsd/sys/board/$h.h" ] || { echo "lx/build.sh: the kernel tree has no bsd/sys/board/$h.h (kernel/build.sh first)" >&2; exit 1; }
-done
+# helpers (kernel/lx/include/linux/soc/qcom/qmi.h). They are read here, where kernel/assemble.sh takes the tree's
+# bsd/sys/board from: tools/build-image makes this object first, when the tree still has the last build's.
+HEADERS=$ROOT/include/board
 [ "$ATH11K_PCI" = 0 ] || DFLAGS="$DFLAGS -DCONFIG_ATH11K_PCI"
-DFLAGS="$DFLAGS -DLX_HAKIOS_LX_H=\"$XNU_SRC/bsd/sys/board/lx.h\" -DLX_HAKIOS_QMI_H=\"$XNU_SRC/bsd/sys/board/qmi.h\""
-# the pool's window (C3) from the kernel's own header, where there is one, in place of lx_mhi.c's checked copy
-[ "$ATH11K_PCI" = 0 ] || [ ! -f "$XNU_SRC/bsd/sys/board/smmu_ctx.h" ] || DFLAGS="$DFLAGS -DLX_HAKIOS_SMMU_H=\"$XNU_SRC/bsd/sys/board/smmu_ctx.h\""
+DFLAGS="$DFLAGS -DLX_HAKIOS_LX_H=\"$HEADERS/lx.h\" -DLX_HAKIOS_QMI_H=\"$HEADERS/qmi.h\""
+# the pool's window (C3) from the kernel's own header, in place of lx_mhi.c's checked copy
+[ "$ATH11K_PCI" = 0 ] || DFLAGS="$DFLAGS -DLX_HAKIOS_SMMU_H=\"$HEADERS/smmu_ctx.h\""
 mkdir -p obj out
 # A field named jiffies conflicts with the clock accessor macro. Compile copies
 # with that member renamed, leaving the pinned upstream files unchanged.
