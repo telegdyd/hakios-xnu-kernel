@@ -34,6 +34,7 @@
 @interface NSObject (hakios_matte)
 - (id)initWithCVPixelBuffer:(CVPixelBufferRef)picture orientation:(uint32_t)orientation options:(NSDictionary *)options;
 - (BOOL)performRequests:(NSArray *)requests error:(NSError **)error;
+- (void)setRevision:(NSUInteger)revision;
 - (NSArray *)results;
 - (CVPixelBufferRef)instanceMask;
 - (CVPixelBufferRef)generateScaledMaskForImageForInstances:(NSIndexSet *)instances fromRequestHandler:(id)handler error:(NSError **)error;
@@ -156,14 +157,11 @@ from_near(CVPixelBufferRef near, float *mask)
 	return most > least;
 }
 
-/* MASK made the outline of the things in PICTURE that lie on what it has; as it was, when there are none or they leave much of it out */
+/* MASK made the outline of the things in HANDLER's picture that lie on what it has; as it was, when there are none or they leave much of it out */
 static const char *
-lift(CVPixelBufferRef picture, int turn, float *mask)
+lift(id handler, int turn, float *mask)
 {
-	static const uint32_t orientation[4] = { 1, 6, 3, 8 };
 	id request = [[NSClassFromString(@"VNGenerateForegroundInstanceMaskRequest") new] autorelease];
-	id handler = [[[NSClassFromString(@"VNImageRequestHandler") alloc] initWithCVPixelBuffer:picture orientation:orientation[turn & 3]
-	    options:@{}] autorelease];
 	NSError *error = nil;
 
 	if (request == nil || handler == nil || ![handler performRequests:@[ request ] error:&error]) {
@@ -228,6 +226,24 @@ lift(CVPixelBufferRef picture, int turn, float *mask)
 	CVPixelBufferUnlockBaseAddress(lifted, kCVPixelBufferLock_ReadOnly);
 	CVPixelBufferRelease(lifted);
 	return NULL;
+}
+
+/*
+ * The faces in HANDLER's picture. The lights are placed by them (inject_capture.c, hang_faces()). By the second of Vision's
+ * three ways: the third's network has no weights in the system here.
+ */
+static NSArray *
+faces_of(id handler)
+{
+	id request = [[NSClassFromString(@"VNDetectFaceLandmarksRequest") new] autorelease];
+	NSError *error = nil;
+
+	[request setRevision:2];
+	if (request == nil || handler == nil || ![handler performRequests:@[ request ] error:&error]) {
+		hakios_camera_say("matte: no faces: %s", error != nil ? error.description.UTF8String : "Vision has no landmarks");
+		return nil;
+	}
+	return [request results];
 }
 
 static void
@@ -305,12 +321,14 @@ milliseconds(void)
 }
 
 CVPixelBufferRef
-hakios_matte_make(CVPixelBufferRef photograph, CVPixelBufferRef near, int turn)
+hakios_matte_make(CVPixelBufferRef photograph, CVPixelBufferRef near, int turn, CFArrayRef *faces)
 {
+	static const uint32_t orientation[4] = { 1, 6, 3, 8 };
 	float *mask = malloc(A_WIDE * A_HIGH * sizeof(float)), *fine = malloc((size_t)WIDE * HIGH * sizeof(float));
 	CVPixelBufferRef matte = NULL, picture = NULL;
 	CFTypeRef transfer = NULL;
 
+	*faces = NULL;
 	@autoreleasepool {
 		const double began = milliseconds();
 		int step = -1;
@@ -318,9 +336,16 @@ hakios_matte_make(CVPixelBufferRef photograph, CVPixelBufferRef near, int turn)
 		if (mask != NULL && fine != NULL && from_near(near, mask) && load() && (picture = picture_new(WIDE, HIGH, kCVPixelFormatType_32BGRA)) != NULL &&
 		    transfer_create(NULL, &transfer) == 0 && transfer_image(transfer, photograph, picture) == 0) {
 			const double small = milliseconds();
-			const char *unlifted = lift(picture, turn, mask);
+			id handler = [[[NSClassFromString(@"VNImageRequestHandler") alloc] initWithCVPixelBuffer:picture
+			    orientation:orientation[turn & 3] options:@{}] autorelease];
+			const char *unlifted = lift(handler, turn, mask);
 			const double lifted = milliseconds();
+			NSArray *seen = faces_of(handler);
+			const double looked = milliseconds();
 
+			if (seen.count > 0) {
+				*faces = (CFArrayRef)[seen copy];
+			}
 			soften(mask);
 			step = refine(picture, mask, fine);
 			if (step == 0 && (matte = picture_new(WIDE, HIGH, kCVPixelFormatType_OneComponent8)) != NULL &&
@@ -335,8 +360,8 @@ hakios_matte_make(CVPixelBufferRef photograph, CVPixelBufferRef near, int turn)
 				}
 				CVPixelBufferUnlockBaseAddress(matte, 0);
 			}
-			hakios_camera_say("matte: made smaller in %.0f ms, lifted in %.0f (%s), made fine in %.0f", small - began, lifted - small,
-			    unlifted != NULL ? unlifted : "found", milliseconds() - lifted);
+			hakios_camera_say("matte: made smaller in %.0f ms, lifted in %.0f (%s), %lu faces in %.0f, made fine in %.0f", small - began,
+			    lifted - small, unlifted != NULL ? unlifted : "found", (unsigned long)seen.count, looked - lifted, milliseconds() - looked);
 		}
 		if (matte == NULL && step != -1) {
 			hakios_camera_say("matte: the network did not run (step %d)", step);

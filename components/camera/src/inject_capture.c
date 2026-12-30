@@ -1033,6 +1033,44 @@ as_media(void *photograph, CVPixelBufferRef picture)
 }
 
 /*
+ * The faces in a photograph (camera_matte.m), as CMCapture's own look for them hangs them on it. The lights go by them: where the
+ * light falls, and that there is somebody whose matte it may go by at all.
+ */
+static void
+hang_faces(void *sample_buffer, CFArrayRef faces)
+{
+	static const int kinds[] = { 801, 802 };        /* the face's landmarks, and that there is one */
+	const void *names[] = { CFSTR("VisionExtendedFaceObservations"), CFSTR("VisionFaceDetectionObservations") }, *both[] = { faces, faces };
+	const Class result = objc_getClass("BWInferenceResult");
+	const SEL init = sel_registerName("initWithInferenceType:inferences:atTimestamp:");
+	const CMTime when = CMSampleBufferGetPresentationTimeStamp(sample_buffer);
+	CFTypeRef had = CMGetAttachment(sample_buffer, CFSTR("Inferences"), NULL);
+
+	if (result == Nil || !class_respondsToSelector(result, init)) {
+		say("hakios: cameracaptured: a photograph's faces have no way to be hung on it\n");
+		return;
+	}
+	CFMutableDictionaryRef all = had != NULL && CFGetTypeID(had) == CFDictionaryGetTypeID() ? CFDictionaryCreateMutableCopy(NULL, 0, had) :
+	    CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+	CFDictionaryRef seen = CFDictionaryCreate(NULL, names, both, 2, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+
+	for (unsigned i = 0; i < sizeof(kinds) / sizeof(kinds[0]); i++) {
+		CFNumberRef kind = CFNumberCreate(NULL, kCFNumberIntType, &kinds[i]);
+		const id made = ((id (*)(id, SEL, int, id, CMTime))objc_msgSend)(((id (*)(Class, SEL))objc_msgSend)(result, sel_registerName("alloc")), init,
+		    kinds[i], (id)seen, when);
+
+		if (made != nil) {
+			CFDictionarySetValue(all, kind, made);
+			CFRelease(made);
+		}
+		CFRelease(kind);
+	}
+	CMSetAttachment(sample_buffer, CFSTR("Inferences"), all, kCMAttachmentMode_ShouldPropagate);
+	CFRelease(seen);
+	CFRelease(all);
+}
+
+/*
  * FROM (depth_attach()'s) into MAP, which is hung on the photograph as its depth; false when it cannot be. With it goes the
  * matte, who the photograph is of (camera_matte.m), as CMCapture's own network's would: "PersonSegmentationMask".
  */
@@ -1044,9 +1082,14 @@ hang_depth(void *sample_buffer, CFDictionaryRef from, CVPixelBufferRef map)
 	bool hung = false;
 
 	if (map != NULL && photograph != NULL && depth_into(from, map)) {
+		CFArrayRef faces = NULL;
 		CVPixelBufferRef matte = hakios_matte_make(photograph, (CVPixelBufferRef)CFDictionaryGetValue(from, CFSTR("NormalizedDX")),
-		    (int)number_of(from, CFSTR("hakios.turn")));
+		    (int)number_of(from, CFSTR("hakios.turn")), &faces);
 
+		if (faces != NULL) {
+			hang_faces(sample_buffer, faces);
+			CFRelease(faces);
+		}
 		if (matte != NULL) {
 			depth_along(matte, map);
 			mask = as_media(sample_buffer, matte);
@@ -1215,6 +1258,24 @@ single_status(id self, SEL sel, void *sample_buffer, id statistics, uint64_t sce
 		*stage = there ? 2 : 1;
 	}
 	return YES;
+}
+
+/*
+ * The same for the rear cameras. BWBravoPortraitSceneMonitorV2 goes by how far the blur has moved the background, and as long as
+ * it says no there is no blur: with a light chosen before the first one, it said "Place subject within" for ever.
+ */
+static BOOL (*original_rear_status)(id, SEL, void *, id, uint64_t, BOOL, BOOL, int, int, int *, int *);
+static BOOL
+rear_status(id self, SEL sel, void *sample_buffer, id statistics, uint64_t scene, BOOL flash, BOOL digital, int thermal, int power,
+    int *effect, int *stage)
+{
+	const BOOL said = original_rear_status(self, sel, sample_buffer, statistics, scene, flash, digital, thermal, power, effect, stage);
+	float who[4];
+
+	if (effect != NULL && (*effect == 1 || *effect == 3)) {
+		*effect = hakios_depth_subject(who) ? 1 : 3;
+	}
+	return said;
 }
 
 /*
@@ -2451,6 +2512,9 @@ camera_init(void)
 	replace("BWSingleCameraPortraitSceneMonitor", "resolveSDOFStatusWithSampleBuffer:frameStatisticsByPortType:sceneFlags:"
 	    "flashOrTorchWillBeActive:digitalFlashWillFire:thermalPressureLevel:peakPowerPressureLevel:effectStatus:stagePreviewStatus:",
 	    "B@:^{}@QBBii^i^i", (IMP)single_status, (IMP *)&original_single_status);
+	replace("BWBravoPortraitSceneMonitorV2", "resolveSDOFStatusWithSampleBuffer:frameStatisticsByPortType:sceneFlags:"
+	    "flashOrTorchWillBeActive:digitalFlashWillFire:thermalPressureLevel:peakPowerPressureLevel:effectStatus:stagePreviewStatus:",
+	    "B@:^{}@QBBii^i^i", (IMP)rear_status, (IMP *)&original_rear_status);
 	replace("BWStreamingCVAFilterRenderer", "prepareForRenderingWithParameters:inputVideoFormat:inputMediaPropertiesByAttachedMediaKey:",
 	    "i@:@@@", (IMP)blur_prepare, (IMP *)&original_blur_prepare);
 	replace("FigCaptureSourceAttributes", "videoZoomFactorsForDepthDataDelivery", "@@:", (IMP)depth_zooms, (IMP *)&original_depth_zooms);
