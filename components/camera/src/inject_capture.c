@@ -1312,17 +1312,17 @@ blur_prepare(id self, SEL sel, id parameters, id format, id media)
  * finds in every one of them ("StreamingPersonSegmentationMask"); without it the picture gets the light's colours and nothing
  * else, not even the blur. Here it is known already, from the depth (camera_depth.m), and is hung on the picture. Natural
  * Light, which has no parameters, does without.
+ *
+ * Where skin is ("StreamingSkinSegmentationMask") tells the lights which part of it to light as a face. The network for that
+ * wants a neural engine, so the mask says nowhere: a face stays as it is. With none at all AppleCVA takes the lights' first
+ * form, in which High-Key Light Mono is not black and white.
  */
 #define MASK_WIDE 512
 #define MASK_HIGH 384
-static CMSampleBufferRef
-seen_mask(void *sample_buffer)
+static CVPixelBufferRef
+new_mask(void)
 {
 	static CVPixelBufferPoolRef pool;
-	static CVPixelBufferRef last;
-	static unsigned number;
-	static bool there;
-	const unsigned now = hakios_depth_number();
 	CVPixelBufferRef made = NULL;
 
 	if (pool == NULL) {
@@ -1339,20 +1339,45 @@ seen_mask(void *sample_buffer)
 		CFRelease(surface);
 		CFRelease(of);
 	}
-	if ((last == NULL || now != number) && pool != NULL && CVPixelBufferPoolCreatePixelBuffer(NULL, pool, &made) == kCVReturnSuccess) {
+	return pool != NULL && CVPixelBufferPoolCreatePixelBuffer(NULL, pool, &made) == kCVReturnSuccess ? made : NULL;
+}
+
+static CVPixelBufferRef
+seen_mask(void)
+{
+	static CVPixelBufferRef last;
+	static unsigned number;
+	static bool there;
+	const unsigned now = hakios_depth_number();
+	CVPixelBufferRef made = last == NULL || now != number ? new_mask() : NULL;
+
+	if (made != NULL) {
 		there = hakios_depth_mask(made);
 		number = now;
 		CVPixelBufferRelease(last);
 		last = made;
 	}
-	return there && last != NULL ? as_media(sample_buffer, last) : NULL;
+	return there ? last : NULL;
+}
+
+static CVPixelBufferRef
+no_skin(void)
+{
+	static CVPixelBufferRef none;
+
+	if (none == NULL && (none = new_mask()) != NULL && CVPixelBufferLockBaseAddress(none, 0) == kCVReturnSuccess) {
+		memset(CVPixelBufferGetBaseAddress(none), 0, CVPixelBufferGetBytesPerRow(none) * MASK_HIGH);
+		CVPixelBufferUnlockBaseAddress(none, 0);
+	}
+	return none;
 }
 
 static void (*original_blur_render)(id, SEL, id, CVPixelBufferRef, void *, CVPixelBufferRef, id);
 static void
 blur_render(id self, SEL sel, id parameters, CVPixelBufferRef picture, void *sample_buffer, CVPixelBufferRef into, id done)
 {
-	CMSampleBufferRef mask = parameters != nil && sample_buffer != NULL ? seen_mask(sample_buffer) : NULL;
+	CVPixelBufferRef who = parameters != nil && sample_buffer != NULL ? seen_mask() : NULL, skin = who != NULL ? no_skin() : NULL;
+	CMSampleBufferRef mask = who != NULL ? as_media(sample_buffer, who) : NULL, bare = skin != NULL ? as_media(sample_buffer, skin) : NULL;
 
 	if (mask != NULL) {
 		CFTypeRef had = CMGetAttachment(sample_buffer, CFSTR("AttachedMedia"), NULL);
@@ -1361,9 +1386,15 @@ blur_render(id self, SEL sel, id parameters, CVPixelBufferRef picture, void *sam
 		    CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
 
 		CFDictionarySetValue(all, CFSTR("StreamingPersonSegmentationMask"), mask);
+		if (bare != NULL) {
+			CFDictionarySetValue(all, CFSTR("StreamingSkinSegmentationMask"), bare);
+		}
 		CMSetAttachment(sample_buffer, CFSTR("AttachedMedia"), all, kCMAttachmentMode_ShouldPropagate);
 		CFRelease(all);
 		CFRelease(mask);
+	}
+	if (bare != NULL) {
+		CFRelease(bare);
 	}
 	original_blur_render(self, sel, parameters, picture, sample_buffer, into, done);
 }
