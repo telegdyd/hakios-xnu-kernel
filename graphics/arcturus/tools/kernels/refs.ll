@@ -12,6 +12,8 @@
 ;   4  g odd ? A[g + 5] : B[g + 7]            a phi of a struct that holds a pointer
 ;   5  g & 4 ? -g : 2 g + 1                   a call of one of two functions
 ;
+; It also declares a buffer it may write and never touches, as those kernels do (`debug`): nothing need be bound there.
+;
 ; validation/values_check.py runs it (softpipe) and compares each.
 source_filename = "refs"
 target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
@@ -55,7 +57,7 @@ define internal float @more(i32 %g) {
   ret float %f
 }
 
-define void @refs(ptr %refs, ptr addrspace(2) %p, i32 %g) local_unnamed_addr {
+define void @refs(ptr %refs, ptr addrspace(2) %p, i32 %g, ptr addrspace(1) %debug) local_unnamed_addr {
 entry:
   %io = alloca %io, align 8
   %copy = alloca %io, align 8
@@ -167,8 +169,9 @@ join:
 !1 = !{!"Metal", i32 3, i32 0, i32 0}
 !2 = !{ptr @refs, !3, !4}
 !3 = !{}
-!4 = !{!5, !6, !7}
+!4 = !{!5, !6, !7, !9}
 !5 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 3, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_name", !"array_ref<void>", !"air.arg_name", !"refs"}
 !6 = !{i32 1, !"air.buffer", !"air.buffer_size", i32 8, !"air.location_index", i32 3, i32 1, !"air.read", !"air.address_space", i32 2, !"air.arg_type_size", i32 8, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"Params", !"air.arg_name", !"p"}
 !7 = !{i32 2, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"g"}
+!9 = !{i32 3, !"air.buffer", !"air.location_index", i32 5, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"debug"}
 !8 = !{!"air.visible_function_reference", ptr @prefix.MTL_VISIBLE_FN_REF, !"prefix"}

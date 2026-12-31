@@ -259,7 +259,7 @@ bool encodeAny(pm4::Stream& stream, const Kernel& k, const uint32_t groups[3], u
     };
     for (uint32_t slot = 0; slot < nibo; slot++) {
         TexConst d{};
-        if (k.numBufs == 0 && slot < k.numSsbos && slot < 32 && ((k.ssboUndeclared | k.ssboReadOnly) >> slot & 1) &&
+        if (k.numBufs == 0 && slot < k.numSsbos && slot < 32 && ((k.ssboUndeclared | k.ssboReadOnly | k.ssboWritten) >> slot & 1) &&
             (slot >= buffers.size() || buffers[slot].buffer == nullptr)) {
             // a device-buffer slot nothing is bound at, under which the kernel declares no device buffer: ir3 counts
             // SSBOs up to the highest index, so an index below it may be none of them -- compute_average_luma has its constants at
@@ -268,6 +268,7 @@ bool encodeAny(pm4::Stream& stream, const Kernel& k, const uint32_t groups[3], u
             // the kernel does not store through; Metal itself does not check. A buffer the kernel declares and only reads
             // likewise: Espresso's depthwise_convolution_3x3_* reads its biases [[buffer(1)]] only under a function
             // constant, and binds none for a layer without them (mediaanalysisd's networks: 1,740 such dispatches a minute).
+            // And one it writes: Kernel::ssboWritten. What is left to refuse is a kernel that says nothing of its slots.
             d = bufferIbo(table + kTableHoleAt, 1);
         } else if (k.numBufs != 0 || slot < k.numSsbos) {
             // a text kernel's @buf, or a device buffer (an SSBO) of an AIR kernel: Metal's [[buffer(slot)]]

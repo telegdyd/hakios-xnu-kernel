@@ -1901,9 +1901,11 @@ TEST(a_kernel_that_keeps_its_buffers_in_a_struct_compiles_with_its_functions_lin
             if (k == nullptr) {
                 std::printf("       refs: %s\n", why.c_str());
             } else {
-                // the array's three buffers are bound as three, the third written
-                CHECK_EQ(k->kernel.numSsbos, 3u);
-                CHECK_EQ(k->kernel.ssboReadOnly & 7u, 3u);
+                // the array's three buffers are bound as three, the third written; [[buffer(3)]] is the constants', and
+                // [[buffer(5)]], which the kernel may write and never touches, may be left unbound as the two it reads
+                CHECK_EQ(k->kernel.numSsbos >= 3u, true);
+                CHECK_EQ((k->kernel.ssboReadOnly | k->kernel.ssboUndeclared) & 7u, 3u);
+                CHECK_EQ(k->kernel.numSsbos <= 5u || (k->kernel.ssboReadOnly >> 5 & 1) != 0, true);
             }
         }
         why.clear();

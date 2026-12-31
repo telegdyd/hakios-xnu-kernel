@@ -1775,17 +1775,17 @@ bool fillKernel(Translation& t, const KernelHome& out, uint32_t highestSampler, 
     memcpy(k.uboBuffer, t.uboBuffer, sizeof(k.uboBuffer));
     k.numSsbos = v->num_ssbos;
     k.ssboUndeclared = 0;
-    k.ssboReadOnly = 0;
+    k.ssboReadOnly = k.ssboWritten = 0;
     for (uint32_t slot = 0; slot < k.numSsbos && slot < 32; slot++) {
         bool declared = false, written = false;
         for (unsigned i = 0; i < t.info.num_resources; i++) {
             const air_resource& r = t.info.resources[i];
             if (r.kind != AIR_RESOURCE_DEVICE_BUFFER || r.index != slot) continue;
             declared = true;
-            written |= r.write || r.ir_write;
+            written |= r.ir_write;   // (what the code does, not what the declaration allows)
         }
         if (!declared) k.ssboUndeclared |= 1u << slot;
-        else if (!written) k.ssboReadOnly |= 1u << slot;
+        else (written ? k.ssboWritten : k.ssboReadOnly) |= 1u << slot;
     }
     k.numIbos = v->num_ibos;
     k.numSamp = numSamp;

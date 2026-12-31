@@ -176,10 +176,15 @@ struct Kernel {
     // Nothing bound there is no refusal: the dispatch puts its hole descriptor in it. Last, and zero when a fixture
     // written before it leaves it out: every slot the kernel's.
     uint32_t ssboUndeclared = 0;
-    // The ones under which it declares a device buffer it only reads (`device const T *`). A pipeline whose function
-    // constants close the read leaves such a buffer unbound (a convolution without a bias), and that is no refusal
-    // either: the hole descriptor reads as zeros. A buffer the kernel writes is still refused when nothing is bound.
+    // The ones under which it declares a device buffer its code does not write, whatever the declaration allows. A
+    // pipeline whose function constants close the read leaves such a buffer unbound (a convolution without a bias), and
+    // MPS never binds the `debug` buffer its MPSNDArray kernels declare read_write and do not touch: no refusal either,
+    // the hole descriptor reads as zeros.
     uint32_t ssboReadOnly = 0;
+    // ... and the ones its code writes. Metal runs a dispatch with nothing bound at one: MPS's scatter_histogram writes
+    // [[buffer(24)]] only when its parameters say that the sort takes a second array along, and is given none for a sort
+    // of numbers alone. The hole descriptor takes a store as the level of an image that is not there does: dropped.
+    uint32_t ssboWritten = 0;
     // The constant buffer UBO n is: [[buffer(uboBuffer[n] - 1)]], or n itself where it is 0. A compute kernel's are
     // numbered without gaps (compiler.cpp: packUbos).
     uint8_t uboBuffer[32] = {};

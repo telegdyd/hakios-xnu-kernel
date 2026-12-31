@@ -301,7 +301,9 @@ int main(int argc, char** argv) {
                 std::printf("sweep: %s: REFUSED: %s\n", air.c_str(), bc.empty() ? "empty or missing" : why.c_str());
                 return 1;
             }
-            std::printf("sweep: %s: %zu bytes, %zu instruction words, in %.0f ms\n", air.c_str(), bc.size(), k->words.size(), ms);
+            const uint32_t declared = (k->kernel.numSsbos >= 32 ? ~0u : (1u << k->kernel.numSsbos) - 1) & ~k->kernel.ssboUndeclared;
+            std::printf("sweep: %s: %zu bytes, %zu instruction words, in %.0f ms; device buffers %#x, of them written %#x\n", air.c_str(), bc.size(),
+                        k->words.size(), ms, declared, declared & ~k->kernel.ssboReadOnly);
             return 0;
         }
         auto st = bc.empty() ? nullptr : compileStage(bc.data(), bc.size(), &why, gConstants, 0, gHaveKnown ? &gKnown : nullptr);

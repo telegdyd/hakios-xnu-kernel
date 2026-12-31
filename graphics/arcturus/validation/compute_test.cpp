@@ -1010,7 +1010,24 @@ TEST(a_buffer_slot_the_kernel_declares_nothing_under_gets_a_hole_and_a_declared_
         if (!e2.ok) std::fprintf(stderr, "       %s\n", e2.error.c_str());
     }
     CHECK(has(refused(r, k, bind({}, {in.get()}, {&smp})), "luma_like: no buffer bound at index 2"));
-    k.ssboReadOnly = 0;
+    // one its code writes, left unbound (a sort that takes no second array along): the dispatch runs, the hole takes the store
+    k.ssboWritten = 0x4;
+    {
+        Encoded e3(r, k, kGroups8x4, kLocal8x8, bind({}, {in.get()}, {&smp}));
+        CHECK(e3.ok);
+        if (!e3.ok) std::fprintf(stderr, "       %s\n", e3.error.c_str());
+        Raw raw3(r);
+        CHECK_EQ(raw3.submit(e3.stream.words()), 0);
+        CHECK_EQ(r.fake->stats().faults, 0u);
+        CHECK_EQ(r.fake->stats().lastDispatch.ibo.size(), size_t(3));
+        if (r.fake->stats().lastDispatch.ibo.size() == 3) {
+            const a6xx::TexConst d = r.fake->stats().lastDispatch.ibo[2];
+            CHECK_EQ((d.dword[4] & a6xx::A6XX_TEX_CONST_4_BASE_LO__MASK) |
+                         uint64_t(fieldOf(d.dword[5], a6xx::A6XX_TEX_CONST_5_BASE_HI__MASK, a6xx::A6XX_TEX_CONST_5_BASE_HI__SHIFT)) << 32,
+                     e3.table->gpuAddress() + compute::kTableHoleAt);
+        }
+    }
+    k.ssboReadOnly = k.ssboWritten = 0;
     // and a kernel made by hand, which says nothing of its slots, has every one of them its own
     k.ssboUndeclared = 0;
     CHECK(has(refused(r, k, bind({Binding{nullptr, 0}, Binding{nullptr, 0}, Binding{out.get(), 0}}, {in.get()}, {&smp})),
