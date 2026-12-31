@@ -923,6 +923,13 @@ uint64_t CommandBuffer::holeAddress(std::string* why) {
     return holeAddress_;
 }
 
+// A fill or a copy sets nothing up, so a command buffer that began with one ran it on both of the A7xx's command threads: the
+// one behind copied and filled again over what the other had gone on to write there (graph_test's heap_shared, one time in
+// four after other work: the tail of a buffer held what a later fill had put under it).
+void CommandBuffer::beginSubmission() {
+    if (stream_.gen7()) gen7::selectThread(stream_);
+}
+
 bool CommandBuffer::ensureHwInit(std::string* why) {
     if (hwInited_) return true;
     std::shared_ptr<Buffer> b = queue_.borderColorBuffer(why);
@@ -956,6 +963,7 @@ bool CommandBuffer::cutIfDue(std::string* why) {
     stream_.waitMemWrites();
     stream_.waitForIdle();
     cuts_.push_back(uint32_t(stream_.words().size()));
+    beginSubmission();
     sinceCut_ = 1;
     hwInited_ = false;
     return true;
@@ -1372,6 +1380,7 @@ std::shared_ptr<CommandBuffer> CommandQueue::commandBuffer() {
         cb->stream_.adopt(std::move(spareStreams_.back()));
         spareStreams_.pop_back();
     }
+    cb->beginSubmission();
     return cb;
 }
 

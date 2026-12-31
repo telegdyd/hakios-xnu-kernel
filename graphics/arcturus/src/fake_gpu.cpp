@@ -2640,6 +2640,12 @@ bool FakeGpu::executeWords(const uint32_t* w, uint32_t words, int depth) {
         }
         const uint32_t* p = w + i + 1;
         stats_.packets++;
+        if (chipId_ == kChipA730.id && !gen7Thread_ && (h.kind == pm4::Header::kRegisters || (h.opcode != 0x17 && h.opcode != pm4::kNop))) {
+            // (the kernel hands a submission to both of the A7xx's command threads, and what comes before one is chosen runs
+            // on each, in no order between them: a fill or a copy done once more over what came after it)
+            fault("A730 packets before the submission selects the BR thread: both threads run them");
+            return false;
+        }
         if (h.kind == pm4::Header::kRegisters) {
             for (uint32_t j = 0; j < h.count; j++) {
                 regs_[h.reg + j] = p[j];   // kept as written; a dispatch or a draw is checked against them

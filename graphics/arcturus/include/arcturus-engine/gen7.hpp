@@ -173,6 +173,9 @@ inline uint32_t hlsqCsControl(uint32_t threadsize, uint32_t y) {
            A7XX_HLSQ_CS_CNTL_1_WORKGROUPRASTORDERZFIRSTEN |
            (4u << A7XX_HLSQ_CS_CNTL_1_WGTILEWIDTH__SHIFT) | (height << A7XX_HLSQ_CS_CNTL_1_WGTILEHEIGHT__SHIFT);
 }
+// The command processor's one thread (BR) that a stream is for. The kernel hands every submission to both (BR and BV), as
+// KGSL does: until a stream has chosen, each of its packets runs twice, the threads not waiting for one another.
+void selectThread(pm4::Stream& stream);
 void batchStart(pm4::Stream& stream);
 // An A7XX-only register by its A7XX offset (no A6XX name to translate)
 void raw(pm4::Stream& stream, uint32_t a7xxOffset, uint32_t value);

@@ -399,6 +399,7 @@ TEST(a730_tri_flat_sysmem_draw_carries_freedreno_state) {
     d.vertexCount = 3;
     d.viewport = Viewport{0, 0, 64, 64, 0, 1};
     pm4::Stream stream(kChipA730.id);
+    gen7::selectThread(stream);   // (as every command buffer begins)
     const bool ok = render::encode(stream, p, pass, d, Bindings{}, Bindings{}, vsProgram->gpuAddress(), fsProgram->gpuAddress(), table->gpuAddress(),
                                    static_cast<uint8_t*>(table->contents()), &why, render::Options{});
     if (!ok) std::printf("       %s\n", why.c_str());
@@ -534,6 +535,7 @@ TEST(a730_fake_validates_sysmem_draws_and_refuses_a6xx_state) {
     d.vertexCount = 3;
     d.viewport = Viewport{0, 0, 64, 64, 0, 1};
     pm4::Stream stream(kChipA730.id);
+    gen7::selectThread(stream);   // (as every command buffer begins)
     CHECK(render::encode(stream, p, pass, d, Bindings{}, Bindings{}, vsProgram->gpuAddress(), fsProgram->gpuAddress(), table->gpuAddress(),
                          static_cast<uint8_t*>(table->contents()), &why, render::Options{}));
     auto submit = [&](const std::vector<uint32_t>& words) {
@@ -858,6 +860,7 @@ TEST(a730_fs_prefetch_takes_the_a7xx_command_form) {
     memcpy(vsProgram->contents(), p.vs.k.words, 4ull * p.vs.k.numWords);
     memcpy(fsProgram->contents(), p.fs.k.words, 4ull * p.fs.k.numWords);
     pm4::Stream stream(kChipA730.id);
+    gen7::selectThread(stream);   // (as every command buffer begins)
     CHECK(render::encode(stream, p, pass, d, Bindings{}, fsb, vsProgram->gpuAddress(), fsProgram->gpuAddress(), table->gpuAddress(),
                          static_cast<uint8_t*>(table->contents()), &why, render::Options{}));
     auto submit = [&](const std::vector<uint32_t>& words) {
@@ -952,6 +955,7 @@ TEST(a730_depth_and_stencil_attachments_name_their_tile_mode) {
     memcpy(vsProgram->contents(), p.vs.k.words, 4ull * p.vs.k.numWords);
     memcpy(fsProgram->contents(), p.fs.k.words, 4ull * p.fs.k.numWords);
     pm4::Stream stream(kChipA730.id);
+    gen7::selectThread(stream);   // (as every command buffer begins)
     CHECK(render::encode(stream, p, pass, d, Bindings{}, Bindings{}, vsProgram->gpuAddress(), fsProgram->gpuAddress(), table->gpuAddress(),
                          static_cast<uint8_t*>(table->contents()), &why, render::Options{}));
     CHECK_EQ(lastWrite(stream.words(), 0x8872), 0x64u);   // DEPTH6_32 | TILEMODE(TILE6_3)
@@ -1089,6 +1093,7 @@ TEST(a730_vertex_stage_ibos_are_bindless_set_0) {
     memcpy(vsProgram->contents(), p.vs.k.words, 4ull * p.vs.k.numWords);
     memcpy(fsProgram->contents(), p.fs.k.words, 4ull * p.fs.k.numWords);
     pm4::Stream stream(kChipA730.id);
+    gen7::selectThread(stream);   // (as every command buffer begins)
     CHECK(render::encode(stream, p, pass, d, vsb, Bindings{}, vsProgram->gpuAddress(), fsProgram->gpuAddress(), table->gpuAddress(),
                          static_cast<uint8_t*>(table->contents()), &why, render::Options{}));
     const auto& w = stream.words();
@@ -1830,7 +1835,7 @@ TEST(a730_cheap_dispatch_chain) {
     CHECK_EQ(fake->stats().dispatches, 3u);
 
     const std::vector<uint32_t>& w = rec->last;
-    CHECK_EQ(countOpcode(w, gen7::CP_THREAD_CONTROL), 1u);
+    CHECK_EQ(countOpcode(w, gen7::CP_THREAD_CONTROL), 2u);   // the command buffer's first packet, and the one preamble's
     CHECK_EQ(countGen7Event(w, a6xx::RB_DONE_TS), 0u);
     CHECK_EQ(countOpcode(w, a6xx::CP_WAIT_REG_MEM), 0u);
     CHECK_EQ(countOpcode(w, a6xx::CP_WAIT_MEM_GTE), 0u);
@@ -1959,7 +1964,7 @@ TEST(a730_cheap_pass_breaks_cc_pattern) {
     const auto countsCheap = runCC(true, &cheapWords, &beforeP4);
     CHECK(beforeP4 <= cheapWords.size());
     std::vector<uint32_t> preP4Words(cheapWords.begin(), cheapWords.begin() + std::min(beforeP4, cheapWords.size()));
-    CHECK_EQ(countOpcode(cheapWords, gen7::CP_THREAD_CONTROL), 1u);
+    CHECK_EQ(countOpcode(cheapWords, gen7::CP_THREAD_CONTROL), 2u);   // the command buffer's first packet, and the one preamble's
     CHECK_EQ(countDisableAllDrawStates(preP4Words), 1u);
     CHECK_EQ(countOpcode(preP4Words, a6xx::CP_WAIT_REG_MEM), 2u);     // only p1/p2 kClear clears; 0 from pass tails/dispatches/fbRead
     CHECK_EQ(countOpcode(cheapWords, a6xx::CP_WAIT_MEM_GTE), 0u);
@@ -2722,4 +2727,31 @@ TEST(a730_opengl_es_draw_state_in_groups_is_the_streams) {
     const std::string diff = FakeGpu::compareDraws(runs[0], runs[1]);
     if (!diff.empty()) std::printf("       %s\n", diff.c_str());
     CHECK(diff.empty());
+}
+
+// Fills and copies alone set no pipeline up, and must still choose the command thread they run on (the fake counts a fault for a
+// packet before that). Buffers over one another in a heap, as graph_test's heap_shared has them on the phone.
+TEST(a730_fills_and_copies_run_on_one_thread) {
+    Rig r;
+    std::string why;
+    auto heap = r.buffer(1 << 20);
+    auto a = partOf(heap, 0, 64 << 10, &why), b = partOf(heap, 32 << 10, 64 << 10, &why);
+    auto back = r.buffer(64 << 10);
+    CHECK(a != nullptr && b != nullptr);
+    for (unsigned round = 0; round < 3; ++round) {   // (from the second on, in a stream's memory used before)
+        auto cb = r.queue->commandBuffer();
+        CHECK(cb->fill(*b, 0, 64 << 10, 0x22));
+        CHECK(cb->fill(*a, 0, 64 << 10, 0x11));
+        CHECK(cb->copy(*b, 0, *back, 0, 64 << 10));
+        finish(cb);
+        if (r.fake->stats().faults) std::printf("       fake: %s\n", r.fake->stats().lastFault.c_str());
+        CHECK_EQ(r.fake->stats().faults, 0u);
+        const auto* got = static_cast<const uint8_t*>(back->contents());
+        CHECK(got[0] == 0x11 && got[(32 << 10) - 1] == 0x11 && got[32 << 10] == 0x22 && got[(64 << 10) - 1] == 0x22);
+    }
+    auto copied = r.queue->commandBuffer();
+    CHECK(copied->copy(*a, 0, *back, 0, 4096));
+    finish(copied);
+    finish(r.queue->commandBuffer());   // (and one with nothing in it)
+    CHECK_EQ(r.fake->stats().faults, 0u);
 }

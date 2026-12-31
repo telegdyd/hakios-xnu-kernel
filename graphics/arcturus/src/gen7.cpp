@@ -19,9 +19,13 @@ void event(pm4::Stream& stream, a6xx::vgt_event_type e, uint64_t address, uint32
     stream.packet(CP_EVENT_WRITE7, words, write ? 4 : 1); // CP_EVENT_WRITE7; USER_32B, RAM are both zero
 }
 
-void batchStart(pm4::Stream& stream) {
+void selectThread(pm4::Stream& stream) {
     const uint32_t thread = CP_SET_THREAD_BR | CP_THREAD_CONTROL_0_CONCURRENT_BIN_DISABLE; // CP_THREAD_CONTROL: BR, CONCURRENT_BIN_DISABLE
     stream.packet(CP_THREAD_CONTROL, &thread, 1);
+}
+
+void batchStart(pm4::Stream& stream) {
+    selectThread(stream);
     event(stream, a6xx::PC_CCU_INVALIDATE_COLOR);
     event(stream, a6xx::PC_CCU_INVALIDATE_DEPTH);
     const uint32_t unknown = 40; // tu6_init_hw(A7XX): UNK_40 (decimal 40)

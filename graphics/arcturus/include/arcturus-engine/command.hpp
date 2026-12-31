@@ -586,6 +586,7 @@ private:
         uint32_t ccuPitch = 0;
         uint32_t ccuFormat = 0;
     };
+    void beginSubmission();   // the first packets of a submission's own: before anything else is put into the stream
     bool ensureHwInit(std::string* why);
     uint64_t flushScratchAddress(std::string* why);
     bool emitFlush(uint32_t flags, std::string* why);
