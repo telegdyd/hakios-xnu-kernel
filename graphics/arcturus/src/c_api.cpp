@@ -503,6 +503,18 @@ arcturus_engine_buffer* arcturus_engine_buffer_new(arcturus_engine_device* d, ui
 
 arcturus_engine_buffer* arcturus_engine_buffer_new_as_is(arcturus_engine_device* d, uint64_t length) { return bufferOf(d, length, false); }
 
+arcturus_engine_buffer* arcturus_engine_buffer_new_part(arcturus_engine_buffer* of, uint64_t offset, uint64_t length) {
+    std::string why;
+    std::shared_ptr<Buffer> b = partOf(of->buffer, offset, length != 0 ? length : 1, &why);
+    if (b == nullptr) {
+        failed(why);
+        return nullptr;
+    }
+    auto* r = new arcturus_engine_buffer;
+    r->buffer = std::move(b);
+    return r;
+}
+
 arcturus_engine_buffer* arcturus_engine_buffer_new_iosurface(arcturus_engine_device* d, unsigned surfaceId) {
     std::string why;
     SurfaceInfo s;

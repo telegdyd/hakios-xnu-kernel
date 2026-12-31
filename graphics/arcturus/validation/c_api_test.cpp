@@ -683,6 +683,32 @@ TEST(c_api_textures_lie_in_one_memory_a_heaps_way) {
     arcturus_engine_close(d);
 }
 
+TEST(c_api_a_placement_heaps_resources_lie_where_they_are_put) {
+    arcturus_engine_device* d = arcturus_engine_open_fake();
+    arcturus_engine_buffer* heap = arcturus_engine_buffer_new_as_is(d, 1 << 20);
+    arcturus_engine_buffer* rows = arcturus_engine_buffer_new_part(heap, 8192, 64 * 32 * 4);
+    CHECK(rows != nullptr);
+    CHECK_EQ(arcturus_engine_buffer_gpu_address(rows), arcturus_engine_buffer_gpu_address(heap) + 8192);
+    CHECK_EQ(arcturus_engine_buffer_length(rows), 64u * 32 * 4);
+    // a texture in a part of the heap: what it is given lies at the part's place in the heap's memory
+    arcturus_engine_texture* t = arcturus_engine_texture_new_in(d, rows, 2, 70, 64, 32, 1, 1, 3);
+    CHECK(t != nullptr);
+    std::vector<uint32_t> in(64 * 32), out(64 * 32);
+    for (size_t i = 0; i < in.size(); i++) in[i] = uint32_t(i) * 0x01020304u;
+    CHECK_EQ(arcturus_engine_texture_replace(t, 0, 0, 64, 32, in.data(), 256), 0);
+    CHECK(memcmp(static_cast<uint8_t*>(arcturus_engine_buffer_contents(heap)) + 8192, in.data(), 256) == 0);
+    CHECK_EQ(arcturus_engine_texture_allocated_bytes(t), 64u * 32 * 4);
+    // the heap and the part let go of: the texture keeps the memory
+    arcturus_engine_buffer_free(rows);
+    CHECK(arcturus_engine_buffer_new_part(heap, 1 << 20, 256) == nullptr);
+    CHECK(std::string(arcturus_engine_error()).find("do not lie in a buffer") != std::string::npos);
+    arcturus_engine_buffer_free(heap);
+    CHECK_EQ(arcturus_engine_texture_read(t, 0, 0, 64, 32, out.data(), 256), 0);
+    CHECK(in == out);
+    arcturus_engine_texture_free(t);
+    arcturus_engine_close(d);
+}
+
 TEST(c_api_texture_dispatch) {
     std::vector<uint8_t> bc = readFile("out/host/kernels/tex_copy.bc");
     if (!arcturus_engine_has_compiler()) {

@@ -80,6 +80,10 @@ int arcturus_engine_has_compiler(void);
 arcturus_engine_buffer *arcturus_engine_buffer_new(arcturus_engine_device *device, uint64_t length);
 /* ... with whatever this program had in that memory before: a heap's */
 arcturus_engine_buffer *arcturus_engine_buffer_new_as_is(arcturus_engine_device *device, uint64_t length);
+/* LENGTH bytes of OF from OFFSET on, as a buffer of its own: what a placement heap makes. The memory is OF's and stays for as
+ * long as either lives; parts that overlap are ordered on the GPU as uses of one buffer are. NULL with the reason when they do
+ * not lie inside OF. */
+arcturus_engine_buffer *arcturus_engine_buffer_new_part(arcturus_engine_buffer *of, uint64_t offset, uint64_t length);
 /* -newBufferWithIOSurface: -- a buffer that is IOSurface SURFACE_ID's memory, every plane of it (the kernel's surface buffer,
  * as arcturus_engine_texture_new_iosurface has it). NULL with the reason. */
 arcturus_engine_buffer *arcturus_engine_buffer_new_iosurface(arcturus_engine_device *device, unsigned surface_id);

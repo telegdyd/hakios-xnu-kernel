@@ -215,6 +215,72 @@ TEST(copy_then_fill_in_one_buffer_keeps_order) {
     CHECK_EQ(p[2048], 0x00);
 }
 
+// a placement heap's resources: ranges of one memory, which may overlap
+TEST(parts_of_a_buffer_share_its_memory_and_its_order) {
+    Rig r;
+    std::string why;
+    auto whole = buffer(r, 1 << 16), from = buffer(r, 4096), to = buffer(r, 4096);
+    memset(whole->contents(), 0x11, 1 << 16);
+    memset(from->contents(), 0x5a, 4096);
+    auto a = partOf(whole, 0x1100, 4096, &why), b = partOf(whole, 0x1900, 4096, &why);
+    CHECK(a != nullptr && b != nullptr);
+    CHECK_EQ(a->gpuAddress(), whole->gpuAddress() + 0x1100);
+    CHECK(a->contents() == static_cast<uint8_t*>(whole->contents()) + 0x1100);
+    CHECK_EQ(a->length(), 4096u);
+    CHECK_EQ(a->mapped(), whole->mapped() - 0x1100);
+    CHECK(&a->bo() == &whole->bo());
+    // a part of a part, and an address inside one found as the whole buffer's
+    auto inner = partOf(b, 0x100, 16, &why);
+    CHECK_EQ(inner->gpuAddress(), whole->gpuAddress() + 0x1a00);
+    uint64_t offset = 0;
+    CHECK(bufferAt(inner->gpuAddress() + 4, &offset) == whole);
+    CHECK_EQ(offset, 0x1a04u);
+    // A written, then read through B where the two overlap, then B written over it: in that order on the GPU
+    auto cb = r.queue->commandBuffer();
+    CHECK(cb->copy(*from, 0, *a, 0, 4096));
+    CHECK(cb->copy(*b, 0, *to, 0, 4096));
+    CHECK(cb->fill(*b, 0, 4096, 0xee));
+    // (the parts go before the GPU is done, and the whole buffer with them: the command buffer has what it needs)
+    cb->keep(a);
+    cb->keep(b);
+    a.reset();
+    b.reset();
+    cb->commit();
+    cb->waitUntilCompleted();
+    CHECK(cb->status() == CommandBuffer::kCompleted);
+    auto* t = static_cast<uint8_t*>(to->contents());
+    CHECK_EQ(t[0], 0x5a);
+    CHECK_EQ(t[0x7ff], 0x5a);
+    CHECK_EQ(t[0x800], 0x11);
+    auto* w = static_cast<uint8_t*>(whole->contents());
+    CHECK_EQ(w[0x10ff], 0x11);
+    CHECK_EQ(w[0x1100], 0x5a);
+    CHECK_EQ(w[0x18ff], 0x5a);
+    CHECK_EQ(w[0x1900], 0xee);
+    CHECK_EQ(w[0x28ff], 0xee);
+    CHECK_EQ(w[0x2900], 0x11);
+    CHECK_EQ(r.fake->stats().faults, 0u);
+}
+
+TEST(a_part_keeps_the_memory_and_lies_inside_it) {
+    Rig r;
+    std::string why;
+    auto whole = buffer(r, 1 << 16);
+    const uint64_t before = r.gpu->allocatedBytes();
+    auto part = partOf(whole, 4096, 4096, &why);
+    CHECK_EQ(r.gpu->allocatedBytes(), before);   // (no memory of its own)
+    CHECK(partOf(whole, 1 << 16, 1, &why) == nullptr);
+    CHECK(partOf(whole, 1, 1 << 16, &why) == nullptr);
+    CHECK(partOf(whole, ~uint64_t(0), 2, &why) == nullptr);
+    CHECK(partOf(whole, 0, 0, &why) == nullptr);
+    CHECK(why.find("do not lie in a buffer of 65536 bytes") != std::string::npos);
+    whole.reset();
+    memset(part->contents(), 0x77, 4096);
+    CHECK_EQ(r.gpu->allocatedBytes(), before);
+    part.reset();
+    CHECK(r.gpu->allocatedBytes() < before);
+}
+
 TEST(unaligned_copies_go_through_the_2d_engine_byte_for_byte) {
     Rig r;
     auto a = buffer(r, 65536), b = buffer(r, 65536);

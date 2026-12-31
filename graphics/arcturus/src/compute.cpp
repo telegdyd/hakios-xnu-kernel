@@ -217,7 +217,7 @@ bool encodeAny(pm4::Stream& stream, const Kernel& k, const uint32_t groups[3], u
         }
         *address = b.buffer->gpuAddress() + b.offset;
         *bytes = b.buffer->length() - b.offset;
-        if (mapped != nullptr) *mapped = b.buffer->bo().size() - b.offset;
+        if (mapped != nullptr) *mapped = b.buffer->mapped() - b.offset;
         return true;
     };
     // the texture at Metal index I as the kernel's instructions address it: the kernel's shape (textures[I]) against the

@@ -554,6 +554,7 @@ _Static_assert(sizeof(struct MTLTargetDeviceArch) == 24 && __builtin_offsetof(st
 	arcturus_engine_buffer *_buffer;
 	ArcturusHeap *_madeFrom;            /* the heap whose budget it is counted in (retained), nil for the device's own */
 	_Atomic(NSUInteger) _heapBytes;     /* ... with so many bytes, 0 once they are given back */
+	NSUInteger _heapOffset;             /* where in a placement heap it lies */
 	BOOL _aliasable;
 	/* a no-copy buffer's own pages and the block Metal promises to call when the buffer goes (see
 	 * -newBufferWithBytesNoCopy:...) */
@@ -569,6 +570,7 @@ _Static_assert(sizeof(struct MTLTargetDeviceArch) == 24 && __builtin_offsetof(st
 - (void)hakiosSetDeallocator:(void (^)(void *, NSUInteger))deallocator bytes:(void *)bytes length:(NSUInteger)length;
 - (arcturus_engine_buffer *)hakiosBuffer;
 - (void)hakiosSetHeap:(ArcturusHeap *)heap bytes:(NSUInteger)bytes;
+- (void)hakiosSetHeap:(ArcturusHeap *)heap offset:(NSUInteger)offset;
 - (void *)contents;
 @end
 
@@ -590,7 +592,9 @@ static unsigned hm_gmem_told;                         /* how often /private/var/
 	ArcturusHeap *_madeFrom;            /* as a buffer's */
 	_Atomic(NSUInteger) _heapBytes;
 	NSUInteger _heapSize;               /* ... as many when it was made: what it says it has */
+	NSUInteger _heapOffset;             /* where in a placement heap it lies */
 	BOOL _heapLeft;                     /* it lies in memory that another of the heap's textures left (-hakiosLeave:) */
+	BOOL _placed;                       /* a placement heap's: no budget is counted, and it leaves its memory to nobody */
 	BOOL _aliasable;
 	MTLTextureUsage _usage;             /* what arcturus-engine was given: ShaderRead, ShaderWrite, or both */
 	MTLResourceOptions _askedOptions;   /* the descriptor's, for -unfilteredResourceOptions; what was GIVEN is shared memory */
@@ -629,6 +633,7 @@ static unsigned hm_gmem_told;                         /* how often /private/var/
 			  descriptor:(MTLTextureDescriptor *)descriptor usage:(MTLTextureUsage)usage;
 - (arcturus_engine_texture *)hakiosTexture;
 - (void)hakiosSetHeap:(ArcturusHeap *)heap bytes:(NSUInteger)bytes left:(BOOL)left;
+- (void)hakiosSetHeap:(ArcturusHeap *)heap bytes:(NSUInteger)bytes offset:(NSUInteger)offset;
 - (void)hakiosSetIOSurface:(IOSurfaceRef)surface plane:(NSUInteger)plane;
 - (void)hakiosShadow:(IOSurfaceRef)surface;
 - (BOOL)hakiosIsShadow;
@@ -988,11 +993,15 @@ hm_layout_rows(ArcturusTextureLayout *l, unsigned bw, unsigned bh, unsigned byte
  * What is given back must be counted: MPS keeps its heaps for its scratch memory, asks each in turn and makes one more when
  * all refuse. While the budget only grew, every heap was full for good, and Portrait's blur asked for 38,000 buffers a
  * second after two minutes instead of 3,400.
- * A placement heap (MTLHeapTypePlacement) is served the same way: a resource asked for at an offset is an allocation of
- * its own, checked only to fit the heap there, and nothing aliases -- more memory than Apple's, the same contents, since
- * aliasing is for reusing memory whose old contents nobody reads. CMCapture's FigMetalAllocator makes its textures so
- * (cameracaptured's preview and photographs): refused, it had no texture, and the camera's preview stayed black. */
+ * A placement heap (MTLHeapTypePlacement) is memory: one allocation of its size, made with it, and a resource asked for at an
+ * offset lies there, over whatever else its maker has put there (MPSGraph's networks, CMCapture's FigMetalAllocator). What
+ * overlaps is ordered as uses of one buffer are, the memory being one (Buffer::bo). While each resource had memory of its own
+ * instead, one pass of Geekbench 7's background blur, 4 MB of heap to MPS, took 30 MB, and kept it for as long as the resource
+ * objects lived: they are autoreleased, the benchmark runs in one pool, and it ended out of memory after some 80 passes.
+ * A texture whose layout is not plain rows in given memory (a compressed, a 3D, a multisample one) still has its own, and so
+ * has every resource of a heap larger than the kernel's largest buffer. */
 #define HM_HEAP_LEFT    16
+#define HM_HEAP_TAIL    16384           /* past a placement heap's end: a surface around its last buffer is whole rows of a page (-_aneIOSurface) */
 @interface ArcturusHeap : NSObject <MTLHeap> {
 	id<MTLDevice> _device;
 	NSString *_label;
@@ -1002,6 +1011,7 @@ hm_layout_rows(ArcturusTextureLayout *l, unsigned bw, unsigned bh, unsigned byte
 	pthread_mutex_t _leaving;
 	arcturus_engine_buffer *_left[HM_HEAP_LEFT];
 	unsigned _leftCount;
+	arcturus_engine_buffer *_whole;     /* a placement heap's memory; NULL: another kind of heap, or one too large for a buffer */
 }
 - (instancetype)initWithDevice:(id)device descriptor:(MTLHeapDescriptor *)descriptor;
 - (void)hakiosGiveBack:(NSUInteger)bytes;
@@ -2065,12 +2075,30 @@ HM_REFUSES_OUT_LOUD
 		_device = [device retain];
 		_descriptor = [descriptor copy];
 		pthread_mutex_init(&_leaving, NULL);
+		if ([_descriptor type] == MTLHeapTypePlacement && [_descriptor size] != 0) {
+			const uint64_t size = [_descriptor size];
+
+			if (size <= [device maxBufferLength] - HM_HEAP_TAIL) {
+				_whole = arcturus_engine_buffer_new_as_is([(ArcturusDevice *)device hakiosDevice], size + HM_HEAP_TAIL);
+				if (_whole == NULL) {
+					/* (nil, as Metal answers for no memory: MPS asked again for ever for the resources of a
+					 * heap that had none to give) */
+					hm_print("refused: a placement heap of %llu bytes: %s\n", size, arcturus_engine_error());
+					[self release];
+					return nil;
+				}
+			} else {
+				HM_ONCE("a placement heap of %llu bytes, more than one buffer holds here: each of its resources has memory of "
+					"its own, and none aliases another\n", size);
+			}
+		}
 	}
 	return self;
 }
 - (void)dealloc
 {
 	for (unsigned i = 0; i < _leftCount; i++) arcturus_engine_buffer_free(_left[i]);
+	if (_whole != NULL) arcturus_engine_buffer_free(_whole);   /* (its resources keep the memory) */
 	pthread_mutex_destroy(&_leaving);
 	[_descriptor release];
 	[_label release];
@@ -2203,29 +2231,51 @@ HM_REFUSES_OUT_LOUD
 	[(ArcturusTexture *)texture hakiosSetHeap:self bytes:bytes left:used];
 	return texture;
 }
-/* a resource at an offset of a placement heap: its own allocation, refused (nil) only where it would not fit the heap there */
-- (id)hakiosPlaced:(id)resource offset:(NSUInteger)offset
+/* whether SIZE bytes at OFFSET lie in this placement heap; said when they do not (the resource is nil then) */
+- (BOOL)hakiosHolds:(NSUInteger)size at:(NSUInteger)offset
 {
-	NSUInteger size = resource != nil ? [(id<MTLResource>)resource allocatedSize] : 0;
-
-	if (resource == nil) return nil;
-	if ([_descriptor type] != MTLHeapTypePlacement || offset > [_descriptor size] || size > [_descriptor size] - offset) {
-		hm_print("refused: a resource of %lu bytes at offset %lu of a %s heap of %lu bytes; it returns nil\n", (unsigned long)size,
-			 (unsigned long)offset, [_descriptor type] == MTLHeapTypePlacement ? "placement" : "non-placement",
-			 (unsigned long)[_descriptor size]);
-		[resource release];
-		return nil;
-	}
-	HM_ONCE("a placement heap's resource: an allocation of its own, at no offset of a shared one (nothing aliases)\n");
-	return resource;
+	if ([_descriptor type] == MTLHeapTypePlacement && offset <= [_descriptor size] && size <= [_descriptor size] - offset) return YES;
+	hm_print("refused: a resource of %lu bytes at offset %lu of a %s heap of %lu bytes; it returns nil\n", (unsigned long)size,
+		 (unsigned long)offset, [_descriptor type] == MTLHeapTypePlacement ? "placement" : "non-placement",
+		 (unsigned long)[_descriptor size]);
+	return NO;
 }
 - (id)newBufferWithLength:(NSUInteger)length options:(MTLResourceOptions)options offset:(NSUInteger)offset
 {
-	return [self hakiosPlaced:[_device newBufferWithLength:length options:options] offset:offset];
+	arcturus_engine_buffer *memory;
+	ArcturusBuffer *buffer;
+
+	if (![self hakiosHolds:length at:offset]) return nil;
+	if (_whole == NULL) {
+		buffer = [_device newBufferWithLength:length options:options];
+	} else {
+		memory = arcturus_engine_buffer_new_part(_whole, offset, length);
+		buffer = memory == NULL ? nil : [[ArcturusBuffer alloc] initWithHakiosDevice:(ArcturusDevice *)_device memory:memory];
+	}
+	[buffer hakiosSetHeap:self offset:offset];
+	return buffer;
 }
 - (id)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor offset:(NSUInteger)offset
 {
-	return [self hakiosPlaced:[_device newTextureWithDescriptor:descriptor] offset:offset];
+	const MTLSizeAndAlign asked = [(ArcturusDevice *)_device heapTextureSizeAndAlignWithDescriptor:descriptor];
+	arcturus_engine_buffer *memory = NULL;
+	BOOL used = NO;
+	id texture;
+
+	if (![self hakiosHolds:asked.size at:offset]) return nil;
+	if (_whole != NULL && asked.size != 0 && offset % asked.align == 0) {
+		memory = arcturus_engine_buffer_new_part(_whole, offset, asked.size);
+	}
+	texture = [(ArcturusDevice *)_device hakiosTextureWithDescriptor:descriptor memory:memory used:&used];
+	if (memory != NULL) arcturus_engine_buffer_free(memory);   /* (a texture that lies in it keeps it) */
+	if (![texture isKindOfClass:[ArcturusTexture class]]) return texture;
+	if (!used && _whole != NULL) {
+		HM_ONCE("a placement heap's texture (type %lu, pixel format %lu, at offset %lu) has memory of its own: a compressed, 3D or "
+			"multisample layout, or an offset that is no multiple of %lu\n", (unsigned long)[descriptor textureType],
+			(unsigned long)[descriptor pixelFormat], (unsigned long)offset, (unsigned long)asked.align);
+	}
+	[(ArcturusTexture *)texture hakiosSetHeap:self bytes:asked.size offset:offset];
+	return texture;
 }
 /* acceleration structures belong to ray tracing, which this GPU's path does not have (the device has none either) */
 - (id)newAccelerationStructureWithSize:(NSUInteger)size { (void)size; return [self hakiosNoRayTracing]; }
@@ -6828,6 +6878,11 @@ HM_REFUSES_OUT_LOUD
 	_madeFrom = [heap retain];
 	atomic_store(&_heapBytes, bytes);
 }
+- (void)hakiosSetHeap:(ArcturusHeap *)heap offset:(NSUInteger)offset
+{
+	_madeFrom = [heap retain];
+	_heapOffset = offset;
+}
 
 - (void *)contents          { return arcturus_engine_buffer_contents(_buffer); }
 - (NSUInteger)length        { return (NSUInteger)arcturus_engine_buffer_length(_buffer); }
@@ -6879,7 +6934,7 @@ HM_REFUSES_OUT_LOUD
 - (MTLResourceOptions)resourceOptions       { return MTLResourceStorageModeShared | MTLResourceCPUCacheModeWriteCombined; }
 - (MTLHazardTrackingMode)hazardTrackingMode { return MTLHazardTrackingModeDefault; }
 - (id)heap                                  { return _madeFrom; }
-- (NSUInteger)heapOffset                    { return 0; }
+- (NSUInteger)heapOffset                    { return _heapOffset; }
 - (BOOL)isAliasable                         { return _aliasable; }
 /* its heap may give its bytes to the next one; its own memory stays its own (a texture's is passed on: -hakiosLeave:) */
 - (void)makeAliasable
@@ -7061,6 +7116,14 @@ HM_REFUSES_OUT_LOUD
 	_heapSize = bytes;
 	atomic_store(&_heapBytes, bytes);
 }
+/* a placement heap's, at OFFSET of it */
+- (void)hakiosSetHeap:(ArcturusHeap *)heap bytes:(NSUInteger)bytes offset:(NSUInteger)offset
+{
+	_madeFrom = [heap retain];
+	_heapSize = bytes;
+	_heapOffset = offset;
+	_placed = YES;
+}
 - (void)hakiosLeaveHeap
 {
 	arcturus_engine_buffer *memory = arcturus_engine_texture_memory(_texture);
@@ -7083,7 +7146,7 @@ HM_REFUSES_OUT_LOUD
 - (MTLResourceOptions)resourceOptions       { return MTLResourceStorageModeShared | MTLResourceCPUCacheModeWriteCombined; }
 - (MTLHazardTrackingMode)hazardTrackingMode { return MTLHazardTrackingModeDefault; }
 - (id)heap                                  { return _madeFrom; }   /* (Espresso makes aliasable only what names one) */
-- (NSUInteger)heapOffset                    { return 0; }
+- (NSUInteger)heapOffset                    { return _heapOffset; }
 - (BOOL)isAliasable                         { return _aliasable; }
 
 /* the layout's own bytes, every level and slice of it (the core's plan, which -heapTextureSizeAndAlignWithDescriptor:
@@ -7103,6 +7166,7 @@ HM_REFUSES_OUT_LOUD
 	}
 	if (_aliasable) return;
 	_aliasable = YES;
+	if (_placed) return;            /* (what lies over what is its maker's to say, by the offsets) */
 	[self hakiosLeaveHeap];
 	[_madeFrom hakiosGiveBack:atomic_exchange(&_heapBytes, 0)];
 }

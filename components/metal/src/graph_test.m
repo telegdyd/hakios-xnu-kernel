@@ -546,6 +546,116 @@ conv_wide(void)
 	});
 }
 
+/*
+ * What MPSGraph keeps its passing arrays in: a placement heap, whose resources lie at the offsets they are put at and
+ * share its bytes where those overlap. The number of bytes that are wrong.
+ */
+static double
+heap_shared(void)
+{
+	enum { K = 1024 };
+	MTLHeapDescriptor *hd = [MTLHeapDescriptor new];
+	__block double wrong = 0;
+
+	hd.type = MTLHeapTypePlacement;
+	hd.storageMode = MTLStorageModeShared;
+	hd.hazardTrackingMode = MTLHazardTrackingModeTracked;
+	hd.size = 1024 * K;
+	id<MTLHeap> heap = [gDevice newHeapWithDescriptor:hd];
+	id<MTLBuffer> a = [heap newBufferWithLength:64 * K options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeTracked offset:0];
+	id<MTLBuffer> b = [heap newBufferWithLength:64 * K options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeTracked offset:32 * K];
+	id<MTLBuffer> after = [heap newBufferWithLength:64 * K options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeTracked offset:512 * K];
+	id<MTLBuffer> back = [gDevice newBufferWithLength:64 * K options:MTLResourceStorageModeShared];
+	MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR32Float width:64 height:64 mipmapped:NO];
+
+	td.storageMode = MTLStorageModeShared;
+	td.hazardTrackingMode = MTLHazardTrackingModeTracked;
+	td.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+	const MTLSizeAndAlign needs = [gDevice heapTextureSizeAndAlignWithDescriptor:td];
+	const NSUInteger at = (256 * K + needs.align - 1) / needs.align * needs.align;
+	id<MTLTexture> t = [heap newTextureWithDescriptor:td offset:at];
+
+	if (a == nil || b == nil || after == nil || back == nil || t == nil || at + needs.size > 512 * K) {
+		return INFINITY;
+	}
+	if (a.heap != heap || b.heap != heap || t.heap != heap || b.heapOffset != 32 * K || t.heapOffset != at) {
+		printf("GRAPH heap_shared: a resource does not say where in its heap it lies\n");
+		return INFINITY;
+	}
+	if (b.gpuAddress != a.gpuAddress + 32 * K || (char *)b.contents != (char *)a.contents + 32 * K) {
+		printf("GRAPH heap_shared: two overlapping buffers do not share their bytes\n");
+		return INFINITY;
+	}
+	id<MTLCommandBuffer> c = [gQueue commandBuffer];
+	id<MTLBlitCommandEncoder> e = [c blitCommandEncoder];
+
+	/* (written one over the other, and the last one stands) */
+	[e fillBuffer:after range:NSMakeRange(0, 64 * K) value:0x44];
+	[e fillBuffer:b range:NSMakeRange(0, 64 * K) value:0x22];
+	[e fillBuffer:a range:NSMakeRange(0, 64 * K) value:0x11];
+	[e copyFromBuffer:b sourceOffset:0 toBuffer:back destinationOffset:0 size:64 * K];
+	/* (a texture beside them: what goes in comes out, and nothing around it changes) */
+	[e copyFromBuffer:b sourceOffset:0 sourceBytesPerRow:256 sourceBytesPerImage:16 * K sourceSize:MTLSizeMake(64, 64, 1)
+		toTexture:t destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+	[e copyFromTexture:t sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(64, 64, 1)
+		  toBuffer:a destinationOffset:0 destinationBytesPerRow:256 destinationBytesPerImage:16 * K];
+	[e endEncoding];
+	[c commit];
+	[c waitUntilCompleted];
+	void (^all)(id<MTLBuffer>, int, int, uint8_t) = ^(id<MTLBuffer> of, int from, int to, uint8_t want) {
+		for (int i = from; i < to; i++) {
+			wrong += ((const uint8_t *)of.contents)[i] != want;
+		}
+	};
+	all(a, 0, 64 * K, 0x11);
+	all(b, 0, 32 * K, 0x11);
+	all(b, 32 * K, 64 * K, 0x22);
+	all(back, 0, 32 * K, 0x11);
+	all(back, 32 * K, 64 * K, 0x22);
+	all(after, 0, 64 * K, 0x44);
+	return c.status == MTLCommandBufferStatusCompleted ? wrong : INFINITY;
+}
+
+/*
+ * ... and it costs its own size, however much is put into it and for however long its resources live: 24 heaps of 4 MB with
+ * eight buffers of 2 MB over one another in each, as MPSGraph makes them for one run of a network after another. The MB
+ * more than the heaps' own while everything lives, or what is left once all of it is gone.
+ */
+static double
+heap_memory(void)
+{
+	enum { HEAPS = 24, BUFFERS = 8, M = 1024 * 1024 };
+	const NSUInteger before = gDevice.currentAllocatedSize;
+	NSUInteger full = 0;
+
+	@autoreleasepool {
+		NSMutableArray *live = [NSMutableArray array];
+		MTLHeapDescriptor *hd = [MTLHeapDescriptor new];
+
+		hd.type = MTLHeapTypePlacement;
+		hd.storageMode = MTLStorageModeShared;
+		hd.size = 4 * M;
+		for (int i = 0; i < HEAPS; i++) {
+			id<MTLHeap> heap = [gDevice newHeapWithDescriptor:hd];
+
+			for (int k = 0; k < BUFFERS; k++) {
+				id<MTLBuffer> b = [heap newBufferWithLength:2 * M options:MTLResourceStorageModeShared offset:(NSUInteger)k * M / 4];
+
+				if (b == nil) {
+					return INFINITY;
+				}
+				((uint8_t *)b.contents)[k] = 1;
+				[live addObject:b];   /* (the heap itself lives by them) */
+			}
+		}
+		full = gDevice.currentAllocatedSize;
+	}
+	const NSUInteger after = gDevice.currentAllocatedSize;
+	const double more = ((double)full - (double)before) / M - 4 * HEAPS, left = ((double)after - (double)before) / M;
+
+	return fmax(0, fmax(more, left));
+}
+
 static const struct {
 	const char *name;
 	double (*run)(void);
@@ -568,6 +678,8 @@ static const struct {
 	{ "conv_depthwise", conv_depthwise, 1e-5 },
 	{ "conv_wide", conv_wide, 1e-4 },
 	{ "net", net, 1e-4 },
+	{ "heap_shared", heap_shared, 0 },
+	{ "heap_memory", heap_memory, 4 },
 };
 
 int

@@ -91,6 +91,15 @@ std::shared_ptr<Buffer> newZeroedBuffer(Gpu& gpu, uint64_t length, std::string* 
     return madeBuffer(gpu, length, why, minBacking, true);
 }
 
+std::shared_ptr<Buffer> partOf(std::shared_ptr<Buffer> of, uint64_t offset, uint64_t length, std::string* why) {
+    if (of == nullptr || length == 0 || offset > of->length() || length > of->length() - offset) {
+        *why = std::to_string(length) + " bytes at offset " + std::to_string(offset) + " do not lie in a buffer of " +
+               std::to_string(of != nullptr ? of->length() : 0) + " bytes";
+        return nullptr;
+    }
+    return std::make_shared<Buffer>(std::move(of), offset, length);
+}
+
 namespace {
 // One slab is 32 draw tables. Pieces are cut at 256 bytes, which is more than anything in them wants (128 for a
 // program's preload and the border colour, 64 for a texture descriptor), and a piece of a page or more starts on a

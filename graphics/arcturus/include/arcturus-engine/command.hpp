@@ -59,7 +59,12 @@ inline bool reopenGmemFloor() { return gReopenGmemFloor.load(std::memory_order_r
 // a buffer a program sees: a GEM object with its length (MTLBuffer's -length may be less than the object's size)
 class Buffer {
 public:
-    Buffer(std::unique_ptr<Bo> bo, uint64_t length) : bo_(std::move(bo)), length_(length) {}
+    Buffer(std::unique_ptr<Bo> bo, uint64_t length) : bo_(std::move(bo)), memory_(bo_.get()), length_(length) {}
+    // LENGTH bytes of OF from OFFSET on, inside it (partOf checks): a placement heap's resource. The memory is OF's, which
+    // lives as long as its parts, and so is the Bo: what the GPU's order and its caches are kept by, so that parts which
+    // overlap are ordered as uses of one buffer are.
+    Buffer(std::shared_ptr<Buffer> of, uint64_t offset, uint64_t length)
+        : of_(std::move(of)), memory_(of_->memory_), at_(of_->at_ + offset), length_(length) {}
     ~Buffer() {
         bo_.reset();   // (the pages the GPU's no more, before their owner hears of it)
         if (gone_) gone_();
@@ -67,10 +72,12 @@ public:
     // called as the last user lets go: a caller's own memory (hostBuffer) is its to free again
     void setGone(std::function<void()> gone) { gone_ = std::move(gone); }
     uint64_t length() const { return length_; }
-    void* contents() const { return bo_->cpu(); }
-    uint64_t gpuAddress() const { return bo_->gpuAddress(); }
-    const Bo& bo() const { return *bo_; }
-    Bo& bo() { return *bo_; }
+    void* contents() const { return memory_->cpu() != nullptr ? static_cast<uint8_t*>(memory_->cpu()) + at_ : nullptr; }
+    uint64_t gpuAddress() const { return memory_->gpuAddress() + at_; }
+    const Bo& bo() const { return *memory_; }
+    Bo& bo() { return *memory_; }
+    // the bytes from its start to the end of the memory it lies in: what the GPU can read there without a fault
+    uint64_t mapped() const { return memory_->size() - at_; }
     // GPU-only memory (Metal's private or memoryless storage: no processor reads or writes it, setGpuOnly) whose last
     // writer left its contents undefined -- a pass in tiles that did not store it (DontCare, or a multisample attachment
     // only resolved) -- so that a Load from it can load nothing: Metal leaves such contents undefined, and Maps' 4x
@@ -82,7 +89,10 @@ public:
     bool discarded() const { return discarded_.load(std::memory_order_relaxed); }
 
 private:
-    std::unique_ptr<Bo> bo_;
+    std::unique_ptr<Bo> bo_;        // its own memory, nullptr for a part of another
+    std::shared_ptr<Buffer> of_;    // ...and that other
+    Bo* memory_;                    // the one it lies in, from byte AT_ on
+    uint64_t at_ = 0;
     uint64_t length_;
     std::atomic<bool> gpuOnly_{false};
     mutable std::atomic<bool> discarded_{false};
@@ -97,9 +107,13 @@ std::shared_ptr<Buffer> hostBuffer(Gpu& gpu, void* address, uint64_t length, std
 std::shared_ptr<Buffer> newBuffer(Gpu& gpu, uint64_t length, std::string* why, uint64_t minBacking = 0);
 // a buffer's memory: all 0, as Metal's -newBufferWithLength: gives it and as the kernel's new memory is
 std::shared_ptr<Buffer> newZeroedBuffer(Gpu& gpu, uint64_t length, std::string* why, uint64_t minBacking = 0);
+// LENGTH bytes of OF from OFFSET on, as a buffer of its own (a placement heap's resource); nullptr with *why when they do
+// not lie inside it
+std::shared_ptr<Buffer> partOf(std::shared_ptr<Buffer> of, uint64_t offset, uint64_t length, std::string* why);
 // the live Buffer whose memory holds GPU address ADDRESS, and *OFFSET its offset in it; nullptr when none does. An
 // argument buffer names a buffer member by the address it was encoded with (setBuffer:offset:atIndex:, or the
-// gpuAddress an application writes itself), and this is how the draw finds the Buffer to bind and keep.
+// gpuAddress an application writes itself), and this is how the draw finds the Buffer to bind and keep. For an address in
+// a part of a buffer (partOf) it is the whole one, whose memory it is.
 std::shared_ptr<Buffer> bufferAt(uint64_t address, uint64_t* offset);
 // IOSurface SURFACE_ID's memory as a Buffer, *INFO what the kernel says of the surface. One Buffer per surface while it
 // lives: a second ask for the same surface gets the same Buffer (the kernel's handle for it is one), so that the
