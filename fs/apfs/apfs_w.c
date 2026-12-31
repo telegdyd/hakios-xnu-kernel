@@ -9,6 +9,13 @@
 #define NXSB(w)         ((struct apfs_nx_superblock *)(void *)(w)->nxsb)
 #define MAIN(w)         (&SM(w)->sm_dev[APFS_SD_MAIN])
 
+#ifndef MIN
+#define MIN(a, b) ((a) < (b) ? (a) : (b))
+#endif
+#ifndef MAX
+#define MAX(a, b) ((a) > (b) ? (a) : (b))
+#endif
+
 static int
 fail(struct apfs_w *w, int err, const char *why)
 {
@@ -313,6 +320,55 @@ fq_blocks(const struct apfs_wfq *q)
 	return n;
 }
 
+/* The records of a free queue's node, by the length of its table of contents (apfs_node.c: ghosts take a place too) */
+#define FQ_PER_NODE(w)  (((w)->bs - 56) / 28)
+/* ...and of a root, which has a btree_info besides */
+#define FQ_PER_ROOT(w)  (((w)->bs - 56 - 40 - 4 * FQ_PER_NODE(w)) / 24)
+
+/* The most records a free queue's tree of LIMIT nodes holds, as fq_build makes it: full leaves, index nodes, a root */
+static uint32_t
+fq_records(const struct apfs_w *w, uint32_t limit)
+{
+	if (limit < 3) {
+		return FQ_PER_ROOT(w);
+	}
+	for (uint32_t leaves = limit - 1;; leaves--) {
+		uint32_t nodes = leaves + 1, level = leaves;
+
+		while (level > FQ_PER_ROOT(w)) {
+			level = (level + FQ_PER_NODE(w) - 1) / FQ_PER_NODE(w);
+			nodes += level;
+		}
+		if (nodes <= limit) {
+			return leaves * FQ_PER_NODE(w);
+		}
+	}
+}
+
+/*
+ * What each queue may hold at a commit (w->room): its tree's node limit, and what the checkpoint rings have room for --
+ * the live checkpoint, this one, and as much again for what the ring's end wastes (apfs_w_commit checks for that).
+ */
+static void
+fq_rooms(struct apfs_w *w)
+{
+	const struct apfs_nx_superblock *nx = NXSB(w);
+	const uint32_t per_cpm = (w->bs - 40) / (uint32_t)sizeof(struct apfs_checkpoint_mapping);
+	int64_t sm = w->sm_size / w->bs, data = ((int64_t)nx->nx_xp_data_blocks - sm) / 3 - sm - 1,
+	    desc = ((int64_t)nx->nx_xp_desc_blocks / 2 - 1) * per_cpm - 2, nodes = MIN(data, desc);
+	int64_t limit[2];
+
+	for (int q = 0; q < 2; q++) {
+		limit[q] = SM(w)->sm_fq[q].sfq_tree_node_limit;
+		limit[q] = limit[q] == 0 ? 0xffff : limit[q];
+	}
+	limit[APFS_SFQ_IP] = MIN(limit[APFS_SFQ_IP], nodes / 2);
+	limit[APFS_SFQ_MAIN] = MIN(limit[APFS_SFQ_MAIN], nodes - limit[APFS_SFQ_IP]);
+	for (int q = 0; q < 2; q++) {
+		w->room[q] = fq_records(w, limit[q] < 1 ? 1 : (uint32_t)limit[q]);
+	}
+}
+
 /* The records of an ephemeral free-queue tree node (and of its children) into Q */
 static int fq_read_node(struct apfs_w *w, struct apfs_wfq *q, uint64_t oid, const uint8_t *cpm, uint32_t cpm_count, int depth);
 
@@ -468,6 +524,39 @@ bit_set(uint8_t *bm, uint64_t i, bool on)
 	}
 }
 
+/*
+ * What a change of chunk CHUNK adds to the internal pool's queue at the commit: a record for the old block of its bitmap
+ * (if it has one yet) and one for that of its chunk-info block, unless they are changed already.
+ */
+static uint32_t
+move_cost(struct apfs_w *w, uint64_t chunk)
+{
+	struct apfs_wcib *cib;
+	const struct apfs_chunk_info *ci = chunk_info(w, chunk, &cib);
+	const struct apfs_wblk *bm = ci != NULL ? w->chunk_bm[chunk] : NULL;
+
+	if (ci == NULL || (bm != NULL && bm->dirty)) {
+		return 0;
+	}
+	return (ci->ci_bitmap_addr != 0) + !cib->dirty;
+}
+
+/* Has the commit room for a change of chunk CHUNK? */
+static bool
+move_fits(struct apfs_w *w, uint64_t chunk)
+{
+	uint32_t cost = move_cost(w, chunk);
+
+	return cost == 0 || w->moves + cost <= w->room[APFS_SFQ_IP];
+}
+
+/* Can one transaction change every chunk there is? (A small volume's: nothing to watch.) */
+static bool
+moves_all_fit(const struct apfs_w *w)
+{
+	return w->chunk_count + w->cib_count <= w->room[APFS_SFQ_IP];
+}
+
 /* Blocks ADDR..+COUNT marked used (ON) or free in the main device's bitmaps, the counts kept */
 static int
 mark_main(struct apfs_w *w, uint64_t addr, uint64_t count, bool on)
@@ -491,6 +580,7 @@ mark_main(struct apfs_w *w, uint64_t addr, uint64_t count, bool on)
 			return fail(w, EIO, on ? "a block allocated twice" : "a block freed twice");
 		}
 		bit_set(bm->data, a % bpc, on);
+		w->moves += move_cost(w, chunk);
 		bm->dirty = true;
 		ci->ci_free_count += on ? -1 : 1;
 		ci->ci_xid = w->xid;
@@ -538,10 +628,14 @@ sm64(struct apfs_w *w, uint32_t off)
 	return off + 8 <= w->sm_size ? (uint64_t *)(void *)(w->sm + off) : NULL;
 }
 
-/* The blocks the queue Q holds that the transaction about to begin may have again: back to their bitmap */
+/*
+ * The blocks the queue WHICH holds from transactions that are on the medium: back to their bitmap -- the main device's
+ * as far as this commit has room for the chunks they lie in, the rest kept for the next.
+ */
 static int
 fq_flush(struct apfs_w *w, int which)
 {
+	const uint32_t bpc = SM(w)->sm_blocks_per_chunk;
 	struct apfs_wfq *q = &w->fq[which];
 	uint32_t kept = 0;
 	int err;
@@ -561,8 +655,19 @@ fq_flush(struct apfs_w *w, int which)
 				}
 				bit_set(w->ipbm, a - (uint64_t)SM(w)->sm_ip_base, false);
 			}
-		} else if ((err = mark_main(w, e->paddr, e->count, false)) != 0) {
-			return err;
+			continue;
+		}
+		while (e->count != 0 && move_fits(w, e->paddr / bpc)) {
+			uint64_t n = MIN(e->count, bpc - e->paddr % bpc);
+
+			if ((err = mark_main(w, e->paddr, n, false)) != 0) {
+				return err;
+			}
+			e->paddr += n;
+			e->count -= n;
+		}
+		if (e->count != 0) {
+			q->ent[kept++] = *e;
 		}
 	}
 	q->count = kept;
@@ -752,11 +857,9 @@ apfs_w_open(struct apfs_w *w, const struct apfs_dev *dev)
 			}
 		}
 	}
-	/* what the queues hold from before this transaction: free again */
-	if ((err = fq_flush(w, APFS_SFQ_IP)) != 0 || (err = fq_flush(w, APFS_SFQ_MAIN)) != 0) {
-		goto out;
-	}
-	err = 0;
+	fq_rooms(w);
+	/* what the internal pool's queue holds from before this transaction: free again (the main one's: at the commit) */
+	err = fq_flush(w, APFS_SFQ_IP);
 out:
 	if (w_cpm.map != NULL) {
 		apfs_free(w_cpm.map, (w_cpm.count + 1) * sizeof(*w_cpm.map));
@@ -874,8 +977,8 @@ apfs_w_alloc_run(struct apfs_w *w, uint64_t count, uint64_t *addr)
 		uint64_t from = k == 0 ? start_off : 0, to = k == w->chunk_count ? start_off + count : ~0ULL;
 		int64_t at;
 
-		if (ci == NULL || ci->ci_free_count < count) {
-			continue;
+		if (ci == NULL || ci->ci_free_count < count || !move_fits(w, c)) {
+			continue;       /* (the last: the commit could not hold it) */
 		}
 		if ((err = chunk_bitmap(w, c, &bm)) != 0) {
 			return err;
@@ -1140,8 +1243,11 @@ fq_build(struct apfs_w *w, int which, struct ephs *out)
 			goto out;
 		}
 	}
+	w->most[which] = MAX(w->most[which], q->count);
 	if (sfq->sfq_tree_node_limit != 0 && nodes > sfq->sfq_tree_node_limit) {
-		err = fail(w, ENOSPC, "a free queue past its node limit (a transaction too big: commit sooner)");
+		/* (never, if the caller goes by apfs_w_queues_full: apfs_w.h) */
+		err = fail(w, ENOSPC, which == APFS_SFQ_IP ? "the internal pool's free queue past its node limit" :
+		    "the main free queue past its node limit");
 		goto out;
 	}
 	sfq->sfq_count = fq_blocks(q);
@@ -1162,41 +1268,54 @@ out:
 	return err;
 }
 
-/* Nodes the free queues' trees would take now, and their limits: for a writer to commit before it is too late */
+/*
+ * The internal pool's queue: an eighth of its room kept for the operation in hand and for what the commit itself changes
+ * (allocations stop at the whole of it: move_fits). The main queue: half, so that an operation has a quarter to free in
+ * (apfs_w_may_free) and there is a quarter for the end of it and the trees' own blocks.
+ */
 bool
 apfs_w_queues_full(struct apfs_w *w)
 {
-	for (int q = 0; q < 2; q++) {
-		/*
-		 * The records a node holds, a root's, which has the least room: 16-byte keys, 8-byte values, 4 bytes of the
-		 * table of contents. The internal pool's blocks are freed one at a time: no values.
-		 */
-		const uint64_t per = (w->bs - 56 - 40) / (q == APFS_SFQ_IP ? 20 : 28);
-		uint64_t limit = SM(w)->sm_fq[q].sfq_tree_node_limit, extra, leaves;
+	const uint32_t pool = w->room[APFS_SFQ_IP];
 
-		if (limit == 0) {
+	return (!moves_all_fit(w) && w->moves > pool - pool / 8) || w->fq[APFS_SFQ_MAIN].count > w->room[APFS_SFQ_MAIN] / 2;
+}
+
+bool
+apfs_w_may_free(struct apfs_w *w)
+{
+	return w->fq[APFS_SFQ_MAIN].count < w->room[APFS_SFQ_MAIN] / 4 * 3;
+}
+
+uint64_t
+apfs_w_held(struct apfs_w *w)
+{
+	return fq_blocks(&w->fq[APFS_SFQ_MAIN]);
+}
+
+uint64_t
+apfs_w_reach(struct apfs_w *w)
+{
+	const uint32_t pool = w->room[APFS_SFQ_IP], bpc = SM(w)->sm_blocks_per_chunk;
+	uint32_t moves = w->moves;
+	uint64_t blocks = 0;
+
+	if (moves_all_fit(w)) {
+		return apfs_w_space(w);
+	}
+	/* (in the order apfs_w_alloc_run goes) */
+	for (uint64_t k = 0; k < w->chunk_count; k++) {
+		uint64_t c = (w->hint / bpc + k) % w->chunk_count;
+		uint32_t cost = move_cost(w, c);
+		const struct apfs_chunk_info *ci = chunk_info(w, c, NULL);
+
+		if (ci == NULL || ci->ci_free_count == 0 || (cost != 0 && moves + cost > pool - pool / 8)) {
 			continue;
 		}
-		/*
-		 * What the commit adds itself: the internal pool's queue a block for every chunk bitmap and chunk-info
-		 * block it moves -- those changed so far, and a margin for the next operation's; the main queue the old
-		 * blocks of what is written anew (a margin). The main queue's tree is kept to half its limit.
-		 */
-		extra = q == APFS_SFQ_IP ? 16 : 512;
-		if (q == APFS_SFQ_IP) {
-			for (uint64_t c = 0; c < w->chunk_count; c++) {
-				extra += w->chunk_bm[c] != NULL && w->chunk_bm[c]->dirty;
-			}
-			for (uint32_t c = 0; c < w->cib_count; c++) {
-				extra += w->cib[c].dirty;
-			}
-		}
-		leaves = (w->fq[q].count + extra + per - 1) / per;
-		if (leaves + (leaves > 1) > (q == APFS_SFQ_IP ? limit : (limit + 1) / 2)) {
-			return true;
-		}
+		moves += cost;
+		blocks += ci->ci_free_count;
 	}
-	return false;
+	return blocks;
 }
 
 static int
@@ -1346,6 +1465,10 @@ apfs_w_commit(struct apfs_w *w)
 
 	memset(&el, 0, sizeof(el));
 
+	/* what transactions on the medium by now freed: back to the bitmaps, those of the main device with this commit */
+	if ((err = fq_flush(w, APFS_SFQ_IP)) != 0 || (err = fq_flush(w, APFS_SFQ_MAIN)) != 0) {
+		return err;
+	}
 	/* 1. the chunk bitmaps changed: each to a new block of the internal pool, the old one to its free queue */
 	for (uint64_t c = 0; c < w->chunk_count; c++) {
 		struct apfs_wblk *bm = w->chunk_bm[c];
@@ -1396,6 +1519,7 @@ apfs_w_commit(struct apfs_w *w)
 		}
 		cib->dirty = false;
 	}
+	w->moves = 0;
 	/* 3. the internal pool's bitmap, block by block, into the ring slot after the last (the old slot freed) */
 	for (uint32_t i = 0; i < sm->sm_ip_bm_size_in_blocks; i++) {
 		uint16_t *slot = sm16(w, sm->sm_ip_bitmap_offset + 2 * i);
@@ -1570,9 +1694,6 @@ apfs_w_commit(struct apfs_w *w)
 	}
 	w->allocated = w->freed = 0;
 	err = 0;
-	if (fq_flush(w, APFS_SFQ_IP) != 0 || fq_flush(w, APFS_SFQ_MAIN) != 0) {
-		err = EIO;
-	}
 out:
 	for (uint32_t e = 0; e < el.n; e++) {
 		if (el.e[e].subtype == APFS_OBJECT_TYPE_SPACEMAN_FREE_QUEUE) {

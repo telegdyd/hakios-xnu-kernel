@@ -15,6 +15,14 @@
  *                               files removed while "open" (orphans) and purged later; the contents and attributes
  *                               read back through the writer's own reading at the end, then IMAGE.census and
  *                               IMAGE.xattrs as for ops
+ *   apfs-wtest frees IMAGE FILES RUNS [HOW]  FILES files of RUNS runs of one block each, the runs spread over every chunk of
+ *                               the container; then all of them removed while "open" and purged, the transactions
+ *                               deferred and committed by the kernel's rule (apfs_rw.c): when the queues are full, or an
+ *                               operation says EAGAIN. Every commit must go through, and every block come back. HOW:
+ *                               "truncate": cut to a third first, what is left where it was; "stop": it ends after the
+ *                               first purge that wanted a commit (the image then is a crash's: purge IMAGE goes on);
+ *                               "allocate": the second file's runs on are made in one transaction, which nobody commits
+ *                               in time
  *   apfs-wtest repack IMAGE     every B-tree node of the image taken apart and put together again
  *                               (apfs_enode_load / apfs_enode_store), its checksum made anew, written back in place:
  *                               apfsck must find the image as sound as before
@@ -855,6 +863,7 @@ cmd_ops2(const char *path, int n, uint32_t seed, int per)
 	static struct apfs_w w;
 	static struct apfs_wvol v;
 	int err, op = 0, counter = 0;
+	bool scatter;
 
 	rng = seed ? seed : 1;
 	memset(I2, 0, sizeof(I2));
@@ -865,6 +874,8 @@ cmd_ops2(const char *path, int n, uint32_t seed, int per)
 		return 1;
 	}
 	apfs_w_set_deferred(&w, getenv("APFS_WTEST_DEFER") != NULL);
+	/* (APFS_WTEST_SCATTER: what each operation allocates lies anywhere in the container, not after the last one's) */
+	scatter = getenv("APFS_WTEST_SCATTER") != NULL;
 	while (op < n) {
 		if ((err = apfs_wvol_open(&w, 0, &v)) != 0) {
 			fprintf(stderr, "apfs_wvol_open: %d (%s)\n", err, w.why ? w.why : "");
@@ -876,6 +887,9 @@ cmd_ops2(const char *path, int n, uint32_t seed, int per)
 
 			v.now = 1764400000ull * 1000000000ull + (uint64_t)op * 1000;
 			snprintf(name, sizeof(name), "n%05d", counter++);
+			if (scatter) {
+				w.hint = (uint64_t)rnd() * rnd() % w.block_count;
+			}
 			if (what < 10) {                                        /* mkdir */
 				int d = dir_pick(), i = i2_new(), nm = n2_new();
 
@@ -1324,7 +1338,190 @@ cmd_ops2(const char *path, int n, uint32_t seed, int per)
 	return 0;
 }
 
-static struct apfs_wvol purge_v;
+/* ---- the kernel's transactions (apfs_rw.c): deferred, committed when the queues are full ---- */
+
+static struct apfs_w kw;
+static struct apfs_wvol kv;
+static int kcommits;
+
+static int
+k_commit(void)
+{
+	struct apfs_wiolist *l;
+	int err;
+
+	if ((err = apfs_wvol_flush(&kv)) != 0 || (err = apfs_w_commit(&kw)) != 0) {
+		fprintf(stderr, "commit %d: %d (%s)\n", kcommits, err, kw.why ? kw.why : "");
+		return err;
+	}
+	kcommits++;
+	apfs_wvol_close(&kv);
+	if ((err = apfs_wvol_open(&kw, 0, &kv)) != 0) {
+		return err;
+	}
+	l = apfs_w_take_io(&kw);
+	err = apfs_w_io_write(&kw.dev, kw.bs, l);
+	apfs_w_io_done(&kw, l, err);
+	apfs_w_trim(&kw, 16384);
+	kv.now = 1764400000ull * 1000000000ull + (uint64_t)kcommits;
+	return err;
+}
+
+/* (rw_room: a commit of what is there, and more of them while what was freed before is still in the queues) */
+static int
+k_room(void)
+{
+	int err = 0;
+
+	for (int k = 0; k < 3 && err == 0 && apfs_w_queues_full(&kw); k++) {
+		err = k_commit();
+	}
+	return err;
+}
+
+static int
+k_purge(uint64_t id)
+{
+	int err;
+
+	while ((err = k_room()) == 0 && (err = apfs_fs_purge(&kv, id)) == EAGAIN) {
+	}
+	return err;
+}
+
+static int
+k_open(const char *path)
+{
+	int err;
+
+	kcommits = 0;
+	if (open_w(path, &kw) != 0) {
+		return 1;
+	}
+	apfs_w_set_deferred(&kw, true);
+	if ((err = apfs_wvol_open(&kw, 0, &kv)) != 0) {
+		fprintf(stderr, "apfs_wvol_open: %d (%s)\n", err, kw.why ? kw.why : "");
+		return 1;
+	}
+	kv.now = 1764400000ull * 1000000000ull;
+	return 0;
+}
+
+#define K(e) do { \
+	if ((err = (e)) != 0) { \
+		fprintf(stderr, "frees: line %d: %d (%s)\n", __LINE__, err, kw.why ? kw.why : ""); \
+		return 1; \
+	} \
+} while (0)
+
+static int
+cmd_frees(const char *path, uint32_t files, uint32_t runs, const char *how)
+{
+	const bool cut = strcmp(how, "truncate") == 0, stop = strcmp(how, "stop") == 0, burst = strcmp(how, "allocate") == 0;
+	uint64_t *id = calloc(files, sizeof(*id)), *at = calloc((size_t)files * runs, sizeof(*at)), space, back;
+	uint32_t bpc, left = runs, made;
+	bool orphaned;
+	int err;
+
+	if (id == NULL || at == NULL || k_open(path) != 0) {
+		return 1;
+	}
+	bpc = ((struct apfs_spaceman_phys *)(void *)kw.sm)->sm_blocks_per_chunk;
+	K(k_commit());
+	K(k_commit());
+	space = apfs_w_space(&kw);
+	/* each run in the chunk after the last one's, and never right after another: runs that cannot be put together */
+	for (uint32_t f = 0, g = 0; f < files; f++) {
+		char name[40];
+
+		snprintf(name, sizeof(name), "frees-%05u", f);
+		K(apfs_fs_create(&kv, APFS_ROOT_DIR_INO_NUM, name, 0644, &id[f]));
+		K(apfs_fs_grow(&kv, id[f], (uint64_t)runs * BS));
+		for (uint32_t r = 0; r < runs; r++, g++) {
+			uint64_t chunk = g % kw.chunk_count, got;
+
+			kw.hint = chunk * bpc + (kw.chunk_count > 8 ? 4096 : 512) + 2 * (g / kw.chunk_count);
+			K(apfs_fs_map(&kv, id[f], r, 1, true, &at[(size_t)f * runs + r], &got));
+			/* (few in a transaction: it is what goes that is tried -- unless HOW says, once every chunk has a bitmap) */
+			if ((!burst || f == 0) && g % 32 == 31) {
+				K(k_commit());
+			}
+		}
+	}
+	K(k_commit());
+	K(k_commit());
+	made = kcommits;
+	if (cut) {
+		left = runs / 3;
+		for (uint32_t f = 0; f < files; f++) {
+			struct apfs_fs_inode st;
+
+			do {
+				K(k_room());
+			} while ((err = apfs_fs_truncate(&kv, id[f], (uint64_t)left * BS)) == EAGAIN);
+			K(err);
+			K(apfs_fs_stat(&kv, id[f], &st));
+			if (st.size != (uint64_t)left * BS || st.alloced != st.size) {
+				fprintf(stderr, "frees: a file cut to %u blocks says %llu bytes, %llu allocated\n", left,
+				    (unsigned long long)st.size, (unsigned long long)st.alloced);
+				return 1;
+			}
+		}
+	}
+	for (uint32_t f = 0; f < files; f++) {
+		for (uint32_t r = 0; r < left; r++) {
+			uint64_t p, got;
+
+			K(apfs_fs_map(&kv, id[f], r, 1, false, &p, &got));
+			if (p != at[(size_t)f * runs + r]) {
+				fprintf(stderr, "frees: file %u block %u is not where it was put\n", f, r);
+				return 1;
+			}
+		}
+	}
+	for (uint32_t f = 0; f < files; f++) {
+		char name[40];
+
+		snprintf(name, sizeof(name), "frees-%05u", f);
+		K(k_room());
+		K(apfs_fs_remove(&kv, APFS_ROOT_DIR_INO_NUM, name, strlen(name), true, &orphaned));
+		if (stop) {
+			if ((err = apfs_fs_purge(&kv, id[f])) == EAGAIN) {
+				K(k_commit());
+				printf("frees: stopped in the middle of a purge\n");
+				apfs_wvol_close(&kv);
+				apfs_w_close(&kw);
+				close(fd_dev);
+				return 0;
+			}
+			K(err);
+		} else {
+			K(k_purge(id[f]));
+		}
+	}
+	if (stop) {
+		fprintf(stderr, "frees: no purge wanted a commit\n");
+		return 1;
+	}
+	/* what a phone does next: a small change a second, and what was freed comes back */
+	for (int k = 0; k < 12; k++) {
+		K(k_commit());
+	}
+	back = apfs_w_space(&kw);
+	printf("frees: %u files of %u runs, %u commits to make them, %d to remove them; free blocks %llu, then %llu\n", files, runs,
+	    made, kcommits - (int)made, (unsigned long long)space, (unsigned long long)back);
+	/* (the trees keep some nodes more than they had) */
+	if (back + 64 < space) {
+		fprintf(stderr, "frees: %llu blocks did not come back\n", (unsigned long long)(space - back));
+		return 1;
+	}
+	apfs_wvol_close(&kv);
+	apfs_w_close(&kw);
+	close(fd_dev);
+	free(id);
+	free(at);
+	return 0;
+}
 
 static int
 purge_cb(void *ctx, uint64_t id)
@@ -1332,28 +1529,26 @@ purge_cb(void *ctx, uint64_t id)
 	int *count = ctx;
 
 	(*count)++;
-	return apfs_fs_purge(&purge_v, id);
+	return k_purge(id);
 }
 
 /* What a mount after a crash does: the orphans purged */
 static int
 cmd_purge(const char *path)
 {
-	static struct apfs_w w;
 	int err, count = 0;
 
-	if (open_w(path, &w) != 0 || (err = apfs_wvol_open(&w, 0, &purge_v)) != 0) {
+	if (k_open(path) != 0) {
 		return 1;
 	}
-	if ((err = apfs_fs_orphans(&purge_v, purge_cb, &count)) != 0 || (err = apfs_wvol_flush(&purge_v)) != 0 ||
-	    (err = apfs_w_commit(&w)) != 0) {
-		fprintf(stderr, "purge: %d (%s)\n", err, w.why ? w.why : "");
+	if ((err = apfs_fs_orphans(&kv, purge_cb, &count)) != 0 || (err = k_commit()) != 0) {
+		fprintf(stderr, "purge: %d (%s)\n", err, kw.why ? kw.why : "");
 		return 1;
 	}
-	apfs_wvol_close(&purge_v);
-	apfs_w_close(&w);
+	apfs_wvol_close(&kv);
+	apfs_w_close(&kw);
 	close(fd_dev);
-	printf("purge: %d orphans\n", count);
+	printf("purge: %d orphans, %d commits\n", count, kcommits);
 	return 0;
 }
 
@@ -1362,6 +1557,9 @@ main(int argc, char **argv)
 {
 	if (argc >= 3 && strcmp(argv[1], "purge") == 0) {
 		return cmd_purge(argv[2]);
+	}
+	if (argc >= 5 && strcmp(argv[1], "frees") == 0) {
+		return cmd_frees(argv[2], (uint32_t)atoi(argv[3]), (uint32_t)atoi(argv[4]), argc > 5 ? argv[5] : "");
 	}
 	if (argc >= 5 && strcmp(argv[1], "ops2") == 0) {
 		return cmd_ops2(argv[2], atoi(argv[3]), (uint32_t)atoi(argv[4]), argc > 5 ? atoi(argv[5]) : 10);

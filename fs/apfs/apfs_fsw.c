@@ -1105,9 +1105,12 @@ stream_append(struct apfs_wvol *v, struct stream *s, uint64_t count)
 	return 0;
 }
 
-/* The stream cut to KEEP blocks: extents past it given back, the one across shortened */
+/*
+ * The stream cut to KEEP blocks, from its end on: extents past it given back, the one across shortened. STEPS: when the
+ * transaction can take no more frees it stops between two extents, the stream whole and as long as it then is: EAGAIN.
+ */
 static int
-stream_shrink(struct apfs_wvol *v, struct stream *s, uint64_t keep)
+stream_shrink(struct apfs_wvol *v, struct stream *s, uint64_t keep, bool steps)
 {
 	uint32_t bs = v->w->bs;
 	struct extents ex;
@@ -1119,12 +1122,18 @@ stream_shrink(struct apfs_wvol *v, struct stream *s, uint64_t keep)
 	if ((err = extents_read(v, s->id, &ex)) != 0) {
 		return err;
 	}
-	for (uint32_t k = 0; k < ex.n && err == 0; k++) {
+	for (uint32_t k = ex.n; k-- > 0 && err == 0;) {
 		struct extent *e = &ex.e[k];
 		uint64_t first = e->logical / bs, blocks = e->length / bs;
 
 		if (first + blocks <= keep) {
-			continue;
+			break;
+		}
+		if (steps && k + 1 < ex.n && !apfs_w_may_free(v->w)) {
+			/* (one at least is gone: each call gets further) */
+			keep = first + blocks;
+			err = EAGAIN;
+			break;
 		}
 		if (first >= keep) {
 			if ((err = ext_del(v, s->id, e->logical)) == 0 && e->phys != 0 && (err = ref_del(v, e->phys)) == 0) {
@@ -1146,7 +1155,7 @@ stream_shrink(struct apfs_wvol *v, struct stream *s, uint64_t keep)
 		}
 	}
 	extents_free(&ex);
-	if (err == 0) {
+	if (err == 0 || err == EAGAIN) {
 		s->ds->alloced_size = keep * bs;
 		if (keep == 0 && s->dsid) {
 			err = dsid_put(v, s->id, false);
@@ -1290,6 +1299,7 @@ static int
 resize(struct apfs_wvol *v, uint64_t id, uint64_t size, bool shrink, bool touch_always)
 {
 	uint32_t bs = v->w->bs;
+	bool again = false;
 	struct stream s;
 	struct ino i;
 	int err;
@@ -1307,9 +1317,13 @@ resize(struct apfs_wvol *v, uint64_t id, uint64_t size, bool shrink, bool touch_
 	} else if (size < i.ds.size && shrink) {
 		uint64_t keep = (size + bs - 1) / bs;
 
-		err = stream_shrink(v, &s, keep);
+		if ((err = stream_shrink(v, &s, keep, true)) == EAGAIN) {
+			again = true;           /* (as short as it got) */
+			size = MIN(i.ds.size, i.ds.alloced_size);
+			err = 0;
+		}
 		/* the last block's bytes past the end: zeroes, for a later growth to find */
-		if (err == 0 && size % bs != 0) {
+		if (err == 0 && !again && size % bs != 0) {
 			struct extent e;
 
 			if (extent_at(v, s.id, size, &e) == 0 && e.phys != 0) {
@@ -1333,6 +1347,9 @@ resize(struct apfs_wvol *v, uint64_t id, uint64_t size, bool shrink, bool touch_
 		i.has_ds = i.ds.size != 0 || i.ds.alloced_size != 0;
 		touch(v, &i, true);
 		err = ino_store(v, &i);
+	}
+	if (err == 0 && again) {
+		err = EAGAIN;
 	}
 out:
 	ino_free(v, &i);
@@ -1546,7 +1563,7 @@ xstream_free(struct apfs_wvol *v, struct apfs_j_xattr_dstream *xd)
 {
 	struct stream s = { xd->xattr_obj_id, &xd->dstream, NULL, false };
 
-	return stream_shrink(v, &s, 0);
+	return stream_shrink(v, &s, 0, false);
 }
 
 static int
@@ -2220,7 +2237,7 @@ destroy(struct apfs_wvol *v, struct ino *i, bool counted)
 		struct stream s;
 
 		if ((err = file_stream(v, i, &s)) == 0) {
-			err = stream_shrink(v, &s, 0);
+			err = stream_shrink(v, &s, 0, false);
 		}
 	}
 	if (err == 0) {
@@ -2333,17 +2350,30 @@ apfs_fs_purge(struct apfs_wvol *v, uint64_t id)
 	char oname[32];
 	uint8_t key[DREC_KEY_MAX];
 	uint32_t klen;
+	struct drec d;
 	struct ino i;
 	int err;
 
 	orphan_name(id, oname, sizeof(oname));
 	klen = drec_key(v, APFS_PRIV_DIR_INO_NUM, oname, strlen(oname), key);
 	op_begin(v);
-	if ((err = apfs_bt_del(&v->fs, key, klen)) == 0 && (err = dir_count(v, APFS_PRIV_DIR_INO_NUM, -1)) == 0 &&
-	    (err = ino_load(v, id, &i)) == 0) {
-		err = destroy(v, &i, false);   /* (an orphan is in no count of the volume's) */
-		ino_free(v, &i);
+	if ((err = drec_get(v, key, klen, &d)) != 0 || (err = ino_load(v, id, &i)) != 0) {
+		return op_end(v, err);
 	}
+	/* its data first, in as many transactions as that takes: its name goes with the last of it */
+	if (S_TYPE(IV(&i)->mode) == S_REG && i.has_ds) {
+		struct stream s;
+
+		if ((err = file_stream(v, &i, &s)) == 0 && (err = stream_shrink(v, &s, 0, true)) == EAGAIN) {
+			i.ds.size = MIN(i.ds.size, i.ds.alloced_size);
+			err = ino_store(v, &i);
+			err = err == 0 ? EAGAIN : err;
+		}
+	}
+	if (err == 0 && (err = apfs_bt_del(&v->fs, key, klen)) == 0 && (err = dir_count(v, APFS_PRIV_DIR_INO_NUM, -1)) == 0) {
+		err = destroy(v, &i, false);   /* (an orphan is in no count of the volume's) */
+	}
+	ino_free(v, &i);
 	return op_end(v, err);
 }
 

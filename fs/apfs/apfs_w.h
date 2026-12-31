@@ -11,10 +11,21 @@
  * with the next xid: until that one block is down, the previous checkpoint is the live one and nothing of the new one
  * is reachable.
  *
- * Blocks freed are held in the free queues until the transaction after the one that freed them begins, when they go
- * back to the bitmaps (the Linux driver's rule, and enough for a single writer: only the last checkpoint is ever
- * mounted, and a block freed in transaction N is one checkpoint N-1 used, not N). So the free queues on disk hold one
- * transaction's frees at most.
+ * Blocks freed are held in the free queues until the transaction after the one that freed them is committed, when they go
+ * back to the bitmaps (enough for a single writer: only the last checkpoint is ever mounted, and a block freed in
+ * transaction N is one checkpoint N-1 used, not N).
+ *
+ * What a commit may hold is limited. A free queue's tree has a node limit, which the volume states and which is a function
+ * of its size (apfsck holds a volume to it), and the queues' nodes go into the checkpoint rings three commits' worth at a
+ * time. The main queue takes a record for every run freed. The internal pool's takes one for every chunk bitmap and
+ * chunk-info block changed, and on a large volume that limit is less than the chunks there are (406 chunks and 4
+ * chunk-info blocks on a 50 GB volume, 288 records): so
+ *   - blocks go back to the bitmaps only as far as the commit has room for the chunks they lie in; the rest of them stay
+ *     in the main queue for the commits after (a transaction that freed blocks all over the volume could not be
+ *     committed after otherwise, and no commit can be too early for that);
+ *   - an allocation takes no block of a chunk that the commit would have no room for;
+ *   - the caller commits when apfs_w_queues_full says so, before the next operation, and an operation that frees without
+ *     end does it in steps (apfs_w_may_free; apfs_fs_purge and _truncate, apfs_fsw.h).
  *
  * What the reader keeps (apfs_lib's caches) is not changed here: after a commit a mount reads the container again.
  * Plain C, no kernel: the host tool tests it (tools/apfs/apfs-wtest.c) and apfsck judges what it writes.
@@ -113,6 +124,9 @@ struct apfs_w {
 	struct apfs_wiolist *pending;
 	uint64_t             durable;
 	uint64_t          allocated, freed;     /* in this transaction, for the counts */
+	uint32_t          room[2];              /* the records each free queue's tree may hold at a commit (fq_rooms) */
+	uint32_t          moves;                /* records the commit will add to the internal pool's queue: see move_cost */
+	uint32_t          most[2];              /* the most records a commit has had in each queue, for the counts */
 	int64_t          *account;              /* when set: blocks allocated added to it, blocks freed taken off (a volume's) */
 	const char       *why;                  /* the last error's reason */
 };
@@ -149,8 +163,20 @@ void apfs_w_dirty(struct apfs_w *w, uint64_t addr);
 /* The object header's identifier, xid, type and subtype set; the checksum is made at the commit */
 void apfs_w_obj_init(uint8_t *blk, uint64_t oid, apfs_xid_t xid, uint32_t type, uint32_t subtype);
 
-/* Would the free queues grow past what their trees may hold, were the transaction to go on? (Commit now, then.) */
+/*
+ * Is the transaction near what the free queues' trees may hold? Commit before the next operation, then (and once more if
+ * it still is: a transaction's own frees leave the main queue at the commit after its own).
+ */
 bool apfs_w_queues_full(struct apfs_w *w);
+
+/* May an operation that has freed many runs free more in this transaction? (It stops where it can go on later, if not.) */
+bool apfs_w_may_free(struct apfs_w *w);
+
+/* Blocks freed and not free for allocation yet: the commits to come give them back */
+uint64_t apfs_w_held(struct apfs_w *w);
+
+/* The free blocks this transaction can still allocate: apfs_w_space, or less where the chunks they lie in are too many */
+uint64_t apfs_w_reach(struct apfs_w *w);
 
 /* Blocks free for allocation now (those freed in this transaction come back after the next commit) */
 uint64_t apfs_w_space(struct apfs_w *w);
@@ -161,7 +187,10 @@ uint64_t apfs_w_space(struct apfs_w *w);
  */
 void apfs_w_trim(struct apfs_w *w, uint64_t keep);
 
-/* The transaction written and made live; another begun (deferred: its writes left in w->pending) */
+/*
+ * The transaction written and made live; another begun (deferred: its writes left in w->pending, to be taken, written and
+ * said to be done before the next commit)
+ */
 int apfs_w_commit(struct apfs_w *w);
 
 /* Deferred commits on or off; a deferred commit's writes taken (NULL: none), written, and said to be done */

@@ -129,7 +129,10 @@ int apfs_fs_link(struct apfs_wvol *v, uint64_t id, uint64_t parent, const char *
 int apfs_fs_remove(struct apfs_wvol *v, uint64_t parent, const char *name, size_t len, bool keep, bool *orphaned);
 int apfs_fs_unlink(struct apfs_wvol *v, uint64_t parent, const char *name);
 
-/* An orphan removed for good (its data and attributes); and the orphans a crash left, to CB */
+/*
+ * An orphan removed for good (its data and attributes); and the orphans a crash left, to CB. EAGAIN: a file of so many runs
+ * of blocks that one transaction cannot free them all; it is shorter now, and an orphan still: commit, and call again.
+ */
 int apfs_fs_purge(struct apfs_wvol *v, uint64_t id);
 int apfs_fs_orphans(struct apfs_wvol *v, int (*cb)(void *ctx, uint64_t id), void *ctx);
 
@@ -152,7 +155,10 @@ int apfs_fs_rename(struct apfs_wvol *v, uint64_t sparent, const char *sname, siz
 int apfs_fs_map(struct apfs_wvol *v, uint64_t id, uint64_t lblk, uint64_t want, bool alloc, uint64_t *pblk,
     uint64_t *run);
 
-/* The length made SIZE: blocks past it given back, a hole after the old end (and the last block's tail zeroed) */
+/*
+ * The length made SIZE: blocks past it given back, a hole after the old end (and the last block's tail zeroed). EAGAIN: more
+ * runs of blocks than one transaction can free; the file is shorter, not yet as short: commit, and call again.
+ */
 int apfs_fs_truncate(struct apfs_wvol *v, uint64_t id, uint64_t size);
 
 /* The length made SIZE when it is more, nothing else */

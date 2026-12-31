@@ -13,7 +13,9 @@
  * the transaction has had changes for APFS_RW_COMMIT_AGE_MS, from fsync(2), F_FULLFSYNC and F_BARRIERFSYNC
  * (sqlite's and cfprefsd's way of saying "keep this", after every change they make), from sync(2), from the end of
  * a run (loader_return, apfs_rw_sync_all) and at unmount; and sooner when the transaction grows past what the free
- * queues or memory should hold. The flash's write cache is flushed before the superblock is written and after.
+ * queues or memory should hold: a commit too big for its queues cannot be made at all, so whatever frees or allocates
+ * blocks asks rw_room first (apfs_w.h says what the limits are). The flash's write cache is flushed before the superblock
+ * is written and after.
  *
  * The age is apfs.kext's (iOS 27.2, apfs_transaction_flusher): for a container on media that can go at any moment
  * (its IOMedia Removable or Ejectable) it wakes every second and flushes a transaction open longer than one; on an
@@ -429,36 +431,53 @@ rw_changed(struct apfs_rwmount *rm, int error, const char *what)
 static int rw_commit(struct apfs_rwmount *rm, bool push);
 static int rw_push_cb(vnode_t vp, void *arg);
 
+/* A commit in the middle of what holds the lock (exclusive): let go of meanwhile, held again after; changes or not */
+static int
+rw_commit_more(struct apfs_rwmount *rm)
+{
+	const char *site = rm->rm_hold_site;
+	int error;
+
+	rw_mark_dirty(rm);
+	rw_unlock(rm);
+	error = rw_commit(rm, false);
+	rw_lock_at(rm, site);
+	return error != 0 ? error : rm->rm_broken ? EROFS : 0;
+}
+
 /*
- * May an operation change the volume now, with BLOCKS of data besides? Called with the lock held exclusive, returns
- * with it so; when the transaction must be committed first (to give back what it freed, or because it has grown),
- * the lock is let go of meanwhile.
+ * Room in the transaction for another operation: called with the lock held exclusive, returns with it so; when the
+ * transaction has grown to what a commit can hold it is committed first, the lock let go of meanwhile. (More than once
+ * when it is the main queue that is full: what a transaction freed leaves it at the commit after its own.)
+ */
+static int
+rw_room(struct apfs_rwmount *rm)
+{
+	int error = rm->rm_broken ? EROFS : 0;
+
+	for (int k = 0; k < 3 && error == 0 && (apfs_w_queues_full(&rm->rm_w) || rm->rm_w.ndirty > 2 * APFS_RW_DIRTY_MAX); k++) {
+		error = rw_commit_more(rm);
+	}
+	return error;
+}
+
+/*
+ * May an operation change the volume now, with BLOCKS of data besides? As rw_room, and commits too while the space that
+ * is missing is in what was freed and has not come back yet.
  */
 static int
 rw_may_change(struct apfs_rwmount *rm, uint64_t blocks)
 {
-	if (rm->rm_broken) {
-		return EROFS;
-	}
-	if (apfs_w_space(&rm->rm_w) < APFS_RW_RESERVE + blocks || apfs_w_queues_full(&rm->rm_w) ||
-	    rm->rm_w.ndirty > 2 * APFS_RW_DIRTY_MAX) {
-		const char *site = rm->rm_hold_site;
-		int error;
+	const uint64_t need = APFS_RW_RESERVE + blocks;
+	int error = rw_room(rm);
 
-		rw_unlock(rm);
-		error = rw_commit(rm, false);
-		rw_lock_at(rm, site);
-		if (error != 0) {
-			return error;
-		}
-		if (rm->rm_broken) {
-			return EROFS;
-		}
-		if (apfs_w_space(&rm->rm_w) < APFS_RW_RESERVE + blocks) {
+	for (int k = 0; error == 0 && apfs_w_space(&rm->rm_w) < need; k++) {
+		if (k == 8 || apfs_w_space(&rm->rm_w) + apfs_w_held(&rm->rm_w) < need) {
 			return ENOSPC;
 		}
+		error = rw_commit_more(rm);
 	}
-	return 0;
+	return error;
 }
 
 /*
@@ -1154,8 +1173,27 @@ rw_clone_node(vnode_t svp, vnode_t dvp, struct componentname *cnp, struct vnode_
 	if ((error = rw_may_change(rm, 0)) != 0 || (error = apfs_fs_stat(&rm->rm_v, src->n_id, &st)) != 0) {
 		goto out;
 	}
-	if (src->n_type == VREG && (error = rw_may_change(rm, (st.alloced - st.sparse) / 4096)) != 0) {
-		goto out;
+	if (src->n_type == VREG) {
+		const uint64_t blocks = (st.alloced - st.sparse) / 4096;
+		uint64_t reach;
+
+		if ((error = rw_may_change(rm, blocks)) != 0) {
+			goto out;
+		}
+		/*
+		 * The copy is one transaction, whole or not there. When the free blocks lie in more chunks than one commit can
+		 * change (a large volume, nearly full) there may not be enough of them for it, by half to be sure: no clone
+		 * then, and the caller copies the file (copyfile's way with ENOTSUP), which takes as many commits as it needs.
+		 */
+		if ((reach = apfs_w_reach(&rm->rm_w)) < apfs_w_space(&rm->rm_w) && reach / 2 < APFS_RW_RESERVE + blocks) {
+			if ((error = rw_commit_more(rm)) != 0) {
+				goto out;
+			}
+			if ((reach = apfs_w_reach(&rm->rm_w)) / 2 < APFS_RW_RESERVE + blocks) {
+				error = ENOTSUP;
+				goto out;
+			}
+		}
 	}
 	if (target != NULL && (error = apfs_fs_readlink(&rm->rm_v, src->n_id, target, MAXPATHLEN - 1, &tlen)) != 0) {
 		goto out;
@@ -1503,10 +1541,15 @@ apfs_rw_setattr(struct vnop_setattr_args *ap)
 			(void)ubc_setsize(vp, (off_t)size);
 		}
 		rw_lock(rm);
-		if ((error = rw_may_change(rm, 0)) == 0) {
+		while ((error = rw_may_change(rm, 0)) == 0) {
 			rw_begin(rm);
-			error = rw_changed(rm, apfs_fs_truncate(&rm->rm_v, node->n_id, size), "truncating");
+			error = apfs_fs_truncate(&rm->rm_v, node->n_id, size);
 			map_drop(rm, node);
+			if (error != EAGAIN) {
+				error = rw_changed(rm, error, "truncating");
+				break;
+			}
+			rw_mark_dirty(rm);      /* (shorter, and the transaction full: the rest in the next) */
 		}
 		rw_unlock(rm);
 		if (error) {
@@ -1621,7 +1664,7 @@ apfs_rw_write(struct vnop_write_args *ap)
 	}
 	rw_lock(rm);
 	error = rm->rm_broken ? EROFS : (node->n_gone ? ENOENT : 0);
-	if (error == 0 && apfs_w_space(&rm->rm_w) < APFS_RW_RESERVE + (uint64_t)uio_resid(uio) / 4096 + 1) {
+	if (error == 0) {
 		error = rw_may_change(rm, (uint64_t)uio_resid(uio) / 4096 + 1);
 	}
 	rw_unlock(rm);
@@ -1689,7 +1732,8 @@ rw_map(struct apfs_rwmount *rm, struct apfs_rwnode *node, uint64_t lblk, uint64_
 	if (write) {
 		rw_lock(rm);
 		t0 = mach_absolute_time();
-		error = rm->rm_broken ? EROFS : 0;
+		/* (one write may take blocks all over a volume nearly full; the pageout daemon does not wait for a commit) */
+		error = !hakios_vm_privileged() ? rw_room(rm) : rm->rm_broken ? EROFS : 0;
 		if (error == 0) {
 			rw_begin(rm);
 			error = rw_changed(rm, apfs_fs_map(&rm->rm_v, node->n_id, lblk, want, true, p, run), "allocating blocks");
@@ -2390,28 +2434,47 @@ apfs_rw_ioctl(struct vnop_ioctl_args *ap)
 
 /* ---- the end of a vnode ---- */
 
+/* Orphan ID removed for good, the lock held exclusive (and let go of for the commits a file of very many runs takes) */
+static int
+rw_purge_id(struct apfs_rwmount *rm, uint64_t id)
+{
+	int error;
+
+	while ((error = rw_room(rm)) == 0) {
+		rw_begin(rm);
+		if ((error = apfs_fs_purge(&rm->rm_v, id)) != EAGAIN) {
+			if ((error = rw_changed(rm, error, "purging an orphan")) == 0) {
+				rm->rm_purged++;
+			}
+			break;
+		}
+		rw_mark_dirty(rm);      /* (shorter, and an orphan still: the rest in the next transaction) */
+	}
+	return error;
+}
+
 /* An orphan purged: its pages gone first (the lock not held) */
 static void
 rw_purge(vnode_t vp, struct apfs_rwnode *node)
 {
 	struct apfs_rwmount *rm = node->n_mount;
+	bool purge;
 
 	if (vnode_isreg(vp)) {
 		(void)ubc_setsize(vp, 0);
 	}
 	rw_lock(rm);
-	if (node->n_orphan && !rm->rm_broken) {
-		uint64_t t0 = mach_absolute_time();
-
-		rw_begin(rm);
-		if (rw_changed(rm, apfs_fs_purge(&rm->rm_v, node->n_id), "purging an orphan") == 0) {
-			rm->rm_purged++;
-		}
-		rm->rm_t_purge += rw_us(t0);
-	}
-	node->n_orphan = false;
+	purge = node->n_orphan;
+	node->n_orphan = false;         /* (before the lock is let go of for a commit: nobody else purges it, or changes it) */
 	node->n_gone = true;
 	map_drop(rm, node);
+	if (purge && !rm->rm_broken) {
+		uint64_t t0 = mach_absolute_time();
+
+		(void)rw_purge_id(rm, node->n_id);
+		map_drop(rm, node);
+		rm->rm_t_purge += rw_us(t0);
+	}
 	rw_unlock(rm);
 }
 
@@ -2731,14 +2794,7 @@ apfs_rw_owns(mount_t mp)
 static int
 rw_purge_cb(void *ctx, uint64_t id)
 {
-	struct apfs_rwmount *rm = ctx;
-	int error = apfs_fs_purge(&rm->rm_v, id);
-
-	if (error == 0) {
-		rw_mark_dirty(rm);
-		rm->rm_purged++;
-	}
-	return error;
+	return rw_purge_id(ctx, id);
 }
 
 static void
@@ -3085,6 +3141,11 @@ apfs_rw_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused i
 			used += (size_t)snprintf(buf + used, 8192 - used, "  broken by error %d: %s\n", rm->rm_broken_error,
 			    rm->rm_broken_cause != NULL ? rm->rm_broken_cause : "(no reason given)");
 		}
+		used += (size_t)snprintf(buf + used, 8192 - used,
+		    "  a commit's queues, the most so far and the limit: bitmaps moved %u of %u, runs freed %u of %u; now %u bitmaps, "
+		    "%llu blocks freed and to come back\n", rm->rm_w.most[APFS_SFQ_IP], rm->rm_w.room[APFS_SFQ_IP],
+		    rm->rm_w.most[APFS_SFQ_MAIN], rm->rm_w.room[APFS_SFQ_MAIN], rm->rm_w.moves,
+		    (unsigned long long)apfs_w_held(&rm->rm_w));
 		used += (size_t)snprintf(buf + used, 8192 - used,
 		    "  us/count: device reads %llu/%llu, writes %llu/%llu, flushes %llu/%llu; make %llu/%llu, vnode_create %llu/%llu, "
 		    "remove %llu/%llu, purge %llu, blockmap %llu/%llu, a write's metadata %llu/%llu, cluster_write %llu, "
