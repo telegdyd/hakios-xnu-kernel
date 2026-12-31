@@ -233,6 +233,7 @@ std::unique_ptr<Bo> Gpu::hostBo(void* address, uint64_t size, int* error) {
     }
     std::unique_ptr<Bo> bo(new Bo(*this, u.handle, size, info.value + into, address));
     bo->host_ = true;
+    bo->coherent_ = (u.flags & kBoCachedCoherent) != 0;
     return bo;
 }
 
@@ -240,7 +241,7 @@ void Bo::seenByProcessor() const {
 #if defined(__APPLE__) && defined(__aarch64__)
     // (a line read ahead before the GPU wrote it is stale; none is dirty that the program did not write meanwhile)
     if (host_) {
-        const uintptr_t end = uintptr_t(cpu_) + size_;
+        const uintptr_t end = coherent_ ? 0 : uintptr_t(cpu_) + size_;
         for (uintptr_t p = uintptr_t(cpu_); p < end; p += 64) __asm__ volatile("dc civac, %0" : : "r"(p) : "memory");
         __asm__ volatile("dsb ish" : : : "memory");
     }

@@ -3,6 +3,7 @@
  * computed here on the processor. What Core ML on the GPU and every app with an MPSGraph stand on: MPSGraph asks for the
  * MPSNDArray kernels, specialised by function constants and linked with functions stitched for the graph. And two kernels
  * of our own, for what such kernels ask of the driver's compiler: narrow numbers in buffers, and arrays of a thread's own.
+ * And memory of the program's own as a buffer (newBufferWithBytesNoCopy), which the GPU reads through the processors' caches.
  *
  *   graph_test [NAME...]     every graph, or the named ones
  *
@@ -16,6 +17,7 @@
 #import <MetalPerformanceShadersGraph/MetalPerformanceShadersGraph.h>
 #import <IOSurface/IOSurfaceRef.h>
 #import <objc/message.h>
+#include <sys/mman.h>
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
@@ -827,6 +829,11 @@ static NSString *const kKernels = @
 	"  f[i] = packed_uchar4(p.wzyx);\n"
 	"  g[i] = p.x / 2 + p.w / 2;\n"
 	"}\n"
+	"kernel void lent(device uint *in [[buffer(0)]], device uint *out [[buffer(1)]], uint i [[thread_position_in_grid]])\n"
+	"{\n"
+	"  out[i] = in[i] * 3 + 1;\n"
+	"  in[i] ^= 0x55555555;\n"
+	"}\n"
 	"kernel void totals(device const float *in [[buffer(0)]], device float *out [[buffer(1)]], constant uint &width [[buffer(2)]],\n"
 	"                   uint i [[thread_position_in_grid]])\n"
 	"{\n"
@@ -960,6 +967,66 @@ totals(void)
 	return most;
 }
 
+/* pages of the program's as a buffer; BYTES a multiple of 16 KB */
+static id<MTLBuffer>
+lend(NSUInteger bytes)
+{
+	void *p = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+
+	return p == MAP_FAILED ? nil : [gDevice newBufferWithBytesNoCopy:p length:bytes options:0
+					 deallocator:^(void *q, NSUInteger n) { munmap(q, n); }];
+}
+
+/*
+ * How many words were wrong of what the GPU read and wrote in such memory, a thousand times over in the same few pages:
+ * at each submission the processors' caches hold what the program wrote just before, and old copies of what the GPU is
+ * about to write.
+ */
+static double
+lent(void)
+{
+	enum { N = 4096, ROUNDS = 1000 };
+	id<MTLBuffer> b[2] = { lend(N * 4), lend(N * 4) };
+	volatile uint32_t *in = b[0].contents, *out = b[1].contents;
+	unsigned wrong = 0;
+
+	for (uint32_t r = 0; r < ROUNDS; r++) {
+		for (uint32_t i = 0; i < N; i++) {
+			in[i] = i * 2654435761u + r;
+			out[i] = r;
+		}
+		if (!kernel(@"lent", b, 2, N)) {
+			return INFINITY;
+		}
+		for (uint32_t i = 0; i < N; i++) {
+			const uint32_t was = i * 2654435761u + r;
+
+			wrong += out[i] != was * 3 + 1;
+			wrong += in[i] != (was ^ 0x55555555);
+		}
+	}
+	return wrong;
+}
+
+/* milliseconds a small job takes that names 256 MB of such memory, the quickest of ten (13 when it all was pushed out of the caches) */
+static double
+lent_speed(void)
+{
+	id<MTLBuffer> b[2] = { lend(256 << 20), lend(16384) };
+	double quickest = INFINITY;
+
+	memset(b[0].contents, 1, 256 << 20);
+	for (int r = 0; r < 10; r++) {
+		const CFAbsoluteTime from = CFAbsoluteTimeGetCurrent();
+
+		if (!kernel(@"lent", b, 2, 4096)) {
+			return INFINITY;
+		}
+		quickest = fmin(quickest, 1e3 * (CFAbsoluteTimeGetCurrent() - from));
+	}
+	return quickest;
+}
+
 static const struct {
 	const char *name;
 	double (*run)(void);
@@ -990,6 +1057,8 @@ static const struct {
 	{ "buffers_kept", buffers_kept, 4 },
 	{ "pixels", pixels, 0 },
 	{ "totals", totals, 1e-4 },
+	{ "lent", lent, 0 },
+	{ "lent_speed", lent_speed, 5 },
 };
 
 int

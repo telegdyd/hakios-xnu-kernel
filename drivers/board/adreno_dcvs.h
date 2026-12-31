@@ -119,7 +119,8 @@ adreno_busy_pct(uint64_t ticks, uint64_t previous, uint64_t elapsed_ns)
  *     a hundred milliseconds. Up at once, down one speed after some frames with room.
  *   - a submission of theirs done later than a refresh after it was given, whatever it waited for: one speed up.
  *   - everybody's load: the slowest speed that stays under ADRENO_DCVS_LOAD_PCT busy. At most the middle speed, but for
- *     a program whose own full-screen pictures are on the screen steadily (a game, Maps): then any.
+ *     a program whose own full-screen pictures are on the screen steadily (a game, Maps), then any, and for the app in
+ *     front when the load has wanted more for a while (a computation somebody waits for: Geekbench ran at half speed).
  * After a pause the window server gets the speed its frames last needed, one more after a touch; not the fastest.
  * Speeds are 1 to `top`, khz[0] to khz[top - 1]; `given`, `begin` and `end` are of the 19.2 MHz counter, `now` in ns.
  */
@@ -131,6 +132,7 @@ adreno_busy_pct(uint64_t ticks, uint64_t previous, uint64_t elapsed_ns)
 #define ADRENO_DCVS_SPARSE_US   7500u           /* ... may take nearly all of one: nothing is right behind it */
 #define ADRENO_DCVS_DOWN_FRAMES 6u              /* ... for this many frames, or for ADRENO_DCVS_IDLE_NS */
 #define ADRENO_DCVS_LOAD_PCT    75u
+#define ADRENO_DCVS_HEAVY_NS    150000000ull    /* the load has wanted more than the middle speed for so long: the app in front gets it */
 #define ADRENO_DCVS_APP_FRAMES  8u              /* an app's pictures shown one after another, each within APP_GAP_NS */
 #define ADRENO_DCVS_APP_GAP_NS  100000000ull
 
@@ -150,6 +152,8 @@ struct adreno_dcvs_deadline {
 	unsigned        last_needed;            /* the speed its frames last asked for */
 	/* everybody */
 	uint64_t        last_load_ns;
+	uint64_t        heavy_ns;               /* since when it has wanted more than the middle speed (0: it does not) */
+	uint64_t        front_ns;               /* when the GPU last had work of the app in front (0: never) */
 	unsigned        load_level;             /* the speed the load asks for, within its limit (1: none) */
 	unsigned        load_needed;            /* ... when there last was a load to speak of */
 	/* a program's own frames on the screen */
@@ -212,6 +216,13 @@ adreno_dcvs_app_frame(struct adreno_dcvs_deadline *st, uint64_t now)
 		st->app_frames++;
 	}
 	st->app_last_ns = now;
+}
+
+/* The GPU has work of the app in front. */
+static inline void
+adreno_dcvs_front(struct adreno_dcvs_deadline *st, uint64_t now)
+{
+	st->front_ns = now;
 }
 
 /* The time the frame being added up has on the GPU. */
@@ -337,6 +348,7 @@ adreno_dcvs_look(struct adreno_dcvs_deadline *st, unsigned level, unsigned top, 
     unsigned busy_pct, bool pending, bool recent, uint64_t now)
 {
 	unsigned limit = adreno_dcvs_app(st, now) ? adreno_dcvs_within(top, top) : adreno_dcvs_middle(top), need;
+	bool heavy;
 
 	level = adreno_dcvs_within(level, top);
 	if (st->open && now - st->seen_ns >= ADRENO_DCVS_PERIOD_NS) {
@@ -346,6 +358,13 @@ adreno_dcvs_look(struct adreno_dcvs_deadline *st, unsigned level, unsigned top, 
 		need = adreno_dcvs_speed_for((uint64_t)busy_pct * khz[level - 1], ADRENO_DCVS_LOAD_PCT, khz, top);
 	} else {
 		need = pending ? top : recent ? level : 1;
+	}
+	/* (without the counter a program that has something queued at every look is not told from one that needs the speed) */
+	heavy = busy_valid && need > adreno_dcvs_middle(top);
+	st->heavy_ns = !heavy ? 0 : st->heavy_ns != 0 ? st->heavy_ns : now;
+	if (heavy && now - st->heavy_ns >= ADRENO_DCVS_HEAVY_NS && st->front_ns != 0 &&
+	    now - st->front_ns < ADRENO_DCVS_IDLE_NS) {
+		limit = adreno_dcvs_within(top, top);
 	}
 	need = need > limit ? limit : need;
 	st->load_level = need;

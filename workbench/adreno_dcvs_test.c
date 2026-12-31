@@ -224,8 +224,27 @@ main(void)
 			level = adreno_dcvs_look(&st, level, 5, khz5, true, 100, true, true, NS(t));
 		}
 		assert(level == 3);
+		/* ... the app in front its owner: the fastest, after a moment; a light load of its own, no more than that asks */
+		adreno_dcvs_deadline_init(&st, 1);
+		for (level = 1; t < 2500000; t += 50000) {
+			adreno_dcvs_front(&st, NS(t));
+			level = adreno_dcvs_look(&st, level, 5, khz5, true, 100, true, true, NS(t));
+			assert(level <= (t < 2150000 ? 3u : 5u) && (t < 2300000 || level == 5));
+		}
+		assert(level == 5);
+		for (; t < 4500000; t += 50000) {
+			adreno_dcvs_front(&st, NS(t));
+			level = adreno_dcvs_look(&st, level, 5, khz5, true, 30ull * 492000 / khz5[level - 1] > 100 ? 100 :
+			    (unsigned)(30ull * 492000 / khz5[level - 1]), true, true, NS(t));
+		}
+		assert(level == 1);
+		/* ... and with it gone to the back, still at work: the middle at most */
+		for (; t < 6000000; t += 50000) {
+			level = adreno_dcvs_look(&st, level, 5, khz5, true, 100, true, true, NS(t));
+		}
+		assert(level == 3);
 		/* a game drawing the whole screen itself, no work of the window server's: up to the fastest */
-		for (; t < 3000000; t += 50000) {
+		for (t = 6000000; t < 7000000; t += 50000) {
 			for (unsigned f = 0; f < 3; f++) {
 				adreno_dcvs_app_frame(&st, NS(t + f * 16666));
 			}
@@ -233,7 +252,7 @@ main(void)
 		}
 		assert(level == 5);
 		/* ... a light one, 4 ms at 492 MHz sixty times a second: no higher than its load asks */
-		for (; t < 6000000; t += 50000) {
+		for (; t < 10000000; t += 50000) {
 			unsigned busy = (unsigned)(4000ull * 492000 / khz5[level - 1] * 100 / 16666);
 
 			for (unsigned f = 0; f < 3; f++) {
@@ -243,7 +262,7 @@ main(void)
 		}
 		assert(level == 1);     /* (54 % busy at 220 MHz) */
 		/* ... it stops, and something behind goes on: down to the middle again */
-		for (; t < 8000000; t += 50000) {
+		for (; t < 12000000; t += 50000) {
 			level = adreno_dcvs_look(&st, level, 5, khz5, true, 100, true, true, NS(t));
 		}
 		assert(level == 3);

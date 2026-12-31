@@ -1324,6 +1324,7 @@ step_gmu_memory(void)
 #define PTE_CACHED              (1ull << 2)     /* memory attribute 1 of SMMU_MAIR0; without it 0, uncached */
 #define PTE_UNPRIVILEGED        (1ull << 6)     /* the 3D core's accesses are; the GMU's are not */
 #define PTE_SHARED              (2ull << 8)
+#define PTE_COHERENT            (PTE_CACHED | 3ull << 8)        /* write-back, inner shareable (Linux: IOMMU_CACHE) */
 #define PTE_ACCESSED            (1ull << 10)
 #define PTE_NOT_GLOBAL          (1ull << 11)
 #define PTE_ADDRESS             0x0000fffffffff000ull
@@ -4956,15 +4957,29 @@ hakios_gpu_space(uint64_t *used, uint32_t *live, uint64_t *largest, unsigned *ho
 extern boolean_t pmap_valid_page(ppnum_t pn);
 static unsigned gpu_unmanaged_said;
 
+/*
+ * Whether the 3D core can use a program's ordinary memory as it is: through a coherent entry its reads and writes go by
+ * the processors' caches, and nothing has to be pushed out of them for it, or thrown away after it (Linux:
+ * ADRENO_QUIRK_HAS_CACHED_COHERENT; Qualcomm's driver: ADRENO_IOCOHERENT). Tried on the A730 only; Linux has it for
+ * the A635 and the A660 too. kern.hakios.gpu_coherent=0: the buffers made from then on without it.
+ */
+static unsigned gpu_coherent = 1;
+
 bool
-hakios_gpu_map(uint64_t address, uint64_t phys, bool read_only)
+hakios_gpu_coherent(void)
+{
+	return gpu_coherent != 0 && gpu_profile != NULL && gpu_profile->generation >= 7;
+}
+
+bool
+hakios_gpu_map(uint64_t address, uint64_t phys, bool read_only, bool coherent)
 {
 	if (gpu_unmanaged_said < 8 && !pmap_valid_page((ppnum_t)(phys >> PAGE_SHIFT))) {
 		gpu_unmanaged_said++;
 		printf("adreno: gpu: %#llx mapped to %#llx%s, a page the kernel does not manage\n", address, phys,
 		    read_only ? " (read only)" : "");
 	}
-	return space_map(&core_space, address, phys, PTE_CORE | (read_only ? PTE_READ_ONLY : 0));
+	return space_map(&core_space, address, phys, PTE_CORE | (read_only ? PTE_READ_ONLY : 0) | (coherent ? PTE_COHERENT : 0));
 }
 
 void
@@ -4975,6 +4990,8 @@ hakios_gpu_mapped(uint64_t address, uint64_t size)
 }
 
 SYSCTL_DECL(_kern_hakios);
+SYSCTL_UINT(_kern_hakios, OID_AUTO, gpu_coherent, CTLFLAG_RW | CTLFLAG_LOCKED, &gpu_coherent, 0,
+    "a program's own memory as a GPU buffer: 1 the GPU goes by the processors' caches, 0 they are pushed out for it");
 SYSCTL_UINT(_kern_hakios, OID_AUTO, gpu_big_pages, CTLFLAG_RW | CTLFLAG_LOCKED, &hakios_gpu_big_pages, 0,
     "GPU memory in one piece as one entry: 1 of 64 KB, 2 of 2 MB, from the GPU's next wake; 4: new memory asked for in pieces");
 SYSCTL_UINT(_kern_hakios, OID_AUTO, gpu_smmu_actlr, CTLFLAG_RW | CTLFLAG_LOCKED, &gpu_smmu_actlr, 0,
@@ -5890,6 +5907,7 @@ static uint32_t dcvs_khz[15];
 static unsigned dcvs_want;              /* the speed the frames done since ask for, not asked of the GMU yet (0: none) */
 static bool dcvs_rested;                /* the submission being given is the first in 200 ms */
 static uint32_t dcvs_app_fence;         /* the newest program's picture counted (hakios_gpu_app_frame()) */
+static uint32_t dcvs_front_fence;       /* the last submission of the app in front (hakios_gpu_front_sent()) */
 extern uint64_t hakios_cpufreq_touch_at(void) __attribute__((weak));    /* board/cpufreq.c */
 static uint32_t dcvs_votes, dcvs_rejected;
 static uint64_t busy_previous, busy_sample_ns;
@@ -6118,6 +6136,9 @@ gpu_dcvs_tick(void)
 	if (dcvs_auto) {
 		if (hakios_gpu_dcvs_policy != 0) {
 			gpu_times();
+			if (dcvs_front_fence != 0 && !hakios_gpu_done(dcvs_front_fence)) {
+				adreno_dcvs_front(&dcvs_deadline, now);
+			}
 			target = adreno_dcvs_look(&dcvs_deadline, dcvs_want != 0 ? dcvs_want : core_speed, dcvs_top, dcvs_khz,
 			    busy_valid, busy_pct, !hakios_gpu_done(gpu_fence), now - dcvs_last_submit < ADRENO_DCVS_IDLE_NS, now);
 			dcvs_want = 0;
@@ -6207,6 +6228,16 @@ gpu_dcvs_sent(uint32_t who)
 	level = adreno_dcvs_wake(&dcvs_deadline, who == ADRENO_SENT_WINDOW_SERVER, dcvs_rested,
 	    touch != 0 && now - touch < 500000000ull, level, dcvs_top, now);
 	gpu_vote(MIN(level, dcvs_ceiling()));
+}
+
+/* Submission `fence` is one of the app in front. With the GPU's lock held. */
+void
+hakios_gpu_front_sent(uint32_t fence)
+{
+	if (fence != 0 && dcvs_by_deadline()) {
+		dcvs_front_fence = fence;
+		adreno_dcvs_front(&dcvs_deadline, dcvs_ns());
+	}
 }
 
 /*

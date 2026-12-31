@@ -45,11 +45,13 @@
 #include <kern/thread.h>
 #include <kern/thread_call.h>
 #include <mach/mach_time.h>
+#include <mach/task_policy.h>
 #include <mach/vm_param.h>
 extern "C" void flush_dcache64(addr64_t addr, unsigned count, int phys);
 /* osfmk/arm/pmap/pmap.c: whether programs have touched a page (VM_MEM_REFERENCED, VM_MEM_MODIFIED), and that cleared */
 extern "C" boolean_t pmap_clear_refmod_unwired(ppnum_t pn);
 extern "C" unsigned int pmap_get_refmod(ppnum_t pn);
+#include <sys/kdebug.h>                 /* IMP_TASK_POLICY_ROLE */
 #include <sys/systm.h>
 #include <sys/sysctl.h>
 
@@ -69,7 +71,8 @@ void hakios_gpu_address_free(uint64_t address, uint64_t size);
 void hakios_gpu_space(uint64_t * used, uint32_t * live, uint64_t * largest, unsigned * holes, unsigned * most,
     uint64_t * lost, uint32_t * refused);
 extern uint32_t gpu_va;                 /* boot-arg gpu_va: 0 as before, 1 describe the addresses, 2 also guard them */
-bool hakios_gpu_map(uint64_t address, uint64_t phys, bool read_only);
+bool hakios_gpu_map(uint64_t address, uint64_t phys, bool read_only, bool coherent);
+bool hakios_gpu_coherent(void);
 void hakios_gpu_mapped(uint64_t address, uint64_t size);
 unsigned hakios_gpu_piece_largest(void);
 /* osfmk/vm/vm_resident.c: the pages of this thread's next allocation set aside in pieces */
@@ -89,6 +92,9 @@ void hakios_gpu_worked(uint64_t * microseconds, uint32_t * submissions, uint32_t
 #define GPU_SENT_WINDOW_SERVER  1u
 #define GPU_SENT_PROGRAM        2u
 void hakios_gpu_sent_by(uint32_t fence, uint32_t who);
+void hakios_gpu_front_sent(uint32_t fence);
+/* osfmk/kern/policy_internal.h, which is not seen from here; the role is RunningBoard's word on which app is in front */
+int proc_get_effective_task_policy(task_t task, int flavor);
 void hakios_gpu_window_server(char * line, size_t size);
 void hakios_gpu_deadline_line(char * line, size_t size);
 void hakios_gpu_report(const char * why);
@@ -271,6 +277,7 @@ struct hakios_worked {
 #define MSM_INFO_SET_IOVA       4
 #define MSM_INFO_GET_FLAGS      5
 #define MSM_BO_GPU_READONLY     0x00000002
+#define MSM_BO_CACHED_COHERENT  0x00080000      /* back from userBuffer(): the GPU goes by the processors' caches */
 #define MSM_PREP_NOSYNC         0x04
 #define MSM_SUBMIT_CMD_BUF      1
 #define MSM_SUBMIT_FENCE_FD_OUT 0x20000000
@@ -1003,7 +1010,7 @@ presentMapMemory(IOMemoryDescriptor * memory, uint64_t from, uint64_t phys, uint
 
 			page = memory->getPhysicalSegment(from + offset, &length, kIOMemoryMapperNone);
 		}
-		mapped = page != 0 && hakios_gpu_map(address + offset, page, readOnly);
+		mapped = page != 0 && hakios_gpu_map(address + offset, page, readOnly, false);
 	}
 	if (address == 0) {
 		return 0;
@@ -1737,6 +1744,7 @@ struct gpu_buffer {
 	uint8_t *                       kernel;         /* where it is in the kernel */
 	MiniIOSurface *                 surface;        /* whose memory it is, when not its own */
 	bool                            client;         /* the client's own pages (no kernel view: out of the cache by their physical addresses) */
+	bool                            coherent;       /* ... which the GPU reads and writes through the processors' caches: never pushed out */
 	uint64_t                        address;        /* the GPU's for it */
 	uint64_t                        size;
 	uint32_t                        flags;
@@ -1833,7 +1841,7 @@ class HakiosGPUUserClient : public IOUserClient
 
 	struct gpu_buffer * buffer(uint32_t handle);
 	struct gpu_buffer * newBuffer(IOMemoryDescriptor * memory, uint64_t from, uint64_t size, uint32_t flags, uint32_t * handle,
-	    uint64_t shift = 0, uint64_t length = 0);
+	    uint64_t shift = 0, uint64_t length = 0, bool coherent = false);
 	void freeBuffer(struct gpu_buffer * b);
 	void giveBack(void);
 	bool keep(IOMemoryDescriptor * memory, uint8_t * kernel, uint64_t address, uint64_t size, uint32_t flags);
@@ -2364,7 +2372,7 @@ HakiosGPUUserClient::buffer(uint32_t handle)
  */
 struct gpu_buffer *
 HakiosGPUUserClient::newBuffer(IOMemoryDescriptor * memory, uint64_t from, uint64_t size, uint32_t flags, uint32_t * handle,
-    uint64_t shift, uint64_t length)
+    uint64_t shift, uint64_t length, bool coherent)
 {
 	struct gpu_buffer * b = NULL;
 	bool mapped = true;
@@ -2418,7 +2426,7 @@ HakiosGPUUserClient::newBuffer(IOMemoryDescriptor * memory, uint64_t from, uint6
 			phys = memory->getPhysicalSegment(from + offset, &got, kIOMemoryMapperNone);
 		}
 
-		mapped = phys != 0 && hakios_gpu_map(b->address + offset, phys, flags & MSM_BO_GPU_READONLY);
+		mapped = phys != 0 && hakios_gpu_map(b->address + offset, phys, flags & MSM_BO_GPU_READONLY, coherent);
 	}
 	hakios_gpu_mapped(b->address, size);
 	if (!mapped) {
@@ -2438,6 +2446,7 @@ HakiosGPUUserClient::newBuffer(IOMemoryDescriptor * memory, uint64_t from, uint6
 	b->surface = NULL;
 	b->map = NULL;
 	b->client = false;
+	b->coherent = coherent;
 	b->pages = NULL;
 	b->pageCount = 0;
 	fBufferCount++;
@@ -2928,9 +2937,10 @@ HakiosGPUUserClient::clientSurfaceBuffer(MiniIOSurface * s, struct hakios_surfac
 
 /*
  * Pages of the client's own as a buffer, as Linux's userptr: wired for as long as the buffer is there,
- * entered into the GPU's address space, and seen by the kernel through a mapping of its own (for the
- * cache: they are ordinary memory, pushed out of this processor's cache at every submission that
- * names them). Vulkan's VK_EXT_external_memory_host over it (Turnip, components/metal/tools/mesa/darwin-drm): Metal's
+ * entered into the GPU's address space so that it goes by the processors' caches (hakios_gpu_coherent(); the caller is
+ * told by MSM_BO_CACHED_COHERENT). A GPU that cannot has them pushed out of the cache at every submission that names
+ * them, and the caller drops its lines of what the GPU wrote: Geekbench lends some hundreds of MB, which took longer
+ * than the GPU's work, with the lock every program's work waits for held. Vulkan's VK_EXT_external_memory_host over it (Turnip, components/metal/tools/mesa/darwin-drm): Metal's
  * no-copy buffers, CoreAnimation's backing stores.
  */
 IOReturn
@@ -2951,7 +2961,10 @@ HakiosGPUUserClient::userBuffer(struct hakios_user_memory * request)
 		return kIOReturnBadArgument;
 	}
 	/* pages the client may only read (a window server's view of another program's backing store): the GPU reads them only */
+	const bool coherent = hakios_gpu_coherent();
 	IOReturn prepared = kIOReturnNoMemory;
+
+	request->flags = coherent ? MSM_BO_CACHED_COHERENT : 0;
 	for (int pass = 0; pass < 2 && prepared != kIOReturnSuccess; pass++) {
 		memory = IOMemoryDescriptor::withAddressRange(request->address, request->size,
 		    pass == 0 ? kIODirectionInOut : kIODirectionOut, fTask);
@@ -2977,7 +2990,7 @@ HakiosGPUUserClient::userBuffer(struct hakios_user_memory * request)
 		return kIOReturnVMError;
 	}
 	IOLockLock(gGPULock);
-	b = newBuffer(memory, 0, request->size, request->flags, &request->handle);
+	b = newBuffer(memory, 0, request->size, request->flags, &request->handle, 0, 0, coherent);
 	if (b != NULL) {
 		b->memory = memory;             /* (its pages unwired as it goes: IOGeneralMemoryDescriptor::free) */
 		b->kernel = NULL;
@@ -3296,6 +3309,8 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 				b->pushed = began;
 			}
 			gpuPushCounted(s->maker, reason, b->flushSize ? b->flushSize : b->size);
+		} else if (b->coherent) {
+			continue;               /* (what the program wrote, the GPU finds; the barrier below puts it before the submission) */
 		} else if (b->client) {
 			/* the client's own pages are ordinary memory: out of the cache every time, by their physical addresses */
 			for (uint64_t offset = 0; offset < b->size;) {
@@ -3369,6 +3384,9 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 	/* (after the submission given again, too: clientClose() and gpu_fair_ms wait for this one) */
 	fLastFence = request->fence != 0 ? request->fence : fLastFence;
 	hakios_gpu_sent_by(request->fence, fYields ? GPU_SENT_PROGRAM : GPU_SENT_WINDOW_SERVER);
+	if (fYields && proc_get_effective_task_policy(fTask, IMP_TASK_POLICY_ROLE) == TASK_FOREGROUND_APPLICATION) {
+		hakios_gpu_front_sent(request->fence);
+	}
 	if (hakios_frame_times && request->fence != 0) {
 		hakios_frame_times_given(request->fence, entered, fName);
 	}

@@ -369,7 +369,7 @@ static void
 unmap_makes_no_tables(void)
 {
 	phone();
-	CHECK(hakios_gpu_map(0x01000000, 0x80000000, false), "a page is mapped");
+	CHECK(hakios_gpu_map(0x01000000, 0x80000000, false, false), "a page is mapped");
 	CHECK(core_space.table_count == 3, "with three tables (%u)", core_space.table_count);
 	hakios_gpu_unmap(0x40000000, 0x10000);
 	CHECK(core_space.table_count == 3, "an unmap where nothing was mapped makes none (%u tables)", core_space.table_count);
@@ -899,7 +899,7 @@ bigger_entries(void)
 	CHECK((a & (SPACE_2M - 1)) == 0x4000, "the address in its 2 MB as the memory is: %#llx", (unsigned long long)a);
 	CHECK(gpu_free_count == 2, "a hole before it, the rest after (%u)", gpu_free_count);
 	for (uint64_t at = 0; at < size; at += 4096) {
-		CHECK(hakios_gpu_map(a + at, phys + at, true), "mapped");
+		CHECK(hakios_gpu_map(a + at, phys + at, true, false), "mapped");
 	}
 	hakios_gpu_mapped(a, size);
 	CHECK(entries(true) == 2, "two blocks of 2 MB (%u)", entries(true));
@@ -930,10 +930,31 @@ bigger_entries(void)
 	/* a neighbour in the same 2 MB, its memory in one piece beside its addresses' 64 KB: 4 KB each */
 	c = hakios_gpu_address(0x20000, 0x910000000ull, 0x20000);
 	for (uint64_t at = 0; at < 0x20000; at += 4096) {
-		CHECK(hakios_gpu_map(c + at, 0x910004000ull + at, false), "mapped");
+		CHECK(hakios_gpu_map(c + at, 0x910004000ull + at, false, false), "mapped");
 	}
 	hakios_gpu_mapped(c, 0x20000);
 	CHECK(wrong(c, 0x910004000ull, 0x20000, core) == 0 && wrong(a, phys, size, core | PTE_READ_ONLY) == 2, "both as they are");
+
+	/* a program's own memory: its entries say to go by the processors' caches, in blocks and in pages, and no other's do */
+	{
+		uint64_t d = hakios_gpu_address(0x200000, 0x920000000ull, 0x200000), all = 0, own = 0;
+
+		for (uint64_t at = 0; at < 0x200000; at += 4096) {
+			CHECK(hakios_gpu_map(d + at, 0x920000000ull + at, false, true), "mapped");
+		}
+		hakios_gpu_mapped(d, 0x200000);
+		CHECK(wrong(d, 0x920000000ull, 0x200000, core | PTE_CACHED | 3ull << 8) == 0, "write-back and inner shareable");
+		for (uint64_t at = 0; at < 0x200000; at += 4096) {
+			own += (walk(d + at) & (7ull << 2)) == 1ull << 2;       /* attribute 1 of SMMU_MAIR0: 0xff */
+		}
+		for (uint64_t at = 0; at < 0x20000; at += 4096) {
+			all += (walk(c + at) & (7ull << 2)) != 0;
+		}
+		CHECK(own == 512 && all == 0 && (SMMU_MAIR0 >> 8 & 0xff) == 0xff, "%llu pages of its own, %llu of others",
+		    (unsigned long long)own, (unsigned long long)all);
+		CHECK(hakios_gpu_unmap(d, 0x200000), "unmapped");
+		hakios_gpu_address_free(d, 0x200000);
+	}
 
 	/* given back: nothing leads there, the neighbour stays, and all addresses are one hole again */
 	CHECK(hakios_gpu_unmap(a, size) && wrong(a, 0, size, 0) == 0, "unmapped");

@@ -157,7 +157,8 @@ void hakios_gpu_address_free(uint64_t address, uint64_t size);
 void hakios_gpu_space(uint64_t *used, uint32_t *live, uint64_t *largest, unsigned *holes, unsigned *most,
     uint64_t *lost, uint32_t *refused);
 extern uint32_t gpu_va;                 /* boot-arg gpu_va: 0 as before, 1 describe the addresses, 2 also guard them */
-bool hakios_gpu_map(uint64_t address, uint64_t phys, bool read_only);
+bool hakios_gpu_map(uint64_t address, uint64_t phys, bool read_only, bool coherent);
+bool hakios_gpu_coherent(void);
 void hakios_gpu_mapped(uint64_t address, uint64_t size);
 /* false: the SMMU's TLB did not say it had forgotten them -- the pages are to stay the GPU's, not go back */
 bool hakios_gpu_unmap(uint64_t address, uint64_t size);

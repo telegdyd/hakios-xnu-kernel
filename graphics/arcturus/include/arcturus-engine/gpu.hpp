@@ -61,6 +61,7 @@ struct MsmSubmitQueue { uint32_t flags, prio, id; };
 struct DrmGemClose { uint32_t handle, pad; };
 struct HakiosSurfaceWritten { uint32_t surface, written; };
 struct HakiosUserMemory { uint64_t address, size; uint32_t handle, flags; };
+constexpr uint32_t kBoCachedCoherent = 0x00080000;   // back in its FLAGS: the GPU goes by the processor's caches (MSM_BO_CACHED_COHERENT)
 // struct hakios_surface (hakios.gpu.cpp): SURFACE the IOSurface's ID in; HANDLE kHakiosDescribe for a description alone,
 // else back the buffer (the same handle again while this client holds the surface's buffer); SIZE the buffer's bytes
 // (whole pages), OFFSET where the pixels start in it, ROW_BYTES, and the surface's WIDTH, HEIGHT, PIXEL_FORMAT (a
@@ -150,7 +151,8 @@ public:
     uint64_t gpuAddress() const { return iova_; }
     void* cpu() const { return cpu_; }      // write-combined: write it in order, read it rarely (host(): ordinary memory)
     bool host() const { return host_; }     // the caller's own pages (Gpu::hostBo)
-    // host(): what the GPU wrote, seen by the processor -- its lines of these bytes dropped from the cache
+    // host(): what the GPU wrote, seen by the processor. Nothing to do where the GPU goes by the caches; else its lines of
+    // these bytes are dropped from the cache, all of them, which for a big buffer takes longer than the GPU did
     void seenByProcessor() const;
 
     // Whether the GPU has it still to use (Metal's -isComplete and -waitUntilComplete of a resource, which OpenGL ES asks
@@ -175,7 +177,7 @@ private:
     bool owned_ = true;   // false: another Bo owns the handle (Gpu::disown)
     bool counted_ = false;   // in Gpu::allocatedBytes: memory this driver asked for (not an IOSurface's)
     uint32_t flags_ = 0;     // newBo's flags (its cache's key); last, so that the members before keep their places
-    bool host_ = false;
+    bool host_ = false, coherent_ = false;
     mutable std::atomic<uint32_t> claims_{0}, fence_{0};
 };
 
