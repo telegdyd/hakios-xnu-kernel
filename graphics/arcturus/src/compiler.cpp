@@ -701,6 +701,51 @@ void localsPastRegisters(nir_shader* nir) {
     }
 }
 
+// A loop that goes on by a truth which is one constant the first time and the other from then on -- phi(true, false), what
+// Apple's compiler makes of a loop of two rounds -- given a count of its rounds, which NIR's loop analysis can read. It
+// takes a counter for a loop's end and nothing else, so the two rounds were not unrolled, and an array they fill was
+// indexed by a number known at run time: the weights of MPS's convolution (ndArrayConvolution2D_PreG13), 512 bytes in
+// private memory for every thread, and a hundredth of the GPU's speed.
+void countTwoRoundLoops(nir_shader* nir) {
+    nir_foreach_function_impl(impl, nir) {
+        std::vector<nir_phi_instr*> found;
+        nir_foreach_block(block, impl) {
+            nir_cf_node* parent = block->cf_node.parent;
+            if (parent->type != nir_cf_node_loop || block != nir_loop_first_block(nir_cf_node_as_loop(parent))) continue;
+            nir_foreach_phi(phi, block) {
+                if (phi->def.bit_size != 1 || phi->def.num_components != 1) continue;
+                unsigned sources = 0;
+                bool constant = true, values[2] = {false, false};
+                nir_foreach_phi_src(src, phi) {
+                    constant = constant && sources < 2 && nir_src_is_const(src->src);
+                    if (constant) values[sources] = nir_src_as_bool(src->src);
+                    sources++;
+                }
+                if (constant && sources == 2 && values[0] != values[1]) found.push_back(phi);
+            }
+        }
+        for (nir_phi_instr* phi : found) {
+            nir_block* head = phi->instr.block;
+            nir_block* before = nir_cf_node_as_block(nir_cf_node_prev(head->cf_node.parent));
+            nir_builder b = nir_builder_create(impl);
+            nir_phi_instr* round = nir_phi_instr_create(nir);
+            nir_def_init(&round->instr, &round->def, 1, 32);
+            bool first = false;
+            nir_foreach_phi_src(src, phi) {
+                b.cursor = nir_after_block_before_jump(src->pred);
+                if (src->pred == before) first = nir_src_as_bool(src->src);
+                nir_phi_instr_add_src(round, src->pred, src->pred == before ? nir_imm_int(&b, 0) : nir_iadd_imm(&b, &round->def, 1));
+            }
+            nir_instr_insert_before_block(head, &round->instr);
+            b.cursor = nir_after_phis(head);
+            nir_def* one = nir_imm_int(&b, 1);
+            nir_def_rewrite_uses(&phi->def, first ? nir_ilt(&b, &round->def, one) : nir_ige(&b, &round->def, one));
+            nir_instr_remove(&phi->instr);
+        }
+        nir_metadata_preserve(impl, found.empty() ? nir_metadata_all : nir_metadata_control_flow);
+    }
+}
+
 // ARCTURUS_ENGINE_PHASES=1: each phase of a stage's compile timed, on standard error (where a specialisation's time goes)
 void phase(const char* what) {
     static const bool on = getenv("ARCTURUS_ENGINE_PHASES") != nullptr;
@@ -1526,12 +1571,16 @@ bool placeInPieces(nir_builder* b, nir_instr* instr, void*) {
     return false;
 }
 
-// The device buffers of a kernel that writes none, by any way: nothing changes under it, so ir3 may read them as a texture
-// (isam), through the texture unit's own cache, where an ldib goes to the GPU's one second-level cache each time. A neural
-// network's convolution, whose threads all read the same weights, spent most of its time on those. (A texture made over the
-// memory of a buffer bound beside it is not looked for: Metal leaves what is read then open without a fence.)
+// The device buffers a kernel only reads: nothing changes under it, so ir3 may read them as a texture (isam), through the
+// texture unit's own cache, where an ldib goes to the GPU's one second-level cache each time. A neural network's
+// convolution, whose threads all read the same weights, spent most of its time on those. A buffer the kernel writes too is
+// left out; Metal has no two arguments of a function share memory, so what is written by one is not read by another. With
+// a write by address, or into a buffer chosen as it runs, any may be the one written: then none. (Nor is a texture made over
+// the memory of a buffer bound beside it looked for: Metal leaves what is read then open without a fence.)
 bool readOnlyBuffers(nir_shader* nir) {
     std::vector<nir_intrinsic_instr*> loads;
+    uint64_t written = 0;
+    bool any = false;
     nir_foreach_function_impl(impl, nir) {
         nir_foreach_block(block, impl) {
             nir_foreach_instr(instr, block) {
@@ -1542,17 +1591,25 @@ bool readOnlyBuffers(nir_shader* nir) {
                     continue;
                 }
                 const char* name = nir_intrinsic_infos[intr->intrinsic].name;
-                if (strstr(name, "store_ssbo") != nullptr || strstr(name, "ssbo_atomic") != nullptr || strstr(name, "store_global") != nullptr ||
-                    strstr(name, "global_atomic") != nullptr || strstr(name, "barrier") != nullptr) {
-                    return false;
+                if (strstr(name, "store_global") != nullptr || strstr(name, "global_atomic") != nullptr) return false;
+                if (strstr(name, "store_ssbo") != nullptr || strstr(name, "ssbo_atomic") != nullptr) {
+                    const nir_src& buffer = intr->src[intr->intrinsic == nir_intrinsic_store_ssbo ? 1 : 0];
+                    if (strstr(name, "store_ssbo") != nullptr && intr->intrinsic != nir_intrinsic_store_ssbo) return false;
+                    if (!nir_src_is_const(buffer) || nir_src_as_uint(buffer) > 63) return false;
+                    written |= uint64_t(1) << nir_src_as_uint(buffer);
                 }
             }
         }
     }
     for (nir_intrinsic_instr* intr : loads) {
+        if (written != 0) {
+            if (!nir_src_is_const(intr->src[0]) || nir_src_as_uint(intr->src[0]) > 63) continue;
+            if ((written >> nir_src_as_uint(intr->src[0])) & 1) continue;
+        }
         nir_intrinsic_set_access(intr, gl_access_qualifier(nir_intrinsic_access(intr) | ACCESS_CAN_REORDER | ACCESS_NON_WRITEABLE));
+        any = true;
     }
-    return !loads.empty();
+    return any;
 }
 
 bool compileVariant(Translation& t, PassOrder order, std::string* why) {
@@ -1589,6 +1646,7 @@ bool compileVariant(Translation& t, PassOrder order, std::string* why) {
     }
     ir3_nir_lower_io_to_temporaries(nir);
     scratchToLocal(nir);
+    countTwoRoundLoops(nir);
     ir3_finalize_nir(compiler, &nirOptions, nir);
     localsPastRegisters(nir);
     phase("ir3_finalize_nir");

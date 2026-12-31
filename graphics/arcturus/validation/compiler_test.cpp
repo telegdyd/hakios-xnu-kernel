@@ -2316,9 +2316,9 @@ TEST(compiler_a730_graphics_fixtures_and_cross_chip_cache_are_separate) {
     rmdir(base);
 }
 
-// the A730's kernel that writes no device buffer reads its own as textures, and says so to the dispatch; one that writes
-// any, or another chip's, does not
-TEST(a_kernel_that_writes_no_buffer_reads_its_own_through_the_texture_cache) {
+// the A730's kernel reads the device buffers it does not write as textures, and says so to the dispatch; what it writes too
+// it reads as a buffer, and another chip's kernel reads all of them so
+TEST(a_kernel_reads_the_buffers_it_does_not_write_through_the_texture_cache) {
     if (!hasCompiler()) return;
     std::string why;
     for (auto& [name, reads] : {std::pair<const char*, bool>{"buf_to_tex", true}, {"fill_id", false}}) {
@@ -2334,6 +2334,39 @@ TEST(a_kernel_that_writes_no_buffer_reads_its_own_through_the_texture_cache) {
         CHECK_EQ(k->kernel.bindlessTex, reads);
         CHECK_EQ(k->listing.find("isam.v.base0") != std::string::npos, reads);
         if (reads) CHECK(k->listing.find("ldib") == std::string::npos);
+    }
+    std::vector<uint8_t> bc = bitcodeOf("two_rounds");   // (reads IN, reads and writes OUT)
+    CHECK(!bc.empty());
+    if (bc.empty()) return;
+    for (uint32_t chip : {kChipA730.id, kChipA635.id}) {
+        auto k = compileAir(bc.data(), bc.size(), &why, {}, chip);
+        CHECK(k != nullptr);
+        if (k == nullptr) return;
+        const bool a730 = chip == kChipA730.id;
+        CHECK_EQ(k->kernel.bindlessTex, a730);
+        CHECK_EQ(k->listing.find("isam.v.base0") != std::string::npos, a730);
+        size_t ldibs = 0;
+        for (size_t at = 0; (at = k->listing.find("ldib", at)) != std::string::npos; at++) ldibs++;
+        if (a730) CHECK_EQ(ldibs, 1u);
+        else CHECK(ldibs > 1);
+    }
+}
+
+// a loop of two rounds that ends by a truth is unrolled, so that the array it fills is values in registers and not private
+// memory (compiler.cpp: countTwoRoundLoops)
+TEST(an_array_filled_by_a_loop_of_two_rounds_is_not_private_memory) {
+    if (!hasCompiler()) return;
+    std::string why;
+    std::vector<uint8_t> bc = bitcodeOf("two_rounds");
+    CHECK(!bc.empty());
+    if (bc.empty()) return;
+    for (uint32_t chip : {kChipA730.id, kChipA635.id}) {
+        auto k = compileAir(bc.data(), bc.size(), &why, {}, chip);
+        CHECK(k != nullptr);
+        if (k == nullptr) return;
+        CHECK_EQ(k->kernel.pvtmemSize, 0u);
+        CHECK(k->listing.find("ldp") == std::string::npos && k->listing.find("stp") == std::string::npos);
+        CHECK(k->listing.find("br") == std::string::npos);   // (no loop is left)
     }
 }
 

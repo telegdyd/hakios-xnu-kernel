@@ -546,6 +546,76 @@ conv_wide(void)
 	});
 }
 
+/* half precision, as the networks of apps have it: K by K filters, the weights made half here */
+static double
+conv_half_of(int k)
+{
+	enum { C = 32, H = 40, W = 36, O = 24 };
+	const size_t n = (size_t)O * C * k * k;
+	float *weights = malloc(n * 4);
+	__fp16 *half = malloc(n * 2);
+
+	fill(weights, n, 27);
+	for (size_t i = 0; i < n; i++) {
+		weights[i] = half[i] = weights[i];
+	}
+	const double most = one(@[ @1, @(C), @(H), @(W) ], 28, ^(MPSGraph *g, MPSGraphTensor *t) {
+		MPSGraphTensor *w = [g constantWithData:[NSData dataWithBytes:half length:n * 2] shape:@[ @(O), @(C), @(k), @(k) ] dataType:MPSDataTypeFloat16];
+		MPSGraphTensor *h = [g convolution2DWithSourceTensor:[g castTensor:t toType:MPSDataTypeFloat16 name:@"h"] weightsTensor:w
+							  descriptor:conv_descriptor(k / 2) name:nil];
+		return [g castTensor:h toType:MPSDataTypeFloat32 name:@"f"];
+	}, (size_t)O * H * W, ^(const float *in, float *want) {
+		convolve(in, C, H, W, weights, O, k, k / 2, want);
+	});
+	free(weights);
+	free(half);
+	return most;
+}
+
+static double
+conv_half(void)
+{
+	return fmax(conv_half_of(3), conv_half_of(1));
+}
+
+/*
+ * How long the GPU takes for a multiply-add of a network's convolution, in picoseconds: the best of a few rounds of four of
+ * 64 channels each. 360 when the kernel had its weights in private memory and read past the texture cache; 17 after, at the
+ * GPU's middle speed. A network of Geekbench's took minutes for what takes seconds.
+ */
+static double
+conv_speed(void)
+{
+	enum { CH = 64, SIZE = 128, K = 3, LAYERS = 4, ROUNDS = 8 };
+	MPSGraph *g = [MPSGraph new];
+	NSArray *shape = @[ @1, @(CH), @(SIZE), @(SIZE) ];
+	NSMutableData *weights = [NSMutableData dataWithLength:CH * CH * K * K * 2], *in = [NSMutableData dataWithLength:CH * SIZE * SIZE * 2];
+	MPSGraphTensor *t0 = [g placeholderWithShape:shape dataType:MPSDataTypeFloat16 name:nil], *t = t0;
+	double best = INFINITY;
+
+	for (int i = 0; i < CH * CH * K * K; i++) {
+		((__fp16 *)weights.mutableBytes)[i] = (i % 7 - 3) / 512.0f;
+	}
+	for (int i = 0; i < LAYERS; i++) {
+		t = [g convolution2DWithSourceTensor:t
+				       weightsTensor:[g constantWithData:weights shape:@[ @(CH), @(CH), @(K), @(K) ] dataType:MPSDataTypeFloat16]
+					  descriptor:conv_descriptor(1) name:nil];
+	}
+	MPSGraphTensorData *data = [[MPSGraphTensorData alloc] initWithDevice:[MPSGraphDevice deviceWithMTLDevice:gDevice] data:in shape:shape
+								     dataType:MPSDataTypeFloat16];
+	for (int i = 0; i < ROUNDS; i++) {
+		@autoreleasepool {
+			const NSTimeInterval began = NSProcessInfo.processInfo.systemUptime;
+
+			if ([g runWithMTLCommandQueue:gQueue feeds:@{ t0 : data } targetTensors:@[ t ] targetOperations:nil][t] == nil) {
+				return INFINITY;
+			}
+			best = fmin(best, NSProcessInfo.processInfo.systemUptime - began);
+		}
+	}
+	return best * 1e12 / ((double)CH * CH * K * K * SIZE * SIZE * LAYERS);
+}
+
 /*
  * What MPSGraph keeps its passing arrays in: a placement heap, whose resources lie at the offsets they are put at and
  * share its bytes where those overlap. The number of bytes that are wrong.
@@ -759,6 +829,8 @@ static const struct {
 	{ "reductions", reductions, 1e-5 },
 	{ "conv_depthwise", conv_depthwise, 1e-5 },
 	{ "conv_wide", conv_wide, 1e-4 },
+	{ "conv_half", conv_half, 3e-2 },
+	{ "conv_speed", conv_speed, 60 },     /* (picoseconds, not a difference) */
 	{ "net", net, 1e-4 },
 	{ "heap_shared", heap_shared, 0 },
 	{ "heap_memory", heap_memory, 24 },   /* (a quarter more for each: the steps the driver makes its buffers in) */
