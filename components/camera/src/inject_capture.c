@@ -2089,6 +2089,38 @@ device_called(CFArrayRef devices, CFStringRef name)
 }
 
 /*
+ * The size of the matte in a photograph's file. CMCapture takes it over from the list of devices for a camera of several
+ * lenses alone, and one that does not say it has none in its files: the front's Portrait photographs were blurred and lit
+ * by their matte, and a later edit in Photos had only their depth. It is said for the front camera here.
+ */
+static CFTypeRef front_matte;           /* the rear pair's, from front_depth() */
+typedef id (*source_init_fn)(id, SEL, uint32_t, id, id, id, id, id, id);
+static source_init_fn original_source_init;
+
+static id
+source_init(id self, SEL sel, uint32_t media, id attributes, id cached, id formats, id missing, id with, id without)
+{
+	const CFStringRef key = CFSTR("PortraitEffectsMatteMainImageDownscalingFactor");
+	CFMutableDictionaryRef more = NULL;
+
+	if (front_matte != NULL && attributes != NULL && CFGetTypeID((CFTypeRef)attributes) == CFDictionaryGetTypeID()) {
+		CFDictionaryRef is = (CFDictionaryRef)attributes;
+		CFTypeRef name = CFDictionaryGetValue(is, CFSTR("NonLocalizedName"));
+
+		if (name != NULL && CFEqual(name, CFSTR("Front Camera")) && !CFDictionaryContainsKey(is, key)) {
+			more = CFDictionaryCreateMutableCopy(NULL, 0, is);
+			CFDictionarySetValue(more, key, front_matte);
+		}
+	}
+	id made = original_source_init(self, sel, media, more != NULL ? (id)more : attributes, cached, formats, missing, with, without);
+
+	if (more != NULL) {
+		CFRelease(more);
+	}
+	return made;
+}
+
+/*
  * Portrait with the front camera. An iPhone 11 has it by a device of its own, the front camera with the dot projector beside it.
  * The iPhones without that one (the SE) have it by the front camera itself, whose formats then say that depth comes with them.
  * So say this one's: as the rear pair's do, which is how camera_device.c's depth_attach() gives it for either side.
@@ -2137,8 +2169,8 @@ front_depth(CFArrayRef devices, CFNumberRef from_camera)
 	CFDictionarySetValue(to, CFSTR("DepthDataFormats"), depth);
 	CFDictionarySetValue(front, CFSTR("stillImageDepthDataType"), from_camera);
 	CFDictionarySetValue(front, CFSTR("previewQualityAdjustedPhotoFilterRenderingSupported"), kCFBooleanTrue);
-	if (matte != NULL) {
-		CFDictionarySetValue(front, CFSTR("PortraitEffectsMatteMainImageDownscalingFactor"), matte);
+	if (matte != NULL && front_matte == NULL) {
+		front_matte = CFRetain(matte);
 	}
 	say("hakios: cameracaptured: %d of the front camera's formats come with depth\n", made);
 }
@@ -2542,6 +2574,10 @@ camera_init(void)
 	    "B@:", (IMP)no_bool, NULL);
 	replace("BWMultiStreamCameraSourceNodeConfiguration", "geometricDistortionCorrectionOnPreviewOutputEnabled",
 	    "B@:", (IMP)no_bool, NULL);
+	if (replace("FigCaptureSourceBacking", "initWithMediaType:attributes:cachedProperties:formats:missingFormatNames:"
+	    "synchronizedStreamUniqueIDs:unsynchronizedStreamUniqueIDs:", "@@:I@@@@@@", (IMP)source_init, &was)) {
+		original_source_init = (source_init_fn)was;
+	}
 	if (replace("FigCaptureSourceConfiguration", "requiredFormat", "@@:", (IMP)required_format, &was)) {
 		original_required_format = (format_fn)was;
 	}
