@@ -292,6 +292,10 @@ arcturus_engine_device* arcturus_engine_open(void) {
     return nullptr;
 }
 
+void arcturus_engine_set_low_memory(arcturus_engine_device* d, void (*freed)(void*), void* context) {
+    d->gpu->onLowMemory([freed, context] { freed(context); });
+}
+
 arcturus_engine_device* arcturus_engine_open_fake(void) { return deviceOn(std::make_unique<FakeGpu>(true)); }
 arcturus_engine_device* arcturus_engine_open_fake_chip(uint32_t chip) {
     if (!arcturus_engine_chip_known(chip)) { failed("unsupported fake GPU chip"); return nullptr; }

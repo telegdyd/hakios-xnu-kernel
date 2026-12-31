@@ -221,6 +221,11 @@ uint32_t FakeGpu::liveBuffers() {
     return uint32_t(buffers_.size());
 }
 
+void FakeGpu::setRoom(uint64_t bytes) {
+    std::lock_guard<std::mutex> g(lock_);
+    room_ = bytes;
+}
+
 void FakeGpu::pause() {
     std::lock_guard<std::mutex> g(lock_);
     paused_ = true;
@@ -273,6 +278,11 @@ void* FakeGpu::map(uint32_t handle, uint64_t size) {
     auto b = buffers_.find(handle);
     if (b == buffers_.end() || size > b->second.bytes.size()) {
         return nullptr;
+    }
+    if (room_ != ~0ull) {
+        uint64_t all = 0;
+        for (const auto& [h, each] : buffers_) all += each.bytes.size();
+        if (all > room_) return nullptr;
     }
     return b->second.bytes.data();
 }

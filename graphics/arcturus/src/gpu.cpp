@@ -154,6 +154,20 @@ std::unique_ptr<Bo> Gpu::newBo(uint64_t size, uint32_t flags, int* error, bool z
             return again;
         }
     }
+    std::unique_ptr<Bo> bo = kernelBo(n.size, flags, error);
+    if (bo == nullptr && *error == ENOMEM) {
+        // (no memory, or no room in the program's address space, where every buffer is mapped: what is only kept goes)
+        if (lowMemory_) lowMemory_();
+        cacheEmpty();
+        bo = kernelBo(n.size, flags, error);
+    }
+    return bo;
+}
+
+std::unique_ptr<Bo> Gpu::kernelBo(uint64_t size, uint32_t flags, int* error) {
+    MsmGemNew n{};
+    n.size = size;
+    n.flags = flags;
     if ((*error = t_->call(kGemNew, &n, sizeof(n))) != 0) {
         return nullptr;
     }
@@ -334,10 +348,17 @@ Gpu::~Gpu() {
         queuesGone_.wait(g, [this] { return queues_ == 0; });
     }
     forgetSurfaceBuffers(this);
+    cacheEmpty();
+}
+
+void Gpu::cacheEmpty() {
     std::vector<Cached> gone;
-    for (auto& [key, v] : cache_) gone.insert(gone.end(), v.begin(), v.end());
-    cache_.clear();
-    cacheBytes_ = 0;
+    {
+        std::lock_guard<std::mutex> g(cacheLock_);
+        for (auto& [key, v] : cache_) gone.insert(gone.end(), v.begin(), v.end());
+        cache_.clear();
+        cacheBytes_ = 0;
+    }
     closeCached(gone);
 }
 

@@ -416,6 +416,33 @@ TEST(command_memory_is_used_again) {
     CHECK(r.fake->liveBuffers() <= 4);
 }
 
+TEST(what_is_only_kept_goes_when_there_is_no_memory) {
+    // The cache's buffers and what the engine's owner says it can do without make room for one that does not fit; the
+    // phone's program had 4 GB of address space, all of it buffers nobody used any more, and was refused for ever.
+    Rig r;
+    std::shared_ptr<Buffer> held = buffer(r, 4 << 20);
+    uint32_t asked = 0;
+    r.gpu->onLowMemory([&] {
+        asked++;
+        held.reset();
+    });
+    { auto a = buffer(r, 1 << 20); }
+    CHECK_EQ(r.gpu->cachedBytes(), uint64_t(1) << 20);
+    const uint32_t live = r.fake->liveBuffers();
+    r.fake->setRoom(10 << 20);
+    auto fits = buffer(r, 4 << 20);
+    CHECK_EQ(asked, 0u);
+    auto b = buffer(r, 5 << 20);
+    CHECK_EQ(asked, 1u);
+    CHECK_EQ(r.gpu->cachedBytes(), 0u);
+    CHECK_EQ(r.fake->liveBuffers(), live);   // (two more, and two gone)
+    // the twin: with nothing left to let go of it is refused, once, and leaves nothing behind
+    std::string why;
+    CHECK(newBuffer(*r.gpu, 5 << 20, &why) == nullptr);
+    CHECK_EQ(asked, 2u);
+    CHECK_EQ(r.fake->liveBuffers(), live);
+}
+
 TEST(buffers_are_given_back) {
     // let go of, a buffer is kept by the Gpu for the next one of its size (Gpu::cache_), open in the kernel and no longer
     // counted as allocated; one larger than the cache keeps any of is closed at once

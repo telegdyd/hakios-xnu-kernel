@@ -12,6 +12,7 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -223,6 +224,9 @@ public:
     std::unique_ptr<Bo> newBo(uint64_t size, uint32_t flags, int* error, bool zeroed = true);
     // the bytes of the buffers newBo made, let go of and kept for the next newBo of their size (see cache_)
     uint64_t cachedBytes();
+    // called when there is no memory for a newBo, on its thread: what its owner holds of ours and does not need is let go of
+    // there. The cache is emptied next, and the kernel asked once more. Set once, before the first newBo.
+    void onLowMemory(std::function<void()> f) { lowMemory_ = std::move(f); }
     // the bytes of every Bo newBo made and that is still the GPU's: MTLDevice's currentAllocatedSize, which a game
     // sizes what it keeps resident by (Resident Evil 4 asks)
     uint64_t allocatedBytes() const { return allocated_.load(std::memory_order_relaxed); }
@@ -303,6 +307,10 @@ private:
     // *GONE, closed by the caller after the lock
     void cacheTrim(int64_t now, uint64_t keep, std::vector<Cached>* gone);
     void closeCached(const std::vector<Cached>& gone);
+    void cacheEmpty();
+    // SIZE bytes (whole pages) of the kernel's, mapped; nullptr with *error
+    std::unique_ptr<Bo> kernelBo(uint64_t size, uint32_t flags, int* error);
+    std::function<void()> lowMemory_;
 };
 
 }  // namespace arcturus::engine

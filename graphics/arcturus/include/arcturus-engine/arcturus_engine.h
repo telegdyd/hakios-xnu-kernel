@@ -70,6 +70,9 @@ bool arcturus_engine_chip_known(uint32_t chip);
 /* (for the tests: a device on the fake GPU, which runs the packets in this process) */
 arcturus_engine_device *arcturus_engine_open_fake(void);
 void arcturus_engine_close(arcturus_engine_device *device);
+/* FREED is called with CONTEXT, on the thread that asks, when there is no memory for a buffer or a texture: whatever of the
+ * engine's memory the caller holds and does not need is to be freed there; then it is tried once more. Set before the first. */
+void arcturus_engine_set_low_memory(arcturus_engine_device *device, void (*freed)(void *context), void *context);
 /* the chip id (0x06030500 on the phone: the kernel's GPU_ID is 0, the chip id is what names the GPU) */
 uint64_t arcturus_engine_gpu_id(arcturus_engine_device *device);
 /* whether its kernels store into compressed textures (Texture::storable): the A730's do, the A635's do not */

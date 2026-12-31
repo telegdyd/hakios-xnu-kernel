@@ -888,6 +888,8 @@ void CommandBuffer::finish(Status s, bool recycle) {
         // handlers, which touch nothing of them (the stamps they may read are held apart) and may let go of the queue
         kept_.clear();
         groupsKept_ = nullptr;
+        workClock_ = Piece{};   // (a piece of a slab holds all of it: a program that keeps its finished command buffers -- one
+                                // autorelease pool around Geekbench's whole run -- kept 256 KB for each)
         slab_.reset();
         slabUsed_ = 0;
         slabZeroed_ = false;

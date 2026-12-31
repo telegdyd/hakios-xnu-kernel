@@ -1011,12 +1011,20 @@ hm_layout_rows(ArcturusTextureLayout *l, unsigned bw, unsigned bh, unsigned byte
 	pthread_mutex_t _leaving;
 	arcturus_engine_buffer *_left[HM_HEAP_LEFT];
 	unsigned _leftCount;
+	unsigned _alive;                    /* (under _leaving) its resources that are objects still */
+	/* in the row of the heaps that have memory left and no resource (hm_idle_heaps; under hm_idle_lock), and since when */
+	ArcturusHeap *_idleBefore, *_idleAfter;
+	double _idleSince;
+	BOOL _idle;
 	arcturus_engine_buffer *_whole;     /* a placement heap's memory; NULL: another kind of heap, or one too large for a buffer */
 }
 - (instancetype)initWithDevice:(id)device descriptor:(MTLHeapDescriptor *)descriptor;
 - (void)hakiosGiveBack:(NSUInteger)bytes;
 - (void)hakiosLeave:(arcturus_engine_buffer *)memory;
+- (void)hakiosMade;     /* a resource of it */
+- (void)hakiosGone;     /* ... has been let go of */
 @end
+static void hm_heaps_let_go(void *context);
 
 /* An argument encoder (MTLArgumentEncoder) over the layout the AIR front end reads back (nir_air.h, air_argbuf): the
  * set as the struct it is in the shader, its members in order of their [[id(n)]] at their natural alignment -- a
@@ -2095,8 +2103,110 @@ HM_REFUSES_OUT_LOUD
 	}
 	return self;
 }
+/*
+ * The memory a heap's textures left lies there for its next ones, and a heap can live long after its last: MPS makes heaps for a
+ * command buffer and lets go of them with it, and a program that keeps its finished command buffers keeps those. (Geekbench
+ * runs its whole benchmark in one autorelease pool: 1.8 GB in 213 heaps without a resource, and then no room for the
+ * next.) So a heap that has had no resource for a second gives that memory back, as the engine's own cache does, and at
+ * once when there is none for somebody else; it is only memory nobody may read: the next texture gets new. A heap
+ * with a resource keeps what it has, since that is how the others come to lie over it.
+ */
+#define HM_HEAP_IDLE    1.0             /* seconds */
+static pthread_mutex_t hm_idle_lock = PTHREAD_MUTEX_INITIALIZER;        /* (taken before a heap's _leaving) */
+static ArcturusHeap *hm_idle_first, *hm_idle_last;                      /* the longest idle first; not retained: -dealloc takes it out */
+static BOOL hm_idle_awaited;                                            /* hm_heaps_tick will come */
+
+static void hm_heaps_tick(void *context);
+
+/* (under hm_idle_lock) */
+static void
+hm_heaps_await(double seconds)
+{
+	if (hm_idle_awaited || hm_idle_first == nil) return;
+	hm_idle_awaited = YES;
+	dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(seconds * NSEC_PER_SEC)), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0),
+			 NULL, hm_heaps_tick);
+}
+- (void)hakiosIdleLeave        /* (under hm_idle_lock) */
+{
+	if (!_idle) return;
+	if (_idleBefore != nil) _idleBefore->_idleAfter = _idleAfter; else hm_idle_first = _idleAfter;
+	if (_idleAfter != nil) _idleAfter->_idleBefore = _idleBefore; else hm_idle_last = _idleBefore;
+	_idleBefore = _idleAfter = nil;
+	_idle = NO;
+}
+/* the memory of the heaps idle since BEFORE or longer */
+static void
+hm_heaps_give(double before)
+{
+	for (;;) {
+		arcturus_engine_buffer *out[HM_HEAP_LEFT];
+		unsigned outs = 0;
+		ArcturusHeap *heap;
+
+		pthread_mutex_lock(&hm_idle_lock);
+		heap = hm_idle_first;
+		if (heap == nil || heap->_idleSince > before) {
+			pthread_mutex_unlock(&hm_idle_lock);
+			return;
+		}
+		[heap hakiosIdleLeave];
+		pthread_mutex_lock(&heap->_leaving);
+		if (heap->_alive == 0) {        /* (it may have been used again since) */
+			while (heap->_leftCount > 0) out[outs++] = heap->_left[--heap->_leftCount];
+		}
+		pthread_mutex_unlock(&heap->_leaving);
+		pthread_mutex_unlock(&hm_idle_lock);
+		/* (what a command buffer still uses goes with that) */
+		for (unsigned i = 0; i < outs; i++) arcturus_engine_buffer_free(out[i]);
+	}
+}
+static void
+hm_heaps_tick(void *context)
+{
+	(void)context;
+	hm_heaps_give(hm_now() - HM_HEAP_IDLE);
+	pthread_mutex_lock(&hm_idle_lock);
+	hm_idle_awaited = NO;
+	if (hm_idle_first != nil) hm_heaps_await(fmax(0.05, hm_idle_first->_idleSince + HM_HEAP_IDLE - hm_now()));
+	pthread_mutex_unlock(&hm_idle_lock);
+}
+/* there is no memory for something (arcturus_engine_set_low_memory) */
+static void
+hm_heaps_let_go(void *context)
+{
+	(void)context;
+	hm_heaps_give(INFINITY);
+}
+- (void)hakiosMade
+{
+	pthread_mutex_lock(&_leaving);
+	_alive++;
+	pthread_mutex_unlock(&_leaving);
+}
+- (void)hakiosGone
+{
+	BOOL idle;
+
+	pthread_mutex_lock(&_leaving);
+	idle = --_alive == 0 && _leftCount != 0;
+	pthread_mutex_unlock(&_leaving);
+	if (!idle) return;
+	pthread_mutex_lock(&hm_idle_lock);
+	[self hakiosIdleLeave];
+	_idleSince = hm_now();
+	_idleBefore = hm_idle_last;
+	if (hm_idle_last != nil) hm_idle_last->_idleAfter = self; else hm_idle_first = self;
+	hm_idle_last = self;
+	_idle = YES;
+	hm_heaps_await(HM_HEAP_IDLE);
+	pthread_mutex_unlock(&hm_idle_lock);
+}
 - (void)dealloc
 {
+	pthread_mutex_lock(&hm_idle_lock);
+	[self hakiosIdleLeave];
+	pthread_mutex_unlock(&hm_idle_lock);
 	for (unsigned i = 0; i < _leftCount; i++) arcturus_engine_buffer_free(_left[i]);
 	if (_whole != NULL) arcturus_engine_buffer_free(_whole);   /* (its resources keep the memory) */
 	pthread_mutex_destroy(&_leaving);
@@ -4013,6 +4123,7 @@ hm_shared_cache_parent(const char *dir)
 	 * worse than none: it lets CoreAnimation choose the Metal road and abort on it.
 	 */
 	_gpu = arcturus_engine_open();
+	if (_gpu != NULL) arcturus_engine_set_low_memory(_gpu, hm_heaps_let_go, NULL);
 	if (_gpu == NULL) {
 		hm_print("no device: %s\n", arcturus_engine_error());
 		[self release];
@@ -6857,6 +6968,7 @@ HM_REFUSES_OUT_LOUD
 	}
 	if (_madeFrom != nil) {
 		[_madeFrom hakiosGiveBack:atomic_exchange(&_heapBytes, 0)];
+		[_madeFrom hakiosGone];
 		[_madeFrom release];
 	}
 	if (_deallocator != nil) {
@@ -6879,11 +6991,13 @@ HM_REFUSES_OUT_LOUD
 - (void)hakiosSetHeap:(ArcturusHeap *)heap bytes:(NSUInteger)bytes
 {
 	_madeFrom = [heap retain];
+	[heap hakiosMade];
 	atomic_store(&_heapBytes, bytes);
 }
 - (void)hakiosSetHeap:(ArcturusHeap *)heap offset:(NSUInteger)offset
 {
 	_madeFrom = [heap retain];
+	[heap hakiosMade];
 	_heapOffset = offset;
 }
 
@@ -7083,6 +7197,7 @@ HM_REFUSES_OUT_LOUD
 	}
 	if (_madeFrom != nil) {
 		[_madeFrom hakiosGiveBack:atomic_exchange(&_heapBytes, 0)];
+		[_madeFrom hakiosGone];
 		[_madeFrom release];
 	}
 	if (_iosurface != NULL) {
@@ -7115,6 +7230,7 @@ HM_REFUSES_OUT_LOUD
 - (void)hakiosSetHeap:(ArcturusHeap *)heap bytes:(NSUInteger)bytes left:(BOOL)left
 {
 	_madeFrom = [heap retain];
+	[heap hakiosMade];
 	_heapLeft = left;
 	_heapSize = bytes;
 	atomic_store(&_heapBytes, bytes);
@@ -7123,6 +7239,7 @@ HM_REFUSES_OUT_LOUD
 - (void)hakiosSetHeap:(ArcturusHeap *)heap bytes:(NSUInteger)bytes offset:(NSUInteger)offset
 {
 	_madeFrom = [heap retain];
+	[heap hakiosMade];
 	_heapSize = bytes;
 	_heapOffset = offset;
 	_placed = YES;
@@ -8790,9 +8907,7 @@ HM_REFUSES_OUT_LOUD
 	}
 	for (unsigned k = 0; k < _canaryCount; k++) [_canary[k].buffer release];
 	free(_canary);
-	/* (its GPU work is over now: the arenas may be written again) */
-	if (_arenas != nil) hm_arenas_give(_arenas);
-	[_arenas release];
+	[_arenas release];      /* (of one that failed or never ran: not for another's bytes. -hakiosCompletedNow gave the others back) */
 	[_scheduled release];
 	[_completed release];
 	[_signals release];
@@ -10675,6 +10790,20 @@ hm_completed(arcturus_engine_cb *cb, void *context)
 		}
 	}
 	if (_canaryCount != 0) [self hakiosCanaryCheck];
+
+	/* its GPU work is over: the arenas may be written again. Now, not when this object goes: Geekbench keeps every command
+	 * buffer of its run in one autorelease pool, with 64 KB each */
+	if (arcturus_engine_cb_status(_cb) != ARCTURUS_ENGINE_ERROR) {
+		NSMutableArray *arenas;
+
+		@synchronized (self) {
+			arenas = _arenas;
+			_arenas = nil;
+			_arenaUsed = 0;
+		}
+		if (arenas != nil) hm_arenas_give(arenas);
+		[arenas release];
+	}
 
 	[self error];   /* built now, on the completing thread, so that a handler reading -error gets the sentence */
 	[self hakiosScheduledNow];   /* (see -hakiosDeliverScheduled: they come first) */

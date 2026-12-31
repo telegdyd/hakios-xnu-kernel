@@ -1542,6 +1542,24 @@ TEST(a_grid_its_threadgroups_do_not_divide_is_run_in_pieces) {
 }
 
 // kernels for long: handed over in pieces, each one the state of its own, in order, before what is committed behind them
+TEST(a_finished_command_buffer_that_is_kept_holds_none_of_the_queues_memory) {
+    // A program may keep every command buffer of its run (an autorelease pool around all of it does). Done, each has given
+    // its slabs back: the hundredth runs in the memory of the second.
+    Rig r;
+    auto out = buffer(r, 4096, 0);
+    uint32_t c[4] = {1, 0, 0, 0}, live = 0;
+    std::vector<std::shared_ptr<CommandBuffer>> kept;
+    for (int i = 0; i < 100; i++) {
+        kept.push_back(r.queue->commandBuffer());
+        for (int k = 0; k < 2; k++) CHECK(kept.back()->dispatch(kernels::fill_id, kGroups16, nullptr, {Binding{out.get(), 0}}, c));
+        kept.back()->commit();
+        kept.back()->waitUntilCompleted();
+        CHECK(kept.back()->status() == CommandBuffer::kCompleted);
+        if (i == 1) live = r.fake->liveBuffers();
+    }
+    CHECK_EQ(r.fake->liveBuffers(), live);
+}
+
 TEST(a_long_row_of_dispatches_is_handed_over_in_pieces) {
     Rig r;
     auto out = buffer(r, 4096, 0xcccccccc);

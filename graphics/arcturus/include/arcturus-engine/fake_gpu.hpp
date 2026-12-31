@@ -245,6 +245,9 @@ public:
 
     Stats stats();
     uint32_t liveBuffers();
+    // room for BYTES of mapped buffers from now on: one more that does not fit is made and cannot be mapped, as on the phone
+    // when a program's address space is full
+    void setRoom(uint64_t bytes);
     // An IOSurface the kernel would know by ID: its pixels at OFFSET, ROW_BYTES apart, in a buffer of whole pages, which
     // kHakiosSurface hands out (the same handle while it is open, as the kernel does) and which outlives the buffer
     // (the surface owns the memory). CLIENT: a surface around a program's own memory, which the kernel refuses.
@@ -434,6 +437,7 @@ private:
     // memory holds
     static void ubwcCode(uint64_t base, uint64_t at, uint8_t* p, uint64_t n);
     uint32_t dirtyNext_ = 0;
+    uint64_t room_ = ~0ull;
     // the copy of execBlit, into IMAGE when the destination is a UBWC one
     bool execCopy(uint32_t fmt, uint32_t bpp, uint32_t ifmt, uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1, uint64_t base, uint64_t pitch, bool tiled,
                   Ubwc* image);
