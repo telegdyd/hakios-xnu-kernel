@@ -1313,9 +1313,9 @@ blur_prepare(id self, SEL sel, id parameters, id format, id media)
  * else, not even the blur. Here it is known already, from the depth (camera_depth.m), and is hung on the picture. Natural
  * Light, which has no parameters, does without.
  *
- * Where skin is ("StreamingSkinSegmentationMask") tells the lights which part of it to light as a face. The network for that
- * wants a neural engine, so the mask says nowhere: a face stays as it is. With none at all AppleCVA takes the lights' first
- * form, in which High-Key Light Mono is not black and white.
+ * Where skin is ("StreamingSkinSegmentationMask") tells the lights which part of it to light as a face. That is looked for with the
+ * depth, too (camera_skin.m); as long as it is not known the mask says nowhere, and a face stays as it is. With none at all AppleCVA
+ * takes the lights' first form, in which High-Key Light Mono is not black and white.
  */
 #define MASK_WIDE 512
 #define MASK_HIGH 384
@@ -1342,22 +1342,27 @@ new_mask(void)
 	return pool != NULL && CVPixelBufferPoolCreatePixelBuffer(NULL, pool, &made) == kCVReturnSuccess ? made : NULL;
 }
 
+/* What `fill' has of the newest picture; NULL: nothing. The last one again as long as there is no other. */
+struct seen {
+	bool (*fill)(CVPixelBufferRef);
+	CVPixelBufferRef last;
+	unsigned number;
+	bool there;
+};
+
 static CVPixelBufferRef
-seen_mask(void)
+seen_mask(struct seen *of)
 {
-	static CVPixelBufferRef last;
-	static unsigned number;
-	static bool there;
 	const unsigned now = hakios_depth_number();
-	CVPixelBufferRef made = last == NULL || now != number ? new_mask() : NULL;
+	CVPixelBufferRef made = of->last == NULL || now != of->number ? new_mask() : NULL;
 
 	if (made != NULL) {
-		there = hakios_depth_mask(made);
-		number = now;
-		CVPixelBufferRelease(last);
-		last = made;
+		of->there = of->fill(made);
+		of->number = now;
+		CVPixelBufferRelease(of->last);
+		of->last = made;
 	}
-	return there ? last : NULL;
+	return of->there ? of->last : NULL;
 }
 
 static CVPixelBufferRef
@@ -1376,7 +1381,14 @@ static void (*original_blur_render)(id, SEL, id, CVPixelBufferRef, void *, CVPix
 static void
 blur_render(id self, SEL sel, id parameters, CVPixelBufferRef picture, void *sample_buffer, CVPixelBufferRef into, id done)
 {
-	CVPixelBufferRef who = parameters != nil && sample_buffer != NULL ? seen_mask() : NULL, skin = who != NULL ? no_skin() : NULL;
+	static struct seen people = { .fill = hakios_depth_mask }, skins = { .fill = hakios_depth_skin };
+	CVPixelBufferRef who = parameters != nil && sample_buffer != NULL ? seen_mask(&people) : NULL, skin = NULL;
+
+	if (who != NULL) {
+		hakios_depth_ask_skin();
+		skin = seen_mask(&skins);
+		skin = skin != NULL ? skin : no_skin();
+	}
 	CMSampleBufferRef mask = who != NULL ? as_media(sample_buffer, who) : NULL, bare = skin != NULL ? as_media(sample_buffer, skin) : NULL;
 
 	if (mask != NULL) {

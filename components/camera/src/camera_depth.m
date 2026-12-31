@@ -14,6 +14,9 @@
  * picture they are handed, and the camera's, of 2.5 MB with a copy of 7 for the GPU, filled the memory in a minute.
  *
  * Vision is loaded once Portrait is opened: the camera's daemon has no use for it before.
+ *
+ * With one of Portrait's lights on, where skin is of the person is looked for as well (camera_skin.m), about once a second, and that
+ * mask goes along with theirs.
  */
 #import <Foundation/Foundation.h>
 #include <dispatch/dispatch.h>
@@ -25,6 +28,7 @@
 
 #include "camera_depth.h"
 #include "camera_follow.h"
+#include "camera_skin.h"
 
 #define WIDE    256
 #define HIGH    256
@@ -43,6 +47,9 @@
 /* for things, from the end of one look to the next: each takes a third of a second, and the viewfinder some pictures */
 #define LOOK_THINGS     1500
 #define LOOK_THINGS_STILL 6000
+/* for skin, from the end of one look to the next: each takes a tenth of a second of the GPU */
+#define LOOK_SKIN       900
+#define SKIN_ASKED      1000    /* it is looked for as long as it was asked for this many ms ago at most */
 #define ELSEWHERE       4       /* what is so many dots (of 96 or 128) from where it was is no longer still; the noise of the dark is 2 */
 #define UNLIKE          16
 /* Dots of a picture along and down each of a small one's, whose mean it is */
@@ -76,6 +83,10 @@ static uint32_t mask_wide, mask_high;
 static int mask_turn;
 static bool somebody, at_work;
 static float subject[4];                /* the focus's window on them, in the mask */
+/* (under the lock) where skin is of the person `key' has, in the same picture; and in the newest one; and when it was last asked for */
+static uint8_t skin_key[HIGH][WIDE], skin[HIGH][WIDE];
+static bool skin_known;
+static uint64_t skin_asked;
 static unsigned session;                /* one more each time Portrait is over: what was asked for before counts no more */
 static unsigned number;                 /* the mask's: one more with each, and when it counts no more */
 
@@ -218,7 +229,7 @@ static uint64_t person_sum;
 static int
 seen(CVPixelBufferRef made, int turn, unsigned asked, bool thing)
 {
-	static uint8_t is[HIGH][WIDE], things[HIGH][WIDE];
+	static uint8_t is[HIGH][WIDE], things[HIGH][WIDE], skin_there[HIGH][WIDE];
 	uint32_t wide = turn % 2 == 0 ? 256 : 192, high = turn % 2 == 0 ? 192 : 256;
 	uint64_t sum = 0, all;
 
@@ -262,6 +273,20 @@ seen(CVPixelBufferRef made, int turn, unsigned asked, bool thing)
 	bool there = sum > (uint64_t)wide * high * 255 / 100;
 	int who = there ? SOMEBODY : NOBODY;
 
+	/* (what is read here is written on this thread alone, but for `skin_known', which another may take back) */
+	pthread_mutex_lock(&lock);
+	const bool skin_goes_along = skin_known && key_turn == turn && key_wide == wide && key_high == high;
+	pthread_mutex_unlock(&lock);
+	if (skin_goes_along) {
+		static struct follow_moved since;
+
+		follow_find(&since, &key_picture, &looked_at, skin_key[0], WIDE, wide, high);
+		if (since.most > 0) {
+			follow_move(&since, skin_key[0], skin_there[0], WIDE, wide, high);
+		} else {
+			memcpy(skin_there, skin_key, sizeof(skin_there));
+		}
+	}
 	pthread_mutex_lock(&lock);
 	bool take = asked == session, of_thing = thing;
 
@@ -287,6 +312,10 @@ seen(CVPixelBufferRef made, int turn, unsigned asked, bool thing)
 	}
 	person_sum = thing || who != SOMEBODY_NEW ? 0 : person_sum;
 	if (take) {
+		skin_known = skin_goes_along && skin_known && there && !of_thing;
+		if (skin_known) {
+			memcpy(skin_key, skin_there, sizeof(skin_key));
+		}
 		memcpy(key, is, sizeof(key));
 		key_wide = wide;
 		key_high = high;
@@ -330,6 +359,11 @@ follow(const struct follow_picture *now, int turn)
 			follow_move(&moved, key[0], mask[0], WIDE, key_wide, key_high);
 		} else {
 			memcpy(mask, key, sizeof(mask));
+		}
+		if (skin_known && moved.most > 0) {
+			follow_move(&moved, skin_key[0], skin[0], WIDE, key_wide, key_high);
+		} else if (skin_known) {
+			memcpy(skin, skin_key, sizeof(skin));
 		}
 		mask_wide = key_wide;
 		mask_high = key_high;
@@ -449,6 +483,32 @@ look_for_things(Class handler, CVPixelBufferRef picture, int turn, unsigned aske
 	}
 }
 
+/* Where skin is in UPRIGHT, the picture that has just been looked at for people, if it is time for that */
+static void
+look_for_skin(CVPixelBufferRef upright, int turn, unsigned asked)
+{
+	static uint8_t is[HIGH][WIDE];
+	static uint64_t last;
+	const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+	const uint32_t wide = (uint32_t)CVPixelBufferGetWidth(upright), high = (uint32_t)CVPixelBufferGetHeight(upright);
+
+	pthread_mutex_lock(&lock);
+	const bool due = asked == session && key_somebody && !key_thing && key_turn == turn && key_wide == wide && key_high == high &&
+	    now - skin_asked < SKIN_ASKED * NSEC_PER_MSEC && (!skin_known || now - last >= LOOK_SKIN * NSEC_PER_MSEC);
+	pthread_mutex_unlock(&lock);
+	if (!due || !hakios_skin_look(upright, is[0], WIDE)) {
+		return;
+	}
+	last = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+	pthread_mutex_lock(&lock);
+	/* (nobody else has made a new `key' meanwhile: it is still of this picture) */
+	if (asked == session) {
+		memcpy(skin_key, is, sizeof(skin_key));
+		skin_known = key_new = true;
+	}
+	pthread_mutex_unlock(&lock);
+}
+
 static void
 look(CVPixelBufferRef picture, int turn, unsigned asked)
 {
@@ -493,11 +553,15 @@ look(CVPixelBufferRef picture, int turn, unsigned asked)
 		if (who != SOMEBODY) {
 			look_for_things(handler, picture, turn, asked, who == SOMEBODY_NEW);
 		}
+		if (done && who != NOBODY) {
+			look_for_skin(upright, turn, asked);
+		}
 	}
 }
 
-void
-hakios_depth_see(CVPixelBufferRef picture, int turn)
+/* What looks, one thing after the other */
+static dispatch_queue_t
+looks(void)
 {
 	static dispatch_queue_t queue;
 	static dispatch_once_t once;
@@ -506,6 +570,12 @@ hakios_depth_see(CVPixelBufferRef picture, int turn)
 		queue = dispatch_queue_create("com.hakios.camera.depth", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL,
 		    QOS_CLASS_USER_INITIATED, 0));
 	});
+	return queue;
+}
+
+void
+hakios_depth_see(CVPixelBufferRef picture, int turn)
+{
 	if (CVPixelBufferGetPixelFormatType(picture) != kCVPixelFormatType_420YpCbCr8BiPlanarFullRange ||
 	    CVPixelBufferLockBaseAddress(picture, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) {
 		return;
@@ -530,7 +600,7 @@ hakios_depth_see(CVPixelBufferRef picture, int turn)
 		return;
 	}
 	CVPixelBufferRetain(picture);
-	dispatch_async(queue, ^{
+	dispatch_async(looks(), ^{
 		look(picture, turn, asked);
 		CVPixelBufferRelease(picture);
 		pthread_mutex_lock(&lock);
@@ -559,9 +629,9 @@ mask_lies(void)
 	};
 }
 
-/* The mask along line Y of a picture of WIDTH by HEIGHT, 0 to 255 (lock held) */
+/* OF, which lies as the mask does, along line Y of a picture of WIDTH by HEIGHT, 0 to 255 (lock held) */
 static void
-mask_line(const struct lies *l, size_t y, size_t width, size_t height, float line[])
+mask_line(uint8_t of[HIGH][WIDE], const struct lies *l, size_t y, size_t width, size_t height, float line[])
 {
 	const float v = (y + 0.5f) / height;
 
@@ -570,7 +640,7 @@ mask_line(const struct lies *l, size_t y, size_t width, size_t height, float lin
 		const uint32_t ix = (uint32_t)mx, iy = (uint32_t)my;
 		const float fx = mx - ix, fy = my - iy;
 
-		line[x] = (mask[iy][ix] * (1 - fx) + mask[iy][ix + 1] * fx) * (1 - fy) + (mask[iy + 1][ix] * (1 - fx) + mask[iy + 1][ix + 1] * fx) * fy;
+		line[x] = (of[iy][ix] * (1 - fx) + of[iy][ix + 1] * fx) * (1 - fy) + (of[iy + 1][ix] * (1 - fx) + of[iy + 1][ix + 1] * fx) * fy;
 	}
 }
 
@@ -595,7 +665,7 @@ hakios_depth_fill(CVPixelBufferRef map, float distance)
 		uint16_t *line = (uint16_t *)(void *)(to + y * stride);
 
 		if (l.there) {
-			mask_line(&l, y, width, height, is);
+			mask_line(mask, &l, y, width, height, is);
 		}
 		for (size_t x = 0; x < width; x++) {
 			line[x] = (uint16_t)(far + (near - far) * is[x] / 255);
@@ -606,29 +676,52 @@ hakios_depth_fill(CVPixelBufferRef map, float distance)
 	return l.there;
 }
 
-bool
-hakios_depth_mask(CVPixelBufferRef to)
+/* OF, which lies as the mask does, into TO, if it is `there' (lock held, and let go of) */
+static bool
+fill_mask(uint8_t of[HIGH][WIDE], bool there, CVPixelBufferRef to)
 {
 	const size_t width = CVPixelBufferGetWidth(to), height = CVPixelBufferGetHeight(to), stride = CVPixelBufferGetBytesPerRow(to);
 	float is[width];
 
-	if (CVPixelBufferLockBaseAddress(to, 0) != kCVReturnSuccess) {
+	const struct lies l = mask_lies();
+
+	if (!there || !l.there || CVPixelBufferLockBaseAddress(to, 0) != kCVReturnSuccess) {
+		pthread_mutex_unlock(&lock);
 		return false;
 	}
 	uint8_t *at = CVPixelBufferGetBaseAddress(to);
 
-	pthread_mutex_lock(&lock);
-	const struct lies l = mask_lies();
-
-	for (size_t y = 0; l.there && y < height; y++) {
-		mask_line(&l, y, width, height, is);
+	for (size_t y = 0; y < height; y++) {
+		mask_line(of, &l, y, width, height, is);
 		for (size_t x = 0; x < width; x++) {
 			at[y * stride + x] = (uint8_t)(is[x] + 0.5f);
 		}
 	}
 	pthread_mutex_unlock(&lock);
 	CVPixelBufferUnlockBaseAddress(to, 0);
-	return l.there;
+	return true;
+}
+
+bool
+hakios_depth_mask(CVPixelBufferRef to)
+{
+	pthread_mutex_lock(&lock);
+	return fill_mask(mask, true, to);
+}
+
+bool
+hakios_depth_skin(CVPixelBufferRef to)
+{
+	pthread_mutex_lock(&lock);
+	return fill_mask(skin, skin_known && !key_thing, to);
+}
+
+void
+hakios_depth_ask_skin(void)
+{
+	pthread_mutex_lock(&lock);
+	skin_asked = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+	pthread_mutex_unlock(&lock);
 }
 
 unsigned
@@ -722,7 +815,10 @@ hakios_depth_over(void)
 	pthread_mutex_lock(&lock);
 	session++;
 	number++;
-	somebody = key_somebody = key_thing = key_unsure = key_new = false;
+	somebody = key_somebody = key_thing = key_unsure = key_new = skin_known = false;
 	key_wide = 0;
 	pthread_mutex_unlock(&lock);
+	dispatch_async(looks(), ^{
+		hakios_skin_over();
+	});
 }

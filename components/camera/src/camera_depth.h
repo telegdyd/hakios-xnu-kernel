@@ -19,7 +19,10 @@ bool hakios_depth_fill(CVPixelBufferRef map, float distance);
 #define HAKIOS_DEPTH_UNIT       (1.0 / 2048)
 /* Into TO ('L008'), who or what is seen in the newest of them: 255 where they are. False: nobody is, TO is as it was. */
 bool hakios_depth_mask(CVPixelBufferRef to);
-/* One more each time what these two give may be another: with the same number (and distance) it is the same */
+/* Into TO ('L008'), where their skin is, 255 where it is. It is looked for while it is asked for. False: not known, TO is as it was. */
+bool hakios_depth_skin(CVPixelBufferRef to);
+void hakios_depth_ask_skin(void);
+/* One more each time what these give may be another: with the same number (and distance) it is the same */
 unsigned hakios_depth_number(void);
 
 /*
