@@ -566,6 +566,7 @@ struct output {
 	CVPixelBufferRef held[HELD];            /* the pictures given last, kept from the pool (see deliver) */
 	unsigned        held_next;
 	unsigned        most;                   /* the pictures the graph may have at once, 0: as many as it likes */
+	CVPixelBufferPoolRef own, own_like;     /* with `most': a pool of our own, and the graph's that it is made after */
 	bool            said_pool;
 	bool            said_lock;
 };
@@ -573,8 +574,8 @@ struct output {
 static void let_go(struct output *out);
 
 #define OUTPUTS 3
-/* those out at once in Portrait: OFFERS and HELD, the delay the graph has of its own, and three for the blur */
-#define DEPTH_PICTURES  12
+/* those out at once in Portrait: OFFERS and HELD, and the delay the graph has of its own */
+#define DEPTH_PICTURES  9
 static const char *const output_names[OUTPUTS] = { "PrimaryScaler", "SecondaryScaler", "StillImage" };
 
 #define MAX_ZOOM        30              /* (15x: the factors are the ultra-wide's) */
@@ -2422,7 +2423,21 @@ output_buffer(struct output *out)
 		 * Portrait's blur waits for the GPU several times a picture. What it does not keep up with waited in a row without
 		 * an end, 2.5 MB each and 7 more for the GPU's copy, until the memory was gone: past `most' a picture is left out, as
 		 * an iPhone's ISP leaves it out for want of a buffer.
+		 *
+		 * And they are not the graph's own: it has five in all, counted for an ISP that holds on to one or two, and the
+		 * blur draws into the same ones. With OFFERS and HELD of them here it found one now and then; once it had not, there
+		 * was none ever again, and the viewfinder stood still (a light chosen, and nobody there when Camera was opened).
 		 */
+		if (out->own_like != pool) {
+			CVPixelBufferPoolRelease(out->own);
+			CVPixelBufferPoolRelease(out->own_like);
+			out->own = NULL;
+			out->own_like = CVPixelBufferPoolRetain(pool);
+			(void)CVPixelBufferPoolCreate(NULL, CVPixelBufferPoolGetAttributes(pool), CVPixelBufferPoolGetPixelBufferAttributes(pool),
+			    &out->own);
+		}
+		pool = out->own != NULL ? out->own : pool;
+
 		CFNumberRef most = number_i(out->most);
 		const void *key[] = { kCVPixelBufferPoolAllocationThresholdKey }, *is[] = { most };
 		CFDictionaryRef limit = CFDictionaryCreate(NULL, key, is, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
@@ -2476,6 +2491,9 @@ let_go(struct output *out)
 			out->held[i] = NULL;
 		}
 	}
+	CVPixelBufferPoolRelease(out->own);
+	CVPixelBufferPoolRelease(out->own_like);
+	out->own = out->own_like = NULL;
 }
 
 static void
