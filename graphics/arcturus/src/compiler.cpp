@@ -666,10 +666,102 @@ bool scratchToLocal(nir_shader* nir) {
     return true;
 }
 
+// Numbers of 8 or 16 bits read from or written to a device buffer, several at once at a place aligned to 4 bytes (a uchar4, a
+// half4, a half3): whole dwords read and written as dwords. An SSBO here is a buffer of dwords (tools/mesa/
+// ir3-ssbo-subdword.patch), and ir3 cuts what is of bytes into single ones first, for the descriptors of bytes that turnip
+// has: a pixel, one dword, was then written by four pairs of atomics. A Geekbench filter took 120 ms for one photo.
+bool wholeDwords(nir_builder* b, nir_intrinsic_instr* intr, void*) {
+    const bool load = intr->intrinsic == nir_intrinsic_load_ssbo;
+    if (!load && intr->intrinsic != nir_intrinsic_store_ssbo) return false;
+    nir_def* value = load ? &intr->def : intr->src[0].ssa;
+    const unsigned bits = value->bit_size, comps = value->num_components, bytes = comps * bits / 8;
+    if ((bits != 8 && bits != 16) || bytes < 4 || nir_intrinsic_align(intr) < 4) return false;
+    if (!load && nir_intrinsic_write_mask(intr) != BITFIELD_MASK(comps)) return false;
+    const unsigned dwords = load ? DIV_ROUND_UP(bytes, 4) : bytes / 4, each = 32 / bits;
+    if (dwords > 4) return false;
+    const uint32_t mul = nir_intrinsic_align_mul(intr), offset = nir_intrinsic_align_offset(intr);
+    b->cursor = nir_before_instr(&intr->instr);
+    if (load) {
+        nir_def* whole = nir_load_ssbo(b, dwords, 32, intr->src[0].ssa, intr->src[1].ssa, .access = nir_intrinsic_access(intr), .align_mul = mul, .align_offset = offset);
+        nir_def* parts[NIR_MAX_VEC_COMPONENTS];
+        for (unsigned i = 0; i < comps; i++) {
+            parts[i] = nir_u2uN(b, nir_ushr_imm(b, nir_channel(b, whole, i / each), i % each * bits), bits);
+        }
+        nir_def_replace(&intr->def, nir_vec(b, parts, comps));
+        return true;
+    }
+    nir_def* parts[4];
+    for (unsigned d = 0; d < dwords; d++) {
+        for (unsigned i = 0; i < each; i++) {
+            nir_def* part = nir_ishl_imm(b, nir_u2u32(b, nir_channel(b, value, d * each + i)), i * bits);
+            parts[d] = i == 0 ? part : nir_ior(b, parts[d], part);
+        }
+    }
+    nir_store_ssbo(b, nir_vec(b, parts, dwords), intr->src[1].ssa, intr->src[2].ssa, .write_mask = BITFIELD_MASK(dwords), .access = nir_intrinsic_access(intr),
+                   .align_mul = mul, .align_offset = offset);
+    if (const unsigned left = comps - dwords * each) {
+        // (a half3's last, a uchar3's never: it has no whole dword)
+        nir_store_ssbo(b, nir_channels(b, value, BITFIELD_RANGE(dwords * each, left)), intr->src[1].ssa, nir_iadd_imm(b, intr->src[2].ssa, 4 * dwords),
+                       .write_mask = BITFIELD_MASK(left), .access = nir_intrinsic_access(intr), .align_mul = mul, .align_offset = (offset + 4 * dwords) % mul);
+    }
+    nir_instr_remove(&intr->instr);
+    return true;
+}
+
+// Whether DEF is worked out from a value that LOOP counts or carries from round to round (a phi at its head)
+bool countedBy(const nir_def* def, const nir_block* head, unsigned depth = 0) {
+    const nir_instr* instr = def->parent_instr;
+    if (instr->type == nir_instr_type_phi) return instr->block == head;
+    if (instr->type != nir_instr_type_alu || depth == 12) return false;
+    const nir_alu_instr* alu = nir_instr_as_alu(instr);
+    for (unsigned i = 0; i < nir_op_infos[alu->op].num_inputs; i++) {
+        if (countedBy(alu->src[i].src.ssa, head, depth + 1)) return true;
+    }
+    return false;
+}
+
+// The loops of a known number of rounds that index a local array by their count, marked to be unrolled whatever their
+// size: then the array is values. NIR unrolls a loop for its array only where the count itself is the index, and here it
+// is shifted and added to (the front end's arrays are of words); otherwise for its size alone, which MPS's convolution
+// passed with the loop that writes its running totals out (six rounds). A loop whose rounds together come to more than
+// kUnrolledCost instructions is left.
+constexpr unsigned kUnrolledRounds = 32, kUnrolledCost = 6144;
+bool unrollForLocals(nir_shader* nir) {
+    bool any = false;
+    nir_foreach_function_impl(impl, nir) {
+        nir_metadata_require(impl, nir_metadata_loop_analysis, nir_var_all, 1);
+        nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+                if (instr->type != nir_instr_type_intrinsic) continue;
+                nir_intrinsic_instr* in = nir_instr_as_intrinsic(instr);
+                if (in->intrinsic != nir_intrinsic_load_deref && in->intrinsic != nir_intrinsic_store_deref) continue;
+                nir_deref_instr* d = nir_src_as_deref(in->src[0]);
+                if (!nir_deref_mode_is(d, nir_var_function_temp) || !nir_deref_instr_has_indirect(d)) continue;
+                for (nir_cf_node* node = block->cf_node.parent; node != nullptr; node = node->parent) {
+                    if (node->type != nir_cf_node_loop) continue;
+                    nir_loop* loop = nir_cf_node_as_loop(node);
+                    const nir_loop_info* info = loop->info;
+                    if (loop->control == nir_loop_control_unroll || info == nullptr || !info->exact_trip_count_known ||
+                        info->max_trip_count > kUnrolledRounds || info->instr_cost * info->max_trip_count > kUnrolledCost) continue;
+                    bool counted = false;
+                    for (nir_deref_instr* at = d; at != nullptr && at->deref_type != nir_deref_type_var; at = nir_deref_instr_parent(at)) {
+                        counted = counted || (at->deref_type == nir_deref_type_array && countedBy(at->arr.index.ssa, nir_loop_first_block(loop)));
+                    }
+                    if (!counted) continue;
+                    loop->control = nir_loop_control_unroll;
+                    any = true;
+                }
+            }
+        }
+    }
+    return any;
+}
+
 // The local arrays the front end kept apart (split_locals), when those still read or written at an index computed at run
 // time come to more than registers hold: the largest back into private memory, until the rest fit. After ir3's first
-// round, which unrolls the loops of a known length: an array only such a loop indexed is plain values by then.
-void localsPastRegisters(nir_shader* nir) {
+// round, which unrolls the loops of a known length: an array only such a loop indexed is plain values by then. Where they
+// do not fit, first the loops that ir3 left for their size (unrollForLocals).
+void localsPastRegisters(ir3_compiler* compiler, ir3_shader_nir_options* options, nir_shader* nir, bool unrolled = false) {
     std::vector<nir_variable*> indexed;
     nir_foreach_function_impl(impl, nir) {
         nir_foreach_block(block, impl) {
@@ -695,6 +787,12 @@ void localsPastRegisters(nir_shader* nir) {
     for (size_t i = 0; i < sizes.size(); i++) {
         sum += sizes[i];
         if (sum <= kScratchInRegisters) continue;
+        if (!unrolled && unrollForLocals(nir)) {
+            ir3_optimize_loop(compiler, options, nir);
+            nir_lower_vars_to_ssa(nir);
+            ir3_optimize_loop(compiler, options, nir);
+            return localsPastRegisters(compiler, options, nir, true);
+        }
         // (every one of this size and more: the pass takes a size, not a list)
         nir_lower_vars_to_scratch(nir, nir_var_function_temp, int(sizes[i]) - 1, glsl_get_natural_size_align_bytes, glsl_get_natural_size_align_bytes);
         return;
@@ -1648,7 +1746,9 @@ bool compileVariant(Translation& t, PassOrder order, std::string* why) {
     scratchToLocal(nir);
     countTwoRoundLoops(nir);
     ir3_finalize_nir(compiler, &nirOptions, nir);
-    localsPastRegisters(nir);
+    localsPastRegisters(compiler, &nirOptions, nir);
+    // (after ir3 joined what lies side by side, before it cuts bytes apart: ir3_nir_post_finalize)
+    nir_shader_intrinsics_pass(nir, wholeDwords, nir_metadata_control_flow, nullptr);
     phase("ir3_finalize_nir");
     if (!lowerFbRead(nir, t.fbTargets, t.fbSamples, why)) return false;
 

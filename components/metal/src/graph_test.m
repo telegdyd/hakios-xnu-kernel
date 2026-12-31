@@ -1,7 +1,8 @@
 /*
  * graph_test: small graphs of Metal Performance Shaders Graph on the phone's GPU, each held against the same numbers
  * computed here on the processor. What Core ML on the GPU and every app with an MPSGraph stand on: MPSGraph asks for the
- * MPSNDArray kernels, specialised by function constants and linked with functions stitched for the graph.
+ * MPSNDArray kernels, specialised by function constants and linked with functions stitched for the graph. And two kernels
+ * of our own, for what such kernels ask of the driver's compiler: narrow numbers in buffers, and arrays of a thread's own.
  *
  *   graph_test [NAME...]     every graph, or the named ones
  *
@@ -808,6 +809,157 @@ buffers_kept(void)
 	return kept.count == FIRST + BUFFERS ? fmax(0, ((double)after - (double)before) / M) : INFINITY;
 }
 
+/* --- kernels of our own --- */
+
+static NSString *const kKernels = @
+	"#include <metal_stdlib>\n"
+	"using namespace metal;\n"
+	"kernel void pixels(device const uchar4 *in [[buffer(0)]], device uchar4 *a [[buffer(1)]], device half3 *b [[buffer(2)]],\n"
+	"                   device half4 *c [[buffer(3)]], device ushort2 *d [[buffer(4)]], device uchar3 *e [[buffer(5)]],\n"
+	"                   device packed_uchar4 *f [[buffer(6)]], device uchar *g [[buffer(7)]], uint i [[thread_position_in_grid]])\n"
+	"{\n"
+	"  uchar4 p = in[i];\n"
+	"  a[i] = p.bgra + uchar4(1, 2, 3, 4);\n"
+	"  b[i] = half3(p.xyz) / 2.0h;\n"
+	"  c[i] = half4(p) * 1.5h;\n"
+	"  d[i] = ushort2(p.xy) * ushort2(257, 3);\n"
+	"  e[i] = p.zyx ^ uchar3(0x55);\n"
+	"  f[i] = packed_uchar4(p.wzyx);\n"
+	"  g[i] = p.x / 2 + p.w / 2;\n"
+	"}\n"
+	"kernel void totals(device const float *in [[buffer(0)]], device float *out [[buffer(1)]], constant uint &width [[buffer(2)]],\n"
+	"                   uint i [[thread_position_in_grid]])\n"
+	"{\n"
+	"  float4 sum[6][4];\n"
+	"  for (uint r = 0; r < 6; r++) for (uint k = 0; k < 4; k++) sum[r][k] = float4(r, k, i, 1);\n"
+	"  for (uint n = 0; n < width; n++) {\n"
+	"    float4 v[4];\n"
+	"    for (uint k = 0; k < 4; k++) v[k] = float4(in[i + 16 * n + 4 * k], in[i + 16 * n + 4 * k + 1], in[i + 16 * n + 4 * k + 2], in[i + 16 * n + 4 * k + 3]);\n"
+	"    for (uint r = 0; r < 6; r++) for (uint k = 0; k < 4; k++) sum[r][k] += v[k] * float(r + 1) + v[(k + r) & 3].wzyx;\n"
+	"  }\n"
+	"  for (uint r = 0; r < 6; r++) {\n"
+	"    if (r + (i & 7) >= 12) break;\n"
+	"    device float4 *o = (device float4 *)(out + 96 * i + 16 * r);\n"
+	"    for (uint k = 0; k < 4; k++) o[k] = sum[r][k] * 0.5f + sum[(r + 1) % 6][k];\n"
+	"  }\n"
+	"}\n";
+
+/* kernel NAME over N threads with the COUNT buffers; false when it did not run */
+static bool
+kernel(NSString *name, id<MTLBuffer> __strong *buffers, int count, NSUInteger n)
+{
+	static id<MTLLibrary> library;
+	NSError *err = nil;
+
+	if (library == nil && (library = [gDevice newLibraryWithSource:kKernels options:nil error:&err]) == nil) {
+		printf("GRAPH the kernels' source: %s\n", err.localizedDescription.UTF8String);
+		return false;
+	}
+	id<MTLComputePipelineState> state = [gDevice newComputePipelineStateWithFunction:[library newFunctionWithName:name] error:&err];
+	if (state == nil) {
+		printf("GRAPH %s: %s\n", name.UTF8String, err.localizedDescription.UTF8String);
+		return false;
+	}
+	id<MTLCommandBuffer> cb = [gQueue commandBuffer];
+	id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+
+	[e setComputePipelineState:state];
+	for (int i = 0; i < count; i++) {
+		[e setBuffer:buffers[i] offset:0 atIndex:(NSUInteger)i];
+	}
+	[e dispatchThreads:MTLSizeMake(n, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+	[e endEncoding];
+	[cb commit];
+	[cb waitUntilCompleted];
+	return cb.status == MTLCommandBufferStatusCompleted;
+}
+
+/* how many numbers of 8 and 16 bits, alone and several at once, were written wrong */
+static double
+pixels(void)
+{
+	enum { N = 1 << 16 };
+	static const NSUInteger size[8] = { 4, 4, 8, 8, 4, 4, 4, 1 };
+	id<MTLBuffer> b[8];
+	unsigned x = 1, wrong = 0;
+
+	for (int i = 0; i < 8; i++) {
+		b[i] = [gDevice newBufferWithLength:N * size[i] options:0];
+		memset(b[i].contents, 0xee, N * size[i]);
+	}
+	uint8_t *in = b[0].contents;
+	for (int i = 0; i < 4 * N; i++) {
+		x = x * 1103515245 + 12345;
+		in[i] = (uint8_t)(x >> 16);
+	}
+	if (!kernel(@"pixels", b, 8, N)) {
+		return INFINITY;
+	}
+	const uint8_t *a = b[1].contents, *e = b[5].contents, *f = b[6].contents, *g = b[7].contents;
+	const __fp16 *h3 = b[2].contents, *h4 = b[3].contents;
+	const uint16_t *d = b[4].contents;
+	for (int i = 0; i < N; i++) {
+		const uint8_t *p = in + 4 * i;
+
+		for (int k = 0; k < 4; k++) {
+			wrong += a[4 * i + k] != (uint8_t)(p[k == 3 ? 3 : 2 - k] + k + 1);
+			wrong += h4[4 * i + k] != (__fp16)(p[k] * 1.5f);
+			wrong += f[4 * i + k] != p[3 - k];
+		}
+		for (int k = 0; k < 3; k++) {
+			wrong += h3[4 * i + k] != (__fp16)(p[k] / 2.0f);
+			wrong += e[4 * i + k] != (p[2 - k] ^ 0x55);
+		}
+		wrong += d[2 * i] != (uint16_t)(p[0] * 257);
+		wrong += d[2 * i + 1] != p[1] * 3;
+		wrong += g[i] != p[0] / 2 + p[3] / 2;
+	}
+	return wrong;
+}
+
+/* running totals in an array of a thread's own (384 bytes), filled and read by loops, some of them left out */
+static double
+totals(void)
+{
+	enum { N = 256, WIDTH = 5 };
+	id<MTLBuffer> b[3] = { [gDevice newBufferWithLength:(N + 16 * WIDTH) * 4 options:0], [gDevice newBufferWithLength:N * 96 * 4 options:0],
+			       [gDevice newBufferWithLength:4 options:0] };
+	float *in = b[0].contents;
+	const float *out = b[1].contents;
+	double most = 0;
+
+	fill(in, N + 16 * WIDTH, 31);
+	for (int i = 0; i < N * 96; i++) {
+		((float *)b[1].contents)[i] = -7;
+	}
+	*(uint32_t *)b[2].contents = WIDTH;
+	if (!kernel(@"totals", b, 3, N)) {
+		return INFINITY;
+	}
+	for (int i = 0; i < N; i++) {
+		double sum[6][16];
+
+		for (int r = 0; r < 6; r++) {
+			for (int k = 0; k < 16; k++) {
+				sum[r][k] = (double[]){ r, k / 4, i, 1 }[k % 4];
+				for (int n = 0; n < WIDTH; n++) {
+					const float *v = in + i + 16 * n;
+
+					sum[r][k] += v[k] * (double)(r + 1) + v[4 * ((k / 4 + r) & 3) + 3 - k % 4];
+				}
+			}
+		}
+		for (int r = 0; r < 6; r++) {
+			for (int k = 0; k < 16; k++) {
+				const double want = r + (i & 7) >= 12 ? -7 : sum[r][k] * 0.5 + sum[(r + 1) % 6][k];
+
+				most = fmax(most, fabs(out[96 * i + 16 * r + k] - want));
+			}
+		}
+	}
+	return most;
+}
+
 static const struct {
 	const char *name;
 	double (*run)(void);
@@ -836,6 +988,8 @@ static const struct {
 	{ "heap_memory", heap_memory, 24 },   /* (a quarter more for each: the steps the driver makes its buffers in) */
 	{ "heaps_idle", heaps_idle, 8 },
 	{ "buffers_kept", buffers_kept, 4 },
+	{ "pixels", pixels, 0 },
+	{ "totals", totals, 1e-4 },
 };
 
 int

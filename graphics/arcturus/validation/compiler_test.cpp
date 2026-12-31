@@ -2370,6 +2370,48 @@ TEST(an_array_filled_by_a_loop_of_two_rounds_is_not_private_memory) {
     }
 }
 
+// a pixel, four bytes at a place aligned to four, is read and written as the one dword it is (compiler.cpp: wholeDwords); three
+// bytes are not a dword, and are written by atomics
+TEST(a_pixel_in_a_buffer_is_one_load_and_one_store) {
+    if (!hasCompiler()) return;
+    std::string why;
+    std::vector<uint8_t> bc = bitcodeOf("pixel_swap");
+    CHECK(!bc.empty());
+    if (bc.empty()) return;
+    auto count = [](const std::string& s, const char* what) {
+        size_t n = 0;
+        for (size_t at = 0; (at = s.find(what, at)) != std::string::npos; at++) n++;
+        return n;
+    };
+    for (uint32_t chip : {kChipA730.id, kChipA635.id}) {
+        auto k = compileAir(bc.data(), bc.size(), &why, {}, chip);
+        CHECK(k != nullptr);
+        if (k == nullptr) return;
+        CHECK_EQ(count(k->listing, "stib"), 2u);     // (a uchar4; a half3's first two)
+        CHECK_EQ(count(k->listing, "atomic"), 2u);   // (a half3's third)
+        CHECK_EQ(count(k->listing, "ldib") + count(k->listing, "isam."), 1u);
+    }
+}
+
+// the same for an array that a loop of known rounds reads, however large the loop (compiler.cpp: unrollForLocals); one read
+// at a place no loop counts stays in private memory
+TEST(an_array_read_by_a_large_loop_of_known_rounds_is_not_private_memory) {
+    if (!hasCompiler()) return;
+    std::string why;
+    for (auto& [name, bytes] : {std::pair<const char*, uint32_t>{"totals_out", 0}, {"pvt_fill", 512}}) {
+        std::vector<uint8_t> bc = bitcodeOf(name);
+        CHECK(!bc.empty());
+        if (bc.empty()) return;
+        for (uint32_t chip : {kChipA730.id, kChipA635.id}) {
+            auto k = compileAir(bc.data(), bc.size(), &why, {}, chip);
+            CHECK(k != nullptr);
+            if (k == nullptr) return;
+            CHECK_EQ(k->kernel.pvtmemSize, bytes);
+            CHECK_EQ(k->listing.find("ldp") == std::string::npos, bytes == 0);
+        }
+    }
+}
+
 // what a kernel does with its threadgroup's number, size and its place in it, axis by axis: the place in the grid made of
 // them leaves an axis free, anything else does not (place_by_hand: x and y so, z by its place alone)
 TEST(a_kernel_that_makes_its_place_in_the_grid_by_hand_has_free_axes) {

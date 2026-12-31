@@ -6,6 +6,7 @@
 refs.ll   an array of buffers as one value, in structs, functions, linked functions, phis (the shape of MPS's kernels)
 forms.ll  bfloat and the 8-bit floats, and the small operations of the same kernels
 two_rounds.ll  an array filled by a loop of two rounds that ends by a truth
+totals_out.ll  an array read by a large loop of six rounds
 Their heads say which result is which. Exact, except the three of a transcendental function (a relative 2e-6).
 
 SPDX-License-Identifier: MIT
@@ -66,6 +67,18 @@ def two_rounds(air_run, kernels):
             for k in range(4):
                 total = (3 * total + a[g + 8 * row + k]) & 0xffffffff
         yield f"two_rounds: thread {g}", out[g], (old[g] + total) & 0xffffffff, 0
+
+
+def totals_out(air_run, kernels):
+    """six numbers a thread, some of them left as they were (totals_out.ll); as many words are said as there are threads"""
+    a, threads = [7 * i * i + 3 for i in range(192)], 96
+    out = run(air_run, threads, {0: a, 1: [77] * (6 * threads)}, f"{kernels}/totals_out.bc", "totals_out")[1]
+    for g in range(threads // 6):
+        for row in range(6):
+            v = row
+            for k in range(32):
+                v = (((v ^ (a[g + 16 * row + k % 16] * (16 * row + k % 16 + 1) & 0xffffffff)) * 33) + (v >> 5) + k % 16) & 0xffffffff
+            yield f"totals_out: thread {g} row {row}", out[6 * g + row], v if row + g < 12 else 77, 0
 
 
 def map_bits(v):
@@ -177,7 +190,7 @@ def forms(air_run, kernels):
 def main():
     air_run, kernels = sys.argv[1:3]
     checked = wrong = 0
-    for what in (refs, forms, two_rounds):
+    for what in (refs, forms, two_rounds, totals_out):
         for name, got, want, near in what(air_run, kernels):
             checked += 1
             same = got == want or (isinstance(want, float) and isinstance(got, float) and
