@@ -13,6 +13,8 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #import <MetalPerformanceShadersGraph/MetalPerformanceShadersGraph.h>
+#import <IOSurface/IOSurfaceRef.h>
+#import <objc/message.h>
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
@@ -348,34 +350,35 @@ matmul_half(void)
 	});
 }
 
-/* X rounded to bfloat16: the upper half of a float, the nearest, a half to even */
-static float
-brain(float x)
-{
-	uint32_t b;
-
-	memcpy(&b, &x, 4);
-	b = (b + 0x7fff + (b >> 16 & 1)) & 0xffff0000u;
-	memcpy(&x, &b, 4);
-	return x;
-}
-
+/* a choice by a comparison, whose truths are a tensor of their own; its answer read through the tensor data's surface */
 static double
-bfloat(void)
+choose(void)
 {
-	enum { N = 6 * 50 };
-	const MPSDataType kind = (MPSDataType)0x90000010u;   /* MPSDataTypeBFloat16, which the SDK of iOS 16 has not */
-	return one(@[ @6, @50 ], 14, ^(MPSGraph *g, MPSGraphTensor *t) {
-		MPSGraphTensor *b = [g castTensor:t toType:kind name:@"b"];
-		b = [g multiplicationWithPrimaryTensor:[g additionWithPrimaryTensor:b secondaryTensor:b name:nil] secondaryTensor:b name:nil];
-		return [g castTensor:b toType:MPSDataTypeFloat32 name:@"f"];
+	enum { N = 4 * 33 };
+	const double most = one(@[ @4, @33 ], 25, ^(MPSGraph *g, MPSGraphTensor *t) {
+		MPSGraphTensor *half = [g constantWithScalar:0.25 dataType:MPSDataTypeFloat32];
+		MPSGraphTensor *less = [g lessThanWithPrimaryTensor:t secondaryTensor:half name:nil];
+		return [g selectWithPredicateTensor:less truePredicateTensor:[g divisionWithPrimaryTensor:t secondaryTensor:half name:nil]
+				falsePredicateTensor:[g maximumWithPrimaryTensor:t secondaryTensor:half name:nil] name:nil];
 	}, N, ^(const float *in, float *want) {
 		for (int i = 0; i < N; i++) {
-			const float b = brain(in[i]);
-
-			want[i] = brain(brain(b + b) * b);
+			want[i] = in[i] < 0.25f ? in[i] / 0.25f : fmaxf(in[i], 0.25f);
 		}
 	});
+
+	/* (a buffer's bytes as a surface, as MPSGraph asks for them) */
+	id<MTLBuffer> b = [gDevice newBufferWithLength:40000 options:0];
+	SEL around = sel_getUid("_aneIOSurface");
+
+	for (int i = 0; i < 10000; i++) {
+		((float *)b.contents)[i] = (float)i;
+	}
+	const IOSurfaceRef shared = [(id)b respondsToSelector:around] ? ((IOSurfaceRef(*)(id, SEL))objc_msgSend)(b, around) : NULL;
+	if (shared == NULL || IOSurfaceGetAllocSize(shared) < 40000 || ((const float *)IOSurfaceGetBaseAddress(shared))[9999] != 9999) {
+		printf("  a buffer's surface: %s\n", shared == NULL ? "none" : "not its bytes");
+		return INFINITY;
+	}
+	return most;
 }
 
 /* the functions of one number, which a graph's stitched functions are made of */
@@ -555,7 +558,7 @@ static const struct {
 	{ "softmax", softmax, 1e-6 },
 	{ "sum", sum, 1e-5 },
 	{ "matmul_half", matmul_half, 3e-2 },
-	{ "bfloat", bfloat, 1.0 / 128 },
+	{ "choose", choose, 1e-6 },
 	{ "functions", functions, 5e-6 },
 	{ "layer_norm", layer_norm, 1e-5 },
 	{ "transpose", transpose, 0 },

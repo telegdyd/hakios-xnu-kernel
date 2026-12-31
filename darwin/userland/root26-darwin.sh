@@ -75,7 +75,7 @@ $DYN -Wno-deprecated-declarations -framework Foundation -framework OpenGLES -fra
 pac_strip "$OBJ/gles_test"
 # MPSGraph on the GPU against the processor (components/metal/src/graph_test.m)
 $DYN -Wno-deprecated-declarations -fobjc-arc -framework Foundation -framework Metal -framework MetalPerformanceShaders \
-  -framework MetalPerformanceShadersGraph -lobjc -o "$OBJ/graph_test" "$RN/../components/metal/src/graph_test.m"
+  -framework MetalPerformanceShadersGraph -framework IOSurface -lobjc -o "$OBJ/graph_test" "$RN/../components/metal/src/graph_test.m"
 pac_strip "$OBJ/graph_test"
 # the command runner on the USB Ethernet link (usb_net=1: TCP 5143 of en2; the job list starts it; the client is the
 # OnePlus 10 Pro package's tools/sweet-sh.py). SWEETD=0: not in the image

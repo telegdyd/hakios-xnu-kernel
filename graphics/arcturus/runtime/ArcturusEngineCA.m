@@ -561,6 +561,7 @@ _Static_assert(sizeof(struct MTLTargetDeviceArch) == 24 && __builtin_offsetof(st
 	void *_callerBytes;
 	NSUInteger _callerLength;
 	IOSurfaceRef _iosurface;            /* the surface whose memory it is (retained), NULL for one of its own */
+	IOSurfaceRef _around;               /* one made around the buffer's own memory (-_aneIOSurface), once it is asked for */
 }
 - (instancetype)initWithHakiosDevice:(ArcturusDevice *)device length:(NSUInteger)length;
 - (instancetype)initWithHakiosDevice:(ArcturusDevice *)device memory:(arcturus_engine_buffer *)memory;
@@ -6798,6 +6799,9 @@ HM_REFUSES_OUT_LOUD
 	if (_iosurface != NULL) {
 		CFRelease(_iosurface);
 	}
+	if (_around != NULL) {
+		CFRelease(_around);
+	}
 	if (_madeFrom != nil) {
 		[_madeFrom hakiosGiveBack:atomic_exchange(&_heapBytes, 0)];
 		[_madeFrom release];
@@ -6833,6 +6837,30 @@ HM_REFUSES_OUT_LOUD
 /* <MTLBufferSPI>: the surface of -newBufferWithIOSurface:, NULL for any other buffer (MPSGraph asks it of the buffers it is
  * given, to know a surface's memory from a buffer's own) */
 - (IOSurfaceRef)iosurface   { return _iosurface; }
+
+/* The buffer's bytes as a surface, as IOGPUMetalBuffer has it: made at the first call around the memory there is, and the
+ * buffer's to keep. -[MPSGraphTensorData iosurface] asks for it, and what it hands the surface to reads the bytes: rows of a
+ * page, as many as the buffer has begun (its memory is whole pages), and one of its own length in a buffer of less. */
+- (IOSurfaceRef)_aneIOSurface
+{
+	if (_iosurface != NULL) {
+		return _iosurface;
+	}
+	@synchronized (self) {
+		const NSUInteger length = [self length], row = MIN(length, (NSUInteger)16384), rows = row != 0 ? (length + row - 1) / row : 0;
+
+		if (_around == NULL && rows != 0 && [self contents] != NULL) {
+			_around = IOSurfaceCreate((CFDictionaryRef) @{ (id)kIOSurfaceWidth: @(row), (id)kIOSurfaceHeight: @(rows),
+								       (id)kIOSurfaceBytesPerElement: @1, (id)kIOSurfaceBytesPerRow: @(row),
+								       (id)kIOSurfaceAllocSize: @(row * rows), (id)kIOSurfacePixelFormat: @((unsigned)'L008'),
+								       @"IOSurfaceAddress": @((unsigned long long)(uintptr_t)[self contents]) });
+			if (_around == NULL) {
+				hm_print("refused: a surface around a buffer of %lu bytes\n", (unsigned long)length);
+			}
+		}
+		return _around;
+	}
+}
 
 /* The memory is write-combined and the GPU reads it through no cache of the processor's, so there is nothing to push
  * out: a no-op that is the truth about this memory, not an omission (and the method is macOS-only in any case). */
