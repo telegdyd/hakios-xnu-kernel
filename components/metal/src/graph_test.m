@@ -656,6 +656,88 @@ heap_memory(void)
 	return fmax(0, fmax(more, left));
 }
 
+/*
+ * What a program that runs everything in one autorelease pool keeps: heaps whose textures are all gone, as MPS leaves them
+ * with each finished command buffer. 45 of 100 MB are more than an app has room for at once (4 GB of addresses), so each new
+ * one is made of what the ones before no longer need; the MB still held two seconds after the last.
+ */
+static double
+heaps_idle(void)
+{
+	enum { HEAPS = 45, M = 1024 * 1024 };
+	const NSUInteger before = gDevice.currentAllocatedSize;
+	NSMutableArray *heaps = [NSMutableArray array];
+	MTLHeapDescriptor *hd = [MTLHeapDescriptor new];
+	MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float width:4096 height:3200
+										  mipmapped:NO];
+
+	td.storageMode = MTLStorageModePrivate;
+	td.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+	hd.storageMode = MTLStorageModePrivate;
+	hd.size = [gDevice heapTextureSizeAndAlignWithDescriptor:td].size;
+	for (int i = 0; i < HEAPS; i++) {
+		@autoreleasepool {
+			id<MTLHeap> heap = [gDevice newHeapWithDescriptor:hd];
+			id<MTLTexture> t = [heap newTextureWithDescriptor:td];
+
+			if (t == nil) {
+				printf("GRAPH heaps_idle: no texture in heap %d, with %.0f MB held\n", i,
+				       ((double)gDevice.currentAllocatedSize - (double)before) / M);
+				return INFINITY;
+			}
+			[t makeAliasable];
+			[heaps addObject:heap];
+		}
+	}
+	[NSThread sleepForTimeInterval:2];
+	const NSUInteger after = gDevice.currentAllocatedSize;
+
+	return heaps.count == HEAPS ? fmax(0, ((double)after - (double)before) / M) : INFINITY;
+}
+
+/* ... and its finished command buffers: the MB that 400 of them hold, each with a graph run in it */
+static double
+buffers_kept(void)
+{
+	enum { N = 64, FIRST = 20, BUFFERS = 400, M = 1024 * 1024 };
+	float a[N], got[N];
+	NSArray *shape = @[ @(N) ];
+	MPSGraph *g = [MPSGraph new];
+	MPSGraphTensor *ta = [g placeholderWithShape:shape dataType:MPSDataTypeFloat32 name:nil];
+	MPSGraphTensor *out = [g additionWithPrimaryTensor:ta secondaryTensor:ta name:nil];
+	NSMutableArray *kept = [NSMutableArray array];
+	NSUInteger before = 0;
+
+	fill(a, N, 5);
+	NSDictionary *feeds = @{ ta : data_of(a, shape) }, *results = @{ out : data_of(a, shape) };
+	for (int i = 0; i < FIRST + BUFFERS; i++) {
+		@autoreleasepool {
+			MPSCommandBuffer *c = [MPSCommandBuffer commandBufferFromCommandQueue:gQueue];
+
+			[g encodeToCommandBuffer:c feeds:feeds targetOperations:nil resultsDictionary:results executionDescriptor:nil];
+			id<MTLCommandBuffer> root = c.rootCommandBuffer;
+			[c commit];
+			[root waitUntilCompleted];
+			if (root.status != MTLCommandBufferStatusCompleted) {
+				return INFINITY;
+			}
+			[kept addObject:root];
+		}
+		if (i == FIRST - 1) {
+			before = gDevice.currentAllocatedSize;
+		}
+	}
+	const NSUInteger after = gDevice.currentAllocatedSize;
+
+	[[(MPSGraphTensorData *)results[out] mpsndarray] readBytes:got strideBytes:nil];
+	for (int i = 0; i < N; i++) {
+		if (got[i] != 2 * a[i]) {
+			return INFINITY;
+		}
+	}
+	return kept.count == FIRST + BUFFERS ? fmax(0, ((double)after - (double)before) / M) : INFINITY;
+}
+
 static const struct {
 	const char *name;
 	double (*run)(void);
@@ -680,6 +762,8 @@ static const struct {
 	{ "net", net, 1e-4 },
 	{ "heap_shared", heap_shared, 0 },
 	{ "heap_memory", heap_memory, 24 },   /* (a quarter more for each: the steps the driver makes its buffers in) */
+	{ "heaps_idle", heaps_idle, 8 },
+	{ "buffers_kept", buffers_kept, 4 },
 };
 
 int
