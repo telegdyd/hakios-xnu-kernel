@@ -255,6 +255,14 @@ tags yet, so the current work is one section.
   heaps whose textures are gone -- held its memory, until the program's 4 GB of addresses were full: it goes back with the
   work's end, a heap's a second later or as soon as there is none for something else. `graph_test`'s `heap_shared`,
   `heap_memory`, `heaps_idle` and `buffers_kept` are for the first and the last two.
+- Metal's compute was many times slower than the Adreno is (`graphics/arcturus`, `BoardGPU.cpp`, `adreno.c`,
+  `adreno_dcvs.h`), found with the same benchmark: arrays of a thread's own that a loop indexes went to memory where the
+  loop can be unrolled; a buffer the kernel only reads was read past the texture cache; a pixel of four bytes was written
+  by four pairs of atomics; memory of the program's own that is a GPU buffer was pushed out of the processors' caches as a
+  whole at every submission, and dropped from them after it, where the A730 can go by the caches itself
+  (`kern.hakios.gpu_coherent`); and the GPU's clock went to the middle speed at most for a computation, which now gets the
+  whole of it when it is the app's in front. `graph_test`'s `conv_speed`, `pixels`, `totals`, `lent` and `lent_speed` are
+  for these.
 - Orientation (`orientation_core.h`, `imu.c`): the zeros read before the chip's first sample were taken as gravity and
   every start said "face down" for most of a second (a stuck axis or free fall did the same); a phone held at about
   35 degrees flipped between face up and portrait many times a second (now a hold of about 4 degrees); and once the
