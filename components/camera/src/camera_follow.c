@@ -375,3 +375,15 @@ follow_move(const struct follow_moved *m, const uint8_t *mask, uint8_t *made, si
 		}
 	}
 }
+
+void
+follow_way(const struct follow_moved *m, const float at[2], float way[2])
+{
+	way[0] = way[1] = 0;
+	if (m->most > 0) {
+		const float x = at[0] * m->wide - 0.5f, y = at[1] * m->high - 0.5f;
+
+		way[0] = between(m->x, m, x, y) / (m->wide * FOLLOW_BLOCK);
+		way[1] = between(m->y, m, x, y) / (m->high * FOLLOW_BLOCK);
+	}
+}

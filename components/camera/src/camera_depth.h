@@ -22,6 +22,12 @@ bool hakios_depth_mask(CVPixelBufferRef to);
 /* Into TO ('L008'), where their skin is, 255 where it is. It is looked for while it is asked for. False: not known, TO is as it was. */
 bool hakios_depth_skin(CVPixelBufferRef to);
 void hakios_depth_ask_skin(void);
+/*
+ * Their face in the newest of them, as AppleCVA is told of one (camera_face.h), for a picture of WIDE by HIGH: the caller releases it.
+ * It is looked for while it is asked for. NULL: not known.
+ */
+CFDictionaryRef hakios_depth_face(size_t wide, size_t high);
+void hakios_depth_ask_face(void);
 /* One more each time what these give may be another: with the same number (and distance) it is the same */
 unsigned hakios_depth_number(void);
 

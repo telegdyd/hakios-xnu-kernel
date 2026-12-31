@@ -35,5 +35,7 @@ void follow_find(struct follow_moved *m, const struct follow_picture *from, cons
     size_t row, uint32_t wide, uint32_t high);
 /* MASK moved so, into MADE, which is as large */
 void follow_move(const struct follow_moved *m, const uint8_t *mask, uint8_t *made, size_t row, uint32_t wide, uint32_t high);
+/* By how much what was AT a place has, both in parts of the picture */
+void follow_way(const struct follow_moved *m, const float at[2], float way[2]);
 
 #endif

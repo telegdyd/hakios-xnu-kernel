@@ -16,7 +16,7 @@
  * Vision is loaded once Portrait is opened: the camera's daemon has no use for it before.
  *
  * With one of Portrait's lights on, where skin is of the person is looked for as well (camera_skin.m), about once a second, and that
- * mask goes along with theirs.
+ * mask goes along with theirs. So does the shape of their face, for those that are painted on it (camera_face.m).
  */
 #import <Foundation/Foundation.h>
 #include <dispatch/dispatch.h>
@@ -27,6 +27,7 @@
 #include <string.h>
 
 #include "camera_depth.h"
+#include "camera_face.h"
 #include "camera_follow.h"
 #include "camera_skin.h"
 
@@ -47,14 +48,19 @@
 /* for things, from the end of one look to the next: each takes a third of a second, and the viewfinder some pictures */
 #define LOOK_THINGS     1500
 #define LOOK_THINGS_STILL 6000
-/* for skin, from the end of one look to the next: each takes a tenth of a second of the GPU */
+/* for skin, from the end of one look to the next, while they move and while they do not: each takes a tenth of a second of the GPU */
 #define LOOK_SKIN       900
-#define SKIN_ASKED      1000    /* it is looked for as long as it was asked for this many ms ago at most */
+#define LOOK_SKIN_STILL 3000
+/* and for a face, some 60 ms each; as seldom, too, for one that is not found: somebody may be seen from behind */
+#define LOOK_FACE       400
+#define LOOK_FACE_STILL 1000
+#define FACE_MISSED     2       /* so many times in a row it is not found before it counts as gone */
+#define ASKED           1000    /* either is looked for as long as it was asked for this many ms ago at most */
 #define ELSEWHERE       4       /* what is so many dots (of 96 or 128) from where it was is no longer still; the noise of the dark is 2 */
 #define UNLIKE          16
 /* Dots of a picture along and down each of a small one's, whose mean it is */
 #define DOTS            2
-#define THINGS_TIMES    2       /* things are looked for in a picture so many times as large as people are */
+#define THINGS_TIMES    2       /* things and faces are looked for in a picture so many times as large as people are */
 
 @interface NSObject (hakios_vision)
 - (id)initWithCVPixelBuffer:(CVPixelBufferRef)picture orientation:(uint32_t)orientation options:(NSDictionary *)options;
@@ -87,6 +93,14 @@ static float subject[4];                /* the focus's window on them, in the ma
 static uint8_t skin_key[HIGH][WIDE], skin[HIGH][WIDE];
 static bool skin_known;
 static uint64_t skin_asked;
+/*
+ * (under the lock) their face, by how much it has moved from the picture it was found in to `key''s, and to the newest one. Only the
+ * thread that looks puts another in its place.
+ */
+static hakios_face face;
+static float face_key[2], face_now[2];
+static bool face_known, moving;
+static uint64_t face_asked;
 static unsigned session;                /* one more each time Portrait is over: what was asked for before counts no more */
 static unsigned number;                 /* the mask's: one more with each, and when it counts no more */
 
@@ -221,6 +235,18 @@ enum { NOBODY, SOMEBODY_NEW, SOMEBODY };
 static uint8_t person[HIGH][WIDE], no_person[HIGH][WIDE];       /* the last somebody new, and the last who was none */
 static uint64_t person_sum;
 
+/* The face's way from `key''s picture to the other one MOVED is of */
+static void
+way_of_face(const struct follow_moved *moved, float way[2])
+{
+	float at[2];
+
+	hakios_face_middle(face, at);
+	at[0] += face_key[0];
+	at[1] += face_key[1];
+	follow_way(moved, at, way);
+}
+
 /*
  * MADE, the mask of the picture looked at, and who it has. It is the one to go by from now on, but for this: where a thing is in
  * front, it stays until it is looked for again, and somebody new is taken for one only then. `thing': MADE is one of things, a
@@ -273,15 +299,22 @@ seen(CVPixelBufferRef made, int turn, unsigned asked, bool thing)
 	bool there = sum > (uint64_t)wide * high * 255 / 100;
 	int who = there ? SOMEBODY : NOBODY;
 
-	/* (what is read here is written on this thread alone, but for `skin_known', which another may take back) */
+	/* (what is read here is written on this thread alone, but for whether either is known, which another may take back) */
 	pthread_mutex_lock(&lock);
-	const bool skin_goes_along = skin_known && key_turn == turn && key_wide == wide && key_high == high;
+	const bool same = key_turn == turn && key_wide == wide && key_high == high;
+	const bool skin_goes_along = skin_known && same, face_goes_along = face_known && same;
 	pthread_mutex_unlock(&lock);
-	if (skin_goes_along) {
+	float face_way[2] = { 0, 0 };
+	if (skin_goes_along || face_goes_along) {
 		static struct follow_moved since;
 
-		follow_find(&since, &key_picture, &looked_at, skin_key[0], WIDE, wide, high);
-		if (since.most > 0) {
+		follow_find(&since, &key_picture, &looked_at, skin_goes_along ? skin_key[0] : key[0], WIDE, wide, high);
+		if (face_goes_along) {
+			way_of_face(&since, face_way);
+		}
+		if (!skin_goes_along) {
+			/* (nothing else to move) */
+		} else if (since.most > 0) {
 			follow_move(&since, skin_key[0], skin_there[0], WIDE, wide, high);
 		} else {
 			memcpy(skin_there, skin_key, sizeof(skin_there));
@@ -316,6 +349,9 @@ seen(CVPixelBufferRef made, int turn, unsigned asked, bool thing)
 		if (skin_known) {
 			memcpy(skin_key, skin_there, sizeof(skin_key));
 		}
+		face_known = face_goes_along && face_known && there && !of_thing;
+		face_key[0] += face_way[0];
+		face_key[1] += face_way[1];
 		memcpy(key, is, sizeof(key));
 		key_wide = wide;
 		key_high = high;
@@ -365,6 +401,11 @@ follow(const struct follow_picture *now, int turn)
 		} else if (skin_known) {
 			memcpy(skin, skin_key, sizeof(skin));
 		}
+		if (face_known) {
+			way_of_face(&moved, face_now);
+			face_now[0] += face_key[0];
+			face_now[1] += face_key[1];
+		}
 		mask_wide = key_wide;
 		mask_high = key_high;
 		mask_turn = key_turn;
@@ -382,6 +423,7 @@ follow(const struct follow_picture *now, int turn)
 		key_new = false;
 	}
 	key_old = key_old || moved.unlike > UNLIKE || moved.most > ELSEWHERE;
+	moving = moved.unlike > UNLIKE || moved.most > 0;
 	/* (a thing is not looked for at once: it takes too long for that) */
 	return moved.unlike > UNLIKE && !key_thing ? 0 : moved.unlike > UNLIKE || moved.most > 0 ? LOOK_MOVING : LOOK_STILL;
 }
@@ -494,7 +536,8 @@ look_for_skin(CVPixelBufferRef upright, int turn, unsigned asked)
 
 	pthread_mutex_lock(&lock);
 	const bool due = asked == session && key_somebody && !key_thing && key_turn == turn && key_wide == wide && key_high == high &&
-	    now - skin_asked < SKIN_ASKED * NSEC_PER_MSEC && (!skin_known || now - last >= LOOK_SKIN * NSEC_PER_MSEC);
+	    now - skin_asked < ASKED * NSEC_PER_MSEC &&
+	    (!skin_known || now - last >= (moving ? LOOK_SKIN : LOOK_SKIN_STILL) * NSEC_PER_MSEC);
 	pthread_mutex_unlock(&lock);
 	if (!due || !hakios_skin_look(upright, is[0], WIDE)) {
 		return;
@@ -507,6 +550,46 @@ look_for_skin(CVPixelBufferRef upright, int turn, unsigned asked)
 		skin_known = key_new = true;
 	}
 	pthread_mutex_unlock(&lock);
+}
+
+/* And their face in PICTURE, the same one */
+static void
+look_for_face(CVPixelBufferRef picture, int turn, unsigned asked)
+{
+	static uint64_t last;
+	static unsigned missed;
+	const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+
+	pthread_mutex_lock(&lock);
+	const uint64_t wait = (moving && face_known) || missed < FACE_MISSED ? LOOK_FACE : LOOK_FACE_STILL;
+	const bool due = asked == session && key_somebody && !key_thing && key_turn == turn && now - face_asked < ASKED * NSEC_PER_MSEC &&
+	    now - last >= (face_known && !moving ? LOOK_FACE_STILL : wait) * NSEC_PER_MSEC;
+	const bool before = face_known;
+	pthread_mutex_unlock(&lock);
+	CVPixelBufferRef upright = due ? small_upright(picture, turn, THINGS_TIMES) : NULL;
+
+	if (upright == NULL) {
+		return;
+	}
+	hakios_face found = hakios_face_look(upright, before ? face : NULL, face_key[0], face_key[1]), old = found;
+
+	last = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+	missed = found != NULL ? 0 : missed + 1;
+	pthread_mutex_lock(&lock);
+	if (asked == session && found != NULL) {
+		/* (what is the newest picture has moved since this one as it had from `key', which is of the same) */
+		for (int k = 0; k < 2; k++) {
+			face_now[k] = face_known ? face_now[k] - face_key[k] : 0;
+			face_key[k] = 0;
+		}
+		old = face;
+		face = found;
+		face_known = key_new = true;
+	} else if (missed >= FACE_MISSED) {
+		face_known = false;
+	}
+	pthread_mutex_unlock(&lock);
+	hakios_face_free(old);
 }
 
 static void
@@ -555,6 +638,7 @@ look(CVPixelBufferRef picture, int turn, unsigned asked)
 		}
 		if (done && who != NOBODY) {
 			look_for_skin(upright, turn, asked);
+			look_for_face(picture, turn, asked);
 		}
 	}
 }
@@ -724,6 +808,27 @@ hakios_depth_ask_skin(void)
 	pthread_mutex_unlock(&lock);
 }
 
+CFDictionaryRef
+hakios_depth_face(size_t wide, size_t high)
+{
+	CFDictionaryRef made = NULL;
+
+	pthread_mutex_lock(&lock);
+	if (face_known && somebody && !key_thing && key_turn == mask_turn) {
+		made = hakios_face_tracked(face, mask_turn, wide, high, face_now[0], face_now[1]);
+	}
+	pthread_mutex_unlock(&lock);
+	return made;
+}
+
+void
+hakios_depth_ask_face(void)
+{
+	pthread_mutex_lock(&lock);
+	face_asked = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+	pthread_mutex_unlock(&lock);
+}
+
 unsigned
 hakios_depth_number(void)
 {
@@ -815,7 +920,7 @@ hakios_depth_over(void)
 	pthread_mutex_lock(&lock);
 	session++;
 	number++;
-	somebody = key_somebody = key_thing = key_unsure = key_new = skin_known = false;
+	somebody = key_somebody = key_thing = key_unsure = key_new = skin_known = face_known = false;
 	key_wide = 0;
 	pthread_mutex_unlock(&lock);
 	dispatch_async(looks(), ^{

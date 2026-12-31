@@ -195,7 +195,7 @@ done
 # (the camera's header has Darwin's sys/ioccom.h for its ioctls: Linux's are in sys/ioctl.h)
 mkdir -p "$WORK/ioccom/sys"
 echo '#include <sys/ioctl.h>' > "$WORK/ioccom/sys/ioccom.h"
-for test in camera_isp_test camera_blend_test camera_follow_test; do
+for test in camera_isp_test camera_blend_test camera_follow_test camera_fit_test; do
 	echo "== $test (host${SANITIZE[0]:+, sanitizers})"
 	if "$CC" -std=gnu11 -Wall -Wextra -Werror -O2 -pthread "${SANITIZE[@]}" -I"$WORK/ioccom" "$HERE/$test.c" -o "$WORK/$test" -lm; then
 		scenarios "" "$WORK/$test"

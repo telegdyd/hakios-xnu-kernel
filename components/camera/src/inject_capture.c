@@ -1377,6 +1377,15 @@ no_skin(void)
 	return none;
 }
 
+/* Whether the light of PARAMETERS is one painted on a face: Studio, Contour, the two of the stage, High-Key; not where it has none of it */
+static bool
+on_faces(id parameters)
+{
+	SEL which = sel_registerName("renderingStrategy");
+
+	return class_respondsToSelector(object_getClass(parameters), which) && ((int (*)(id, SEL))objc_msgSend)(parameters, which) % 2 != 0;
+}
+
 static void (*original_blur_render)(id, SEL, id, CVPixelBufferRef, void *, CVPixelBufferRef, id);
 static void
 blur_render(id self, SEL sel, id parameters, CVPixelBufferRef picture, void *sample_buffer, CVPixelBufferRef into, id done)
@@ -1388,6 +1397,16 @@ blur_render(id self, SEL sel, id parameters, CVPixelBufferRef picture, void *sam
 		hakios_depth_ask_skin();
 		skin = seen_mask(&skins);
 		skin = skin != NULL ? skin : no_skin();
+	}
+	if (who != NULL && on_faces(parameters)) {
+		/* (CMCapture hands it on to AppleCVA, as from its own tracking of faces) */
+		hakios_depth_ask_face();
+		CFDictionaryRef face = hakios_depth_face(CVPixelBufferGetWidth(picture), CVPixelBufferGetHeight(picture));
+
+		if (face != NULL) {
+			CMSetAttachment(sample_buffer, CFSTR("TrackedFaces"), face, kCMAttachmentMode_ShouldNotPropagate);
+			CFRelease(face);
+		}
 	}
 	CMSampleBufferRef mask = who != NULL ? as_media(sample_buffer, who) : NULL, bare = skin != NULL ? as_media(sample_buffer, skin) : NULL;
 
