@@ -135,6 +135,12 @@ public:
 	bool                            clientReadOnly;
 	uint8_t *                       kpixels;        /* where the pixel memory starts in the kernel, either way */
 	/*
+	 * A child (IOSurfaceCreateChildSurface): its pixels are its parent's memory from `within' bytes on, `memory' is its page
+	 * of shared state alone. The parent, never a child itself, is held for as long as the child is there.
+	 */
+	MiniIOSurface *                 parent;
+	uint32_t                        within;
+	/*
 	 * ... and for a surface made around its maker's memory, a copy of the pixels as they were when it was made (or
 	 * last written under a lock: snapshotSeed), which is what the GPU draws from (BoardGPU.cpp). Its maker may draw
 	 * the next picture into the same memory as soon as the surface is handed over -- iconservicesagent does, and the
@@ -197,6 +203,12 @@ public:
 	aux(void) const
 	{
 		return (struct minisurf_aux *) (kbase + MINISURF_AUX_OFFSET);
+	}
+	/* Whose memory the pixels are in: what is drawn into a child is marked at its parent too, which so knows the last of all */
+	const MiniIOSurface *
+	whose(void) const
+	{
+		return parent != NULL ? parent : this;
 	}
 	/* The first byte of the pixels (the "base address" clients see). */
 	uint8_t *

@@ -430,6 +430,7 @@ MiniIOSurface::free(void)
 		IOLockFree(snapshotLock);
 	}
 	OSSafeReleaseNULL(clientMap);
+	OSSafeReleaseNULL(parent);
 	if (client != NULL) {
 		client->complete();
 		client->release();
@@ -687,8 +688,19 @@ describeComponents(struct minisurf_plane * plane, uint32_t format)
  * Make a surface from the properties a client gave to IOSurfaceCreate().
  * Returned with one holder, and entered in the table.
  */
+/* With the lock held. */
+static void
+surfaceHold(MiniIOSurface * s)
+{
+	s->holders++;
+}
+
+/*
+ * PARENT, held by the caller, or NULL: the surface is a piece of its memory, IOSurfaceOffset bytes into it. Espresso gives the
+ * steps of a network their inputs and outputs that way, each a child of the one surface it works in.
+ */
 static MiniIOSurface *
-surfaceCreate(OSDictionary * props, IOReturn * error)
+surfaceCreate(OSDictionary * props, MiniIOSurface * parent, IOReturn * error)
 {
 	MiniIOSurface * s;
 	struct minisurf_result * info;
@@ -770,6 +782,18 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 	 * surface is big. It is checked against its own numbers here, as no picture's limits hold for it; whoever would draw or
 	 * show it looks at the size first (BoardGPU.cpp, MiniIOMobileFramebuffer.cpp).
 	 */
+	uint64_t within = 0, end = 0;
+	if (parent != NULL) {
+		within = (uint64_t) offset + parent->info.offset + parent->within;
+		end = (uint64_t) parent->within + parent->info.allocSize;       /* (of a child itself: its own end, not its parent's) */
+		offset = 0;
+		parent = parent->parent != NULL ? parent->parent : parent;
+		if (parent->client != NULL || parent->scanoutPhys != 0 || props->getObject("IOSurfaceAddress") != NULL) {
+			IOLog("MiniIOSurface: a child of surface %u, which is not of ordinary memory of its own, is not supported\n", parent->sid);
+			*error = kIOReturnUnsupported;
+			return NULL;
+		}
+	}
 	const uint32_t rowSaid = dictNumber(props, "IOSurfaceBytesPerRow", 0);
 	const bool memoryRow = height == 1 && ew == 1 && eh == 1 && offset == 0 && bpe >= 1 && bpe <= 16 &&
 	    (uint64_t) width * bpe <= MINISURF_MAX_ALLOC && (rowSaid == 0 || (rowSaid >= (uint64_t) width * bpe && rowSaid <= MINISURF_MAX_ALLOC)) &&
@@ -809,7 +833,7 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 			s->release();
 			return NULL;
 		}
-		bool biplanar = wrapped == NULL && biplanarLayout(format, &hsub, &vsub, &wide);
+		bool biplanar = wrapped == NULL && parent == NULL && biplanarLayout(format, &hsub, &vsub, &wide);
 		for (uint32_t i = 0; i < planeCount; i++) {
 			OSDictionary * pd = OSDynamicCast(OSDictionary, planeInfo->getObject(i));
 			struct minisurf_plane * p = &s->planes[i];
@@ -902,7 +926,8 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 	 * the same command buffer, read nothing: its convolutions, and Portrait's lights with them, came out black in parts.
 	 */
 	const uint32_t rowAsked = bpr;
-	if (wrapped == NULL && planeCount == 0 && eh == 1 && height > 1 && offset == 0 && bpr <= MINISURF_MAX_BYTES_PER_ROW) {
+	if (wrapped == NULL && parent == NULL && planeCount == 0 && eh == 1 && height > 1 && offset == 0 &&
+	    bpr <= MINISURF_MAX_BYTES_PER_ROW) {
 		bpr = alignUp(bpr, MINISURF_ROW_ALIGN);
 	}
 	/*
@@ -951,7 +976,12 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 		s->release();
 		return NULL;
 	}
-	if (wrapped == NULL) {
+	if (parent != NULL) {
+		if (within + alloc > end) {
+			s->release();
+			return NULL;
+		}
+	} else if (wrapped == NULL) {
 		alloc = alignUp(alloc, (uint32_t) PAGE_SIZE);
 	} else {
 		/* (the memory is as big as its owner says, and not a byte of ours is added to it) */
@@ -964,7 +994,8 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 	}
 
 	/* the window server's frames, the display's size: one piece below 4 GB, for the display controller (MiniIOSurfaceSetScanout) */
-	if (wrapped == NULL && planeCount == 0 && bpe == 4 && gScanoutWidth != 0 && width == gScanoutWidth && height == gScanoutHeight) {
+	if (wrapped == NULL && parent == NULL && planeCount == 0 && bpe == 4 && gScanoutWidth != 0 && width == gScanoutWidth &&
+	    height == gScanoutHeight) {
 		char who[32] = "";
 
 		/* (QuartzCore's own frames for the display ask for the memory region "PurpleGfxMem", the display's on Apple's phones;
@@ -1015,11 +1046,11 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 		}
 	}
 	if (s->memory == NULL) {
-		s->memory = surfaceMemory((vm_size_t) PAGE_SIZE + (wrapped ? 0 : alloc));
+		s->memory = surfaceMemory((vm_size_t) PAGE_SIZE + (wrapped != NULL || parent != NULL ? 0 : alloc));
 	}
 	/* (none: the GPU's programs' kept buffers let go -- BoardGPU.cpp's trimming -- and once more) */
 	if (s->memory == NULL && hakios_gpu_trim_all() != 0) {
-		s->memory = surfaceMemory((vm_size_t) PAGE_SIZE + (wrapped ? 0 : alloc));
+		s->memory = surfaceMemory((vm_size_t) PAGE_SIZE + (wrapped != NULL || parent != NULL ? 0 : alloc));
 	}
 	if (s->memory == NULL) {
 		IOLog("MiniIOSurface: no memory for %u bytes (%u surfaces, %llu MB in use)\n", alloc, gSurfaceCount,
@@ -1033,6 +1064,13 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 	}
 	s->values = OSDictionary::withCapacity(4);
 	s->kpixels = s->kbase + PAGE_SIZE;
+	if (parent != NULL) {
+		parent->retain();
+		s->parent = parent;
+		s->within = (uint32_t) within;
+		s->kpixels = parent->kpixels + within;
+		info->parentID = parent->sid;
+	}
 	proc_name(proc_selfpid(), s->maker, sizeof(s->maker));
 	if (wrapped != NULL) {
 		s->clientTask = current_task();
@@ -1120,7 +1158,11 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 	info->traceID = sid;
 	gSurfaceTable[sid] = s;                 /* the table owns the object until the last holder goes */
 	gSurfaceCount++;
-	gSurfaceBytes += alloc;
+	if (parent != NULL) {
+		surfaceHold(parent);            /* (given back as the child goes: surfaceUnhold()) */
+	} else {
+		gSurfaceBytes += alloc;
+	}
 
 	struct minisurf_shared * sh = s->shared();
 	sh->registryID = 0x100000000ULL + sid;
@@ -1159,13 +1201,6 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 	return s;
 }
 
-/* With the lock held. */
-static void
-surfaceHold(MiniIOSurface * s)
-{
-	s->holders++;
-}
-
 /* With the lock held. The caller must not touch the surface afterwards. */
 static void
 surfaceUnhold(MiniIOSurface * s)
@@ -1173,10 +1208,15 @@ surfaceUnhold(MiniIOSurface * s)
 	if (--s->holders != 0) {
 		return;
 	}
+	MiniIOSurface * parent = s->parent;
+
 	gSurfaceTable[s->sid] = NULL;
 	gSurfaceCount--;
-	gSurfaceBytes -= s->info.allocSize;
+	gSurfaceBytes -= parent == NULL ? s->info.allocSize : 0;
 	s->release();
+	if (parent != NULL) {
+		surfaceUnhold(parent);
+	}
 }
 
 MiniIOSurface *
@@ -1252,7 +1292,7 @@ MiniIOSurfaceVolatile(uint32_t * idle, uint64_t * idleBytes, uint32_t * marked, 
 	for (uint32_t sid = 1; sid < MINISURF_TABLE_SIZE; sid++) {
 		MiniIOSurface * s = gSurfaceTable[sid];
 
-		if (s == NULL || s->client != NULL || s->purgeable != SURFACE_PURGEABLE_VOLATILE) {
+		if (s == NULL || s->client != NULL || s->parent != NULL || s->purgeable != SURFACE_PURGEABLE_VOLATILE) {
 			continue;
 		}
 		(*marked)++;
@@ -1468,6 +1508,9 @@ hakios_surface_device_wrote(void * surface)
 
 	IOLockLock(gSurfaceLock);
 	s->deviceWrote++;
+	if (s->parent != NULL) {
+		s->parent->deviceWrote++;
+	}
 	const bool same = s->deviceSeed == s->shared()->seed;
 	s->shared()->seed++;
 	if (same) {
@@ -1491,7 +1534,7 @@ MiniIOSurfaceCreateSimple(uint32_t width, uint32_t height, uint32_t pixelFormat)
 	n = OSNumber::withNumber(width, 32); props->setObject("IOSurfaceWidth", n); n->release();
 	n = OSNumber::withNumber(height, 32); props->setObject("IOSurfaceHeight", n); n->release();
 	n = OSNumber::withNumber(pixelFormat, 32); props->setObject("IOSurfacePixelFormat", n); n->release();
-	s = surfaceCreate(props, &error);
+	s = surfaceCreate(props, NULL, &error);
 	props->release();
 	if (s != NULL) {
 		IOLockLock(gSurfaceLock);
@@ -1717,7 +1760,8 @@ struct minisurf_client_ref {
 	uint32_t        writers;                /* write locks to release if the client exits */
 	MiniIOSurface * surface;                /* held */
 	IOMemoryMap *   map;                    /* the whole of it in the client's address space */
-	IOMemoryMap *   pixelMap;               /* ... the pixels, where those are another client's memory */
+	IOMemoryMap *   pixelMap;               /* ... the pixels, where those are another client's memory or a parent's */
+	mach_vm_address_t pixelsAt;             /* ... and where in the client's address space they are there */
 	uint32_t        use[2];                 /* what this client added to the use counts */
 	bool            detached;               /* the client let go of it and will release shortly */
 };
@@ -1932,6 +1976,19 @@ IOSurfaceRootUserClient::addRef(MiniIOSurface * surface)
 	ref->map = map;
 	if (surface->client != NULL && surface->clientTask != fTask) {
 		ref->pixelMap = surface->client->createMappingInTask(fTask, 0, kIOMapAnywhere);
+		ref->pixelsAt = ref->pixelMap != NULL ? ref->pixelMap->getAddress() : 0;
+	} else if (surface->parent != NULL) {
+		/* (the pages it is in, and no others of its parent's: who has the child need not have that) */
+		const uint64_t first = PAGE_SIZE + (uint64_t) surface->within, page = trunc_page_64(first);
+
+		ref->pixelMap = surface->parent->memory->createMappingInTask(fTask, 0, kIOMapAnywhere, page,
+		    round_page_64(first + surface->info.allocSize) - page);
+		if (ref->pixelMap == NULL) {
+			map->release();
+			fRefCount--;
+			return NULL;
+		}
+		ref->pixelsAt = ref->pixelMap->getAddress() + (first - page);
 	}
 	surfaceHold(surface);
 	return ref;
@@ -2003,8 +2060,8 @@ IOSurfaceRootUserClient::returnSurface26(struct minisurf_client_ref * ref, bool 
 		return kIOReturnBadArgument;
 	}
 	bzero(r, size);
-	put64(r, 0x00, known ? ~0ULL : s->client == NULL ? address + PAGE_SIZE :
-	    ref->pixelMap != NULL ? ref->pixelMap->getAddress() : s->clientAddress);
+	put64(r, 0x00, known ? ~0ULL : s->client == NULL && s->parent == NULL ? address + PAGE_SIZE :
+	    ref->pixelMap != NULL ? ref->pixelsAt : s->clientAddress);
 	put64(r, 0x08, address);
 	put64(r, 0x10, address + MINISURF_AUX_OFFSET);
 	put32(r, 0x18, i->sid);
@@ -2051,8 +2108,8 @@ IOSurfaceRootUserClient::returnSurface(struct minisurf_client_ref * ref, bool kn
 	memcpy(r + 1, s->planes, size - sizeof(*r));
 	r->shared = address;
 	r->aux = address + MINISURF_AUX_OFFSET;
-	r->base = known ? ~0ULL : s->client == NULL ? address + PAGE_SIZE :
-	    ref->pixelMap != NULL ? ref->pixelMap->getAddress() : s->clientAddress;
+	r->base = known ? ~0ULL : s->client == NULL && s->parent == NULL ? address + PAGE_SIZE :
+	    ref->pixelMap != NULL ? ref->pixelsAt : s->clientAddress;
 	args->structureOutputSize = size;
 	return kIOReturnSuccess;
 }
@@ -2135,14 +2192,12 @@ IOSurfaceRootUserClient::methodCreate(IOExternalMethodArguments * args)
 	size_t inSize = args->structureInputSize;
 	OSObject * obj;
 	OSDictionary * props;
-	MiniIOSurface * s;
+	MiniIOSurface * s, * parent = NULL;
 	struct minisurf_client_ref * ref;
 	uint64_t began = mach_absolute_time();
+	/* (a child: the surface it is to be a piece of) */
+	const uint64_t of = args->scalarInputCount >= 1 ? args->scalarInput[0] : 0;
 
-	if (args->scalarInputCount >= 1 && args->scalarInput[0] != 0) {
-		IOLog("MiniIOSurface: child surfaces are not supported (parent %llu)\n", args->scalarInput[0]);
-		return kIOReturnUnsupported;
-	}
 	if (args->structureInputDescriptor != NULL) {
 		inMap = args->structureInputDescriptor->map(kIOMapReadOnly);
 		if (inMap == NULL) {
@@ -2160,12 +2215,29 @@ IOSurfaceRootUserClient::methodCreate(IOExternalMethodArguments * args)
 	}
 	const uint32_t rowAsked = dictNumber(props, "IOSurfaceBytesPerRow", 0);
 	uint64_t made_at = mach_absolute_time();
-	s = surfaceCreate(props, &ret);
+	if (of != 0) {
+		IOLockLock(gSurfaceLock);
+		/* (one the program has itself: a number alone gives nobody another's memory) */
+		ref = of < MINISURF_TABLE_SIZE ? findRef((uint32_t) of, false) : NULL;
+		parent = ref != NULL ? ref->surface : NULL;
+		if (parent != NULL) {
+			surfaceHold(parent);
+		}
+		IOLockUnlock(gSurfaceLock);
+	}
+	ret = kIOReturnNotFound;
+	s = of == 0 || parent != NULL ? surfaceCreate(props, parent, &ret) : NULL;
+	if (parent != NULL) {
+		IOLockLock(gSurfaceLock);
+		surfaceUnhold(parent);
+		IOLockUnlock(gSurfaceLock);
+	}
 	made_at = mach_absolute_time() - made_at;
 	if (s == NULL) {
-		IOLog("MiniIOSurface: create failed 0x%x: %ux%u format 0x%x alloc %u\n", ret,
+		IOLog("MiniIOSurface: create failed 0x%x: %ux%u format 0x%x alloc %u, %u into surface %llu\n", ret,
 		    dictNumber(props, "IOSurfaceWidth", 0), dictNumber(props, "IOSurfaceHeight", 0),
-		    dictNumber(props, "IOSurfacePixelFormat", 0), dictNumber(props, "IOSurfaceAllocSize", 0));
+		    dictNumber(props, "IOSurfacePixelFormat", 0), dictNumber(props, "IOSurfaceAllocSize", 0),
+		    dictNumber(props, "IOSurfaceOffset", 0), of);
 		props->release();
 		return ret;
 	}
@@ -3457,6 +3529,9 @@ IOSurfaceRootUserClient::lockCommon(uint32_t sid, uint32_t options, user_addr_t 
 				}
 			}
 			sh->seed++;
+			if (s->parent != NULL) {
+				s->parent->shared()->seed++;    /* (written there too) */
+			}
 			if (s->snapshotLock != NULL) {
 				IOLockUnlock(s->snapshotLock);
 			}
@@ -3485,7 +3560,7 @@ IOSurfaceRootUserClient::lockCommon(uint32_t sid, uint32_t options, user_addr_t 
 static void
 surfaceSyncWithGPU(MiniIOSurface * s)
 {
-	const uint32_t fence = s->drawn, device = s->deviceWrote;
+	const uint32_t fence = s->whose()->drawn, device = s->whose()->deviceWrote;
 	const bool drawn = fence != 0 && fence != s->cpuSynced;
 
 	if (!drawn && device == s->deviceRead) {

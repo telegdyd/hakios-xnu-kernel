@@ -525,7 +525,7 @@ gpuWaitList(const uint32_t * fences, unsigned count, uint64_t milliseconds)
 bool
 MiniIOSurfaceDrawn(MiniIOSurface * surface, uint64_t milliseconds)
 {
-	uint32_t fence = surface->drawn;
+	uint32_t fence = surface->whose()->drawn;
 	bool done = true;
 
 	if (fence != 0 && gGPULock != NULL) {
@@ -539,7 +539,7 @@ MiniIOSurfaceDrawn(MiniIOSurface * surface, uint64_t milliseconds)
 void
 MiniIOSurfaceForProcessors(MiniIOSurface * surface)
 {
-	uint32_t drawn = surface->drawn, device = surface->deviceWrote;
+	uint32_t drawn = surface->whose()->drawn, device = surface->whose()->deviceWrote;
 
 	if (((drawn != 0 && drawn != surface->readDrawn) || device != surface->deviceRead) && surface->kpixels != NULL &&
 	    surface->info.allocSize != 0) {
@@ -1326,8 +1326,8 @@ presentSurface(MiniIOSurface * s, uint64_t now)
 		m->used = now;
 		return m->address + s->info.offset;
 	}
-	/* (memory of a program's own with a surface made around it: not entered here) */
-	if (s->client != NULL) {
+	/* (memory of a program's own with a surface made around it, or a piece of another surface's: not entered here) */
+	if (s->client != NULL || s->parent != NULL) {
 		return 0;
 	}
 	for (unsigned i = 0; i < PRESENT_MAPS && m == NULL; i++) {
@@ -2703,8 +2703,12 @@ HakiosGPUUserClient::surfaceBuffer(struct hakios_surface * request)
 	if (s->client != NULL) {
 		return clientSurfaceBuffer(s, request, began);
 	}
-	size = round_page_64(s->info.allocSize);
-	memory = IOSubMemoryDescriptor::withSubRange(s->memory, PAGE_SIZE, size, kIODirectionInOut);
+	/* (the pixels: after the page of shared state; a child's are its parent's, from the page on that they begin in) */
+	IOMemoryDescriptor * const of = s->parent != NULL ? s->parent->memory : s->memory;
+	const uint64_t from = trunc_page_64(PAGE_SIZE + (uint64_t) s->within), inside = PAGE_SIZE + (uint64_t) s->within - from;
+
+	size = round_page_64(inside + s->info.allocSize);
+	memory = IOSubMemoryDescriptor::withSubRange(of, from, size, kIODirectionInOut);
 	if (memory == NULL || size == 0 || size > GPU_BUFFER_MAX) {
 		OSSafeReleaseNULL(memory);
 		MiniIOSurfaceDrop(s);
@@ -2725,7 +2729,7 @@ HakiosGPUUserClient::surfaceBuffer(struct hakios_surface * request)
 	 * luma stride (1664, 1920). ArcturusEngine's two-plane NV12 path (Texture::wrapTwoPlanes) uses
 	 * SurfaceInfo::rowBytes and offset as plane 0's pitch and start, so report plane 0's geometry here.
 	 */
-	request->offset = s->info.planeCount >= 2 ? s->planes[0].offset : s->info.offset;
+	request->offset = (uint32_t) (inside + (s->info.planeCount >= 2 ? s->planes[0].offset : s->info.offset));
 	request->rowBytes = s->info.planeCount >= 2 ? s->planes[0].bytesPerRow : s->info.bytesPerRow;
 	request->width = s->info.width;
 	request->height = s->info.height;
@@ -2752,7 +2756,7 @@ HakiosGPUUserClient::surfaceBuffer(struct hakios_surface * request)
 
 	for (uint32_t i = 0; pages != NULL && i < pageCount; i++) {
 		IOByteCount got = 0;
-		addr64_t phys = s->memory->getPhysicalSegment(PAGE_SIZE + (uint64_t) i * PAGE_SIZE, &got, kIOMemoryMapperNone);
+		addr64_t phys = of->getPhysicalSegment(from + (uint64_t) i * PAGE_SIZE, &got, kIOMemoryMapperNone);
 
 		if (phys == 0 || (phys & PAGE_MASK) != 0) {
 			IODelete(pages, ppnum_t, pageCount);
@@ -2772,9 +2776,9 @@ HakiosGPUUserClient::surfaceBuffer(struct hakios_surface * request)
 	if (b != NULL) {
 		memory->release();
 		MiniIOSurfaceDrop(s);
-	} else if ((b = newBuffer(s->memory, PAGE_SIZE, mapped, 0, &request->handle, 0, size)) != NULL) {
+	} else if ((b = newBuffer(of, from, mapped, 0, &request->handle, 0, size)) != NULL) {
 		b->memory = memory;
-		b->kernel = uncached ? NULL : s->kbase + PAGE_SIZE;
+		b->kernel = uncached ? NULL : s->kpixels - inside;
 		b->flushSize = size;
 		b->surface = s;
 		b->pages = pages;
@@ -3402,6 +3406,9 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 			    (flags & (MSM_SUBMIT_BO_READ | MSM_SUBMIT_BO_WRITE)) == 0)) {
 				b->surface->programDrew = fYields;
 				b->surface->drawn = request->fence;
+				if (b->surface->parent != NULL) {
+					b->surface->parent->drawn = request->fence;
+				}
 				if (b->surface->ubwcPitch != 0) {
 					hakios_fb_frame_event('g', b->surface->sid, request->fence);
 				}
@@ -3678,8 +3685,8 @@ HakiosGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
 			uint32_t fence = b != NULL ? b->fence : hakios_gpu_last();
 			bool done;
 
-			if (b != NULL && b->surface != NULL && (int32_t)(b->surface->drawn - fence) > 0) {
-				fence = b->surface->drawn;
+			if (b != NULL && b->surface != NULL && (int32_t)(b->surface->whose()->drawn - fence) > 0) {
+				fence = b->surface->whose()->drawn;
 			}
 			done = gpuWait(fence, patience);
 			if (!done) {
