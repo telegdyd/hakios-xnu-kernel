@@ -1324,10 +1324,9 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 		}
 		s->out[0].most = on ? DEPTH_PICTURES : 0;
 		pthread_mutex_unlock(&s->lock);
-		if (!on && was) {
-			hakios_depth_over();
-		}
 		if (on != was) {
+			/* (begun as well: the other camera saw somebody else) */
+			hakios_depth_over();
 			say("stream: %s depth %s", s->camera->name, on ? "wanted" : "not wanted");
 		}
 		return 0;

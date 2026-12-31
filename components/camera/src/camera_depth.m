@@ -79,30 +79,88 @@ static float subject[4];                /* the focus's window on them, in the ma
 static unsigned session;                /* one more each time Portrait is over: what was asked for before counts no more */
 static unsigned number;                 /* the mask's: one more with each, and when it counts no more */
 
-/* Their head and shoulders: the upper third of the mask's weight, SUM / 3; of a thing, all of it. Under the lock. */
+/* How much of the mask up to each line and column (one more of each than it has), for how much any window of it has */
+static uint32_t up_to[HIGH + 1][WIDE + 1];
+
+/* How much of a window is on them, 0 to 1: HALF as wide, of the mask, to each side of X, Y. What of it is outside is not. Under the lock. */
+static float
+on_them(float x, float y, float half)
+{
+	const int wide = (int)mask_wide, high = (int)mask_high;
+	const int along = MAX(1, (int)lrintf(half * wide)), down = MAX(1, (int)lrintf(half * high)), cx = (int)(x * wide), cy = (int)(y * high);
+	const int x0 = MIN(wide, MAX(0, cx - along)), x1 = MIN(wide, MAX(0, cx + along)), y0 = MIN(high, MAX(0, cy - down)), y1 = MIN(high, MAX(0, cy + down));
+
+	return (up_to[y1][x1] - up_to[y0][x1] - up_to[y1][x0] + up_to[y0][x0]) / (255.0f * 4 * along * down);
+}
+
+/*
+ * Where they are focused on: the middle of their head and shoulders, the upper third of the mask's weight, SUM / 3; of a thing,
+ * of all of it. Two people have it between them, a ring in its hole, and with the focus on what is behind them nothing would be
+ * out of focus: a window that is not on them goes to the nearest place that is. Under the lock.
+ */
 static void
 find_subject(uint64_t sum, bool afresh)
 {
+	/* of what it was found for: their middle, how much of the window was on them, and half its width */
+	static float middle[2], had, had_half;
 	uint64_t above = 0, along = 0, down = 0;
+	uint32_t lines = 0;
 
 	sum = key_thing ? sum : sum / 3;
-	for (uint32_t y = 0; y < mask_high && above < sum; y++) {
+	for (uint32_t y = 0; y < mask_high; y++) {
+		uint32_t line = 0;
+
+		lines = above < sum ? y + 1 : lines;
 		for (uint32_t x = 0; x < mask_wide; x++) {
-			above += mask[y][x];
-			along += (uint64_t)mask[y][x] * x;
-			down += (uint64_t)mask[y][x] * y;
+			line += mask[y][x];
+			up_to[y + 1][x + 1] = up_to[y][x + 1] + line;
+			if (lines > y) {
+				above += mask[y][x];
+				along += (uint64_t)mask[y][x] * x;
+				down += (uint64_t)mask[y][x] * y;
+			}
 		}
 	}
 	const float x = (along / (float)above + 0.5f) / mask_wide, y = (down / (float)above + 0.5f) / mask_high;
 	/* (half as wide as that part would be if it were a square) */
-	const float half = fminf(0.12f, fmaxf(0.04f, sqrtf(above / 255.0f / (mask_wide * mask_high)) / 4));
+	float half = fminf(0.12f, fmaxf(0.04f, sqrtf(above / 255.0f / (mask_wide * mask_high)) / 4));
+	const float was[2] = { (subject[0] + subject[2]) / 2, (subject[1] + subject[3]) / 2 };
 
-	if (afresh || fabsf(x - (subject[0] + subject[2]) / 2) > half / 2 || fabsf(y - (subject[1] + subject[3]) / 2) > half / 2) {
-		subject[0] = fmaxf(0, x - half);
-		subject[1] = fmaxf(0, y - half);
-		subject[2] = fminf(1, x + half);
-		subject[3] = fminf(1, y + half);
+	if (!afresh && fabsf(x - middle[0]) <= half / 2 && fabsf(y - middle[1]) <= half / 2 && on_them(was[0], was[1], had_half) >= had * 0.85f) {
+		return;
 	}
+	const float enough = 0.85f;     /* (a head is no square: what is beside it does no harm) */
+	float at[2] = { x, y };
+
+	had = on_them(x, y, half);
+	/* (they may be narrower than the window: then one half as wide) */
+	for (int narrower = 0; narrower < 2 && had < enough; narrower++) {
+		float best = -10;
+
+		half = narrower ? half / 2 : half;
+		for (uint32_t cy = 0; cy < lines; cy += 2) {
+			for (uint32_t cx = 0; cx < mask_wide; cx += 2) {
+				const float u = (cx + 0.5f) / mask_wide, v = (cy + 0.5f) / mask_high;
+				/* (of two as good the one it was on: it does not go from one to the other as they move) */
+				const float good = 2 * on_them(u, v, half) - hypotf(u - x, v - y) -
+				    (afresh ? 0 : 0.3f * hypotf(u - was[0], v - was[1]));
+
+				if (good > best) {
+					best = good;
+					at[0] = u;
+					at[1] = v;
+				}
+			}
+		}
+		had = on_them(at[0], at[1], half);
+	}
+	had_half = half;
+	middle[0] = x;
+	middle[1] = y;
+	subject[0] = fmaxf(0, at[0] - half);
+	subject[1] = fmaxf(0, at[1] - half);
+	subject[2] = fminf(1, at[0] + half);
+	subject[3] = fminf(1, at[1] + half);
 }
 
 /* How much of the mask OF is where THING has the thing `which', or with 0 any; and into *all how much that thing has */
@@ -394,23 +452,22 @@ look_for_things(Class handler, CVPixelBufferRef picture, int turn, unsigned aske
 static void
 look(CVPixelBufferRef picture, int turn, unsigned asked)
 {
-	static id request;
 	static Class handler;
-	static unsigned request_session;
 
 	@autoreleasepool {
 		if (handler == Nil) {
 			dlopen("/System/Library/Frameworks/Vision.framework/Vision", RTLD_LAZY);
 			handler = NSClassFromString(@"VNImageRequestHandler");
 		}
-		if (request == nil || request_session != asked) {
-			/* (a new one each time: it goes by the picture before) */
-			[request release];
-			request = [NSClassFromString(@"VNGeneratePersonSegmentationRequest") new];
-			[request setQualityLevel:2];
-			[request setOutputPixelFormat:kCVPixelFormatType_OneComponent8];
-			request_session = asked;
-		}
+		/*
+		 * A new one for each look: one that is used again goes by its last mask, which was a quarter of a second ago and not
+		 * a picture. With somebody else there since, or the camera turned to them, it saw half of them for as long as they
+		 * stood still. A new one takes no longer.
+		 */
+		id request = [[NSClassFromString(@"VNGeneratePersonSegmentationRequest") new] autorelease];
+
+		[request setQualityLevel:2];
+		[request setOutputPixelFormat:kCVPixelFormatType_OneComponent8];
 		const uint64_t from = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
 		CVPixelBufferRef upright = small_upright(picture, turn, 1);
 		id one = upright != NULL ? [[handler alloc] initWithCVPixelBuffer:upright orientation:1 options:@{}] : nil;
