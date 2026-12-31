@@ -2713,9 +2713,10 @@ HakiosGPUUserClient::surfaceBuffer(struct hakios_surface * request)
 	/*
 	 * (the GPU's buffer runs past the surface: freedreno lays an image out with its height aligned to four
 	 * rows, and SpringBoard's 2622x1206 surfaces -- 1208 rows of 10496 bytes -- were refused for wanting
-	 * 14 KB more than they have; the pages past the end repeat the last one, as for a program's memory)
+	 * 14 KB more than they have; the pages past the end repeat the last one, as for a program's memory. A row wider than
+	 * any picture is memory, MiniIOSurface.cpp's memoryRow: no image is laid out in it, and four more of it are not mapped)
 	 */
-	uint64_t mapped = round_page_64(size + 4 * (uint64_t)s->info.bytesPerRow) + PAGE_SIZE;
+	uint64_t mapped = round_page_64(size + (s->info.width > 16384 ? 0 : 4 * (uint64_t)s->info.bytesPerRow)) + PAGE_SIZE;
 
 	request->size = mapped;
 	/*

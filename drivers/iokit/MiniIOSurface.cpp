@@ -764,7 +764,18 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 		ew = eh = 1;
 		bpe = defaultBytesPerElement(format);
 	}
-	if (width > MINISURF_MAX_DIMENSION || height > MINISURF_MAX_DIMENSION || ew == 0 || eh == 0 || ew > 255 || eh > 255) {
+	/*
+	 * A surface that is no picture but memory for the GPU and the processor together, said as one row: Espresso keeps what a
+	 * network works in that way (8667136x1 of 'L008' for Vision's skin, hair and teeth). Such a row may be as long as any
+	 * surface is big. It is checked against its own numbers here, as no picture's limits hold for it; whoever would draw or
+	 * show it looks at the size first (BoardGPU.cpp, MiniIOMobileFramebuffer.cpp).
+	 */
+	const uint32_t rowSaid = dictNumber(props, "IOSurfaceBytesPerRow", 0);
+	const bool memoryRow = height == 1 && ew == 1 && eh == 1 && offset == 0 && bpe >= 1 && bpe <= 16 &&
+	    (uint64_t) width * bpe <= MINISURF_MAX_ALLOC && (rowSaid == 0 || (rowSaid >= (uint64_t) width * bpe && rowSaid <= MINISURF_MAX_ALLOC)) &&
+	    props->getObject("IOSurfaceAddress") == NULL && props->getObject("IOSurfacePlaneInfo") == NULL && !biplanarLayout(format, &hsub, &vsub, &wide);
+
+	if ((width > MINISURF_MAX_DIMENSION && !memoryRow) || height > MINISURF_MAX_DIMENSION || ew == 0 || eh == 0 || ew > 255 || eh > 255) {
 		return NULL;
 	}
 	if (props->getObject("IOSurfaceAddressRanges") != NULL) {
