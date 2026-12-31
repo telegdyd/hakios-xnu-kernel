@@ -1,0 +1,24 @@
+nir_opt_phi_precision: leave a phi of widened bytes alone when a constant is among its sources.
+
+The pass moves a conversion that every source of a 32-bit phi goes through behind the phi, whose sources are then the
+narrow values. A constant source gets a conversion of its own for it, which is always one to 16 bits: beside sources
+widened from 8 bits the phi has values of two sizes,
+
+    8     %734 = phi b7: %562, b8: %733      (%733 16 bits)
+
+which nir_validate stops at, and a release build goes on with. MPS's kernels that read weights of 8 bits are such
+(dequant_gn_i8_half: a zero where there is no zero point).
+
+--- a/src/compiler/nir/nir_opt_phi_precision.c
++++ b/src/compiler/nir/nir_opt_phi_precision.c
+@@ -338,6 +338,10 @@
+    if ((op == INVALID_OP) || !has_load_const)
+       return op;
+ 
++   /* the constant would be made one of 16 bits (try_move_widening_src) */
++   if (*bit_size != 16)
++      return INVALID_OP;
++
+    /* If we could otherwise move widening sources, but load_const is
+     * one of the phi sources (and does not have a widening conversion,
+     * but could have a narrowing->widening sequence inserted without

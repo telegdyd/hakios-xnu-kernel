@@ -7,8 +7,9 @@
 #                               back to tools/mesa/air: an edit of the front end needs no copying) and build/
 #
 # What comes out, in build/: the archives the driver links (tools/compiler.mk), ir3_compiler (AIR -> NIR -> Adreno)
-# and air2nir (the front end alone). Only air-*.patch and ir3-*.patch are applied: the front end, its ir3 entry
-# point and ir3's fixes, as in the cross build; freedreno-darwin.patch is the Darwin build's alone.
+# air2nir (the front end alone) and air_run (a kernel run on softpipe: `make values`). Only air-*.patch and
+# ir3-*.patch are applied: the front end, its ir3 entry point and ir3's fixes, as in the cross build;
+# freedreno-darwin.patch is the Darwin build's alone.
 #
 # XNUDEPS as kernel/env.sh sets it. Needs meson, ninja, bison, flex, python3 with venv, libdrm (freedreno's).
 set -euo pipefail
@@ -21,7 +22,8 @@ SRC=$B/mesa-$VERSION
 mkdir -p "$B"
 cd "$B"
 PATCHES=(air-frontend.patch air-ir3.patch ir3-round-default.patch ir3-shift-split.patch ir3-ssbo-subdword.patch
-	ir3-alias-numbers.patch)
+	ir3-alias-numbers.patch ir3-phi-bytes.patch
+	ir3-fold-one-size.patch)
 # the stamp of the first N of them
 stamp() { (cd "$HERE/mesa" && cat "${PATCHES[@]:0:$1}" | sha256sum | cut -d' ' -f1); }
 STAMP=$(stamp ${#PATCHES[@]})
@@ -97,5 +99,6 @@ ARCHIVES="src/compiler/air/libair.a $(awk '/^MESA_ARCHIVE_PATHS *=/ { on = 1; ne
 	on { line = $0; more = line ~ /\\[ \t]*$/; sub(/\\[ \t]*$/, "", line); print line; if (!more) exit }' \
 	"$HERE/kernels.mk" | tr -s ' \t\n' ' ')"
 # shellcheck disable=SC2086  # (a list of targets)
-ninja -C build $ARCHIVES src/compiler/air/air2nir src/gallium/drivers/freedreno/ir3_compiler > ninja.log
+ninja -C build $ARCHIVES src/compiler/air/air2nir src/gallium/drivers/freedreno/ir3_compiler \
+	src/gallium/drivers/freedreno/air_run > ninja.log
 echo "mk-mesa-host.sh: Mesa $VERSION with the AIR front end for this machine in $B/build"

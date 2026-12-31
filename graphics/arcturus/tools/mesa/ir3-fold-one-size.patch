@@ -1,0 +1,31 @@
+ir3_cf: do not fold a conversion into an instruction whose value is also converted to the other register size.
+
+try_conversion_folding() gives the instruction the size of the conversion it folds and makes a plain move of every
+conversion that reads it. It checks that each of them could be folded, but not that all want one size, so of
+
+    and.b hssa_450, hssa_442, hssa_446
+    cov.u16u8 hssa_454, hssa_450
+    cov.u16u32 ssa_492, hssa_450
+
+the first, half to half, leaves the second as
+
+    mov.u32u32 ssa_492, hssa_450
+
+which ir3_validate stops at, and a release build goes on with: a full register moved from a half one. MPS's
+ndArrayPadGradient has such a mask, kept as a byte and used as a number.
+
+--- a/src/freedreno/ir3/ir3_cf.c
++++ b/src/freedreno/ir3/ir3_cf.c
+@@ -151,6 +151,12 @@
+    if (!all_uses_safe_conv(src, src_type))
+       return false;
+ 
++   /* (the result has one size, for every conversion that reads it) */
++   foreach_ssa_use (use, src) {
++      if (is_half(use) != is_half(conv))
++         return false;
++   }
++
+    ir3_set_dst_type(src, is_half(conv));
+    rewrite_src_uses(src);
+ 

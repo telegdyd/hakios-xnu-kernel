@@ -43,7 +43,8 @@ check_hash256() {
 # the patches of a build of the compiler; ir3-dump.patch is not one of them (it is the host's fixture writer,
 # applied by tools/kernels.mk to a copy of ir3_cmdline.c)
 PATCHES=(air-frontend.patch air-ir3.patch freedreno-darwin.patch darwin-sdk.patch ir3-round-default.patch
-	ir3-shift-split.patch ir3-ssbo-subdword.patch ir3-alias-numbers.patch)
+	ir3-shift-split.patch ir3-ssbo-subdword.patch ir3-alias-numbers.patch ir3-phi-bytes.patch
+	ir3-fold-one-size.patch)
 # the stamp of the first N of them
 stamp() { (cd "$HERE/mesa" && cat "${PATCHES[@]:0:$1}" | hash256 | cut -d' ' -f1); }
 STAMP=$(stamp ${#PATCHES[@]})
