@@ -1999,7 +1999,8 @@ bool hasCompiler(uint32_t chipId) {
 }
 
 namespace {
-std::unique_ptr<CompiledKernel> compileAirOnce(const void* bitcode, size_t size, std::string* why, const FunctionConstants& constants) {
+// (*CROWDED: registers went to private memory in a kernel with a barrier, CompiledKernel::few)
+std::unique_ptr<CompiledKernel> compileAirOnce(const void* bitcode, size_t size, std::string* why, const FunctionConstants& constants, bool* crowded) {
     Translation t;
     if (!translate(bitcode, size, t, why, constants)) return nullptr;
     if (t.nir->info.stage != MESA_SHADER_COMPUTE) {
@@ -2021,6 +2022,7 @@ std::unique_ptr<CompiledKernel> compileAirOnce(const void* bitcode, size_t size,
     if (!compileVariant(t, PassOrder::kCompute, why)) return nullptr;
     KernelHome home{out->kernel, out->words, out->immediates, out->resources, out->name, out->listing};
     if (!fillKernel(t, home, highestSampler, why)) return nullptr;
+    *crowded = t.v->has_barrier && t.v->local_size_variable && t.v->pvtmem_size != 0;
     out->threadgroupBytes = t.info.threadgroup_bytes;
     out->hasThreadgroupArg = t.info.has_threadgroup_arg;
     out->threadgroupArgBase = t.info.threadgroup_arg_base;
@@ -2505,10 +2507,7 @@ std::string kernelKey(const void* bitcode, size_t size, const FunctionConstants&
     return name + ".kernel";
 }
 
-void kernelCacheSave(const std::string& path, const CompiledKernel& k) {
-    CacheWriter w;
-    w.u32(kKernelMagic);
-    w.u32(k.chipId);
+void cacheKernel(CacheWriter& w, const CompiledKernel& k) {
     w.raw(&k.kernel, sizeof(k.kernel));
     w.u32(uint32_t(k.words.size()));
     w.raw(k.words.data(), k.words.size() * 4);
@@ -2524,15 +2523,21 @@ void kernelCacheSave(const std::string& path, const CompiledKernel& k) {
     w.raw(k.runtimeAddressBindings.data(), k.runtimeAddressBindings.size() * 4);
     w.str(k.name);
     w.str(k.listing);
+}
+
+void kernelCacheSave(const std::string& path, const CompiledKernel& k) {
+    CacheWriter w;
+    w.u32(kKernelMagic);
+    w.u32(k.chipId);
+    w.u32(k.few != nullptr ? 2 : 1);
+    cacheKernel(w, k);
+    if (k.few != nullptr) cacheKernel(w, *k.few);
     cacheFileWrite(path, w);
 }
 
-std::unique_ptr<CompiledKernel> kernelCacheLoad(const std::string& path, bool trusted) {
-    std::string data;
-    if (!cacheFileRead(path, trusted, &data)) return nullptr;
-    CacheReader r{reinterpret_cast<const uint8_t*>(data.data()), reinterpret_cast<const uint8_t*>(data.data()) + data.size()};
+std::unique_ptr<CompiledKernel> cachedKernel(CacheReader& r) {
     auto k = std::make_unique<CompiledKernel>();
-    if (r.u32() != kKernelMagic || r.u32() != gCompilerChip || !r.raw(&k->kernel, sizeof(k->kernel))) return nullptr;
+    if (!r.raw(&k->kernel, sizeof(k->kernel))) return nullptr;
     k->chipId = gCompilerChip;
     k->words.resize(r.count(4));
     r.raw(k->words.data(), k->words.size() * 4);
@@ -2553,7 +2558,7 @@ std::unique_ptr<CompiledKernel> kernelCacheLoad(const std::string& path, bool tr
     r.raw(k->runtimeAddressBindings.data(), k->runtimeAddressBindings.size() * 4);
     k->name = r.str();
     k->listing = r.str();
-    if (!r.ok || r.p != r.end) return nullptr;
+    if (!r.ok) return nullptr;
     Kernel& c = k->kernel;
     c.words = k->words.data();
     c.numWords = uint32_t(k->words.size());
@@ -2562,6 +2567,21 @@ std::unique_ptr<CompiledKernel> kernelCacheLoad(const std::string& path, bool tr
     c.name = k->name.c_str();
     c.source = "";
     return kernelWithinLimits(c, 4ull * k->words.size()) ? std::move(k) : nullptr;
+}
+
+std::unique_ptr<CompiledKernel> kernelCacheLoad(const std::string& path, bool trusted) {
+    std::string data;
+    if (!cacheFileRead(path, trusted, &data)) return nullptr;
+    CacheReader r{reinterpret_cast<const uint8_t*>(data.data()), reinterpret_cast<const uint8_t*>(data.data()) + data.size()};
+    if (r.u32() != kKernelMagic || r.u32() != gCompilerChip) return nullptr;
+    const uint32_t kernels = r.u32();
+    if (kernels != 1 && kernels != 2) return nullptr;
+    std::unique_ptr<CompiledKernel> k = cachedKernel(r);
+    if (k != nullptr && kernels == 2) {
+        k->few = cachedKernel(r);
+        if (k->few == nullptr) return nullptr;
+    }
+    return r.ok && r.p == r.end ? std::move(k) : nullptr;
 }
 
 // A function's control bytes (knownBufferControlBytes), kept beside its stages: saying them is a whole translation of
@@ -2801,7 +2821,21 @@ std::unique_ptr<CompiledKernel> compileAirNamed(const std::string& name, const v
     std::unique_ptr<CompiledKernel> k;
     {
         const Timed timed(&tTiming.compile);
-        k = compileAirOnce(bitcode, size, why, constants);
+        bool crowded = false;
+        k = compileAirOnce(bitcode, size, why, constants, &crowded);
+        if (k != nullptr && crowded) {
+            ir3_compiler* c = theCompiler();
+            const uint32_t most = c->max_variable_workgroup_size;
+            c->max_variable_workgroup_size = kFewThreads;
+            std::string whyNot;
+            std::unique_ptr<CompiledKernel> few = compileAirOnce(bitcode, size, &whyNot, constants, &crowded);
+            c->max_variable_workgroup_size = most;
+            // (as much private memory, a step of 512 bytes: the shorter one, with fewer loads and stores of it)
+            const uint32_t had = k->kernel.pvtmemSize;
+            if (few != nullptr && (few->kernel.pvtmemSize < had || (few->kernel.pvtmemSize == had && few->words.size() < k->words.size()))) {
+                k->few = std::move(few);
+            }
+        }
     }
     if (k != nullptr) tTiming.compiled++;
     if (k != nullptr && !cached.empty()) {

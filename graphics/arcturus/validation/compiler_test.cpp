@@ -2378,6 +2378,45 @@ TEST(many_small_local_arrays_are_kept_in_registers) {
     }
 }
 
+// a kernel with a barrier that its registers for 1024 threads a threadgroup do not hold has a second one for 256 and fewer, which
+// spills nothing; the dispatch takes the one for its threadgroup; and both come back out of the cache
+TEST(a_crowded_kernel_has_another_for_small_threadgroups) {
+    if (!hasCompiler()) return;
+    std::vector<uint8_t> bc = bitcodeOf("crowded"), plain = bitcodeOf("many_arrays");
+    CHECK(!bc.empty());
+    if (bc.empty() || plain.empty()) return;
+    std::string why;
+    char dir[] = "/tmp/arcturus-few-XXXXXX";
+    CHECK(mkdtemp(dir) != nullptr);
+    const char* before = getenv("ARCTURUS_ENGINE_CACHE");
+    const std::string kept = before != nullptr ? before : "";
+    setenv("ARCTURUS_ENGINE_CACHE", (std::string(dir) + "/").c_str(), 1);
+    for (int again = 0; again < 2; again++) {
+        auto k = compileAir(bc.data(), bc.size(), &why, {}, 0x07030001);
+        CHECK(k != nullptr);
+        if (k == nullptr) {
+            std::printf("       %s\n", why.c_str());
+            break;
+        }
+        CHECK(k->kernel.pvtmemSize != 0);
+        CHECK(k->few != nullptr);
+        if (k->few == nullptr) break;
+        CHECK_EQ(k->few->kernel.pvtmemSize, 0u);
+        CHECK(k->few->kernel.maxReg > k->kernel.maxReg);
+        CHECK(k->few->few == nullptr);
+        CHECK_EQ(k->few->resources.size(), k->resources.size());
+        CHECK(k->few->kernel.words == k->few->words.data());
+        const uint32_t small[3] = {16, 16, 1}, large[3] = {16, 17, 1};
+        CHECK(&forThreadgroup(*k, small) == k->few.get());
+        CHECK(&forThreadgroup(*k, large) == k.get());
+    }
+    if (before != nullptr) setenv("ARCTURUS_ENGINE_CACHE", kept.c_str(), 1);
+    else unsetenv("ARCTURUS_ENGINE_CACHE");
+    (void)!system((std::string("rm -rf ") + dir).c_str());
+    auto k = compileAir(plain.data(), plain.size(), &why, {}, 0x07030001);   // (no barrier: one is enough)
+    CHECK(k != nullptr && k->few == nullptr);
+}
+
 // the hardware looks a texture instruction's alias up by its number alone: a full and a half one of the same instruction, the level and
 // the slot past 15 here, may not have the same (a query of slot 22 answered for slot 0, tools/mesa/ir3-alias-numbers.patch)
 TEST(aliases_of_one_instruction_have_numbers_of_their_own) {

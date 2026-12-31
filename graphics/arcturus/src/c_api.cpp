@@ -1377,7 +1377,7 @@ int arcturus_engine_cb_dispatch2(arcturus_engine_cb* cb, arcturus_engine_kernel*
     uint32_t g[3] = {groups[0], groups[1], groups[2]}, t[3] = {threads[0], threads[1], threads[2]};
     if (k->kernel->freeAxes != 0 && k->kernel->kernel.localSizeVariable) compute::regroup(g, t, k->kernel->freeAxes);
     return dispatchWith(cb, k, t, buffers, offsets, count, textures, textureCount, samplers, samplerCount,
-                        [&](const Bindings& b) { return cb->cb->dispatch(k->kernel->kernel, g, t, b); });
+                        [&](const Bindings& b) { return cb->cb->dispatch(forThreadgroup(*k->kernel, t).kernel, g, t, b); });
 }
 
 int arcturus_engine_cb_dispatch_threads(arcturus_engine_cb* cb, arcturus_engine_kernel* k, const unsigned grid[3], const unsigned threads[3],
@@ -1414,7 +1414,7 @@ int arcturus_engine_cb_dispatch_threads(arcturus_engine_cb* cb, arcturus_engine_
             if (axes != 0) compute::regroup(g, own, axes);
             compute::Options o;
             o.piece = &p;
-            if (!cb->cb->dispatch(k->kernel->kernel, g, own, b, nullptr, o)) return false;
+            if (!cb->cb->dispatch(forThreadgroup(*k->kernel, own).kernel, g, own, b, nullptr, o)) return false;
         }
         return true;
     });
@@ -1427,7 +1427,9 @@ int arcturus_engine_cb_dispatch_indirect(arcturus_engine_cb* cb, arcturus_engine
     syncAll(cb);
     const uint32_t t[3] = {threads[0], threads[1], threads[2]};
     const int r = dispatchWith(cb, k, t, buffers, offsets, count, textures, textureCount, samplers, samplerCount,
-                               [&](const Bindings& b) { return cb->cb->dispatchIndirect(k->kernel->kernel, *args->buffer, argsOffset, t, b); });
+                               [&](const Bindings& b) {
+                                   return cb->cb->dispatchIndirect(forThreadgroup(*k->kernel, t).kernel, *args->buffer, argsOffset, t, b);
+                               });
     if (r == 0) cb->cb->keep(args->buffer);   // the GPU reads the counts out of it as it runs
     return r;
 }

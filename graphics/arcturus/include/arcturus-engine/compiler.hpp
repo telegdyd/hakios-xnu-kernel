@@ -102,7 +102,18 @@ struct CompiledKernel {
     // threadgroup, that one's number or size, nor memory, a SIMD group or quad shared with others. Along those, into which
     // threadgroups the grid is cut is the dispatch's to choose (compute::regroup)
     uint32_t freeAxes = 0;
+    // the same kernel for threadgroups of kFewThreads and fewer, when it is better for them. All waves of a threadgroup
+    // wait at a barrier together, so all have to fit in the register file together: a kernel with one, whose threadgroup
+    // may have 1024 threads, gets 12 registers a thread on the A730, and what does not fit goes to private memory --
+    // AppleCVAPhoto's compositeLightmap: 600 accesses a thread, 500 ms a picture. 256 threads leave all 48.
+    std::shared_ptr<const CompiledKernel> few;
 };
+constexpr uint32_t kFewThreads = 256;
+
+// K as it is best for threadgroups of THREADS
+inline const CompiledKernel& forThreadgroup(const CompiledKernel& k, const uint32_t threads[3]) {
+    return k.few != nullptr && uint64_t(threads[0]) * threads[1] * threads[2] <= kFewThreads ? *k.few : k;
+}
 
 // a vertex or fragment function compiled here (render.hpp's Stage), owning what its Stage points into
 struct CompiledStage {
