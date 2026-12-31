@@ -137,6 +137,17 @@ arcturus_engine_kernel *arcturus_engine_kernel_compile_bitcode_stage_in(const vo
 /* ...the same, compiled for DEVICE's GPU (NULL: the A635) */
 arcturus_engine_kernel *arcturus_engine_kernel_compile_stage_in_for_device(arcturus_engine_device *device, const void *bitcode, size_t size,
     const arcturus_engine_constant *constants, unsigned count, const arcturus_engine_stage_in *stage_in);
+/* a visible function a pipeline links (MTLLinkedFunctions' functions and privateFunctions): its name and its AIR */
+typedef struct arcturus_engine_linked {
+    const char *name;
+    const void *bitcode;
+    size_t size;
+} arcturus_engine_linked;
+/* ...the same, with the NUM_LINKED functions its pipeline links (arcturus_engine_program_new_bitcode_linked says how they
+ * are called) */
+arcturus_engine_kernel *arcturus_engine_kernel_compile_linked_for_device(arcturus_engine_device *device, const void *bitcode, size_t size,
+    const arcturus_engine_constant *constants, unsigned count, const arcturus_engine_stage_in *stage_in,
+    const arcturus_engine_linked *linked, unsigned num_linked);
 void arcturus_engine_kernel_free(arcturus_engine_kernel *kernel);
 const char *arcturus_engine_kernel_name(arcturus_engine_kernel *kernel);
 /* the argument buffer at [[buffer(SET)]] of the function in BITCODE, as MTLFunction's -newArgumentEncoderWithBufferIndex:
@@ -365,12 +376,6 @@ arcturus_engine_program *arcturus_engine_program_new_for_device(arcturus_engine_
 arcturus_engine_program *arcturus_engine_program_new_bitcode_constants(const void *vs_bitcode, size_t vs_size,
     const arcturus_engine_constant *vs_constants, unsigned vs_count, const void *fs_bitcode, size_t fs_size,
     const arcturus_engine_constant *fs_constants, unsigned fs_count, unsigned color_pixel_format);
-/* a visible function a pipeline links (MTLLinkedFunctions' functions and privateFunctions): its name and its AIR */
-typedef struct arcturus_engine_linked {
-    const char *name;
-    const void *bitcode;
-    size_t size;
-} arcturus_engine_linked;
 /* ...with the COUNT functions the two stages link: a call of a function a stage only declares, which the module names
  * NAME (air.visible_function_references), is a call of LINKED's function called NAME */
 arcturus_engine_program *arcturus_engine_program_new_bitcode_linked(const void *vs_bitcode, size_t vs_size,

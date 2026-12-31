@@ -560,9 +560,11 @@ _Static_assert(sizeof(struct MTLTargetDeviceArch) == 24 && __builtin_offsetof(st
 	void (^_deallocator)(void *, NSUInteger);
 	void *_callerBytes;
 	NSUInteger _callerLength;
+	IOSurfaceRef _iosurface;            /* the surface whose memory it is (retained), NULL for one of its own */
 }
 - (instancetype)initWithHakiosDevice:(ArcturusDevice *)device length:(NSUInteger)length;
 - (instancetype)initWithHakiosDevice:(ArcturusDevice *)device memory:(arcturus_engine_buffer *)memory;
+- (instancetype)initWithHakiosDevice:(ArcturusDevice *)device memory:(arcturus_engine_buffer *)memory iosurface:(IOSurfaceRef)surface;
 - (void)hakiosSetDeallocator:(void (^)(void *, NSUInteger))deallocator bytes:(void *)bytes length:(NSUInteger)length;
 - (arcturus_engine_buffer *)hakiosBuffer;
 - (void)hakiosSetHeap:(ArcturusHeap *)heap bytes:(NSUInteger)bytes;
@@ -4455,7 +4457,7 @@ hm_no_copy_gone(void *context)
 			 surface != NULL ? arcturus_engine_error() : "no surface");
 		return nil;
 	}
-	return [[ArcturusBuffer alloc] initWithHakiosDevice:self memory:memory];
+	return [[ArcturusBuffer alloc] initWithHakiosDevice:self memory:memory iosurface:surface];
 }
 
 /* the layout of a texture's bytes as -newTextureWithBytesNoCopy: here reads them (ArcturusTextureLayout says what) */
@@ -4761,6 +4763,47 @@ hm_making_took(const hm_making *m, double functions, char *text, size_t size)
 	return nil;
 }
 
+/*
+ * The visible functions a pipeline links -- the MTLLinkedFunctions in SETS (a compute pipeline's one, a render pipeline's
+ * for each stage; NSNull where there are none), functions and privateFunctions -- as names and AIR; how many in *COUNT.
+ * A stage calls one by name through a function it only declares (RenderBox's custom effects: custom_fn, custom_blend, the
+ * stitched wrappers of IconRendering's glass; the 26 an MPSNDArray kernel reads, transforms and writes its elements by),
+ * and the compiler links it in (arcturus_engine_program_new_bitcode_linked, arcturus_engine_kernel_compile_linked_for_device).
+ * What is returned, and the AIR in it, is kept alive by KEEP.
+ */
+static const arcturus_engine_linked *
+hm_linked_of(NSArray *sets, NSString *label, unsigned *count, NSMutableArray *keep)
+{
+	SEL bitcode = sel_getUid("bitcodeData");
+	NSMutableData *out = [NSMutableData data];
+
+	for (id lf in sets) {
+		if (lf == [NSNull null]) {
+			continue;
+		}
+		NSMutableArray *all = [NSMutableArray arrayWithArray:[lf functions] ?: @[]];
+		if ([lf respondsToSelector:@selector(privateFunctions)]) {
+			[all addObjectsFromArray:[lf privateFunctions] ?: @[]];
+		}
+		for (id f in all) {
+			NSData *air = [f respondsToSelector:bitcode] ? hm_bitcode_for(f, label, NO) : nil;
+			const char *name = [[f name] UTF8String];
+
+			if (air == nil || [air length] == 0 || name == NULL) {
+				HM_ONCE("a linked function %s was not taken (no AIR to read)\n", name ? name : "?");
+				continue;
+			}
+			[keep addObject:air];
+			[keep addObject:[f name]];
+			const arcturus_engine_linked one = { .name = name, .bitcode = [air bytes], .size = [air length] };
+			[out appendBytes:&one length:sizeof(one)];
+		}
+	}
+	[keep addObject:out];
+	*count = (unsigned)([out length] / sizeof(arcturus_engine_linked));
+	return [out bytes];
+}
+
 - (id)hakiosPipelineForFunction:(id)function descriptor:(id)descriptor error:(NSError **)error
 {
 	const hm_making making = hm_making_began();
@@ -4821,9 +4864,14 @@ hm_making_took(const hm_making *m, double functions, char *text, size_t size)
 				haveStageIn = stageIn.num_attributes != 0;
 			}
 		}
+		NSMutableArray *keep = [NSMutableArray array];
+		unsigned linkedCount = 0;
+		id links = [descriptor respondsToSelector:@selector(linkedFunctions)] ? [(MTLComputePipelineDescriptor *)descriptor linkedFunctions] : nil;
+		const arcturus_engine_linked *linked = hm_linked_of(@[ links ?: [NSNull null] ], nil, &linkedCount, keep);
+
 		functions = hm_now();
-		kernel = arcturus_engine_kernel_compile_stage_in_for_device(_gpu, [air bytes], [air length], constants, count,
-									 haveStageIn ? &stageIn : NULL);
+		kernel = arcturus_engine_kernel_compile_linked_for_device(_gpu, [air bytes], [air length], constants, count,
+								       haveStageIn ? &stageIn : NULL, linked, linkedCount);
 		if (kernel != NULL) {
 			hm_dump_function("cs", function, "metal_dump=fn", constants, count);
 		}
@@ -5162,46 +5210,6 @@ hm_describe_function(id f)
  * output's class -- its refusals name the construct), then Metal's base initialiser with a descriptor already known to
  * pass its asserts. Nothing is asked of Metal's -compiler, which this device has not got.
  */
-/*
- * The visible functions a render pipeline links -- its stages' MTLLinkedFunctions, functions and privateFunctions --
- * as names and AIR, into OUT (at most MOST); how many. A stage calls one by name through a function it only declares
- * (RenderBox's custom effects: custom_fn, custom_blend, the stitched wrappers of IconRendering's glass), and the
- * compiler links it in (arcturus_engine_program_new_bitcode_linked). Their AIR is kept alive by KEEP.
- */
-static unsigned
-hm_linked_of(MTLRenderPipelineDescriptor *d, NSString *label, arcturus_engine_linked *out, unsigned most, NSMutableArray *keep)
-{
-	unsigned n = 0;
-	SEL bitcode = sel_getUid("bitcodeData");
-
-	for (id lf in @[ [d vertexLinkedFunctions] ?: [NSNull null], [d fragmentLinkedFunctions] ?: [NSNull null] ]) {
-		if (lf == [NSNull null]) {
-			continue;
-		}
-		NSMutableArray *all = [NSMutableArray arrayWithArray:[lf functions] ?: @[]];
-		if ([lf respondsToSelector:@selector(privateFunctions)]) {
-			[all addObjectsFromArray:[lf privateFunctions] ?: @[]];
-		}
-		for (id f in all) {
-			NSData *air = [f respondsToSelector:bitcode] ? hm_bitcode_for(f, label, NO) : nil;
-			const char *name = [[f name] UTF8String];
-
-			if (n == most || air == nil || [air length] == 0 || name == NULL) {
-				HM_ONCE("a linked function %s was not taken (%s)\n", name ? name : "?",
-				    n == most ? "too many" : "no AIR to read");
-				continue;
-			}
-			[keep addObject:air];
-			[keep addObject:[f name]];
-			out[n].name = name;
-			out[n].bitcode = [air bytes];
-			out[n].size = [air length];
-			n++;
-		}
-	}
-	return n;
-}
-
 - (id)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor error:(NSError **)error
 {
 	const hm_making making = hm_making_began();   /* (the "linked" line says how long making the pipeline took: a frame waits for it) */
@@ -5237,9 +5245,11 @@ hm_linked_of(MTLRenderPipelineDescriptor *d, NSString *label, arcturus_engine_li
 		arcturus_engine_constant vsConstants[64], fsConstants[64];
 		unsigned vsCount = hm_function_constants(vs, vsConstants, 64), fsCount = hm_function_constants(fs, fsConstants, 64);
 
-		arcturus_engine_linked linked[16];
 		NSMutableArray *keep = [NSMutableArray array];
-		const unsigned linkedCount = hm_linked_of(descriptor, [descriptor label], linked, 16, keep);
+		unsigned linkedCount = 0;
+		const arcturus_engine_linked *linked = hm_linked_of(@[ [descriptor vertexLinkedFunctions] ?: [NSNull null],
+								    [descriptor fragmentLinkedFunctions] ?: [NSNull null] ],
+								 [descriptor label], &linkedCount, keep);
 
 		if (linkedCount != 0) {
 			static unsigned told;
@@ -6771,10 +6781,22 @@ HM_REFUSES_OUT_LOUD
 	return self;
 }
 
+- (instancetype)initWithHakiosDevice:(ArcturusDevice *)device memory:(arcturus_engine_buffer *)memory iosurface:(IOSurfaceRef)surface
+{
+	self = [self initWithHakiosDevice:device memory:memory];
+	if (self != nil && surface != NULL) {
+		_iosurface = (IOSurfaceRef)CFRetain(surface);
+	}
+	return self;
+}
+
 - (void)dealloc
 {
 	if (_buffer != NULL) {
 		arcturus_engine_buffer_free(_buffer);   /* a command buffer still using it keeps its own reference */
+	}
+	if (_iosurface != NULL) {
+		CFRelease(_iosurface);
 	}
 	if (_madeFrom != nil) {
 		[_madeFrom hakiosGiveBack:atomic_exchange(&_heapBytes, 0)];
@@ -6808,6 +6830,9 @@ HM_REFUSES_OUT_LOUD
 - (uint64_t)gpuAddress      { return arcturus_engine_buffer_gpu_address(_buffer); }
 - (NSUInteger)allocatedSize { return [self length]; }
 - (id)device                { return _device; }
+/* <MTLBufferSPI>: the surface of -newBufferWithIOSurface:, NULL for any other buffer (MPSGraph asks it of the buffers it is
+ * given, to know a surface's memory from a buffer's own) */
+- (IOSurfaceRef)iosurface   { return _iosurface; }
 
 /* The memory is write-combined and the GPU reads it through no cache of the processor's, so there is nothing to push
  * out: a no-op that is the truth about this memory, not an omission (and the method is macOS-only in any case). */

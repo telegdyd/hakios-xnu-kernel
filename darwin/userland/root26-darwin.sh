@@ -73,6 +73,10 @@ pac_strip "$OBJ/metal_caps"
 $DYN -Wno-deprecated-declarations -framework Foundation -framework OpenGLES -framework QuartzCore -framework CoreGraphics -lobjc \
   -o "$OBJ/gles_test" "$RN/../components/metal/src/gles_test.m"
 pac_strip "$OBJ/gles_test"
+# MPSGraph on the GPU against the processor (components/metal/src/graph_test.m)
+$DYN -Wno-deprecated-declarations -fobjc-arc -framework Foundation -framework Metal -framework MetalPerformanceShaders \
+  -framework MetalPerformanceShadersGraph -lobjc -o "$OBJ/graph_test" "$RN/../components/metal/src/graph_test.m"
+pac_strip "$OBJ/graph_test"
 # the command runner on the USB Ethernet link (usb_net=1: TCP 5143 of en2; the job list starts it; the client is the
 # OnePlus 10 Pro package's tools/sweet-sh.py). SWEETD=0: not in the image
 # (IOKit: the worker keeps the system awake while it serves a request, IOPMAssertionCreateWithProperties)
@@ -166,6 +170,7 @@ cp "$US/uibench.steps" "$T/share/uibench.steps"
 cp "$OBJ/screencap" "$T/bin/screencap"
 cp "$OBJ/metal_caps" "$T/bin/metal_caps"
 cp "$OBJ/gles_test" "$T/bin/gles_test"
+cp "$OBJ/graph_test" "$T/bin/graph_test"
 # sweetd and its token: SWEETD_TOKEN=FILE, else $OBJ/sweetd.token, made here once (never in git; the client reads the
 # same file). Not with SHARE=1: an image for somebody else gets no token of ours, and sweetd then runs nothing
 if [ -f "$OBJ/sweetd" ] && [ "${SWEETD-1}" != 0 ]; then

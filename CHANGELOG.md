@@ -233,6 +233,15 @@ tags yet, so the current work is one section.
   arithmetic is ours (`board/battery_core.h`, six new scenarios in `workbench/battery_driver_test.c`). Not run on a
   phone: what powerd and Settings make of the three keys on Darwin 26 and 27 has not been seen
   (`battery_test` prints the power source and powerd's list side by side). ([drivers.md](Documentation/drivers.md))
+- **Metal Performance Shaders Graph on the GPU.** MPSGraph, and Core ML and apps through it, compute with the MPSNDArray
+  kernels, which the driver's compiler refused: they take their buffers as one array, keep it in a struct on the stack and
+  hand that to functions the pipeline links. The compiler now translates such a kernel a second way when the first refuses
+  it (pointers in locals, structs and phis, a pointer that is an address, calls of functions chosen at run time), a
+  compute pipeline links its `linkedFunctions`, `bfloat` is computed as bfloat (it was taken for a half), the 8-bit
+  floats are known, and a buffer made over an IOSurface says which (`-iosurface`). What is still refused uses what only
+  newer Apple GPUs have (tensors, SIMD-group matrices and copies), which this device does not claim and MPS does not pick
+  here. `/hakios/bin/graph_test` holds graphs against the processor's numbers; `make values MESA=1` in
+  `graphics/arcturus` does the same for our own kernels on the host. ([metal-plugin.md](Documentation/metal-plugin.md))
 
 ### Fixes
 

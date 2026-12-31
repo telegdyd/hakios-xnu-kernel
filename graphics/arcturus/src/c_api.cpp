@@ -365,6 +365,25 @@ arcturus_engine_kernel* arcturus_engine_kernel_compile_stage_in_for_device(arctu
     return arcturus_engine_kernel_compile_for_device(d, bitcode, size, constants, count);
 }
 
+// the functions a pipeline links, copied
+static std::vector<LinkedFunction> linkedFunctions(const arcturus_engine_linked* linked, unsigned count) {
+    std::vector<LinkedFunction> functions;
+    for (unsigned i = 0; linked != nullptr && i < count; i++) {
+        if (linked[i].name == nullptr || linked[i].bitcode == nullptr) continue;
+        const uint8_t* b = static_cast<const uint8_t*>(linked[i].bitcode);
+        functions.push_back(LinkedFunction{linked[i].name, std::vector<uint8_t>(b, b + linked[i].size)});
+    }
+    return functions;
+}
+
+arcturus_engine_kernel* arcturus_engine_kernel_compile_linked_for_device(arcturus_engine_device* d, const void* bitcode, size_t size,
+                                                                   const arcturus_engine_constant* constants, unsigned count,
+                                                                   const arcturus_engine_stage_in* stageIn, const arcturus_engine_linked* linked,
+                                                                   unsigned numLinked) {
+    LinkedScope scope(linkedFunctions(linked, numLinked));
+    return arcturus_engine_kernel_compile_stage_in_for_device(d, bitcode, size, constants, count, stageIn);
+}
+
 arcturus_engine_kernel* arcturus_engine_kernel_compile_bitcode_constants(const void* bitcode, size_t size, const arcturus_engine_constant* constants, unsigned count) {
     return arcturus_engine_kernel_compile_for_device(nullptr, bitcode, size, constants, count);
 }
@@ -995,7 +1014,7 @@ int arcturus_engine_kernel_resource_texture(arcturus_engine_kernel* k, unsigned 
     default: break;
     }
     // the access the instructions make, when they address the index (Kernel::textures); the declaration's otherwise
-    unsigned bits = (r.read ? 1u : 0u) | (r.write ? 2u : 0u);
+    unsigned bits = (r.read ? 1u : 0u) | (r.write || r.irWrite ? 2u : 0u);
     if (r.kind != Resource::kSampler && r.index < kMaxTextureSlots) {
         const KernelTexture& t = k->kernel->kernel.textures[r.index];
         if (t.kind != kTexNone) bits = (t.read ? 1u : 0u) | (t.write ? 2u : 0u);
@@ -1511,13 +1530,7 @@ arcturus_engine_program* arcturus_engine_program_new_linked_for_device(arcturus_
                                                                 const arcturus_engine_constant* vsConstants, unsigned vsCount, const void* fsBitcode,
                                                                 size_t fsSize, const arcturus_engine_constant* fsConstants, unsigned fsCount,
                                                                 const arcturus_engine_linked* linked, unsigned count, unsigned colorPixelFormat) {
-    std::vector<LinkedFunction> functions;
-    for (unsigned i = 0; i < count; i++) {
-        if (linked[i].name == nullptr || linked[i].bitcode == nullptr) continue;
-        const uint8_t* b = static_cast<const uint8_t*>(linked[i].bitcode);
-        functions.push_back(LinkedFunction{linked[i].name, std::vector<uint8_t>(b, b + linked[i].size)});
-    }
-    LinkedScope scope(std::move(functions));
+    LinkedScope scope(linkedFunctions(linked, count));
     return newProgram(d, vsBitcode, vsSize, vsConstants, vsCount, fsBitcode, fsSize, fsConstants, fsCount, colorPixelFormat, 1);
 }
 
@@ -1538,12 +1551,7 @@ arcturus_engine_program* arcturus_engine_program_new_samples_for_device(arcturus
         failed("rasterSampleCount " + std::to_string(samples) + ": 1, 2 or 4 are served");
         return nullptr;
     }
-    std::vector<LinkedFunction> functions;
-    for (unsigned i = 0; i < count; i++) {
-        if (linked == nullptr || linked[i].name == nullptr || linked[i].bitcode == nullptr) continue;
-        const uint8_t* b = static_cast<const uint8_t*>(linked[i].bitcode);
-        functions.push_back(LinkedFunction{linked[i].name, std::vector<uint8_t>(b, b + linked[i].size)});
-    }
+    std::vector<LinkedFunction> functions = linkedFunctions(linked, count);
     // (an empty scope where there are none: a call of the other entry points inside one keeps that one's)
     std::optional<LinkedScope> scope;
     if (!functions.empty()) scope.emplace(std::move(functions));
