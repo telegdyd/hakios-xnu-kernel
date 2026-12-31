@@ -59,9 +59,10 @@ endif
 CORE      = src/pm4.cpp src/gpu.cpp src/command.cpp src/compute.cpp src/texture.cpp src/render.cpp src/link.cpp src/compiler.cpp src/metallib.cpp src/c_api.cpp src/gen7.cpp
 HOST      = $(CORE) src/fake_gpu.cpp src/cache_build.cpp
 TESTS     = $(wildcard validation/*_test.cpp) validation/main.cpp
+AIR_RUN   = $(MESA_BUILD)/src/gallium/drivers/freedreno/air_run
 TABLES    = $(wildcard include/arcturus-engine/*.inc)
 
-.PHONY: test tsan asan check ios darwin clean sweep
+.PHONY: test values tsan asan check ios darwin clean sweep
 
 # (and the front end's archive: a test binary linked before the front end changed passed or failed for the old one)
 $(HOSTOUT)/tests: $(HOST) $(TESTS) $(wildcard include/arcturus-engine/*.hpp) $(TABLES) $(wildcard validation/fixtures/*.hpp validation/fixtures/a730/*.hpp) validation/test.hpp \
@@ -83,6 +84,11 @@ sweep: $(HOSTOUT)/sweep
 # (with the compiler in, compiler_test compiles every tools/kernels/*.ll against its fixture: their bitcode must be there)
 test: $(HOSTOUT)/tests $(if $(strip $(MESA)),$(KERNEL_BC))
 	$(HOSTOUT)/tests
+
+# what the front end's kernels compute, run on softpipe (air_run, of the host build of Mesa) and worked out again in Python
+values: $(KERNEL_BC)
+	@test -x "$(AIR_RUN)" || { echo "make values MESA=1: no $(AIR_RUN) (tools/mk-mesa-host.sh builds it)"; exit 1; }
+	python3 validation/values_check.py $(AIR_RUN) out/host/kernels
 
 tsan:
 	$(MAKE) test SAN=thread

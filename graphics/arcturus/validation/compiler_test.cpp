@@ -1877,6 +1877,59 @@ TEST(a_stage_that_calls_a_function_it_only_declares_compiles_with_it_linked) {
     }
 }
 
+// The shape of MPS's MPSNDArray kernels (refs.ll): an array of buffers taken as one value, kept in a struct on the stack that
+// functions of the module and linked ones are given, and pointers through every kind of phi. Then the number formats those
+// kernels compute in (forms.ll). What the two compute is validation/values_check.py's.
+TEST(a_kernel_that_keeps_its_buffers_in_a_struct_compiles_with_its_functions_linked) {
+    if (!hasCompiler()) {
+        std::printf("       (no compiler in this build: the references did not run)\n");
+        return;
+    }
+    std::vector<uint8_t> refs = bitcodeOf("refs"), prefix = bitcodeOf("refs_prefix"), forms = bitcodeOf("forms");
+    CHECK(!refs.empty() && !prefix.empty() && !forms.empty());
+    if (refs.empty() || prefix.empty() || forms.empty()) return;
+    std::string why;
+    CHECK(compileAir(refs.data(), refs.size(), &why) == nullptr);
+    CHECK(why.find("links as prefix") != std::string::npos);
+    for (uint32_t chip : {kChipA635.id, kChipA730.id}) {
+        if (!hasCompiler(chip)) continue;
+        {
+            LinkedScope scope({LinkedFunction{"prefix", prefix}});
+            why.clear();
+            auto k = compileAir(refs.data(), refs.size(), &why, {}, chip);
+            CHECK(k != nullptr);
+            if (k == nullptr) {
+                std::printf("       refs: %s\n", why.c_str());
+            } else {
+                // the array's three buffers are bound as three, the third written
+                CHECK_EQ(k->kernel.numSsbos, 3u);
+                CHECK_EQ(k->kernel.ssboReadOnly & 7u, 3u);
+            }
+        }
+        why.clear();
+        auto k = compileAir(forms.data(), forms.size(), &why, {}, chip);
+        CHECK(k != nullptr);
+        if (k == nullptr) std::printf("       forms: %s\n", why.c_str());
+    }
+}
+
+// The same through the C API, as the plug-in makes a compute pipeline with MTLLinkedFunctions
+TEST(the_c_api_links_functions_into_a_kernel) {
+    if (!hasCompiler()) {
+        std::printf("       (no compiler in this build: nothing linked)\n");
+        return;
+    }
+    std::vector<uint8_t> refs = bitcodeOf("refs"), prefix = bitcodeOf("refs_prefix");
+    CHECK(!refs.empty() && !prefix.empty());
+    if (refs.empty() || prefix.empty()) return;
+    const arcturus_engine_linked linked = {"prefix", prefix.data(), prefix.size()};
+    arcturus_engine_kernel* k = arcturus_engine_kernel_compile_linked_for_device(nullptr, refs.data(), refs.size(), nullptr, 0, nullptr, &linked, 1);
+    CHECK(k != nullptr);
+    if (k != nullptr) arcturus_engine_kernel_free(k);
+    // (and the link is that pipeline's alone)
+    CHECK(arcturus_engine_kernel_compile_bitcode(refs.data(), refs.size()) == nullptr);
+}
+
 TEST(a_compiled_stage_comes_back_from_the_cache_and_from_a_seed) {
     if (!hasCompiler()) {
         std::printf("       (no compiler in this build: the cache did not run)\n");

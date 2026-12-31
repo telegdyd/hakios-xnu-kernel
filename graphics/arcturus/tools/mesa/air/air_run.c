@@ -1261,9 +1261,9 @@ dispatch_kernel(struct pipe_screen *screen, const struct air_shader_info *info,
          sizes[r->index] = bytes;
          before[r->index] = bits;
          kept = true;
-         writable[r->index] = r->write;
+         writable[r->index] = r->write || r->ir_write;
          num_ssbo = MAX2(num_ssbo, r->index + 1);
-         num_written += r->write ? 1 : 0;
+         num_written += r->write || r->ir_write ? 1 : 0;
       } else if (r->kind == AIR_RESOURCE_IMAGE) {
          if (r->index >= MAX_IMG) {
             free(bits);

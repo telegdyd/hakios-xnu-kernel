@@ -10,17 +10,20 @@
 // The libraries are read where they lie (a phone's or an image's /System/Library/...): nothing of them is copied,
 // kept or printed but function names, counts and the compiler's own sentences.
 //
-//   sweep [-v] [-f FUNCTION] [-c INDEX=VALUE]... [-k BINDING=HEX] LIBRARY.metallib...
-//     -v: a line per function; -f: that function alone, by name or as fnv:HEX (the 64-bit FNV-1a of its bitcode, as
+//   sweep [-v] [-p N] [-T S] [-f FUNCTION] [-c INDEX=VALUE]... [-k BINDING=HEX] LIBRARY.metallib...
+//     -p: N functions at a time, each in its own process as ever; -T: a compile longer than S seconds is a refusal
+//     -v: a line per function, with its time; -f: that function alone, by name or as fnv:HEX (the 64-bit FNV-1a of its bitcode, as
 //     the plug-in's "specialise:" lines give it); -c: a function constant's value, as a pipeline supplies it (with
 //     IR3_SHADER_DEBUG=disasm the listing of one specialisation is what comes out); -k: the bytes of a constant
 //     buffer known at compile time, as the plug-in specialises an uber shader for what its buffer holds (with -f:
 //     the compile timed, and the words it came to)
 //   sweep -a MODULE.air [-c ...] [-k ...] [-l NAME=FILE]: one fragment function's module as it is (LLVM's 0x0B17C0DE wrapper),
 //     compiled once and timed -- a module no metallib holds, as tools/airdump.py takes it out of a run's log
+//   sweep -K MODULE.air [-c ...] [-l NAME=FILE]...: the same of one kernel's, with the functions its pipeline links
 //
 // SPDX-License-Identifier: MIT
 
+#include <signal.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -33,6 +36,7 @@
 #include <deque>
 #include <fstream>
 #include <map>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -43,7 +47,7 @@
 using namespace arcturus::engine;
 
 namespace {
-// compile in a child: true when it compiled; else *why is the refusal, or "the compiler aborted: " and the last line
+// compile in a child: true when it compiled, *why its words' number and hash; else *why is the refusal, or "the compiler aborted: " and the last line
 // the child printed (Mesa's assertion)
 FunctionConstants gConstants;
 std::vector<LinkedFunction> gLinked;   // -l NAME=FILE
@@ -51,9 +55,12 @@ KnownBuffer gKnown;
 bool gHaveKnown = false;
 std::vector<KnownBuffer> gMoreKnown;   // (-a with -k more than once: each compiled in turn, as one pipeline's specialisations)
 uint32_t gChip = kChipA635.id;
+unsigned gTimeout = 0;   // -T: seconds a function may take, 0 for as long as it wants
+std::mutex gForking;     // -p: a pipe's writing end is not to be inherited by another thread's child
 
-bool compileApart(bool kernel, const uint8_t* bc, uint64_t len, std::string* why) {
+bool compileApart(bool kernel, const uint8_t* bc, uint64_t len, const std::vector<LinkedFunction>& visible, std::string* why) {
     int fds[2];
+    std::unique_lock<std::mutex> forking(gForking);
     if (pipe(fds) != 0) {
         *why = "no pipe";
         return false;
@@ -61,6 +68,8 @@ bool compileApart(bool kernel, const uint8_t* bc, uint64_t len, std::string* why
     std::fflush(stdout);
     pid_t pid = fork();
     if (pid == 0) {
+        if (gTimeout != 0) alarm(gTimeout);
+        LinkedScope linkedHere(visible);   // (a thread's own: the parent's is another thread's with -p)
         close(fds[0]);
         dup2(fds[1], 2);   // the child's assertion text goes up the pipe too
         std::string w;
@@ -69,12 +78,27 @@ bool compileApart(bool kernel, const uint8_t* bc, uint64_t len, std::string* why
         KernelStageInput guess;
         const bool guessed = kernel && guessStageInput(bc, len, 30, &guess);
         StageInScope stageIn(guessed ? &guess : nullptr);
-        bool ok = kernel ? compileAir(bc, len, &w, gConstants, gChip) != nullptr : compileStage(bc, len, &w, gConstants, 0, nullptr, gChip) != nullptr;
+        bool ok = false;
+        // (compiled: how many words and their hash, so that two sweeps say whether a change of the compiler changed the code)
+        auto made = [&](const std::vector<uint32_t>& words) {
+            uint64_t h = 0xcbf29ce484222325ull;
+            for (uint32_t x : words) h = (h ^ x) * 0x100000001b3ull;
+            char line[64];
+            std::snprintf(line, sizeof line, "%zu words %016llx", words.size(), (unsigned long long)h);
+            w = line;
+            ok = true;
+        };
+        if (kernel) {
+            if (auto k = compileAir(bc, len, &w, gConstants, gChip)) made(k->words);
+        } else {
+            if (auto st = compileStage(bc, len, &w, gConstants, 0, nullptr, gChip)) made(st->words);
+        }
         std::string msg = std::string(ok ? "OK\n" : "NO\n") + w;
         (void)!write(fds[1], msg.data(), msg.size());
         _exit(0);
     }
     close(fds[1]);
+    forking.unlock();
     std::string out;
     char buf[4096];
     ssize_t n;
@@ -82,9 +106,16 @@ bool compileApart(bool kernel, const uint8_t* bc, uint64_t len, std::string* why
     close(fds[0]);
     int status = 0;
     waitpid(pid, &status, 0);
-    if (WIFEXITED(status) && WEXITSTATUS(status) == 0 && out.rfind("OK\n", 0) == 0) return true;
+    if (WIFEXITED(status) && WEXITSTATUS(status) == 0 && out.rfind("OK\n", 0) == 0) {
+        *why = out.substr(3);
+        return true;
+    }
     if (WIFEXITED(status) && WEXITSTATUS(status) == 0 && out.rfind("NO\n", 0) == 0) {
         *why = out.substr(3);
+        return false;
+    }
+    if (WIFSIGNALED(status) && WTERMSIG(status) == SIGALRM) {
+        *why = "the compiler was not done in the time given (-T)";
         return false;
     }
     // aborted: keep the assertion's line (the last line holding "Assertion" or "error", else the last one)
@@ -174,10 +205,11 @@ int threadsCompare(const std::vector<Compiled>& fns, unsigned threads) {
 int main(int argc, char** argv) {
     bool verbose = false;
     bool reflect = false;   // -R: with -f, the function's arguments as pipeline reflection lists them
-    unsigned threads = 0;
+    unsigned threads = 0, apart = 1;
     std::vector<Compiled> compiled;
     std::deque<std::vector<uint8_t>> kept;
     std::string only, air;
+    bool airKernel = false;
     std::vector<std::string> files;
     for (int i = 1; i < argc; i++) {
         if (std::strcmp(argv[i], "-R") == 0) {
@@ -188,6 +220,10 @@ int main(int argc, char** argv) {
             verbose = true;
         } else if (std::strcmp(argv[i], "-j") == 0 && i + 1 < argc) {
             threads = unsigned(std::atoi(argv[++i]));
+        } else if (std::strcmp(argv[i], "-p") == 0 && i + 1 < argc) {
+            apart = unsigned(std::max(1, std::atoi(argv[++i])));
+        } else if (std::strcmp(argv[i], "-T") == 0 && i + 1 < argc) {
+            gTimeout = unsigned(std::atoi(argv[++i]));
         } else if (std::strcmp(argv[i], "--chip") == 0 && i + 1 < argc) {
             gChip = uint32_t(std::strtoul(argv[++i], nullptr, 0));
         } else if (std::strcmp(argv[i], "-f") == 0 && i + 1 < argc) {
@@ -195,13 +231,21 @@ int main(int argc, char** argv) {
         } else if (std::strcmp(argv[i], "-c") == 0 && i + 1 < argc) {
             unsigned index = 0;
             unsigned long long value = 0;
-            // (decimal, or hex after 0x: the plug-in's lines give the bits in hex as INDEX=HEX, so -c INDEX=0xHEX)
+            // (decimal, or hex after 0x: the plug-in's lines give the bits in hex as INDEX=HEX, so -c INDEX=0xHEX; a vector's
+            // further 64-bit words after commas)
             if (std::sscanf(argv[++i], "%u=%lli", &index, &value) != 2) {
                 std::fprintf(stderr, "sweep: -c takes INDEX=VALUE, not %s\n", argv[i]);
                 return 2;
             }
-            gConstants.push_back(FunctionConstant{index, uint64_t(value)});
-        } else if (std::strcmp(argv[i], "-a") == 0 && i + 1 < argc) {
+            FunctionConstant constant{index, uint64_t(value)};
+            const char* at = argv[i];
+            for (uint64_t& more : constant.more) {
+                if ((at = std::strchr(at, ',')) == nullptr) break;
+                more = std::strtoull(++at, nullptr, 0);
+            }
+            gConstants.push_back(constant);
+        } else if ((std::strcmp(argv[i], "-a") == 0 || std::strcmp(argv[i], "-K") == 0) && i + 1 < argc) {
+            airKernel = argv[i][1] == 'K';
             air = argv[++i];
         } else if (std::strcmp(argv[i], "-l") == 0 && i + 1 < argc) {
             // -l NAME=FILE: a visible function the module only declares, linked from FILE (MTLLinkedFunctions)
@@ -237,7 +281,7 @@ int main(int argc, char** argv) {
         }
     }
     if (files.empty() && air.empty()) {
-        std::fprintf(stderr, "usage: sweep [--chip CHIP_ID] [-v] [-j THREADS] LIBRARY.metallib...\n");
+        std::fprintf(stderr, "usage: sweep [--chip CHIP_ID] [-v] [-p N] [-T SECONDS] [-j THREADS] LIBRARY.metallib...\n");
         return 2;
     }
     if (!hasCompiler(gChip)) {
@@ -250,6 +294,16 @@ int main(int argc, char** argv) {
         const std::vector<uint8_t> bc((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
         std::string why;
         const auto t0 = std::chrono::steady_clock::now();
+        if (airKernel) {
+            const auto k = bc.empty() ? nullptr : compileAir(bc.data(), bc.size(), &why, gConstants, gChip);
+            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            if (k == nullptr) {
+                std::printf("sweep: %s: REFUSED: %s\n", air.c_str(), bc.empty() ? "empty or missing" : why.c_str());
+                return 1;
+            }
+            std::printf("sweep: %s: %zu bytes, %zu instruction words, in %.0f ms\n", air.c_str(), bc.size(), k->words.size(), ms);
+            return 0;
+        }
         auto st = bc.empty() ? nullptr : compileStage(bc.data(), bc.size(), &why, gConstants, 0, gHaveKnown ? &gKnown : nullptr);
         const auto t1 = std::chrono::steady_clock::now();
         if (st == nullptr) {
@@ -312,7 +366,35 @@ int main(int argc, char** argv) {
             }
         }
         LinkedScope libraryScope(visible);
+        // the whole library: every function in a process of its own, -p of them at a time, before the lines are printed
+        struct Apart {
+            bool ok = false;
+            double ms = 0;
+            std::string why;
+        };
+        std::vector<Apart> results(lib.functions().size());
+        if (only.empty()) {
+            std::atomic<size_t> next{0};
+            auto work = [&] {
+                for (size_t i; (i = next++) < results.size();) {
+                    const MetalFunction& f = lib.functions()[i];
+                    const uint8_t* bc = nullptr;
+                    uint64_t len = 0;
+                    if ((f.type != MetalFunction::kVertex && f.type != MetalFunction::kFragment && f.type != MetalFunction::kKernel) ||
+                        !lib.bitcode(f, &bc, &len))
+                        continue;
+                    const auto t0 = std::chrono::steady_clock::now();
+                    results[i].ok = compileApart(f.type == MetalFunction::kKernel, bc, len, visible, &results[i].why);
+                    results[i].ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                }
+            };
+            std::vector<std::thread> pool;
+            for (unsigned t = 1; t < apart; t++) pool.emplace_back(work);
+            work();
+            for (auto& th : pool) th.join();
+        }
         for (const MetalFunction& f : lib.functions()) {
+            const Apart& result = results[size_t(&f - lib.functions().data())];
             int t = f.type == MetalFunction::kVertex ? 0 : f.type == MetalFunction::kFragment ? 1 : f.type == MetalFunction::kKernel ? 2 : -1;
             if (t < 0) continue;
             const uint8_t* bc = nullptr;
@@ -372,7 +454,8 @@ int main(int argc, char** argv) {
                         StageInScope stageIn(guessed ? &guess : nullptr);
                         ok = compileAir(bc, len, &why, gConstants, gChip) != nullptr;
                     } else {
-                        ok = compileApart(t == 2, bc, len, &why);
+                        ok = result.ok;
+                        why = result.why;
                     }
                 }
             }
@@ -386,7 +469,8 @@ int main(int argc, char** argv) {
                 const std::string c = std::string(typeName[t]) + ": " + causeOf(why, f.name);
                 if (causes[c]++ == 0) example[c] = f.name;
             }
-            if (verbose) std::printf("sweep: %-8s %-60s %s%s\n", typeName[t], f.name.c_str(), ok ? "ok" : "REFUSED: ", ok ? "" : why.c_str());
+            if (verbose)
+                std::printf("sweep: %-8s %-60s %.0f ms %s%s\n", typeName[t], f.name.c_str(), result.ms, ok ? "ok " : "REFUSED: ", why.c_str());
         }
         std::printf("sweep: %s: vertex %u of %u, fragment %u of %u, kernel %u of %u compiled\n", path.c_str(), hereTaken[0], here[0], hereTaken[1], here[1],
                     hereTaken[2], here[2]);

@@ -257,6 +257,14 @@ slot_base(struct air_ctx *c, const struct air_val *v, unsigned *index)
 
 static struct air_val *air_val_agg(struct air_ctx *c, unsigned n);
 
+/* pointers as they come (air_ctx.in_place), below the phis */
+static bool call_inline(struct air_ctx *c, const struct air_inst *in, const struct air_function *f,
+                        struct air_val **argv);
+static bool inline_return(struct air_ctx *c, const struct air_inst *in);
+static bool call_chosen(struct air_ctx *c, const struct air_inst *in);
+static struct air_val *undef_of(struct air_ctx *c, const struct air_type *t);
+static nir_def *ptr_equal(struct air_ctx *c, const struct air_val *a, const struct air_val *b);
+
 /* A pointer into a slot at a byte offset the translator knows: class SLOT, a
  * binding in range, and an offset that is constant or absent.
  */
@@ -674,6 +682,14 @@ air_get(struct air_ctx *c, const struct air_value *v)
    struct hash_entry *e = _mesa_hash_table_search(c->values, v);
    if (e)
       return e->data;
+   if (c->in_place && v && v->kind == AIR_VALUE_FUNCTION) {
+      for (unsigned i = 0; i < c->m->num_functions; i++) {
+         if (&c->m->functions[i]->base == v) {
+            struct air_ptr p = { .class = AIR_PTR_FUNCTION, .binding = i };
+            return air_val_ptr(c, p);
+         }
+      }
+   }
    const struct air_constant *k = air_value_as_constant(v);
    if (k) {
       /* A constant is built once and then reused from wherever it is asked
@@ -865,7 +881,8 @@ air_constant_val(struct air_ctx *c, const struct air_constant *k)
       /* with opaque pointers the only constant expression left in the corpus
        * is a pointer bitcast, which is the pointer itself
        */
-      if (k->expr_op == AIR_OP_CAST && k->expr_sub == AIR_CAST_BITCAST &&
+      if (k->expr_op == AIR_OP_CAST &&
+          (k->expr_sub == AIR_CAST_BITCAST || (c->in_place && k->expr_sub == AIR_CAST_ADDRSPACECAST)) &&
           k->base.type->kind == AIR_TYPE_POINTER)
          return air_get(c, k->operands[0]);
       /* ... and a constant getelementptr, which the GL-on-Metal vertex shaders
@@ -930,6 +947,11 @@ air_ptr_add(struct air_ctx *c, struct air_ptr ptr, nir_def *bytes)
 {
    if (!bytes)
       return ptr;
+   if (ptr.class == AIR_PTR_GLOBAL) {
+      /* (the front end's offsets are 32 bits: an address goes back by a negative one) */
+      ptr.offset = nir_iadd(&c->b, ptr.offset, nir_i2i64(&c->b, bytes));
+      return ptr;
+   }
    if (!ptr.offset) {
       ptr.offset = bytes;
       return ptr;
@@ -982,6 +1004,64 @@ local_index(struct air_ctx *c, nir_def *off, unsigned bits, unsigned i)
    return nir_iadd_imm(&c->b, nir_ushr_imm(&c->b, off, bits == 16 ? 1 : 2), i);
 }
 
+/* A local kept as 32-bit words (air_ctx.locals' ANY) read at any size: 64 bits as two words, 8 and 16 as a piece of
+ * one. OFF is a multiple of the size, or of 4. */
+static nir_def *
+local_words_load(struct air_ctx *c, unsigned local, nir_def *off, unsigned comps, unsigned bits)
+{
+   nir_variable *var = c->locals[local].var;
+   nir_def *parts[NIR_MAX_VEC_COMPONENTS];
+   uint64_t known;
+   if (uint_const(c, off, &known))
+      off = nir_imm_int(&c->b, (int)known);
+   for (unsigned i = 0; i < comps; i++) {
+      if (bits == 32) {
+         parts[i] = nir_load_array_var(&c->b, var, local_index(c, off, 32, i));
+      } else if (bits == 64) {
+         parts[i] = nir_pack_64_2x32_split(&c->b, nir_load_array_var(&c->b, var, local_index(c, off, 32, 2 * i)),
+                                           nir_load_array_var(&c->b, var, local_index(c, off, 32, 2 * i + 1)));
+      } else if (nir_src_is_const(nir_src_for_ssa(off))) {
+         const uint32_t at = (uint32_t)nir_src_as_uint(nir_src_for_ssa(off)) + i * bits / 8;
+         nir_def *w = nir_load_array_var_imm(&c->b, var, at / 4);
+         parts[i] = nir_u2uN(&c->b, nir_ushr_imm(&c->b, w, at % 4 * 8), bits);
+      } else {
+         nir_def *at = nir_iadd_imm(&c->b, off, i * bits / 8);
+         nir_def *w = nir_load_array_var(&c->b, var, nir_ushr_imm(&c->b, at, 2));
+         parts[i] = nir_u2uN(&c->b, nir_ushr(&c->b, w, nir_ishl_imm(&c->b, nir_iand_imm(&c->b, at, 3), 3)), bits);
+      }
+   }
+   return nir_vec(&c->b, parts, comps);
+}
+
+static void
+local_words_store(struct air_ctx *c, unsigned local, nir_def *off, nir_def *value)
+{
+   nir_variable *var = c->locals[local].var;
+   const unsigned bits = value->bit_size;
+   uint64_t known;
+   if (uint_const(c, off, &known))
+      off = nir_imm_int(&c->b, (int)known);
+   for (unsigned i = 0; i < value->num_components; i++) {
+      nir_def *v = nir_channel(&c->b, value, i);
+      if (bits == 32) {
+         nir_store_array_var(&c->b, var, local_index(c, off, 32, i), v, 1);
+      } else if (bits == 64) {
+         nir_store_array_var(&c->b, var, local_index(c, off, 32, 2 * i), nir_unpack_64_2x32_split_x(&c->b, v), 1);
+         nir_store_array_var(&c->b, var, local_index(c, off, 32, 2 * i + 1), nir_unpack_64_2x32_split_y(&c->b, v), 1);
+      } else {
+         nir_def *at = nir_iadd_imm(&c->b, off, i * bits / 8);
+         if (nir_src_is_const(nir_src_for_ssa(off)))
+            at = nir_imm_int(&c->b, (int)(nir_src_as_uint(nir_src_for_ssa(off)) + i * bits / 8));
+         nir_def *shift = nir_ishl_imm(&c->b, nir_iand_imm(&c->b, at, 3), 3);
+         nir_def *word = nir_src_is_const(nir_src_for_ssa(at)) ? nir_imm_int(&c->b, (int)(nir_src_as_uint(nir_src_for_ssa(at)) / 4))
+                                                               : nir_ushr_imm(&c->b, at, 2);
+         nir_def *keep = nir_inot(&c->b, nir_ishl(&c->b, nir_imm_int(&c->b, (int)((1u << bits) - 1)), shift));
+         nir_def *w = nir_iand(&c->b, nir_load_array_var(&c->b, var, word), keep);
+         nir_store_array_var(&c->b, var, word, nir_ior(&c->b, w, nir_ishl(&c->b, nir_u2u32(&c->b, v), shift)), 1);
+      }
+   }
+}
+
 nir_def *
 air_load_ptr(struct air_ctx *c, struct air_ptr ptr, const struct air_type *type, unsigned align)
 {
@@ -1008,6 +1088,9 @@ air_load_ptr(struct air_ctx *c, struct air_ptr ptr, const struct air_type *type,
       res = nir_load_ssbo(&c->b, comps, bits, nir_imm_int(&c->b, ptr.binding), off,
                           .align_mul = align, .align_offset = 0);
       break;
+   case AIR_PTR_GLOBAL:
+      res = nir_build_load_global(&c->b, comps, bits, off, .align_mul = align);
+      break;
    case AIR_PTR_SHARED:
       res = nir_load_shared(&c->b, comps, bits, off, .base = 0, .align_mul = align);
       break;
@@ -1016,6 +1099,10 @@ air_load_ptr(struct air_ctx *c, struct air_ptr ptr, const struct air_type *type,
       break;
    case AIR_PTR_LOCAL: {
       nir_def *parts[NIR_MAX_VEC_COMPONENTS];
+      if (c->locals[ptr.binding].any) {
+         res = local_words_load(c, ptr.binding, off, comps, bits);
+         break;
+      }
       if (bits != c->locals[ptr.binding].bits)
          return air_error(c, "instruction: a local array of %u-bit numbers read as %u-bit ones",
                           c->locals[ptr.binding].bits, bits), NULL;
@@ -1186,6 +1273,9 @@ air_store_ptr(struct air_ctx *c, struct air_ptr ptr, nir_def *value, unsigned al
       nir_store_ssbo(&c->b, value, nir_imm_int(&c->b, ptr.binding), off,
                      .write_mask = BITFIELD_MASK(comps), .align_mul = align);
       return true;
+   case AIR_PTR_GLOBAL:
+      nir_build_store_global(&c->b, value, off, .write_mask = BITFIELD_MASK(comps), .align_mul = align);
+      return true;
    case AIR_PTR_SHARED:
       nir_store_shared(&c->b, value, off, .base = 0, .write_mask = BITFIELD_MASK(comps),
                        .align_mul = align);
@@ -1195,6 +1285,10 @@ air_store_ptr(struct air_ctx *c, struct air_ptr ptr, nir_def *value, unsigned al
                         .write_mask = BITFIELD_MASK(comps));
       return true;
    case AIR_PTR_LOCAL:
+      if (c->locals[ptr.binding].any) {
+         local_words_store(c, ptr.binding, off, value);
+         return true;
+      }
       if (value->bit_size != c->locals[ptr.binding].bits)
          return air_error(c, "instruction: a local array of %u-bit numbers written as %u-bit ones",
                           c->locals[ptr.binding].bits, value->bit_size);
@@ -3104,6 +3198,34 @@ translate_kernel_stage_in(struct air_ctx *c, const struct air_md *node, unsigned
    return true;
 }
 
+/* An argument that is an ARRAY of resources (AIR_PTR_HANDLES): its elements are bound as they are read (handle_element),
+ * so that a pipeline owes only the ones its shader reaches. Its first index and its length may each be a variable that
+ * an air.static_init computes, known before the body is translated (resolve_computed_locations). */
+static bool
+translate_handles(struct air_ctx *c, const struct air_md *node, unsigned param, enum air_resource_kind kind,
+                  bool read, bool write)
+{
+   struct air_handles h = { .kind = kind, .param = param, .read = read, .write = write, .node = node,
+                            .index_global = -1, .count_global = -1 };
+   const int k = md_key(node, "air.location_index");
+   uint64_t v;
+   if (k >= 0) {
+      if (md_int(node, (unsigned)k + 1, &v))
+         h.index = (unsigned)v;
+      else
+         h.index_global = md_op_global(c->m, node, (unsigned)k + 1);
+      if (md_int(node, (unsigned)k + 2, &v))
+         h.count = (unsigned)v;
+      else
+         h.count_global = md_op_global(c->m, node, (unsigned)k + 2);
+   }
+   c->handles = reralloc(c->mem_ctx, c->handles, struct air_handles, c->num_handles + 1);
+   c->handles[c->num_handles] = h;
+   struct air_ptr p = { .class = AIR_PTR_HANDLES, .binding = c->num_handles++, .pointee = c->fn->args[param].type->elem };
+   c->params[param] = air_val_ptr(c, p);
+   return true;
+}
+
 static bool
 translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_varying)
 {
@@ -3192,6 +3314,10 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
       bool read = md_key(node, "air.read") >= 0 || md_key(node, "air.read_write") >= 0;
       bool write = md_key(node, "air.write") >= 0 || md_key(node, "air.read_write") >= 0;
 
+      if (c->in_place && t->kind == AIR_TYPE_POINTER && t->addrspace == 0)
+         return translate_handles(c, node, param, as == 2 ? AIR_RESOURCE_CONSTANT_BUFFER : AIR_RESOURCE_DEVICE_BUFFER,
+                                  read, write);
+
       struct air_ptr p = { .binding = index, .pointee = t->elem };
       enum air_resource_kind rk;
       switch (as) {
@@ -3234,6 +3360,9 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
       bool sample = md_key(node, "air.sample") >= 0;
       bool read = md_key(node, "air.read") >= 0;
       bool write = md_key(node, "air.write") >= 0 || md_key(node, "air.read_write") >= 0;
+      if (c->in_place && t->kind == AIR_TYPE_POINTER && t->addrspace == 0)
+         return translate_handles(c, node, param, write ? AIR_RESOURCE_IMAGE : AIR_RESOURCE_TEXTURE, sample || read,
+                                  write);
       /* A texture the shader writes is an image to Gallium, with its own
        * binding space; one it only samples or reads is a sampler view.
        */
@@ -3251,6 +3380,8 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
    if (md_key(node, "air.sampler") >= 0) {
       uint64_t index = 0;
       md_key_int(node, "air.location_index", &index);
+      if (c->in_place && t->kind == AIR_TYPE_POINTER && t->addrspace == 0)
+         return translate_handles(c, node, param, AIR_RESOURCE_SAMPLER, true, false);
       struct air_ptr p = { .class = AIR_PTR_SAMPLER, .binding = index };
       struct air_resource *r = add_resource(c, AIR_RESOURCE_SAMPLER, index, 0, true, false, param, node);
       c->params[param] = air_val_ptr(c, p);
@@ -3960,6 +4091,11 @@ translate_binop(struct air_ctx *c, const struct air_inst *in)
    if (!x || !y)
       return false;
    bool is_float = air_type_is_float(air_type_scalar(in->base.type));
+   const bool brain = air_type_scalar(in->base.type)->kind == AIR_TYPE_BFLOAT;
+   if (brain) {
+      x = air_bfloat_in(c, x);
+      y = air_bfloat_in(c, y);
+   }
    nir_def *res;
 
    /* Metal compiles with fast math on, and the modules say so per
@@ -3989,6 +4125,8 @@ translate_binop(struct air_ctx *c, const struct air_inst *in)
       return air_error(c, "instruction: binary operator %u", in->sub);
    }
    c->b.exact = was_exact;
+   if (brain)
+      res = air_bfloat_out(c, res);
    air_set(c, &in->base, air_val_ssa(c, res));
    return true;
 }
@@ -3998,6 +4136,25 @@ translate_cast(struct air_ctx *c, const struct air_inst *in)
 {
    const struct air_type *dt = in->base.type;
    const struct air_type *st = in->operands[0]->type;
+
+   if (c->in_place) {
+      /* a pointer by another name, or as the integer an inttoptr makes one of again */
+      struct air_val *v = air_get(c, in->operands[0]);
+      if (!v)
+         return false;
+      if (val_is_pointerish(v)) {
+         if (dt->kind != AIR_TYPE_POINTER && !(in->sub == AIR_CAST_PTRTOINT && dt->kind == AIR_TYPE_INT && dt->bits == 64))
+            return air_error(c, "instruction: a pointer made a number of %u bits", air_type_bit_size(dt));
+         air_set(c, &in->base, dt->kind == AIR_TYPE_POINTER ? retype_choice(c, v, dt->elem) : v);
+         return true;
+      }
+      if (in->sub == AIR_CAST_INTTOPTR && v->kind == AIR_VAL_SSA && v->def->bit_size == 64 &&
+          v->def->num_components == 1) {
+         struct air_ptr p = { .class = AIR_PTR_GLOBAL, .pointee = dt->elem, .offset = v->def };
+         air_set(c, &in->base, air_val_ptr(c, p));
+         return true;
+      }
+   }
 
    /* an integer that is already a pointer here -- a descriptor loaded out of an
     * argument buffer as an i64 (argbuf_load) -- made a pointer again */
@@ -4033,6 +4190,13 @@ translate_cast(struct air_ctx *c, const struct air_inst *in)
    unsigned narrow = narrow_int_bits(dt);
    unsigned bits = narrow ? narrow_promoted_bits(narrow) : air_nir_bit_size(c, dt);
    nir_def *res;
+   /* a conversion from or to bfloat goes through the float it is the upper half of */
+   const bool renames = in->sub == AIR_CAST_BITCAST;
+   const bool to_brain = !renames && air_type_scalar(dt)->kind == AIR_TYPE_BFLOAT;
+   if (!renames && air_type_scalar(st)->kind == AIR_TYPE_BFLOAT)
+      x = air_bfloat_in(c, x);
+   if (to_brain)
+      bits = 32;
    switch (in->sub) {
    case AIR_CAST_TRUNC:
       if (narrow) {
@@ -4145,6 +4309,8 @@ translate_cast(struct air_ctx *c, const struct air_inst *in)
    default:
       return air_error(c, "instruction: cast %u", in->sub);
    }
+   if (to_brain)
+      res = air_bfloat_out(c, res);
    air_set(c, &in->base, air_val_ssa(c, res));
    return true;
 }
@@ -4264,6 +4430,16 @@ static bool
 translate_cmp(struct air_ctx *c, const struct air_inst *in)
 {
    bool done;
+   if (c->in_place && (in->sub == AIR_ICMP_EQ || in->sub == AIR_ICMP_NE)) {
+      struct air_val *a = air_get(c, in->operands[0]), *b = air_get(c, in->operands[1]);
+      if (!a || !b)
+         return false;
+      nir_def *eq = val_is_pointerish(a) && val_is_pointerish(b) ? ptr_equal(c, a, b) : NULL;
+      if (eq) {
+         air_set(c, &in->base, air_val_ssa(c, in->sub == AIR_ICMP_EQ ? eq : nir_inot(&c->b, eq)));
+         return true;
+      }
+   }
    if (!translate_pointer_null_cmp(c, in, &done))
       return false;
    if (done)
@@ -4276,6 +4452,10 @@ translate_cmp(struct air_ctx *c, const struct air_inst *in)
    nir_def *y = air_get_ssa(c, in->operands[1]);
    if (!x || !y)
       return false;
+   if (in->operands[0]->type && air_type_scalar(in->operands[0]->type)->kind == AIR_TYPE_BFLOAT) {
+      x = air_bfloat_in(c, x);
+      y = air_bfloat_in(c, y);
+   }
    nir_def *res;
    switch (in->sub) {
    /* NaN never appears in these shaders (nnan is set on every one), so the
@@ -4557,6 +4737,54 @@ alloca_gets_pointer(struct air_ctx *c, const struct air_inst *a)
    return false;
 }
 
+/* Who uses V in the function being translated: found once for the whole of it, since each of its locals asks. */
+struct air_use {
+   const struct air_inst *in;
+   unsigned operand;
+};
+
+struct air_uses {
+   unsigned n, room;
+   struct air_use *e;
+};
+
+static const struct air_uses *
+uses_of(struct air_ctx *c, const struct air_value *v)
+{
+   const struct air_function *f = c->fn;
+   if (c->uses_fn != f) {
+      if (!c->uses_by_fn)
+         c->uses_by_fn = _mesa_pointer_hash_table_create(c->mem_ctx);
+      struct hash_entry *known = _mesa_hash_table_search(c->uses_by_fn, f);
+      c->uses_fn = f;
+      c->uses = known ? known->data : _mesa_pointer_hash_table_create(c->mem_ctx);
+      for (unsigned bi = 0; !known && bi < f->num_blocks; bi++) {
+         const struct air_block *blk = &f->blocks[bi];
+         for (unsigned i = 0; i < blk->num_insts; i++) {
+            const struct air_inst *in = blk->insts[i];
+            for (unsigned k = 0; k < in->num_operands; k++) {
+               const struct air_value *o = in->operands[k];
+               if (!o || o->kind != AIR_VALUE_INSTRUCTION || !o->type || o->type->kind != AIR_TYPE_POINTER)
+                  continue;   /* (asked of locals and what is made of their addresses alone) */
+               struct hash_entry *e = _mesa_hash_table_search(c->uses, o);
+               struct air_uses *u = e ? e->data : rzalloc(c->mem_ctx, struct air_uses);
+               if (!e)
+                  _mesa_hash_table_insert(c->uses, o, u);
+               if (u->n == u->room) {
+                  u->room = MAX2(4, 2 * u->room);
+                  u->e = reralloc(c->mem_ctx, u->e, struct air_use, u->room);
+               }
+               u->e[u->n++] = (struct air_use) { in, k };
+            }
+         }
+      }
+      if (!known)
+         _mesa_hash_table_insert(c->uses_by_fn, f, c->uses);
+   }
+   struct hash_entry *e = _mesa_hash_table_search(c->uses, v);
+   return e ? e->data : NULL;
+}
+
 /* Whether the local A of the function being translated is an array of numbers of one size, 16 or 32 bits (*BITS), that
  * is only ever read, written and indexed: every value made from its address is an address into it, and goes nowhere but
  * into a load or a store of such numbers (or llvm.lifetime.*). A choice between it and another place is read through
@@ -4565,54 +4793,41 @@ static bool
 local_is_plain(struct air_ctx *c, const struct air_inst *a, unsigned *bits)
 {
    static const bool own = false, chosen = true;
-   const struct air_function *f = c->fn;
    struct hash_table *from = _mesa_pointer_hash_table_create(c->mem_ctx);
-   bool plain = f != NULL, more = plain;
+   const struct air_value **work = NULL;   /* those whose uses are still to be looked at */
+   unsigned waiting = 0, room = 0;
+   bool plain = c->fn != NULL;
 
    *bits = 0;
    _mesa_hash_table_insert(from, &a->base, (void *)&own);
-   /* (again while it finds more: blocks are not in the order values are made in) */
-   while (more) {
-      more = false;
-      for (unsigned bi = 0; bi < f->num_blocks; bi++) {
-         const struct air_block *blk = &f->blocks[bi];
-         for (unsigned i = 0; i < blk->num_insts; i++) {
-            const struct air_inst *in = blk->insts[i];
-            const bool choice = in->op == AIR_OP_SELECT;
-            if ((in->op != AIR_OP_GEP && in->op != AIR_OP_CAST && !choice) || !in->base.type ||
-                in->base.type->kind != AIR_TYPE_POINTER || _mesa_hash_table_search(from, &in->base))
-               continue;
-            for (unsigned k = choice; k < (choice ? 3u : 1u) && k < in->num_operands; k++) {
-               struct hash_entry *e = _mesa_hash_table_search(from, in->operands[k]);
-               if (!e)
-                  continue;
-               _mesa_hash_table_insert(from, &in->base, choice ? (void *)&chosen : e->data);
-               more = true;
-               break;
-            }
-         }
-      }
-   }
-   for (unsigned bi = 0; plain && bi < f->num_blocks; bi++) {
-      const struct air_block *blk = &f->blocks[bi];
-      for (unsigned i = 0; plain && i < blk->num_insts; i++) {
-         const struct air_inst *in = blk->insts[i];
+   for (const struct air_value *v = &a->base; plain && v; v = waiting ? work[--waiting] : NULL) {
+      const void *which = _mesa_hash_table_search(from, v)->data;
+      const struct air_uses *uses = uses_of(c, v);
+      for (unsigned u = 0; plain && uses && u < uses->n; u++) {
+         const struct air_inst *in = uses->e[u].in;
+         const unsigned k = uses->e[u].operand;
          const struct air_type *t = NULL;
-         for (unsigned k = 0; plain && k < in->num_operands; k++) {
-            struct hash_entry *e = in->operands[k] ? _mesa_hash_table_search(from, in->operands[k]) : NULL;
-            if (!e)
-               continue;
-            if (in->op == AIR_OP_LOAD && k == 0) {
-               t = in->base.type;
-            } else if (in->op == AIR_OP_STORE && k == 1) {
-               t = in->operands[0]->type;
-               plain = e->data == &own;
-            } else if (in->op == AIR_OP_CALL) {
-               const char *name = in->operands[0] ? in->operands[0]->name : NULL;
-               plain = k > 0 && name && !strncmp(name, "llvm.lifetime.", 14);
-            } else {
-               plain = _mesa_hash_table_search(from, &in->base) != NULL;
+         const bool choice = in->op == AIR_OP_SELECT;
+         if (in->op == AIR_OP_LOAD && k == 0) {
+            t = in->base.type;
+         } else if (in->op == AIR_OP_STORE && k == 1) {
+            t = in->operands[0]->type;
+            plain = which == &own;
+         } else if (in->op == AIR_OP_CALL) {
+            const char *name = in->operands[0] ? in->operands[0]->name : NULL;
+            plain = k > 0 && name && !strncmp(name, "llvm.lifetime.", 14);
+         } else if ((in->op == AIR_OP_GEP || in->op == AIR_OP_CAST || choice) && in->base.type &&
+                    in->base.type->kind == AIR_TYPE_POINTER && (choice ? k == 1 || k == 2 : k == 0)) {
+            if (!_mesa_hash_table_search(from, &in->base)) {
+               _mesa_hash_table_insert(from, &in->base, choice ? (void *)&chosen : (void *)which);
+               if (waiting == room) {
+                  room = MAX2(16, 2 * room);
+                  work = reralloc(c->mem_ctx, work, const struct air_value *, room);
+               }
+               work[waiting++] = &in->base;
             }
+         } else {
+            plain = false;
          }
          if (plain && t) {
             const struct air_type *e = t->kind == AIR_TYPE_VECTOR ? t->elem : t;
@@ -4624,6 +4839,7 @@ local_is_plain(struct air_ctx *c, const struct air_inst *a, unsigned *bits)
          }
       }
    }
+   ralloc_free(work);
    _mesa_hash_table_destroy(from, NULL);
    return plain && *bits != 0;
 }
@@ -4633,6 +4849,8 @@ static uint64_t
 locals_size(struct air_ctx *c)
 {
    uint64_t size = 0;
+   if (c->locals_size_fn == c->fn)
+      return c->locals_size;
    for (unsigned bi = 0; c->fn && bi < c->fn->num_blocks; bi++) {
       const struct air_block *blk = &c->fn->blocks[bi];
       for (unsigned i = 0; i < blk->num_insts; i++) {
@@ -4641,12 +4859,20 @@ locals_size(struct air_ctx *c)
             size += air_type_alloc_size(c->m, blk->insts[i]->aux_type) * count;
       }
    }
+   c->locals_size_fn = c->fn;
+   c->locals_size = size;
    return size;
 }
 
 static bool
 translate_instruction(struct air_ctx *c, const struct air_inst *in)
 {
+   for (unsigned k = 0; k <= in->num_operands; k++) {
+      const struct air_type *t = k == in->num_operands ? in->base.type : in->operands[k] ? in->operands[k]->type : NULL;
+      if (t && t->kind == AIR_TYPE_VECTOR && !nir_num_components_valid(t->count))
+         return air_error(c, "instruction: a vector of %u numbers%s", (unsigned)t->count,
+                          t->count == 64 ? " (a SIMD-group matrix, which GPUs from Apple's seventh family have)" : "");
+   }
    if (!narrow_int_gate(c, in))
       return false;
 
@@ -4657,7 +4883,8 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
       nir_def *x = air_get_ssa(c, in->operands[0]);
       if (!x)
          return false;
-      air_set(c, &in->base, air_val_ssa(c, nir_fneg(&c->b, x)));
+      air_set(c, &in->base, air_val_ssa(c, air_type_scalar(in->base.type)->kind == AIR_TYPE_BFLOAT
+                                              ? nir_ixor(&c->b, x, nir_imm_intN_t(&c->b, 0x8000, 16)) : nir_fneg(&c->b, x)));
       return true;
    }
    case AIR_OP_CAST:
@@ -4946,6 +5173,28 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
        * array would need an index, and an index into a tree of values is the
        * thing this deliberately does not do.
        */
+      if (c->in_place) {
+         /* a variable of its own, of 32-bit words read and written at any size, or of what it holds alone */
+         unsigned of = 32;
+         const uint64_t size = air_type_alloc_size(c->m, in->aux_type) * count;
+         const bool plain = size > 0 && local_is_plain(c, in, &of);
+         if (!plain)
+            of = 32;
+         c->locals = reralloc_size(c->mem_ctx, c->locals, sizeof(*c->locals) * (c->num_locals + 1));
+         c->locals[c->num_locals].bits = of;
+         c->locals[c->num_locals].any = !plain;
+         c->locals[c->num_locals].var =
+            nir_local_variable_create(c->b.impl, glsl_array_type(of == 16 ? glsl_uint16_t_type() : glsl_uint_type(),
+                                                                 MAX2(DIV_ROUND_UP(size, of / 8), 1), 0), "local");
+         struct air_ptr lp = {
+            .class = AIR_PTR_LOCAL,
+            .binding = c->num_locals++,
+            .offset = nir_imm_int(&c->b, 0),
+            .pointee = in->aux_type,
+         };
+         air_set(c, &in->base, air_val_ptr(c, lp));
+         return true;
+      }
       if (count == 1 && type_has_pointer(in->aux_type, 8) && alloca_gets_pointer(c, in)) {
          struct air_ptr sp = {
             .class = AIR_PTR_SLOT,
@@ -4964,6 +5213,7 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
           size > 0 && local_is_plain(c, in, &bits)) {
          c->locals = reralloc_size(c->mem_ctx, c->locals, sizeof(*c->locals) * (c->num_locals + 1));
          c->locals[c->num_locals].bits = bits;
+         c->locals[c->num_locals].any = false;
          c->locals[c->num_locals].var =
             nir_local_variable_create(c->b.impl, glsl_array_type(bits == 16 ? glsl_uint16_t_type() : glsl_uint_type(),
                                                                  DIV_ROUND_UP(size, bits / 8), 0), "local");
@@ -5004,6 +5254,13 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
       struct air_val *p = air_get(c, in->operands[0]);
       if (!p)
          return false;
+      if (c->in_place && val_is_pointerish(p) && !(p->kind == AIR_VAL_PTR && p->ptr.class == AIR_PTR_SLOT)) {
+         struct air_val *v = air_load_any(c, p, in->base.type, in->align);
+         if (!v)
+            return false;
+         air_set(c, &in->base, v);
+         return true;
+      }
       unsigned slot;
       if (slot_base(c, p, &slot)) {
          struct air_val *v = slot_at_zero(c->slots[slot].val, in->base.type);
@@ -5114,6 +5371,9 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
       struct air_val *sv = air_get(c, in->operands[0]);
       if (!sv)
          return false;
+      if (c->in_place && val_is_pointerish(p) && !foldable_global_plan(c, in->operands[1]) &&
+          !(p->kind == AIR_VAL_PTR && p->ptr.class == AIR_PTR_SLOT))
+         return air_store_any(c, p, sv, in->operands[0]->type, in->align);
       unsigned sslot;
       uint64_t soff;
       if (slot_base(c, p, &sslot) &&
@@ -5186,6 +5446,8 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
    }
    case AIR_OP_CALL: {
       const struct air_value *callee = in->operands[0];
+      if ((callee->kind != AIR_VALUE_FUNCTION || !callee->name) && c->in_place)
+         return call_chosen(c, in);
       if (callee->kind != AIR_VALUE_FUNCTION || !callee->name)
          return air_error(c, "instruction: a call through a pointer");
       if (c->cp_fn && callee == &c->cp_fn->base)
@@ -5240,6 +5502,8 @@ store_clip_distances(struct air_ctx *c, nir_variable *var, const struct air_val 
 static bool
 emit_return(struct air_ctx *c, const struct air_inst *in)
 {
+   if (c->inline_ret)
+      return inline_return(c, in);
    if (in->num_operands == 0)
       return true;
    struct air_val *v = air_get(c, in->operands[0]);
@@ -6365,6 +6629,9 @@ air_call_in_module(struct air_ctx *c, const struct air_inst *in, const char *nam
          return false;
    }
 
+   if (c->in_place)
+      return call_inline(c, in, f, argv);
+
    /* a pointer coming back: call_in_place */
    if (!f->is_declaration && f->num_blocks && type_has_pointer(f->fn_type->elem, 8))
       return call_in_place(c, in, f, argv);
@@ -7135,6 +7402,9 @@ struct ptr_phi {
    nir_def *which, *off;
    unsigned n;
    struct air_ptr places[PTR_PHI_PLACES_MOST];
+   /* (in_place: a place whose offset is one constant over every edge that names it) */
+   bool fixed[PTR_PHI_PLACES_MOST];
+   uint64_t at[PTR_PHI_PLACES_MOST];
 };
 
 static bool
@@ -7200,10 +7470,21 @@ resolve_pointer_phi_places(struct air_ctx *c, const struct air_inst *in, const b
    return true;
 }
 
+static bool place_of(struct air_ctx *c, const struct ptr_phi *pp, const struct air_val *v, nir_def **which,
+                     nir_def **off);
+
 /* the stores of one edge into a phi between places: which, and the offset */
 static bool
 store_pointer_phi_places(struct air_ctx *c, const struct ptr_phi *pp, const struct air_val *ov)
 {
+   if (c->in_place) {
+      nir_def *which, *off;
+      if (!place_of(c, pp, ov, &which, &off))
+         return false;
+      nir_store_reg(&c->b, which, pp->which);
+      nir_store_reg(&c->b, off, pp->off);
+      return true;
+   }
    if (!ov || ov->kind != AIR_VAL_PTR)
       return air_error(c, "instruction: a phi between places whose operand is not a pointer");
    for (unsigned j = 0; j < pp->n; j++) {
@@ -7216,6 +7497,981 @@ store_pointer_phi_places(struct air_ctx *c, const struct ptr_phi *pp, const stru
    }
    return air_error(c, "instruction: a phi between places whose operand over an edge names "
                        "none of them");
+}
+
+/* -- pointers as they come (air_ctx.in_place) --------------------------------
+ *
+ * The second way a module is translated, when the first refuses it. What the
+ * first cannot do all comes from one fact: a pointer here is a resolution -- a
+ * binding and a byte offset -- and has no bytes. So it could not be put into a
+ * local whose path matters, nor cross a call except in a few shapes, nor come
+ * back from one, nor be chosen between more than a few kinds of place.
+ *
+ * Here calls are translated in place (call_inline), so nothing crosses a
+ * function; every local is a variable of its own, so two never share an
+ * address; and the pointers in them are kept beside the bytes and followed
+ * along the control flow (air_ctx.cells).
+ */
+struct air_inline {
+   struct air_inline *outer;
+   const struct air_function *f;
+   nir_block *cont;                 /* where the caller goes on */
+   unsigned n;
+   struct inline_edge {
+      const struct air_block *block;
+      struct air_val *val;          /* what is returned from it, or NULL */
+      struct air_cells cells;
+   } *ret;
+};
+
+#define AIR_INLINE_DEEPEST 48
+
+/* a pointer's byte offset, when it is known here (through the arithmetic on function constants too) */
+static bool
+ptr_const_offset(struct air_ctx *c, const struct air_ptr *p, uint64_t *off)
+{
+   if (p->class == AIR_PTR_GLOBAL)
+      return false;   /* (an address, not an offset) */
+   if (!p->offset) {
+      *off = 0;
+      return true;
+   }
+   return uint_const(c, p->offset, off);
+}
+
+static struct air_cells
+cells_copy(struct air_ctx *c, const struct air_cells *from)
+{
+   struct air_cells n = { .n = from->n, .room = from->n };
+   n.e = from->n ? ralloc_memdup(c->mem_ctx, from->e, from->n * sizeof(*from->e)) : NULL;
+   return n;
+}
+
+static struct air_val *
+cells_find(const struct air_cells *cells, unsigned local, uint64_t off)
+{
+   for (unsigned i = 0; i < cells->n; i++)
+      if (cells->e[i].local == local && cells->e[i].off == off)
+         return cells->e[i].val;
+   return NULL;
+}
+
+static void
+cells_put(struct air_ctx *c, struct air_cells *cells, unsigned local, uint64_t off, struct air_val *v)
+{
+   for (unsigned i = 0; i < cells->n; i++) {
+      if (cells->e[i].local == local && cells->e[i].off == off) {
+         cells->e[i].val = v;
+         return;
+      }
+   }
+   if (cells->n == cells->room) {
+      cells->room = MAX2(8, 2 * cells->room);
+      cells->e = reralloc(c->mem_ctx, cells->e, struct air_cell, cells->room);
+   }
+   cells->e[cells->n++] = (struct air_cell) { .local = local, .off = (uint32_t)off, .val = v };
+}
+
+/* does a pointer of LOCAL lie in the BYTES from OFF? */
+static bool
+cells_in(const struct air_cells *cells, unsigned local, uint64_t off, uint64_t bytes)
+{
+   for (unsigned i = 0; i < cells->n; i++)
+      if (cells->e[i].local == local && cells->e[i].off < off + bytes && cells->e[i].off + 8 > off)
+         return true;
+   return false;
+}
+
+static void
+cells_forget(struct air_cells *cells, unsigned local, uint64_t off, uint64_t bytes)
+{
+   unsigned k = 0;
+   for (unsigned i = 0; i < cells->n; i++) {
+      const struct air_cell e = cells->e[i];
+      if (e.local == local && e.off < off + bytes && e.off + 8 > off)
+         continue;
+      cells->e[k++] = e;
+   }
+   cells->n = k;
+}
+
+void
+air_cells_forget(struct air_ctx *c, const struct air_ptr *p, uint64_t bytes)
+{
+   uint64_t off;
+   if (c->in_place && p->class == AIR_PTR_LOCAL && ptr_const_offset(c, p, &off))
+      cells_forget(&c->cells, p->binding, off, bytes);
+}
+
+/* one value, or two that cannot be told apart */
+static bool
+same_val(const struct air_val *a, const struct air_val *b)
+{
+   if (a == b)
+      return true;
+   if (!a || !b || a->kind != b->kind)
+      return false;
+   switch (a->kind) {
+   case AIR_VAL_SSA:
+      return a->def == b->def;
+   case AIR_VAL_PTR:
+      return same_ptr(&a->ptr, &b->ptr) && a->ptr.is_null == b->ptr.is_null;
+   case AIR_VAL_PTR_SELECT:
+      return a->def == b->def && same_val(a->elems[0], b->elems[0]) && same_val(a->elems[1], b->elems[1]);
+   case AIR_VAL_AGG:
+      if (a->num_elems != b->num_elems)
+         return false;
+      for (unsigned i = 0; i < a->num_elems; i++)
+         if (!same_val(a->elems[i], b->elems[i]))
+            return false;
+      return true;
+   default:
+      return true;
+   }
+}
+
+/* a place whose pointers carry an offset: memory, and the arrays of handles */
+static bool
+place_has_offset(const struct air_ptr *p)
+{
+   return p->class != AIR_PTR_NONE && p->class != AIR_PTR_TEXTURE && p->class != AIR_PTR_SAMPLER &&
+          p->class != AIR_PTR_FUNCTION_CONSTANT && p->class != AIR_PTR_SLOT && p->class != AIR_PTR_FUNCTION;
+}
+
+/* the places V may name, added to PP's */
+static bool
+add_places(struct air_ctx *c, struct ptr_phi *pp, const struct air_val *v)
+{
+   if (v->kind == AIR_VAL_PTR_SELECT)
+      return add_places(c, pp, v->elems[0]) && add_places(c, pp, v->elems[1]);
+   if (v->kind != AIR_VAL_PTR)
+      return air_error(c, "instruction: a pointer chosen by the path taken, one of whose values is "
+                          "not a pointer");
+   uint64_t at = 0;
+   const bool known = ptr_const_offset(c, &v->ptr, &at);
+   for (unsigned j = 0; j < pp->n; j++) {
+      if (same_place(&pp->places[j], &v->ptr)) {
+         pp->fixed[j] = pp->fixed[j] && known && at == pp->at[j];
+         return true;
+      }
+   }
+   if (pp->n == PTR_PHI_PLACES_MOST)
+      return air_error(c, "instruction: a pointer chosen by the path taken between more than %u "
+                          "places", PTR_PHI_PLACES_MOST);
+   pp->fixed[pp->n] = known;
+   pp->at[pp->n] = at;
+   pp->places[pp->n++] = v->ptr;
+   return true;
+}
+
+/* the width of the register the offsets of PP's places go through: an address among them has 64 bits */
+static unsigned
+places_bits(const struct ptr_phi *pp)
+{
+   for (unsigned j = 0; j < pp->n; j++)
+      if (pp->places[j].class == AIR_PTR_GLOBAL)
+         return 64;
+   return 32;
+}
+
+/* which of PP's places V names, and at what offset, as numbers built at the cursor */
+static bool
+place_of(struct air_ctx *c, const struct ptr_phi *pp, const struct air_val *v, nir_def **which,
+         nir_def **off)
+{
+   const unsigned wide = places_bits(pp);
+   if (v && v->kind == AIR_VAL_PTR_SELECT) {
+      nir_def *wa, *wb, *oa, *ob;
+      if (!place_of(c, pp, v->elems[0], &wa, &oa) || !place_of(c, pp, v->elems[1], &wb, &ob))
+         return false;
+      *which = nir_bcsel(&c->b, v->def, wa, wb);
+      *off = nir_bcsel(&c->b, v->def, oa, ob);
+      return true;
+   }
+   if (!v || v->kind != AIR_VAL_PTR)
+      return air_error(c, "instruction: a pointer chosen by the path taken, one of whose values is "
+                          "not a pointer");
+   for (unsigned j = 0; j < pp->n; j++) {
+      if (!same_place(&pp->places[j], &v->ptr))
+         continue;
+      *which = nir_imm_int(&c->b, (int)j);
+      *off = v->ptr.offset && place_has_offset(&v->ptr) ? nir_u2uN(&c->b, v->ptr.offset, wide)
+                                                        : nir_imm_intN_t(&c->b, 0, wide);
+      return true;
+   }
+   return air_error(c, "instruction: a pointer changed round a loop to another place than any it "
+                       "comes in with, so which one it is depends on the iteration");
+}
+
+/* the pointer WHICH and OFF (registers' values) say, of PP's places */
+static struct air_val *
+place_choice(struct air_ctx *c, const struct ptr_phi *pp, nir_def *which, nir_def *off,
+             const struct air_type *pointee)
+{
+   struct air_val *v = NULL;
+   for (int j = (int)pp->n - 1; j >= 0; j--) {
+      struct air_ptr p = pp->places[j];
+      p.is_null = NULL;
+      if (pointee)
+         p.pointee = pointee;
+      nir_def *mine = pp->n > 1 ? nir_ieq_imm(&c->b, which, j) : NULL;
+      if (place_has_offset(&p)) {
+         /* (another place's offset is not one of this: every side of a choice is read) */
+         p.offset = pp->fixed[j] ? nir_imm_int(&c->b, (int)pp->at[j])
+                    : mine ? nir_bcsel(&c->b, mine, off, nir_imm_intN_t(&c->b, 0, off->bit_size)) : off;
+         if (!pp->fixed[j] && p.class != AIR_PTR_GLOBAL)
+            p.offset = nir_u2u32(&c->b, p.offset);
+      }
+      struct air_val *pv = air_val_ptr(c, p);
+      v = v ? air_val_ptr_select(c, mine, pv, v) : pv;
+   }
+   return v;
+}
+
+/* V with its constant offsets built again at the cursor: an equal constant of another path is a def this one does not
+ * dominate */
+static struct air_val *
+built_here(struct air_ctx *c, struct air_val *v)
+{
+   if (!v || v->kind == AIR_VAL_SSA)
+      return v;
+   if (v->kind == AIR_VAL_PTR) {
+      uint64_t off;
+      if (!v->ptr.offset || !ptr_const_offset(c, &v->ptr, &off))
+         return v;
+      struct air_ptr p = v->ptr;
+      p.offset = nir_imm_int(&c->b, (int)off);
+      return air_val_ptr(c, p);
+   }
+   if (v->kind != AIR_VAL_PTR_SELECT && v->kind != AIR_VAL_AGG)
+      return v;
+   struct air_val *n = rzalloc(c->mem_ctx, struct air_val);
+   *n = *v;
+   n->elems = rzalloc_array(c->mem_ctx, struct air_val *, MAX2(v->num_elems, 1));
+   for (unsigned i = 0; i < v->num_elems; i++)
+      n->elems[i] = built_here(c, v->elems[i]);
+   return n;
+}
+
+/* a pointer that no def says anything of: the same wherever it is built */
+static bool
+val_is_fixed(struct air_ctx *c, const struct air_val *v)
+{
+   uint64_t off;
+   return v->kind == AIR_VAL_PTR && !v->ptr.is_null && ptr_const_offset(c, &v->ptr, &off);
+}
+
+/* The value that N edges bring, where the cursor is: the same over all of them,
+ * or each edge stores its own into registers (at AT[k], the end of its block)
+ * that are read here. V[k] NULL: nothing defined over that edge. */
+static struct air_val *
+merge_edges(struct air_ctx *c, unsigned n, nir_cursor **at, struct air_val **v)
+{
+   struct air_val *first = NULL;
+   bool same = true;
+   for (unsigned k = 0; k < n; k++) {
+      if (!v[k])
+         continue;
+      if (!first)
+         first = v[k];
+      else
+         same = same && same_val(first, v[k]);
+   }
+   if (!first)
+      return NULL;
+   /* (a value only some edges bring still needs its own def to be seen from here: a constant, a parameter and a
+    * value made before the paths part are, and which it is cannot be told, so it goes through a register) */
+   bool all = true;
+   for (unsigned k = 0; k < n; k++)
+      all = all && v[k];
+   if (same && (all || val_is_fixed(c, first)))
+      return built_here(c, first);
+
+   const nir_cursor here = c->b.cursor;
+   nir_builder entry = nir_builder_at(nir_before_impl(c->b.impl));
+   if (val_is_pointerish(first)) {
+      struct ptr_phi pp = { 0 };
+      const struct air_type *pointee = first->kind == AIR_VAL_PTR ? first->ptr.pointee : NULL;
+      for (unsigned k = 0; k < n; k++)
+         if (v[k] && !add_places(c, &pp, v[k]))
+            return NULL;
+      nir_def *which = nir_decl_reg(&entry, 1, 32, 0), *off = nir_decl_reg(&entry, 1, places_bits(&pp), 0);
+      for (unsigned k = 0; k < n; k++) {
+         if (!v[k])
+            continue;
+         nir_def *w, *o;
+         c->b.cursor = *at[k];
+         if (!place_of(c, &pp, v[k], &w, &o))
+            return NULL;
+         nir_store_reg(&c->b, w, which);
+         nir_store_reg(&c->b, o, off);
+         *at[k] = c->b.cursor;
+      }
+      c->b.cursor = here;
+      return place_choice(c, &pp, nir_load_reg(&c->b, which), nir_load_reg(&c->b, off), pointee);
+   }
+   if (first->kind == AIR_VAL_AGG) {
+      struct air_val *agg = air_val_agg(c, first->num_elems);
+      struct air_val **ev = rzalloc_array(c->mem_ctx, struct air_val *, n);
+      for (unsigned i = 0; i < first->num_elems; i++) {
+         bool some = false;
+         for (unsigned k = 0; k < n; k++) {
+            if (v[k] && (v[k]->kind != AIR_VAL_AGG || v[k]->num_elems != first->num_elems))
+               return air_error(c, "instruction: structs of two shapes over two paths"), NULL;
+            ev[k] = v[k] ? v[k]->elems[i] : NULL;
+            some |= ev[k] != NULL;
+         }
+         if (some && !(agg->elems[i] = merge_edges(c, n, at, ev)))
+            return NULL;
+      }
+      return agg;
+   }
+   nir_def *reg = nir_decl_reg(&entry, first->def->num_components, first->def->bit_size, 0);
+   for (unsigned k = 0; k < n; k++) {
+      if (!v[k])
+         continue;
+      if (v[k]->kind != AIR_VAL_SSA || v[k]->def->num_components != first->def->num_components ||
+          v[k]->def->bit_size != first->def->bit_size)
+         return air_error(c, "instruction: values of two shapes over two paths"), NULL;
+      c->b.cursor = *at[k];
+      nir_store_reg(&c->b, v[k]->def, reg);
+      *at[k] = c->b.cursor;
+   }
+   c->b.cursor = here;
+   return air_val_ssa(c, nir_load_reg(&c->b, reg));
+}
+
+/* the pointers in locals that N edges bring, where the cursor is */
+static bool
+merge_cells(struct air_ctx *c, unsigned n, nir_cursor **at, const struct air_cells **from,
+            struct air_cells *out)
+{
+   *out = cells_copy(c, from[0]);
+   if (n == 1)
+      return true;
+   for (unsigned k = 1; k < n; k++)
+      for (unsigned i = 0; i < from[k]->n; i++)
+         if (!cells_find(out, from[k]->e[i].local, from[k]->e[i].off))
+            cells_put(c, out, from[k]->e[i].local, from[k]->e[i].off, from[k]->e[i].val);
+   struct air_val **v = rzalloc_array(c->mem_ctx, struct air_val *, n);
+   for (unsigned i = 0; i < out->n; i++) {
+      for (unsigned k = 0; k < n; k++)
+         v[k] = cells_find(from[k], out->e[i].local, out->e[i].off);
+      if (!(out->e[i].val = merge_edges(c, n, at, v)))
+         return false;
+   }
+   return true;
+}
+
+/* The places V may name, which the walk has not come to yet (a loop's edge brings it), as far as what it is made of
+ * says: an address made from another, down to one that is known. */
+static bool
+places_ahead(struct air_ctx *c, struct ptr_phi *pp, const struct air_value *v, const struct air_inst *phi, unsigned depth)
+{
+   if (!v || !depth || v == &phi->base || undef_operand(v))
+      return true;
+   struct hash_entry *e = _mesa_hash_table_search(c->values, v);
+   if (e)
+      return !val_is_pointerish(e->data) || add_places(c, pp, e->data);
+   if (v->kind != AIR_VALUE_INSTRUCTION)
+      return true;
+   const struct air_inst *in = (const struct air_inst *)v;
+   const bool phi_too = in->op == AIR_OP_PHI, choice = in->op == AIR_OP_SELECT;
+   if (!phi_too && !choice && in->op != AIR_OP_GEP && in->op != AIR_OP_CAST)
+      return true;
+   for (unsigned k = choice; k < (phi_too ? in->num_operands : choice ? 3u : 1u); k++)
+      if (!places_ahead(c, pp, in->operands[k], phi, depth - 1))
+         return false;
+   return true;
+}
+
+/* A phi of pointers: resolve_pointer_phi and resolve_pointer_phi_places as one, for any kind of place and for values
+ * that are choices themselves. The edges' stores are made at the end of the body (store_pointer_phi_places). */
+static bool
+phi_of_pointers(struct air_ctx *c, const struct air_inst *in, const bool *live, const bool *walked,
+                const int *taken_succ, unsigned my_block)
+{
+   struct ptr_phi *pp = rzalloc(c->mem_ctx, struct ptr_phi);
+   struct air_val *first = NULL;
+   bool later = false, same = true;
+   for (unsigned k = 0; k < in->num_operands; k++) {
+      if (!in->targets[k] || undef_operand(in->operands[k]) || in->operands[k] == &in->base)
+         continue;
+      const unsigned from = in->targets[k]->index;
+      if (!live[from]) {
+         later |= !walked[from];   /* a loop's edge, from a block the walk has not come to */
+         continue;
+      }
+      if (taken_succ[from] >= 0 && taken_succ[from] != (int)my_block)
+         continue;
+      struct hash_entry *e = _mesa_hash_table_search(c->values, in->operands[k]);
+      struct air_val *v = e ? e->data : air_value_as_constant(in->operands[k]) ? air_get(c, in->operands[k]) : NULL;
+      if (!v) {
+         if (c->error[0])
+            return false;
+         later = true;   /* over a loop edge: stored, and checked, when the edge is */
+         continue;
+      }
+      if (!add_places(c, pp, v))
+         return false;
+      if (!first)
+         first = v;
+      else
+         same = same && same_val(first, v);
+   }
+   for (unsigned k = 0; later && k < in->num_operands; k++) {
+      const unsigned from = in->targets[k] ? in->targets[k]->index : 0;
+      if (in->targets[k] && (live[from] || !walked[from]) && !places_ahead(c, pp, in->operands[k], in, 12))
+         return false;
+   }
+   if (!pp->n) {
+      if (later)
+         return air_error(c, "instruction: a phi of pointers with no operand known where it stands");
+      air_set(c, &in->base, undef_of(c, in->base.type));   /* undef over every edge there is */
+      return true;
+   }
+   if (same && !later) {
+      air_set(c, &in->base, built_here(c, first));
+      return true;
+   }
+   for (unsigned j = 0; later && j < pp->n; j++)
+      pp->fixed[j] = false;   /* (what the loop's edge brings is not known yet) */
+   nir_builder entry = nir_builder_at(nir_before_impl(c->b.impl));
+   pp->which = nir_decl_reg(&entry, 1, 32, 0);
+   pp->off = nir_decl_reg(&entry, 1, places_bits(pp), 0);
+   if (!c->ptr_phis)
+      c->ptr_phis = _mesa_pointer_hash_table_create(c->mem_ctx);
+   _mesa_hash_table_insert(c->ptr_phis, in, pp);
+   nir_def *which = nir_load_reg(&c->b, pp->which), *off = nir_load_reg(&c->b, pp->off);
+   air_set(c, &in->base, place_choice(c, pp, which, off, in->base.type->elem));
+   return true;
+}
+
+/* The pointers in locals at the start of BLK: what the blocks before it ended with. Of a loop's header, what comes in
+ * from before the loop; *HEADER says so, and the loop's own edges are held against it when they are known
+ * (cells_round_loop). */
+static bool
+cells_at_start(struct air_ctx *c, const struct air_function *f, unsigned bi, const unsigned *preds,
+               const unsigned *pred_at, const bool *live, const bool *walked, const int *taken_succ,
+               bool *header)
+{
+   const unsigned most = pred_at[bi + 1] - pred_at[bi];
+   nir_cursor **at = rzalloc_array(c->mem_ctx, nir_cursor *, MAX2(most, 1));
+   const struct air_cells **from = rzalloc_array(c->mem_ctx, const struct air_cells *, MAX2(most, 1));
+   unsigned n = 0;
+   *header = false;
+   for (unsigned i = pred_at[bi]; i < pred_at[bi + 1]; i++) {
+      const unsigned p = preds[i];
+      struct hash_entry *e = _mesa_hash_table_search(c->cells_at_end, &f->blocks[p]);
+      if (!e) {
+         *header |= !walked[p] || p == bi;
+         continue;
+      }
+      if (!live[p] || (taken_succ[p] >= 0 && taken_succ[p] != (int)bi))
+         continue;
+      struct hash_entry *ce = _mesa_hash_table_search(c->phi_cursors, &f->blocks[p]);
+      if (!ce)
+         continue;
+      at[n] = ce->data;
+      from[n++] = e->data;
+   }
+   if (!n)
+      return true;   /* the function's first block: what the call began with */
+   struct air_cells out;
+   if (!merge_cells(c, n, at, from, &out))
+      return false;
+   c->cells = out;
+   return true;
+}
+
+/* zero of TYPE's shape that no path has written: undef, and a pointer to nothing */
+static struct air_val *
+undef_of(struct air_ctx *c, const struct air_type *t)
+{
+   struct air_constant u = { .base = { .kind = AIR_VALUE_CONSTANT, .type = t }, .ckind = AIR_CONST_UNDEF };
+   return air_constant_val(c, &u);
+}
+
+static struct air_ptr
+ptr_at(struct air_ctx *c, struct air_ptr p, uint64_t bytes)
+{
+   return bytes ? air_ptr_add(c, p, nir_imm_int(&c->b, (int)bytes)) : p;
+}
+
+/* element K of the array of resources H, as the resource it is: bound at its first use */
+static struct air_val *
+handle_element(struct air_ctx *c, const struct air_handles *h, uint64_t k, const struct air_type *pointee)
+{
+   const unsigned index = h->index + (unsigned)k;
+   enum air_resource_kind kind = h->kind;
+   struct air_ptr p = { .pointee = pointee, .binding = index };
+   switch (kind) {
+   case AIR_RESOURCE_CONSTANT_BUFFER: p.class = AIR_PTR_UBO; break;
+   case AIR_RESOURCE_DEVICE_BUFFER: p.class = AIR_PTR_SSBO; break;
+   case AIR_RESOURCE_SAMPLER: p.class = AIR_PTR_SAMPLER; break;
+   default: p.class = AIR_PTR_TEXTURE; p.is_image = kind == AIR_RESOURCE_IMAGE; break;
+   }
+   bool have = false;
+   for (unsigned i = 0; i < c->info->num_resources && !have; i++)
+      have = c->info->resources[i].kind == kind && c->info->resources[i].index == index &&
+             c->info->resources[i].argbuf_set == ~0u;
+   /* (the array is declared as one, written or not; which of its buffers the shader writes is for device_writes_from_ir to
+    * say: one it only reads may be left unbound) */
+   const bool write = h->write && kind != AIR_RESOURCE_DEVICE_BUFFER;
+   if (!have && !add_resource(c, kind, index, 0, h->read, write, h->param, h->node))
+      return NULL;
+   return air_val_ptr(c, p);
+}
+
+/* a load through an array of resources: the element's own buffer, texture or sampler, or the choice between all of
+ * them when the index is known only at run time */
+static struct air_val *
+handle_load(struct air_ctx *c, const struct air_ptr *ptr, const struct air_type *type)
+{
+   const struct air_handles *h = &c->handles[ptr->binding];
+   const char *name = md_key_str(h->node, "air.arg_name");
+   const struct air_type *pointee = type->kind == AIR_TYPE_POINTER ? type->elem : NULL;
+   uint64_t off;
+   if (type->kind != AIR_TYPE_POINTER && !(type->kind == AIR_TYPE_INT && type->bits == 64))
+      return air_error(c, "instruction: a load of a value out of the array of resources %s, which has no "
+                          "bytes to read", name ? name : "unnamed"), NULL;
+   if (ptr_const_offset(c, ptr, &off)) {
+      if (off % 8)
+         return air_error(c, "instruction: byte %u of the array of resources %s, inside an element",
+                          (unsigned)off, name ? name : "unnamed"), NULL;
+      if (h->count && off / 8 >= h->count) {
+         air_note(c, "element %u of the array of resources %s, which has %u in this pipeline: null",
+                  (unsigned)(off / 8), name ? name : "unnamed", h->count);
+         struct air_ptr np = { .class = AIR_PTR_NONE, .pointee = pointee };
+         return air_val_ptr(c, np);
+      }
+      return handle_element(c, h, off / 8, pointee);
+   }
+   if (!h->count || h->count > 31)
+      return air_error(c, "instruction: an element chosen at run time of the array of resources %s, "
+                          "whose length is not known", name ? name : "unnamed"), NULL;
+   nir_def *k = nir_ushr_imm(&c->b, nir_u2u32(&c->b, ptr->offset), 3);
+   struct air_val *v = NULL;
+   for (int i = (int)h->count - 1; i >= 0; i--) {
+      struct air_val *e = handle_element(c, h, (uint64_t)i, pointee);
+      if (!e)
+         return NULL;
+      v = v ? air_val_ptr_select(c, nir_ieq_imm(&c->b, k, i), e, v) : e;
+   }
+   return v;
+}
+
+/* A load of any type through any pointer (in_place): a struct member by member, a choice from every side of it, a
+ * pointer out of a local from where it is kept. */
+struct air_val *
+air_load_any(struct air_ctx *c, struct air_val *v, const struct air_type *t, unsigned align)
+{
+   if (v->kind == AIR_VAL_PTR_SELECT) {
+      struct air_val *a = air_load_any(c, v->elems[0], t, align);
+      struct air_val *b = a ? air_load_any(c, v->elems[1], t, align) : NULL;
+      return b ? air_merge_choice(c, v->def, a, b) : NULL;
+   }
+   if (v->kind != AIR_VAL_PTR)
+      return air_error(c, "instruction: a load from something that is not a pointer"), NULL;
+   if (t->kind == AIR_TYPE_STRUCT || t->kind == AIR_TYPE_ARRAY) {
+      const unsigned n = t->kind == AIR_TYPE_STRUCT ? t->num_members : (unsigned)t->count;
+      struct air_val *agg = air_val_agg(c, n);
+      for (unsigned i = 0; i < n; i++) {
+         const struct air_type *et = t->kind == AIR_TYPE_STRUCT ? t->members[i] : t->elem;
+         const uint64_t at = t->kind == AIR_TYPE_STRUCT ? air_struct_member_offset(c->m, t, i)
+                                                        : i * air_type_alloc_size(c->m, t->elem);
+         struct air_val *m = air_val_ptr(c, ptr_at(c, v->ptr, at));
+         const unsigned ma = align && at ? MIN2(align, 1u << (ffsll((long long)at) - 1)) : align;
+         if (!(agg->elems[i] = air_load_any(c, m, et, ma)))
+            return NULL;
+      }
+      return agg;
+   }
+   uint64_t off;
+   switch (v->ptr.class) {
+   case AIR_PTR_ARGBUF:
+      return argbuf_load(c, v->ptr, t);
+   case AIR_PTR_HANDLES:
+      return handle_load(c, &v->ptr, t);
+   case AIR_PTR_NONE:
+      air_note(c, "a load through a null pointer, on a path the pipeline is not expected to take: undef");
+      return undef_of(c, t);
+   case AIR_PTR_LOCAL: {
+      const uint64_t bytes = air_type_alloc_size(c->m, t);
+      if (!ptr_const_offset(c, &v->ptr, &off)) {
+         if (t->kind == AIR_TYPE_POINTER) {
+            /* one of those kept there: the array a run-time index chooses a buffer from */
+            struct air_val *some = NULL;
+            nir_def *at = nir_u2u32(&c->b, v->ptr.offset);
+            for (int i = (int)c->cells.n - 1; i >= 0; i--) {
+               const struct air_cell *e = &c->cells.e[i];
+               if (e->local != v->ptr.binding || !val_is_pointerish(e->val))
+                  continue;
+               some = some ? air_val_ptr_select(c, nir_ieq_imm(&c->b, at, e->off), e->val, some) : e->val;
+            }
+            return some ? retype_choice(c, some, t->elem) : undef_of(c, t);
+         }
+         break;
+      }
+      struct air_val *kept = cells_find(&c->cells, v->ptr.binding, off);
+      if (kept && (t->kind == AIR_TYPE_POINTER || (t->kind == AIR_TYPE_INT && t->bits == 64)))
+         return t->kind == AIR_TYPE_POINTER ? retype_choice(c, kept, t->elem) : kept;
+      if (t->kind == AIR_TYPE_POINTER)
+         return undef_of(c, t);   /* nothing was stored there on any path to here */
+      if (cells_in(&c->cells, v->ptr.binding, off, bytes))
+         return air_error(c, "instruction: a load of %u bytes of a pointer kept in a local, as numbers",
+                          (unsigned)bytes), NULL;
+      break;
+   }
+   default:
+      break;
+   }
+   nir_def *d = air_load_ptr(c, v->ptr, t, align);
+   return d ? air_val_ssa(c, d) : NULL;
+}
+
+static nir_block *
+new_block(struct air_ctx *c)
+{
+   nir_block *n = nir_block_create(c->nir);
+   exec_list_push_tail(&c->b.impl->body, &n->cf_node.node);
+   n->cf_node.parent = &c->b.impl->cf_node;
+   return n;
+}
+
+/* A store of any value of type T through any pointer (in_place): through a choice, each side on a path of its own. */
+bool
+air_store_any(struct air_ctx *c, struct air_val *p, struct air_val *v, const struct air_type *t, unsigned align)
+{
+   if (p->kind == AIR_VAL_PTR_SELECT) {
+      if (val_holds_ptr(v))
+         return air_error(c, "instruction: a store of a pointer through a chosen pointer");
+      nir_block *yes = new_block(c), *no = new_block(c), *join = new_block(c);
+      nir_goto_if(&c->b, yes, p->def, no);
+      c->b.cursor = nir_after_block(yes);
+      if (!air_store_any(c, p->elems[0], v, t, align))
+         return false;
+      nir_goto(&c->b, join);
+      c->b.cursor = nir_after_block(no);
+      if (!air_store_any(c, p->elems[1], v, t, align))
+         return false;
+      nir_goto(&c->b, join);
+      c->b.cursor = nir_after_block(join);
+      return true;
+   }
+   if (p->kind != AIR_VAL_PTR)
+      return air_error(c, "instruction: a store to something that is not a pointer");
+   if (v->kind == AIR_VAL_AGG) {
+      for (unsigned i = 0; i < v->num_elems; i++) {
+         if (!v->elems[i])
+            continue;   /* undef */
+         const struct air_type *et = t->kind == AIR_TYPE_STRUCT ? t->members[i] : t->elem;
+         const uint64_t at = t->kind == AIR_TYPE_STRUCT ? air_struct_member_offset(c->m, t, i)
+                                                        : i * air_type_alloc_size(c->m, t->elem);
+         const unsigned ma = align && at ? MIN2(align, 1u << (ffsll((long long)at) - 1)) : align;
+         if (!air_store_any(c, air_val_ptr(c, ptr_at(c, p->ptr, at)), v->elems[i], et, ma))
+            return false;
+      }
+      return true;
+   }
+   uint64_t off;
+   if (val_is_pointerish(v)) {
+      if (p->ptr.class != AIR_PTR_LOCAL)
+         return air_error(c, "instruction: a store of a pointer into memory other than a local, which "
+                             "this frontend has no address to write");
+      if (!ptr_const_offset(c, &p->ptr, &off))
+         return air_error(c, "instruction: a store of a pointer into a local array at an index known "
+                             "only at run time");
+      cells_forget(&c->cells, p->ptr.binding, off, 8);
+      cells_put(c, &c->cells, p->ptr.binding, off, v);
+      return true;
+   }
+   if (v->kind != AIR_VAL_SSA)
+      return air_error(c, "instruction: a store of a value that was never built");
+   if (p->ptr.class == AIR_PTR_NONE) {
+      air_note(c, "a store through a null pointer, on a path the pipeline is not expected to take: left out");
+      return true;
+   }
+   air_cells_forget(c, &p->ptr, air_type_alloc_size(c->m, t));
+   return air_store_ptr(c, p->ptr, v->def, align);
+}
+
+/* V, BYTES further on: every side of a choice */
+static struct air_val *
+offset_choice(struct air_ctx *c, struct air_val *v, nir_def *bytes)
+{
+   if (v->kind == AIR_VAL_PTR)
+      return air_val_ptr(c, air_ptr_add(c, v->ptr, bytes));
+   if (v->kind != AIR_VAL_PTR_SELECT)
+      return v;
+   return air_val_ptr_select(c, v->def, offset_choice(c, v->elems[0], bytes), offset_choice(c, v->elems[1], bytes));
+}
+
+/* Whether A and B, pointers, are one address (in_place); NULL when it cannot be said here. */
+static nir_def *
+ptr_equal(struct air_ctx *c, const struct air_val *a, const struct air_val *b)
+{
+   if (a->kind != AIR_VAL_PTR_SELECT && b->kind == AIR_VAL_PTR_SELECT)
+      return ptr_equal(c, b, a);
+   if (a->kind == AIR_VAL_PTR_SELECT) {
+      nir_def *x = ptr_equal(c, a->elems[0], b), *y = x ? ptr_equal(c, a->elems[1], b) : NULL;
+      return y ? nir_bcsel(&c->b, a->def, x, y) : NULL;
+   }
+   if (a->kind != AIR_VAL_PTR || b->kind != AIR_VAL_PTR)
+      return NULL;
+   if (a->ptr.class != AIR_PTR_NONE && b->ptr.class == AIR_PTR_NONE)
+      return ptr_equal(c, b, a);
+   if (a->ptr.class == AIR_PTR_NONE) {
+      if (b->ptr.class == AIR_PTR_NONE)
+         return nir_imm_true(&c->b);
+      if (b->ptr.is_null)
+         return b->ptr.is_null;
+      if (b->ptr.class == AIR_PTR_GLOBAL)
+         return nir_ieq_imm(&c->b, b->ptr.offset, 0);
+      if (b->ptr.class == AIR_PTR_SSBO)   /* (translate_pointer_null_cmp: one not bound has no size) */
+         return nir_ieq_imm(&c->b, nir_get_ssbo_size(&c->b, nir_imm_int(&c->b, b->ptr.binding)), 0);
+      return nir_imm_false(&c->b);
+   }
+   if (!same_place(&a->ptr, &b->ptr))
+      return a->ptr.class == AIR_PTR_LOCAL || b->ptr.class == AIR_PTR_LOCAL ? nir_imm_false(&c->b) : NULL;
+   if (!place_has_offset(&a->ptr))
+      return nir_imm_true(&c->b);
+   if (a->ptr.class == AIR_PTR_GLOBAL)
+      return nir_ieq(&c->b, a->ptr.offset, b->ptr.offset);
+   nir_def *z = nir_imm_int(&c->b, 0);
+   return nir_ieq(&c->b, a->ptr.offset ? nir_u2u32(&c->b, a->ptr.offset) : z,
+                  b->ptr.offset ? nir_u2u32(&c->b, b->ptr.offset) : z);
+}
+
+/* The pointers in locals that a loop's edges bring back to its header, against those the header began with. */
+static bool
+cells_round_loop(struct air_ctx *c, const struct air_cells *start, const struct air_cells *end)
+{
+   for (unsigned i = 0; i < start->n; i++) {
+      const struct air_val *v = cells_find(end, start->e[i].local, start->e[i].off);
+      if (!same_val(start->e[i].val, v) && !(v && val_is_fixed(c, v) && same_val(v, start->e[i].val)))
+         return air_error(c, "instruction: a pointer kept in a local changes round a loop");
+   }
+   return true;
+}
+
+bool
+air_copy_memory(struct air_ctx *c, struct air_val *dst, struct air_val *src, uint64_t bytes)
+{
+   static const struct air_type words[] = {
+      { .kind = AIR_TYPE_INT, .bits = 32 }, { .kind = AIR_TYPE_INT, .bits = 16 }, { .kind = AIR_TYPE_INT, .bits = 8 },
+   };
+   struct air_cells moved = { 0 };
+   uint64_t so = 0, d_off = 0;
+   if (src->kind == AIR_VAL_PTR && src->ptr.class == AIR_PTR_LOCAL) {
+      if (ptr_const_offset(c, &src->ptr, &so)) {
+         for (unsigned i = 0; i < c->cells.n; i++) {
+            const struct air_cell *e = &c->cells.e[i];
+            if (e->local == src->ptr.binding && e->off >= so && e->off + 8 <= so + bytes)
+               cells_put(c, &moved, 0, e->off - so, e->val);
+         }
+      } else if (cells_in(&c->cells, src->ptr.binding, 0, UINT32_MAX)) {
+         return air_error(c, "intrinsic: memcpy of pointers from an index known only at run time");
+      }
+   }
+   if (moved.n) {
+      if (dst->kind != AIR_VAL_PTR || dst->ptr.class != AIR_PTR_LOCAL || !ptr_const_offset(c, &dst->ptr, &d_off))
+         return air_error(c, "intrinsic: memcpy of pointers to other than a place known in a local");
+   }
+   if (dst->kind == AIR_VAL_PTR)
+      air_cells_forget(c, &dst->ptr, bytes);
+   for (uint64_t off = 0; off < bytes;) {
+      const unsigned w = bytes - off >= 4 ? 0 : bytes - off >= 2 ? 1 : 2, size = 4u >> w;
+      if (!cells_in(&moved, 0, off, size)) {
+         struct air_val *s = src, *d = dst;
+         if (off) {
+            nir_def *by = nir_imm_int(&c->b, (int)off);
+            s = offset_choice(c, src, by);
+            d = offset_choice(c, dst, by);
+         }
+         struct air_val *v = air_load_any(c, s, &words[w], size);
+         if (!v || !air_store_any(c, d, v, &words[w], size))
+            return false;
+      }
+      off += size;
+   }
+   for (unsigned i = 0; i < moved.n; i++)
+      cells_put(c, &c->cells, dst->ptr.binding, d_off + moved.e[i].off, moved.e[i].val);
+   return true;
+}
+
+/* A call translated where it stands: the callee's blocks among the caller's, its arguments the caller's own values.
+ * IN is the call, or NULL for a static initialiser. */
+static bool
+call_inline(struct air_ctx *c, const struct air_inst *in, const struct air_function *f, struct air_val **argv)
+{
+   const char *name = f->base.name ? f->base.name : "a function";
+   struct linked_fn *lf = linked_callee(c, f);
+   const struct air_module *saved_m = c->m;
+   struct air_global_plan *saved_plan = c->global_plan;
+   if (lf) {
+      /* (it may take fewer than its caller passes, the caller's first ones: translate_callee) */
+      if (lf->f->num_args > f->num_args)
+         return air_error(c, "linked: %s takes %u arguments where its caller passes %u", lf->name,
+                          lf->f->num_args, f->num_args);
+      for (unsigned i = 0; i < lf->f->num_args; i++)
+         if (!same_shape(lf->f->args[i].type, f->args[i].type, 8))
+            return air_error(c, "linked: %s takes %u arguments where its caller passes %u, and argument "
+                                "%u is of another type", lf->name, lf->f->num_args, f->num_args, i);
+      f = lf->f;
+   } else if (f->is_declaration || !f->num_blocks) {
+      const char *linked = f->is_declaration ? linked_name_of(c, f) : NULL;
+      if (linked)
+         return air_error(c, "intrinsic: a call of %s, which the module only declares and links as %s: the "
+                             "pipeline links no function of that name (%u linked)", name, linked, c->num_linked);
+      return air_error(c, "intrinsic: a call of %s, which the module only declares", name);
+   }
+   if (c->inline_depth >= AIR_INLINE_DEEPEST)
+      return air_error(c, "intrinsic: calls %u deep at %s: a function that calls itself?",
+                       AIR_INLINE_DEEPEST, name);
+
+   struct air_inline il = { .outer = c->inline_ret, .f = f, .cont = new_block(c) };
+   const struct air_function *saved_fn = c->fn;
+   struct hash_table *sv = c->values, *sb = c->blocks, *sp = c->phi_cursors, *sr = c->phi_regs,
+                     *spp = c->ptr_phis, *se = c->cells_at_end;
+   const unsigned locals = c->num_locals;
+
+   c->fn = f;
+   c->values = _mesa_pointer_hash_table_create(c->mem_ctx);
+   c->blocks = _mesa_pointer_hash_table_create(c->mem_ctx);
+   c->phi_cursors = _mesa_pointer_hash_table_create(c->mem_ctx);
+   c->phi_regs = _mesa_pointer_hash_table_create(c->mem_ctx);
+   c->cells_at_end = _mesa_pointer_hash_table_create(c->mem_ctx);
+   c->ptr_phis = NULL;
+   c->inline_ret = &il;
+   c->inline_depth++;
+   if (lf) {
+      c->m = lf->m;
+      c->global_plan = lf->plan;
+   }
+   materialise_globals(c);
+   for (unsigned i = 0; i < f->num_args; i++)
+      air_set(c, &f->args[i], argv[i]);
+   nir_goto(&c->b, nir_block_of(c, &f->blocks[0]));
+
+   bool ok = !c->error[0] && translate_body(c);
+   struct air_val *ret = NULL;
+   if (ok && !il.n)
+      ok = air_error(c, "intrinsic: a call of %s, which never returns", name);
+   if (ok) {
+      nir_cursor **at = rzalloc_array(c->mem_ctx, nir_cursor *, il.n);
+      struct air_val **v = rzalloc_array(c->mem_ctx, struct air_val *, il.n);
+      const struct air_cells **from = rzalloc_array(c->mem_ctx, const struct air_cells *, il.n);
+      bool some = false;
+      for (unsigned k = 0; k < il.n; k++) {
+         at[k] = _mesa_hash_table_search(c->phi_cursors, il.ret[k].block)->data;
+         v[k] = il.ret[k].val;
+         from[k] = &il.ret[k].cells;
+         some |= v[k] != NULL;
+         /* the callee's own locals end with it */
+         unsigned n = 0;
+         for (unsigned i = 0; i < il.ret[k].cells.n; i++)
+            if (il.ret[k].cells.e[i].local < locals)
+               il.ret[k].cells.e[n++] = il.ret[k].cells.e[i];
+         il.ret[k].cells.n = n;
+      }
+      c->b.cursor = nir_after_block(il.cont);
+      struct air_cells out;
+      ok = merge_cells(c, il.n, at, from, &out);
+      if (ok)
+         c->cells = out;
+      if (ok && some)
+         ok = (ret = merge_edges(c, il.n, at, v)) != NULL;
+   }
+
+   c->m = saved_m;
+   c->global_plan = saved_plan;
+   c->fn = saved_fn;
+   c->values = sv;
+   c->blocks = sb;
+   c->phi_cursors = sp;
+   c->phi_regs = sr;
+   c->ptr_phis = spp;
+   c->cells_at_end = se;
+   c->inline_ret = il.outer;
+   c->inline_depth--;
+   if (!ok)
+      return false;
+   if (ret && in)
+      air_set(c, &in->base, ret);
+   return true;
+}
+
+/* The call IN of FN, a function or a choice of them: each on a path of its own. What it gives back in *RET. */
+static bool
+call_side(struct air_ctx *c, const struct air_inst *in, const struct air_val *fn, struct air_val **argv, struct air_val **ret)
+{
+   *ret = NULL;
+   if (fn->kind == AIR_VAL_PTR && fn->ptr.class == AIR_PTR_NONE)
+      return true;   /* (no function: a path the program does not take) */
+   if (fn->kind == AIR_VAL_PTR && fn->ptr.class == AIR_PTR_FUNCTION) {
+      const struct air_function *f = c->m->functions[fn->ptr.binding];
+      if (f->num_args != in->num_operands - 1)
+         return air_error(c, "instruction: a call through a pointer of %s with %u arguments, wanting %u",
+                          f->base.name ? f->base.name : "a function", in->num_operands - 1, f->num_args);
+      if (!call_inline(c, in, f, argv))
+         return false;
+      struct hash_entry *e = _mesa_hash_table_search(c->values, &in->base);
+      *ret = e ? e->data : NULL;
+      return true;
+   }
+   if (fn->kind != AIR_VAL_PTR_SELECT)
+      return air_error(c, "instruction: a call through a pointer that is not a function's");
+   nir_block *side[2] = { new_block(c), new_block(c) }, *join = new_block(c);
+   const struct air_cells before = cells_copy(c, &c->cells);
+   struct air_cells after[2];
+   nir_cursor ends[2], *at[2] = { &ends[0], &ends[1] };
+   struct air_val *v[2];
+   nir_goto_if(&c->b, side[0], fn->def, side[1]);
+   for (unsigned k = 0; k < 2; k++) {
+      c->b.cursor = nir_after_block(side[k]);
+      c->cells = cells_copy(c, &before);
+      if (!call_side(c, in, fn->elems[k], argv, &v[k]))
+         return false;
+      ends[k] = nir_after_instr(&nir_nop(&c->b)->instr);
+      after[k] = cells_copy(c, &c->cells);
+      nir_goto(&c->b, join);
+   }
+   c->b.cursor = nir_after_block(join);
+   const struct air_cells *from[2] = { &after[0], &after[1] };
+   struct air_cells out;
+   if (!merge_cells(c, 2, at, from, &out))
+      return false;
+   c->cells = out;
+   return !(v[0] || v[1]) || (*ret = merge_edges(c, 2, at, v)) != NULL;
+}
+
+static bool
+call_chosen(struct air_ctx *c, const struct air_inst *in)
+{
+   struct air_val *fn = air_get(c, in->operands[0]), *ret;
+   struct air_val **argv = rzalloc_array(c->mem_ctx, struct air_val *, MAX2(in->num_operands, 1));
+   for (unsigned i = 1; fn && i < in->num_operands; i++)
+      if (!(argv[i - 1] = air_get(c, in->operands[i])))
+         return false;
+   if (!fn || !call_side(c, in, fn, argv, &ret))
+      return false;
+   if (in->base.type && in->base.type->kind != AIR_TYPE_VOID)
+      air_set(c, &in->base, ret ? ret : undef_of(c, in->base.type));
+   return true;
+}
+
+/* a `ret` of a function translated in place: what it gives back, kept for the caller to go on with */
+static bool
+inline_return(struct air_ctx *c, const struct air_inst *in)
+{
+   struct air_inline *il = c->inline_ret;
+   struct air_val *v = NULL;
+   if (in->num_operands && !(v = air_get(c, in->operands[0])))
+      return false;
+   il->ret = reralloc(c->mem_ctx, il->ret, struct inline_edge, il->n + 1);
+   il->ret[il->n++] = (struct inline_edge) { .block = in->parent, .val = v, .cells = cells_copy(c, &c->cells) };
+   return true;
 }
 
 static bool
@@ -7349,13 +8605,15 @@ resolve_pointer_phi(struct air_ctx *c, const struct air_inst *in, const bool *li
  * layers with -- and was refused for it.
  *
  * phi_regs maps such a phi to a struct agg_phi (the phi's type says which).
- * A leaf that is a pointer is refused: a pointer has no bits for a register.
+ * A leaf that is a pointer has no bits for a register: in_place it is a choice
+ * of places like any phi of pointers (ptr_phi), else it is refused.
  */
 #define AGG_PHI_LEAVES_MOST 64
 
 struct agg_phi {
    unsigned n;
    nir_def *regs[AGG_PHI_LEAVES_MOST];
+   struct ptr_phi *ptrs[AGG_PHI_LEAVES_MOST];   /* of a pointer; its registers are made where the phi stands */
 };
 
 static bool
@@ -7369,6 +8627,10 @@ agg_phi_declare(struct air_ctx *c, nir_builder *entry, const struct air_type *t,
             return false;
       return true;
    }
+   if (t->kind == AIR_TYPE_POINTER && c->in_place && a->n < AGG_PHI_LEAVES_MOST) {
+      a->ptrs[a->n++] = rzalloc(c->mem_ctx, struct ptr_phi);
+      return true;
+   }
    if (t->kind == AIR_TYPE_POINTER)
       return air_error(c, "instruction: a phi of a struct or an array that holds a pointer, "
                           "which has no bits for a register");
@@ -7376,6 +8638,52 @@ agg_phi_declare(struct air_ctx *c, nir_builder *entry, const struct air_type *t,
       return air_error(c, "instruction: a phi of a struct or an array of more than %u "
                           "scalars and vectors", AGG_PHI_LEAVES_MOST);
    a->regs[a->n++] = nir_decl_reg(entry, air_nir_components(t), air_narrow_bits(c, t), 0);
+   return true;
+}
+
+/* the places the pointers in V, a value one edge brings, may name */
+static bool
+agg_phi_places(struct air_ctx *c, const struct air_type *t, const struct air_val *v, struct agg_phi *a, unsigned *at)
+{
+   if (t->kind == AIR_TYPE_STRUCT || t->kind == AIR_TYPE_ARRAY) {
+      const unsigned n = t->kind == AIR_TYPE_STRUCT ? t->num_members : t->count;
+      for (unsigned i = 0; i < n; i++)
+         if (!agg_phi_places(c, t->kind == AIR_TYPE_STRUCT ? t->members[i] : t->elem,
+                             v && v->kind == AIR_VAL_AGG && i < v->num_elems ? v->elems[i] : NULL, a, at))
+            return false;
+      return true;
+   }
+   struct ptr_phi *pp = a->ptrs[(*at)++];
+   return !pp || !v || add_places(c, pp, v);
+}
+
+static bool
+agg_phi_gather(struct air_ctx *c, const struct air_inst *in, struct agg_phi *a, const bool *live, const int *taken_succ,
+               unsigned my_block)
+{
+   nir_builder entry = nir_builder_at(nir_before_impl(c->b.impl));
+   bool later = false;
+   for (unsigned k = 0; k < in->num_operands; k++) {
+      const unsigned from = in->targets[k] ? in->targets[k]->index : 0;
+      if (!in->targets[k] || undef_operand(in->operands[k]) || in->operands[k] == &in->base ||
+          (live[from] && taken_succ[from] >= 0 && taken_succ[from] != (int)my_block))
+         continue;
+      struct hash_entry *e = live[from] ? _mesa_hash_table_search(c->values, in->operands[k]) : NULL;
+      struct air_val *v = e ? e->data : live[from] && air_value_as_constant(in->operands[k]) ? air_get(c, in->operands[k]) : NULL;
+      unsigned at = 0;
+      later |= !v;
+      if (v && !agg_phi_places(c, in->base.type, v, a, &at))
+         return false;
+   }
+   for (unsigned i = 0; i < a->n; i++) {
+      struct ptr_phi *pp = a->ptrs[i];
+      if (!pp)
+         continue;
+      for (unsigned j = 0; later && j < pp->n; j++)
+         pp->fixed[j] = false;
+      pp->which = nir_decl_reg(&entry, 1, 32, 0);
+      pp->off = nir_decl_reg(&entry, 1, places_bits(pp), 0);
+   }
    return true;
 }
 
@@ -7390,6 +8698,12 @@ agg_phi_load(struct air_ctx *c, const struct air_type *t, const struct agg_phi *
       for (unsigned i = 0; i < n; i++)
          v->elems[i] = agg_phi_load(c, t->kind == AIR_TYPE_STRUCT ? t->members[i] : t->elem, a, at);
       return v;
+   }
+   const struct ptr_phi *pp = a->ptrs[*at];
+   if (pp) {
+      (*at)++;
+      return pp->n ? place_choice(c, pp, nir_load_reg(&c->b, pp->which), nir_load_reg(&c->b, pp->off), t->elem)
+                   : undef_of(c, t);
    }
    return air_val_ssa(c, nir_load_reg(&c->b, a->regs[(*at)++]));
 }
@@ -7411,9 +8725,18 @@ agg_phi_store(struct air_ctx *c, const struct air_type *t, const struct air_val 
             return false;
       return true;
    }
+   const struct ptr_phi *pp = a->ptrs[*at];
    nir_def *reg = a->regs[(*at)++];
-   if (!v)
+   if (!v || (pp && !pp->n))
       return true;
+   if (pp) {
+      nir_def *w, *o;
+      if (!place_of(c, pp, v, &w, &o))
+         return false;
+      nir_store_reg(&c->b, w, pp->which);
+      nir_store_reg(&c->b, o, pp->off);
+      return true;
+   }
    if (v->kind != AIR_VAL_SSA || !v->def)
       return air_error(c, "instruction: a phi of a struct whose operand has a member that is "
                           "not a value");
@@ -7457,6 +8780,8 @@ translate_body(struct air_ctx *c)
             _mesa_hash_table_insert(c->phi_regs, in, a);
             continue;
          }
+         if (in->base.type->kind == AIR_TYPE_VECTOR && !nir_num_components_valid(in->base.type->count))
+            return air_error(c, "instruction: a phi of a vector of %u numbers", (unsigned)in->base.type->count);
          /* A phi of a width NIR has no register for is exact: the register
           * is the next width up and a phi only COPIES, so a canonical value
           * in is a canonical value out (narrow_int_bits). What may be done
@@ -7472,7 +8797,42 @@ translate_body(struct air_ctx *c)
    /* NIR's first block is the function's first; the rest are made as they
     * are reached, and nir_lower_goto_ifs puts them in order afterwards
     */
-   _mesa_hash_table_insert(c->blocks, &f->blocks[0], nir_start_block(c->b.impl));
+   /* (in_place: a static initializer's own blocks may stand before them, run_static_initializers) */
+   nir_block *begins = c->in_place ? nir_cursor_current_block(c->b.cursor) : nir_start_block(c->b.impl);
+   if (!c->inline_ret)
+      _mesa_hash_table_insert(c->blocks, &f->blocks[0], begins);
+
+   /* who comes to each block, for the pointers its locals hold there (cells_at_start) */
+   unsigned *pred_at = NULL, *preds = NULL;
+   struct air_cells **loop_start = NULL;
+   if (c->in_place) {
+      pred_at = rzalloc_array(c->mem_ctx, unsigned, f->num_blocks + 2);
+      loop_start = rzalloc_array(c->mem_ctx, struct air_cells *, MAX2(f->num_blocks, 1));
+      for (unsigned pass = 0; pass < 2; pass++) {
+         for (unsigned bi = 0; bi < f->num_blocks; bi++) {
+            const struct air_inst *term = f->blocks[bi].insts[f->blocks[bi].num_insts - 1];
+            for (unsigned k = 0; k < term->num_targets; k++) {
+               const unsigned to = term->targets[k]->index;
+               bool again = false;
+               for (unsigned j = 0; j < k; j++)
+                  again |= term->targets[j]->index == to;
+               if (again)
+                  continue;
+               if (pass)
+                  preds[pred_at[to + 1]++] = bi;
+               else
+                  pred_at[to + 2]++;
+            }
+         }
+         if (!pass) {
+            for (unsigned i = 2; i < f->num_blocks + 2; i++)
+               pred_at[i] += pred_at[i - 1];
+            preds = rzalloc_array(c->mem_ctx, unsigned, pred_at[f->num_blocks + 1] + 1);
+         }
+      }
+      if (!c->cells_at_end)
+         c->cells_at_end = _mesa_pointer_hash_table_create(c->mem_ctx);
+   }
 
    /* a kernel whose slice stores the threadgroup makes (air_intrinsics.c, "slice
     * stores"): its records start empty, and every return goes through one block
@@ -7480,7 +8840,7 @@ translate_body(struct air_ctx *c)
     */
    const bool ib_kernel = c->ib_slices && f == c->ib_kernel_fn;
    if (ib_kernel) {
-      c->b.cursor = nir_after_block(nir_start_block(c->b.impl));
+      c->b.cursor = nir_after_block(begins);
       air_ib_prologue(c);
       c->ib_exit = nir_block_create(c->nir);
       exec_list_push_tail(&c->b.impl->body, &c->ib_exit->cf_node.node);
@@ -7540,6 +8900,15 @@ translate_body(struct air_ctx *c)
       const struct air_block *blk = &f->blocks[bi];
       nir_block *nb = nir_block_of(c, blk);
       c->b.cursor = nir_after_block(nb);
+      if (c->in_place) {
+         bool header;
+         if (!cells_at_start(c, f, bi, preds, pred_at, live, walked, taken_succ, &header))
+            return false;
+         if (header) {
+            loop_start[bi] = rzalloc(c->mem_ctx, struct air_cells);
+            *loop_start[bi] = cells_copy(c, &c->cells);
+         }
+      }
 
       /* the phis of this block are its first instructions */
       for (unsigned i = 0; i < blk->num_insts; i++) {
@@ -7547,13 +8916,16 @@ translate_body(struct air_ctx *c)
          if (in->op != AIR_OP_PHI)
             continue;
          if (in->base.type->kind == AIR_TYPE_POINTER) {
-            if (!resolve_pointer_phi(c, in, live, walked, taken_succ, bi))
+            if (!(c->in_place ? phi_of_pointers(c, in, live, walked, taken_succ, bi)
+                              : resolve_pointer_phi(c, in, live, walked, taken_succ, bi)))
                return false;
             continue;
          }
          struct hash_entry *e = _mesa_hash_table_search(c->phi_regs, in);
          if (in->base.type->kind == AIR_TYPE_STRUCT || in->base.type->kind == AIR_TYPE_ARRAY) {
             unsigned at = 0;
+            if (c->in_place && !agg_phi_gather(c, in, e->data, live, taken_succ, bi))
+               return false;
             air_set(c, &in->base, agg_phi_load(c, in->base.type, e->data, &at));
             continue;
          }
@@ -7591,13 +8963,18 @@ translate_body(struct air_ctx *c)
       nir_cursor at_end = nir_after_instr(end);
       _mesa_hash_table_insert(c->phi_cursors, blk,
                               ralloc_memdup(c->mem_ctx, &at_end, sizeof(at_end)));
+      if (c->in_place) {
+         struct air_cells *mine = rzalloc(c->mem_ctx, struct air_cells);
+         *mine = cells_copy(c, &c->cells);
+         _mesa_hash_table_insert(c->cells_at_end, blk, mine);
+      }
 
       const struct air_inst *term = blk->insts[blk->num_insts - 1];
       switch (term->op) {
       case AIR_OP_RET:
          if (!emit_return(c, term))
             return false;
-         nir_goto(&c->b, ib_kernel ? c->ib_exit : c->b.impl->end_block);
+         nir_goto(&c->b, c->inline_ret ? c->inline_ret->cont : ib_kernel ? c->ib_exit : c->b.impl->end_block);
          break;
       case AIR_OP_BR:
          if (term->num_targets == 1) {
@@ -7750,6 +9127,18 @@ translate_body(struct air_ctx *c)
       nir_goto(&c->b, c->b.impl->end_block);
    }
 
+   for (unsigned bi = 0; loop_start && bi < f->num_blocks; bi++) {
+      if (!loop_start[bi])
+         continue;
+      for (unsigned i = pred_at[bi]; i < pred_at[bi + 1]; i++) {
+         const unsigned p = preds[i];
+         struct hash_entry *e = _mesa_hash_table_search(c->cells_at_end, &f->blocks[p]);
+         if (e && live[p] && (taken_succ[p] < 0 || taken_succ[p] == (int)bi) &&
+             !cells_round_loop(c, loop_start[bi], e->data))
+            return false;
+      }
+   }
+
    /* the phi stores, now that every value exists */
    for (unsigned bi = 0; bi < f->num_blocks; bi++) {
       const struct air_block *blk = &f->blocks[bi];
@@ -7763,8 +9152,15 @@ translate_body(struct air_ctx *c)
                struct hash_entry *ce = _mesa_hash_table_search(c->phi_cursors, in->targets[k]);
                if (!ce || undef_operand(in->operands[k]))
                   continue;
+               const int took = taken_succ[in->targets[k]->index];
+               if (c->in_place && ((took >= 0 && took != (int)bi) || in->operands[k] == &in->base))
+                  continue;   /* (an edge the branch does not have, or the phi itself: it keeps what it held) */
                struct hash_entry *oe = _mesa_hash_table_search(c->values, in->operands[k]);
                c->b.cursor = *(nir_cursor *)ce->data;
+               if (c->in_place && !oe && air_value_as_constant(in->operands[k])) {
+                  (void)air_get(c, in->operands[k]);
+                  oe = _mesa_hash_table_search(c->values, in->operands[k]);
+               }
                if (!store_pointer_phi_places(c, pe2->data, oe ? oe->data : NULL))
                   return false;
                *(nir_cursor *)ce->data = c->b.cursor;
@@ -7778,6 +9174,9 @@ translate_body(struct air_ctx *c)
             struct hash_entry *ce = _mesa_hash_table_search(c->phi_cursors, in->targets[k]);
             if (!ce)
                continue; /* an edge from a block the entry cannot reach */
+            const int took = taken_succ[in->targets[k]->index];
+            if (c->in_place && ((took >= 0 && took != (int)bi) || in->operands[k] == &in->base))
+               continue;
             c->b.cursor = *(nir_cursor *)ce->data;
             nir_def *val;
             if (in->base.type->kind == AIR_TYPE_STRUCT || in->base.type->kind == AIR_TYPE_ARRAY) {
@@ -7922,53 +9321,6 @@ air_decode_sampler_state(uint64_t w)
    return s;
 }
 
-/* Does this value, or any constant built out of it, name that global?
- *
- * A constant expression is where a global's address escapes without any
- * instruction mentioning it: `getelementptr (%struct, ptr @g, 0, 3)` is a
- * CONSTANT in the bitcode, and the instruction that uses it names the
- * expression and not @g. A scan that only compared instruction operands would
- * therefore have called @_ZL25fc_fragment_shader_config -- whose every field
- * is reached through exactly that shape -- a global nothing but whole loads
- * touch, and folded a byte of it over the struct the shader actually reads.
- */
-static bool
-const_mentions(const struct air_value *v, const struct air_value *target,
-               unsigned depth)
-{
-   if (!v || depth == 0)
-      return false;
-   if (v == target)
-      return true;
-   const struct air_constant *k = air_value_as_constant(v);
-   if (!k)
-      return false;
-   /* ON THE KIND, and not on whichever count happens to be non-zero.
-    * air_constant shares `num_elems` between an AGGREGATE, whose members are
-    * in `elems`, and DATA, whose numbers are in `data` and whose `elems` is
-    * NULL (air_module.c, CST_CODE_DATA) -- so walking `elems` whenever
-    * num_elems is set dereferences NULL on every string and every
-    * `<4 x i8>` data constant. That is what it did: 42 modules of the corpus
-    * died in here with SIGSEGV, every one of them a module whose
-    * air.static_init made this run at all.
-    */
-   switch (k->ckind) {
-   case AIR_CONST_AGGREGATE:
-      for (unsigned i = 0; i < k->num_elems; i++)
-         if (const_mentions(k->elems[i], target, depth - 1))
-            return true;
-      return false;
-   case AIR_CONST_EXPR:
-      for (unsigned i = 0; i < k->num_operands; i++)
-         if (const_mentions(k->operands[i], target, depth - 1))
-            return true;
-      return false;
-   default:
-      /* INT, FLOAT, NULL, UNDEF, POISON, DATA: numbers, and no value in them */
-      return false;
-   }
-}
-
 /* THE RESERVED SLOT A NULL TEXTURE LIVES IN -- road B of components/metal/docs/air.md section 3,
  * the frontend's half of it.
  *
@@ -8107,62 +9459,81 @@ air_null_texture_slot(struct air_ctx *c)
  * through unchanged instead of deciding it, which is the only honest thing to
  * do from here: the decision belongs with whoever fills `supplied` in.
  */
+struct fold_plan {
+   const struct air_type *type;   /* NULL: not a global that can be folded */
+   unsigned stores;
+};
+
+/* every global the constant V mentions, V itself included, is no value: something else reaches its bytes */
+static void
+fold_not_mentioned(struct hash_table *globals, struct set *seen, const struct air_value *v)
+{
+   struct hash_entry *e = v ? _mesa_hash_table_search(globals, v) : NULL;
+   if (e)
+      ((struct fold_plan *)e->data)->type = NULL;
+   const struct air_constant *k = v ? air_value_as_constant(v) : NULL;
+   if (!k || (k->ckind != AIR_CONST_AGGREGATE && k->ckind != AIR_CONST_EXPR) || _mesa_set_search(seen, k))
+      return;
+   _mesa_set_add(seen, k);
+   /* On the kind, and not on whichever count is not zero: air_constant shares num_elems between an AGGREGATE, whose
+    * members are in elems, and DATA, whose numbers are in data and whose elems is NULL (air_module.c, CST_CODE_DATA). */
+   for (unsigned i = 0; k->ckind == AIR_CONST_AGGREGATE && i < k->num_elems; i++)
+      fold_not_mentioned(globals, seen, k->elems[i]);
+   for (unsigned i = 0; k->ckind == AIR_CONST_EXPR && i < k->num_operands; i++)
+      fold_not_mentioned(globals, seen, k->operands[i]);
+}
+
 static void
 plan_global_folding(struct air_ctx *c)
 {
-   for (unsigned i = 0; i < c->m->num_globals; i++) {
-      struct air_global_plan *pl = &c->global_plan[i];
-      const struct air_global *g = c->m->globals[i];
-      if (pl->skip || pl->class != AIR_PTR_SCRATCH)
-         continue;
+   struct hash_table *globals = _mesa_pointer_hash_table_create(c->mem_ctx);
+   struct set *seen = _mesa_pointer_set_create(c->mem_ctx);
+   struct fold_plan *plans = rzalloc_array(c->mem_ctx, struct fold_plan, MAX2(c->m->num_globals, 1));
 
-      const struct air_type *t = g->value_type;
-      if (!t || t->kind != AIR_TYPE_INT ||
+   for (unsigned i = 0; i < c->m->num_globals; i++) {
+      const struct air_type *t = c->m->globals[i]->value_type;
+      if (c->global_plan[i].skip || c->global_plan[i].class != AIR_PTR_SCRATCH || !t || t->kind != AIR_TYPE_INT ||
           (t->bits != 8 && t->bits != 16 && t->bits != 32 && t->bits != 64))
          continue;
+      plans[i].type = t;
+      _mesa_hash_table_insert(globals, &c->m->globals[i]->base, &plans[i]);
+   }
 
-      bool ok = true;
-      unsigned stores = 0;
+   /* (llvm.used and llvm.compiler.used, which plan_globals skips, list the
+    * global to keep it and are no access to it: VideoToolbox's implicit
+    * location expressions are all in llvm.compiler.used) */
+   for (unsigned k = 0; k < c->m->num_globals; k++)
+      if (!c->global_plan[k].skip && c->m->globals[k]->init)
+         fold_not_mentioned(globals, seen, c->m->globals[k]->init);
 
-      /* (llvm.used and llvm.compiler.used, which plan_globals skips, list the
-       * global to keep it and are no access to it: VideoToolbox's implicit
-       * location expressions are all in llvm.compiler.used) */
-      for (unsigned k = 0; ok && k < c->m->num_globals; k++) {
-         if (k != i && !c->global_plan[k].skip && const_mentions(c->m->globals[k]->init, &g->base, 8))
-            ok = false;
-      }
-
-      for (unsigned fi = 0; ok && fi < c->m->num_functions; fi++) {
-         const struct air_function *f = c->m->functions[fi];
-         bool is_init = f->section && !strcmp(f->section, "air.static_init");
-         for (unsigned bi = 0; ok && bi < f->num_blocks; bi++) {
-            const struct air_block *blk = &f->blocks[bi];
-            for (unsigned ii = 0; ok && ii < blk->num_insts; ii++) {
-               const struct air_inst *in = blk->insts[ii];
-               for (unsigned oi = 0; ok && oi < in->num_operands; oi++) {
-                  const struct air_value *v = in->operands[oi];
-                  if (v == &g->base) {
-                     if (in->op == AIR_OP_LOAD && oi == 0 &&
-                         in->base.type == t) {
-                        continue;
-                     }
-                     if (in->op == AIR_OP_STORE && oi == 1 &&
-                         in->operands[0]->type == t && is_init) {
-                        stores++;
-                        continue;
-                     }
-                     ok = false;
-                  } else if (const_mentions(v, &g->base, 8)) {
-                     ok = false;
-                  }
+   for (unsigned fi = 0; fi < c->m->num_functions && globals->entries; fi++) {
+      const struct air_function *f = c->m->functions[fi];
+      const bool is_init = f->section && !strcmp(f->section, "air.static_init");
+      for (unsigned bi = 0; bi < f->num_blocks; bi++) {
+         const struct air_block *blk = &f->blocks[bi];
+         for (unsigned ii = 0; ii < blk->num_insts; ii++) {
+            const struct air_inst *in = blk->insts[ii];
+            for (unsigned oi = 0; oi < in->num_operands; oi++) {
+               const struct air_value *v = in->operands[oi];
+               if (!v || v->kind == AIR_VALUE_INSTRUCTION)
+                  continue;
+               struct hash_entry *e = v->kind == AIR_VALUE_GLOBAL ? _mesa_hash_table_search(globals, v) : NULL;
+               struct fold_plan *p = e ? e->data : NULL;
+               if (p && p->type && in->op == AIR_OP_LOAD && oi == 0 && in->base.type == p->type)
+                  continue;
+               if (p && p->type && in->op == AIR_OP_STORE && oi == 1 && in->operands[0]->type == p->type && is_init) {
+                  p->stores++;
+                  continue;
                }
+               fold_not_mentioned(globals, seen, v);
             }
          }
       }
-
-      if (ok && stores == 1)
-         pl->fold = true;
    }
+
+   for (unsigned i = 0; i < c->m->num_globals; i++)
+      if (plans[i].type && plans[i].stores == 1)
+         c->global_plan[i].fold = true;
 }
 
 /* The global this operand IS -- not one it points into. Only a global used
@@ -8460,6 +9831,19 @@ resolve_computed_locations(struct air_ctx *c)
 {
    unsigned removed = 0;
 
+   for (unsigned i = 0; i < c->num_handles; i++) {
+      struct air_handles *h = &c->handles[i];
+      const struct air_global_plan *index = folded_global(c, h->index_global);
+      const struct air_global_plan *count = folded_global(c, h->count_global);
+      if (index)
+         h->index = (unsigned)index->bits;
+      if (count)
+         h->count = (unsigned)count->bits;
+      if (h->index >= 128 || h->count > 128)
+         return air_error(c, "interface: an array of %u resources from index %u, past the 128 of a kind Metal has",
+                          h->count, h->index);
+   }
+
    for (unsigned i = 0; i < c->num_computed_locations; i++) {
       const struct air_computed_location *l = &c->computed_locations[i];
       const unsigned ri = l->resource - removed;
@@ -8524,6 +9908,11 @@ run_static_initializers(struct air_ctx *c)
           * also why this could not be reached before the reader learnt to read
           * one.
           */
+         if (c->in_place) {
+            if (!call_inline(c, NULL, f, NULL))
+               return;
+            continue;
+         }
          nir_function *fn = translate_callee(c, f, NULL, NULL);
          if (!fn)
             return;   /* translate_callee has said why */
@@ -8588,12 +9977,17 @@ device_writes_from_ir(nir_shader *nir, struct air_shader_info *info)
             case nir_intrinsic_ssbo_atomic_swap:
                src = 0;
                break;
+            case nir_intrinsic_store_global:
+            case nir_intrinsic_global_atomic:
+            case nir_intrinsic_global_atomic_swap:
+               src = ~0u;   /* (any buffer may lie there) */
+               break;
             default:
                continue;
             }
 
             bool named = false;
-            if (nir_src_is_const(intr->src[src])) {
+            if (src != ~0u && nir_src_is_const(intr->src[src])) {
                unsigned binding = nir_src_as_uint(intr->src[src]);
                for (unsigned i = 0; i < info->num_resources; i++) {
                   struct air_resource *r = &info->resources[i];
@@ -8677,11 +10071,11 @@ keep_info(void *mem_ctx, struct air_shader_info *info)
    info->entry_point = ralloc_strdup(mem_ctx, info->entry_point);
 }
 
-nir_shader *
-air_to_nir(void *mem_ctx, const void *bitcode, size_t size, const char *entry_point,
-           const struct air_to_nir_options *options,
-           const nir_shader_compiler_options *nir_options,
-           struct air_shader_info *info, const char **error)
+static nir_shader *
+air_to_nir_one_way(void *mem_ctx, const void *bitcode, size_t size, const char *entry_point,
+                   const struct air_to_nir_options *options,
+                   const nir_shader_compiler_options *nir_options,
+                   struct air_shader_info *info, const char **error, bool in_place)
 {
    void *ctx = ralloc_context(mem_ctx);
    struct air_shader_info local_info = { 0 };
@@ -8692,6 +10086,7 @@ air_to_nir(void *mem_ctx, const void *bitcode, size_t size, const char *entry_po
       /* -1 and not 0: slot 0 is a real texture index, so a zeroed field would
        * read as "the null texture already lives at index 0" */
       .null_texture_index = -1,
+      .in_place = in_place,
    };
    memset(c.info, 0, sizeof(*c.info));
 
@@ -9043,4 +10438,19 @@ interface_read:
    if (error)
       *error = NULL;
    return c.nir;
+}
+
+/* A module translated the first way, and the second (air_ctx.in_place) when that refuses it. The first is kept as it is
+ * for all it takes: what it makes of a shader is what has been drawn with. The refusal said is the second's, which goes
+ * further. */
+nir_shader *
+air_to_nir(void *mem_ctx, const void *bitcode, size_t size, const char *entry_point,
+           const struct air_to_nir_options *options,
+           const nir_shader_compiler_options *nir_options,
+           struct air_shader_info *info, const char **error)
+{
+   nir_shader *nir = air_to_nir_one_way(mem_ctx, bitcode, size, entry_point, options, nir_options, info, error, false);
+   if (nir || (options && (options->interface_only || options->stitch || options->library_wrapper)))
+      return nir;
+   return air_to_nir_one_way(mem_ctx, bitcode, size, entry_point, options, nir_options, info, error, true);
 }

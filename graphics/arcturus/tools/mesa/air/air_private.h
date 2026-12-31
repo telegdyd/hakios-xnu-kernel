@@ -61,6 +61,21 @@ enum air_ptr_class {
     * air_ctx.locals and .offset the byte offset into it. Only loads, stores and
     * address arithmetic ever see one (local_is_plain). */
    AIR_PTR_LOCAL,
+
+   /* A place in an ARRAY OF RESOURCES given as an argument: Metal's
+    * `array_ref<device void *>` and `array<texture2d<float>, N>`, a `ptr` to
+    * consecutive 8-byte handles (`!"air.location_index", i32 0, i32 N`, N a
+    * number or a variable an air.static_init computes). .binding is its number
+    * in air_ctx.handles and .offset the byte offset into it: as with an
+    * argument buffer, a load through one resolves to the element's own
+    * buffer, texture or sampler (handle_load). */
+   AIR_PTR_HANDLES,
+   /* A GPU ADDRESS (in_place only): .offset is the whole of it, 64 bits, and what
+    * stands there is whatever the program that wrote the number bound: MPS's
+    * recurrent kernels take their buffers as MTLBuffer.gpuAddress in a struct. */
+   AIR_PTR_GLOBAL,
+   /* a function (in_place only): .binding is its number in the module. Called where a choice of them ends. */
+   AIR_PTR_FUNCTION,
 };
 
 struct air_ptr {
@@ -157,6 +172,29 @@ struct air_argbuf {
 };
 
 struct linked_fn;   /* air_to_nir.c: a linked function's module, read and planned */
+
+/* an array of resources given as an argument (AIR_PTR_HANDLES) */
+struct air_handles {
+   enum air_resource_kind kind;
+   unsigned index;         /* the first element's Metal index ... */
+   unsigned count;         /* ... and how many follow it; 0: not known */
+   int index_global, count_global;   /* the variables an air.static_init stores them in, or -1 */
+   unsigned param;
+   bool read, write;
+   const struct air_md *node;
+};
+
+/* The pointers kept in locals where the translation is (air_ctx.cells): a
+ * pointer has no bytes, so the local's bytes at OFF hold nothing and VAL is what
+ * was stored there on the way to here. */
+struct air_cells {
+   unsigned n, room;
+   struct air_cell {
+      unsigned local;               /* air_ctx.locals */
+      uint32_t off;
+      struct air_val *val;
+   } *e;
+};
 
 struct air_ctx {
    void *mem_ctx;
@@ -299,6 +337,7 @@ struct air_ctx {
    struct {
       nir_variable *var;      /* an array of its scalars */
       unsigned bits;          /* one's size: 16 or 32 */
+      bool any;               /* read and written at any size, in pieces of its 32-bit words (in_place) */
    } *locals;
    unsigned num_locals;
    unsigned shared_size;
@@ -365,6 +404,28 @@ struct air_ctx {
    /* module-scope variables, by their air_global */
    struct hash_table *globals;
 
+   /* POINTERS AS THEY COME: the second way a module is translated, taken when
+    * the first refuses it (air_to_nir). A call of a function of the module or of
+    * a linked one is translated in place, its blocks among the caller's, so that
+    * what it is passed and what it returns are the caller's own values, pointers
+    * included; and every local is a variable of its own, the pointers in it kept
+    * beside it (cells) and followed along the control flow: a block begins with
+    * what its predecessors ended with, and where they differ the pointer is
+    * chosen by the edge that was taken. MetalPerformanceShaders' NDArray kernels
+    * need it all: each builds a struct of its buffers' array and parameters,
+    * hands it to the functions the pipeline links, and works through closures. */
+   bool in_place;
+   /* uses_of: who uses each address in uses_fn, and the same of the functions before it */
+   const struct air_function *uses_fn, *locals_size_fn;
+   struct hash_table *uses, *uses_by_fn;
+   uint64_t locals_size;
+   struct air_handles *handles;
+   unsigned num_handles;
+   struct air_cells cells;            /* where the translation is */
+   struct hash_table *cells_at_end;   /* air_block * -> struct air_cells *, for the function being translated */
+   struct air_inline *inline_ret;     /* the call being translated in place, or NULL in the entry point */
+   unsigned inline_depth;
+
    char error[256];
 };
 
@@ -415,6 +476,16 @@ int air_null_texture_slot(struct air_ctx *c);
 
 nir_def *air_load_ptr(struct air_ctx *c, struct air_ptr ptr, const struct air_type *type,
                       unsigned align);
+/* `llvm.memcpy` between two pointers, the pointers kept in a local with the bytes (in_place) */
+/* bfloat, the upper half of a float: as the float it is, and a float rounded to the nearest (even) one */
+nir_def *air_bfloat_in(struct air_ctx *c, nir_def *x);
+nir_def *air_bfloat_out(struct air_ctx *c, nir_def *x);
+/* a load and a store of any type through any pointer (in_place) */
+struct air_val *air_load_any(struct air_ctx *c, struct air_val *v, const struct air_type *t, unsigned align);
+bool air_store_any(struct air_ctx *c, struct air_val *p, struct air_val *v, const struct air_type *t, unsigned align);
+bool air_copy_memory(struct air_ctx *c, struct air_val *dst, struct air_val *src, uint64_t bytes);
+/* the pointers a store of numbers at P overwrites forgotten (in_place) */
+void air_cells_forget(struct air_ctx *c, const struct air_ptr *p, uint64_t bytes);
 bool air_store_ptr(struct air_ctx *c, struct air_ptr ptr, nir_def *value, unsigned align);
 bool air_argbuf_data_ptr(struct air_ctx *c, struct air_ptr ptr, struct air_ptr *out);
 struct air_ptr air_ptr_add(struct air_ctx *c, struct air_ptr ptr, nir_def *bytes);
