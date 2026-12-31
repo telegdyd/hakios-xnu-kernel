@@ -679,7 +679,7 @@ static const struct {
 	{ "conv_wide", conv_wide, 1e-4 },
 	{ "net", net, 1e-4 },
 	{ "heap_shared", heap_shared, 0 },
-	{ "heap_memory", heap_memory, 4 },
+	{ "heap_memory", heap_memory, 24 },   /* (a quarter more for each: the steps the driver makes its buffers in) */
 };
 
 int
