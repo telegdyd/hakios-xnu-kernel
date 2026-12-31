@@ -92,6 +92,7 @@ void hakios_gpu_sent_by(uint32_t fence, uint32_t who);
 void hakios_gpu_window_server(char * line, size_t size);
 void hakios_gpu_deadline_line(char * line, size_t size);
 void hakios_gpu_report(const char * why);
+bool hakios_gpu_watched(void);
 void hakios_gpu_ib(uint64_t ib[2]);
 static void gpuSayWhose(void);
 bool hakios_gpu_recover(void);
@@ -491,13 +492,25 @@ gpuWait(uint32_t fence, uint64_t milliseconds)
 	 * the core's own. Without that -- or if it does not work -- nothing is waited for again in
 	 * this run: a GPU that may yet write memory of ours is given nothing more. Either way this
 	 * wait has failed, and says so: the submission did not finish.
+	 * Not on a GPU whose power worker looks for hangs (hakios_gpu_watched()): it tells a core that
+	 * has stopped from one with much to do, and a program's patience does not.
 	 */
-	if (milliseconds >= 1000 && !gGPUReported) {
+	if (milliseconds >= 1000 && !gGPUReported && !hakios_gpu_watched()) {
 		hakios_gpu_report("no answer");
 		gpuSayWhose();
 		gGPUReported = !hakios_gpu_recover();
 	}
 	return false;
+}
+
+/*
+ * How long the kernel waits for a submission's end when it cannot go on without it: a second on a GPU that only such a
+ * wait finds stopped; as long as it takes, a minute at most, where every submission ends (hakios_gpu_watched()).
+ */
+static uint64_t
+gpuEndMs(void)
+{
+	return hakios_gpu_watched() ? 60000 : 1000;
 }
 
 /*
@@ -2161,7 +2174,7 @@ HakiosGPUUserClient::freeBuffer(struct gpu_buffer * slot)
 		}
 	}
 	if (busy && fLeftCount == fLeftRoom) {
-		busy = !gpuWait(b->fence, 1000);        /* (nowhere to keep it: this one is waited for) */
+		busy = !gpuWait(b->fence, gpuEndMs());  /* (nowhere to keep it: this one is waited for) */
 	}
 	if (busy && fLeftCount < fLeftRoom) {
 		struct gpu_left * left = &fLeft[fLeftCount++];
@@ -2288,7 +2301,7 @@ HakiosGPUUserClient::clientClose(void)
 		 * it was waited for here, and then said to be a GPU that had stopped answering, reset or given up for the run)
 		 */
 		if (hakios_gpu_ready() && fLastFence != 0) {
-			gpuWait(fLastFence, 1000);
+			gpuWait(fLastFence, gpuEndMs());
 		}
 		giveBack();
 		if (fLeftCount != 0) {

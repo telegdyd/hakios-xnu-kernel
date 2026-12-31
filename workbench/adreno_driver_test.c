@@ -122,10 +122,13 @@ hakios_test_wr(vm_offset_t address, uint32_t value)
 
 /* ---- what the driver has of the kernel and the rest of the system --------------------------------------- */
 
-vm_offset_t ml_io_map(vm_offset_t phys, vm_size_t size __unused) { return phys; }
+static unsigned io_maps;
+vm_offset_t ml_io_map(vm_offset_t phys, vm_size_t size __unused) { io_maps++; return phys; }
 vm_offset_t ml_io_map_wcomb(vm_offset_t phys, vm_size_t size __unused) { return phys; }
 boolean_t ml_set_interrupts_enabled(boolean_t e) { (void)e; return FALSE; }
 uint64_t kvtophys(vm_offset_t va) { return va; }
+void flush_dcache64(addr64_t address __unused, unsigned count __unused, int phys __unused) {}
+void bcopy_phys(addr64_t from, addr64_t to, vm_size_t count) { memcpy((void *)(uintptr_t)to, (const void *)(uintptr_t)from, count); }
 void loader_return(void) {}
 void MiniIOMobileFramebufferShow(const uint8_t *pixels __unused, uint32_t width __unused, uint32_t height __unused,
     uint32_t row_bytes __unused) {}
@@ -600,22 +603,61 @@ a730_submission(void)
 	CHECK(bv != 0 && bv < wait && wait < br, "BV fence, BR wait and final BR IRQ were emitted in order");
 }
 
-/* The worker's hang rule: 2 s with something outstanding and the fence word not moving; any fence written starts again */
+/* The worker's hang rule: something outstanding, and 2 s with neither a fence written nor the command processor further on */
 static void
 a730_hang_due(void)
 {
-	uint32_t seen = 0;
-	uint64_t since = 0, s = 1000000000ull;
+	struct adreno_hang h = { 0 };
+	const uint64_t s = 1000000000ull;
 
-	CHECK(!adreno_hang_due(10, 10, 1 * s, &seen, &since) && since == 0, "nothing outstanding: no hang");
-	CHECK(!adreno_hang_due(10, 12, 2 * s, &seen, &since) && seen == 10 && since == 2 * s, "outstanding: the clock starts");
-	CHECK(!adreno_hang_due(10, 12, 3 * s, &seen, &since), "1 s on: not yet");
-	CHECK(!adreno_hang_due(11, 12, 3 * s + 1, &seen, &since) && since == 3 * s + 1, "a fence written: the clock starts again");
-	CHECK(!adreno_hang_due(11, 13, 5 * s, &seen, &since), "a new submission is not progress; 2 s less 1 ns is not yet");
-	CHECK(adreno_hang_due(11, 13, 5 * s + 1, &seen, &since), "2 s without a fence: a hang");
-	CHECK(!adreno_hang_due(13, 13, 6 * s, &seen, &since) && since == 0, "all done: the clock stops");
-	CHECK(!adreno_hang_due(0xfffffffeu, 1, 7 * s, &seen, &since) && since == 7 * s, "across the fence's wrap: outstanding");
-	CHECK(!adreno_hang_due(1, 1, 8 * s, &seen, &since) && since == 0, "and done");
+	CHECK(!adreno_hang_due(10, 10, 0, 1 * s, &h) && h.since == 0, "nothing outstanding: no hang");
+	CHECK(!adreno_hang_due(10, 12, 0, 2 * s, &h) && h.seen == 10 && h.since == 2 * s, "outstanding: the clock starts");
+	CHECK(!adreno_hang_due(10, 12, 0, 3 * s, &h), "1 s on: not yet");
+	CHECK(!adreno_hang_due(11, 12, 0, 3 * s + 1, &h) && h.since == 3 * s + 1, "a fence written: the clock starts again");
+	CHECK(!adreno_hang_due(11, 13, 0, 5 * s, &h), "a new submission is not progress; 2 s less 1 ns is not yet");
+	CHECK(adreno_hang_due(11, 13, 0, 5 * s + 1, &h), "2 s without a fence: a hang");
+	CHECK(!adreno_hang_due(13, 13, 0, 6 * s, &h) && h.since == 0, "all done: the clock stops");
+	CHECK(!adreno_hang_due(0xfffffffeu, 1, 0, 7 * s, &h) && h.since == 7 * s, "across the fence's wrap: outstanding");
+	CHECK(!adreno_hang_due(1, 1, 0, 8 * s, &h) && h.since == 0, "and done");
+
+	/* a core that stands: looked at from half a second on, always in the same place */
+	CHECK(!adreno_hang_due(1, 2, 0, 10 * s, &h), "given");
+	CHECK(!adreno_hang_due(1, 2, 77, 10 * s + s / 2, &h) && h.since == 10 * s, "the first look is no progress");
+	CHECK(!adreno_hang_due(1, 2, 77, 12 * s - 1, &h), "the same place, 2 s less 1 ns");
+	CHECK(adreno_hang_due(1, 2, 77, 12 * s, &h), "2 s in one place: a hang");
+	CHECK(adreno_hang_due(1, 2, 0, 12 * s, &h), "and one that cannot be looked at any more is no better");
+
+	/* one that works through thousands of dispatches: no hang while it goes on, and 10 s at most */
+	h.since = 0;
+	CHECK(!adreno_hang_due(2, 3, 0, 20 * s, &h), "given");
+	for (uint64_t i = 1; i < 40; i++) {
+		CHECK(!adreno_hang_due(2, 3, 100 + i, 20 * s + i * s / 4, &h), "%u/4 s on, and further each time", (unsigned)i);
+	}
+	CHECK(adreno_hang_due(2, 3, 200, 30 * s, &h), "10 s of one submission end it");
+	CHECK(!adreno_hang_due(3, 4, 200, 30 * s, &h) && h.began == 30 * s, "the next has its own 10 s");
+}
+
+/* A look at a program's memory for the report of a hang: copied, a page at a time, with no mapping made of it */
+static void
+hang_dump_maps_nothing(void)
+{
+	static uint32_t pages[2][1024] __attribute__((aligned(4096)));
+	bool mapped = false;
+
+	phone();
+	for (unsigned i = 0; i < 1024; i++) {
+		pages[0][i] = 0x1000 + i;
+		pages[1][i] = 0x2000 + i;
+	}
+	CHECK(space_map(&core_space, 0x20000000, (uint64_t)(uintptr_t)pages[0], PTE_CORE) &&
+	    space_map(&core_space, 0x20001000, (uint64_t)(uintptr_t)pages[1], PTE_CORE), "two pages of a program's");
+	const unsigned before = io_maps;
+	CHECK(gpu_peek(0x20000000, &mapped) == 0x1000 && mapped, "the first word");
+	CHECK(gpu_peek(0x20000ffc, &mapped) == 0x13ff && mapped, "the last of the page");
+	CHECK(gpu_peek(0x20001008, &mapped) == 0x2002 && mapped, "one of the next");
+	CHECK(gpu_peek(0x20002000, &mapped) == ~0u && !mapped, "nothing where nothing is mapped");
+	CHECK(gpu_peek(0x20000004, NULL) == 0x1001, "and back");
+	CHECK(io_maps == before, "no mapping of the kernel's is left of it (%u made)", io_maps - before);
 }
 
 /*
@@ -1012,6 +1054,7 @@ main(int argc, char **argv)
 		{ "stop_with_cx_not_ours", stop_with_cx_not_ours }, { "short_answer", short_answer }, { "error_text", error_text },
 		{ "zap_header_short", zap_header_short }, { "display_probe_bounded", display_probe_bounded },
 		{ "a730_submission", a730_submission }, { "a730_hang_due", a730_hang_due },
+		{ "hang_dump_maps_nothing", hang_dump_maps_nothing },
 		{ "a730_forced_suspend", a730_forced_suspend }, { "a730_irq_wakeup", a730_irq_wakeup },
 		{ "a730_slumber_after_fault", a730_slumber_after_fault }, { "a730_slumber_by_force", a730_slumber_by_force },
 		{ "a730_slumber_given_up", a730_slumber_given_up }, { "bigger_entries", bigger_entries }, { "read_ahead", read_ahead },

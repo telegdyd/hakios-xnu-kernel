@@ -94,6 +94,7 @@
  * vendor kernel agrees on every offset used here, and is the only source for the frequency counter.
  */
 #include <sys/sysctl.h>
+#include <arm/caches_internal.h>
 #include <kern/clock.h>
 #include <kern/locks.h>
 #include <kern/sched_prim.h>
@@ -4362,7 +4363,7 @@ hakios_adreno_quiesce(void)
  * such a submission is only reported, and the GPU stays stopped. On the A730 (gen7) it is on
  * unless gpu_recover=0, and is the whole block powered down and up again, as Linux does it for
  * a GMU of its own (gpu_recover_a730()); the power worker also looks for a core that has stopped
- * when nobody waits for it (gpu_hangcheck(): 2 s without a fence, KGSL's drawobj timeout).
+ * when nobody waits for it (gpu_hangcheck(): 2 s without progress).
  */
 #define GPU_CHIP_ID             (gpu_profile ? (uint64_t)gpu_profile->chip_id : 0x06030500ull)
 #define GPU_ADDRESSES_START     0x20000000ull   /* above everything the steps use; below 4 GB, as Linux keeps them */
@@ -4410,9 +4411,16 @@ static uint32_t gpu_hangchecks;         /* of them, started by gpu_hangcheck() (
 static uint32_t gpu_faults;             /* looks that found the 3D core refused an address (gpu_fault_look()) */
 #define GPU_FAULTS_SAID         32              /* the first of them said in the log; the rest counted */
 static bool gpu_lost;                   /* a recovery did not work: nothing more is taken */
-static uint32_t gpu_hang_seen;          /* gpu_hangcheck(): the fence word last seen, and since when (0: nothing outstanding) */
-static uint64_t gpu_hang_since;
-#define GPU_HANG_NS             2000000000ull
+struct adreno_hang {                    /* gpu_hangcheck()'s: what was last seen of the oldest submission outstanding */
+	uint32_t seen;                  /* the fence word */
+	uint64_t place;                 /* where in its commands the command processor was (0: not looked at yet) */
+	uint64_t since;                 /* ... and since when neither has moved (0: nothing outstanding) */
+	uint64_t began;                 /* since when that submission has been the oldest */
+};
+static struct adreno_hang gpu_hang;
+#define GPU_HANG_NS             2000000000ull   /* no progress for so long */
+#define GPU_HANG_LONGEST_NS     10000000000ull  /* one submission for so long, whatever its progress: nobody else draws meanwhile */
+#define GPU_HANG_LOOK_NS        500000000ull    /* one outstanding for so long is looked at closer (registers are read) */
 uint32_t gpu_log;                       /* boot-arg gpu_log=1: a line for every submission and the time the core spent on it */
 extern void hakios_tl(const char *format, ...) __printflike(1, 2);
 static struct {
@@ -5492,19 +5500,25 @@ space_phys(struct gpu_space *space, uint64_t address)
 	return entry & 1 ? (entry & PTE_ADDRESS) | (address & 0xfff) : 0;
 }
 
-/* A word of the GPU's memory as the GPU sees it (~0 with nothing there). */
+/*
+ * A word of the GPU's memory as the GPU sees it (~0 with nothing there), from a copy of its page. A copy, and no mapping
+ * of ours: the page is a program's, and ml_io_map's mappings are for good. One left behind here was a kernel panic
+ * (pmap_assert_free) as soon as the program gave the buffer back or ended, seconds after a hang the GPU had recovered from.
+ */
 static struct {
 	uint64_t page;          /* the GPU's */
-	vm_offset_t at;         /* ours, uncached */
-} gpu_peek_map;
+	bool valid;
+} gpu_peeked;
+static uint32_t gpu_peeked_words[1024] __attribute__((aligned(4096)));
+extern void bcopy_phys(addr64_t from, addr64_t to, vm_size_t bytes);    /* (osfmk/arm/misc_protos.h, which bsd/ does not see) */
 
 static uint32_t
 gpu_peek(uint64_t address, bool *mapped)
 {
 	uint64_t phys;
 
-	if ((address & ~0xfffull) != gpu_peek_map.page || gpu_peek_map.at == 0) {
-		gpu_peek_map.at = 0;    /* (ml_io_map's mappings are for good: unmapped, the kernel panics; a dump maps a few pages) */
+	if ((address & ~0xfffull) != gpu_peeked.page || !gpu_peeked.valid) {
+		gpu_peeked.valid = false;
 		phys = space_phys(&core_space, address & ~0xfffull);
 		if (phys == 0) {
 			if (mapped != NULL) {
@@ -5512,13 +5526,15 @@ gpu_peek(uint64_t address, bool *mapped)
 			}
 			return ~0u;
 		}
-		gpu_peek_map.page = address & ~0xfffull;
-		gpu_peek_map.at = ml_io_map(phys, 4096);
+		flush_dcache64(phys, 4096, TRUE);       /* (what the GPU wrote, not what a cache holds of the page) */
+		bcopy_phys(phys, kvtophys((vm_offset_t)gpu_peeked_words), 4096);
+		gpu_peeked.page = address & ~0xfffull;
+		gpu_peeked.valid = true;
 	}
 	if (mapped != NULL) {
 		*mapped = true;
 	}
-	return *(volatile uint32_t *)(gpu_peek_map.at + (address & 0xffc));
+	return gpu_peeked_words[(address & 0xffc) / 4];
 }
 
 /*
@@ -5542,6 +5558,7 @@ gpu_ib_dump(uint64_t base, uint32_t rem, const char *which)
 	uint32_t at = rd(gpu.base + CP_RB_RPTR) % RING_WORDS, size = 0, pos, off, lines = 0;
 	bool mapped;
 
+	gpu_peeked.valid = false;       /* (the page of the last dump may be another program's by now) */
 	for (uint32_t n = 0; n < RING_WORDS; n++) {
 		uint32_t i = (at + 2 * RING_WORDS - 1 - n) % RING_WORDS;
 
@@ -6754,7 +6771,7 @@ gpu_recover_a730(void)
 	thread_wakeup((event_t)&hakios_gpu_fence_event);
 	gpu_given_up += (uint32_t)(gpu_fence - done);
 	gpu_timed = gpu_fence;
-	gpu_hang_since = 0;
+	gpu_hang.since = 0;
 	gpu_recover_us = (dcvs_ns() - began) / 1000;
 	if (!off || !up) {
 		gpu_lost = true;
@@ -6770,35 +6787,84 @@ gpu_recover_a730(void)
 }
 
 /*
- * For the power worker: a submission outstanding and no fence written for GPU_HANG_NS (2 s, KGSL's drawobj timeout;
- * the longest frame seen on the phone is some 55 ms). `seen` and `since` are the worker's: the fence word last seen and
- * when it was first seen so (0: nothing outstanding). Pure, for the host test.
+ * For the power worker: work outstanding and no progress for GPU_HANG_NS. Progress is a fence written, or the command
+ * processor (PLACE, gpu_place(); 0: not looked at) further on in what it was given: it waits for a dispatch or a draw to
+ * end before it goes on to the next. By the fence alone, a submission of a program that computes in earnest was taken for a
+ * hang and thrown away at 2 s, however steadily it ran: Geekbench 7's fluid simulation hands over 2600 dispatches at once,
+ * some 3.6 s of a warm GPU. One submission gets GPU_HANG_LONGEST_NS at most. NOW is not 0. Pure, for the host test.
  */
 static bool
-adreno_hang_due(uint32_t done, uint32_t last, uint64_t now, uint32_t *seen, uint64_t *since)
+adreno_hang_due(uint32_t done, uint32_t last, uint64_t place, uint64_t now, struct adreno_hang *h)
 {
 	if ((int32_t)(done - last) >= 0) {
-		*since = 0;
+		h->since = 0;
 		return false;
 	}
-	if (*since == 0 || done != *seen) {
-		*seen = done;
-		*since = now;
+	if (h->since == 0 || done != h->seen) {
+		h->seen = done;
+		h->place = place;
+		h->since = h->began = now;
 		return false;
 	}
-	return now - *since >= GPU_HANG_NS;
+	if (place != 0 && place != h->place) {
+		if (h->place != 0) {
+			h->since = now;
+		}
+		h->place = place;
+	}
+	return now - h->since >= GPU_HANG_NS || now - h->began >= GPU_HANG_LONGEST_NS;
+}
+
+/* Where the command processor is: the ring, and both levels of command buffers, in one number (never 0; 0: the core is not up). */
+static uint64_t
+gpu_place(void)
+{
+	uint64_t place = 0xcbf29ce484222325ull;
+	uint32_t at[5];
+
+	if (ifpc_failed || !gpu_gx_get()) {
+		return 0;
+	}
+	at[0] = rd(gpu.base + CP_RB_RPTR);
+	at[1] = rd(gpu.base + CP_IB1_BASE);
+	at[2] = rd(gpu.base + CP_IB1_REM_SIZE);
+	at[3] = rd(gpu.base + CP_IB2_BASE);
+	at[4] = rd(gpu.base + CP_IB2_REM_SIZE);
+	gpu_gx_put();
+	for (unsigned i = 0; i < 5; i++) {
+		place = (place ^ at[i]) * 0x100000001b3ull;
+	}
+	return place != 0 ? place : 1;
 }
 
 static bool
 gpu_hangcheck(uint64_t now)
 {
 	volatile uint32_t *word = (volatile uint32_t *)(core_scratch.memory + GPU_FENCE_AT);
+	uint64_t place = 0;
 
 	if (!gpu_recover || gpu_lost || !adreno_gen7()) {
 		return false;
 	}
 	to_memory((vm_offset_t)word, 4);
-	return adreno_hang_due(*word, gpu_fence, now ? now : 1, &gpu_hang_seen, &gpu_hang_since);
+	now = now ? now : 1;
+	/* (a frame is done long before that, and costs no register read) */
+	if (gpu_hang.since != 0 && *word == gpu_hang.seen && now - gpu_hang.began >= GPU_HANG_LOOK_NS) {
+		place = gpu_place();
+	}
+	return adreno_hang_due(*word, gpu_fence, place, now, &gpu_hang);
+}
+
+/*
+ * Whether the power worker looks for hangs: then every submission ends, by itself or given up, and a wait that runs out
+ * has met work that goes on, not a core to be reset.
+ */
+bool hakios_gpu_watched(void);
+bool
+hakios_gpu_watched(void)
+{
+	return gpu_kept && gpu_recover && !gpu_lost && !slumber_failed && adreno_gen7() &&
+	    !__atomic_load_n(&power_quiescing, __ATOMIC_ACQUIRE);
 }
 
 /* The worker found the core stopped (or gpu-ifpc gave it up): reported, and recovered. False: the GPU is given up. */
@@ -6911,7 +6977,7 @@ hakios_gpu_power_start(void)
 	bool slumber = gpu_slumber_start();
 
 	if (gpu_kept && gpu_recover && adreno_gen7()) {
-		printf("adreno: gpu: hang recovery on: a submission without a fence for 2 s powers the A730 down and up again\n");
+		printf("adreno: gpu: hang recovery on: no progress for 2 s, or 10 s of one submission, powers the A730 down and up again\n");
 	}
 	return dcvs || slumber || (gpu_kept && gpu_recover && adreno_gen7());
 }
@@ -6960,7 +7026,7 @@ hakios_gpu_power_tick(void)
 	now = dcvs_ns();
 	(void)gpu_fault_look();
 	if (gpu_hangcheck(now)) {
-		return gpu_hang_found("no fence for 2 s") ? 50 : 0;
+		return gpu_hang_found(now - gpu_hang.since >= GPU_HANG_NS ? "no progress for 2 s" : "one submission for 10 s") ? 50 : 0;
 	}
 	if (slumber_on && gpu_irq_state != 2 && hakios_gpu_done(gpu_fence)) {
 		if (slumber_idle_ns == 0) {

@@ -25,7 +25,8 @@ CommandBuffer::CommandBuffer(std::shared_ptr<CommandQueue> queue)
 namespace {
 constexpr size_t kCommandBo = 64 * 1024;           // one command buffer's packets, at most (grown when needed)
 constexpr size_t kSpareStreams = 4;                 // command buffers' stream memory a queue keeps for the next ones
-constexpr int64_t kPatienceNs = 5000000000;        // a fence not passed in 5 s: the GPU is hung, the buffer is an error
+constexpr int64_t kPatienceNs = 5000000000;        // one wait for a fence
+constexpr int kPatienceTurns = 12;                 // ... so many of them, a minute: then the buffer is an error (CommandQueue::waiter)
 constexpr uint32_t kFillHead = 64;                 // words written by CP_MEM_WRITE before the copies double them
 // The most one CP_MEMCPY moves. On the phone (27 October) 125 000 words in one packet took 4.2 ms, and 4 Mi words (16 MB)
 // in one packet hung the GPU ("no answer" from the kernel's driver, and the system after it). Cut into packets of this
@@ -1631,7 +1632,13 @@ void CommandQueue::waiter(const std::shared_ptr<bool>& orphaned) {
         // (the queue held while this one is finished and put away: its handlers may let go of every other reference)
         std::shared_ptr<CommandQueue> self = cb->owner_;
         g.unlock();
-        int e = gpu_.wait(id_, cb->fence_, kPatienceNs);
+        // The kernel tells a GPU that hangs from one with much to do, and gives the first up itself (which FAULTS counts, and
+        // the fence passes): a wait that ran out is work that goes on, its own or another program's before it. A kernel
+        // that has given the GPU up for the run answers each of these at once.
+        int e = ETIMEDOUT;
+        for (int turn = 0; e == ETIMEDOUT && turn < kPatienceTurns && (turn == 0 || gpu_.faults() == cb->faultsAtCommit_); turn++) {
+            e = gpu_.wait(id_, cb->fence_, kPatienceNs);
+        }
         cb->completedAt_ = gpu_.transport().nowNs();
         if (cb->cuts_.empty()) {
             wholeDone_.store(cb->completedAt_, std::memory_order_release);
@@ -1648,10 +1655,10 @@ void CommandQueue::waiter(const std::shared_ptr<bool>& orphaned) {
                          std::to_string(cb->fence_) + ", its programs: " + cb->drawnNames();
             e = EIO;
         } else if (e == ETIMEDOUT) {
-            cb->error_ = givenUp ? "the GPU did not finish it in 5 s: it hung, and the kernel has reset it (reset " +
+            cb->error_ = givenUp ? "the GPU did not finish it: it hung, and the kernel has reset it (reset " +
                                        std::to_string(faults) + " of this run); submission " + std::to_string(cb->fence_) +
                                        ", its programs: " + cb->drawnNames()
-                                 : "the GPU did not finish it in 5 s and is not answering; without gpu_recover=1 the "
+                                 : "the GPU did not finish it in a minute, or is not answering; without gpu_recover=1 the "
                                    "kernel waits for nothing again in this run";
         } else if (e != 0) {
             cb->error_ = std::string("waiting for it failed: ") + strerror(e);

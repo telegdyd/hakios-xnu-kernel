@@ -26,6 +26,7 @@
 
 typedef uintptr_t vm_offset_t;
 typedef uintptr_t vm_size_t;
+typedef uint64_t addr64_t;
 typedef int kern_return_t;
 typedef int wait_result_t;
 typedef void *event_t;
