@@ -23,6 +23,10 @@
  *                               first purge that wanted a commit (the image then is a crash's: purge IMAGE goes on);
  *                               "allocate": the second file's runs on are made in one transaction, which nobody commits
  *                               in time
+ *   apfs-wtest full IMAGE FILES XATTRS  a phone's data volume nearly full and in pieces (one free run every 128 blocks, 7
+ *                               long at most, 2 % free in all), then FILES files of 1 MB and XATTRS attributes of 800 KB made
+ *                               on it, some of them removed and made again: each takes the longest runs there are, none
+ *                               makes the rest wait, and all reads back
  *   apfs-wtest repack IMAGE     every B-tree node of the image taken apart and put together again
  *                               (apfs_enode_load / apfs_enode_store), its checksum made anew, written back in place:
  *                               apfsck must find the image as sound as before
@@ -36,6 +40,7 @@
 #include <string.h>
 #include <unistd.h>
 #include <sys/stat.h>
+#include <time.h>
 #ifndef MIN
 #define MIN(a, b) ((a) < (b) ? (a) : (b))
 #endif
@@ -1523,6 +1528,193 @@ cmd_frees(const char *path, uint32_t files, uint32_t runs, const char *how)
 	return 0;
 }
 
+static double
+now_ms(void)
+{
+	struct timespec ts;
+
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (double)ts.tv_sec * 1e3 + (double)ts.tv_nsec / 1e6;
+}
+
+/* The longest free run of the container, bit by bit: nothing of the writer's own search in it */
+static uint64_t
+longest_free(void)
+{
+	uint32_t per = ((struct apfs_spaceman_phys *)(void *)kw.sm)->sm_chunks_per_cib;
+	uint64_t best = 0;
+
+	for (uint64_t c = 0; c < kw.chunk_count; c++) {
+		const struct apfs_chunk_info *ci =
+		    &((struct apfs_chunk_info_block *)(void *)kw.cib[c / per].data)->cib_chunk_info[c % per];
+		uint8_t read[BS], *bm = kw.chunk_bm[c] != NULL ? kw.chunk_bm[c]->data : read;
+		uint64_t run = 0;
+
+		if (bm == read) {
+			memset(read, 0, BS);
+			if (ci->ci_bitmap_addr != 0 && dev_read(NULL, (uint64_t)ci->ci_bitmap_addr * BS, read, BS) != 0) {
+				return ~0ULL;
+			}
+		}
+		for (uint64_t i = 0; i < ci->ci_block_count; i++) {
+			run = (bm[i / 8] >> (i % 8)) & 1 ? 0 : run + 1;
+			best = run > best ? run : best;
+		}
+	}
+	return best;
+}
+
+#define FULL_PARTS      64              /* files the volume is filled with, and as many that make the gaps */
+#define FULL_FILE       256             /* blocks of a file */
+#define FULL_XATTR      (800u * 1000)   /* bytes of an attribute */
+#define FULL_MS         50.0            /* the most any one operation may take (the search alone was seconds) */
+
+/* What a program does that writes a file: its blocks asked for as the cluster layer does, 128 KB and what is left of them */
+static int
+full_file(uint32_t n, uint64_t *id, uint64_t *pieces, double *most, uint32_t *passed_over)
+{
+	char name[40];
+	int err;
+
+	snprintf(name, sizeof(name), "full-%05u", n);
+	K(k_room());
+	K(apfs_fs_create(&kv, APFS_ROOT_DIR_INO_NUM, name, 0644, id));
+	K(apfs_fs_grow(&kv, *id, FULL_FILE * BS));
+	for (uint64_t b = 0, got; b < FULL_FILE; b += got, (*pieces)++) {
+		uint64_t want = MIN(32 - b % 32, FULL_FILE - b), p, left;
+		double t0, t;
+
+		K(k_room());
+		t0 = now_ms();
+		K(apfs_fs_map(&kv, *id, b, want, true, &p, &got));
+		t = now_ms() - t0;
+		*most = t > *most ? t : *most;
+		/* (less than asked for: then nothing longer is left. Not at every one, it takes long) */
+		if (got < want && *pieces % 16 == 0 && (left = longest_free()) > got && (*passed_over)++ == 0) {
+			fprintf(stderr, "full: %llu blocks wanted, %llu given, with a run of %llu free\n", (unsigned long long)want,
+			    (unsigned long long)got, (unsigned long long)left);
+		}
+	}
+	return 0;
+}
+
+static void
+full_bytes(uint8_t *data, uint32_t n)
+{
+	for (uint32_t i = 0; i < FULL_XATTR; i++) {
+		data[i] = (uint8_t)(i * 7 + i / 251 + n * 31);
+	}
+}
+
+static int
+cmd_full(const char *path, uint32_t files, uint32_t xattrs)
+{
+	static const uint8_t lens[16] = { 1, 1, 1, 1, 1, 1, 2, 2, 2, 3, 3, 3, 4, 5, 6, 7 };     /* (as the phone's were) */
+	uint8_t *data = malloc(FULL_XATTR), *back = malloc(FULL_XATTR);
+	uint64_t used[FULL_PARTS], gaps[FULL_PARTS], *id = calloc(files, sizeof(*id)), holder, pieces = 0, blocks, space;
+	double most = 0, most_x = 0, t0, file_ms = 0, xattr_ms = 0;
+	uint32_t passed_over = 0;
+	char name[40];
+	bool orphaned;
+	int err;
+
+	if (data == NULL || back == NULL || id == NULL || k_open(path) != 0) {
+		return 1;
+	}
+	/* the volume filled: files of what stays, and as many between their runs, which go */
+	rng = 1;
+	K(apfs_fs_create(&kv, APFS_ROOT_DIR_INO_NUM, "attributes", 0644, &holder));
+	space = apfs_w_space(&kw);
+	for (uint32_t f = 0; f < FULL_PARTS; f++) {
+		uint64_t at_used = 0, at_gaps = 0, p, got;
+
+		snprintf(name, sizeof(name), "used-%03u", f);
+		K(apfs_fs_create(&kv, APFS_ROOT_DIR_INO_NUM, name, 0644, &used[f]));
+		snprintf(name, sizeof(name), "gaps-%03u", f);
+		K(apfs_fs_create(&kv, APFS_ROOT_DIR_INO_NUM, name, 0644, &gaps[f]));
+		while (apfs_w_space(&kw) > space - (space - 40000) / FULL_PARTS * (f + 1)) {
+			K(apfs_fs_map(&kv, used[f], at_used, 80 + rnd() % 90, true, &p, &got));
+			at_used += got;
+			K(apfs_fs_map(&kv, gaps[f], at_gaps, lens[rnd() % 16], true, &p, &got));
+			at_gaps += got;
+		}
+		/* (what is left at the end) */
+		while (f == FULL_PARTS - 1 && apfs_w_space(&kw) > 4000) {
+			K(apfs_fs_map(&kv, used[f], at_used, 32768, true, &p, &got));
+			at_used += got;
+		}
+		K(k_commit());
+	}
+	for (uint32_t f = 0; f < FULL_PARTS; f++) {
+		snprintf(name, sizeof(name), "gaps-%03u", f);
+		K(k_room());
+		K(apfs_fs_remove(&kv, APFS_ROOT_DIR_INO_NUM, name, strlen(name), true, &orphaned));
+		K(k_purge(gaps[f]));
+	}
+	for (int k = 0; k < 12; k++) {
+		K(k_commit());
+	}
+	blocks = apfs_w_space(&kw);
+	printf("full: %llu of %llu blocks free, the longest run %llu\n", (unsigned long long)blocks,
+	    (unsigned long long)kw.block_count, (unsigned long long)longest_free());
+	/* files and attributes made; every other one removed, and made again in what came back */
+	for (int round = 0; round < 2; round++) {
+		for (uint32_t f = round; f < files; f += 1 + round) {
+			t0 = now_ms();
+			if (full_file(f, &id[f], &pieces, &most, &passed_over) != 0) {
+				return 1;
+			}
+			file_ms += now_ms() - t0;
+		}
+		for (uint32_t x = round; x < xattrs; x += 1 + round) {
+			double t;
+
+			snprintf(name, sizeof(name), "test.full-%u", x);
+			full_bytes(data, x + (uint32_t)round);
+			K(k_room());
+			t0 = now_ms();
+			K(apfs_fs_setxattr(&kv, holder, name, data, FULL_XATTR, 0));
+			t = now_ms() - t0;
+			xattr_ms += t;
+			most_x = t > most_x ? t : most_x;
+		}
+		K(k_commit());
+		if (round == 0) {
+			for (uint32_t f = 1; f < files; f += 2) {
+				snprintf(name, sizeof(name), "full-%05u", f);
+				K(k_room());
+				K(apfs_fs_remove(&kv, APFS_ROOT_DIR_INO_NUM, name, strlen(name), true, &orphaned));
+				K(k_purge(id[f]));
+			}
+			K(k_commit());
+			K(k_commit());
+		}
+	}
+	for (uint32_t x = 0; x < xattrs; x++) {
+		uint32_t len = 0;
+
+		snprintf(name, sizeof(name), "test.full-%u", x);
+		full_bytes(data, x + x % 2);
+		K(apfs_fs_getxattr(&kv, holder, name, back, FULL_XATTR, &len));
+		if (len != FULL_XATTR || memcmp(data, back, len) != 0) {
+			fprintf(stderr, "full: attribute %u does not read back\n", x);
+			return 1;
+		}
+	}
+	printf("full: %u files of 1 MB in %llu runs, %.1f ms each, the longest search %.1f ms; %u attributes of 800 KB, %.1f ms each, "
+	    "the longest %.1f ms; %d commits\n", files + files / 2, (unsigned long long)pieces, file_ms / (files + files / 2), most,
+	    xattrs + xattrs / 2, xattr_ms / (xattrs + xattrs / 2), most_x, kcommits);
+	apfs_wvol_close(&kv);
+	apfs_w_close(&kw);
+	close(fd_dev);
+	if (passed_over != 0 || most > FULL_MS || most_x > 4 * FULL_MS) {
+		fprintf(stderr, "full: longer runs passed over %u times; the longest search %.1f ms (%.0f at most), the longest attribute "
+		    "%.1f ms (%.0f): the rest of the system waits meanwhile\n", passed_over, most, FULL_MS, most_x, 4 * FULL_MS);
+		return 1;
+	}
+	return 0;
+}
+
 static int
 purge_cb(void *ctx, uint64_t id)
 {
@@ -1560,6 +1752,9 @@ main(int argc, char **argv)
 	}
 	if (argc >= 5 && strcmp(argv[1], "frees") == 0) {
 		return cmd_frees(argv[2], (uint32_t)atoi(argv[3]), (uint32_t)atoi(argv[4]), argc > 5 ? argv[5] : "");
+	}
+	if (argc >= 5 && strcmp(argv[1], "full") == 0) {
+		return cmd_full(argv[2], (uint32_t)atoi(argv[3]), (uint32_t)atoi(argv[4]));
 	}
 	if (argc >= 5 && strcmp(argv[1], "ops2") == 0) {
 		return cmd_ops2(argv[2], atoi(argv[3]), (uint32_t)atoi(argv[4]), argc > 5 ? atoi(argv[5]) : 10);

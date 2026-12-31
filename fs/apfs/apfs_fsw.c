@@ -1048,11 +1048,7 @@ stream_fill(struct apfs_wvol *v, struct stream *s, uint64_t lblk, uint64_t want,
 	}
 	hs = h.logical / bs;
 	he = (h.logical + h.length) / bs;
-	n = MIN(want, he - lblk);
-	while ((err = apfs_w_alloc_run(v->w, n, &p)) == ENOSPC && n > 1) {
-		n = (n + 1) / 2;
-	}
-	if (err != 0) {
+	if ((err = apfs_w_alloc_run(v->w, MIN(want, he - lblk), &p, &n)) != 0) {
 		return err;
 	}
 	/* the hole's record goes; what is left of it before and after, and the blocks, take its place */
@@ -1090,13 +1086,11 @@ stream_append(struct apfs_wvol *v, struct stream *s, uint64_t count)
 	uint32_t bs = v->w->bs;
 
 	while (count > 0) {
-		uint64_t n = count, p, at = s->ds->alloced_size / bs;
+		uint64_t n, p, at = s->ds->alloced_size / bs;
 		int err;
 
-		while ((err = apfs_w_alloc_run(v->w, n, &p)) == ENOSPC && n > 1) {
-			n = (n + 1) / 2;
-		}
-		if (err != 0 || (err = ext_put(v, s->id, at * bs, n * bs, p)) != 0 || (err = ref_put(v, p, n, s->id)) != 0) {
+		if ((err = apfs_w_alloc_run(v->w, count, &p, &n)) != 0 || (err = ext_put(v, s->id, at * bs, n * bs, p)) != 0 ||
+		    (err = ref_put(v, p, n, s->id)) != 0) {
 			return err;
 		}
 		s->ds->alloced_size += n * bs;

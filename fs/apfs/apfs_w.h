@@ -37,6 +37,7 @@
 #include "apfs_format.h"
 
 #define APFS_W_HASH     1024            /* buckets of the transaction's block table (a power of two) */
+#define APFS_W_RUN_ANY  0xffffffffu     /* a chunk whose longest free run is not known */
 
 /* A block the transaction has: read, or made, and changed (dirty: written at the commit) */
 struct apfs_wblk {
@@ -102,6 +103,12 @@ struct apfs_w {
 	uint32_t          cib_count;
 	struct apfs_wblk **chunk_bm;    /* chunk i's bitmap, once read (or NULL) */
 	uint64_t          chunk_count;
+	/*
+	 * Chunk i's longest run of free blocks: at most this (APFS_W_RUN_ANY: not known yet). An allocation leaves it as it
+	 * is, blocks given back make it longer where they make a longer run, and a search that finds less says how long it
+	 * really is: a chunk is not looked through again for what it does not have.
+	 */
+	uint32_t         *chunk_run;
 	/* the blocks of the transaction */
 	struct apfs_wblk *hash[APFS_W_HASH];
 	struct apfs_wblk *blocks;               /* the one used last; the list goes on to the least lately used */
@@ -127,6 +134,8 @@ struct apfs_w {
 	uint32_t          room[2];              /* the records each free queue's tree may hold at a commit (fq_rooms) */
 	uint32_t          moves;                /* records the commit will add to the internal pool's queue: see move_cost */
 	uint32_t          most[2];              /* the most records a commit has had in each queue, for the counts */
+	uint64_t          runs, runs_short;     /* runs allocated since the opening, and of them shorter than asked for */
+	uint64_t          looks;                /* chunk bitmaps looked through for them */
 	int64_t          *account;              /* when set: blocks allocated added to it, blocks freed taken off (a volume's) */
 	const char       *why;                  /* the last error's reason */
 };
@@ -141,8 +150,11 @@ int apfs_w_read(struct apfs_w *w, uint64_t addr, uint8_t **out);
 /* A block allocated for metadata or data: its address, and a zeroed buffer marked to be written */
 int apfs_w_alloc(struct apfs_w *w, uint64_t *addr, uint8_t **out);
 
-/* COUNT contiguous blocks allocated (file data): the first's address; nothing is buffered for them */
-int apfs_w_alloc_run(struct apfs_w *w, uint64_t count, uint64_t *addr);
+/*
+ * Contiguous blocks allocated (file data): *GOT of them from *ADDR on; nothing is buffered for them. COUNT of them, the
+ * first such run after the last allocation; where no run is that long, the longest there is. ENOSPC: not one block.
+ */
+int apfs_w_alloc_run(struct apfs_w *w, uint64_t count, uint64_t *addr, uint64_t *got);
 
 /* Blocks ADDR..ADDR+COUNT-1 freed: into the main free queue, back in the bitmaps from the next transaction on */
 int apfs_w_free(struct apfs_w *w, uint64_t addr, uint64_t count);

@@ -107,6 +107,7 @@ grow(struct apfs_w *w, uint64_t blocks)
 	uint64_t pool_was = sm->sm_ip_block_count, base_was = (uint64_t)sm->sm_ip_base, pool = 3 * (chunks + cibs), base = chunks_was * bpc;
 	struct apfs_wcib *cib;
 	struct apfs_wblk **bms;
+	uint32_t *runs;
 	int err;
 
 	if (blocks <= was || base + pool > blocks || pool > bpc) {
@@ -137,7 +138,8 @@ grow(struct apfs_w *w, uint64_t blocks)
 	}
 	cib = apfs_alloc(cibs * sizeof(*cib));
 	bms = apfs_alloc(chunks * sizeof(*bms));
-	if (cib == NULL || bms == NULL) {
+	runs = apfs_alloc(chunks * sizeof(*runs));
+	if (cib == NULL || bms == NULL || runs == NULL) {
 		return ENOMEM;
 	}
 	memcpy(cib, w->cib, cibs_was * sizeof(*cib));
@@ -149,8 +151,13 @@ grow(struct apfs_w *w, uint64_t blocks)
 	}
 	apfs_free(w->cib, cibs_was * sizeof(*cib));
 	apfs_free(w->chunk_bm, chunks_was * sizeof(*bms));
+	apfs_free(w->chunk_run, chunks_was * sizeof(*runs));
+	for (uint64_t c = 0; c < chunks; c++) {
+		runs[c] = APFS_W_RUN_ANY;
+	}
 	w->cib = cib;
 	w->chunk_bm = bms;
+	w->chunk_run = runs;
 	w->cib_count = cibs;
 	w->chunk_count = chunks;
 	w->block_count = blocks;

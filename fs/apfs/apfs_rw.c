@@ -3147,6 +3147,9 @@ apfs_rw_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused i
 		    rm->rm_w.most[APFS_SFQ_MAIN], rm->rm_w.room[APFS_SFQ_MAIN], rm->rm_w.moves,
 		    (unsigned long long)apfs_w_held(&rm->rm_w));
 		used += (size_t)snprintf(buf + used, 8192 - used,
+		    "  runs of blocks allocated %llu, shorter than asked for %llu, chunks looked through for them %llu\n",
+		    (unsigned long long)rm->rm_w.runs, (unsigned long long)rm->rm_w.runs_short, (unsigned long long)rm->rm_w.looks);
+		used += (size_t)snprintf(buf + used, 8192 - used,
 		    "  us/count: device reads %llu/%llu, writes %llu/%llu, flushes %llu/%llu; make %llu/%llu, vnode_create %llu/%llu, "
 		    "remove %llu/%llu, purge %llu, blockmap %llu/%llu, a write's metadata %llu/%llu, cluster_write %llu, "
 		    "push at close %llu/%llu, the lock waited %llu/%llu (shared %llu/%llu), strategy %llu/%llu\n",

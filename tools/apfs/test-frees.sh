@@ -4,6 +4,8 @@
 # works as the kernel does (deferred commits, by apfs_rw.c's rule); apfsck finds the volume sound after each.
 #   - a phone's data volume (13300219 blocks, 406 chunks: the internal pool's queue has 3 nodes, and a commit that changes
 #     every chunk's bitmap would need 4), its blocks freed all over it, and allocated all over it
+#   - the same volume nearly full and its free blocks in short runs: files and attributes made on it get the longest runs
+#     there are, and none is searched for so long that the rest of the system waits (phone-full)
 #   - small volumes (the main queue has 15 nodes), one file of more runs than that queue holds: removed, cut, and removed
 #     with the power going in the middle
 # usage: tools/apfs/test-frees.sh DIR_WITH_APFSPROGS [WORK]      (sparse images; under a minute)
@@ -24,7 +26,8 @@ one() {
 	rm -f "$i"
 	truncate -s $((blocks * 4096)) "$i"
 	"$PROGS/mkapfs/mkapfs" -s -L Data "$i" > /dev/null
-	"$W/apfs-wtest" frees "$i" "$files" "$runs" "$how" > "$i.log" 2>&1 || { echo "FAIL $name: $(tail -1 "$i.log")"; return 1; }
+	if [ "$how" = full ]; then set -- full "$i" "$files" "$runs"; else set -- frees "$i" "$files" "$runs" "$how"; fi
+	"$W/apfs-wtest" "$@" > "$i.log" 2>&1 || { echo "FAIL $name: $(tail -1 "$i.log")"; return 1; }
 	sound "$i" > "$i.fsck" 2>&1 || { echo "FAIL $name: apfsck: $(tail -1 "$i.fsck")"; return 1; }
 	[ ! -s "$i.fsck" ] || { echo "FAIL $name: apfsck: $(tail -1 "$i.fsck")"; return 1; }
 	if [ "$how" = stop ]; then
@@ -59,6 +62,7 @@ jobs=()        # (jobs -p leaves out one that has ended already)
 one phone-frees 13300219 4 406 & jobs+=($!)
 one phone-frees-many 13300219 3 4000 & jobs+=($!)
 one phone-allocates 13300219 4 406 allocate & jobs+=($!)
+one phone-full 13300219 24 8 full & jobs+=($!)
 one small-purge 65536 1 6000 & jobs+=($!)
 one small-truncate 65536 1 6000 truncate & jobs+=($!)
 one small-stop 65536 1 6000 stop & jobs+=($!)

@@ -524,6 +524,52 @@ bit_set(uint8_t *bm, uint64_t i, bool on)
 	}
 }
 
+/* 64 bits of bitmap BM, those from bit I (a multiple of 64) on: bit I the lowest (as the bytes lie: little-endian) */
+static inline uint64_t
+bm_word(const uint8_t *bm, uint64_t i)
+{
+	uint64_t word;
+
+	memcpy(&word, bm + i / 8, 8);
+	return word;
+}
+
+/* In bitmap BM of BLOCKS bits, how many from bit AT on are set (SET) or clear, one after another */
+static uint64_t
+bm_run(const uint8_t *bm, uint64_t blocks, uint64_t at, bool set)
+{
+	uint64_t i = at;
+
+	while (i < blocks) {
+		uint64_t word = (bm_word(bm, i & ~63ULL) ^ (set ? ~0ULL : 0)) >> (i & 63);
+
+		if (word != 0) {
+			i += (uint64_t)__builtin_ctzll(word);
+			break;
+		}
+		i += 64 - (i & 63);
+	}
+	return i < blocks ? i - at : at < blocks ? blocks - at : 0;
+}
+
+/* ...and how many right before bit AT are clear */
+static uint64_t
+bm_clear_before(const uint8_t *bm, uint64_t at)
+{
+	uint64_t i = at;
+
+	while (i > 0) {
+		uint64_t last = i - 1, word = bm_word(bm, last & ~63ULL) << (63 - (last & 63));
+
+		if (word != 0) {
+			i -= (uint64_t)__builtin_clzll(word);
+			break;
+		}
+		i -= (last & 63) + 1;
+	}
+	return at - i;
+}
+
 /*
  * What a change of chunk CHUNK adds to the internal pool's queue at the commit: a record for the old block of its bitmap
  * (if it has one yet) and one for that of its chunk-info block, unless they are changed already.
@@ -557,35 +603,45 @@ moves_all_fit(const struct apfs_w *w)
 	return w->chunk_count + w->cib_count <= w->room[APFS_SFQ_IP];
 }
 
-/* Blocks ADDR..+COUNT marked used (ON) or free in the main device's bitmaps, the counts kept */
+/* Blocks ADDR..+COUNT marked used (ON) or free in the main device's bitmaps, the counts and the longest runs kept */
 static int
 mark_main(struct apfs_w *w, uint64_t addr, uint64_t count, bool on)
 {
 	uint32_t bpc = SM(w)->sm_blocks_per_chunk;
 
-	for (uint64_t a = addr; a < addr + count; a++) {
-		uint64_t chunk = a / bpc;
+	while (count != 0) {
+		uint64_t chunk = addr / bpc, at = addr % bpc, n = MIN(count, bpc - at);
 		struct apfs_wcib *cib;
 		struct apfs_chunk_info *ci = chunk_info(w, chunk, &cib);
 		struct apfs_wblk *bm;
 		int err;
 
-		if (ci == NULL) {
+		if (ci == NULL || at + n > ci->ci_block_count) {
 			return fail(w, EIO, "a block past the chunks");
 		}
 		if ((err = chunk_bitmap(w, chunk, &bm)) != 0) {
 			return err;
 		}
-		if (bit_get(bm->data, a % bpc) == on) {
+		if (bm_run(bm->data, at + n, at, !on) != n) {
 			return fail(w, EIO, on ? "a block allocated twice" : "a block freed twice");
 		}
-		bit_set(bm->data, a % bpc, on);
+		for (uint64_t i = at; i < at + n; i++) {
+			bit_set(bm->data, i, on);
+		}
+		if (!on) {
+			/* (the run they are in now, with what was free on both sides) */
+			uint64_t run = bm_clear_before(bm->data, at) + bm_run(bm->data, ci->ci_block_count, at, false);
+
+			w->chunk_run[chunk] = MAX(w->chunk_run[chunk], (uint32_t)run);
+		}
 		w->moves += move_cost(w, chunk);
 		bm->dirty = true;
-		ci->ci_free_count += on ? -1 : 1;
+		ci->ci_free_count = on ? ci->ci_free_count - (uint32_t)n : ci->ci_free_count + (uint32_t)n;
 		ci->ci_xid = w->xid;
 		cib->dirty = true;
-		MAIN(w)->sm_free_count += on ? (uint64_t)-1 : 1;
+		MAIN(w)->sm_free_count = on ? MAIN(w)->sm_free_count - n : MAIN(w)->sm_free_count + n;
+		addr += n;
+		count -= n;
 	}
 	return 0;
 }
@@ -840,9 +896,13 @@ apfs_w_open(struct apfs_w *w, const struct apfs_dev *dev)
 		w->chunk_count = d->sm_chunk_count;
 		w->cib = apfs_alloc(w->cib_count * sizeof(*w->cib));
 		w->chunk_bm = apfs_alloc(w->chunk_count * sizeof(*w->chunk_bm));
-		if (w->cib == NULL || w->chunk_bm == NULL) {
+		w->chunk_run = apfs_alloc(w->chunk_count * sizeof(*w->chunk_run));
+		if (w->cib == NULL || w->chunk_bm == NULL || w->chunk_run == NULL) {
 			err = ENOMEM;
 			goto out;
+		}
+		for (uint64_t i = 0; i < w->chunk_count; i++) {
+			w->chunk_run[i] = APFS_W_RUN_ANY;
 		}
 		for (uint32_t c = 0; c < w->cib_count; c++) {
 			uint64_t *addr = sm64(w, d->sm_addr_offset + 8 * c);
@@ -890,6 +950,9 @@ apfs_w_close(struct apfs_w *w)
 		}
 		apfs_free(w->chunk_bm, w->chunk_count * sizeof(*w->chunk_bm));
 	}
+	if (w->chunk_run != NULL) {
+		apfs_free(w->chunk_run, w->chunk_count * sizeof(*w->chunk_run));
+	}
 	if (w->cib != NULL) {
 		for (uint32_t c = 0; c < w->cib_count; c++) {
 			if (w->cib[c].data != NULL) {
@@ -920,91 +983,122 @@ apfs_w_close(struct apfs_w *w)
 
 /* ---- allocation ---- */
 
-/* In chunk bitmap BM of BLOCKS bits, the first run of COUNT clear bits from FROM on, before TO; -1 if none */
-static int64_t
-bm_find_run(const uint8_t *bm, uint64_t blocks, uint64_t from, uint64_t to, uint64_t count)
+/*
+ * In chunk bitmap BM of BLOCKS bits, from FROM on: the first run of COUNT clear bits, else the longest there is. How long
+ * it is (0: no clear bit), and *AT where it begins.
+ */
+static uint64_t
+bm_find_run(const uint8_t *bm, uint64_t blocks, uint64_t from, uint64_t count, uint64_t *at)
 {
-	uint64_t run = 0, i = from;
+	uint64_t best = 0;
 
-	if (to > blocks) {
-		to = blocks;
-	}
-	while (i < to) {
-		if ((i & 63) == 0 && i + 64 <= to) {
-			uint64_t word;
+	for (uint64_t i = from; i < blocks;) {
+		uint64_t n = bm_run(bm, MIN(blocks, i + count), i, false);
 
-			memcpy(&word, bm + i / 8, 8);
-			if (word == ~0ULL) {
-				run = 0;
-				i += 64;
-				continue;
-			}
-			if (word == 0) {
-				if (run + 64 >= count) {
-					return (int64_t)(i + (count - run) - count);
-				}
-				run += 64;
-				i += 64;
-				continue;
+		if (n > best) {
+			best = n;
+			*at = i;
+			if (n >= count) {
+				break;
 			}
 		}
-		run = (bm[i / 8] >> (i % 8)) & 1 ? 0 : run + 1;
-		i++;
-		if (run == count) {
-			return (int64_t)(i - count);
-		}
+		i += n;
+		i += bm_run(bm, blocks, i, true);
 	}
-	return -1;
+	return best;
+}
+
+/* The most blocks a run in chunk CHUNK can have, by what is known without its bitmap; 0 if the commit has no room for it */
+static uint64_t
+chunk_most(struct apfs_w *w, uint64_t chunk)
+{
+	const struct apfs_chunk_info *ci = chunk_info(w, chunk, NULL);
+	uint64_t most = ci != NULL ? MIN(ci->ci_free_count, w->chunk_run[chunk]) : 0;
+
+	return most != 0 && move_fits(w, chunk) ? most : 0;
+}
+
+/* Chunk CHUNK looked through from its block FROM on for COUNT free ones in a row, as bm_find_run: *N of them from *ADDR on */
+static int
+chunk_look(struct apfs_w *w, uint64_t chunk, uint64_t from, uint64_t count, uint64_t *addr, uint64_t *n)
+{
+	const struct apfs_chunk_info *ci = chunk_info(w, chunk, NULL);
+	struct apfs_wblk *bm;
+	uint64_t at = 0;
+	int err;
+
+	if ((err = chunk_bitmap(w, chunk, &bm)) != 0) {
+		return err;
+	}
+	w->looks++;
+	*n = bm_find_run(bm->data, ci->ci_block_count, from, count, &at);
+	*addr = (uint64_t)ci->ci_addr + at;
+	if (from == 0 && *n < count) {
+		w->chunk_run[chunk] = (uint32_t)*n;     /* (all of it seen: that is its longest) */
+	}
+	return 0;
 }
 
 int
-apfs_w_alloc_run(struct apfs_w *w, uint64_t count, uint64_t *addr)
+apfs_w_alloc_run(struct apfs_w *w, uint64_t count, uint64_t *addr, uint64_t *got)
 {
-	uint32_t bpc = SM(w)->sm_blocks_per_chunk;
-	uint64_t first, start_off;
+	const uint32_t bpc = SM(w)->sm_blocks_per_chunk;
+	const uint64_t first = w->hint / bpc % (w->chunk_count ? w->chunk_count : 1);
+	uint64_t n = 0;
 	int err;
 
-	if (count == 0 || count > bpc) {
-		return fail(w, EINVAL, "a run of no blocks, or longer than a chunk");
+	if (count == 0) {
+		return fail(w, EINVAL, "a run of no blocks");
 	}
+	count = MIN(count, bpc);
 	/* from where the last one ended, round the chunks once (the first again, from its start, at the end) */
-	first = (w->hint / bpc) % (w->chunk_count ? w->chunk_count : 1);
-	start_off = w->hint % bpc;
-	for (uint64_t k = 0; k <= w->chunk_count; k++) {
+	for (uint64_t k = 0; k <= w->chunk_count && n < count; k++) {
 		uint64_t c = (first + k) % w->chunk_count;
-		struct apfs_chunk_info *ci = chunk_info(w, c, NULL);
-		struct apfs_wblk *bm;
-		uint64_t from = k == 0 ? start_off : 0, to = k == w->chunk_count ? start_off + count : ~0ULL;
-		int64_t at;
 
-		if (ci == NULL || ci->ci_free_count < count || !move_fits(w, c)) {
-			continue;       /* (the last: the commit could not hold it) */
-		}
-		if ((err = chunk_bitmap(w, c, &bm)) != 0) {
+		if (chunk_most(w, c) >= count && (err = chunk_look(w, c, k == 0 ? w->hint % bpc : 0, count, addr, &n)) != 0) {
 			return err;
 		}
-		if ((at = bm_find_run(bm->data, ci->ci_block_count, from, to, count)) < 0) {
-			continue;
-		}
-		*addr = (uint64_t)ci->ci_addr + (uint64_t)at;
-		if ((err = mark_main(w, *addr, count, true)) != 0) {
-			return err;
-		}
-		w->hint = *addr + count;
-		w->allocated += count;
-		if (w->account != NULL) {
-			*w->account += (int64_t)count;
-		}
-		return 0;
 	}
-	return fail(w, ENOSPC, "no free run of blocks that long");
+	/* no run is that long: the longest, where the longest can be -- until it is there (a look says how long it really is) */
+	for (uint64_t most = count; n < most;) {
+		uint64_t in = 0;
+
+		most = 0;
+		for (uint64_t k = 0; k < w->chunk_count; k++) {
+			uint64_t c = (first + k) % w->chunk_count, m = chunk_most(w, c);
+
+			if (m > most) {
+				most = m;
+				in = c;
+			}
+		}
+		if (most == 0) {
+			return fail(w, ENOSPC, "no free block, or none the commit has room for");
+		}
+		if ((err = chunk_look(w, in, 0, most, addr, &n)) != 0) {
+			return err;
+		}
+	}
+	if ((err = mark_main(w, *addr, n, true)) != 0) {
+		return err;
+	}
+	w->runs++;
+	w->runs_short += n < count;
+	w->hint = *addr + n;
+	w->allocated += n;
+	if (w->account != NULL) {
+		*w->account += (int64_t)n;
+	}
+	*got = n;
+	return 0;
 }
 
 int
 apfs_w_alloc(struct apfs_w *w, uint64_t *addr, uint8_t **out)
 {
 	struct apfs_wblk *b;
-	int err = apfs_w_alloc_run(w, 1, addr);
+	uint64_t got;
+	int err = apfs_w_alloc_run(w, 1, addr, &got);
 
 	if (err != 0) {
 		return err;
