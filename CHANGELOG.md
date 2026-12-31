@@ -263,6 +263,10 @@ tags yet, so the current work is one section.
   (`kern.hakios.gpu_coherent`); and the GPU's clock went to the middle speed at most for a computation, which now gets the
   whole of it when it is the app's in front. `graph_test`'s `conv_speed`, `pixels`, `totals`, `lent` and `lent_speed` are
   for these.
+- Writing to an APFS data volume that is nearly full and in pieces made everything else wait for it (`fs/apfs/apfs_w.c`):
+  for a run of free blocks as long as the write, the writer looked through all of the volume, halved the length and looked
+  through all of it again, with the volume's lock held. It keeps how long a run each part of the volume can have, and takes
+  the longest there is at once. `tools/apfs/test-frees.sh` has such a volume: 1 MB took 876 ms there and takes 7.
 - Orientation (`orientation_core.h`, `imu.c`): the zeros read before the chip's first sample were taken as gravity and
   every start said "face down" for most of a second (a stuck axis or free fall did the same); a phone held at about
   35 degrees flipped between face up and portrait many times a second (now a hold of about 4 degrees); and once the
