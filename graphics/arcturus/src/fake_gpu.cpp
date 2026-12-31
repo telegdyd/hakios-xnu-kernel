@@ -3785,7 +3785,7 @@ int FakeGpu::call(uint32_t request, void* data, size_t size) {
     case kGemNew: {
         if (size != sizeof(MsmGemNew)) return EINVAL;
         auto* n = static_cast<MsmGemNew*>(data);
-        if (n->size == 0 || n->size > (256ull << 20)) return EINVAL;
+        if (n->size == 0 || n->size > (1024ull << 20)) return EINVAL;
         Buffer b{nextIova_, std::vector<uint8_t>(n->size, uint8_t(dirtyNext_ != 0 ? 0xcd : 0))};
         if (dirtyNext_ != 0) dirtyNext_--;
         nextIova_ += (n->size + 0xffff) & ~0xffffull;

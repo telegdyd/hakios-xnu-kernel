@@ -4155,9 +4155,9 @@ hm_shared_cache_parent(const char *dir)
 	return tier2 ? MTLArgumentBuffersTier2 : MTLArgumentBuffersTier1;
 }
 
-/* Not measured: nothing has asked the kernel what one allocation may be. It only has to be non-zero for initLimits
- * to accept it; a buffer longer than the kernel gives is refused at -newBufferWithLength:options:, with the reason. */
-- (uint64_t)maxBufferLength { return 256ULL << 20; }
+/* the kernel's largest buffer (GPU_BUFFER_MAX, BoardGPU.cpp); a longer one is refused at -newBufferWithLength:options:,
+ * with the reason. */
+- (uint64_t)maxBufferLength { return 1024ULL << 20; }
 
 /* what a group has on this GPU, and all that a dispatch may ask for (kMaxSharedBytes, compute.hpp); an iPhone 11's too */
 - (NSUInteger)maxThreadgroupMemoryLength { return 32 * 1024; }

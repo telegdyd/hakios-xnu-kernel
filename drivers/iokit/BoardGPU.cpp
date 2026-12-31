@@ -278,7 +278,7 @@ struct hakios_worked {
 #define MSM_SUBMIT_BO_READ      0x0001          /* a submission's buffer flags: read by it ... */
 #define MSM_SUBMIT_BO_WRITE     0x0002          /* ... written by it */
 #define GPU_BUFFERS             8192            /* a client's, at most */
-#define GPU_BUFFER_MAX          (256u << 20)
+#define GPU_BUFFER_MAX          (1024u << 20)   /* (Metal's maxBufferLength; Geekbench 7's path tracer has its scene in one of 547 MB) */
 #define GPU_SUBMIT_CMDS         128
 #define GPU_IB_WORDS_MOST       0xfffffu        /* CP_INDIRECT_BUFFER's size field: 20 bits */
 

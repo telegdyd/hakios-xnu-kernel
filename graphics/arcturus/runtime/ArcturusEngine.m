@@ -74,7 +74,7 @@ deviceRegistryID(__unused id self, __unused SEL _cmd)
 static uint64_t
 deviceMaxBufferLength(__unused id self, __unused SEL _cmd)
 {
-	return 256ull << 20;
+	return 1024ull << 20;
 }
 
 /* the largest threadgroup: the Adreno 6xx's (a workgroup of 1024 invocations), as Apple's GPUs answer too */
