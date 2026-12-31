@@ -976,6 +976,7 @@ surfaceCreate(OSDictionary * props, MiniIOSurface * parent, IOReturn * error)
 		s->release();
 		return NULL;
 	}
+	const uint32_t exact = alloc;
 	if (parent != NULL) {
 		if (within + alloc > end) {
 			s->release();
@@ -1118,6 +1119,9 @@ surfaceCreate(OSDictionary * props, MiniIOSurface * parent, IOReturn * error)
 	}
 
 	info->allocSize = alloc;
+	/* (the size its maker asked for, which need not be whole pages: Vision takes a network's output of 64 bytes, made with no
+	 * more than that said of it, for one of 64 bytes and refused a page) */
+	s->saidSize = memoryRow || dictNumber(props, "IOSurfaceAllocSize", 0) == exact ? exact : alloc;
 	info->width = width;
 	info->height = height;
 	info->bytesPerRow = bpr;
@@ -2065,7 +2069,7 @@ IOSurfaceRootUserClient::returnSurface26(struct minisurf_client_ref * ref, bool 
 	put64(r, 0x08, address);
 	put64(r, 0x10, address + MINISURF_AUX_OFFSET);
 	put32(r, 0x18, i->sid);
-	put64(r, 0x20, i->allocSize);
+	put64(r, 0x20, s->saidSize);
 	put64(r, 0x28, i->width);
 	put64(r, 0x30, i->height);
 	put64(r, 0x38, i->bytesPerRow);

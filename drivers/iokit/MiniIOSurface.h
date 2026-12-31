@@ -168,6 +168,7 @@ public:
 	 */
 	volatile uint32_t               shownReading;
 	struct minisurf_result          info;           /* addresses not filled in */
+	uint32_t                        saidSize;       /* the size its users are told: allocSize, or without its rounding up */
 	struct minisurf_plane           planes[MINISURF_MAX_PLANES];
 	OSDictionary *                  values;
 	uint32_t                        useCount[2];
