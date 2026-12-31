@@ -4159,6 +4159,9 @@ hm_shared_cache_parent(const char *dir)
  * to accept it; a buffer longer than the kernel gives is refused at -newBufferWithLength:options:, with the reason. */
 - (uint64_t)maxBufferLength { return 256ULL << 20; }
 
+/* what a group has on this GPU, and all that a dispatch may ask for (kMaxSharedBytes, compute.hpp); an iPhone 11's too */
+- (NSUInteger)maxThreadgroupMemoryLength { return 32 * 1024; }
+
 /* profile 0's own maxVertexAmplificationCount is 1 */
 - (BOOL)supportsVertexAmplificationCount:(NSUInteger)count { return count <= 1; }
 
