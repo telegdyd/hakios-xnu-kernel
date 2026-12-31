@@ -250,8 +250,11 @@ tags yet, so the current work is one section.
   out of it -- they lie in the heap now; a submission that computed for more than 2 s was taken for a hang and thrown
   away -- a hang is 2 s without the command processor moving on, or 10 s of one submission; the report of a hang left a
   page of the program's mapped, and the kernel panicked when the program gave it back; a buffer could have 256 MB at most
-  and has 1 GB; and a command buffer that began with a fill or a copy ran it on both of the A7xx's command threads, the
-  one behind writing over what had come after. `graph_test`'s `heap_shared` and `heap_memory` are for the first and the last.
+  and has 1 GB; a command buffer that began with a fill or a copy ran it on both of the A7xx's command threads, the
+  one behind writing over what had come after; and what a program keeps after its work is done -- command buffers, and
+  heaps whose textures are gone -- held its memory, until the program's 4 GB of addresses were full: it goes back with the
+  work's end, a heap's a second later or as soon as there is none for something else. `graph_test`'s `heap_shared`,
+  `heap_memory`, `heaps_idle` and `buffers_kept` are for the first and the last two.
 - Orientation (`orientation_core.h`, `imu.c`): the zeros read before the chip's first sample were taken as gravity and
   every start said "face down" for most of a second (a stuck axis or free fall did the same); a phone held at about
   35 degrees flipped between face up and portrait many times a second (now a hold of about 4 degrees); and once the
