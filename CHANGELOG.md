@@ -245,6 +245,13 @@ tags yet, so the current work is one section.
 
 ### Fixes
 
+- Metal (`graphics/arcturus`, `BoardGPU.cpp`, `adreno.c`), what ended Geekbench 7's GPU benchmark: the resources of a
+  placement heap had memory of their own each, and MPSGraph, which makes new ones for every run of a network, ran the phone
+  out of it -- they lie in the heap now; a submission that computed for more than 2 s was taken for a hang and thrown
+  away -- a hang is 2 s without the command processor moving on, or 10 s of one submission; the report of a hang left a
+  page of the program's mapped, and the kernel panicked when the program gave it back; a buffer could have 256 MB at most
+  and has 1 GB; and a command buffer that began with a fill or a copy ran it on both of the A7xx's command threads, the
+  one behind writing over what had come after. `graph_test`'s `heap_shared` and `heap_memory` are for the first and the last.
 - Orientation (`orientation_core.h`, `imu.c`): the zeros read before the chip's first sample were taken as gravity and
   every start said "face down" for most of a second (a stuck axis or free fall did the same); a phone held at about
   35 degrees flipped between face up and portrait many times a second (now a hold of about 4 degrees); and once the
