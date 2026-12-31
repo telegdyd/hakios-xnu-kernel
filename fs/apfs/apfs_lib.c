@@ -1609,6 +1609,8 @@ apfs_inode_get(struct apfs_vol *vol, uint64_t obj_id, struct apfs_inode *ino)
 	ino->access_time = le64(rec.val + 40);
 	ino->internal_flags = le64(rec.val + 48);
 	ino->nchildren = (int32_t)le32(rec.val + 56);
+	ino->pclass = le32(rec.val + 60);
+	ino->gencount = le32(rec.val + 64);
 	ino->bsd_flags = le32(rec.val + 68);
 	ino->owner = le32(rec.val + 72);
 	ino->group = le32(rec.val + 76);
@@ -1629,6 +1631,12 @@ apfs_inode_get(struct apfs_vol *vol, uint64_t obj_id, struct apfs_inode *ino)
 	if (xfields_find(xf, xf_len, APFS_INO_EXT_TYPE_RDEV, &xf, &xf_len) == 0 &&
 	    xf_len >= 4) {
 		ino->rdev = le32(xf);
+	}
+	xf = rec.val + 92;
+	xf_len = (uint16_t)(rec.val_len - 92);
+	if (xfields_find(xf, xf_len, APFS_INO_EXT_TYPE_DOCUMENT_ID, &xf, &xf_len) == 0 &&
+	    xf_len >= 4) {
+		ino->docid = le32(xf);
 	}
 	return 0;
 }

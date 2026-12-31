@@ -392,6 +392,13 @@ apfs_vnop_getattr(struct vnop_getattr_args *ap)
 	VATTR_RETURN(vap, va_filerev, 0);
 	VATTR_RETURN(vap, va_gen, 0);
 	VATTR_RETURN(vap, va_type, vnode_vtype(vp));
+	/*
+	 * One left out fails the whole getattrlist(2). Espresso tells a network it has compiled from a changed one by the
+	 * write generation, and could compile none out of the system's own files. (0 would say "not supported".)
+	 */
+	VATTR_RETURN(vap, va_write_gencount, ino.gencount != 0 ? ino.gencount : 1);
+	VATTR_RETURN(vap, va_document_id, ino.docid);
+	VATTR_RETURN(vap, va_dataprotect_class, ino.pclass);
 
 	/* the times are nanoseconds since the Unix epoch */
 	if (VATTR_IS_ACTIVE(vap, va_access_time)) {

@@ -373,6 +373,9 @@ struct apfs_inode {
 	uint64_t access_time;
 	uint64_t internal_flags;
 	int32_t  nchildren;             /* a directory: children; otherwise: links */
+	uint32_t pclass;                /* the data protection class */
+	uint32_t gencount;              /* the write generation: another with each change of the contents */
+	uint32_t docid;                 /* 0: none */
 	uint32_t bsd_flags;
 	uint32_t owner;
 	uint32_t group;
