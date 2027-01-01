@@ -856,6 +856,102 @@ scenario_glare(void)
 	free(dark);
 }
 
+/* a slanted band of glare and a round one, as far as each pixel is from their edge (under 0: in the light) */
+static float
+glare_edge(int x, int y)
+{
+	const float band = fabsf((x - 110) * 0.96f + (y - 380) * 0.28f) - 40, disc = hypotf(x - 700.0f, y - 380.0f) - 120;
+
+	return band < disc ? band : disc;
+}
+
+/* light 1 cuts green off in the picture; every pixel its own, so that the edge goes through the cells anyhow */
+static void
+glare_frame(uint8_t *raw, float exposure, const float light[3], float soft)
+{
+	static const int colour[4] = { 2, 1, 1, 0 };            /* BGGR */
+
+	memset(raw, 0, (size_t)(MW / 4 * 5) * MH);
+	for (int y = 0; y < MH; y++) {
+		for (int x = 0; x < MW; x++) {
+			const int c = colour[(y & 1) * 2 + (x & 1)];
+			const float in = 0.5f - 0.5f * erff(glare_edge(x, y) / (soft * 1.414f));
+			const float v = 64 + 959 * exposure * (0.15f + (light[c] - 0.15f) * in) / lamp_wb[c] + 0.5f;
+			const int q = v > 1023 ? 1023 : (int)v;
+			uint8_t *g = raw + (size_t)y * (MW / 4 * 5) + x / 4 * 5;
+
+			g[x & 3] = (uint8_t)(q >> 2);
+			g[4] |= (uint8_t)((q & 3) << (2 * (x & 3)));
+		}
+	}
+}
+
+/* beside glare the room is as light as it is: no pixel of it comes out black for sharing a cell with the light */
+static void
+scenario_glare_edge(void)
+{
+	static const struct { const char *what; float light[3], soft; } cases[] = {
+		{ "three times white", { 3, 3, 3 }, 0.5f }, { "twelve times white", { 12, 12, 12 }, 0.5f },
+		{ "twelve times white, softer", { 12, 12, 12 }, 1 }, { "a red lamp", { 12, 0.5f, 0.4f }, 0.5f },
+	};
+	static const int colour[4] = { 2, 1, 1, 0 };
+	const struct hakios_camera_frame f = { .width = MW, .height = MH, .stride = MW / 4 * 5, .format = 1, .black = 64, .bayer = 3 };
+	uint8_t *raw = malloc((size_t)f.stride * MH), *dark = malloc((size_t)f.stride * MH);
+
+	for (size_t k = 0; k < sizeof(cases) / sizeof(cases[0]); k++) {
+		float least = 9;
+		double red = 0, green = 0, deep = 0;
+		long in = 0, deeper = 0;
+		long rim = 0, light = 0;
+
+		glare_frame(raw, 1, cases[k].light, cases[k].soft);
+		glare_frame(dark, 0.25f, cases[k].light, cases[k].soft);
+		CHECK(merge_highlights(&f, raw, dark, 4, lamp_wb, one_by_one) > 2, "there is light above white");
+		for (int y = 0; y < MH; y++) {
+			for (int x = 0; x < MW; x++) {
+				const int c = colour[(y & 1) * 2 + (x & 1)];
+				const float v = (float)(raw10_at(raw, f.stride, x, y) - 64) * lamp_wb[c] / 959, far = glare_edge(x, y);
+
+				/* (in a red light green and blue are dark by right; the outermost pixels have no neighbours to tell by) */
+				if (far > (cases[k].light[1] < 1 ? 1.5f : -6) && far < 6 && x > 0 && y > 0 && x < MW - 1 && y < MH - 1) {
+					least = v < least ? v : least;
+				}
+				if (c == 1 && far < -8 && far > -14) {
+					deep += v;
+					deeper++;
+				}
+				/* (the light itself keeps its colour up to its edge) */
+				if (far > -12 && far < -3 && c != 2) {
+					red += c == 0 ? 2 * v : 0;
+					green += c == 1 ? v : 0;
+					in++;
+				}
+			}
+		}
+		CHECK(least > 0.13f, "%s: the darkest pixel by the edge at %.3f, the room at 0.150", cases[k].what, least);
+		/* the last greens within the light are made as much less as those further in, but for some that are half out of it */
+		for (int y = 2; y < MH - 2; y++) {
+			for (int x = 2 + (y & 1 ? 0 : 1); x < MW - 2; x += 2) {
+				const float far = glare_edge(x, y);
+
+				if (far < -0.5f && far > -1) {
+					rim++;
+					light += raw10_at(raw, f.stride, x, y) - 64 > 1.3 * 959 * deep / deeper;
+				}
+			}
+		}
+		CHECK(rim > 100 && light * 10 < rim * 3, "%s: %ld of the last %ld greens in the light are lighter than those within", cases[k].what,
+		    light, rim);
+		if (cases[k].light[1] < 1) {
+			CHECK(in > 0 && green < 0.35 * red, "%s: green %.2f of red by the edge", cases[k].what, green / red);
+		} else {
+			CHECK(in > 0 && fabs(green / red - 1) < 0.05, "%s: green %.2f of red by the edge", cases[k].what, green / red);
+		}
+	}
+	free(raw);
+	free(dark);
+}
+
 /* ---- a finer picture of the middle of several frames */
 
 /* light at a place of the sensor, in pixels: soft detail, and faint stripes that come every three of them */
@@ -1071,6 +1167,7 @@ main(int argc, char **argv)
 		{ "preview_sharpness", scenario_preview_sharpness },
 		{ "merge", scenario_merge },
 		{ "glare", scenario_glare },
+		{ "glare_edge", scenario_glare_edge },
 		{ "finer", scenario_finer },
 		{ "crisp", scenario_crisp },
 		{ "shading_part", scenario_shading_part },

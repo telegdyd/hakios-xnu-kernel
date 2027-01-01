@@ -1441,7 +1441,9 @@ struct bright {
 	float ratio, wb[3], white, most, curve;
 	int colour[4];
 	float *a, *b;                   /* the light around a cell from its own: a x + b, by block (a guided filter) */
+	uint16_t *rim;                  /* of each row of blocks, its first and its last row of cells' light (bright_lit()) */
 };
+#define LIT     1024            /* white, in those */
 
 /* the dark frame as the picture would have it, cut off at white like it: to lay one over the other */
 static void
@@ -1572,6 +1574,107 @@ bright_cells(const struct bright *t, int y, float (*v)[4], float *peak)
 	}
 }
 
+/* the two lines of pixels of a row of cells, one after the other, each with the white balance on it */
+static void
+bright_lit(const struct bright *t, float (*v)[4], uint16_t *lit)
+{
+	const int n = t->m.w * 2;
+
+	for (int i = 0; i < 4; i++) {
+		const float by = t->wb[t->colour[i]] * LIT;
+		uint16_t *to = lit + (i >> 1) * n + (i & 1);
+
+		for (int x = 0; x < t->m.w; x++) {
+			const float l = v[x][i] * by;
+
+			to[2 * x] = (uint16_t)(l < 0 ? 0 : l > 65535 ? 65535 : l);
+		}
+	}
+}
+
+/*
+ * What there is to tell the light by where each pixel of a line is. A pixel tells of one colour only; each square of four pixels
+ * has all three, and its brightest is the light there: the least and the most of that in the four squares a pixel is in. And the
+ * least and the most of its own colour, in the pixels of it beside, above and below. lines: the line in the middle of five, NULL
+ * where there is none.
+ */
+struct about {
+	uint16_t least[WIDEST * 2], most[WIDEST * 2], own_least[WIDEST * 2], own_most[WIDEST * 2];
+};
+
+static inline uint16_t
+lesser(uint16_t a, uint16_t b)
+{
+	return a < b ? a : b;
+}
+
+static inline uint16_t
+greater(uint16_t a, uint16_t b)
+{
+	return a > b ? a : b;
+}
+
+static void
+bright_about(const uint16_t *const lines[5], int n, struct about *restrict to)
+{
+	const uint16_t *restrict one = lines[2];
+
+	memset(to->least, 255, (size_t)n * sizeof(to->least[0]));
+	memcpy(to->most, one, (size_t)n * sizeof(to->most[0]));
+	memcpy(to->own_least, one, (size_t)n * sizeof(to->own_least[0]));
+	memcpy(to->own_most, one, (size_t)n * sizeof(to->own_most[0]));
+	for (int k = 0; k < 2; k++) {
+		const uint16_t *restrict other = lines[1 + 2 * k], *restrict own = lines[4 * k];
+		uint16_t pair[WIDEST * 2], square[WIDEST * 2];
+
+		for (int x = 0; own != NULL && x < n; x++) {
+			to->own_least[x] = lesser(to->own_least[x], own[x]);
+			to->own_most[x] = greater(to->own_most[x], own[x]);
+		}
+		if (other == NULL) {
+			continue;
+		}
+		for (int x = 0; x < n; x++) {
+			pair[x] = greater(one[x], other[x]);
+		}
+		/* (the square from each pixel to its right) */
+		for (int x = 0; x + 1 < n; x++) {
+			square[x] = greater(pair[x], pair[x + 1]);
+		}
+		for (int x = 0; x + 1 < n; x++) {
+			to->least[x] = lesser(to->least[x], square[x]);
+			to->most[x] = greater(to->most[x], square[x]);
+		}
+		for (int x = 1; x < n; x++) {
+			to->least[x] = lesser(to->least[x], square[x - 1]);
+			to->most[x] = greater(to->most[x], square[x - 1]);
+		}
+	}
+	for (int x = 2; x < n; x++) {
+		to->own_least[x] = lesser(to->own_least[x], one[x - 2]);
+		to->own_most[x] = greater(to->own_most[x], one[x - 2]);
+	}
+	for (int x = 0; x + 2 < n; x++) {
+		to->own_least[x] = lesser(to->own_least[x], one[x + 2]);
+		to->own_most[x] = greater(to->own_most[x], one[x + 2]);
+	}
+}
+
+/*
+ * The light where a pixel is, `is' its own. Beside a lamp it is that of the square that lies clear of the lamp. But green at the edge of a
+ * red light has a square without any red in it as well: it is in the light if it is as green as the green within, and the light
+ * is as much brighter than it as it is there.
+ */
+static inline float
+bright_there(const struct about *n, int x, float is)
+{
+	const float least = n->least[x], most = n->most[x], low_own = n->own_least[x], top_own = n->own_most[x] + 1.0f;
+	const float some = 0.05f * top_own, in = (is - low_own + some) / (top_own - low_own + 2 * some);
+	const float within = fminf(is * most / top_own, most);
+
+	return within > least * 1.1f ? least * powf(within / (least + 1), in) : least;
+}
+
 /* a row of blocks: the mean of its cells' light (in stops) and of its square */
 static void
 bright_blocks(void *context, size_t by)
@@ -1579,12 +1682,20 @@ bright_blocks(void *context, size_t by)
 	struct bright *t = context;
 	struct merge *m = &t->m;
 	float v[WIDEST][4], peak[WIDEST], *mean = m->mean + by * m->bw, *square = m->fine + by * m->bw;
+	uint16_t *rim = t->rim + by * 8 * m->w;
 	const int y0 = (int)by * BLOCK, y1 = low(y0 + BLOCK, m->h);
 
 	memset(mean, 0, m->bw * sizeof(*mean));
 	memset(square, 0, m->bw * sizeof(*square));
 	for (int y = y0; y < y1; y++) {
 		bright_cells(t, y, v, peak);
+		/* (the rows beside these are drawn over, maybe, before their neighbours ask for them) */
+		if (y == y0) {
+			bright_lit(t, v, rim);
+		}
+		if (y == y1 - 1) {
+			bright_lit(t, v, rim + 4 * m->w);
+		}
 		for (int x = 0; x < m->w; x++) {
 			float l = log2f(peak[x]);
 			mean[x / BLOCK] += l;
@@ -1651,41 +1762,103 @@ bright_tone(const struct bright *t, float x)
 	return x <= KNEE ? x : KNEE + (TOP - KNEE) * logf(1 + t->curve * (x - KNEE)) / logf(1 + t->curve * (t->most - KNEE));
 }
 
+/* what a pixel is multiplied by where the light is `is', the light around it being a x + b of that (in stops) */
+static inline float
+bright_gain(const struct bright *t, float is, float a, float b)
+{
+	const float light = exp2f(a * log2f(is) + b), gain = light > KNEE ? bright_tone(t, light) / light : 1;
+
+	return is * gain > SOFT ? (1 - (1 - SOFT) * expf(-(is * gain - SOFT) / (1 - SOFT))) / is : gain;
+}
+
+/* what bright_draw() works in: too much for the stack of a worker */
+struct drawing {
+	float cells[2][WIDEST][4], peaks[2][WIDEST], a[WIDEST], b[WIDEST], gain[WIDEST];
+	uint16_t lit[3][WIDEST * 4], line[2][WIDEST * 2];       /* (the light's lines of the row above, of this one and of the next) */
+	struct about about[2];
+};
+
+/* one row of blocks drawn, a row of cells after the other, in the picture's own place */
 static void
-bright_draw(void *context, size_t row)
+bright_draw(void *context, size_t by)
 {
 	struct bright *t = context;
 	struct merge *m = &t->m;
-	const int y = (int)row;
-	float v[WIDEST][4], peak[WIDEST];
-	uint16_t line[2][WIDEST * 2];
-	const float black = m->f->black, up = ((float)y + 0.5f) / BLOCK - 0.5f;
-	const int b0 = up < 0 ? 0 : low((int)up, m->bh - 1), b1 = low(b0 + 1, m->bh - 1);
-	const float fy = up < 0 ? 0 : up - (float)b0;
+	const float black = m->f->black;
+	const int y0 = (int)by * BLOCK, y1 = low(y0 + BLOCK, m->h), n = m->w * 2;
+	struct drawing *const d = malloc(sizeof(*d));
 
-	bright_cells(t, y, v, peak);
-	for (int x = 0; x < m->w; x++) {
-		const float across = ((float)x + 0.5f) / BLOCK - 0.5f;
-		const int c0 = across < 0 ? 0 : low((int)across, m->bw - 1), c1 = low(c0 + 1, m->bw - 1);
-		const float fx = across < 0 ? 0 : across - (float)c0;
-		const size_t p = (size_t)b0 * m->bw, q = (size_t)b1 * m->bw;
-		const float a = (t->a[p + c0] * (1 - fx) + t->a[p + c1] * fx) * (1 - fy) + (t->a[q + c0] * (1 - fx) + t->a[q + c1] * fx) * fy;
-		const float b = (t->b[p + c0] * (1 - fx) + t->b[p + c1] * fx) * (1 - fy) + (t->b[q + c0] * (1 - fx) + t->b[q + c1] * fx) * fy;
-		const float light = exp2f(a * log2f(peak[x]) + b), is = peak[x];
-		float gain = light > KNEE ? bright_tone(t, light) / light : 1;
-
-		if (is * gain > SOFT) {
-			gain = (1 - (1 - SOFT) * expf(-(is * gain - SOFT) / (1 - SOFT))) / is;
-		}
-
-		for (int i = 0; i < 4; i++) {
-			float out = v[x][i] * gain * t->white + black + 0.5f;
-			line[i >> 1][2 * x + (i & 1)] = (uint16_t)(out < 0 ? 0 : out > 1023 ? 1023 : out);
-		}
+	if (d == NULL) {
+		return;                 /* (as it was: cut off at white) */
 	}
-	for (int j = 0; j < 2; j++) {
-		pack(line[j], m->w * 2, m->raw[0] + (size_t)(y * 2 + j) * m->f->stride);
+	uint16_t *rows[3] = { d->lit[0], d->lit[1], d->lit[2] };
+
+	bright_cells(t, y0, d->cells[0], d->peaks[0]);
+	bright_lit(t, d->cells[0], rows[1]);
+	if (by > 0) {
+		rows[0] = t->rim + (by - 1) * 8 * m->w + 2 * n;
 	}
+	for (int y = y0; y < y1; y++) {
+		const float up = ((float)y + 0.5f) / BLOCK - 0.5f;
+		const int b0 = up < 0 ? 0 : low((int)up, m->bh - 1), b1 = low(b0 + 1, m->bh - 1);
+		const float fy = up < 0 ? 0 : up - (float)b0;
+		float (*v)[4] = d->cells[(y - y0) & 1], (*next)[4] = d->cells[(y - y0 + 1) & 1];
+		const float *peak = d->peaks[(y - y0) & 1];
+
+		if (y + 1 < y1) {
+			bright_cells(t, y + 1, next, d->peaks[(y - y0 + 1) & 1]);
+			bright_lit(t, next, rows[2]);
+		} else if (y1 < m->h) {
+			rows[2] = t->rim + (by + 1) * 8 * m->w;
+		}
+		float least = 1;
+		for (int x = 0; x < m->w; x++) {
+			const float across = ((float)x + 0.5f) / BLOCK - 0.5f;
+			const int c0 = across < 0 ? 0 : low((int)across, m->bw - 1), c1 = low(c0 + 1, m->bw - 1);
+			const float fx = across < 0 ? 0 : across - (float)c0;
+			const size_t p = (size_t)b0 * m->bw, q = (size_t)b1 * m->bw;
+
+			d->a[x] = (t->a[p + c0] * (1 - fx) + t->a[p + c1] * fx) * (1 - fy) + (t->a[q + c0] * (1 - fx) + t->a[q + c1] * fx) * fy;
+			d->b[x] = (t->b[p + c0] * (1 - fx) + t->b[p + c1] * fx) * (1 - fy) + (t->b[q + c0] * (1 - fx) + t->b[q + c1] * fx) * fy;
+			d->gain[x] = bright_gain(t, peak[x], d->a[x], d->b[x]);
+			least = d->gain[x] < least ? d->gain[x] : least;
+		}
+		/* (most rows have no light to be made less) */
+		if (least < 1) {
+			const uint16_t *const above = y > 0 ? rows[0] : NULL, *const here = rows[1], *const below = y + 1 < m->h ? rows[2] : NULL;
+
+			bright_about((const uint16_t *const[5]){ above, above ? above + n : NULL, here, here + n, below }, n, &d->about[0]);
+			bright_about((const uint16_t *const[5]){ above ? above + n : NULL, here, here + n, below, below ? below + n : NULL }, n, &d->about[1]);
+		}
+		for (int x = 0; x < m->w; x++) {
+			for (int i = 0; i < 4; i++) {
+				/*
+				 * A cell at the edge of a lamp has pixels in its light and others beside it: made as much darker as the
+				 * brightest of them, those beside it came out black, a comb along the edge. (A tenth is noise's.)
+				 */
+				float own = d->gain[x];
+
+				if (own < 1) {
+					const int at = 2 * x + (i & 1);
+					const float is = fmaxf(bright_there(&d->about[i >> 1], at, rows[1][(i >> 1) * n + at]) * (1.1f / LIT), 1.0f / 64);
+
+					own = is < peak[x] ? bright_gain(t, is, d->a[x], d->b[x]) : own;
+				}
+				const float out = v[x][i] * own * t->white + black + 0.5f;
+
+				d->line[i >> 1][2 * x + (i & 1)] = (uint16_t)(out < 0 ? 0 : out > 1023 ? 1023 : out);
+			}
+		}
+		for (int j = 0; j < 2; j++) {
+			pack(d->line[j], n, m->raw[0] + (size_t)(y * 2 + j) * m->f->stride);
+		}
+		/* (the last one's room is the next one's, but for the first's: that is the rim's) */
+		uint16_t *const free_one = y == y0 ? d->lit[0] : rows[0];
+		rows[0] = rows[1];
+		rows[1] = rows[2];
+		rows[2] = free_one;
+	}
+	free(d);
 }
 
 float
@@ -1719,7 +1892,8 @@ merge_highlights(const struct hakios_camera_frame *f, uint8_t *raw, const uint8_
 
 	const size_t blocks = (size_t)m->bw * m->bh, tiles = (size_t)m->tw * m->th, grey = (size_t)m->w * m->h;
 	const size_t small = (size_t)(m->w / 4) * (m->h / 4), tiny = (size_t)(m->w / 16) * (m->h / 16);
-	float *room = malloc(blocks * 6 * sizeof(float) + tiles * sizeof(struct shift) + (grey + small + tiny) * 2 * 2);
+	float *room = malloc(blocks * 6 * sizeof(float) + tiles * sizeof(struct shift) + (grey + small + tiny) * 2 * 2 +
+	    (size_t)m->bh * m->w * 8 * 2);
 
 	if (room == NULL) {
 		return 0;
@@ -1737,6 +1911,7 @@ merge_highlights(const struct hakios_camera_frame *f, uint8_t *raw, const uint8_
 		m->small[k] = (struct plane){ m->w / 4, m->h / 4, p + grey };
 		m->tiny[k] = (struct plane){ m->w / 16, m->h / 16, p + grey + small };
 	}
+	t.rim = p;
 	make_grey(m, 0);
 	each((size_t)m->h, &t, bright_grey);
 	quarter(&m->grey[1], &m->small[1]);
@@ -1761,7 +1936,7 @@ merge_highlights(const struct hakios_camera_frame *f, uint8_t *raw, const uint8_
 		}
 		each((size_t)m->bh, &t, bright_guide);
 		each((size_t)m->bh, &t, bright_smooth);
-		each((size_t)m->h, &t, bright_draw);
+		each((size_t)m->bh, &t, bright_draw);
 	}
 	free(room);
 	return t.most;
