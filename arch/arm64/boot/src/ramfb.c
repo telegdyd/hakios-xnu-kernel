@@ -35,6 +35,25 @@ fw_cfg_read(void *buf, uint32_t len)
 	}
 }
 
+/*
+ * The machine is QEMU's: the ACPI tables its firmware hands on are QEMU's own, whose root pointer names "BOCHS " as
+ * its maker. Said by the firmware's own table, so nothing of a phone whose display matched no board is touched.
+ */
+static int
+machine_is_qemu(void)
+{
+	static const efi_guid acpi20 = { 0x8868e871, 0xe4f1, 0x11d3, { 0xbc, 0x22, 0x00, 0x80, 0xc7, 0x3c, 0x88, 0x81 } };
+
+	for (uint64_t i = 0; i < ST->nr_tables && ST->tables != NULL; i++) {
+		const char *root = ST->tables[i].table;
+
+		if (root != NULL && memcmp(&ST->tables[i].guid, &acpi20, sizeof(acpi20)) == 0) {
+			return memcmp(root, "RSD PTR ", 8) == 0 && memcmp(root + 9, "BOCHS ", 6) == 0;
+		}
+	}
+	return 0;
+}
+
 static void
 ramfb_phone_screen(void)
 {

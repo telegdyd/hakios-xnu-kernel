@@ -68,6 +68,9 @@ print(const char *format, ...)
 #include "src/identity_given.c"
 #include "src/nvram.c"
 #include "src/payload.c"
+/* (the screen, which src/window.c has) */
+static struct { uint64_t base; uint32_t width, height, stride; } SCREEN;
+#include "src/ramfb.c"
 #include "src/unit.c"
 
 #undef memset
@@ -645,6 +648,29 @@ epoch_of(int year, int month, int day, int hour, int minute, int second, int tim
 	return firmware_epoch();
 }
 
+/* QEMU is known by its ACPI tables' maker, and nothing else is taken for it */
+static void
+qemu_by_its_tables(void)
+{
+	static const efi_guid acpi20 = { 0x8868e871, 0xe4f1, 0x11d3, { 0xbc, 0x22, 0x00, 0x80, 0xc7, 0x3c, 0x88, 0x81 } };
+	static efi_system_table table;
+	static __typeof__(*table.tables) tables[2];
+	static char root[36] = "RSD PTR \0BOCHS ";
+
+	ST = &table;
+	CHECK(!machine_is_qemu(), "a firmware without tables");
+	table.tables = tables;
+	table.nr_tables = 2;
+	tables[0].table = root;                 /* (another kind of table: its guid is not ACPI's) */
+	CHECK(!machine_is_qemu(), "a table that is not ACPI's");
+	tables[1].guid = acpi20;
+	CHECK(!machine_is_qemu(), "an ACPI entry that leads nowhere");
+	tables[1].table = root;
+	CHECK(machine_is_qemu(), "QEMU's");
+	memcpy(root + 9, "QCOM  ", 6);
+	CHECK(!machine_is_qemu(), "a phone's");
+}
+
 static void
 clock_as_seconds(void)
 {
@@ -1064,7 +1090,7 @@ main(int argc, char **argv)
 	static const struct { const char *name; void (*run)(void); } scenarios[] = {
 		{ "memory_and_strings", memory_and_strings }, { "device_tree", device_tree }, { "identity", identity },
 		{ "identity_given", identity_given }, { "identity_from_mkidentity", identity_from_mkidentity },
-		{ "unit", unit }, { "clock_as_seconds", clock_as_seconds }, { "nvram", nvram }, { "payload", payload }, { "packed_payload", packed_payload },
+		{ "unit", unit }, { "qemu_by_its_tables", qemu_by_its_tables }, { "clock_as_seconds", clock_as_seconds }, { "nvram", nvram }, { "payload", payload }, { "packed_payload", packed_payload },
 		{ "payload_damaged_ones", payload_damaged_ones }, { "kernel_checked", kernel_checked }, { "device_tree_full", device_tree_full },
 		{ "command_numbers", command_numbers }, { "print_formats", print_formats },
 	};
