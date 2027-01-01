@@ -31,9 +31,9 @@
  *   for FPS (default 60) left alone, then as many with another gain each time the last one arrived: no frame may be
  *   longer than the mode's. Then, by the noise (in the dark) or the light, whether a frame's header tells its own gain.
  *   light: does the digital gain come with the frame that has its exposure? CHANGES times (default 20), a quarter of the gain
- *   and four times the digital gain, and back: the IFE's picture must stay as bright in every frame. Needs steady light.
+ *   and four times the digital gain, and back: the IFE's picture must stay as bright in every frame, and after another mode and back. Needs steady light.
  *   lenses: does a lens that ran beside another begin with the exposure its frames say? CHANGES times (default 8) from one
- *   sensor to the other (0 and 2), another exposure each time: its first frames against those of an exposure set anew.
+ *   sensor to the other (0 and 2), another exposure each time: its first frames against others with that same one set anew.
  */
 #include <dispatch/dispatch.h>
 #include <errno.h>
@@ -675,19 +675,38 @@ light_pace(unsigned fps, int changes, int sensor)
 			}
 		}
 	}
+	/* to another mode of the sensor and back: it runs on, and has the digital gain it was given */
+	const struct hakios_camera_command other = { .command = HAKIOS_CAMERA_FPS, .a = 30, .b = fps != 30 },
+	    back = { .command = HAKIOS_CAMERA_FPS, .a = fps != 0 ? fps : 30, .b = fps != 0 };
+	bool kept = true;
+
+	c = (struct hakios_camera_command){ .command = HAKIOS_CAMERA_EXPOSURE, .a = lines, .b = gain / 4, .c = f.frame_lines_min, .d = 4 * 4096 };
+	(void)write(device, &c, sizeof(c));
+	for (int i = 0; i < 10; i++) {
+		light = preview_light(device, &isp, &f, picture, bytes);
+	}
+	(void)write(device, &other, sizeof(other));
+	for (int i = 0; i < 10; i++) {
+		(void)next_header(device, &f);
+	}
+	(void)write(device, &back, sizeof(back));
+	for (int i = 0; i < 12; i++) {
+		const double now = preview_light(device, &isp, &f, picture, bytes);
+
+		/* (the first ones are still the other mode's) */
+		if (i >= 6 && (f.digital != 4 * 4096 || f.gain != c.b || now < 0.9 * light || now > 1.1 * light)) {
+			kept = false;
+			printf("camera_test: light: back from another mode, its header: %u lines at %.1fx, digital %.2fx: %.1f, before that %.1f: WRONG\n",
+			    f.exposure_lines, (double)f.gain / f.gain_unity, f.digital / 4096.0, now, light);
+			break;
+		}
+	}
 	free(picture);
 	close(device);
-	const bool good = wrong == 0 && moved == changes && seen > 6 * changes;
+	const bool good = wrong == 0 && kept && moved == changes && seen > 6 * changes;
 	printf("camera_test: light: %d of %d changes came, %d frames around them, %d not as bright as the others, the worst at %.2f: %s\n",
 	    moved, changes, seen, wrong, worst, good ? "PASS" : "FAIL");
 	return good ? 0 : 1;
-}
-
-/* the light in a frame for each of its exposure's: the same for a sensor and a scene, if the frame's header is true */
-static double
-light_each(const struct hakios_camera_frame *f, double light)
-{
-	return light / ((double)f->exposure_lines * f->line_ns * f->gain / f->gain_unity * f->digital / 4096) * 1e9;
 }
 
 static int
@@ -711,54 +730,75 @@ lens_pace(int changes, unsigned first, unsigned second)
 		close(device);
 		return 1;
 	}
-	for (int i = 0; i < 90; i++) {
-		(void)next_header(device, &f);
+	/* an exposure to begin with, of a picture neither black nor white */
+	(void)next_header(device, &f);
+	c = (struct hakios_camera_command){ .command = HAKIOS_CAMERA_EXPOSURE, .a = f.frame_lines_min - f.margin, .b = 2 * f.gain_unity,
+		.c = f.frame_lines_min, .d = 4096 };
+	for (int i = 0; i < 12; i++) {
+		double light = 0;
+
+		(void)write(device, &c, sizeof(c));
+		for (int k = 0; k < 8; k++) {
+			light = preview_light(device, &isp, &f, picture, bytes);
+		}
+		if (light > 300 && c.b > f.gain_unity) {
+			c.b /= 2;
+		} else if (light > 300) {
+			c.a /= 2;
+		} else if (light < 80 && c.b < f.gain_max) {
+			c.b *= 2;
+		} else {
+			break;
+		}
 	}
 	for (int change = 0; change <= changes; change++) {
-		double began[3], settled = 0, light = 0, lightest = 0;
-		uint32_t gain = 0;
+		double began[3], settled = 0;
+		struct hakios_camera_frame start;
 
 		for (int i = 0; i < 3; i++) {
-			light = preview_light(device, &isp, &f, picture, bytes);
-			began[i] = light_each(&f, light);
-			lightest = light > lightest ? light : lightest;
+			began[i] = preview_light(device, &isp, &f, picture, bytes);
 		}
-		const struct hakios_camera_frame start = f;
-		/* (set anew, a sixteenth off: written for certain; then what the picture has of it) */
-		for (int i = 0; i < 6; i++) {
-			gain = (uint32_t)((double)f.gain * (i == 0 ? 17.0 / 16 : light > 300 ? 0.5 : light < 60 ? 2 : 1));
-			gain = gain < f.gain_unity ? f.gain_unity : gain > f.gain_max ? f.gain_max * 15 / 16 : gain;
-			c = (struct hakios_camera_command){ .command = HAKIOS_CAMERA_EXPOSURE, .a = f.exposure_lines, .b = gain, .c = f.frame_lines,
-				.d = 4096 };
+		start = f;
+		/* what its frames say, for certain: half of it written, then all of it again */
+		c = (struct hakios_camera_command){ .command = HAKIOS_CAMERA_EXPOSURE, .a = start.exposure_lines / 2, .b = start.gain,
+			.c = start.frame_lines, .d = start.digital };
+		for (int i = 0; i < 2; i++) {
 			(void)write(device, &c, sizeof(c));
-			for (int k = 0; k < 8; k++) {
-				light = preview_light(device, &isp, &f, picture, bytes);
-			}
-			if (light >= 60 && light <= 300) {
-				break;
+			c.a = start.exposure_lines;
+			for (int k = 0; k < 7; k++) {
+				settled = preview_light(device, &isp, &f, picture, bytes);
 			}
 		}
-		settled = light_each(&f, light);
-		if (light < 20) {
-			printf("camera_test: lenses: FAIL: too dark to tell (%.1f of 959)\n", light);
+		if (settled < 5 || settled > 900) {
+			printf("camera_test: lenses: FAIL: too %s to tell (%.1f of 959)\n", settled < 5 ? "dark" : "light", settled);
 			break;
 		}
 		if (change > 0) {
-			bool good = lightest < 700;     /* (white says nothing) */
+			bool good = f.exposure_lines == start.exposure_lines && f.gain == start.gain && f.digital == start.digital;
 
 			for (int i = 0; i < 3; i++) {
-				good = good && began[i] > 0.75 * settled && began[i] < 1.33 * settled;
+				good = good && began[i] > 0.93 * settled && began[i] < 1.07 * settled;
 			}
 			wrong += !good;
 			done++;
-			printf("camera_test: lenses: %.12s began with %u lines at %.1fx, digital %.2fx: by its first frames %.2f %.2f %.2f of that%s\n",
-			    f.chip, start.exposure_lines, (double)start.gain / start.gain_unity, start.digital / 4096.0, began[0] / settled,
-			    began[1] / settled, began[2] / settled, good ? "" : lightest < 700 ? ": WRONG" : ": too light to tell");
+			printf("camera_test: lenses: %.12s began with %u lines at %.1fx, digital %.2fx: its first frames %.1f %.1f %.1f, with that %.1f%s\n",
+			    f.chip, start.exposure_lines, (double)start.gain / start.gain_unity, start.digital / 4096.0, began[0], began[1], began[2],
+			    settled, good ? "" : ": WRONG");
 		}
-		/* (another exposure than it began with: a quarter or four times as much, and time for the other lens to get its own) */
-		c.b = gain >= 8 * f.gain_unity ? gain / 4 : gain * 4;
+		/*
+		 * Another exposure than it began with, for it to be told of when it is the one beside; and time for the other lens to get
+		 * its own. (Under 60 frames in all: after those the kernel would learn from exposures that nobody measured.)
+		 */
+		if (settled < 150) {
+			c.b = f.gain * 4 < f.gain_max ? f.gain * 4 : f.gain_max;
+		} else if (f.gain >= 4 * f.gain_unity) {
+			c.b = f.gain / 4;
+		} else {
+			c.a = f.exposure_lines / 4;
+		}
+		c.d = 4096;
 		(void)write(device, &c, sizeof(c));
-		for (int i = 0; i < 40; i++) {
+		for (int i = 0; i < 30; i++) {
 			(void)next_header(device, &f);
 		}
 		if (change < changes && !choose_sensor(device, sensors[(change + 1) & 1])) {

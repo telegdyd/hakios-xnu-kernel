@@ -60,6 +60,28 @@ camera_exposure_dark(const struct camera_exposure *e, uint32_t gain_max)
 }
 
 /*
+ * What each lens needs for the same picture (256ths), as learned: the one of 1x is what the others are measured by, always 256.
+ * 0: not learned, as if it were like that one.
+ */
+static inline uint32_t
+camera_need(const uint32_t *needs, unsigned lens)
+{
+	return needs[lens] != 0 ? needs[lens] : 256;
+}
+
+/* From `before' to `now' in front of the same scene, each with the light its exposure control had come to: the lens learned of. */
+static inline unsigned
+camera_need_learn(uint32_t *needs, unsigned main, unsigned before, unsigned now, uint64_t light_before, uint64_t light_now)
+{
+	const unsigned of = now == main ? before : now, by = now == main ? now : before;
+	const uint64_t light = now == main ? light_before : light_now, than = now == main ? light_now : light_before;
+	const uint64_t need = (light * camera_need(needs, by) + than / 2) / (than != 0 ? than : 1);
+
+	needs[of] = need < 16 ? 16 : need > 4096 ? 4096 : (uint32_t)need;
+	return of;
+}
+
+/*
  * Another lens's exposure for a picture as bright as this one's `now', which has `light' of light where that lens needs
  * `other' (256ths, each by the same measure): the same time, as far as it goes, then the sensor's gain, then digital gain.
  */

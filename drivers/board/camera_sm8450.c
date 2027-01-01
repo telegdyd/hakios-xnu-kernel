@@ -5731,14 +5731,14 @@ stream_irq_fallback(vm_offset_t csid, int writing)
  * How much time and gain each sensor needs for a picture as bright, against the others (256ths): learned at every change of
  * lens, from the exposure before it and the one the new lens has come to, for the next one's first frame to be as bright.
  * [1]: where one of the two had all the gain there is. That says how dark the room is, and how much darker still the picture
- * of that lens -- but for the way back it is the very thing. 0: not learned; the other is taken then, or as if all were alike.
+ * of that lens -- but for the way back it is the very thing. 0: not learned; the other is taken then (camera_need()).
  */
 static uint32_t lens_needs[2][4];
 
 static uint32_t
 lens_need(unsigned idx, bool dark)
 {
-	return lens_needs[dark][idx] != 0 ? lens_needs[dark][idx] : lens_needs[!dark][idx] != 0 ? lens_needs[!dark][idx] : 256;
+	return camera_need(lens_needs[dark][idx] != 0 ? lens_needs[dark] : lens_needs[!dark], idx);
 }
 static uint32_t lens_unanswered;        /* a bit for each that failed beside another: not tried again until the camera is opened anew */
 
@@ -5976,12 +5976,14 @@ stream_frames(struct sensor_path *p, struct hakios_smmu_context *ctx, struct ife
 	bool shading_failed = false;
 	const struct sensor_hw *hw = &p->hw;
 	/* the exposure of the lens before this one, to compare with (lens_needs) */
-	static uint64_t light_was;
+	static uint64_t light_was, light_ms;
 	static unsigned light_of;
 	static bool light_dark;
 	const bool dark_before = light_dark;
-	const uint64_t light_before = light_of != active_sensor ? light_was : 0;
-	const unsigned lens_before = light_of;
+	const unsigned lens_before = light_of, front = hakios_board()->cameras.darwin_front;
+	/* (of the same scene: not the other side's, nor one of some time ago) */
+	const uint64_t light_before = lens_before != active_sensor && lens_before != front && active_sensor != front &&
+	    stream_ms() - light_ms < 1000 ? light_was : 0;
 	uint64_t warming_since = 0;
 	unsigned waits = 0;
 	bool leaving = false;
@@ -6341,13 +6343,17 @@ stream_frames(struct sensor_path *p, struct hakios_smmu_context *ctx, struct ife
 				/* (the pause of the modes for 60 and 240 frames a second is as long as the writing takes, or shorter) */
 				absolutetime_to_nanoseconds(mach_absolute_time() - now, &since);
 				const bool before = since + 1500000 < pause && (!irq || __atomic_load_n(&stream_irq.begun, __ATOMIC_RELAXED) == irq_seen);
-				/* (for when it runs beside another: what it is to have then is given to it where it differs from this) */
-				lenses[active_sensor].lines = lines;
-				lenses[active_sensor].gain = gain;
-				lenses[active_sensor].frame_lines = frame_lines;
 				from += !before;
 			}
 			if (from != 0) {
+				/*
+				 * (for the next session, if it goes on running: that begins with this. And for when it runs beside another:
+				 * what it is to have then is given to it where it differs from this)
+				 */
+				lenses[active_sensor].lines = lines;
+				lenses[active_sensor].gain = gain;
+				lenses[active_sensor].frame_lines = frame_lines;
+				lenses[active_sensor].digital = digital;
 				lck_mtx_lock(&stream_lock);
 				stream_next.lines = lines;
 				stream_next.gain = gain;
@@ -6380,13 +6386,16 @@ stream_frames(struct sensor_path *p, struct hakios_smmu_context *ctx, struct ife
 		light_was = camera_exposure_light(&shown, STREAM_LINE_NS);
 		light_dark = camera_exposure_dark(&shown, STREAM_GAIN_MAX);
 		light_of = active_sensor;
+		light_ms = stream_ms();
 		if (*frames == 60 && light_before != 0 && light_was != 0) {
 			const bool dark = light_dark || dark_before;
-			const uint64_t need = light_was / 256 * lens_need(lens_before, dark) / MAX(light_before / 256, 1);
+			uint32_t *needs = lens_needs[dark];
 
-			lens_needs[dark][active_sensor] = (uint32_t)MIN(MAX(need, 16), 4096);
-			cam_log("cam_probe: beside: the %s needs %u/256 of what the others are measured by%s\n", SENSOR->chip,
-			    lens_needs[dark][active_sensor], dark ? ", in the dark" : "");
+			/* (what is known of them from the light, where the dark says nothing yet, and the other way round) */
+			needs[lens_before] = lens_need(lens_before, dark);
+			const unsigned of = camera_need_learn(needs, hakios_board()->cameras.darwin_sensor, lens_before, active_sensor, light_before, light_was);
+			cam_log("cam_probe: beside: the %s needs %u/256 of what the lens of 1x does%s\n", hakios_board()->cameras.sensors[of].chip, needs[of],
+			    dark ? ", in the dark" : "");
 		}
 		lens_beside(p, *frames);
 		if (stream_fail_after && *frames == stream_fail_after) {
@@ -6550,6 +6559,7 @@ stream_session(struct stream_persist *ps)
 	lck_mtx_unlock(&stream_lock);
 	stream_limits(&lines, &gain, &frame_lines);
 	const bool exposed = l->stage == LENS_READY && l->lines == lines && l->gain == gain && l->frame_lines == frame_lines;
+	l->digital = stream_now.digital;
 	l->lines = lines;
 	l->gain = gain;
 	l->frame_lines = frame_lines;

@@ -107,6 +107,21 @@ another_lens(void)
 			printf("FAIL %s: %u lines, gain %u, digital %u\n", cases[i].what, e.lines, e.gain, e.digital);
 		}
 	}
+	/* learned at a change, whichever way: the lens of 1x stays what the others are measured by, however often they change */
+	uint32_t needs[4] = { 0 };
+	const unsigned first = camera_need_learn(needs, 0, 0, 2, 1000000, 4980000), learned = needs[2];
+
+	for (int i = 0; i < 1000; i++) {
+		(void)camera_need_learn(needs, 0, 2, 0, 4980000, 1000000);
+		(void)camera_need_learn(needs, 0, 0, 2, 1000000, 4980000);
+		(void)camera_need_learn(needs, 0, 2, 3, 4980000, 2310000);
+		(void)camera_need_learn(needs, 0, 3, 2, 2310000, 4980000);
+	}
+	checks++;
+	if (first != 2 || learned != 1275 || camera_need(needs, 0) != 256 || needs[2] < 1274 || needs[2] > 1276 || needs[3] < 590 || needs[3] > 592) {
+		failures++;
+		printf("FAIL learned: %u %u %u, at first %u for the lens %u\n", camera_need(needs, 0), needs[2], needs[3], learned, first);
+	}
 	checks += 2;
 	failures += camera_exposure_dark(&(struct camera_exposure){ 3558, 13224, 4096 }, 16384);
 	failures += !camera_exposure_dark(&(struct camera_exposure){ 3050, 16384, 16384 }, 16384);
