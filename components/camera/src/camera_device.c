@@ -2867,6 +2867,7 @@ mix_apply(struct output *out, CVPixelBufferRef pb, const struct hakios_camera_fr
 	m.place.dy *= grown;
 	m.crop_was = mix.crop_was * (last != NULL ? mix.last_left[number] : 1);
 	m.crop = mix.crop;
+	m.fill = last != NULL;
 	blend_ease(&m, w, last != NULL ? 1 - gone * gone * (3 - 2 * gone) : 0, more);
 	if (last != NULL) {
 		blend_match(&m, &from, &to);

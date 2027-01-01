@@ -230,13 +230,43 @@ blend_ease(struct blend_mix *m, float t, float old, float more)
 		m->bx = m->place.dx * w;
 		m->by = m->place.dy * w;
 	}
-	/* no further than the new picture goes; m->by is in widths, its room less in a picture wider than high */
 	if (m->a > 1) {
 		m->a = 1;
 	}
+	/* (at 1x the main lens has nothing to spare: what it lacks beside it while it is moved is the old picture's: blend_rows()) */
+	if (m->fill) {
+		return;
+	}
+	/* no further than the new picture goes; m->by is in widths, its room less in a picture wider than high */
 	room = (1 - m->a) / 2;
 	m->bx = m->bx > room ? room : m->bx < -room ? -room : m->bx;
 	m->by = m->by > room * 0.5f ? room * 0.5f : m->by < -room * 0.5f ? -room * 0.5f : m->by;
+}
+
+/*
+ * Where the new picture, moved over, ends within the made one: on the side `side' (1, -1; 0: it does not), `half' from its
+ * middle, and over how much of it before that it goes over into the old one.
+ */
+struct blend_end {
+	float           side, half, soft;
+};
+
+static struct blend_end
+end_of(const struct blend_mix *m, float b, float half)
+{
+	const float over = fabsf(b) - (1 - m->a) * half;
+
+	/* (less than a pixel of any picture is none) */
+	return m->fill && over > 1e-4f ? (struct blend_end){ b > 0 ? 1 : -1, half, fminf(over, 0.04f) } : (struct blend_end){ 0, half, 1 };
+}
+
+/* how much of the new one there is at a place of it: 1 to 0 */
+static inline float
+end_at(const struct blend_end *e, float at)
+{
+	const float in = (e->half - e->side * at) / e->soft;
+
+	return e->side == 0 || in > 1 ? 1 : in < 0 ? 0 : in;
 }
 
 /* where, in the old picture, the place is that the made one has at x (all from the middle, in widths) */
@@ -391,7 +421,7 @@ byte(int v)
 /* The same of P010: a place's two columns and rows, 32768ths between them; no more bits than ten in what is made. */
 struct wide_column {
 	uint32_t at;
-	int32_t part, share;    /* (share: the old picture's, 0 to 32767) */
+	int32_t part, share;    /* (share: the old picture's, 0 to 32767; of a column of the new one, how much there is of it) */
 };
 
 static void
@@ -422,7 +452,8 @@ wide_rows(const struct blend_mix *m, const struct blend_picture *from, const str
 {
 	const uint32_t w = made->width, h = made->height;
 	const float shape = (float)h / w;
-	const bool both = from != NULL && m->old > 0;
+	const struct blend_end ends = end_of(m, m->bx, 0.5f), under = end_of(m, m->by, 0.5f * shape);
+	const bool both = from != NULL && (m->old > 0 || ends.side != 0 || under.side != 0);
 	struct wide_column *cn = malloc(2 * (size_t)w * sizeof(*cn) + 2 * (size_t)w * sizeof(int32_t)), *co = cn + w;
 
 	if (cn == NULL) {
@@ -440,7 +471,8 @@ wide_rows(const struct blend_mix *m, const struct blend_picture *from, const str
 			float u = (m->a * x + m->bx + 0.5f) * n - 0.5f;
 
 			u = u < 0 ? 0 : u > n - 1.001f ? n - 1.001f : u;
-			cn[i] = (struct wide_column){ (uint32_t)u, (int32_t)((u - (uint32_t)u) * 32767), 0 };
+			cn[i] = (struct wide_column){ (uint32_t)u, (int32_t)((u - (uint32_t)u) * 32767),
+				(int32_t)(end_at(&ends, m->a * x + m->bx) * 32767) };
 			if (both) {
 				const float ox = in_old(m, x, m->bx, m->place.dx, m->place.scale);
 				float edge = (0.5f - fabsf(ox)) / 0.06f;
@@ -459,17 +491,24 @@ wide_rows(const struct blend_mix *m, const struct blend_picture *from, const str
 			float edge = (0.5f - fabsf(oy)) / 0.06f;
 
 			edge = edge < 0 ? 0 : edge > 1 ? 1 : edge;
+			const float there = end_at(&under, m->a * y + m->by);
+			const bool lacks = both && (ends.side != 0 || there < 1);
 			wide_row(k ? to->chroma : to->luma, k ? to->chroma_stride : to->luma_stride, rows,
 			    ((m->a * y + m->by) / shape + 0.5f) * rows - 0.5f, cn, n, step, row_n);
-			if (edge > 0) {
+			if (edge > 0 || lacks) {
 				wide_row(k ? from->chroma : from->luma, k ? from->chroma_stride : from->luma_stride, rows,
 				    (oy + 0.5f) * rows - 0.5f, co, n, step, row_o);
 			}
 			for (uint32_t i = 0; i < w; i++) {
 				float v = (row_n[i] - zero) * light + zero + add[i & 1];
 
-				if (edge > 0) {
-					v += (row_o[i] - v) * (co[i / step].share * (1 / 32767.0f) * edge);
+				if (edge > 0 || lacks) {
+					float q = co[i / step].share * (1 / 32767.0f) * edge;
+
+					if (lacks) {
+						q = fmaxf(q, 1 - cn[i / step].share * (1 / 32767.0f) * there);
+					}
+					v += (row_o[i] - v) * q;
 				}
 				const int32_t t = ((int32_t)v + 512) >> 10;
 
@@ -486,15 +525,18 @@ blend_rows(const struct blend_mix *m, const struct blend_picture *from, const st
 {
 	const uint32_t w = made->width, h = made->height;
 	const float shape = (float)h / w;
-	const bool still = m->a == 1 && m->bx == 0 && m->by == 0, both = from != NULL && m->old > 0;
+	const struct blend_end ends = end_of(m, m->bx, 0.5f), under = end_of(m, m->by, 0.5f * shape);
+	const bool still = m->a == 1 && m->bx == 0 && m->by == 0;
+	const bool both = from != NULL && (m->old > 0 || ends.side != 0 || under.side != 0);
 
 	if (to->wide) {
 		wide_rows(m, from, to, made, first, end);
 		return;
 	}
-	/* the two pictures' columns, then the old one's part at each; rows of the two and for between; the columns by eights */
+	/* the two pictures' columns, then the old one's part at each; rows of the two and for between; how much of the new one there is at
+	 * each, and a row's parts by it; the columns by eights */
 	const size_t eights = w / 8 + 1;
-	uint8_t *room = malloc((size_t)w * (4 * sizeof(uint32_t) + 4 + 2) + 4 * ((size_t)w + 64) + 4096 +
+	uint8_t *room = malloc((size_t)w * (4 * sizeof(uint32_t) + 4 + 2 + 3) + 4 * ((size_t)w + 64) + 4096 +
 	    4 * eights * sizeof(struct eight));
 
 	if (room == NULL) {
@@ -504,6 +546,7 @@ blend_rows(const struct blend_mix *m, const struct blend_picture *from, const st
 	uint32_t *at = (uint32_t *)(void *)(by_eight + 4 * eights);
 	uint8_t *share[2] = { (uint8_t *)(at + 4 * w), (uint8_t *)(at + 4 * w) + w };    /* a byte of the row its own */
 	uint8_t *part = share[1] + w, *tmp = part + 4 * w, *row_n = tmp + w + 1024, *row_o = row_n + w + 1024;
+	uint8_t *there[2] = { row_o + w + 1024, row_o + 2 * w + 1024 }, *parts = there[1] + w;
 	struct columns cn[2], co[2];
 
 	for (int k = 0; k < 2; k++) {
@@ -524,6 +567,7 @@ blend_rows(const struct blend_mix *m, const struct blend_picture *from, const st
 
 				edge = edge < 0 ? 0 : edge > 1 ? 1 : edge;
 				memset(share[k] + ((size_t)i << k), (int)(edge * m->old * 255), 1u << k);
+				memset(there[k] + ((size_t)i << k), (int)(end_at(&ends, m->a * x + m->bx) * 255), 1u << k);
 				u = (ox + 0.5f) * n - 0.5f;
 				u = u < 0 ? 0 : u > n - 1.001f ? n - 1.001f : u;
 				co[k].at[i] = (uint32_t)u;
@@ -586,10 +630,28 @@ blend_rows(const struct blend_mix *m, const struct blend_picture *from, const st
 			const float oy = in_old(m, y, m->by, m->place.dy, m->place.scale) / shape;
 			float edge = (0.5f - fabsf(oy)) / 0.06f;
 
-			if (edge <= 0) {
+			const uint32_t new_down = (uint32_t)(end_at(&under, m->a * y + m->by) * 256);
+			const bool lacks = ends.side != 0 || new_down < 256;
+
+			if (edge <= 0 && !lacks) {
 				continue;
 			}
-			const uint32_t down = (uint32_t)((edge > 1 ? 1 : edge) * 256);
+			uint32_t down = (uint32_t)((edge < 0 ? 0 : edge > 1 ? 1 : edge) * 256);
+			const uint8_t *much_of = share[k];
+
+			if (lacks) {
+				/* (the old one's part, or all that the new one lacks there) */
+				const uint8_t *restrict s = share[k], *restrict t = there[k];
+				uint8_t *restrict p = parts;
+
+				for (uint32_t i = 0; i < w; i++) {
+					const uint32_t q = s[i] * down >> 8, lack = 255 - (t[i] * new_down >> 8);
+
+					p[i] = (uint8_t)(q > lack ? q : lack);
+				}
+				much_of = parts;
+				down = 256;
+			}
 
 			sample_row(so, ts, rows, w, (oy + 0.5f) * rows - 0.5f, &co[k], n, k + 1, tmp, row_o);
 			uint32_t i = 0;
@@ -597,7 +659,7 @@ blend_rows(const struct blend_mix *m, const struct blend_picture *from, const st
 			const uint16x8_t much = vdupq_n_u16((uint16_t)down);
 
 			for (; i + 16 <= w; i += 16) {
-				const uint8x16_t s = vld1q_u8(share[k] + i), n16 = vld1q_u8(out + i), o16 = vld1q_u8(row_o + i);
+				const uint8x16_t s = vld1q_u8(much_of + i), n16 = vld1q_u8(out + i), o16 = vld1q_u8(row_o + i);
 				const uint8x8_t ql = vshrn_n_u16(vmulq_u16(vmovl_u8(vget_low_u8(s)), much), 8),
 				    qh = vshrn_n_u16(vmulq_u16(vmovl_high_u8(s), much), 8);
 				/* n * (256 - q) + o * q */
@@ -608,7 +670,7 @@ blend_rows(const struct blend_mix *m, const struct blend_picture *from, const st
 			}
 #endif
 			for (; i < w; i++) {
-				const uint32_t q = share[k][i] * down >> 8;
+				const uint32_t q = much_of[i] * down >> 8;
 
 				out[i] = (uint8_t)((out[i] * (256 - q) + row_o[i] * q + 128) >> 8);
 			}

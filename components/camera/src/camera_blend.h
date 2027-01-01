@@ -37,11 +37,12 @@ struct blend_mix {
 	float           light;          /* the new one's luma above black times this ... */
 	float           cb, cr;         /* ... and this added to its chroma (both of 256) */
 	int             black;          /* 16 for video range, 0 for full (of 256 as well) */
+	bool            fill;           /* there is an old picture, for where the new one, moved over, has nothing */
 };
 
 /*
  * The mix for the moment: `t' 1 at the change, 0 when it is over. The new picture shows `more' (mostly 1 and up) than is wanted of it,
- * which leaves room to move it in; no further than that. What is shown begins as the old lens last had it, and ends as the new
+ * which leaves room to move it in; further only if `fill' is set, and the old one is there then until it is over. What is shown begins as the old lens last had it, and ends as the new
  * one is to have it, whatever part of the made picture is shown meanwhile.
  */
 void blend_ease(struct blend_mix *m, float t, float old, float more);

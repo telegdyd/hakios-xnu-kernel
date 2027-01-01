@@ -133,25 +133,89 @@ wide_alike(void)
 	return same && sum < 3 && most < 24;
 }
 
-int
-main(int argc, char **argv)
+/* how unlike two pictures are in the strip along each side of them, a sixteenth wide: the worst of the four */
+static double
+unlike_sides(const struct blend_picture *a, const struct blend_picture *b)
 {
-	if (!wide_alike()) {
-		printf("FAILED: ten bits are mixed otherwise\n");
-		return 1;
+	double worst = 0;
+
+	for (int side = 0; side < 4; side++) {
+		const uint32_t w = side < 2 ? a->width / 16 : a->width, h = side < 2 ? a->height : a->height / 16;
+		const uint32_t x0 = side == 1 ? a->width - w : 0, y0 = side == 3 ? a->height - h : 0;
+		double sum = 0;
+
+		for (uint32_t j = y0; j < y0 + h; j++) {
+			for (uint32_t i = x0; i < x0 + w; i++) {
+				sum += a->wide ? abs(((const uint16_t *)(const void *)(a->luma + (size_t)j * a->luma_stride))[i] -
+				    ((const uint16_t *)(const void *)(b->luma + (size_t)j * b->luma_stride))[i]) / 256.0 :
+				    abs(a->luma[(size_t)j * a->luma_stride + i] - b->luma[(size_t)j * b->luma_stride + i]);
+			}
+		}
+		worst = fmax(worst, sum / w / h);
 	}
-	(void)argv;
-	if (argc < 2) {
-		puts("lens-to-lens");
-		return 0;
+	return worst;
+}
+
+/*
+ * A thing some cm away as the zoom gets to 1x: the main lens has it elsewhere, and nothing beside its picture to be moved in. At
+ * the change it stands where the old lens had it, up to the picture's sides, and goes over from there a little at a time.
+ */
+static bool
+near_thing(float dx, float dy, bool wide)
+{
+	struct blend_picture p[4] = { picture(1654, 1240, 1, 0, 0, 1, 0, 0, 1), picture(1654, 1240, 1, dx, dy, 1, 0, 0, 1),
+		picture(1654, 1240, 1, 0, 0, 1, 0, 0, 0), { 0 } };
+	struct blend_picture o = p[0], n = p[1], made = p[2], ws[3];
+	bool good = true;
+	float was = 0, step = 0;
+
+	for (int i = 0; wide && i < 3; i++) {
+		ws[i] = widened(&p[i]);
 	}
+	if (wide) {
+		o = ws[0], n = ws[1], made = ws[2];
+	}
+	struct blend_mix m = { .place = blend_find(&o, &n, 1, NULL), .crop_was = 1, .crop = 1, .light = 1, .black = 16, .fill = true };
+	const double apart = unlike(&p[0], &p[1]);
+
+	/* (the old picture itself has gone over by then: what is seen of it is only what the new one lacks) */
+	blend_ease(&m, 1, 0, 1);
+	blend_rows(&m, &o, &n, &made, 0, made.height);
+	const double sides = unlike_sides(&o, &made), whole = wide ? 0 : unlike(&o, &made);
+
+	good = good && m.place.sure && sides < 3 && whole < 2.5;
+	for (int i = 0; i <= 15; i++) {
+		blend_ease(&m, 1 - i / 15.0f, 0, 1);
+		const float at = hypotf(m.bx, m.by);
+
+		step = i > 0 && fabsf(at - was) > step ? fabsf(at - was) : step;
+		was = at;
+	}
+	good = good && step < 0.12f * hypotf(dx, dy) && was == 0;
+	blend_rows(&m, &o, &n, &made, 0, made.height);
+	good = good && unlike_sides(&n, &made) == 0;
+	printf("near, %.2f %.2f%s: %.1f apart; at the change %.2f off, %.2f at the sides; then at most %.4f a picture%s\n", dx, dy,
+	    wide ? " in ten bits" : "", apart, whole, sides, step, good ? "" : ": FAILED");
+	for (int i = 0; i < 3; i++) {
+		free(p[i].luma), free(p[i].chroma);
+		if (wide) {
+			free(ws[i].luma), free(ws[i].chroma);
+		}
+	}
+	return good;
+}
+
+/* one lens's picture on the next one's: found, matched, gone over to and left */
+static bool
+lens_to_lens(unsigned k)
+{
 	static const struct { float s, dx, dy, reckoned, gain; int cb, noise; } cases[] = {
 		{ 1.00f, 0.00f, 0.00f, 1.00f, 1.0f, 0, 0 }, { 1.05f, 0.03f, -0.01f, 1.00f, 1.0f, 0, 2 },
 		{ 0.93f, -0.06f, 0.02f, 1.00f, 0.7f, 8, 4 }, { 0.62f, 0.02f, 0.01f, 0.65f, 1.2f, -6, 6 },
 		{ 1.70f, -0.05f, 0.03f, 1.60f, 0.8f, 4, 6 }, { 1.12f, 0.08f, 0.04f, 1.00f, 1.1f, 0, 10 },
 	};
 
-	for (unsigned k = 0; k < sizeof(cases) / sizeof(cases[0]); k++) {
+	{
 		struct blend_picture o = picture(1654, 1240, 1, 0, 0, 1, 0, cases[k].noise, 1);
 		struct blend_picture n = picture(1654, 1240, cases[k].s, cases[k].dx, cases[k].dy, cases[k].gain, cases[k].cb, cases[k].noise, 1);
 		struct blend_picture made = picture(1654, 1240, 1, 0, 0, 1, 0, 0, 0);
@@ -195,6 +259,12 @@ main(int argc, char **argv)
 		}
 		free(o.luma), free(o.chroma), free(n.luma), free(n.chroma), free(made.luma), free(made.chroma), free(alone.luma), free(alone.chroma);
 	}
+	return true;
+}
+
+static bool
+nothing_to_go_by(void)
+{
 	/* the dark, a wall, another scene, and a wall by two lenses that are both darker towards their corners: not found */
 	for (int k = 0; k < 4; k++) {
 		struct blend_picture o = picture(2304, 1296, 1, 0, 0, k ? 1 : 0.02f, 0, 3, k == 1 || k == 3 ? 0 : 1);
@@ -213,6 +283,30 @@ main(int argc, char **argv)
 		assert(!p.sure && p.scale == 1.1f && p.dx == 0 && p.dy == 0);
 		free(o.luma), free(o.chroma), free(n.luma), free(n.chroma);
 	}
-	puts("camera_blend_test: all passed");
-	return 0;
+	return true;
+}
+
+int
+main(int argc, char **argv)
+{
+	static const char *const names[] = { "ten-bits", "lens-0", "lens-1", "lens-2", "lens-3", "lens-4", "lens-5", "nothing-to-go-by",
+		"near-right", "near-left", "near-below", "near-ten-bits", "near-hardly" };
+	static const struct { float dx, dy; bool wide; } near[] = { { 0.06f, 0, false }, { -0.09f, 0.03f, false }, { 0.02f, -0.05f, false },
+		{ 0.06f, 0.02f, true }, { -0.004f, 0, false } };
+	unsigned i = 0;
+
+	if (argc < 2) {
+		for (; i < sizeof(names) / sizeof(names[0]); i++) {
+			puts(names[i]);
+		}
+		return 0;
+	}
+	while (i < sizeof(names) / sizeof(names[0]) && strcmp(argv[1], names[i]) != 0) {
+		i++;
+	}
+	const bool good = i == 0 ? wide_alike() : i < 7 ? lens_to_lens(i - 1) : i == 7 ? nothing_to_go_by() :
+	    i < sizeof(names) / sizeof(names[0]) && near_thing(near[i - 8].dx, near[i - 8].dy, near[i - 8].wide);
+
+	printf("camera_blend_test %s: %s\n", argv[1], good ? "passed" : "FAILED");
+	return good ? 0 : 1;
 }
