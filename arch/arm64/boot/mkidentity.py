@@ -117,7 +117,7 @@ def unwrap(raw):
 def emit_empty(label):
     # One property whose name no device tree uses and whose length is zero: dt_identity copies it as an
     # empty, harmless property, dt_identity_one never matches it, and no array is of length zero.
-    print('/* placeholder: no properties (made without an IPSW) */')
+    print('/* no properties: made without an IPSW, or a device that has none of these */')
     print(f'static const struct identity_prop {label}[] = {{ {{ "hakios-placeholder", 0, 0 }} }};')
     print(f'static const unsigned char {label}_data[] = {{ 0 }};\n')
 
@@ -135,9 +135,9 @@ def placeholder():
 
 # The iPhone's screen, which the kernel's display reports (MiniIOMobileFramebuffer) and MobileGestalt holds
 # against the device's class: /product's artwork-device-subtype is its height in pixels, artwork-scale-factor
-# its pixels a point, and the width goes with the height (every iPhone since the iPhone 8).
+# its pixels a point, and the width goes with the height (every iPhone since the iPhone 8, and the iPad 7 to 9: 2160).
 WIDTHS = {1334: 750, 1792: 828, 2208: 1242, 2340: 1080, 2436: 1125, 2532: 1170, 2556: 1179, 2622: 1206,
-          2688: 1242, 2778: 1284, 2796: 1290, 2868: 1320}
+          2688: 1242, 2778: 1284, 2796: 1290, 2868: 1320, 2160: 1620}
 PLACEHOLDER_SCREEN = (1125, 2436, 3)    # the iPhone X's, which the display had before it was the identity's
 
 
@@ -183,7 +183,9 @@ def identity(raw):
     # (the camera's: the loader takes from it what the hardware here has, the flash so far)
     return platform_name(children), screen(children['product'][0]), [
         ('identity_root', kept(root[0], ROOT_SKIP)), ('identity_product', kept(children['product'][0], NODE_SKIP)),
-        ('identity_haptics', kept(product['haptics'][0], NODE_SKIP)), ('identity_camera', kept(product['camera'][0], NODE_SKIP))]
+        # (an iPad has no haptics: a section with nothing in it, as a placeholder's)
+        *((label, kept(product[name][0], NODE_SKIP) if name in product else [])
+          for label, name in (('identity_haptics', 'haptics'), ('identity_camera', 'camera')))]
 
 
 BLOB_MAGIC = b'IDNT'
@@ -228,7 +230,7 @@ def main():
     print(f'#define IDENTITY_PLATFORM_NAME "{platform}"     /* the SoC (/arm-io compatible) */\n')
     print_screen(*size)
     for label, props in sections:
-        emit(label, props, ())
+        emit(label, props, ()) if props else emit_empty(label)
 
 
 if __name__ == '__main__':

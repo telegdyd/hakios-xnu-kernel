@@ -437,6 +437,11 @@ SCREEN_CLASS = '375w-812h@3x~iphone'
 IPSW_CLASS = '414w-896h@2x~iphone'
 
 
+def defaults_file(device):
+    """the table that names a new device's wallpaper; an IPSW has the one of its own device, iphone or ipad"""
+    return os.path.join(WORK, f'Library/Wallpaper/DefaultWallpapers~{device}.plist')
+
+
 def stock_wallpapers():
     """
     The IPSW's own wallpapers, the default among them (DefaultWallpapers~iphone.plist: 7565, "iOS 17"), offered for
@@ -444,9 +449,13 @@ def stock_wallpapers():
     files (hard links), named for that class, its Wallpaper.plist saying so. WallpaperKit takes a wallpaper only for
     its own screen class ("no compatible wallpaper" for the iPhone 11's on this one, and PosterBoard's fallback was
     black); the layered animations scale to the screen.
+    An iPad's system is shown at its own iPad's size (the loader's identity), which its wallpapers are made for.
     """
     import plistlib
 
+    if not os.path.exists(defaults_file('iphone')):
+        print('mkimage26: an iPad\'s system: its wallpapers as they are, for its own screen class')
+        return
     root = os.path.join(WORK, 'Library/Wallpaper/Collections')
     made = 0
     for collection in sorted(os.listdir(root)) if os.path.isdir(root) else []:
@@ -498,7 +507,7 @@ def default_wallpaper():
     import plistlib
 
     identifier = wallpaper_identifier(os.environ.get('WALLPAPER', 'yellow'))
-    path = os.path.join(WORK, 'Library/Wallpaper/DefaultWallpapers~iphone.plist')
+    path = next(filter(os.path.exists, map(defaults_file, ('iphone', 'ipad'))))
     with open(path, 'rb') as f:
         defaults = plistlib.load(f)
     defaults['default'] = {'wallpaperIdentifier': identifier, 'collectionIdentifier': STRIPE_COLLECTION}

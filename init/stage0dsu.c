@@ -9,7 +9,8 @@
  * partition, darwin (/dev/ufs_darwin: the system image from block 0, tools/darwin-write.py); the
  * Android DSU image in userdata (/dev/ufs_dsu, the loader's partition "dsu") is where it was before
  * that, used only while darwin does not hold the Darwin this image was made for (still 16.5's root,
- * say). This program mounts the volume read only on /flash, makes it the root -- this image goes to
+ * say). In QEMU there is no such storage: there it is the disk image the machine was given (tools/qemu-kernel.sh --disk,
+ * /dev/rvblk0). This program mounts the volume read only on /flash, makes it the root -- this image goes to
  * /hakios, where the system volume has the directory stage0 mounts it on otherwise (init/stage0.c)
  * -- and runs init from there, as stage0 does: from then on all is as in a boot from the system
  * image in memory.
@@ -74,6 +75,7 @@ main(int argc, char **argv, char **envp)
 	static const char switch_to[] = "/flash hakios";
 	int fd = open("/dev/console", O_RDWR, 0);
 	const char *dev = "/dev/ufs_darwin";
+	struct stat node;
 	char ver[32];
 
 	(void)argc, (void)argv;
@@ -84,6 +86,9 @@ main(int argc, char **argv, char **envp)
 		close(fd);
 	}
 	printf("\n=== stage0dsu: the system volume from the phone's storage ===\n");
+	if (stat("/dev/rvblk0", &node) == 0) {
+		dev = "/dev/rvblk0";            /* QEMU's disk (boot-arg virtio_blk=1): no phone has one */
+	}
 	/* (the nodes are made before the first process runs; a few tries in case they are not there yet) */
 	if (mount_system(dev, 50) != 0) {
 		printf("stage0dsu: cannot mount %s on /flash: %s\n", dev, strerror(errno));
