@@ -126,17 +126,15 @@ export DARWIN_FW="$HOME/darwin_kernel/darwin27"
 export OBJ="$PWD/darwin/userland/obj27"
 bash kernel/build.sh
 arch/arm64/tools/pacstrip cache "$DARWIN_FW/dyld-strip" "$DARWIN_FW"/dyld/dyld_shared_cache_arm64e{,.[0-9]*}
-python3 darwin/tools/fips26.py "$DARWIN_FW/dyld-strip" \
-    AE2C707EB9149A03BA76C9B332CA5C2FBF758191271C221E28EACA40D8065C18 \
-    F0BBB5196E13FC74FEF80014965B915B0882AD557535BCAA07E34BA4959771D1
-BUILD=24B119 bash darwin/userland/inj26.sh
+python3 darwin/tools/fips26.py "$DARWIN_FW/dyld-strip"
+bash darwin/userland/inj26.sh
 bash darwin/userland/root26-darwin.sh
 LAUNCHDAEMONS="$DARWIN_FW/jobs26" WORK="$DARWIN_FW/image-tree-prune" \
     python3 darwin/tools/mkimage26.py --prune "$DARWIN_FW/system27-prune.apfs"
 python3 darwin/tools/boot26.py --wifi-mac AA:BB:CC:DD:EE:FF
 ```
 
-(The two FIPS values come from the first boot's log: "In variable" and "MAC generated".)
+(`fips26.py` works the FIPS value out itself since 2027-01; the two of this build had come from its first boot's log.)
 
 What stood between Darwin 27 and its home screen, in order:
 

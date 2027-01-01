@@ -8,6 +8,8 @@ nothing has authenticated when it is read, and the launchd jobs mkjobs.py writes
 """
 import importlib.util
 import io
+import hashlib
+import hmac
 import os
 import plistlib
 import shutil
@@ -141,53 +143,74 @@ class Pacstrip(unittest.TestCase):
                 self.assertEqual(load(name).PACSTRIP, '/elsewhere/pacstrip', name)
 
 
+def small_cache(directory, code, stored):
+    """A shared cache of one library, libcorecrypto: its code and its stored value, in the cache's second file"""
+    directory.mkdir()
+    base, place = 0x180004000, 0x400
+    sections = b''.join(name.ljust(16, b'\0') + b'__TEXT'.ljust(16, b'\0') + struct.pack('<QQ8I', address, size, *[0] * 8)
+                        for name, address, size in ((b'__text', base + place, len(code)), (b'__fips_hmacs', base + 0x1000, 32)))
+    segment = struct.pack('<II', 0x19, 72 + len(sections)) + b'__TEXT'.ljust(16, b'\0') + \
+        struct.pack('<4Q4I', base, 0x4000, 0, 0x4000, 5, 5, 2, 0) + sections
+    image = struct.pack('<8I', 0xfeedfacf, 0x0100000c, 2, 6, 1, len(segment), 0, 0) + segment
+    image = (image.ljust(place, b'\0') + code).ljust(0x1000, b'\0') + stored
+    head = bytearray(0x1000)
+    head[:16] = b'dyld_v1  arm64e\0'
+    struct.pack_into('<II', head, 0x10, 0x200, 1)               # one mapping: this file's own
+    struct.pack_into('<QQQII', head, 0x200, 0x180000000, 0x1000, 0, 5, 5)
+    main = bytearray(head)
+    struct.pack_into('<II', main, 0x1C0, 0x300, 1)              # one image
+    struct.pack_into('<QQQII', main, 0x300, base, 0, 0, 0x340, 0)
+    main[0x340:0x368] = b'/usr/lib/system/libcorecrypto.dylib\0'.ljust(40, b'\0')
+    (directory / 'dyld_shared_cache_arm64e').write_bytes(main)
+    struct.pack_into('<QQQII', head, 0x200, base, 0x4000, 0x1000, 5, 5)
+    (directory / 'dyld_shared_cache_arm64e.01').write_bytes(bytes(head) + image.ljust(0x4000, b'\0'))
+    return directory / 'dyld_shared_cache_arm64e.01', 0x1000 + 0x1000
+
+
 class Fips26(unittest.TestCase):
     """with a pacstrip that writes down what it was asked"""
+    APPLES, OURS = b'code with its pointer authentication', b'code that pacstrip has rewritten....'
+
     def setUp(self):
         self.dir = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.dir)
-        self.cache = self.dir / 'dyld-strip'
-        self.cache.mkdir()
         self.calls = self.dir / 'calls'
         self.pacstrip = self.dir / 'pacstrip'
         self.pacstrip.write_text(f'#!/bin/sh\necho "$@" >> "{self.calls}"\n')
         self.pacstrip.chmod(0o755)
-        self.fips26 = load('fips26')
+        self.stored, self.computed = (hmac.new(b'\0', code, hashlib.sha256).digest() for code in (self.APPLES, self.OURS))
 
-    def run_fips26(self, pacstrip):
-        return subprocess.run([sys.executable, str(ROOT / 'darwin/tools/fips26.py'), str(self.cache)],
-                              env=dict(os.environ, PACSTRIP=str(pacstrip)), capture_output=True, text=True, timeout=60)
+    def run_fips26(self, stored, original=None, pacstrip=None):
+        """over a rewritten cache that holds STORED, beside Apple's with ORIGINAL: the run, and what the cache holds then"""
+        small_cache(self.dir / 'dyld', self.APPLES, original or self.stored)
+        part, at = small_cache(self.dir / 'dyld-strip', self.OURS, stored)
+        r = subprocess.run([sys.executable, str(ROOT / 'darwin/tools/fips26.py'), str(self.dir / 'dyld-strip')],
+                           env=dict(os.environ, PACSTRIP=str(pacstrip or self.pacstrip)), capture_output=True, text=True, timeout=60)
+        return r, part, part.read_bytes()[at:at + 32]
 
     def test_the_stored_value_is_replaced_and_the_file_resigned(self):
-        part = self.cache / 'dyld_shared_cache_arm64e.01'
-        part.write_bytes(bytes(100) + self.fips26.STORED + bytes(100))
-        r = self.run_fips26(self.pacstrip)
+        r, part, holds = self.run_fips26(self.stored)
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(part.read_bytes(), bytes(100) + self.fips26.COMPUTED + bytes(100))
+        self.assertEqual(holds, self.computed)
         self.assertEqual(self.calls.read_text().split(), ['resign', str(part)])
 
     def test_run_again_it_resigns_what_has_the_computed_value(self):
         # (an earlier run that replaced the value and stopped before its resign: the pages' hashes are still the old)
-        part = self.cache / 'dyld_shared_cache_arm64e.01'
-        part.write_bytes(bytes(100) + self.fips26.COMPUTED + bytes(100))
-        (self.cache / 'dyld_shared_cache_arm64e.02').write_bytes(bytes(300))
-        r = self.run_fips26(self.pacstrip)
+        r, part, holds = self.run_fips26(self.computed)
         self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(holds, self.computed)
         self.assertTrue(self.calls.exists(), 'not resigned')
         self.assertEqual(self.calls.read_text().split(), ['resign', str(part)])
 
     def test_without_pacstrip_nothing_is_written(self):
-        part = self.cache / 'dyld_shared_cache_arm64e.01'
-        before = bytes(100) + self.fips26.STORED + bytes(100)
-        part.write_bytes(before)
-        r = self.run_fips26(self.dir / 'no-pacstrip')
+        r, _, holds = self.run_fips26(self.stored, pacstrip=self.dir / 'no-pacstrip')
         self.assertNotEqual(r.returncode, 0)
-        self.assertEqual(part.read_bytes(), before)
+        self.assertEqual(holds, self.stored)
 
-    def test_a_cache_with_neither_value_is_refused(self):
-        (self.cache / 'dyld_shared_cache_arm64e.01').write_bytes(bytes(300))
-        r = self.run_fips26(self.pacstrip)
+    def test_a_system_whose_value_is_made_another_way_is_refused(self):
+        r, _, holds = self.run_fips26(self.stored, original=bytes(32))
         self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(holds, self.stored)
         self.assertFalse(self.calls.exists())
 
 

@@ -146,9 +146,7 @@ darwin27/dyld/             dyld_shared_cache_arm64e и его подкэши (.0
 export DARWIN_FW=$DK/darwin27
 cc -O2 -o arch/arm64/tools/pacstrip arch/arm64/tools/pacstrip.c -lcrypto
 arch/arm64/tools/pacstrip cache "$DARWIN_FW/dyld-strip" "$DARWIN_FW"/dyld/dyld_shared_cache_arm64e{,.[0-9]*}
-python3 darwin/tools/fips26.py "$DARWIN_FW/dyld-strip" \
-    AE2C707EB9149A03BA76C9B332CA5C2FBF758191271C221E28EACA40D8065C18 \
-    F0BBB5196E13FC74FEF80014965B915B0882AD557535BCAA07E34BA4959771D1
+python3 darwin/tools/fips26.py "$DARWIN_FW/dyld-strip"
 ```
 
 Два значения FIPS относятся к 24B119. Для другой сборки они берутся из лога первой загрузки
@@ -161,7 +159,7 @@ mk-mesa.sh (в каталоге tools), потом `darwin/userland/mesa26e.sh` 
 
 ```sh
 export OBJ=$PWD/darwin/userland/obj27
-BUILD=24B119 bash darwin/userland/inj26.sh             # наши библиотеки, arm64e
+bash darwin/userland/inj26.sh             # наши библиотеки, arm64e
 bash darwin/userland/root26-darwin.sh                  # $DARWIN_FW/root26-darwin.apfs и $DARWIN_FW/jobs26
 LAUNCHDAEMONS="$DARWIN_FW/jobs26" WORK="$DARWIN_FW/image-tree-prune" \
     python3 darwin/tools/mkimage26.py --prune "$DARWIN_FW/system27-prune.apfs"
