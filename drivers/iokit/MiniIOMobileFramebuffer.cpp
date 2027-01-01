@@ -6398,7 +6398,8 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 		{
 			uint32_t intfFrames = 0, noNew = 0;
 
-			if (mdss) {
+			/* (a board without display-flip, QEMU among them, has no interface mapped to read) */
+			if (mdss && gIntf != 0) {
 				uint32_t cur = intfRead(INTF_FRAME_COUNT);
 
 				if (fStatHasIntfFrame) {
