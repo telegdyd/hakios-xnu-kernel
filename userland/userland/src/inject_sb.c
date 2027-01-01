@@ -251,20 +251,17 @@ replace_method(const char *class_name, const char *selector, uintptr_t expected,
 	return replace_method_of_kind('-', class_name, selector, expected, replacement, original_out);
 }
 
-/* UIKitCore 24B119 (iOS 27.2); the values below are unslid IMPs from its dyld shared cache. */
-#if defined(HAKIOS_IOS27)
-#define UIDeviceBatteryLevelIMP             0x1855c6becUL
-#define UIDeviceBatteryStateIMP             0x184c6c448UL
-#define UIBatteryViewShowsPercentageIMP     0x184dd3838UL
-#define UIBatteryViewSetShowsPercentageIMP  0x1847a8908UL
-#define UIBatteryViewShouldShowBoltIMP      0x184d8deacUL
-#define UIBatteryViewChargePercentIMP       0x184a90bbcUL
-#define UIBatteryViewSetChargePercentIMP    0x184e58184UL
-#define SBIconListViewSetCellVisibilityIMP  0x1c5e23080UL
-#define SBHWidgetStackVCForcesVisibleIMP    0x1c604ffe0UL
-#define SBHWidgetStackVCSetContentVisIMP    0x1c604acfcUL
-#define SBHWidgetStackVCSetPresModeIMP      0x1c604ad20UL
-#else
+/*
+ * The unslid addresses of what is replaced here. For Darwin 26 and 27 darwin/userland/inj26.sh gives them, those of the very
+ * system the library is for (system_addresses.h, from darwin/systems/; 0: not in that one); these are 16.5's.
+ */
+#if !defined(HAKIOS_SYSTEM)
+#define SB_ACTIVATION                       0x1c4bc8dfcUL
+#define SB_SETUP                            0x1c4cdd3a4UL
+#define SB_SNAPSHOT_FORMAT                  0x1f1c91480UL
+#define SB_LONG_PRESS                       0x1c4f6ab44UL
+#define SB_POSTER                           0x1c507e0fcUL
+#define SB_TELEPHONY_ERROR                  0x1c4b278dcUL
 #define UIDeviceBatteryLevelIMP             0x1897021b0UL
 #define UIDeviceBatteryStateIMP             0x189209794UL
 #define UIBatteryViewShowsPercentageIMP     0x189a9370cUL
@@ -272,6 +269,9 @@ replace_method(const char *class_name, const char *selector, uintptr_t expected,
 #define UIBatteryViewShouldShowBoltIMP      0x189203e28UL
 #define UIBatteryViewChargePercentIMP       0x189a935d8UL
 #define UIBatteryViewSetChargePercentIMP    0x18928d310UL
+#define SB_POLICY_AGGREGATOR                "SBMainDisplayPolicyAggregator"
+#else
+#define SB_POLICY_AGGREGATOR                "SBPolicyAggregator"
 #endif
 
 /*
@@ -2444,7 +2444,7 @@ hakios_springboard_init(void)
 	 */
 	setvbuf(stdout, NULL, _IONBF, 0);
 	coremotion_orientation_fix(slide, say);
-	activation = replace_method("SBLockdownManager", "_setupActivationState", 0x1c4bc8dfcUL, (IMP)setup_activation_state,
+	activation = replace_method("SBLockdownManager", "_setupActivationState", SB_ACTIVATION, (IMP)setup_activation_state,
 	    NULL);
 	_dyld_register_func_for_add_image(image_added);         /* Siri's orb, whose framework comes late */
 	/* boot-arg setup=1: the setup assistant ("Hello") as on an iPhone, when the purplebuddy state says it is not done
@@ -2457,19 +2457,19 @@ hakios_springboard_init(void)
 		setup_wanted = sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && strstr(args, "setup=1") != NULL;
 	}
 	if (!setup_wanted) {
-		replace_method("SBSetupManager", "_setSetupRequiredReason:", 0x1c4cdd3a4UL, (IMP)set_setup_required_reason,
+		replace_method("SBSetupManager", "_setSetupRequiredReason:", SB_SETUP, (IMP)set_setup_required_reason,
 		    (IMP *)&original_set_setup_required_reason);
 	}
 	snapshot_format = replace_method_of_kind('+', "XBApplicationSnapshotManifestImpl", "_outputFormatForSnapshot:",
-	    0x1f1c91480UL, (IMP)snapshot_output_format, NULL);
+	    SB_SNAPSHOT_FORMAT, (IMP)snapshot_output_format, NULL);
 	plain_vibrancy();
-	replace_method("SBLockHardwareButton", "longPress:", 0x1c4f6ab44UL, (IMP)lock_long_press,
+	replace_method("SBLockHardwareButton", "longPress:", SB_LONG_PRESS, (IMP)lock_long_press,
 	    (IMP *)&original_lock_long_press);
-	poster_switcher = replace_method("SBMainDisplayPolicyAggregator", "_allowsCapabilityPosterSwitcherWithExplanation:",
-	    0x1c507e0fcUL, (IMP)poster_switcher_allowed, (IMP *)&original_poster_switcher_allowed);
+	poster_switcher = replace_method(SB_POLICY_AGGREGATOR, "_allowsCapabilityPosterSwitcherWithExplanation:",
+	    SB_POSTER, (IMP)poster_switcher_allowed, (IMP *)&original_poster_switcher_allowed);
 	replace_method("SBAppSwitcherPageView", "_createOrDestroyWallpaperOverlayView", 0x1c4af7860UL,
 	    (IMP)switcher_wallpaper_overlay, (IMP *)&original_switcher_wallpaper_overlay);
-	replace_method("SBTelephonyManager", "_serverConnectionDidError:", 0x1c4b278dcUL,
+	replace_method("SBTelephonyManager", "_serverConnectionDidError:", SB_TELEPHONY_ERROR,
 	    (IMP)telephony_connection_error, (IMP *)&original_telephony_connection_error);
 	/*
 	 * Battery hooks on UIDevice: these are the methods every app and SpringBoard itself calls, so

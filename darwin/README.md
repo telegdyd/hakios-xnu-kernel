@@ -36,7 +36,7 @@ It defaults to `ios27/` beside the repository. The images and the launchd jobs a
 | `heic_vt.c` | HEIC pictures decoded at all: CMPhoto's software path goes through VideoToolbox's tile decoder, which fails here (-12902, every pixel of the picture empty -- the App Store's icons among them); its decode options get `UseVTDecompression`, and a plain VideoToolbox session decodes the HEVC in software. | Every application, as part of `libhakios-statusbar.dylib`; SpringBoard, as part of `libhakios-sb.dylib`. | Built by `inj26.sh` (CMPhoto weakly linked). |
 | `console_log.c` | `libhakios-console.dylib`: the standard error of its program goes to the console, so into the loader's log. | The programs named in `CONSOLE_LOG="NAME ..."` for `root26-darwin.sh`. | Built by `inj26.sh`. |
 | `tweak_test.c`, `tweak_test.plist` | `hakios-tweaktest.dylib`: a tweak as a package installs it, to check the tweak path: the tweak loader (`libhakios-tweaks.dylib`, `components/tweaks/inject_tweaks.c`) finds it in `/var/jb/usr/lib/TweakInject` by its filter (Settings), opens it, and it hooks `-[UIViewController viewDidLoad]` through ElleKit's `MSHookMessageEx`, saying each step on the console. The loader opens no tweak with the boot-arg `notweaks=1`, and none in a SpringBoard started after one that did not run 30 s past opening them. | Settings, once a job list has copied both into `/var/jb/usr/lib/TweakInject` | Built by `inj26.sh`; the package manager's prefix in the system image (`components/tweaks/tools/mk-jb.sh`, then `mkimage26.py`). |
-| `inj26.sh` | Builds the libraries above and the first generation's (`libhakios`, `libhakios-sb`, `libhakios-app`) and the audio plug-in, arm64e. It puts SpringBoard's addresses for the Darwin build in (`BUILD`), then runs `pacstrip` and `ldid` over each. Output: `OBJ`. | `root26-darwin.sh` | `env.sh`'s. |
+| `inj26.sh` | Builds the libraries above and the first generation's (`libhakios`, `libhakios-sb`, `libhakios-app`) and the audio plug-in, arm64e. They are compiled with the addresses of the system in `IOS` (`darwin/systems/`), then it runs `pacstrip` and `ldid` over each. Output: `OBJ`. | `root26-darwin.sh` | `env.sh`'s. |
 | `arcturus.sh` | The Metal plug-in, arm64e: `graphics/arcturus/runtime/ArcturusEngineCA.m` over `graphics/arcturus/`'s driver and Mesa's compiler (`graphics/arcturus/tools/mk-mesa.sh`), then `pacstrip` and `ldid`. Output: `$OBJ/HakiosMetal`. [Documentation/metal-glass.md](../Documentation/metal-glass.md) | `root26-darwin.sh` | `env.sh`'s, meson, ninja. |
 | `root26-darwin.sh` | The small image (`/hakios`) for a boot towards SpringBoard: `init`, `stage0`, `stage0dsu` as its `/sbin/launchd` (with `/dev` and `/flash`: a payload whose only RAM disk it is boots from it), the libraries, the Metal plug-in when built, `net_test`, `rwtouch`, `uibench` (and `share/uibench.steps`), the phone's firmware (`firmware/BOARD/fw/`; its `network`, the Wi-Fi passphrase, not with `SHARE=1`, and otherwise an image readable by its owner alone), the lines of `inject.conf`, and what Darwin expects in `/private/var`. Every Mach-O is signed ad hoc. It also makes the launchd jobs from Darwin's own plists. Writes `$IOS/root26-darwin.apfs`, `$IOS/jobs26` and `$IOS/flashboot.apfs` (the RAM disk of a boot whose system image is on the flash). `RC_JOBS=FILE`: the commands the demo job runs. | `mkimage26.py` (the jobs), `bench` (the images) | `env.sh`'s, the IPSW, `inj26.sh` run. |
 | `ssh.sh` | An SSH server and a shell for a running Darwin, arm64e: dropbear 2026.94 (keys only, patched by `ssh/dropbear-ios.patch` for a system without `/bin/sh` or `/etc/shells`) with its `scp`, and mksh R59c, downloaded once and checked against their SHA-256. The keys are this machine's `../ssh/` (`authorized_keys`, `ssh_host_ed25519_key`, converted to dropbear's format here), never the repository's. Output: `$OBJ/dropbear`, `scp`, `sh`, `ssh-keys/`. | `root26-darwin.sh`, which puts them into `/hakios/bin` and `/hakios/etc/ssh` (no keys with `SHARE=1`) | `env.sh`'s, curl, a C compiler for this machine. |
@@ -59,7 +59,8 @@ checks their types, and leaves alone what is not as it expects.
 | File | What it does | Needs |
 | --- | --- | --- |
 | `unpack.sh` | Unpacks an IPSW into `IOS`: the system volume and both cryptexes (encrypted images opened with `ipsw fw aea`), LZBITMAP files expanded, links 7z leaves empty made again, `var.skel`, the decoded device tree. | unzip, 7-Zip 23 or newer, `ipsw`, a C compiler. |
-| `fips26.py` | Puts the HMAC that corecrypto computes over its rewritten code in place of the stored one, so that the FIPS self test at boot passes; then `pacstrip resign`. The values in the file are Darwin 26.6.2's (23G90); another build's are given as arguments. | Python, `pacstrip` built beside it. Its input is the rewritten cache. |
+| `fips26.py` | Puts the HMAC that corecrypto computes over its rewritten code in place of the stored one, so that the FIPS self test at boot passes; then `pacstrip resign`. It works the value out from the code, and checks the calculation on Apple's own cache first. | Python, `pacstrip` built beside it. Its input is the rewritten cache, with Apple's in `dyld` beside it. |
+| `system-addresses.py` | The addresses in Apple's shared cache that our libraries use, for the very system in `IOS` (`darwin/systems/`, one file for each): written as `system_addresses.h` for `inj26.sh`, checked against a cache's symbols, or found in the cache of a new system by the code of a known one. | Python. |
 | `select-system.py` | Which files of the system volume an image takes (16.5's rules, applied to 26 and 27). | Python. |
 | `mkvarskel.py` | The template of `/private/var` with its owners and modes, from a `7z l -slt` listing of the system volume. | Python. Run by `unpack.sh`. |
 | `mkimage26.py` | The system image: the chosen files of the IPSW, every arm64e Mach-O through `pacstrip`, the rewritten cache, the launchd jobs and job cache (`LAUNCHDAEMONS=DIR`), the links to the small image's plug-ins. `--min`: a few programs only. `--prune`: smaller for 6 GB of RAM. `--metal`: with the system's Metal libraries. An image above fastboot's 4 GiB - 1 is refused, unless it is `--metal`'s, which is for the flash. | Python, the IPSW with `dyld-strip/`, `$OBJ/stage0`, `pacstrip` built. |
@@ -83,7 +84,9 @@ The libraries and the images are the same for every phone. These things are not:
 - **Which iPhone Darwin is told it is,** and through that the screen layout: `identity.h`, which `arch/arm64/boot/build.sh`
   makes from the IPSW's device tree (`arch/arm64/boot/mkidentity.py`).
 
-The SpringBoard addresses in `inj26.sh` and the values in `fips26.py` belong to a Darwin build, not to a phone.
+The addresses in `darwin/systems/` belong to one system of Apple's, not to a phone, nor to a build number: 24B119 is 27.2 on
+the iPhone 11 and on the iPad 9, whose shared caches differ. `inj26.sh` stops for a system that has no file there; the
+libraries leave what is at a bare address alone in any other cache.
 
 ## Building and booting Darwin 27
 
@@ -92,9 +95,7 @@ The kernel built and `HAKIOS_DEVICES` as for its build, the phone's files in `fi
 ```sh
 darwin/tools/unpack.sh iPhone12,1_27.2_24B119_Restore.ipsw ../ios27
 arch/arm64/tools/pacstrip cache ../ios27/dyld-strip ../ios27/dyld/dyld_shared_cache_arm64e{,.[0-9]*}
-python3 darwin/tools/fips26.py ../ios27/dyld-strip \
-    AE2C707EB9149A03BA76C9B332CA5C2FBF758191271C221E28EACA40D8065C18 \
-    F0BBB5196E13FC74FEF80014965B915B0882AD557535BCAA07E34BA4959771D1
+python3 darwin/tools/fips26.py ../ios27/dyld-strip
 bash darwin/userland/inj26.sh
 bash darwin/userland/arcturus.sh                 # for metal=1
 bash darwin/userland/root26-darwin.sh            # $IOS/root26-darwin.apfs, $IOS/flashboot.apfs, $IOS/jobs26

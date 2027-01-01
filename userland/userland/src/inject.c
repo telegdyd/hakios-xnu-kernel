@@ -3792,7 +3792,9 @@ cpu_profile_start(void)
  * retries bootstrap_look_up() every second and logs 4 syslog() calls per retry, burning ~0.35-0.43 cores in
  * backboardd. Clearing the weak-import pointer to NULL disables CA::EDRClient via Apple's own weak-import guard.
  */
-#define QC_EDR_CREATE_GOT 0x1e1f7f148UL
+#if !defined(HAKIOS_SYSTEM)     /* (darwin/systems/ has it for Darwin 26 and 27; 16.5 has no libEDR) */
+#define QC_EDR_CREATE_GOT 0UL
+#endif
 
 static void
 disable_libedr(const char *arguments)
@@ -3810,6 +3812,10 @@ disable_libedr(const char *arguments)
 	edr = dlsym(RTLD_DEFAULT, "EDRCreateClientForDisplayWithTimeoutAndCallback");
 	if (edr == NULL) {
 		say("hakios: libEDR: EDRCreateClientForDisplayWithTimeoutAndCallback not found; left alone\n");
+		return;
+	}
+	if (QC_EDR_CREATE_GOT == 0) {
+		say("hakios: libEDR: where QuartzCore keeps its import is not known for this system; left alone\n");
 		return;
 	}
 	slot_addr = QC_EDR_CREATE_GOT + slide;
@@ -3849,9 +3855,11 @@ disable_libedr(const char *arguments)
  * (CA::OGL::Context's) does nothing, and the pipelines it asks for are built on the pipeline queue as CoreAnimation
  * builds any other asynchronously: a thread of its own waits for them as well as the main thread did.
  */
-#define VT27_METAL_CONTEXT      0x1e224df10UL   /* vtable for CA::OGL::MetalContext (iOS 27.2) */
+#if !defined(HAKIOS_SYSTEM)     /* (Darwin 27's are in darwin/systems/) */
+#define VT27_METAL_CONTEXT      0UL             /* vtable for CA::OGL::MetalContext */
+#define CA27_WARMUP_SHADERS     0UL             /* CA::OGL::MetalContext::warmup_shaders(bool) */
+#endif
 #define VT27_WARMUP_SLOT        0xf0            /* its warmup_shaders(bool) */
-#define CA27_WARMUP_SHADERS     0x1845d5db8UL   /* CA::OGL::MetalContext::warmup_shaders(bool) */
 #define CA27_WARMUP_DIVERSITY   0x59b           /* the slot's signature: key IA, its address blended with this */
 
 static void (*warmup_original)(void *context, bool flag);

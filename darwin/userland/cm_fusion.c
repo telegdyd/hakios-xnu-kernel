@@ -20,14 +20,19 @@
 #include <string.h>
 #include <sys/sysctl.h>
 
+#include "system_cache.h"
+
 extern const void *_dyld_get_shared_cache_range(size_t *length);
 
 #define CM_CACHE_BASE           0x180000000UL
-#define CM_CAP_MASK_AT          0x1a877238cUL   /* mov x9, #0xfbff in CoreMotion capability dispatch_once block */
-#define CM_CAP_ONCE_AT          0x1ee1597b8UL   /* dispatch_once_t for capability table */
-#define CM_CAP_BITS_AT          0x1ee1597c0UL   /* cached 64-bit capability mask */
+/*
+ * In CoreMotion, unslid (system_addresses.h, from darwin/systems/):
+ *   CM_CAP_MASK_AT        mov x9, #0xfbff in the capability table's dispatch_once block
+ *   CM_CAP_ONCE_AT        dispatch_once_t for the table
+ *   CM_CAP_BITS_AT        the cached 64-bit capability mask
+ *   CM_COMPASS_GEOMAG_AT  CLCompassNotifier::CLCompassNotifier -> CLGeomagneticModelProvider
+ */
 #define CM_SPU_FUSION_BITS      0x2f0ULL        /* bits 4, 5, 6, 7, 9: SPU 6/9/ao/3-axis fusion + CLCompass7 */
-#define CM_COMPASS_GEOMAG_AT    0x1a8765f30UL   /* CLCompassNotifier::CLCompassNotifier -> CLGeomagneticModelProvider */
 
 static void
 cm_patch_word(uintptr_t addr, const uint32_t *was, size_t nwords, uint32_t now)
@@ -76,7 +81,8 @@ cm_fusion_init(void)
 		return;
 	}
 	cache = _dyld_get_shared_cache_range(&cache_len);
-	if (cache == NULL) {
+	/* (the table's two words are data, with nothing to check them by: only in the cache their addresses are from) */
+	if (!system_cache_is_ours(cache) || CM_CAP_MASK_AT == 0 || CM_COMPASS_GEOMAG_AT == 0 || CM_CAP_ONCE_AT == 0 || CM_CAP_BITS_AT == 0) {
 		return;
 	}
 	slide = (uintptr_t)cache - CM_CACHE_BASE;

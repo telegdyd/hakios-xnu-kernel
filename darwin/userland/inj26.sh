@@ -1,15 +1,11 @@
 #!/bin/bash
 # Our libraries for iOS 26/27, arm64e, into $OBJ (darwin/userland/env.sh): the ones the kernel inserts into
 # a few processes (etc/inject.conf of the small image), and the audio server's output device.
-# BUILD: the iOS build they are for (23G90 = 26.6.2, 24B119 = 27.2); default: the unpacked IPSW's.
+# The system they are for is the one unpacked in $IOS: darwin/systems/ has the addresses they use in it.
 set -e
 RN=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 # shellcheck source=env.sh
 source "$RN/userland/env.sh"
-sed_inplace() {
-	if [ "$(uname -s)" = Darwin ]; then sed -i '' "$@"; else sed -i "$@"; fi
-}
-BUILD=${BUILD:-$(python3 -c "import plistlib, sys; print(plistlib.load(open(sys.argv[1], 'rb'))['ProductBuildVersion'])" "$IOS/BuildManifest.plist")}
 O=$OBJ
 mkdir -p "$O" "$O/src"
 # $O is kept between builds, so a library that an earlier commit or a try made may still lie there. What this run makes
@@ -30,9 +26,13 @@ fi
 cp "$US"/src/*.c "$O/src/"
 cp "$US"/src/*.h "$O/src/"
 cp -R "$US/src/board" "$O/src/"    # (the headers the libraries share with the kernel's drivers: board/input.h, ...)
-# SpringBoard's methods that are replaced, at the build's addresses: only those whose code was read and
-# found to do the same as on 16.5 (inject_sb.c checks each against the address it expects and leaves a
-# method alone otherwise).
+# The addresses of Apple's code and data that our libraries use, for the very shared cache of this system (a build number
+# does not tell which: 24B119 is the iPhone 11's and the iPad 9's): system_addresses.h, which every one of them is compiled
+# with. This stops for a system that darwin/systems/ has no file for.
+"$RN/tools/system-addresses.py" header "$IOS" "$O/src/system_addresses.h"
+DYN="$DYN -include $O/src/system_addresses.h"
+# SpringBoard's methods that are replaced: only those whose code was read and found to do the same as on 16.5
+# (inject_sb.c checks each against the address it expects and leaves a method alone otherwise).
 #   -[SBLockdownManager _setupActivationState]: the activation state an int at +8, 2 = activated
 #   -[SBSetupManager _setSetupRequiredReason:]: the reason kept at +8, 0 = no setup assistant
 #   +[XBApplicationSnapshotManifestImpl _outputFormatForSnapshot:]: 0 PNG, 1 ATX (ASTC, compressed on the processor),
@@ -43,18 +43,10 @@ cp -R "$US/src/board" "$O/src/"    # (the headers the libraries share with the k
 #     with PosterBoard a launch angel again (mkimage26.py) it opens, where 16.5's is black
 #   -[SBTelephonyManager _serverConnectionDidError:]: schedules _handleTelephonyDaemonRestart after 1.0 s (same
 #     Mach retry loop resetting the idle timer when CommCenter is denied), verified on 24B119
+# (HAKIOS_IOS27: what differs from 26 in the code round them, such as the reason at +0x38 now)
 SB_DEFS=()
-case $BUILD in
-23G90)	SB_ACTIVATION=0x22450fdc0 SB_SETUP=0x224675b68 SB_SNAPSHOT_FORMAT='' SB_LONG_PRESS='' SB_POSTER='' SB_TELEPHONY_ERROR='' ;;
-24B119)	SB_ACTIVATION=0x2274356b8 SB_SETUP=0x22757d3fc SB_SNAPSHOT_FORMAT=0x2b42c8d38 SB_LONG_PRESS=0x227922350 SB_POSTER=0x2272817c4 SB_TELEPHONY_ERROR=0x227364f44 SB_DEFS=(-DHAKIOS_IOS27) ;;   # 27.2: the reason at +0x38 now; the hook passes 0 on
-*)	echo "inj26.sh: no SpringBoard addresses for $BUILD: those hooks will be left alone" >&2
-	SB_ACTIVATION='' SB_SETUP='' SB_SNAPSHOT_FORMAT='' SB_LONG_PRESS='' SB_POSTER='' SB_TELEPHONY_ERROR='' ;;
-esac
-[ -z "$SB_ACTIVATION" ] || sed_inplace -e "s/0x1c4bc8dfcUL/${SB_ACTIVATION}UL/" -e "s/0x1c4cdd3a4UL/${SB_SETUP}UL/" "$O/src/inject_sb.c"
-[ -z "$SB_SNAPSHOT_FORMAT" ] || sed_inplace -e "s/0x1f1c91480UL/${SB_SNAPSHOT_FORMAT}UL/" "$O/src/inject_sb.c"
-[ -z "$SB_LONG_PRESS" ] || sed_inplace -e "s/0x1c4f6ab44UL/${SB_LONG_PRESS}UL/" "$O/src/inject_sb.c"
-[ -z "$SB_POSTER" ] || sed_inplace -e "s/0x1c507e0fcUL/${SB_POSTER}UL/" -e 's/"SBMainDisplayPolicyAggregator"/"SBPolicyAggregator"/' "$O/src/inject_sb.c"
-[ -z "$SB_TELEPHONY_ERROR" ] || sed_inplace -e "s/0x1c4b278dcUL/${SB_TELEPHONY_ERROR}UL/" "$O/src/inject_sb.c"
+python3 -c "import plistlib, sys; sys.exit(int(plistlib.load(open(sys.argv[1], 'rb'))['ProductVersion'].split('.')[0]) < 27)" \
+	"$IOS/BuildManifest.plist" && SB_DEFS=(-DHAKIOS_IOS27)
 $DYN -dynamiclib -install_name /hakios/lib/libhakios.dylib -framework CoreFoundation -framework IOKit -lobjc -o "$O/libhakios.dylib" "$O/src/inject.c"
 # the status bar's clock past the hole punch: components/statusbar/inject_statusbar.c (16.5's statusbar.c checks 16.5's addresses)
 # (what it knows of each board, user_boards.h, is made from the device packages that are there now)

@@ -22,7 +22,10 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define CM_SEND_CONFIGURATION_AT        0x1a8787f08UL   /* in CLOrientationNotifier::sendConfiguration(), unslid */
+/* in CLOrientationNotifier::sendConfiguration(), unslid: darwin/systems/ has it for Darwin 26 and 27 */
+#if !defined(HAKIOS_SYSTEM)
+#define CM_SEND_CONFIGURATION_AT        0UL
+#endif
 
 static void
 coremotion_orientation_fix(uintptr_t cache_slide, void (*tell)(const char *format, ...))
@@ -35,6 +38,10 @@ coremotion_orientation_fix(uintptr_t cache_slide, void (*tell)(const char *forma
 	vm_address_t page = (vm_address_t)at & ~(vm_address_t)(vm_page_size - 1);
 	vm_size_t len = (vm_size_t)((((uintptr_t)at + sizeof(was) + vm_page_size - 1) & ~(uintptr_t)(vm_page_size - 1)) - page);
 
+	if (CM_SEND_CONFIGURATION_AT == 0) {
+		tell("hakios: CoreMotion in %s: CLOrientationNotifier::sendConfiguration is not known for this system: left alone\n", getprogname());
+		return;
+	}
 	if (memcmp(at, now, sizeof(now)) == 0) {
 		tell("hakios: CoreMotion in %s: CLOrientationNotifier::sendConfiguration was made to look already\n", getprogname());
 		return;

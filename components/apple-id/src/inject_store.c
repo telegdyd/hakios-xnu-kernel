@@ -148,6 +148,7 @@
 #include <sys/ucontext.h>
 #include <unistd.h>
 
+#include "../../../darwin/userland/system_cache.h"
 #include "absinthe_bag.h"
 
 extern const void *_dyld_get_shared_cache_range(size_t *length);
@@ -160,7 +161,7 @@ extern const void *_dyld_get_shared_cache_range(size_t *length);
  */
 #define STOREFRONT "143469-2,29"
 
-static uintptr_t slide;
+static uintptr_t slide;                         /* 0 also when the cache is not the one our addresses (ST_*) are for */
 static bool watch_only;         /* accountsd: looked at, never changed (see the constructor) */
 static bool first_pass_pending; /* the constructor's first pass over the images is to come or under way */
 static bool g_absinthe_only;    /* amsaccountsd: install only the ISAMSBagShim absinthe-requests row */
@@ -4593,6 +4594,31 @@ no_restricted_region(id self, SEL cmd, void *bag)
  * can be named instead of guessed.
  */
 typedef void (*MSHookFunction_t)(void *symbol, void *replace, void **result);
+
+/* a function replaced at its unslid address (ST_*: 0 where this system has none that is known) */
+static void
+hook_at(MSHookFunction_t hook, uintptr_t unslid, void *replacement, void **original)
+{
+	if (unslid == 0 || slide == 0) {
+		say("hakios: store: a function whose address is not known on this system is NOT replaced\n");
+		return;
+	}
+	hook((void *)(unslid + slide), replacement, original);
+}
+
+/* how far the shared cache is from where it was built to be; 0, and so nothing at an ST_* address touched, in another cache */
+static uintptr_t
+store_cache_slide(void)
+{
+	size_t length = 0;
+	const void *cache = _dyld_get_shared_cache_range(&length);
+
+	if (!system_cache_is_ours(cache)) {
+		say("hakios: store: this shared cache is not " HAKIOS_SYSTEM "'s: nothing at a fixed address is replaced\n");
+		return 0;
+	}
+	return (uintptr_t)cache - CACHE_BASE;
+}
 typedef void *(*xpc_mach_service_t)(const char *, void *, unsigned long);
 static xpc_mach_service_t old_xpc_mach_service;
 
@@ -5553,7 +5579,7 @@ hook_ams_log(void)
 	if (done || on == NULL || *on == '0' || hook == NULL || slide == 0 || anchor == NULL) {
 		return;
 	}
-	target = (const unsigned int *)(0x1ab7b2244UL + slide);
+	target = (const unsigned int *)(ST_AMS_LOG + slide);
 	/*
 	 * ... and only if the address still holds that function. Three words of it are the signature:
 	 * pacibsp; sub sp, sp, #0x80; stp x20, x19, [sp, #0x60]. A build whose cache differs stops here
@@ -5735,7 +5761,7 @@ new_prereqs(void)
 		told++;
 		say("hakios: store: bootstrap prerequisites replaced with the empty array\n");
 	}
-	return (void *)(0x1ef0d1df0UL + slide);
+	return (void *)(ST_EMPTY_ARRAY + slide);
 }
 
 /*
@@ -6001,7 +6027,7 @@ force_resolve_prereqs(void)
 {
 	static bool done;
 	const char *on = knob("HAKIOS_FORCE_RESOLVE");
-	void *resolve = (void *)(0x1a6e99624UL + slide);        /* Promise.resolve(_:) = the SUCCESS path */
+	void *resolve = (void *)(ST_PROMISE_RESOLVE + slide);        /* Promise.resolve(_:) = the SUCCESS path */
 	void *p;
 
 	if (done || on == NULL || *on == '0' || slide == 0 || tracked_promise_n == 0) {
@@ -6015,7 +6041,7 @@ force_resolve_prereqs(void)
 	 * is over Array<T> (Ghidra: Say...G), so an empty array -- type-agnostic -- is a valid success value.
 	 * If the bootstrap then proceeds, the prerequisite was a local gate; if it hangs on #1, try that next.
 	 */
-	empty_array_value = (void *)(0x1ef0d1df0UL + slide);
+	empty_array_value = (void *)(ST_EMPTY_ARRAY + slide);
 	p = tracked_promises[0].p;
 	if (p != NULL && !tracked_promises[0].resolved) {
 		say("hakios: store: FORCING promise #0 %p to SUCCEED with an empty array (main queue)\n", p);
@@ -6126,7 +6152,7 @@ dump_prereq_types(void)
 {
 	static bool done;
 	const char *on = knob("HAKIOS_TYPE_SPY");
-	unsigned long addrs[] = { 0x2763ecbf0UL, 0x2763ec610UL, 0x2763ec500UL };
+	unsigned long addrs[] = { ST_TYPE_A, ST_TYPE_B, ST_TYPE_C };
 
 	if (done || on == NULL || *on == '0' || slide == 0 || swift_type_name_fn == NULL) {
 		return;
@@ -6299,11 +6325,11 @@ hook_bootstrap(void)
 	done = true;
 	/* start() and didComplete are ordinary methods -- safe to hook by address; start() is what sets
 	 * bootstrap_running, so the promise tracker records only promises made after the bootstrap begins. */
-	hook((void *)(0x20b5d6b80UL + slide), (void *)new_did_complete, (void **)&old_did_complete);
-	hook((void *)(0x20b45c080UL + slide), (void *)new_askboot_start, (void **)&old_askboot_start);
+	hook_at(hook, ST_DID_COMPLETE, (void *)new_did_complete, (void **)&old_did_complete);
+	hook_at(hook, ST_BOOTSTRAP_START, (void *)new_askboot_start, (void **)&old_askboot_start);
 	if (track != NULL && *track != '0') {
-		hook((void *)(0x1a6e999a8UL + slide), (void *)hakios_tramp_init, &old_promise_init_g);
-		hook((void *)(0x1a6e99624UL + slide), (void *)hakios_tramp_resolve, &old_promise_resolve_g);
+		hook_at(hook, ST_PROMISE_INIT, (void *)hakios_tramp_init, &old_promise_init_g);
+		hook_at(hook, ST_PROMISE_RESOLVE, (void *)hakios_tramp_resolve, &old_promise_resolve_g);
 		say("hakios: store: JetEngine.Promise init+resolve tracked (recording starts at start())\n");
 	}
 	/* CONT_SPY is installed later, from new_askboot_start (start()), not here: hooking the continuation
@@ -6322,7 +6348,7 @@ hook_bootstrap(void)
 		}
 	}
 	if (knob("HAKIOS_EMPTY_PREREQS") != NULL && *knob("HAKIOS_EMPTY_PREREQS") != '0') {
-		hook((void *)(0x20b9555c0UL + slide), (void *)new_prereqs, (void **)&old_prereqs);
+		hook_at(hook, ST_PREREQUISITES, (void *)new_prereqs, (void **)&old_prereqs);
 		say("hakios: store: ASKBootstrapV2.prerequisites will return empty\n");
 	}
 	/*
@@ -6331,12 +6357,12 @@ hook_bootstrap(void)
 	 * register the C hook clobbers. Confirmed dead (run 205505). Off by default, behind their own knob.
 	 */
 	if (knob("HAKIOS_TRACE_THUNKS") != NULL && *knob("HAKIOS_TRACE_THUNKS") != '0') {
-		hook((void *)(0x20b45c018UL + slide), (void *)new_prereq_a, (void **)&old_prereq_a);
-		hook((void *)(0x20b45de50UL + slide), (void *)new_prereq_b, (void **)&old_prereq_b);
-		hook((void *)(0x20b960ce4UL + slide), (void *)new_prereq_c, (void **)&old_prereq_c);
+		hook_at(hook, ST_PREREQUISITE_A, (void *)new_prereq_a, (void **)&old_prereq_a);
+		hook_at(hook, ST_PREREQUISITE_B, (void *)new_prereq_b, (void **)&old_prereq_b);
+		hook_at(hook, ST_PREREQUISITE_C, (void *)new_prereq_c, (void **)&old_prereq_c);
 	}
 	say("hakios: store(%s): bootstrap is traced (didComplete @%p, start @%p)\n", me,
-	    (void *)(0x20b5d6b80UL + slide), (void *)(0x20b45c080UL + slide));
+	    (void *)(ST_DID_COMPLETE + slide), (void *)(ST_BOOTSTRAP_START + slide));
 }
 
 static void
@@ -6347,13 +6373,13 @@ hook_fairplay(void)
 	/*
 	 * dlsym never finds it: _AMSFairPlayGetDeviceType is in AppleMediaServices' local symbols, not its
 	 * exports (the name is in the cache's symbol table, which is why a2s prints it). So it is taken at
-	 * its address, 0x18c912aa4 unslid on 24B119, the same way inj26.sh takes SpringBoard's methods --
-	 * and only when the shared cache is where this build's is, which is what the slide is measured from.
+	 * its address (ST_FP_DEVICE_TYPE, darwin/systems/), and only in the cache that address is from: there is no
+	 * slide in another.
 	 */
 	void *target = dlsym(RTLD_DEFAULT, "AMSFairPlayGetDeviceType");
 
-	if (target == NULL && slide != 0 && objc_getClass("AMSUserAgent") != Nil) {
-		target = (void *)(0x18c912aa4UL + slide);
+	if (target == NULL && slide != 0 && ST_FP_DEVICE_TYPE != 0 && objc_getClass("AMSUserAgent") != Nil) {
+		target = (void *)(ST_FP_DEVICE_TYPE + slide);
 	}
 
 	static bool said, done;
@@ -6382,10 +6408,10 @@ hook_fairplay(void)
 	hook(target, (void *)new_fp_get_device_type, (void **)&old_fp_get_device_type);
 	say("hakios: store: AMSFairPlayGetDeviceType (%p) is replaced before anything can block in it\n",
 	    target);
-	/* ... and the hardware-info fetch the Mescal session needs before signData (0x18ccd460c on 24B119):
+	/* ... and the hardware-info fetch the Mescal session needs before signData (ST_FP_HARDWARE_INFO):
 	 * without it signData->sapd is never reached and the storefront apiToken goes unsigned (amp-api = status 0). */
-	if (slide != 0) {
-		void *hw = (void *)(0x18ccd460cUL + slide);
+	if (slide != 0 && ST_FP_HARDWARE_INFO != 0) {
+		void *hw = (void *)(ST_FP_HARDWARE_INFO + slide);
 
 		hook(hw, (void *)new_fp_get_hardware_info, (void **)&old_fp_get_hardware_info);
 		say("hakios: store: AMSFairPlayGetHardwareInfo (%p) is replaced so Mescal reaches signData -> sapd\n", hw);
@@ -6628,8 +6654,9 @@ fabricated_account(id store)
 		 * They say what a row in Accounts3.sqlite would have to hold for accountsd itself to answer
 		 * "the local account" -- which is the answer the store asks for over XPC and still does not get.
 		 */
-		id key = *(id *)(uintptr_t)(0x1e0951b58UL + slide);
-		id ident = *(id *)(uintptr_t)(0x1e2eb6610UL + slide);
+		const bool known = slide != 0 && ST_LOCAL_ACCOUNT_KEY != 0 && ST_LOCAL_ACCOUNT_ID != 0;
+		id key = known ? *(id *)(uintptr_t)(ST_LOCAL_ACCOUNT_KEY + slide) : NULL;
+		id ident = known ? *(id *)(uintptr_t)(ST_LOCAL_ACCOUNT_ID + slide) : NULL;
 		char one[80] = "?", two[80] = "?";
 
 		say("hakios: store: a local account is one with the property \"%s\" or the identifier \"%s\"\n",
@@ -8686,7 +8713,7 @@ install_offline_watch(void)
 		return;
 	}
 	done = true;
-	hook((void *)(0x20b7d1d6cUL + slide), (void *)hakios_tramp_isoffline, &old_isoffline_g);
+	hook_at(hook, ST_IS_OFFLINE, (void *)hakios_tramp_isoffline, &old_isoffline_g);
 	say("hakios: store: watching JSFreshnessWatchdog.isOfflineBag (read-only)\n");
 }
 
@@ -8709,8 +8736,8 @@ install_bootstrap_watch(void)
 		return;
 	}
 	done = true;
-	hook((void *)(0x20b7d37ccUL + slide), (void *)hakios_tramp_didfinish, &old_didfinish_g);
-	hook((void *)(0x20b7d29c8UL + slide), (void *)hakios_tramp_wdinit, &old_wdinit_g);
+	hook_at(hook, ST_DID_FINISH, (void *)hakios_tramp_didfinish, &old_didfinish_g);
+	hook_at(hook, ST_WATCHDOG_INIT, (void *)hakios_tramp_wdinit, &old_wdinit_g);
 	say("hakios: store: watching didFinishBootstrap + watchdog init isOffline (large funcs, safe)\n");
 }
 
@@ -8907,7 +8934,7 @@ hakios_store_init(void)
 
 		watch_only = true;      /* the periodic report calls image_added again: it must not replace anything */
 
-		slide = (uintptr_t)_dyld_get_shared_cache_range(&length) - CACHE_BASE;
+		slide = store_cache_slide();
 		who = name;
 		say("hakios: store(%s): ours is in, to watch only: no method of this process is replaced\n", name);
 		watch_account_types();
@@ -8967,7 +8994,7 @@ hakios_store_init(void)
 		pthread_t watcher;
 
 		watch_only = true;
-		slide = (uintptr_t)_dyld_get_shared_cache_range(&length) - CACHE_BASE;
+		slide = store_cache_slide();
 		who = name;
 		say("hakios: store(%s): ours is in, to watch only: no method of this process is replaced\n", name);
 		hook_mach_services();
@@ -8993,7 +9020,7 @@ hakios_store_init(void)
 	    && strcmp(name, "jetpackassetd") != 0 && strcmp(name, "amsaccountsd") != 0)) {
 		return;
 	}
-	slide = (uintptr_t)_dyld_get_shared_cache_range(&length) - CACHE_BASE;
+	slide = store_cache_slide();
 	watch_for_faults();
 	name_uncaught_exceptions();
 	hook_fairplay();                /* first of all: the one call that never comes back */
