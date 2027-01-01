@@ -333,6 +333,10 @@ typed=(
 	'fork /sbin/launchd echo became'
 	'ioreg 3'
 	'ioprop IOService:/ IOPlatformSerialNumber'
+	# (twice, more than five seconds apart: the display driver says every five seconds of frames what they cost, and read
+	# a phone's registers for it on a machine that has none)
+	'draw'
+	'sleep 6'
 	'draw'
 )
 # (QEMU itself takes the forwarded port's connections, and closes them while nothing listens in the
