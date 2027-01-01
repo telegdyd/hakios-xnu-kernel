@@ -5799,6 +5799,8 @@ worker(void *context)
 				a3_ns = 1000000000;     /* (its lens shading with the next frame) */
 			}
 		}
+		bool first_of_lens = false;
+
 		isp_exposed(&isp, f);
 		if (f->sensor != tuned_for) {
 			const uint32_t last = tuned_for;
@@ -5818,6 +5820,12 @@ worker(void *context)
 			}
 			/* (an exposure held goes on from what this one begins with) */
 			locked_digital = isp.digital / exp2f(isp.exposure_bias - locked_base_bias);
+			/*
+			 * (one that ran beside the last begins with an exposure reckoned from that one's. What is wrong with it is put
+			 * right at once and in one go, while the last one's picture and light still lie over it: mix_apply())
+			 */
+			first_of_lens = mix.on;
+			isp.anew = isp.anew || mix.on;
 			memset(&af, 0, sizeof(af));
 			const float light = isp.tuning != NULL && isp.wb_settled ? isp_cct(&isp) : 0;
 			load_tuning(&isp, f);
@@ -5853,7 +5861,7 @@ worker(void *context)
 
 		a3_sequence = f->sequence;
 		a3_ns += (passed > 30 ? 30 : passed) * this_frame_ns;
-		bool run_3a = got_raw && (next_3a || af_now);
+		bool run_3a = got_raw && (next_3a || af_now || first_of_lens);
 		isp.wb_locked = awb_locked;
 		if (run_3a) {
 			const uint64_t since = a3_ns;
