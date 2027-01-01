@@ -94,7 +94,7 @@ same(const uint8_t *a, const uint8_t *b)
 }
 
 int
-main(void)
+main(int argc, char **argv)
 {
 	static struct follow_picture key, now;
 	static uint8_t mask[MASK_LONG * MASK_SHORT], truth[MASK_LONG * MASK_SHORT], made[MASK_LONG * MASK_SHORT];
@@ -112,7 +112,24 @@ main(void)
 	};
 	const struct view from = { 0, 0, 1, 0, 0, 1 };
 
-	for (int turn = 0; turn < 4; turn++) {
+	static const char *const names[] = { "turned-0", "turned-1", "turned-2", "turned-3", "another-scene" };
+	int which = 0;
+
+	if (argc < 2) {
+		for (size_t k = 0; k < sizeof(names) / sizeof(names[0]); k++) {
+			puts(names[k]);
+		}
+		return 0;
+	}
+	while (which < 5 && strcmp(argv[1], names[which]) != 0) {
+		which++;
+	}
+	if (which == 5) {
+		fprintf(stderr, "no scenario %s\n", argv[1]);
+		return 2;
+	}
+	if (which < 4) {
+		const int turn = which;
 		const uint32_t wide = make(&from, turn, &key, mask), high = MASK_LONG * MASK_SHORT / wide;
 
 		assert(key.wide == (turn & 1 ? FOLLOW_SHORT : FOLLOW_LONG) && key.high == (turn & 1 ? FOLLOW_LONG : FOLLOW_SHORT));
@@ -131,7 +148,7 @@ main(void)
 		}
 	}
 	/* somebody else, elsewhere: not taken for the same */
-	{
+	if (which == 4) {
 		struct follow_moved m;
 
 		make(&(struct view){ 40, 0, 1, 40, 9, 1 }, 0, &now, NULL);
