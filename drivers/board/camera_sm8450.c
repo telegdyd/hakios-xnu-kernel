@@ -51,6 +51,7 @@
 
 #include "kernel.h"
 #include "board.h"
+#include "camera_gain.h"
 #include "kconfig.h"
 
 extern vm_offset_t ml_io_map_unmappable(vm_offset_t phys, vm_size_t size, unsigned flags);
@@ -4929,7 +4930,7 @@ enum { SLOT_FREE, SLOT_WRITING, SLOT_READY, SLOT_READING };
 static struct {
 	uint8_t state, view;
 	uint64_t sequence, time;
-	uint32_t lines, gain, frame_lines, focus;
+	uint32_t lines, gain, frame_lines, digital, focus;
 	uint32_t luma[2], chroma[2];    /* where the IFE writes its pictures: the slot's own memory, or map's */
 	struct stream_map *map[2];
 } stream_slot[STREAM_SLOTS];
@@ -4996,29 +4997,34 @@ SYSCTL_DECL(_kern_hakios);
 static char cam_probe_cameras[64] = "";
 SYSCTL_STRING(_kern_hakios, OID_AUTO, cameras, CTLFLAG_RD | CTLFLAG_LOCKED, cam_probe_cameras, 0,
     "cameras served by /dev/hakios-camera (sensor:name, space-separated)");
+#define STREAM_DIGITAL_UNITY    4096u
 static struct {
-	uint32_t lines, gain, frame_lines;
+	uint32_t lines, gain, frame_lines, digital;
 	bool pending;
 	uint32_t focus;
 	bool focus_pending;
-} stream_ask = { 0, STREAM_START_GAIN, 0, false, 0, false };  /* lines: cam_tables_load() */
+} stream_ask = { 0, STREAM_START_GAIN, 0, STREAM_DIGITAL_UNITY, false, 0, false };  /* lines: cam_tables_load() */
 struct stream_iq {
 	uint32_t flags;
-	uint32_t dg_q12, wb_r_q12, wb_g_q12, wb_b_q12;
+	uint32_t wb_r_q12, wb_g_q12, wb_b_q12;
 	int16_t ccm_q7[9];
 	bool has_ccm;
 	bool pending;
 };
 static struct stream_iq stream_iq_ask = {
-	.dg_q12 = 0x1000u,
 	.wb_r_q12 = 0x20b1u, /* req0-op0 daylight baseline */
 	.wb_g_q12 = 0x1000u,
 	.wb_b_q12 = 0x17e7u,
 };
 static struct {
-	uint32_t lines, gain, frame_lines;
+	uint32_t lines, gain, frame_lines, digital;
 	uint64_t from;
 } stream_now, stream_next;
+/* the digital gain the IFE is still to be given, and the frame it is for (0: none); what it was given last; whose that was */
+static struct {
+	uint32_t digital, given, sensor;
+	uint64_t from;
+} stream_gain = { .sensor = HAKIOS_CAMERA_NONE };
 
 static uint32_t
 ife_clamp_u32(uint32_t v, uint32_t lo, uint32_t hi)
@@ -5049,22 +5055,15 @@ static void
 ife_apply_iq(vm_offset_t ife, const struct stream_iq *iq, bool reset_baseline)
 {
 	if (reset_baseline) {
-		write_reg(ife + 0x3b70, 0x04040404u);
-		write_reg(ife + 0x3b74, 0x04040404u);
 		for (uint32_t c = 0; c < 4; c++) {
 			write_reg(ife + 0x3b78 + 4 * c, 0x10000000u);
 		}
 		write_reg(ife + 0x3d70, 0x00006020u);
 	}
 	if (reset_baseline || (iq->flags & HAKIOS_CAMERA_IQ_GAINS)) {
-		uint32_t dg = ife_clamp_u32(iq->dg_q12, 0x0400u, 0xffffu);
 		uint32_t wr = ife_clamp_u32(iq->wb_r_q12, 0x0800u, 0x7fffu);
 		uint32_t wg = ife_clamp_u32(iq->wb_g_q12, 0x0800u, 0x7fffu);
 		uint32_t wb = ife_clamp_u32(iq->wb_b_q12, 0x0800u, 0x7fffu);
-		uint32_t dg_word = ((dg * 1028u + 2048u) >> 12) * 0x10001u;
-
-		write_reg(ife + 0x3b70, dg_word);
-		write_reg(ife + 0x3b74, dg_word);
 
 		write_reg(ife + 0x3d78, wr);
 		write_reg(ife + 0x3d7c, wb);
@@ -5086,6 +5085,18 @@ ife_apply_iq(vm_offset_t ife, const struct stream_iq *iq, bool reset_baseline)
 		write_reg(ife + 0x587c, ife_ccm_q7_field(m[4]));
 	}
 }
+
+/* the digital gain by itself: it goes with the exposure (camera_gain.h), not with the colours */
+static void
+ife_digital(vm_offset_t ife, uint32_t digital)
+{
+	const uint32_t word = ((ife_clamp_u32(digital, 0x0400u, 0xffffu) * 1028u + 2048u) >> 12) * 0x10001u;
+
+	write_reg(ife + 0x3b70, word);
+	write_reg(ife + 0x3b74, word);
+	stream_gain.given = digital;
+}
+
 static uint32_t stream_fail_after;
 
 static uint64_t
@@ -5922,6 +5933,32 @@ frames_passed(uint64_t *due, uint64_t now, uint64_t period_ns, uint64_t done, bo
 	return passed;
 }
 
+/* After a frame, done at `done': the digital gain into the IFE, if it is time for it. */
+static void
+stream_gain_give(vm_offset_t ife, uint64_t done)
+{
+	const uint64_t pause = (uint64_t)(stream_now.frame_lines - MIN(stream_now.frame_lines, RAW_HEIGHT)) * STREAM_LINE_NS;
+	uint64_t since;
+
+	if (stream_gain.from == 0) {
+		return;
+	}
+	switch (camera_gain_when(stream_sequence, stream_gain.from, pause)) {
+	case CAMERA_GAIN_LATER:
+		return;
+	case CAMERA_GAIN_NEXT_BEGUN:
+		absolutetime_to_nanoseconds(mach_absolute_time() - done, &since);
+		if (since < pause + 300000) {
+			stream_sleep_us((uint32_t)((pause + 300000 - since) / 1000));
+		}
+		break;
+	case CAMERA_GAIN_NOW:
+		break;
+	}
+	ife_digital(ife, stream_gain.digital);
+	stream_gain.from = 0;
+}
+
 static bool
 stream_frames(struct sensor_path *p, struct hakios_smmu_context *ctx, struct ife_cdm *cdm, bool irq, uint64_t *frames, uint64_t *dropped)
 {
@@ -6164,6 +6201,7 @@ stream_frames(struct sensor_path *p, struct hakios_smmu_context *ctx, struct ife
 			stream_now.lines = stream_next.lines;
 			stream_now.gain = stream_next.gain;
 			stream_now.frame_lines = stream_next.frame_lines;
+			stream_now.digital = stream_next.digital;
 			stream_next.from = 0;
 		}
 		if (stream_view_id.from && done_sequence >= stream_view_id.from) {
@@ -6178,6 +6216,7 @@ stream_frames(struct sensor_path *p, struct hakios_smmu_context *ctx, struct ife
 			stream_slot[done_slot].lines = stream_now.lines;
 			stream_slot[done_slot].gain = stream_now.gain;
 			stream_slot[done_slot].frame_lines = stream_now.frame_lines;
+			stream_slot[done_slot].digital = stream_now.digital;
 			stream_slot[done_slot].focus = af_code;
 		}
 		if (!irq && next >= 0) {
@@ -6185,6 +6224,7 @@ stream_frames(struct sensor_path *p, struct hakios_smmu_context *ctx, struct ife
 		}
 		bool ask = stream_ask.pending;
 		uint32_t lines = stream_ask.lines, gain = stream_ask.gain, frame_lines = stream_ask.frame_lines;
+		const uint32_t digital = stream_ask.digital;
 		stream_ask.pending = false;
 		bool focus = stream_ask.focus_pending;
 		uint32_t position = stream_ask.focus;
@@ -6227,11 +6267,12 @@ stream_frames(struct sensor_path *p, struct hakios_smmu_context *ctx, struct ife
 				lck_mtx_unlock(&stream_lock);
 			}
 		}
+		stream_gain_give(hw->ife, now);
 		if (iq_pending) {
 			ife_apply_iq(hw->ife, &iq, false);
 			if (iq_logs++ < 6) {
-				cam_log("cam_probe: stream: IFE0 IQ updated (flags %#x, dg %#x, wb %#x/%#x/%#x)\n",
-				    iq.flags, iq.dg_q12, iq.wb_r_q12, iq.wb_g_q12, iq.wb_b_q12);
+				cam_log("cam_probe: stream: IFE0 IQ updated (flags %#x, wb %#x/%#x/%#x)\n",
+				    iq.flags, iq.wb_r_q12, iq.wb_g_q12, iq.wb_b_q12);
 			}
 		}
 		if (shading_pending) {
@@ -6261,7 +6302,10 @@ stream_frames(struct sensor_path *p, struct hakios_smmu_context *ctx, struct ife
 		}
 		if (ask) {
 			stream_limits(&lines, &gain, &frame_lines);
-			if (lines != stream_now.lines || gain != stream_now.gain || frame_lines != stream_now.frame_lines) {
+			const bool exposure = lines != stream_now.lines || gain != stream_now.gain || frame_lines != stream_now.frame_lines;
+			uint64_t from = exposure || digital != stream_now.digital ? stream_sequence + 2 : 0;
+
+			if (exposure) {
 				/*
 				 * A sensor has it for the frame after the next if it is told well before the next begins, else for one later
 				 * still. In the modes for photographs that is not to be told: the IMX789's pause is 1.4 ms, the writing done 1 ms
@@ -6287,12 +6331,19 @@ stream_frames(struct sensor_path *p, struct hakios_smmu_context *ctx, struct ife
 				/* (the pause of the modes for 60 and 240 frames a second is as long as the writing takes, or shorter) */
 				absolutetime_to_nanoseconds(mach_absolute_time() - now, &since);
 				const bool before = since + 1500000 < pause && (!irq || __atomic_load_n(&stream_irq.begun, __ATOMIC_RELAXED) == irq_seen);
+				from += !before;
+			}
+			if (from != 0) {
 				lck_mtx_lock(&stream_lock);
 				stream_next.lines = lines;
 				stream_next.gain = gain;
 				stream_next.frame_lines = frame_lines;
-				stream_next.from = stream_sequence + (before ? 2 : 3);
+				stream_next.digital = digital;
+				stream_next.from = from;
 				lck_mtx_unlock(&stream_lock);
+				stream_gain.digital = digital;
+				stream_gain.from = stream_ife && digital != stream_gain.given ? from : 0;
+				stream_gain_give(hw->ife, now);
 			}
 		}
 		if (*frames % 30 == 0) {
@@ -6461,8 +6512,12 @@ stream_session(struct stream_persist *ps)
 		stream_ask.lines = l->lines;
 		stream_ask.gain = l->gain;
 		stream_ask.frame_lines = l->frame_lines;
+	} else if (stream_gain.sensor != active_sensor) {
+		stream_ask.digital = STREAM_DIGITAL_UNITY;      /* (one that ran beside wants as much more as the last one) */
 	}
+	stream_gain.sensor = active_sensor;
 	uint32_t lines = stream_ask.lines, gain = stream_ask.gain, frame_lines = stream_ask.frame_lines;
+	stream_now.digital = stream_ask.digital;
 	stream_ask.pending = false;
 	stream_ask.focus_pending = false;
 	stream_given = stream_sequence = 0;
@@ -6492,7 +6547,7 @@ stream_session(struct stream_persist *ps)
 	stream_now.lines = lines;
 	stream_now.gain = gain;
 	stream_now.frame_lines = frame_lines;
-	stream_next.from = 0;
+	stream_next.from = stream_gain.from = 0;
 	{
 		/* what is written while the sensor is read out, of a frame's lines without the pause after them */
 		uint64_t bytes = (uint64_t)RAW_STRIDE * RAW_HEIGHT;
@@ -6536,6 +6591,7 @@ stream_session(struct stream_persist *ps)
 		stream_iq_ask.pending = false;
 		lck_mtx_unlock(&stream_lock);
 		ife_apply_iq(p->hw.ife, &iq_init, true);
+		ife_digital(p->hw.ife, stream_now.digital);
 		uint32_t full = stream_full_iova(0);
 		uint32_t fd = stream_full_iova(stream_pictures);
 		write_reg(p->hw.ife + IFE_WM_FULL_Y + 0x48, 0);
@@ -6778,6 +6834,7 @@ stream_header(int b, struct hakios_camera_frame *f)
 	f->gain_unity = STREAM_GAIN_UNITY;
 	f->gain_max = STREAM_GAIN_MAX;
 	f->frame_lines = stream_slot[b].frame_lines;
+	f->digital = stream_slot[b].digital;
 	f->frame_lines_min = STREAM_FRAME_LINES;
 	f->frame_lines_max = STREAM_FRAME_LINES_MAX;
 	f->margin = STREAM_MARGIN;
@@ -7129,6 +7186,7 @@ stream_write_dev(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 		stream_ask.lines = c.a;
 		stream_ask.gain = c.b;
 		stream_ask.frame_lines = c.c;
+		stream_ask.digital = c.d != 0 ? MIN(c.d, 16 * STREAM_DIGITAL_UNITY) : stream_ask.digital;
 		stream_ask.pending = true;
 		lck_mtx_unlock(&stream_lock);
 		return 0;
@@ -7185,7 +7243,6 @@ stream_write_dev(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 		}
 		lck_mtx_lock(&stream_lock);
 		if (c.a & HAKIOS_CAMERA_IQ_GAINS) {
-			stream_iq_ask.dg_q12 = c.b;
 			stream_iq_ask.wb_r_q12 = c.c & 0xffffu;
 			stream_iq_ask.wb_b_q12 = c.c >> 16;
 			stream_iq_ask.wb_g_q12 = c.d ? c.d : 0x1000u;

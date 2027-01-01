@@ -7,6 +7,7 @@
  *        camera_test focus [STEP]
  *        camera_test noise [SENSOR|all]
  *        camera_test exposure [FPS] [FRAMES] [SENSOR]      (FPS 0: as for photographs)
+ *        camera_test light [FPS] [CHANGES] [SENSOR]
  *   raw: reads FRAMES frames (default 150) from the kernel's /dev/hakios-camera, with src/camera_isp.c's
  *   exposure (unless noae: the kernel's, boot-args cam_shutter and cam_gain) and white balance working
  *   on them, says what came and how fast, and leaves the last one as a picture for the host (xl
@@ -28,6 +29,8 @@
  *   exposure: does the back camera keep its pace while its exposure changes? FRAMES frames (default 300) of its 16:9 mode
  *   for FPS (default 60) left alone, then as many with another gain each time the last one arrived: no frame may be
  *   longer than the mode's. Then, by the noise (in the dark) or the light, whether a frame's header tells its own gain.
+ *   light: does the digital gain come with the frame that has its exposure? CHANGES times (default 20), a quarter of the gain
+ *   and four times the digital gain, and back: the IFE's picture must stay as bright in every frame. Needs steady light.
  */
 #include <dispatch/dispatch.h>
 #include <errno.h>
@@ -123,6 +126,7 @@ focus_sweep(unsigned step)
 			continue;
 		}
 		isp_measure(&isp, f, (const uint8_t *)f + f->header_bytes, NULL, &s);
+		isp_exposed(&isp, f);
 		if (isp_ae(&isp, f, &s, &c)) {
 			(void)write(device, &c, sizeof(c));
 		}
@@ -560,6 +564,122 @@ exposure_pace(unsigned fps, int frames, int sensor)
 	return failures ? 1 : 0;
 }
 
+/* The IFE's picture alone: its mean light, gamma undone (959 is white). Under 0: none. */
+static double
+preview_light(int device, const struct isp *isp, struct hakios_camera_frame *f, uint8_t *picture, size_t bytes)
+{
+	struct hakios_camera_read r = { .header = (uintptr_t)f, .header_size = sizeof(*f), .preview = (uintptr_t)picture,
+		.preview_size = (uint32_t)bytes };
+	double sum = 0, n = 0;
+
+	if (ioctl(device, HAKIOS_CAMERA_READ, &r) != 0 || f->preview_width == 0 ||
+	    (size_t)f->preview_stride * f->preview_height > bytes || f->preview_format != 0) {
+		return -1;
+	}
+	for (uint32_t y = 0; y < f->preview_height; y += 8) {
+		for (uint32_t x = 0; x < f->preview_width; x += 8) {
+			sum += isp->preview_linear[picture[(size_t)y * f->preview_stride + x]];
+			n++;
+		}
+	}
+	return sum / n;
+}
+
+static int
+light_pace(unsigned fps, int changes, int sensor)
+{
+	int device = open(HAKIOS_CAMERA_DEVICE, O_RDWR), seen = 0, wrong = 0, moved = 0;
+	const size_t bytes = 4096 * 3072 * 2;
+	uint8_t *picture = malloc(bytes);
+	struct hakios_camera_command c = { .command = HAKIOS_CAMERA_FPS, .a = fps, .b = 1 };
+	struct hakios_camera_frame f;
+	struct isp isp;
+	double light = 0, worst = 1;
+	uint32_t lines, gain;
+
+	if (device < 0 || picture == NULL) {
+		perror("camera_test: " HAKIOS_CAMERA_DEVICE);
+		return 1;
+	}
+	isp_init(&isp);
+	if (!next_header(device, &f) || !choose_sensor(device, sensor < 0 ? f.darwin_back : (unsigned)sensor) ||
+	    (fps != 0 && write(device, &c, sizeof(c)) != (ssize_t)sizeof(c))) {
+		printf("camera_test: light: no camera, or no mode for %u fps\n", fps);
+		close(device);
+		return 1;
+	}
+	for (int i = 0; i < 60; i++) {
+		(void)next_header(device, &f);
+	}
+	/* an exposure with the picture well between black and white, and a gain that can be had by quarters */
+	lines = f.frame_lines_min - f.margin;
+	gain = 16 * f.gain_unity < f.gain_max ? 16 * f.gain_unity : f.gain_max;
+	for (int i = 0; i < 12; i++) {
+		c = (struct hakios_camera_command){ .command = HAKIOS_CAMERA_EXPOSURE, .a = lines, .b = gain, .c = f.frame_lines_min, .d = 4096 };
+		(void)write(device, &c, sizeof(c));
+		for (int k = 0; k < 8; k++) {
+			light = preview_light(device, &isp, &f, picture, bytes);
+		}
+		if (light < 250) {
+			break;
+		}
+		if (gain > 4 * f.gain_unity) {
+			gain /= 2;
+		} else {
+			lines /= 2;
+		}
+	}
+	printf("camera_test: light: %.12s %ux%u, frames of %u lines of %u ns (%u between two), %u lines at %.1fx: %.1f of 959\n", f.chip,
+	    f.width, f.height, f.frame_lines, f.line_ns, f.frame_lines - (f.frame_lines < f.height ? f.frame_lines : f.height), lines,
+	    (double)gain / f.gain_unity, light);
+	if (light < 5) {
+		printf("camera_test: light: FAIL: %s\n", light < 0 ? "no picture of the IFE's" : "too dark to tell");
+		close(device);
+		return 1;
+	}
+	for (int change = 0; change < changes; change++) {
+		const uint32_t digital = change & 1 ? 4096 : 4 * 4096;
+		const double before = light;
+		double level[16], around;
+		uint32_t has[16];
+		int n = 0, after = 0;
+
+		c = (struct hakios_camera_command){ .command = HAKIOS_CAMERA_EXPOSURE, .a = lines, .b = gain * 4096 / digital,
+			.c = f.frame_lines_min, .d = digital };
+		if (write(device, &c, sizeof(c)) != (ssize_t)sizeof(c)) {
+			break;
+		}
+		while (n < 16 && after < 6) {
+			level[n] = preview_light(device, &isp, &f, picture, bytes);
+			has[n] = f.digital;
+			after += f.digital == digital && f.gain == c.b;
+			if (level[n++] < 0) {
+				break;
+			}
+		}
+		moved += after == 6;
+		light = level[n - 1];
+		around = sqrt(before * light);
+		for (int i = 0; i < n; i++) {
+			const double by = level[i] / around;
+
+			seen++;
+			worst = fabs(log(by)) > fabs(log(worst)) ? by : worst;
+			if (by < 0.8 || by > 1.25) {
+				wrong++;
+				printf("camera_test: light: change %d, frame %d of %d (its header: digital %.0fx): %.1f, the others' is %.1f\n", change, i,
+				    n, has[i] / 4096.0, level[i], around);
+			}
+		}
+	}
+	free(picture);
+	close(device);
+	const bool good = wrong == 0 && moved == changes && seen > 6 * changes;
+	printf("camera_test: light: %d of %d changes came, %d frames around them, %d not as bright as the others, the worst at %.2f: %s\n",
+	    moved, changes, seen, wrong, worst, good ? "PASS" : "FAIL");
+	return good ? 0 : 1;
+}
+
 /* a piece of a picture of every pixel (one of 8 bands of lines, each an even number of them) */
 struct full_job {
 	const struct isp *isp;
@@ -636,6 +756,7 @@ raw(int frames, bool ae, bool awb, bool keep_raw, bool full, int sensor)
 		if (awb) {
 			isp_awb(&isp, &s, 0.1f);
 		}
+		isp_exposed(&isp, f);
 		if (ae && isp_ae(&isp, f, &s, &c) && write(device, &c, sizeof(c)) != (ssize_t)sizeof(c)) {
 			perror("camera_test: the exposure");
 		}
@@ -744,12 +865,15 @@ main(int argc, char **argv)
 		return exposure_pace(argc >= 3 ? (unsigned)atoi(argv[2]) : 60, argc >= 4 ? atoi(argv[3]) : 300,
 		    argc >= 5 ? atoi(argv[4]) : -1);
 	}
+	if (argc >= 2 && strcmp(argv[1], "light") == 0) {
+		return light_pace(argc >= 3 ? (unsigned)atoi(argv[2]) : 0, argc >= 4 ? atoi(argv[3]) : 20, argc >= 5 ? atoi(argv[4]) : -1);
+	}
 	if (argc >= 2 && strcmp(argv[1], "focus") == 0) {
 		return focus_sweep(argc >= 3 ? (unsigned)atoi(argv[2]) : 64);
 	}
 	if (argc >= 2 && strcmp(argv[1], "cycle") == 0) {
 		return cycle(argc >= 3 ? atoi(argv[2]) : 30);
 	}
-	fprintf(stderr, "usage: camera_test raw [FRAMES] [noae] [noawb] [keepraw|full] [ccm M] [sensor N]\n       camera_test cycle [FRAMES]\n       camera_test noise [SENSOR|all]\n       camera_test exposure [FPS] [FRAMES] [SENSOR]\n");
+	fprintf(stderr, "usage: camera_test raw [FRAMES] [noae] [noawb] [keepraw|full] [ccm M] [sensor N]\n       camera_test cycle [FRAMES]\n       camera_test noise [SENSOR|all]\n       camera_test exposure [FPS] [FRAMES] [SENSOR]\n       camera_test light [FPS] [CHANGES] [SENSOR]\n");
 	return 2;
 }

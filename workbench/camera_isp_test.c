@@ -1154,6 +1154,134 @@ scenario_shading_part(void)
 	CHECK(!part.lsc.on, "none stays none");
 }
 
+/* ---- the exposure, and the digital gain that goes with it ------------------------------------------------------ */
+
+/* a sensor that has what it is asked three frames later; `says': its frames tell their digital gain (camera-sm8450's do) */
+struct sensor {
+	struct hakios_camera_frame f;
+	struct hakios_camera_command to;
+	uint64_t from;
+	uint32_t digital;
+	bool says;
+};
+
+static void
+sensor_start(struct sensor *s, uint32_t gain, uint32_t digital, bool says)
+{
+	*s = (struct sensor){ .digital = digital, .says = says, .f = { .exposure_lines = 3096, .line_ns = 10600, .gain = gain,
+	    .gain_unity = 256, .gain_max = 64 * 256, .frame_lines = 3144, .frame_lines_min = 3144, .frame_lines_max = 0xfff0,
+	    .margin = 48, .exposure_lines_min = 16, .digital = says ? digital : 0 } };
+}
+
+static void
+sensor_next(struct sensor *s, const struct hakios_camera_command *asked)
+{
+	if (asked != NULL) {
+		s->to = *asked;
+		s->from = s->f.sequence + 3;
+	}
+	s->f.sequence++;
+	if (s->from != 0 && s->f.sequence >= s->from) {
+		s->f.exposure_lines = s->to.a;
+		s->f.gain = s->to.b;
+		s->f.frame_lines = s->to.c;
+		s->digital = s->to.d != 0 ? s->to.d : s->digital;
+		s->f.digital = s->says ? s->digital : 0;
+		s->from = 0;
+	}
+}
+
+/* green's level in the sensor's frame: `light' at the longest exposure of a usual frame and 1x */
+static double
+sensor_level(const struct sensor *s, double light)
+{
+	return fmin(959, light * s->f.exposure_lines / 3096 * s->f.gain / s->f.gain_unity);
+}
+
+/*
+ * After a change of lens: the new one begins with the last one's digital gain, and AE takes it back for the sensor's own. The
+ * picture -- a frame times the digital gain it is drawn with -- goes to its light without a frame darker than the first or
+ * much brighter than the last. (The gain given up before the sensor had its own, there was one at a quarter.)
+ */
+static void
+scenario_exposure(void)
+{
+	for (int says = 0; says < 2; says++) {
+		for (int video = 0; video < 2; video++) {
+			struct sensor s;
+			struct isp isp;
+			const double first = 4 * sensor_level(&(struct sensor){ .f = { .exposure_lines = 3096, .gain = 16, .gain_unity = 1 } },
+			    0.8 * 0.15 * 959 / 64);
+			double darkest = 1e9, brightest = 0, last = 0;
+			uint32_t asked = 0;
+
+			sensor_start(&s, 16 * 256, 4 * 4096, says);
+			isp_init(&isp);
+			isp.digital = 4;
+			isp.max_frame_lines = video ? 3144 : 0;
+			for (int i = 0; i < 40; i++) {
+				struct hakios_camera_command c;
+				struct isp_stats st = { 0 };
+				/* (that exposure makes 0.8 of what AE goes for) */
+				const double level = sensor_level(&s, 0.8 * 0.15 * 959 / 64);
+
+				isp_exposed(&isp, &s.f);
+				st.mean[1] = level;
+				st.bright = 2 * level;
+				const bool ask = isp_ae(&isp, &s.f, &st, &c);
+				const double drawn = level * isp.digital;
+
+				darkest = fmin(darkest, drawn);
+				brightest = fmax(brightest, drawn);
+				last = drawn;
+				asked += ask;
+				sensor_next(&s, ask ? &c : NULL);
+			}
+			CHECK(asked > 0 && isp.digital < 2, "%s, %s: asked %u times, digital %.2fx at the end", says ? "told" : "not told",
+			    video ? "a video" : "a photograph", asked, isp.digital);
+			CHECK(darkest > 0.99 * first, "%s, %s: a frame at %.2f of the first's light", says ? "told" : "not told",
+			    video ? "a video" : "a photograph", darkest / first);
+			CHECK(brightest < 1.1 * last && last > 0.9 * 0.15 * 959 && last < 1.1 * 0.15 * 959, "%s, %s: a frame at %.2f of the last's "
+			    "light, which is %.0f", says ? "told" : "not told", video ? "a video" : "a photograph", brightest / last, last);
+		}
+	}
+}
+
+/*
+ * An exposure held, and the slider moved meanwhile: the picture follows by the digital gain alone, one step after another
+ * (the next is not asked before the last has come), and what is held is not left behind.
+ */
+static void
+scenario_exposure_held(void)
+{
+	for (int says = 0; says < 2; says++) {
+		struct sensor s;
+		struct isp isp;
+		uint32_t asked = 0, lines, gain;
+
+		sensor_start(&s, 1024, 4096, says);
+		isp_init(&isp);
+		lines = s.f.exposure_lines;
+		gain = s.f.gain;
+		for (int i = 0; i < 40; i++) {
+			struct hakios_camera_command c;
+			/* (a stop more over ten frames, and left there) */
+			const float want = exp2f(i < 10 ? i / 10.0f : 1);
+
+			isp_exposed(&isp, &s.f);
+			const bool ask = isp_hold(&isp, &s.f, want, &c);
+
+			CHECK(!ask || (c.a == lines && c.b == gain && c.c == s.f.frame_lines), "asked for %u lines, gain %u", c.a, c.b);
+			CHECK(!ask || !says || s.from == 0, "asked again before the last has come, at frame %d", i);
+			asked += ask;
+			sensor_next(&s, ask ? &c : NULL);
+		}
+		/* (a driver that knows no digital gain has nothing to come) */
+		CHECK(asked >= 3 && asked <= (says ? 6 : 10), "%s: asked %u times", says ? "told" : "not told", asked);
+		CHECK(fabsf(isp.digital - 2) < 0.001f, "%s: digital %.3fx at the end, of 2", says ? "told" : "not told", isp.digital);
+	}
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1172,6 +1300,8 @@ main(int argc, char **argv)
 		{ "crisp", scenario_crisp },
 		{ "shading_part", scenario_shading_part },
 		{ "highlights", scenario_highlights },
+		{ "exposure", scenario_exposure },
+		{ "exposure_held", scenario_exposure_held },
 	};
 
 	if (argc < 2) {

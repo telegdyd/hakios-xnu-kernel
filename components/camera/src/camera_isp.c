@@ -458,6 +458,63 @@ isp_preview_overbright(const struct isp_stats *raw, const struct isp_stats *prev
 }
 
 /*
+ * The sensor has an exposure some frames after it is asked, and the digital gain that goes with it is asked with it: given to
+ * the frames at once, those before it had the one without the other, and the light jumped. A frame's header says which it has;
+ * where the driver knows no digital gain, it is the one asked for from the frame on that has the rest.
+ */
+void
+isp_exposed(struct isp *isp, const struct hakios_camera_frame *f)
+{
+	if (f->digital != 0) {
+		isp->digital = f->digital / 4096.0f;
+	} else if (isp->asked && isp_arrived(isp, f)) {
+		isp->digital = isp->asked_digital / 4096.0f;
+	}
+}
+
+bool
+isp_arrived(const struct isp *isp, const struct hakios_camera_frame *f)
+{
+	return f->exposure_lines == isp->asked_lines && f->gain == isp->asked_gain && f->frame_lines == isp->asked_frame_lines &&
+	    (f->digital == 0 || f->digital == isp->asked_digital);
+}
+
+/* whether what was asked last may still come (the sensor needs some frames): nothing else is asked until then */
+static bool
+on_its_way(struct isp *isp, const struct hakios_camera_frame *f)
+{
+	isp->asked = isp->asked && !isp_arrived(isp, f) && f->sequence >= isp->asked_sequence && f->sequence - isp->asked_sequence < 5;
+	return isp->asked;
+}
+
+/* the command for an exposure, unless the frame has it already */
+static bool
+ask(struct isp *isp, const struct hakios_camera_frame *f, uint32_t lines, uint32_t gain, uint32_t frame_lines, double digital,
+    struct hakios_camera_command *c)
+{
+	const uint32_t steps = (uint32_t)fmin(16 * 4096, fmax(1, digital * 4096 + 0.5));
+
+	if (lines == f->exposure_lines && gain == f->gain && frame_lines == f->frame_lines &&
+	    steps == (uint32_t)(isp->digital * 4096 + 0.5f)) {
+		return false;
+	}
+	isp->asked_sequence = f->sequence;
+	isp->asked_lines = lines;
+	isp->asked_gain = gain;
+	isp->asked_frame_lines = frame_lines;
+	isp->asked_digital = steps;
+	isp->asked = true;
+	*c = (struct hakios_camera_command){ .command = HAKIOS_CAMERA_EXPOSURE, .a = lines, .b = gain, .c = frame_lines, .d = steps };
+	return true;
+}
+
+bool
+isp_hold(struct isp *isp, const struct hakios_camera_frame *f, float digital, struct hakios_camera_command *c)
+{
+	return !on_its_way(isp, f) && ask(isp, f, f->exposure_lines, f->gain, f->frame_lines, digital, c);
+}
+
+/*
  * Green's mean towards 15 % of white, unless that would put 1 % of the picture into white. The
  * exposure, longest first: the frame's lines at the shortest frame, then gain to 16x, then frames up
  * to max_frame_lines, then gain to the most; beyond that, digital gain (up to 4x at neutral bias).
@@ -475,12 +532,9 @@ isp_ae(struct isp *isp, const struct hakios_camera_frame *f, const struct isp_st
 	uint32_t fast, lines, gain, frame_lines;
 	double digital = 1;
 
-	if (isp->asked && (f->exposure_lines != isp->asked_lines || f->gain != isp->asked_gain ||
-	    f->frame_lines != isp->asked_frame_lines) && f->sequence >= isp->asked_sequence &&
-	    f->sequence - isp->asked_sequence < 5) {
+	if (on_its_way(isp, f)) {
 		return false;
 	}
-	isp->asked = false;
 	if (f->frame_lines_max && longest > f->frame_lines_max) {
 		longest = f->frame_lines_max;
 	}
@@ -530,21 +584,7 @@ isp_ae(struct isp *isp, const struct hakios_camera_frame *f, const struct isp_st
 		}
 		gain = (uint32_t)(g * f->gain_unity);
 	}
-	isp->digital = (float)digital;
-	if (lines == f->exposure_lines && gain == f->gain && frame_lines == f->frame_lines) {
-		return false;
-	}
-	isp->asked_sequence = f->sequence;
-	isp->asked_lines = lines;
-	isp->asked_gain = gain;
-	isp->asked_frame_lines = frame_lines;
-	isp->asked = true;
-	memset(c, 0, sizeof(*c));
-	c->command = HAKIOS_CAMERA_EXPOSURE;
-	c->a = lines;
-	c->b = gain;
-	c->c = frame_lines;
-	return true;
+	return ask(isp, f, lines, gain, frame_lines, digital, c);
 }
 
 void

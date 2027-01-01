@@ -58,6 +58,9 @@ struct hakios_camera_frame {
 	 * for video reads a part of it, or a little more at the sides. full_width 0: the frame is all of it */
 	int32_t         area_x, area_y;
 	uint32_t        area_width, area_height, full_width, full_height;
+	uint32_t        digital;        /* (camera-sm8450) the digital gain that goes with the exposure, 4096 for 1: the IFE's pictures
+	                                 * have it, the RAW10 bytes do not. 0: not said */
+	uint32_t        reserved;
 };
 
 #define HAKIOS_CAMERA_NO_FOCUS 0xffffffffu
@@ -67,13 +70,14 @@ struct hakios_camera_frame {
 #define HAKIOS_CAMERA_IQ_CCM   (1u << 1)
 
 enum {
-	HAKIOS_CAMERA_EXPOSURE = 1,    /* a: lines, b: gain, c: frame lines (0: the shortest that holds the exposure) */
+	HAKIOS_CAMERA_EXPOSURE = 1,    /* a: lines, b: gain, c: frame lines (0: the shortest that holds the exposure),
+	                                 * d: the digital gain that goes with it, 4096 for 1 (0: as it is): the IFE has it for the same frame */
 	HAKIOS_CAMERA_KEEP = 2,        /* a picture for the host: a width, b height, c stride, d format (1 the frame's RAW10, 2 NV12,
 	                                 * 3 BGRA); bytes follow */
 	HAKIOS_CAMERA_SENSOR = 3,      /* another sensor: a which (as in the frames' header), b its mode (~0: the usual one);
 	                                 * the frames stop, everything goes down, and the next read starts the other one */
 	HAKIOS_CAMERA_FOCUS = 4,       /* the lens to a: 0 (the furthest) to 1023, from the next frame or so */
-	HAKIOS_CAMERA_IQ = 5,          /* live IFE0 IQ: a: flags (HAKIOS_CAMERA_IQ_*), b: digital_gain_q12,
+	HAKIOS_CAMERA_IQ = 5,          /* live IFE0 IQ: a: flags (HAKIOS_CAMERA_IQ_*), b: 0 (the digital gain goes with the exposure),
 	                                 * c: (wb_r_q12 & 0xffff) | (wb_b_q12 << 16), d: wb_g_q12;
 	                                 * optional 18-byte int16_t ccm_q7[9] follows when HAKIOS_CAMERA_IQ_CCM is set */
 	HAKIOS_CAMERA_IFE_SCALE = 6,   /* IFE FULL output size: a: width, b: height (0/0: boot default); fast-restarts session */
@@ -163,7 +167,7 @@ struct hakios_camera_past {
 #define HAKIOS_CAMERA_PAST_FRAMES 5
 
 /* (the kernel and the Darwin side are built apart: what they exchange keeps its size, or both change together) */
-_Static_assert(sizeof(struct hakios_camera_frame) == 168, "a frame's header is 168 bytes");
+_Static_assert(sizeof(struct hakios_camera_frame) == 176, "a frame's header is 176 bytes");
 _Static_assert(sizeof(struct hakios_camera_command) == 24, "a command is 24 bytes");
 
 #endif /* _SYS_HAKIOS_CAMERA_H_ */

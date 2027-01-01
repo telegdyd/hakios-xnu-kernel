@@ -3749,7 +3749,7 @@ static bool kernel_fault;
 struct ife_iq_state {
 	bool unsupported;
 	bool sent;
-	uint32_t dg_q12, wb_r_q12, wb_g_q12, wb_b_q12;
+	uint32_t wb_r_q12, wb_g_q12, wb_b_q12;
 	bool has_ccm;
 	int16_t ccm_q7[9];
 	bool has_shading;
@@ -3797,11 +3797,9 @@ ife_push_iq(int device, struct ife_iq_state *q, const struct isp *isp)
 	if (q->unsupported) {
 		return false;
 	}
-	float dg = isp->digital > 0.25f ? (isp->digital < 15.999f ? isp->digital : 15.999f) : 0.25f;
 	float wr = isp->wb[0] > 0.5f ? (isp->wb[0] < 7.999f ? isp->wb[0] : 7.999f) : 0.5f;
 	float wg = isp->wb[1] > 0.5f ? (isp->wb[1] < 7.999f ? isp->wb[1] : 7.999f) : 0.5f;
 	float wb = isp->wb[2] > 0.5f ? (isp->wb[2] < 7.999f ? isp->wb[2] : 7.999f) : 0.5f;
-	uint32_t dg_q12 = (uint32_t)(dg * 4096.0f + 0.5f);
 	uint32_t wb_r_q12 = (uint32_t)(wr * 4096.0f + 0.5f);
 	uint32_t wb_g_q12 = (uint32_t)(wg * 4096.0f + 0.5f);
 	uint32_t wb_b_q12 = (uint32_t)(wb * 4096.0f + 0.5f);
@@ -3819,8 +3817,7 @@ ife_push_iq(int device, struct ife_iq_state *q, const struct isp *isp)
 		}
 	}
 	uint32_t flags = 0;
-	if (!q->sent || dg_q12 != q->dg_q12 || wb_r_q12 != q->wb_r_q12 ||
-	    wb_g_q12 != q->wb_g_q12 || wb_b_q12 != q->wb_b_q12) {
+	if (!q->sent || wb_r_q12 != q->wb_r_q12 || wb_g_q12 != q->wb_g_q12 || wb_b_q12 != q->wb_b_q12) {
 		flags |= HAKIOS_CAMERA_IQ_GAINS;
 	}
 	if (want_ccm && (!q->has_ccm || memcmp(ccm_q7, q->ccm_q7, sizeof(ccm_q7)) != 0)) {
@@ -3837,7 +3834,6 @@ ife_push_iq(int device, struct ife_iq_state *q, const struct isp *isp)
 		.command = HAKIOS_CAMERA_IQ,
 		.bytes = (flags & HAKIOS_CAMERA_IQ_CCM) ? (uint32_t)sizeof(ccm_q7) : 0u,
 		.a = flags,
-		.b = dg_q12,
 		.c = (wb_r_q12 & 0xffffu) | (wb_b_q12 << 16),
 		.d = wb_g_q12,
 	};
@@ -3854,12 +3850,11 @@ ife_push_iq(int device, struct ife_iq_state *q, const struct isp *isp)
 		return q->sent;
 	}
 	if (!q->sent) {
-		say("IFE0 live IQ active (dg %.2fx, WB %.2f/%.2f/%.2f%s)",
-		    dg, wr, wg, wb, want_ccm ? ", tuned CCM" : "");
+		say("IFE0 live IQ active (WB %.2f/%.2f/%.2f%s)",
+		    wr, wg, wb, want_ccm ? ", tuned CCM" : "");
 	}
 	q->sent = true;
 	if (flags & HAKIOS_CAMERA_IQ_GAINS) {
-		q->dg_q12 = dg_q12;
 		q->wb_r_q12 = wb_r_q12;
 		q->wb_g_q12 = wb_g_q12;
 		q->wb_b_q12 = wb_b_q12;
@@ -5360,7 +5355,7 @@ worker(void *context)
 	struct af af = { 0 };
 	struct exposure_bias current_bias = { .gain = 256 }, applied_bias = current_bias;
 	uint64_t bias_sequence = 0;
-	float locked_base_bias = 0;
+	float locked_base_bias = 0, locked_digital = 1;
 	bool was_ae_locked = false;
 	struct flash flash = { .fd = -1 };
 	struct direct direct = { 0 };
@@ -5804,6 +5799,7 @@ worker(void *context)
 				a3_ns = 1000000000;     /* (its lens shading with the next frame) */
 			}
 		}
+		isp_exposed(&isp, f);
 		if (f->sensor != tuned_for) {
 			const uint32_t last = tuned_for;
 
@@ -5817,8 +5813,11 @@ worker(void *context)
 			wb_age_ns = a3_ns = 0;          /* (the last lens's frames are not this one's time) */
 			a3_sequence = 0;
 			isp.asked = false;
-			/* (the lens that ran beside has the last one's exposure, and wants as much more by numbers) */
-			isp.digital = mix.on ? isp.digital : 1.0f;
+			if (f->digital == 0 && !mix.on) {
+				isp.digital = 1;        /* (the driver knows none) */
+			}
+			/* (an exposure held goes on from what this one begins with) */
+			locked_digital = isp.digital / exp2f(isp.exposure_bias - locked_base_bias);
 			memset(&af, 0, sizeof(af));
 			const float light = isp.tuning != NULL && isp.wb_settled ? isp_cct(&isp) : 0;
 			load_tuning(&isp, f);
@@ -5934,6 +5933,7 @@ worker(void *context)
 		float bias = log2f(requested_bias.gain / 256.0f);
 		if (ae_locked && !was_ae_locked) {
 			locked_base_bias = isp.exposure_bias;
+			locked_digital = isp.asked ? isp.asked_digital / 4096.0f : isp.digital;
 		}
 		was_ae_locked = ae_locked;
 		isp.exposure_bias = bias;
@@ -5945,8 +5945,7 @@ worker(void *context)
 			say("tap controls: focus %u, exposure %u lines gain %u/%u, spot %s (green %.0f of frame mean %.0f), bias %+.2f EV",
 			    f->focus, f->exposure_lines, f->gain, f->gain_unity, ae_spot ? "on" : "off", st.spot_green, st.mean[1], bias);
 		}
-		bool exposure_arrived = isp.asked && f->sequence > isp.asked_sequence &&
-		    f->exposure_lines == isp.asked_lines && f->gain == isp.asked_gain && f->frame_lines == isp.asked_frame_lines;
+		bool exposure_arrived = isp.asked && f->sequence > isp.asked_sequence && isp_arrived(&isp, f);
 		/* Both preview paths share the RAW10 exposure used by still capture. */
 		/* Camera.app requests video-range NV12 for movies (including
 		 * single-scaler WideBravo), full-range NV12 for photo preview. */
@@ -5956,7 +5955,9 @@ worker(void *context)
 		isp.max_frame_lines = (video || crop_16_9 || recording_now || want_fps >= 50u) ? f->frame_lines_min : 0;
 		/* (24 frames a second: the sensor's 30, each frame longer) */
 		isp.min_frame_lines = max_fps_now >= 20 && max_fps_now < 29.5 && f->line_ns ? (uint32_t)(1e9 / (max_fps_now * f->line_ns)) : 0;
-		if (run_3a && !ae_locked && still_job.dark_lines == 0 && isp_ae(&isp, f, &st, &c) && write(device, &c, sizeof(c)) != (ssize_t)sizeof(c)) {
+		/* (locked, a slider's movement trims the exposure without the scene being measured again) */
+		if (still_job.dark_lines == 0 && (ae_locked ? isp_hold(&isp, f, locked_digital * exp2f(bias - locked_base_bias), &c) :
+		    run_3a && isp_ae(&isp, f, &st, &c)) && write(device, &c, sizeof(c)) != (ssize_t)sizeof(c)) {
 			isp.asked = false;
 		}
 		/* (nothing asked of the sensor that has not arrived, and nothing more asked: this frame is the exposure it is to be) */
@@ -5967,11 +5968,6 @@ worker(void *context)
 				    (unsigned long long)f->sequence, st.mean[1]);
 			}
 			applied_bias = current_bias;
-		}
-		float auto_digital = isp.digital;
-		if (ae_locked) {
-			/* A slider movement can trim the locked exposure without re-metering the scene. */
-			isp.digital = fminf(16, fmaxf(1.0f / 16, auto_digital * exp2f(bias - locked_base_bias)));
 		}
 		if (preview != NULL) {
 			if (run_3a || !ife_iq.sent) {
@@ -6336,7 +6332,6 @@ worker(void *context)
 				    preview_stats.mean[1], preview_stats.spot_green, preview_stats.bright, 100 * preview_stats.near_white, bias);
 			}
 		}
-		isp.digital = auto_digital;
 	}
 	for (int k = 0; k < 2; k++) {
 		if (taken[k] != NULL) {

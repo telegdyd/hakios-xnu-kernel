@@ -252,6 +252,10 @@ tags yet, so the current work is one section.
 - Camera: a photograph with darker frames laid in had a comb of dark pixels along the edge of glare
   (`camera_merge.c`, host test `glare_edge`), and near things jumped sideways at the change from the 0.5x lens to the
   main one; they glide over now (`camera_blend.c`).
+- Camera: one frame far too dark or too bright some frames after a change of lens, and wherever the exposure trades the
+  sensor's gain for digital gain. The digital gain now goes with the exposure (`HAKIOS_CAMERA_EXPOSURE`'s `d`, no longer
+  `HAKIOS_CAMERA_IQ`'s `b`): the kernel gives it to the IFE for the frame that has that exposure (`camera_gain.h`), and a
+  frame's header says which it has (`digital`; 176 bytes). `camera_test light` checks it on the phone.
 - Metal (`graphics/arcturus`, `BoardGPU.cpp`, `adreno.c`), what ended Geekbench 7's GPU benchmark: the resources of a
   placement heap had memory of their own each, and MPSGraph, which makes new ones for every run of a network, ran the phone
   out of it -- they lie in the heap now; a submission that computed for more than 2 s was taken for a hang and thrown

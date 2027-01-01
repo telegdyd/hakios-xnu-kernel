@@ -85,7 +85,7 @@ struct isp {
 	/* after another lens: what that one last had of each light (isp_stats' light[], of 1 together), how much it counts beside this
 	 * one's own 1 (0: there is none), and the lux index with it */
 	float           around, around_light[64], around_lux;
-	float           digital;        /* more gain, for what AE cannot reach with the sensor's */
+	float           digital;        /* more gain, for what AE cannot reach with the sensor's: the one of the frame in hand (isp_exposed()) */
 	float           zoom;           /* the picture is the middle 1/zoom of the sensor each way (1: the whole of it) */
 	float           zoomed;         /* a photograph: so much of its zoom is made already, and is not in zoom (0: none) */
 	float           area[4];        /* where the frame is on the sensor (a mode for video has a part of it): from u, v, by u, v */
@@ -100,7 +100,7 @@ struct isp {
 	uint16_t        preview_linear[256]; /* full-range preview luma converted to the meter's linear scale */
 	uint16_t        preview_hlg[256];       /* and the upper 8 bits of an HDR one */
 	uint8_t         gamma[4096];    /* linear (959 above black is 3836) to 8 bits, sRGB's curve */
-	uint32_t        asked_lines, asked_gain, asked_frame_lines;     /* what AE asked for last */
+	uint32_t        asked_lines, asked_gain, asked_frame_lines, asked_digital;      /* what was asked for last (digital: 4096 for 1) */
 	uint64_t        asked_sequence; /* which frame prompted the request */
 	bool            asked;
 	float           exposure_bias;  /* compensation in stops */
@@ -137,6 +137,12 @@ void isp_measure_preview(const struct isp *isp, const struct hakios_camera_frame
     const float window[4], struct isp_stats *s);
 /* Detect overbright processed frames for which the RAW10 preview can retain detail. */
 bool isp_preview_overbright(const struct isp_stats *raw, const struct isp_stats *preview, bool using_raw);
+/* Each frame, before anything is made of it: the digital gain that goes with its exposure. */
+void isp_exposed(struct isp *isp, const struct hakios_camera_frame *f);
+/* whether the frame has what was asked for last */
+bool isp_arrived(const struct isp *isp, const struct hakios_camera_frame *f);
+/* The exposure kept as it is, but for its digital gain: as isp_ae(). */
+bool isp_hold(struct isp *isp, const struct hakios_camera_frame *f, float digital, struct hakios_camera_command *c);
 /* the exposure for the frames to come: true, and the command filled in, when it should change */
 bool isp_ae(struct isp *isp, const struct hakios_camera_frame *f, const struct isp_stats *s, struct hakios_camera_command *c);
 /*
