@@ -245,6 +245,13 @@ tags yet, so the current work is one section.
 
 ### Fixes
 
+- What a program draws again into the memory of a picture already on the screen could go on being shown as it was: a label
+  of Camera's zoom buttons kept its old text. The Metal driver (`graphics/arcturus`) let QuartzCore believe that it
+  shows such memory itself when it had copied it; it now says which rows the GPU takes (64 bytes), and QuartzCore
+  gives the picture again each time.
+- Camera: a photograph with darker frames laid in had a comb of dark pixels along the edge of glare
+  (`camera_merge.c`, host test `glare_edge`), and near things jumped sideways at the change from the 0.5x lens to the
+  main one; they glide over now (`camera_blend.c`).
 - Metal (`graphics/arcturus`, `BoardGPU.cpp`, `adreno.c`), what ended Geekbench 7's GPU benchmark: the resources of a
   placement heap had memory of their own each, and MPSGraph, which makes new ones for every run of a network, ran the phone
   out of it -- they lie in the heap now; a submission that computed for more than 2 s was taken for a hang and thrown
