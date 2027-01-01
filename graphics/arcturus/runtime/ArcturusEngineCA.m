@@ -4293,6 +4293,12 @@ hm_shared_cache_parent(const char *dir)
  * these; the zeros a missing method returned told it any offset would do. */
 - (NSUInteger)minimumLinearTextureAlignmentForPixelFormat:(MTLPixelFormat)format { (void)format; return 64; }
 - (NSUInteger)minimumTextureBufferAlignmentForPixelFormat:(MTLPixelFormat)format { (void)format; return 64; }
+/* The same for a texture that is only read. QuartzCore asks this one (CA::OGL::MetalContext::update_image): a layer's picture whose
+ * rows and start are multiples of it is shown out of the memory it shares with its program, and what the program draws there
+ * later is taken as seen. _MTLDevice's own answer is less than 64, and the texture then was a copy made once: a label drawn
+ * again into the same memory (Camera's zoom buttons, a few times within a swipe) kept the text of before. With rows that are
+ * none of 64 it gives the picture to a texture of its own, and gives it again each time it has changed. */
+- (NSUInteger)deviceLinearReadOnlyTextureAlignmentBytes { return 64; }
 
 /* The answer that cannot be nil: see the header. A zeroed struct with an empty name is what Metal's own second cache
  * (the one for `functions`) builds for itself, which is the measurement that says this shape is acceptable; the pipeline
@@ -7077,7 +7083,7 @@ HM_REFUSES_OUT_LOUD
  * memory as they lie: a pitch and a start that are multiples of 64 bytes. Rows that are not -- QuartzCore's
  * copy_image_to_texture hands an image's own row bytes, whatever its width made them -- are copied into a texture of
  * the GPU's layout instead, as the texture is made: a copy then, not a view, so a later write to the buffer is not seen
- * through it. Its one caller writes the buffer before and never after. */
+ * through it. Who goes by -deviceLinearReadOnlyTextureAlignmentBytes does not come here with such rows. */
 - (id)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor offset:(NSUInteger)offset bytesPerRow:(NSUInteger)bytesPerRow
 {
 	MTLTextureUsage usage;
