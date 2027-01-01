@@ -9,7 +9,10 @@
   aea.py extract IPSW MEMBER OUT PATH... files of an encrypted disk image (APFS, raw or .dmg), copied into OUT
                                          (PATH: a file or a folder, whole), without decrypting the rest: only the
                                          segments the reads touch are fetched (from a URL some MB a file, not the
-                                         whole 8 GB image)
+                                         whole 8 GB image). @FILE: the paths in FILE, one a line, each a file: for
+                                         many of them (the image's tree is read whole once, then eight files at a time)
+  aea.py tree IPSW MEMBER OUT            what is in an encrypted disk image, as "7z l -slt" lists it: each path with
+                                         its size, mode, owner and link, for select-system.py and mkvarskel.py
 
 IPSW is a local file or the URL of one on Apple's CDN; from a URL only the bytes asked for are fetched
 (HTTP range requests), so the 8 GB root file system of an IPSW is read once, while it is decrypted, and
@@ -26,18 +29,22 @@ Needs: Python's cryptography package, and Apple's LZFSE decoder as a shared libr
 or LZFSE_LIB=PATH to a liblzfse.so built from github.com/lzfse/lzfse).
 """
 import base64
+import bisect
 import ctypes
 import ctypes.util
 import hashlib
 import hmac
+import http.client
 import json
 import os
 import struct
 import sys
+import threading
 import urllib.error
 import urllib.parse
 import urllib.request
 import zlib
+from concurrent.futures import Future, ThreadPoolExecutor
 
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec
@@ -45,6 +52,7 @@ from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 ATTEMPTS = 30
+AT_ONCE = 8                     # reads at a time, where there are many
 
 
 # ---- the IPSW: a ZIP64 archive, local or on a web server -------------------------------------------------
@@ -53,6 +61,7 @@ class Source:
     """Bytes of an IPSW by position, from a file or by HTTP range requests"""
     def __init__(self, where):
         self.url = where if where.startswith(('http://', 'https://')) else None
+        self.kept = threading.local()           # each thread's connection, kept open from one read() to the next
         if self.url:
             request = urllib.request.Request(self.url, method='HEAD')
             with urllib.request.urlopen(request, timeout=120) as response:
@@ -70,8 +79,33 @@ class Source:
         return _Limited(self.file, end + 1 - start)
 
     def read(self, start, size):
-        with self.stream(start, start + size - 1) as s:
-            return s.read(size)
+        """SIZE bytes from START; from a URL on a connection that stays open, as a new one costs more than a segment"""
+        if not self.url:
+            return os.pread(self.file.fileno(), size, start)
+        where = urllib.parse.urlsplit(self.url)
+        if where.scheme in urllib.request.getproxies():
+            with self.stream(start, start + size - 1) as s:
+                return s.read(size)
+        for _ in range(ATTEMPTS):
+            try:
+                if getattr(self.kept, 'connection', None) is None:
+                    kind = http.client.HTTPSConnection if where.scheme == 'https' else http.client.HTTPConnection
+                    self.kept.connection = kind(where.netloc, timeout=120)
+                self.kept.connection.request('GET', where.path + ('?' + where.query if where.query else ''),
+                                             headers={'Range': f'bytes={start}-{start + size - 1}'})
+                with self.kept.connection.getresponse() as response:
+                    if response.status != 206:
+                        raise OSError(f'the server says {response.status} {response.reason}')
+                    data = response.read()
+                if len(data) == size:
+                    return data
+                raise OSError(f'{len(data)} bytes of {size}')
+            except (OSError, http.client.HTTPException) as e:
+                print(f'aea: the read of {size} bytes at {start} failed ({e}): again', file=sys.stderr, flush=True)
+                if getattr(self.kept, 'connection', None) is not None:
+                    self.kept.connection.close()
+                self.kept.connection = None
+        sys.exit('aea: the reads keep failing')
 
 
 class _Limited:
@@ -357,27 +391,29 @@ def decrypt(source, name, out_path, start=0):
 
 class Image:
     """An encrypted member read at any position, as decrypted and decompressed: the cluster headers are walked once
-    (a few KB each), then each read fetches, authenticates and decodes only the segments it touches."""
+    (a few KB each), then each read fetches, authenticates and decodes only the segments it touches. Several threads
+    can read at once: a segment two of them want is fetched once."""
     def __init__(self, source, name, cached=64):
         f, meta, main, cluster_mac, info = open_archive(source, name)
         if info['compression'] not in ('-', 'e', 'z') or info['checksum'] not in (0, 2):
             sys.exit(f"aea: compression {info['compression']!r} or checksum {info['checksum']} is not done here")
-        self.f, self.size, self.cached = f, info['file_size'], cached
+        self.raw, self.size, self.cached = lambda at, size: source.read(f.start + at, size), info['file_size'], cached
+        self.lock = threading.Lock()
         self.decoder = lzfse() if info['compression'] == 'e' else None
         per, entry = info['segments_per_cluster'], 8 + (32 if info['checksum'] == 2 else 0)
         self.starts, self.segments, self.cache = [], [], {}
-        at, cluster = 0, 0
+        at, cluster, where = 0, 0, f.at
         while at < self.size:
             ckey = hkdf(main, b'', b'AEA_CK' + struct.pack('<I', cluster), 32)
             h_mac, h_aes, h_iv = key_material(ckey, b'AEA_CHEK')
-            block = f.read(entry * per + 32 + 32 * per)
+            block = self.raw(where, entry * per + 32 + 32 * per)
             headers, macs = block[:entry * per], block[entry * per:]
             if not hmac.compare_digest(hmac.new(h_mac, macs + headers + struct.pack('<Q', len(macs)),
                                                 hashlib.sha256).digest(), cluster_mac):
                 sys.exit(f'aea: cluster {cluster} does not authenticate')
             cluster_mac = macs[:32]
             headers = ctr(headers, h_aes, h_iv)
-            prk, where = hkdf_extract(b'', ckey), f.at
+            prk, where = hkdf_extract(b'', ckey), where + len(block)
             for i in range(per):
                 usize, csize = struct.unpack_from('<II', headers, i * entry)
                 if usize:
@@ -386,17 +422,30 @@ class Image:
                                           headers[i * entry + 8:i * entry + 40] if entry > 8 else None, cluster))
                 at += usize
                 where += csize
-            f.seek(where)
             cluster += 1
         self.fetched = 0
 
     def segment(self, k):
-        if k in self.cache:
-            return self.cache[k]
+        with self.lock:
+            made = self.cache.pop(k, None)
+            mine = made is None
+            if mine:
+                made = Future()
+            self.cache[k] = made                # (last again: the one used longest ago goes first)
+            if mine and len(self.cache) > self.cached:
+                del self.cache[next(iter(self.cache))]
+        if mine:
+            try:
+                made.set_result(self.decoded(k))
+            except BaseException as e:          # (sys.exit too: whoever waits for it is to stop as well)
+                made.set_exception(e)
+        return made.result()
+
+    def decoded(self, k):
         usize, where, csize, prk, i, mac, digest, cluster = self.segments[k]
-        self.f.seek(where)
-        data = self.f.read(csize)
-        self.fetched += csize
+        data = self.raw(where, csize)
+        with self.lock:
+            self.fetched += csize
         s_mac, s_aes, s_iv = key_material(prk, b'AEA_SK' + struct.pack('<I', i), extract=False)
         if not hmac.compare_digest(hmac.new(s_mac, data + struct.pack('<Q', 0), hashlib.sha256).digest(), mac):
             sys.exit(f'aea: segment {i} of cluster {cluster} does not authenticate')
@@ -411,13 +460,9 @@ class Image:
                 plain = buffer.raw[:usize]
         if digest is not None and hashlib.sha256(plain).digest() != digest:
             sys.exit(f'aea: segment {i} of cluster {cluster}: checksum')
-        if len(self.cache) >= self.cached:
-            del self.cache[next(iter(self.cache))]
-        self.cache[k] = plain
         return plain
 
     def read(self, off, length):
-        import bisect
         out = []
         end = min(off + length, self.size)
         while off < end:
@@ -446,12 +491,12 @@ class _ImageFile:
         return data
 
 
-def extract(source, name, out, paths):
-    """Files of the member's APFS volume (a raw image, or one inside a .dmg) under OUT, each read through Image"""
+def open_volume(source, name, cached=64):
+    """(apfs.py, the Image, its APFS volume) of an encrypted disk image, raw or a .dmg"""
     sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', 'tools', 'apfs'))
     import apfs
     import dmg
-    image = Image(source, name)
+    image = Image(source, name, cached)
     tail = image.read(image.size - 512, 512)
     if tail[:4] == b'koly':
         class RemoteDmg(dmg.Dmg):
@@ -478,6 +523,158 @@ def extract(source, name, out, paths):
         opened.close = lambda: None
     apfs.open_image = lambda _path: opened
     volume = apfs.pick_volume(apfs.Container(name), None)
+    if volume.sealed:
+        sys.exit(f'aea: {volume.volname} is a sealed volume, which apfs.py does not read: "decrypt", then 7z')
+    return apfs, image, volume
+
+
+class Tree:
+    """All of a volume's records, read once in the order they lie in the image and not in the tree's, a level at a time:
+    the iPad's 1.3 million are in 53,235 blocks spread over its 9 GB."""
+    def __init__(self, apfs, image, volume):
+        self.apfs, self.image, self.volume, self.blocks = apfs, image, volume, volume.c.blocks
+        places = {}
+        for key, value in volume.omap.tree.iter_all():          # (a later transaction of an object comes later)
+            places[struct.unpack_from('<Q', key)[0]] = struct.unpack_from('<IIq', value)[2]
+        self.inodes, self.links, self.attributes, self.pieces = {}, {}, {}, {}
+        tree = volume.tree
+        nodes = [tree.root]
+        while nodes:
+            below = []
+            for node in nodes:
+                if node.is_leaf:
+                    for i in range(node.nkeys):
+                        self.take(*node.entry(i))
+                else:
+                    below += [places[node.child_oid(i)] for i in range(node.nkeys)]
+            nodes = self.nodes(sorted(below), tree) if below else ()
+
+    def nodes(self, places, tree):
+        size = self.blocks.block_size
+        with ThreadPoolExecutor(AT_ONCE) as pool:
+            for at in range(0, len(places), 4096):
+                for place, block in zip(places[at:at + 4096], pool.map(lambda p: self.image.read(p * size, size),
+                                                                       places[at:at + 4096])):
+                    if not self.apfs.checksum_ok(block):
+                        sys.exit(f'aea: block {place}: checksum')
+                    yield self.apfs.Node(place, block, size, tree.key_size, tree.val_size)
+
+    def take(self, key, value):
+        a, whole = self.apfs, struct.unpack_from('<Q', key)[0]
+        number, kind = whole & a.OBJ_ID_MASK, whole >> a.OBJ_TYPE_SHIFT
+        if kind == a.TYPE_INODE:
+            self.inodes[number] = value
+        elif kind == a.TYPE_DIR_REC:
+            length = struct.unpack_from('<I', key, 8)[0] & a.J_DREC_LEN_MASK
+            self.links.setdefault(number, []).append((key[12:12 + length].split(b'\0', 1)[0].decode('utf-8', 'surrogateescape'),
+                                                      struct.unpack_from('<Q', value)[0]))
+        elif kind == a.TYPE_XATTR:
+            length = struct.unpack_from('<H', key, 8)[0]
+            flags, size = struct.unpack_from('<HH', value)
+            self.attributes.setdefault(number, {})[key[10:10 + length].split(b'\0', 1)[0].decode('utf-8', 'replace')] = \
+                flags, value[4:4 + size]
+        elif kind == a.TYPE_FILE_EXTENT:
+            length, block = struct.unpack_from('<QQ', value)
+            self.pieces.setdefault(number, []).append((struct.unpack_from('<Q', key, 8)[0],
+                                                       length & a.J_FILE_EXTENT_LEN_MASK, block))
+
+    # what apfs.Inode asks of its volume, out of the tables
+    def xattrs(self, number):
+        return self.attributes.get(number, {})
+
+    def xattr_bytes(self, number, name, xattrs=None):
+        return self.apfs.Volume.xattr_bytes(self, number, name, xattrs)
+
+    def read_stream(self, stream, size):
+        out, block_size = bytearray(size), self.blocks.block_size
+        for logical, length, block in self.pieces.get(stream, []):
+            if logical < size and block:
+                data = self.image.read(block * block_size, min(length, size - logical))
+                out[logical:logical + len(data)] = data
+        return bytes(out)
+
+    def inode(self, number):
+        return self.apfs.Inode(self, number, self.inodes[number])
+
+    def place(self, number):
+        """where in the image a file's bytes begin: its own, or its resource fork's"""
+        node, streams = self.inode(number), []
+        for flags, value in node.xattrs.values():
+            if flags & self.apfs.XATTR_DATA_STREAM:
+                streams.append(struct.unpack_from('<Q', value)[0])
+        found = [p[2] for s in [node.private_id] + streams for p in self.pieces.get(s, [])]
+        return min(found, default=0)
+
+    def walk(self):
+        """(path, number) of everything in the volume, a folder before what is in it"""
+        todo = [('', self.apfs.ROOT_DIR_INO_NUM)]
+        while todo:
+            path, number = todo.pop()
+            if path:
+                yield path, number
+            todo += [(f'{path}/{name}' if path else name, n) for name, n in sorted(self.links.get(number, []), reverse=True)]
+
+
+def tree(source, name, out):
+    """the listing of an encrypted disk image, in 7z's form: what our builders read of it"""
+    volume = Tree(*open_volume(source, name, 512))
+    count = 0
+    with open(out + '.part', 'w', errors='surrogateescape') as f:
+        f.write(f'volume_name: {volume.volume.volname}\n\n----------\n')
+        for path, number in volume.walk():
+            node = volume.inode(number)
+            kind = 'd' if node.is_dir else 'l' if node.is_link else '-' if node.is_reg else '?'
+            bits = ''.join(c if node.mode & 0o400 >> i else '-' for i, c in enumerate('rwxrwxrwx'))
+            for bit, at, letter in ((0o4000, 2, 's'), (0o2000, 5, 's'), (0o1000, 8, 't')):
+                if node.mode & bit:
+                    bits = bits[:at] + (letter if bits[at] == 'x' else letter.upper()) + bits[at + 1:]
+            target = node.symlink_target_bytes().decode('utf-8', 'surrogateescape') if node.is_link else ''
+            f.write(f'Path = {path}\nSize = {"" if node.is_dir else node.size}\nMode = {kind}{bits}\niNode = {number}\n'
+                    f'Symbolic Link = {target}\nUser ID = {node.owner}\nGroup ID = {node.group}\n\n')
+            count += 1
+    os.replace(out + '.part', out)
+    print(f'aea: {count} files, folders and links in {volume.volume.volname}; {volume.image.fetched} bytes of the archive fetched')
+
+
+def extract_list(source, name, out, paths):
+    """Many files of the image under OUT, in the order they lie in it, several at a time"""
+    volume = Tree(*open_volume(source, name, 512))
+    numbers = dict(volume.walk())
+    missing = [p for p in paths if p not in numbers]
+    if missing:
+        sys.exit(f'aea: {len(missing)} of {len(paths)} paths are not in the image: {", ".join(missing[:5])}')
+
+    def one(path):
+        node = volume.inode(numbers[path])
+        dest = os.path.join(out, path)
+        os.makedirs(os.path.dirname(dest), exist_ok=True)
+        if node.is_link:
+            if os.path.lexists(dest):
+                os.remove(dest)
+            os.symlink(node.symlink_target_bytes().decode('utf-8', 'surrogateescape'), dest)
+            return 0
+        if not node.is_reg:
+            sys.exit(f'aea: {path}: not a file')
+        data = node.contents()
+        if len(data) != node.size:
+            sys.exit(f'aea: {path}: {len(data)} bytes, not {node.size}')
+        with open(dest + '.part', 'wb') as f:
+            f.write(data)
+        os.chmod(dest + '.part', node.mode & 0o7777 | 0o600)
+        os.replace(dest + '.part', dest)
+        return len(data)
+    count = total = 0
+    with ThreadPoolExecutor(AT_ONCE) as pool:
+        for size in pool.map(one, sorted(paths, key=lambda p: volume.place(numbers[p]))):
+            count, total = count + 1, total + size
+            if count % 20000 == 0:
+                print(f'aea: {count} of {len(paths)} files, {total >> 20} MB', file=sys.stderr, flush=True)
+    print(f'aea: {count} files, {total} bytes, into {out}; {volume.image.fetched} bytes of the archive fetched')
+
+
+def extract(source, name, out, paths):
+    """Files of the member's APFS volume (a raw image, or one inside a .dmg) under OUT, each read through Image"""
+    _, image, volume = open_volume(source, name)
     count = total = 0
     for path in paths:
         path = path.strip('/')
@@ -509,7 +706,7 @@ def extract(source, name, out, paths):
 
 
 def main():
-    if len(sys.argv) < 3 or sys.argv[1] not in ('list', 'get', 'info', 'decrypt', 'extract'):
+    if len(sys.argv) < 3 or sys.argv[1] not in ('list', 'get', 'info', 'decrypt', 'extract', 'tree'):
         sys.exit(__doc__)
     source = Source(sys.argv[2])
     if sys.argv[1] == 'list':
@@ -522,8 +719,13 @@ def main():
         for key, value in meta.items():
             print(f'{key}: {value[:100]!r}')
         print(info)
+    elif sys.argv[1] == 'extract' and len(sys.argv) == 6 and sys.argv[5].startswith('@'):
+        with open(sys.argv[5][1:], errors='surrogateescape') as f:
+            extract_list(source, sys.argv[3], sys.argv[4], [line for line in f.read().split('\n') if line])
     elif sys.argv[1] == 'extract':
         extract(source, sys.argv[3], sys.argv[4], sys.argv[5:])
+    elif sys.argv[1] == 'tree':
+        tree(source, sys.argv[3], sys.argv[4])
     else:
         decrypt(source, sys.argv[3], sys.argv[4], int(sys.argv[5]) if len(sys.argv) > 5 else 0)
 
