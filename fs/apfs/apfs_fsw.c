@@ -1099,56 +1099,90 @@ stream_append(struct apfs_wvol *v, struct stream *s, uint64_t count)
 	return 0;
 }
 
+/* The last extent of STREAM: ENOENT if it has none */
+static int
+extent_last(struct apfs_wvol *v, uint64_t stream, struct extent *e)
+{
+	uint8_t key[16], kout[16], val[24];
+	uint64_t h = jkey(stream, APFS_TYPE_FILE_EXTENT), end = ~0ULL, hdr, lf;
+	uint32_t kl, vl;
+	int err;
+
+	memcpy(key, &h, 8);
+	memcpy(key + 8, &end, 8);
+	if ((err = apfs_bt_floor(&v->fs, key, 16, kout, sizeof(kout), &kl, val, sizeof(val), &vl)) != 0) {
+		return err;
+	}
+	memcpy(&hdr, kout, 8);
+	if (hdr != h) {
+		return ENOENT;
+	}
+	if (kl < 16 || vl < 24) {
+		return fail(v, EIO, "an extent's record that does not hold together");
+	}
+	memcpy(&e->logical, kout + 8, 8);
+	memcpy(&lf, val, 8);
+	memcpy(&e->phys, val + 8, 8);
+	e->length = lf & APFS_J_FILE_EXTENT_LEN_MASK;
+	return 0;
+}
+
 /*
- * The stream cut to KEEP blocks, from its end on: extents past it given back, the one across shortened. STEPS: when the
- * transaction can take no more frees it stops between two extents, the stream whole and as long as it then is: EAGAIN.
+ * The stream cut to KEEP blocks, from its end on: extents past it given back, the one across shortened. STEPS: after
+ * APFS_FS_STEP extents, or when the transaction can take no more frees, it stops between two of them, the stream whole and
+ * as long as it then is: EAGAIN.
  */
 static int
 stream_shrink(struct apfs_wvol *v, struct stream *s, uint64_t keep, bool steps)
 {
 	uint32_t bs = v->w->bs;
-	struct extents ex;
-	int err;
+	struct extent e;
+	int err = 0;
 
 	if (keep * bs >= s->ds->alloced_size) {
 		return 0;
 	}
-	if ((err = extents_read(v, s->id, &ex)) != 0) {
-		return err;
-	}
-	for (uint32_t k = ex.n; k-- > 0 && err == 0;) {
-		struct extent *e = &ex.e[k];
-		uint64_t first = e->logical / bs, blocks = e->length / bs;
+	for (uint32_t done = 0; err == 0; done++) {
+		uint64_t first, blocks;
 
+		/* (looked up one by one from the end: a list of all of them would be read anew for every step) */
+		if ((err = extent_last(v, s->id, &e)) != 0) {
+			err = err == ENOENT ? 0 : err;
+			break;
+		}
+		first = e.logical / bs;
+		blocks = e.length / bs;
 		if (first + blocks <= keep) {
 			break;
 		}
-		if (steps && k + 1 < ex.n && !apfs_w_may_free(v->w)) {
+		if (steps && done != 0 && (done >= APFS_FS_STEP || !apfs_w_may_free(v->w))) {
 			/* (one at least is gone: each call gets further) */
 			keep = first + blocks;
 			err = EAGAIN;
 			break;
 		}
 		if (first >= keep) {
-			if ((err = ext_del(v, s->id, e->logical)) == 0 && e->phys != 0 && (err = ref_del(v, e->phys)) == 0) {
-				err = apfs_w_free(v->w, e->phys, blocks);
+			if ((err = ext_del(v, s->id, e.logical)) == 0 && e.phys != 0 && (err = ref_del(v, e.phys)) == 0) {
+				err = apfs_w_free(v->w, e.phys, blocks);
 			}
-			if (err == 0 && e->phys == 0 && s->sparse != NULL) {
-				*s->sparse -= e->length;
+			if (err == 0 && e.phys == 0 && s->sparse != NULL) {
+				*s->sparse -= e.length;
 			}
 		} else {
 			uint64_t kb = keep - first;
 
-			if ((err = ext_put(v, s->id, e->logical, kb * bs, e->phys)) == 0 && e->phys != 0 &&
-			    (err = ref_put(v, e->phys, kb, s->id)) == 0) {
-				err = apfs_w_free(v->w, e->phys + kb, blocks - kb);
+			if ((err = ext_put(v, s->id, e.logical, kb * bs, e.phys)) == 0 && e.phys != 0 &&
+			    (err = ref_put(v, e.phys, kb, s->id)) == 0) {
+				err = apfs_w_free(v->w, e.phys + kb, blocks - kb);
 			}
-			if (err == 0 && e->phys == 0 && s->sparse != NULL) {
+			if (err == 0 && e.phys == 0 && s->sparse != NULL) {
 				*s->sparse -= (blocks - kb) * bs;
 			}
 		}
+		if (first <= keep) {
+			break;          /* (what is before it ends where KEEP is, or sooner) */
+		}
 	}
-	extents_free(&ex);
 	if (err == 0 || err == EAGAIN) {
 		s->ds->alloced_size = keep * bs;
 		if (keep == 0 && s->dsid) {
@@ -1289,11 +1323,35 @@ apfs_fs_map(struct apfs_wvol *v, uint64_t id, uint64_t lblk, uint64_t want, bool
 	return op_end(v, err);
 }
 
+/*
+ * What a file's stream has past SIZE bytes given back, in steps (EAGAIN: there is more). With the last of them the last
+ * block's bytes past the end are made zeroes, for a later growth to find.
+ */
+static int
+stream_cut(struct apfs_wvol *v, struct stream *s, uint64_t size)
+{
+	uint32_t bs = v->w->bs;
+	struct extent e;
+	uint8_t *z;
+	int err;
+
+	if ((err = stream_shrink(v, s, (size + bs - 1) / bs, true)) != 0 || size % bs == 0 ||
+	    extent_at(v, s->id, size, &e) != 0 || e.phys == 0) {
+		return err;
+	}
+	if ((z = apfs_alloc(bs - size % bs)) == NULL) {
+		return ENOMEM;
+	}
+	err = stream_put_bytes(v, s->id, size, z, bs - size % bs);
+	apfs_free(z, bs - size % bs);
+	return err;
+}
+
 static int
 resize(struct apfs_wvol *v, uint64_t id, uint64_t size, bool shrink, bool touch_always)
 {
 	uint32_t bs = v->w->bs;
-	bool again = false;
+	bool again = false;     /* (a length that is set, with blocks past it still) */
 	struct stream s;
 	struct ino i;
 	int err;
@@ -1309,27 +1367,9 @@ resize(struct apfs_wvol *v, uint64_t id, uint64_t size, bool shrink, bool touch_
 		/* longer: a hole to the new end (past what is allocated already) */
 		err = stream_extend(v, &s, (size + bs - 1) / bs);
 	} else if (size < i.ds.size && shrink) {
-		uint64_t keep = (size + bs - 1) / bs;
-
-		if ((err = stream_shrink(v, &s, keep, true)) == EAGAIN) {
-			again = true;           /* (as short as it got) */
-			size = MIN(i.ds.size, i.ds.alloced_size);
+		if ((err = stream_cut(v, &s, size)) == EAGAIN) {
+			again = true;
 			err = 0;
-		}
-		/* the last block's bytes past the end: zeroes, for a later growth to find */
-		if (err == 0 && !again && size % bs != 0) {
-			struct extent e;
-
-			if (extent_at(v, s.id, size, &e) == 0 && e.phys != 0) {
-				uint8_t *z = apfs_alloc(bs - size % bs);
-
-				if (z == NULL) {
-					err = ENOMEM;
-				} else {
-					err = stream_put_bytes(v, s.id, size, z, bs - size % bs);
-					apfs_free(z, bs - size % bs);
-				}
-			}
 		}
 	} else if (!touch_always && (size == i.ds.size || !shrink)) {
 		goto out;
@@ -1354,6 +1394,30 @@ int
 apfs_fs_truncate(struct apfs_wvol *v, uint64_t id, uint64_t size)
 {
 	return resize(v, id, size, true, false);
+}
+
+int
+apfs_fs_cut(struct apfs_wvol *v, uint64_t id)
+{
+	uint32_t bs = v->w->bs;
+	struct stream s;
+	struct ino i;
+	int err, e;
+
+	op_begin(v);
+	if ((err = ino_load(v, id, &i)) != 0) {
+		return op_end(v, err);
+	}
+	if ((err = file_stream(v, &i, &s)) == 0 && i.ds.alloced_size > (i.ds.size + bs - 1) / bs * bs) {
+		if ((err = stream_cut(v, &s, i.ds.size)) == 0 || err == EAGAIN) {
+			i.has_ds = i.ds.size != 0 || i.ds.alloced_size != 0;
+			if ((e = ino_store(v, &i)) != 0) {
+				err = e;
+			}
+		}
+	}
+	ino_free(v, &i);
+	return op_end(v, err);
 }
 
 int

@@ -129,9 +129,12 @@ int apfs_fs_link(struct apfs_wvol *v, uint64_t id, uint64_t parent, const char *
 int apfs_fs_remove(struct apfs_wvol *v, uint64_t parent, const char *name, size_t len, bool keep, bool *orphaned);
 int apfs_fs_unlink(struct apfs_wvol *v, uint64_t parent, const char *name);
 
+#define APFS_FS_STEP    32              /* runs of blocks freed in one step */
+
 /*
- * An orphan removed for good (its data and attributes); and the orphans a crash left, to CB. EAGAIN: a file of so many runs
- * of blocks that one transaction cannot free them all; it is shorter now, and an orphan still: commit, and call again.
+ * An orphan removed for good (its data and attributes); and the orphans a crash left, to CB. EAGAIN: a file of many runs of
+ * blocks goes in steps (APFS_FS_STEP); it is shorter now, and an orphan still: call again, after a commit if
+ * apfs_w_queues_full says so. The caller may let others at the volume in between, who wait for no more than a step.
  */
 int apfs_fs_purge(struct apfs_wvol *v, uint64_t id);
 int apfs_fs_orphans(struct apfs_wvol *v, int (*cb)(void *ctx, uint64_t id), void *ctx);
@@ -156,10 +159,14 @@ int apfs_fs_map(struct apfs_wvol *v, uint64_t id, uint64_t lblk, uint64_t want, 
     uint64_t *run);
 
 /*
- * The length made SIZE: blocks past it given back, a hole after the old end (and the last block's tail zeroed). EAGAIN: more
- * runs of blocks than one transaction can free; the file is shorter, not yet as short: commit, and call again.
+ * The length made SIZE: blocks past it given back, a hole after the old end (and the last block's tail zeroed). EAGAIN: the
+ * length is SIZE, but there are blocks past it still: apfs_fs_cut gives them back, as apfs_fs_purge does in steps, until it
+ * returns something else. A commit may come in between: the file's contents are what they will be. But it must not grow
+ * before the last of them has gone, as they would be in it again; nor after the power went in the middle, when they are
+ * there at the next mount (alloced is more than the blocks SIZE takes): apfs_fs_cut first.
  */
 int apfs_fs_truncate(struct apfs_wvol *v, uint64_t id, uint64_t size);
+int apfs_fs_cut(struct apfs_wvol *v, uint64_t id);
 
 /* The length made SIZE when it is more, nothing else */
 int apfs_fs_grow(struct apfs_wvol *v, uint64_t id, uint64_t size);

@@ -25,7 +25,7 @@
  *     committed after otherwise, and no commit can be too early for that);
  *   - an allocation takes no block of a chunk that the commit would have no room for;
  *   - the caller commits when apfs_w_queues_full says so, before the next operation, and an operation that frees without
- *     end does it in steps (apfs_w_may_free; apfs_fs_purge and _truncate, apfs_fsw.h).
+ *     end does it in steps (apfs_w_may_free; apfs_fs_purge and _cut, apfs_fsw.h).
  *
  * What the reader keeps (apfs_lib's caches) is not changed here: after a commit a mount reads the container again.
  * Plain C, no kernel: the host tool tests it (tools/apfs/apfs-wtest.c) and apfsck judges what it writes.
@@ -63,7 +63,10 @@ struct apfs_wiolist {
 	uint64_t         xid;           /* the transaction they make live */
 };
 
-/* A free queue's entries, in memory: (xid, paddr) -> count, sorted */
+/*
+ * A free queue's entries, in memory: (xid, paddr) -> count. The first SORTED of them are in order, the others as they came:
+ * fq_sort puts them in their places, before the queue is gone through or written.
+ */
 struct apfs_wfq_ent {
 	apfs_xid_t xid;
 	uint64_t   paddr;
@@ -72,7 +75,7 @@ struct apfs_wfq_ent {
 
 struct apfs_wfq {
 	struct apfs_wfq_ent *ent;
-	uint32_t             count, room;
+	uint32_t             count, room, sorted;
 	apfs_oid_t           tree_oid;          /* the ephemeral tree's identifier, kept */
 };
 

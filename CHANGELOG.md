@@ -267,6 +267,10 @@ tags yet, so the current work is one section.
   for a run of free blocks as long as the write, the writer looked through all of the volume, halved the length and looked
   through all of it again, with the volume's lock held. It keeps how long a run each part of the volume can have, and takes
   the longest there is at once. `tools/apfs/test-frees.sh` has such a volume: 1 MB took 876 ms there and takes 7.
+- Removing a big file that lies in many pieces on an APFS data volume, or cutting it short, made everything else wait until
+  the last of them was given back (`fs/apfs/apfs_rw.c`): 3 s for 400 MB on a OnePlus 10 Pro. It goes in steps, and others
+  get at the volume in between. A file cut short is on the flash with its old length or its new one, never one in the
+  middle, however many pieces it has.
 - Orientation (`orientation_core.h`, `imu.c`): the zeros read before the chip's first sample were taken as gravity and
   every start said "face down" for most of a second (a stuck axis or free fall did the same); a phone held at about
   35 degrees flipped between face up and portrait many times a second (now a hold of about 4 degrees); and once the

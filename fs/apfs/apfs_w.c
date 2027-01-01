@@ -278,11 +278,15 @@ apfs_w_dirty(struct apfs_w *w, uint64_t addr)
 
 /* ---- the free queues ---- */
 
+static inline bool
+fq_before(const struct apfs_wfq_ent *a, const struct apfs_wfq_ent *b)
+{
+	return a->xid != b->xid ? a->xid < b->xid : a->paddr < b->paddr;
+}
+
 static int
 fq_add(struct apfs_wfq *q, apfs_xid_t xid, uint64_t paddr, uint64_t count)
 {
-	uint32_t i = q->count;
-
 	if (q->count == q->room) {
 		uint32_t room = q->room ? q->room * 2 : 64;
 		struct apfs_wfq_ent *ent = apfs_alloc(room * sizeof(*ent));
@@ -297,16 +301,72 @@ fq_add(struct apfs_wfq *q, apfs_xid_t xid, uint64_t paddr, uint64_t count)
 		q->ent = ent;
 		q->room = room;
 	}
-	/* sorted by (xid, paddr): a new one goes in its place */
-	while (i > 0 && (q->ent[i - 1].xid > xid || (q->ent[i - 1].xid == xid && q->ent[i - 1].paddr > paddr))) {
-		q->ent[i] = q->ent[i - 1];
-		i--;
+	q->ent[q->count] = (struct apfs_wfq_ent){ xid, paddr, count };
+	if (q->sorted == q->count && (q->count == 0 || !fq_before(&q->ent[q->count], &q->ent[q->count - 1]))) {
+		q->sorted++;
 	}
-	q->ent[i].xid = xid;
-	q->ent[i].paddr = paddr;
-	q->ent[i].count = count;
 	q->count++;
 	return 0;
+}
+
+/* Entry I of the heap E of N (the greatest first) down to where it belongs */
+static void
+fq_sift(struct apfs_wfq_ent *e, uint32_t i, uint32_t n)
+{
+	const struct apfs_wfq_ent x = e[i];
+
+	for (uint32_t c; (c = 2 * i + 1) < n; i = c) {
+		if (c + 1 < n && fq_before(&e[c], &e[c + 1])) {
+			c++;
+		}
+		if (!fq_before(&x, &e[c])) {
+			break;
+		}
+		e[i] = e[c];
+	}
+	e[i] = x;
+}
+
+/*
+ * The queue in order. (A heap sort, in place, of what came since the last time and what it goes before: a transaction may
+ * free tens of thousands of runs, in any order.)
+ */
+static void
+fq_sort(struct apfs_wfq *q)
+{
+	uint32_t least = q->sorted, lo = 0, hi = q->sorted, n;
+	struct apfs_wfq_ent *e;
+
+	if (q->sorted == q->count) {
+		return;
+	}
+	for (uint32_t i = q->sorted + 1; i < q->count; i++) {
+		if (fq_before(&q->ent[i], &q->ent[least])) {
+			least = i;
+		}
+	}
+	while (lo < hi) {
+		uint32_t mid = (lo + hi) / 2;
+
+		if (fq_before(&q->ent[least], &q->ent[mid])) {
+			hi = mid;
+		} else {
+			lo = mid + 1;
+		}
+	}
+	e = &q->ent[lo];
+	n = q->count - lo;
+	for (uint32_t i = n / 2; i-- > 0;) {
+		fq_sift(e, i, n);
+	}
+	while (n > 1) {
+		struct apfs_wfq_ent last = e[--n];
+
+		e[n] = e[0];
+		e[0] = last;
+		fq_sift(e, 0, n);
+	}
+	q->sorted = q->count;
 }
 
 static uint64_t
@@ -696,6 +756,7 @@ fq_flush(struct apfs_w *w, int which)
 	uint32_t kept = 0;
 	int err;
 
+	fq_sort(q);
 	for (uint32_t i = 0; i < q->count; i++) {
 		struct apfs_wfq_ent *e = &q->ent[i];
 
@@ -726,7 +787,7 @@ fq_flush(struct apfs_w *w, int which)
 			q->ent[kept++] = *e;
 		}
 	}
-	q->count = kept;
+	q->count = q->sorted = kept;
 	return 0;
 }
 
@@ -1247,6 +1308,7 @@ fq_build(struct apfs_w *w, int which, struct ephs *out)
 	uint16_t level = 0;
 	int err = 0;
 
+	fq_sort(q);
 	lv = apfs_alloc(room * sizeof(*lv));
 	up = apfs_alloc(room * sizeof(*up));
 	if (n == NULL || data == NULL || lv == NULL || up == NULL) {

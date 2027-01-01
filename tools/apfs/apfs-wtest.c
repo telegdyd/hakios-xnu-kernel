@@ -27,6 +27,12 @@
  *                               long at most, 2 % free in all), then FILES files of 1 MB and XATTRS attributes of 800 KB made
  *                               on it, some of them removed and made again: each takes the longest runs there are, none
  *                               makes the rest wait, and all reads back
+ *   apfs-wtest big IMAGE RUNS   two files of RUNS runs of blocks on a phone's volume: one removed, one cut to a third, as the
+ *                               kernel does it, in steps, with other files made and removed and commits in between; none of
+ *                               the steps, and no commit, holds the volume for long
+ *   apfs-wtest big IMAGE RUNS stop   the same, and the power goes after a commit in the middle of the cut
+ *   apfs-wtest big IMAGE RUNS after  what is there then: the file as long as it was cut to, and no longer by what is past
+ *                               its end; that given back, and the file grown again, it has a hole there
  *   apfs-wtest repack IMAGE     every B-tree node of the image taken apart and put together again
  *                               (apfs_enode_load / apfs_enode_store), its checksum made anew, written back in place:
  *                               apfsck must find the image as sound as before
@@ -263,6 +269,27 @@ rnd(void)
 	rng ^= rng >> 17;
 	rng ^= rng << 5;
 	return rng;
+}
+
+/* A file cut, an orphan purged, with all the steps that takes */
+static int
+truncate_all(struct apfs_wvol *v, uint64_t id, uint64_t size)
+{
+	int err;
+
+	for (err = apfs_fs_truncate(v, id, size); err == EAGAIN; err = apfs_fs_cut(v, id)) {
+	}
+	return err;
+}
+
+static int
+purge_all(struct apfs_wvol *v, uint64_t id)
+{
+	int err;
+
+	while ((err = apfs_fs_purge(v, id)) == EAGAIN) {
+	}
+	return err;
 }
 
 static int
@@ -533,7 +560,7 @@ cmd_ops(const char *path, int n, uint32_t seed, int per)
 					memset(M[i].data + M[i].size, 0, size - M[i].size);
 				}
 				M[i].size = size;
-				CHECK(apfs_fs_truncate(&v, M[i].id, size));
+				CHECK(truncate_all(&v, M[i].id, size));
 			} else if (what < 63) {                                 /* rename */
 				int i = m_pick(0), d = m_pick(APFS_DT_DIR), t;
 				char name[48];
@@ -969,7 +996,7 @@ cmd_ops2(const char *path, int n, uint32_t seed, int per)
 						memset(I2[i].data + I2[i].size, 0, size - I2[i].size);
 					}
 					I2[i].size = size;
-					CHECK(apfs_fs_truncate(&v, I2[i].id, size));
+					CHECK(truncate_all(&v, I2[i].id, size));
 					continue;
 				}
 				at = rnd() % (I2[i].size + 30000);
@@ -1080,7 +1107,7 @@ cmd_ops2(const char *path, int n, uint32_t seed, int per)
 			} else if (what < 67) {                                 /* purge an orphan */
 				for (int i = 1; i < I_MAX && getenv("APFS_WTEST_NO_PURGE") == NULL; i++) {
 					if (I2[i].used && I2[i].orphan) {
-						CHECK(apfs_fs_purge(&v, I2[i].id));
+						CHECK(purge_all(&v, I2[i].id));
 						i2_drop(i);
 						break;
 					}
@@ -1461,9 +1488,10 @@ cmd_frees(const char *path, uint32_t files, uint32_t runs, const char *how)
 		for (uint32_t f = 0; f < files; f++) {
 			struct apfs_fs_inode st;
 
-			do {
+			K(k_room());
+			for (err = apfs_fs_truncate(&kv, id[f], (uint64_t)left * BS); err == EAGAIN; err = apfs_fs_cut(&kv, id[f])) {
 				K(k_room());
-			} while ((err = apfs_fs_truncate(&kv, id[f], (uint64_t)left * BS)) == EAGAIN);
+			}
 			K(err);
 			K(apfs_fs_stat(&kv, id[f], &st));
 			if (st.size != (uint64_t)left * BS || st.alloced != st.size) {
@@ -1715,6 +1743,228 @@ cmd_full(const char *path, uint32_t files, uint32_t xattrs)
 	return 0;
 }
 
+#define BIG_MS          40.0            /* the most the volume may be held by one step, or by a commit's first half */
+
+/* What others do between two steps: a file made, one removed, now and then a commit; the commit's time under the lock */
+static int
+big_beside(uint32_t step, double *most)
+{
+	struct apfs_wiolist *l;
+	char name[40];
+	bool orphaned;
+	uint64_t id;
+	double t0;
+	int err;
+
+	snprintf(name, sizeof(name), "beside-%05u", step);
+	K(apfs_fs_create(&kv, APFS_ROOT_DIR_INO_NUM, name, 0644, &id));
+	K(apfs_fs_setxattr(&kv, id, "test.beside", name, 12, 0));
+	if (step >= 3) {
+		snprintf(name, sizeof(name), "beside-%05u", step - 3);
+		K(apfs_fs_remove(&kv, APFS_ROOT_DIR_INO_NUM, name, strlen(name), false, &orphaned));
+	}
+	if (step % 7 == 6) {
+		t0 = now_ms();
+		K(apfs_wvol_flush(&kv));
+		K(apfs_w_commit(&kw));
+		t0 = now_ms() - t0;
+		*most = t0 > *most ? t0 : *most;
+		kcommits++;
+		apfs_wvol_close(&kv);
+		K(apfs_wvol_open(&kw, 0, &kv));
+		l = apfs_w_take_io(&kw);
+		err = apfs_w_io_write(&kw.dev, kw.bs, l);
+		apfs_w_io_done(&kw, l, err);
+		K(err);
+	}
+	return 0;
+}
+
+#define BIG_LEFT(runs)  ((uint64_t)((runs) / 3) * BS - 1000)    /* what the file is cut to: into a block */
+
+/* The last block the cut leaves: its bytes up to the end AA, as they were written, and those past it PAST */
+static int
+big_last(uint64_t p, uint8_t past)
+{
+	uint8_t blk[BS];
+	int err;
+
+	K(kw.dev.read(kw.dev.ctx, p * BS, blk, BS));
+	for (uint32_t i = 0; i < BS; i++) {
+		if (blk[i] != (i < BS - 1000 ? 0xaa : past)) {
+			fprintf(stderr, "big: byte %u of the last block is %02x\n", i, blk[i]);
+			return 1;
+		}
+	}
+	return 0;
+}
+
+static int
+cmd_big_after(const char *path, uint32_t runs)
+{
+	const uint64_t left = BIG_LEFT(runs);
+	struct apfs_fs_inode st;
+	uint64_t id, p, got, past;
+	uint32_t steps = 0;
+	uint8_t dtype;
+	int err;
+
+	if (k_open(path) != 0) {
+		return 1;
+	}
+	K(apfs_fs_lookup(&kv, APFS_ROOT_DIR_INO_NUM, "cut", 3, &id, &dtype));
+	K(apfs_fs_stat(&kv, id, &st));
+	past = st.alloced - left;
+	if (st.size != left || past <= BS) {
+		fprintf(stderr, "big: after the power went a file cut to %llu bytes says %llu, %llu allocated\n", (unsigned long long)left,
+		    (unsigned long long)st.size, (unsigned long long)st.alloced);
+		return 1;
+	}
+	do {
+		K(k_room());
+		steps++;
+	} while ((err = apfs_fs_cut(&kv, id)) == EAGAIN);
+	K(err);
+	K(apfs_fs_grow(&kv, id, (uint64_t)runs * BS));
+	for (uint32_t r = 0; r < runs; r++) {
+		K(apfs_fs_map(&kv, id, r, 1, false, &p, &got));
+		if ((p != 0) != (r < runs / 3)) {
+			fprintf(stderr, "big: block %u of the file grown again is %s\n", r, p != 0 ? "one of those it had" : "not there");
+			return 1;
+		}
+		if (r == runs / 3 - 1 && big_last(p, 0) != 0) {
+			return 1;
+		}
+	}
+	K(k_commit());
+	printf("big: after the power went: %llu blocks past the end, gone in %u steps\n", (unsigned long long)(past / BS), steps);
+	apfs_wvol_close(&kv);
+	apfs_w_close(&kw);
+	close(fd_dev);
+	return 0;
+}
+
+static int
+cmd_big(const char *path, uint32_t runs, bool stop)
+{
+	static const char *const names[2] = { "removed", "cut" };
+	uint64_t *at = calloc((size_t)2 * runs, sizeof(*at)), id[2], space, back;
+	uint32_t bpc, steps[2] = { 0, 0 }, n = 0, left = runs / 3;
+	double most[2] = { 0, 0 }, most_c = 0, all[2] = { 0, 0 }, t;
+	struct apfs_fs_inode st;
+	bool orphaned, more;
+	int err;
+
+	if (at == NULL || k_open(path) != 0) {
+		return 1;
+	}
+	bpc = ((struct apfs_spaceman_phys *)(void *)kw.sm)->sm_blocks_per_chunk;
+	K(k_commit());
+	K(k_commit());
+	space = apfs_w_space(&kw);
+	for (uint32_t f = 0, g = 0; f < 2; f++) {
+		K(apfs_fs_create(&kv, APFS_ROOT_DIR_INO_NUM, names[f], 0644, &id[f]));
+		K(apfs_fs_grow(&kv, id[f], (uint64_t)runs * BS));
+		for (uint32_t r = 0; r < runs; r++, g++) {
+			uint64_t got;
+
+			/* (here and there in 200 chunks: what one commit can change) */
+			kw.hint = (uint64_t)(g * 77 % 200) * bpc + 4096 + 2 * (g / 200);
+			K(apfs_fs_map(&kv, id[f], r, 1, true, &at[(size_t)f * runs + r], &got));
+			if (g % 8192 == 8191) {
+				K(k_commit());
+			}
+		}
+	}
+	K(k_commit());
+	K(k_commit());
+	{
+		uint8_t blk[BS];
+
+		memset(blk, 0xaa, BS);
+		K(kw.dev.write(kw.dev.ctx, at[(size_t)runs + left - 1] * BS, blk, BS));
+	}
+	K(apfs_fs_remove(&kv, APFS_ROOT_DIR_INO_NUM, names[0], strlen(names[0]), true, &orphaned));
+	for (int f = 0; f < 2; f++) {
+		do {
+			K(k_room());
+			t = now_ms();
+			err = f == 0 ? apfs_fs_purge(&kv, id[0]) : steps[1] == 0 ? apfs_fs_truncate(&kv, id[1], BIG_LEFT(runs)) :
+			    apfs_fs_cut(&kv, id[1]);
+			t = now_ms() - t;
+			most[f] = t > most[f] ? t : most[f];
+			all[f] += t;
+			steps[f]++;
+			more = err == EAGAIN;
+			K(more ? 0 : err);
+			if (more && big_beside(n++, &most_c) != 0) {
+				return 1;
+			}
+			if (more && f == 1) {
+				/* (a commit may have been just now: the length it was cut to, whatever is past it) */
+				K(apfs_fs_stat(&kv, id[1], &st));
+				if (st.size != BIG_LEFT(runs)) {
+					fprintf(stderr, "big: a file being cut to %llu bytes says %llu\n", (unsigned long long)BIG_LEFT(runs),
+					    (unsigned long long)st.size);
+					return 1;
+				}
+				if (stop && steps[1] == 20) {
+					K(k_commit());
+					printf("big: stopped in the middle of a cut\n");
+					apfs_wvol_close(&kv);
+					apfs_w_close(&kw);
+					close(fd_dev);
+					return 0;
+				}
+			}
+		} while (more);
+		t = now_ms();
+		K(k_commit());
+		t = now_ms() - t;       /* (its writes too, here) */
+		most_c = t > most_c ? t : most_c;
+	}
+	if (big_last(at[(size_t)runs + left - 1], 0) != 0) {
+		return 1;
+	}
+	K(apfs_fs_stat(&kv, id[1], &st));
+	if (st.size != BIG_LEFT(runs) || st.alloced != (uint64_t)left * BS) {
+		fprintf(stderr, "big: a file cut to %u blocks says %llu bytes, %llu allocated\n", left, (unsigned long long)st.size,
+		    (unsigned long long)st.alloced);
+		return 1;
+	}
+	for (uint32_t r = 0; r < left; r++) {
+		uint64_t p, got;
+
+		K(apfs_fs_map(&kv, id[1], r, 1, false, &p, &got));
+		if (p != at[(size_t)runs + r]) {
+			fprintf(stderr, "big: block %u of the file that was cut is not where it was put\n", r);
+			return 1;
+		}
+	}
+	for (int k = 0; k < 12; k++) {
+		K(k_commit());
+	}
+	back = apfs_w_space(&kw);
+	printf("big: files of %u runs: removed in %u steps, %.0f ms, the longest %.1f; cut in %u, %.0f ms, the longest %.1f; the longest "
+	    "commit %.1f ms; free blocks %llu, then %llu\n", runs, steps[0], all[0], most[0], steps[1], all[1], most[1], most_c,
+	    (unsigned long long)space, (unsigned long long)back);
+	/* (the trees keep some nodes more than they had) */
+	if (back + left + 64 + runs / 32 < space) {
+		fprintf(stderr, "big: %llu blocks did not come back\n", (unsigned long long)(space - left - back));
+		return 1;
+	}
+	apfs_wvol_close(&kv);
+	apfs_w_close(&kw);
+	close(fd_dev);
+	free(at);
+	if (most[0] > BIG_MS || most[1] > BIG_MS || most_c > 4 * BIG_MS) {
+		fprintf(stderr, "big: the volume held for %.1f ms to remove, %.1f to cut (%.0f at most), %.1f to commit (%.0f): the rest of the "
+		    "system waits meanwhile\n", most[0], most[1], BIG_MS, most_c, 4 * BIG_MS);
+		return 1;
+	}
+	return 0;
+}
+
 static int
 purge_cb(void *ctx, uint64_t id)
 {
@@ -1752,6 +2002,12 @@ main(int argc, char **argv)
 	}
 	if (argc >= 5 && strcmp(argv[1], "frees") == 0) {
 		return cmd_frees(argv[2], (uint32_t)atoi(argv[3]), (uint32_t)atoi(argv[4]), argc > 5 ? argv[5] : "");
+	}
+	if (argc >= 4 && strcmp(argv[1], "big") == 0) {
+		if (argc > 4 && strcmp(argv[4], "after") == 0) {
+			return cmd_big_after(argv[2], (uint32_t)atoi(argv[3]));
+		}
+		return cmd_big(argv[2], (uint32_t)atoi(argv[3]), argc > 4 && strcmp(argv[4], "stop") == 0);
 	}
 	if (argc >= 5 && strcmp(argv[1], "full") == 0) {
 		return cmd_full(argv[2], (uint32_t)atoi(argv[3]), (uint32_t)atoi(argv[4]));

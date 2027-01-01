@@ -42,6 +42,13 @@
  * page-in) -- data moves through bounce buffers -- nor across a call into the page cache or the vnode layer that can
  * call back into it. The page-out path (VNOP_PAGEOUT, VNOP_BLOCKMAP under it) takes it; the pageout daemon only
  * tries, and leaves the pages dirty for another round when it is held, as ramfs does.
+ *
+ * A file of many thousand runs of blocks (on a volume in pieces, a few hundred megabytes) takes seconds to give them back:
+ * that goes in steps, the lock let go of between them when somebody waits for it, and a commit may come between any two. An
+ * orphan is one still until the last. A file cut shorter has its new length from the first step on (sqlite ends a
+ * transaction by cutting its journal to nothing: after a crash that has the old length or the new one), and blocks past its
+ * end until the last. Nothing may write to it meanwhile, as they would be in it again (n_cutting, n_writers); and where the
+ * power went in the middle they are found, and go, before the first write to it (n_end_seen).
  */
 
 #include <kern/assert.h>
@@ -155,6 +162,9 @@ struct apfs_rwnode {
 	bool                 n_orphan;          /* its last name gone while it had this vnode: purged when that goes */
 	bool                 n_gone;            /* no inode any more */
 	bool                 n_write_seen;      /* sticky for the lifetime of this vnode */
+	bool                 n_end_seen;        /* nothing of a cut that the power ended is past its end: rw_ready */
+	bool                 n_cutting;         /* its length is being changed, the lock let go of in between */
+	uint32_t             n_writers;         /* writes to it under way, the lock let go of in between */
 	/*
 	 * Where its blocks are, the last few runs VNOP_BLOCKMAP found (pblk 0: a hole), under rm_map_spin: the page
 	 * cache's I/O finds them without the mount's lock. Dropped whenever the extents change other than by a
@@ -428,6 +438,37 @@ rw_changed(struct apfs_rwmount *rm, int error, const char *what)
 	return error;
 }
 
+/*
+ * Between two steps of something long, the volume whole: the lock (held exclusive) let go of, if somebody waits for it, for
+ * as long as it has been held. (Starting one program takes it a hundred times over: let go of for a moment only, it would
+ * be had once a step, and the program would wait for nearly all of them.)
+ */
+#define GIVE_WAY_MIN_US 1000
+#define GIVE_WAY_MAX_US 20000
+static void
+rw_give_way(struct apfs_rwmount *rm)
+{
+	const char *site = rm->rm_hold_site;
+	uint64_t us = rw_us(rm->rm_hold_t0);
+
+	if (lck_rw_lock_would_yield_exclusive(&rm->rm_lock, LCK_RW_YIELD_ANY_WAITER)) {
+		rw_unlock(rm);
+		delay_for_interval((uint32_t)MIN(MAX(us, GIVE_WAY_MIN_US), GIVE_WAY_MAX_US), NSEC_PER_USEC);
+		rw_lock_at(rm, site);
+	}
+}
+
+/* The lock (held exclusive) let go of until somebody wakes EVENT up, and held again */
+static void
+rw_sleep(struct apfs_rwmount *rm, void *event)
+{
+	const char *site = rm->rm_hold_site;
+
+	rw_hold_end(rm);
+	(void)lck_rw_sleep(&rm->rm_lock, LCK_SLEEP_EXCLUSIVE, event, THREAD_UNINT);
+	rw_hold_begin(rm, site);
+}
+
 static int rw_commit(struct apfs_rwmount *rm, bool push);
 static int rw_push_cb(vnode_t vp, void *arg);
 
@@ -478,6 +519,74 @@ rw_may_change(struct apfs_rwmount *rm, uint64_t blocks)
 		error = rw_commit_more(rm);
 	}
 	return error;
+}
+
+static void map_drop(struct apfs_rwmount *rm, struct apfs_rwnode *node);
+
+/* What NODE's file (n_cutting) has past its end given back, the lock held exclusive and let go of between the steps */
+static int
+rw_cut(struct apfs_rwmount *rm, struct apfs_rwnode *node)
+{
+	int error;
+
+	while ((error = rw_room(rm)) == 0) {
+		rw_begin(rm);
+		/* (its last name and its last user may go between two steps, and all of it then) */
+		error = node->n_gone ? 0 : apfs_fs_cut(&rm->rm_v, node->n_id);
+		map_drop(rm, node);
+		if (error != EAGAIN) {
+			error = rw_changed(rm, error, "cutting a file");
+			break;
+		}
+		rw_mark_dirty(rm);
+		rw_give_way(rm);
+	}
+	return error;
+}
+
+static void
+rw_cut_done(struct apfs_rwnode *node)
+{
+	node->n_cutting = false;
+	wakeup(&node->n_cutting);
+}
+
+/*
+ * rw_may_change, for NODE's contents or length: nobody is changing its length when this returns 0, and there is nothing past
+ * its end that an earlier cut left there. (Before the first write since the file got this vnode, no other can be under way.)
+ */
+static int
+rw_ready(struct apfs_rwmount *rm, struct apfs_rwnode *node, uint64_t blocks)
+{
+	struct apfs_fs_inode st;
+	int error;
+
+	do {
+		while (node->n_cutting) {
+			rw_sleep(rm, &node->n_cutting);
+		}
+		if (node->n_gone) {
+			return ENOENT;
+		}
+		if (!node->n_end_seen && node->n_type == VREG) {
+			if ((error = apfs_fs_stat(&rm->rm_v, node->n_id, &st)) != 0) {
+				return error;
+			}
+			if (st.alloced > roundup(st.size, 4096)) {
+				node->n_cutting = true;
+				error = rw_cut(rm, node);
+				rw_cut_done(node);
+				if (error != 0) {
+					return error;
+				}
+			}
+			node->n_end_seen = true;
+		}
+		if ((error = rw_may_change(rm, blocks)) != 0) {
+			return error;
+		}
+	} while (node->n_cutting);
+	return 0;
 }
 
 /*
@@ -1170,7 +1279,7 @@ rw_clone_node(vnode_t svp, vnode_t dvp, struct componentname *cnp, struct vnode_
 		target = kalloc_data(MAXPATHLEN, Z_WAITOK | Z_NOFAIL);
 	}
 	rw_lock(rm);
-	if ((error = rw_may_change(rm, 0)) != 0 || (error = apfs_fs_stat(&rm->rm_v, src->n_id, &st)) != 0) {
+	if ((error = rw_ready(rm, src, 0)) != 0 || (error = apfs_fs_stat(&rm->rm_v, src->n_id, &st)) != 0) {
 		goto out;
 	}
 	if (src->n_type == VREG) {
@@ -1535,28 +1644,47 @@ apfs_rw_setattr(struct vnop_setattr_args *ap)
 		if (node->n_type != VREG) {
 			return EINVAL;
 		}
+		rw_lock(rm);
+		if ((error = rw_ready(rm, node, 0)) != 0) {
+			rw_unlock(rm);
+			return error;
+		}
+		/* writes wait from here on, and those under way end first: none to a block that is given back */
+		node->n_cutting = true;
+		while (node->n_writers != 0) {
+			rw_sleep(rm, &node->n_writers);
+		}
+		rw_unlock(rm);
 		old = (uint64_t)ubc_getsize(vp);
 		if (size < old) {
 			/* the pages past the new end go first (their blocks are given back below) */
 			(void)ubc_setsize(vp, (off_t)size);
 		}
 		rw_lock(rm);
-		while ((error = rw_may_change(rm, 0)) == 0) {
+		if ((error = rw_may_change(rm, 0)) == 0) {
 			rw_begin(rm);
 			error = apfs_fs_truncate(&rm->rm_v, node->n_id, size);
 			map_drop(rm, node);
-			if (error != EAGAIN) {
+			if (error == EAGAIN) {
+				rw_mark_dirty(rm);
+				rw_give_way(rm);
+				error = rw_cut(rm, node);
+			} else {
 				error = rw_changed(rm, error, "truncating");
-				break;
 			}
-			rw_mark_dirty(rm);      /* (shorter, and the transaction full: the rest in the next) */
 		}
+		if (error == 0 && size > old) {
+			rw_unlock(rm);
+			(void)ubc_setsize(vp, (off_t)size);
+			rw_lock(rm);
+		}
+		if (error != 0) {
+			node->n_end_seen = false;       /* (there may be something past it: looked at again) */
+		}
+		rw_cut_done(node);
 		rw_unlock(rm);
 		if (error) {
 			return error;
-		}
-		if (size > old) {
-			(void)ubc_setsize(vp, (off_t)size);
 		}
 		VATTR_SET_SUPPORTED(vap, va_data_size);
 	}
@@ -1663,9 +1791,9 @@ apfs_rw_write(struct vnop_write_args *ap)
 		return 0;
 	}
 	rw_lock(rm);
-	error = rm->rm_broken ? EROFS : (node->n_gone ? ENOENT : 0);
+	error = rm->rm_broken ? EROFS : rw_ready(rm, node, (uint64_t)uio_resid(uio) / 4096 + 1);
 	if (error == 0) {
-		error = rw_may_change(rm, (uint64_t)uio_resid(uio) / 4096 + 1);
+		node->n_writers++;
 	}
 	rw_unlock(rm);
 	if (error) {
@@ -1692,22 +1820,23 @@ apfs_rw_write(struct vnop_write_args *ap)
 	if (end > size) {
 		(void)ubc_setsize(vp, end);
 	}
+	rw_lock(rm);
 	if (uio_offset(uio) > off) {
+		uint64_t t0 = mach_absolute_time();
 		int e;
 
-		uint64_t t0;
-
-		rw_lock(rm);
-		t0 = mach_absolute_time();
 		rw_begin(rm);
 		e = rw_changed(rm, apfs_fs_written(&rm->rm_v, node->n_id, (uint64_t)MAX(size, end)), "a write's length and time");
 		rm->rm_t_wmeta += rw_us(t0);
 		rm->rm_n_wmeta++;
-		rw_unlock(rm);
 		if (error == 0) {
 			error = e;
 		}
 	}
+	if (--node->n_writers == 0 && node->n_cutting) {
+		wakeup(&node->n_writers);
+	}
+	rw_unlock(rm);
 	if (error == 0 && (ap->a_ioflag & IO_SYNC)) {
 		error = cluster_push(vp, IO_SYNC);
 	}
@@ -2434,7 +2563,7 @@ apfs_rw_ioctl(struct vnop_ioctl_args *ap)
 
 /* ---- the end of a vnode ---- */
 
-/* Orphan ID removed for good, the lock held exclusive (and let go of for the commits a file of very many runs takes) */
+/* Orphan ID removed for good, the lock held exclusive (and let go of between the steps a file of many runs takes) */
 static int
 rw_purge_id(struct apfs_rwmount *rm, uint64_t id)
 {
@@ -2448,7 +2577,8 @@ rw_purge_id(struct apfs_rwmount *rm, uint64_t id)
 			}
 			break;
 		}
-		rw_mark_dirty(rm);      /* (shorter, and an orphan still: the rest in the next transaction) */
+		rw_mark_dirty(rm);      /* (shorter, and an orphan still, whatever is committed now) */
+		rw_give_way(rm);
 	}
 	return error;
 }
