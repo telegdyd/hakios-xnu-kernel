@@ -264,8 +264,8 @@ export IOS=$HOME/darwin27-ipad OBJ=$HOME/darwin27-ipad/obj BOARD=             # 
 darwin/userland/inj26.sh && darwin/userland/root26-darwin.sh                  # with the iPad's addresses, darwin/systems/
 LAUNCHDAEMONS=$IOS/jobs26 WORK=$IOS/image-tree python3 darwin/tools/mkimage26.py --prune --metal $IOS/system.apfs   # (and JB, SAPD_DIR)
 LOADER_CFLAGS=-DPHONE_WIDTH=1536 arch/arm64/boot/build.sh                     # QEMU's screen 1536 x 2048, an iPad's shape
-tools/qemu-kernel.sh --cpus 6 --ramdisk $IOS/root26-darwin.apfs --disk $IOS/system.apfs --identity $IOS/DeviceTree.j181ap.im4p \
-    --boot-args 'rd=md0 launchd_unsecure_cache=1 thermal=0' --seconds 3000 --until 'panic\(' KERNEL
+tools/qemu-kernel.sh --cpus 4 --ramdisk $IOS/root26-darwin.apfs --disk $IOS/system.apfs --identity $IOS/DeviceTree.j181ap.im4p \
+    --boot-args 'rd=md0 launchd_unsecure_cache=1 thermal=0 timebase24=0' --seconds 4500 --until 'panic\(' KERNEL
 ```
 
 `stage0dsu` takes `/dev/rvblk0` for the system volume when the machine has one. What the first boots showed:
@@ -277,3 +277,12 @@ tools/qemu-kernel.sh --cpus 6 --ramdisk $IOS/root26-darwin.apfs --disk $IOS/syst
    starts in the middle of one, and the next mapping lay on its last page. QEMU's screen starts at 0x1bd781000 and its last
    4 KB of pixels were the interrupt controller's registers: black switched it off (GICD_CTLR 0x50). A phone's screen starts
    on a page.
+
+With four processors and `timebase24=0` the lock screen was up 65 minutes after the start, and a swipe up opened the home screen: the
+iPad's grid, two stacks of widgets, two pages, icons drawn one after the other. 58 of those minutes are the first boot's registration
+of 211 applications and 1017 extensions (5 above). The log says how far it is: a line "lsd[N] denied attempt to escape CPU monitor"
+comes 1125 times. After 50 minutes there were 840 of them, and 297 with six processors and without `timebase24=0`. QEMU serves every
+read of the clock under one lock of its own: six processors got half of one of the PC's each, waiting for it (a processor that waits
+for the scheduler's lock reads the clock all the time), and programs' own reads trap into the kernel for Apple's 24 MHz since 27
+November, which only sound and video need. `bluetoothd`, which finds no Bluetooth and is started again every few seconds, takes its
+part too. `--seconds` has to be 4500 or more.
