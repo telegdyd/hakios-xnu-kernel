@@ -253,3 +253,27 @@ jobs and three of our libraries; the system image `mkimage26.py --prune`'s. What
 Still open there: the Weather and Calendar widgets stay white, libEDR in backboardd retries its lookup
 of `com.apple.libEDR.Notification` without end (tens of thousands of lines with `OS_ACTIVITY_DT_MODE`), and
 nearbyd aborts at start (`ConstructRegulatoryTxPowerTableMap`).
+
+## An iPad's Darwin 27 in QEMU (2027-01-02)
+
+iPadOS 27.2 for the iPad 9 (24B119, `iPad12,1`) on the same kernel, in 8 GB of WSL: the system image is read from a virtio
+disk instead of being staged in RAM, so the machine needs 6 GB, and no size limit of fastboot's applies to it.
+
+```sh
+export IOS=$HOME/darwin27-ipad OBJ=$HOME/darwin27-ipad/obj BOARD=             # no board: no phone's firmware in the image
+darwin/userland/inj26.sh && darwin/userland/root26-darwin.sh                  # with the iPad's addresses, darwin/systems/
+LAUNCHDAEMONS=$IOS/jobs26 WORK=$IOS/image-tree python3 darwin/tools/mkimage26.py --prune --metal $IOS/system.apfs   # (and JB, SAPD_DIR)
+LOADER_CFLAGS=-DPHONE_WIDTH=1536 arch/arm64/boot/build.sh                     # QEMU's screen 1536 x 2048, an iPad's shape
+tools/qemu-kernel.sh --cpus 6 --ramdisk $IOS/root26-darwin.apfs --disk $IOS/system.apfs --identity $IOS/DeviceTree.j181ap.im4p \
+    --boot-args 'rd=md0 launchd_unsecure_cache=1 thermal=0' --seconds 3000 --until 'panic\(' KERNEL
+```
+
+`stage0dsu` takes `/dev/rvblk0` for the system volume when the machine has one. What the first boots showed:
+
+1. **The display driver's statistics** stopped the kernel five seconds after the first frame, on every machine without the
+   feature display-flip (the panel interface's counter read through a null address, since 756d4d0f).
+2. **QEMU's screen** stayed at the firmware's 800 x 600 (since 62e09f85): QEMU is known by its ACPI tables now.
+3. **Every processor idle, for good**, at the first picture: Apple's `io_map()` reserved a page too little for a mapping that
+   starts in the middle of one, and the next mapping lay on its last page. QEMU's screen starts at 0x1bd781000 and its last
+   4 KB of pixels were the interrupt controller's registers: black switched it off (GICD_CTLR 0x50). A phone's screen starts
+   on a page.

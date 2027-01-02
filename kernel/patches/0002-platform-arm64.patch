@@ -364,6 +364,23 @@ diff --git a/osfmk/arm/cpu_common.c b/osfmk/arm/cpu_common.c
  #if USE_APPLEARMSMP
  	/*
  	 * Cyprus and newer chips can disable individual non-boot CPUs. The
+diff --git a/osfmk/arm/io_map.c b/osfmk/arm/io_map.c
+--- a/osfmk/arm/io_map.c
++++ b/osfmk/arm/io_map.c
+@@ -89,7 +89,12 @@ io_map(
+ 		virtual_space_start = round_page(virtual_space_start);
+ 
+ 		start = virtual_space_start;
+-		virtual_space_start += round_page(size);
++		/*
++		 * HAKIOS: what is mapped below is alloc_size, with the page that a start in the middle of one adds. Only
++		 * round_page(size) was reserved here: the next mapping lay on this one's last page. QEMU's screen at
++		 * 0x1bd781000 had its last 4 KB of pixels in the interrupt controller, and black switched it off.
++		 */
++		virtual_space_start += alloc_size;
+ 
+ 		assert(flags == VM_WIMG_WCOMB || flags == VM_WIMG_IO);
+ 
 diff --git a/osfmk/arm/machine_cpuid.c b/osfmk/arm/machine_cpuid.c
 --- a/osfmk/arm/machine_cpuid.c
 +++ b/osfmk/arm/machine_cpuid.c
